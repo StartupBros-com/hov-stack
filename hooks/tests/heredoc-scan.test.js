@@ -16,8 +16,7 @@
  *   functions, files written then run, process substitutions, substitution
  *   command words, while-read loops, comments, line continuations), nested
  *   two deep;
- * - agreement with shape-rewrite's findHeredocs on the inputs both read the
- *   same way (no comments, arithmetic, substitutions or quotes in bodies).
+ * - the delimiter, quoting, body and offsets scanHeredocs reports per heredoc.
  */
 
 const assert = require('node:assert');
@@ -29,8 +28,10 @@ const { test } = require('node:test');
 const { mkTmp, rmTmp } = require('./lib/harness');
 const { measureCpu } = require('./lib/timing');
 const { assertPerfScaling } = require('./lib/perf-guard');
-const { executedPieces, scanHeredocs, NestingTooDeep, MAX_NESTING } = require('../lib/heredoc-scan.js');
-const { findHeredocs } = require('../PreToolUse/shape-rewrite.js');
+const {
+  executedPieces, scanHeredocs,
+  NestingTooDeep, MAX_NESTING, hasTokenSpan,
+} = require('../lib/heredoc-scan.js');
 
 const HAS_BASH = spawnSync('bash', ['-c', 'true']).status === 0;
 const NO_BASH = HAS_BASH ? false : 'bash is not on PATH';
@@ -548,6 +549,34 @@ test('#1853 at the deepest nesting it accepts, a scan grows linearly with length
   });
 });
 
+// Many heredocs opened on one line share a command: the verdict helpers memoize
+// per frame, and redoing that work for each heredoc is quadratic. 500 -> 2000
+// keeps the 6x bound above what linear code reads (#39).
+test('many heredocs sharing one operator line scale near-linearly, not quadratically', () => {
+  const glued = (n) => {
+    const names = Array.from({ length: n }, (_, i) => `H${i}`);
+    return `cat ${names.map((h) => `<<'${h}'`).join(' ')}\n${names.map((h, i) => `body${i}\n${h}\n`).join('')}`;
+  };
+  const reps = 32;
+  const fixtures = new Map([500, 2000].map((n) => [n, glued(n)]));
+  assertPerfScaling({
+    n: 500,
+    scale: 4,
+    maxRatio: 6,
+    sanityMs: 5000,
+    label: `executedPieces() glued heredocs, ${reps} scans per sample`,
+    measure: (n) => {
+      const { result, elapsedMs } = measureCpu(() => {
+        let pieces = null;
+        for (let i = 0; i < reps; i += 1) pieces = executedPieces(fixtures.get(n));
+        return pieces;
+      }, { cpuClock: true });
+      assert.ok(!result.some((p) => p.text.includes('body0')), 'the data bodies must be scanned out');
+      return elapsedMs;
+    },
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Seeded fuzz against bash.
 // ---------------------------------------------------------------------------
@@ -805,18 +834,15 @@ test('#1853 seeded fuzz: every mark bash runs is in a piece, and data marks are 
 });
 
 // ---------------------------------------------------------------------------
-// Agreement with shape-rewrite's findHeredocs.
+// What scanHeredocs reports per heredoc (#1358).
 // ---------------------------------------------------------------------------
 
-// Comment-free, arithmetic-free, substitution-free commands with no quotes,
-// `<` or line continuations in bodies: findHeredocs masks quotes across bodies,
-// rescans them for `<<` and does not join continuations, so outside this subset
-// the two readers differ by design.
 function agreementCase(rnd) {
   const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
   const words = ['alpha', 'beta', 'x', 'done', 'fi', '}', 'EOFX', 'a b c', '- item', 'k=v', ''];
   let delims = 0;
   const lines = [];
+  const expected = [];
   const statements = 1 + Math.floor(rnd() * 4);
   for (let s = 0; s < statements; s += 1) {
     if (rnd() < 0.3) {
@@ -834,19 +860,99 @@ function agreementCase(rnd) {
       ops.push(`<<${dash ? '-' : ''}${spec}`);
       const body = Array.from({ length: Math.floor(rnd() * 3) }, () => `${dash && rnd() < 0.5 ? '\t' : ''}${pick(words)}`);
       bodies.push([...body, `${dash && rnd() < 0.5 ? '\t\t' : ''}${d}`]);
+      expected.push({ delimiter: d, quoted: spec !== d, body: body.join('\n') });
     }
     lines.push(`cat ${ops.join(' ')} >/dev/null`);
     for (const body of bodies) lines.push(...body);
   }
-  return lines.join('\n');
+  return { command: lines.join('\n'), expected };
 }
 
-test('#1853 scanHeredocs agrees with shape-rewrite findHeredocs on their shared subset', () => {
+test('#1853/#1358 scanHeredocs reports every generated heredoc and reads tricky cases as bash does', () => {
   const rnd = mulberry32(1853);
+  const project = ({ delimiter, quoted, body }) => ({ delimiter, quoted, body });
   for (let n = 0; n < 300; n += 1) {
-    const command = agreementCase(rnd);
-    const ours = scanHeredocs(command).heredocs.map(({ delimiter, quoted, body }) => ({ delimiter, quoted, body }));
-    const theirs = findHeredocs(command).map(({ delimiter, quoted, body }) => ({ delimiter, quoted, body }));
-    assert.deepStrictEqual(ours, theirs, JSON.stringify(command));
+    const { command, expected } = agreementCase(rnd);
+    assert.deepStrictEqual(scanHeredocs(command).heredocs.map(project), expected, JSON.stringify(command));
+  }
+  // Cases a heredoc parser is apt to read differently from bash:
+  // [command, [[delimiter, quoted, body], ...]].
+  const tricky = [
+    ["cat <<'EOF'\nit's a quote\nEOF\ncat <<'B'\nsay \"hi\nB\ngit push", [['EOF', true, "it's a quote"], ['B', true, 'say "hi']]],
+    ["cat <<'EOF'\n<<'FAKE'\nEOF\necho after", [['EOF', true, "<<'FAKE'"]]],
+    ['echo $((1<<2))', []],
+    ["echo $((1<<2)); cat <<'EOF'\nhi\nEOF", [['EOF', true, 'hi']]],
+    ['# cat <<EOF\necho real', []],
+    ["cat <<$'EOF'\nbody\nEOF\n", [['EOF', true, 'body']]],
+    ['cat <<""\nbody\n\necho after', [['', true, 'body']]],
+    ["cat <<'A' <<'B' | wc -l\na\nA\nb\nB\n", [['A', true, 'a'], ['B', true, 'b']]],
+    ["cat <<'EOF' | bash", [['EOF', true, '']]],
+    ['cat <<EOF\nline \\\nEOF\nEOF\n', [['EOF', false, 'line \\\nEOF']]],
+  ];
+  for (const [command, expected] of tricky) {
+    const found = scanHeredocs(command).heredocs.map((h) => [h.delimiter, h.quoted, h.body]);
+    assert.deepStrictEqual(found, expected, JSON.stringify(command));
+  }
+});
+
+test('#1358 scanHeredocs returns span metadata including sameLineEnd and enforces MAX_NESTING', () => {
+  const multi = "cat <<-'A' <<B | wc -l\n\tbodyA\n\tA\nbodyB\nB\n";
+  const spans = scanHeredocs(multi).heredocs;
+  assert.strictEqual(spans.length, 2);
+  const nlIdx = multi.indexOf('\n');
+  assert.strictEqual(spans[0].sameLineEnd, nlIdx);
+  assert.strictEqual(spans[1].sameLineEnd, nlIdx);
+  assert.strictEqual(spans[0].dash, true);
+  assert.strictEqual(spans[0].quoted, true);
+  assert.strictEqual(spans[0].terminated, true);
+  assert.strictEqual(spans[1].dash, false);
+  assert.strictEqual(spans[1].quoted, false);
+  assert.strictEqual(spans[1].terminated, true);
+  assert.strictEqual(spans[0].body, '\tbodyA');
+  assert.strictEqual(spans[1].body, 'bodyB');
+
+  const noNl = "cat <<'EOF' | bash";
+  const single = scanHeredocs(noNl).heredocs;
+  assert.strictEqual(single.length, 1);
+  assert.strictEqual(single[0].sameLineEnd, undefined);
+  assert.strictEqual(single[0].terminated, false);
+  assert.strictEqual(single[0].body, '');
+  assert.strictEqual(single[0].end, noNl.length);
+
+  assert.throws(
+    () => scanHeredocs(nestedCommand(MAX_NESTING)),
+    (err) => err instanceof NestingTooDeep && err.limit === MAX_NESTING,
+  );
+});
+
+test('#1320 hasTokenSpan matches quote/escape/continuation splits and rejects cross-line scatter', () => {
+  // Exact & obfuscated spellings that shell quote/escape removal can fuse:
+  for (const [input, needle] of [
+    ['discord-cli send', 'discord'],
+    ["d'i'scord-cli send", 'discord'],
+    ['d""i\'\'s\\cord-cli', 'discord'],
+    ["r$''esend-cli emails send", 'resend'],
+    ['r\\\nesend-cli emails send', 'resend'],
+    ['bash -c "w\\"a\\"cli send"', 'wacli'],
+    ["e'n'v -''S 'foo'", 'env'],
+    ["e'n'v -''S 'foo'", '-S'],
+    ['env --split"-"string=foo', '--split-string'],
+    ['ddiscord', 'discord'],
+    ['---split-string', '--split-string'],
+    ["echo $'\\x67rep'", "$'"],
+    ['echo $\\\n\'\\x67rep\'', "$'"],
+  ]) {
+    assert.strictEqual(hasTokenSpan(input, needle), true, `expected match for ${needle} in ${JSON.stringify(input)}`);
+  }
+
+  // Cross-line or non-glue scatter must NOT match:
+  for (const [input, needle] of [
+    ['def f():\n  if s:\n    class Open:\n      return data', 'discord'],
+    ['return\necho\nset\nend', 'resend'],
+    ['while a: call it', 'wacli'],
+    ["d'x'iscord", 'discord'],
+    ['#!/usr/bin/env python3\nprint("hello")', '-S'],
+  ]) {
+    assert.strictEqual(hasTokenSpan(input, needle), false, `unexpected match for ${needle} in ${JSON.stringify(input)}`);
   }
 });

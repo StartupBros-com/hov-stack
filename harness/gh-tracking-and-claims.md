@@ -206,7 +206,7 @@ repo route and identity, checks that the issue is open, and creates a worktree
 under `.claude/worktrees/`, all in one step. No commit, label, comment or PR is
 created (dotfiles#1428); the agent pushes, then runs the
 `gh pr create --repo ... --base ... --head ... --title ... --body ...`
-command wt-new.sh prints, ready rather than draft (CLAUDE.md merge-and-end).
+command wt-new.sh prints, ready rather than draft (`CLAUDE.md`, "Shipping").
 Fleet teardown move 7 (2026-10-17) retired the PostToolUse hook
 `push-tracking-pr.js` and the `pr-open-if-missing.sh` helper that used to open
 a draft on the branch's first content push, along with the `branch.<name>.wt-*`
@@ -388,16 +388,13 @@ Disposition of a `loop-run` PR (merge or close) is the keep-rate's only input
 mechanics. Since 2026-10-06 (#1652) these PRs are agent work, never queued
 for the operator. Since the owner fleet and dispatcher retired on 2026-10-17
 (dotfiles#1873) nothing finishes them unattended: a session finishes one
-in-session under merge-and-end (`CLAUDE.md`), merging after CI with the one gated
-`/pro-gate` review (its trigger is in `plugins/hov-stack/skills/hov-setup/instructions/pro-gate.md`),
+in-session under merge-and-end (`CLAUDE.md`), merging after CI,
 or closes it.
 Pick one up only after its run has ended: the branch is
 `loop/<run_id>`, and the ledger (`~/.claude/logs/dispatcher-ledger.jsonl`
 unless `DISPATCHER_LEDGER_FILE` is set) holds an `"event":"ended"` row for
-that `run_id`. Before that row, `claude-loop.sh` may still be in its own
-`pro-gate-loop.sh` pushing fixes to the branch. A named product choice
-(`pro-gate-loop.sh` exit 3) stays the operator's: leave the PR open with the
-choice named on it.
+that `run_id`. A named product choice stays the operator's: leave the PR open
+with the choice named on it.
 
 ## Known limits
 

@@ -1,21 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-TMP="$(mktemp -d)" || exit 1
-trap 'rm -rf "$TMP"' EXIT
-# An unguarded command that fails under set -e would otherwise end the suite with no
-# reason in the CI log; name the line and show the stderr the last case captured.
-trap 'printf "not ok - unguarded command failed at line %s\n" "$LINENO" >&2; [ ! -s "$TMP/err" ] || cat "$TMP/err" >&2' ERR
-PASS=0
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-pass() { printf 'ok - %s\n' "$*"; PASS=$((PASS + 1)); }
-die() { printf 'not ok - %s\n' "$*" >&2; exit 1; }
-reject() {
-  local reason="$1"; shift
-  if "$@" >"$TMP/out" 2>"$TMP/err"; then die "accepted: $reason"; fi
-  grep -Fq -- "$reason" "$TMP/err" || { cat "$TMP/err"; die "missing reason: $reason"; }
-}
+# shellcheck source=/dev/null
+source "$(dirname "${BASH_SOURCE[0]}")/prelude.sh"
 
 cd "$ROOT"
 files=(plugins-ci.yml auto-release.yml release.yml publish-staged-release.yml release-train.yml)
@@ -82,12 +69,12 @@ jq -e '.jobs.publish.steps[0].with.ref == "${{ github.event.repository.default_b
   and .jobs.publish.steps[-1].env.GH_TOKEN == "${{ steps.mint.outputs.token }}"
   and .jobs.publish.steps[-1].env.MARKETPLACE_TOKEN == "${{ github.token }}"' "$TMP/publish-staged-release.yml.json" >/dev/null || die 'publish checkout/token contract'
 pass 'publish reads default branch and uses App token for publication'
-for file in "${files[@]}" repin-reconcile.yml release-pins-refresh.yml; do
+for file in "${files[@]}" repin-reconcile.yml release-pins-refresh.yml plugin-previews.yml; do
   if grep -Eq -- 'RELEASE_PAT|--latest|--generate-notes|raw\.githubusercontent\.com' ".github/workflows/$file"; then die "forbidden workflow text: $file"; fi
   yq -o=json '.' ".github/workflows/$file" | jq -e '[.jobs[] | select(any(.steps[]?; (.uses // "") | startswith("actions/create-github-app-token")))
     | (.environment | if type == "object" then .name else . end)] | all(. == "release")' >/dev/null || die "mint environment $file"
 done
-pass 'seven workflows have no forbidden release shortcuts and mint only in release'
+pass 'release workflows have no forbidden shortcuts and mint only in release'
 for file in auto-release.yml publish-staged-release.yml repin-reconcile.yml release-pins-refresh.yml; do
   yq -o=json '.' ".github/workflows/$file" | jq -e '[.jobs[] | select(any(.steps[]?; (.uses // "") | startswith("actions/create-github-app-token")))] | length >= 1' >/dev/null || die "no minting job: $file"
 done
@@ -128,9 +115,12 @@ cat >"$TMP/public-ci.jq" <<'PUBLICCI'
   (.on | keys == ["merge_group","pull_request","push"])
   and .on.pull_request == null and .on.merge_group == null and .on.push == {"branches":["main"]}
   and .permissions == {"contents":"read"}
-  and (.jobs | keys == ["hooks","public-safety","setup","suites","test"])
+  and (.jobs | keys == ["hooks","hov-guard-go","hov-search","native-hooks","public-safety","setup","suites-1","suites-2","suites-3","test"])
   and .jobs.test.name == "setup, hooks, suites, secrets"
   and .jobs["public-safety"].name == "public-safety scan"
+  and any(.jobs["suites-1"].steps[]; .run? == "bash tests/run-claude-tests.sh --shard 1/3")
+  and any(.jobs["suites-2"].steps[]; .run? == "bash tests/run-claude-tests.sh --shard 2/3")
+  and any(.jobs["suites-3"].steps[]; .run? == "bash tests/run-claude-tests.sh --shard 3/3")
   and all(.jobs[];
     .["runs-on"] == "ubuntu-26.04"
     and (has("permissions") | not) and (has("environment") | not)
@@ -148,6 +138,9 @@ jq -e -f "$TMP/public-ci.jq" "$TMP/ci.yml.json" >/dev/null || die 'public CI che
 pass 'general CI stays open on hosted read-only runners without persisted checkout credentials'
 part_mutants=(
   'a part left out of needs|.jobs.test.needs -= ["hooks"]'
+  'native-hooks left out of needs|.jobs.test.needs -= ["native-hooks"]'
+  'hov-search left out of needs|.jobs.test.needs -= ["hov-search"]'
+  'a suite shard left out of needs|.jobs.test.needs -= ["suites-3"]'
   'a part job outside needs|.jobs.lint = .jobs.hooks'
   'the summary job run only on success|.jobs.test.if = "success()"'
   'the summary job skipped on a cancel|.jobs.test.if = "!cancelled()"'
@@ -155,15 +148,16 @@ part_mutants=(
   'no aggregate step|.jobs.test.steps |= map(select(.run? != "release/scripts/ci-aggregate.sh"))'
   'the aggregate step not fed needs|(.jobs.test.steps[] | select(.run? == "release/scripts/ci-aggregate.sh") | .env.NEEDS_JSON) = "{}"'
   'the aggregate step itself conditional|(.jobs.test.steps[] | select(.run? == "release/scripts/ci-aggregate.sh") | .if) = "success()"'
-  "an if on a part|.jobs.suites.if = \"github.event_name != 'merge_group'\""
-  'a part waiting on another|.jobs.suites.needs = ["setup"]'
+  "an if on a part|.jobs[\"suites-1\"].if = \"github.event_name != 'merge_group'\""
+  'a part waiting on another|.jobs["suites-1"].needs = ["setup"]'
+  'a missing shard|.jobs["suites-3"].steps |= map(if .run? == "bash tests/run-claude-tests.sh --shard 3/3" then .run = "bash tests/run-claude-tests.sh --shard 2/3" else . end)'
 )
 for mutant in "${part_mutants[@]}"; do
   jq "${mutant#*|}" "$TMP/ci.yml.json" >"$TMP/ci-mutant.json"
   if jq -e -f "$TMP/public-ci.jq" "$TMP/ci-mutant.json" >/dev/null; then die "accepted CI part mutant: ${mutant%%|*}"; fi
 done
 pass 'the required check needs every part on always() through the aggregate, and no part can be skipped'
-for job in setup hooks suites test public-safety; do
+for job in setup hooks native-hooks hov-search suites-1 suites-2 suites-3 test public-safety; do
   for mutation in 'del(.with["persist-credentials"])' '.with["persist-credentials"] = true'; do
     jq --arg job "$job" ".jobs[\$job].steps |= map(if ((.uses // \"\") | startswith(\"actions/checkout@\")) then $mutation else . end)" \
       "$TMP/ci.yml.json" >"$TMP/ci-mutant.json"
@@ -241,12 +235,37 @@ jq '.jobs["public-pr-syntax"].if = "github.event_name != '\''push'\''"' "$TMP/va
 if trusted_jobs_contract "$TMP/plugins-ci.yml.json" "$TMP/trusted-mutant.json"; then die 'accepted the fork-only job running on a merge group'; fi
 pass 'the plugin, syntax and pinned-sources jobs run on a merge group; the fork-only job stays on pull requests'
 
+# The completed pins run is only a wake-up. Each preview uses the same trusted
+# default-branch commit, never an upstream artifact or the pins lock.
+yq -o=json '.' .github/workflows/plugin-previews.yml >"$TMP/previews.json"
+jq -e --arg trigger "$(yq '.name' .github/workflows/release-pins-refresh.yml)" '
+  .on == {"workflow_run":{"workflows":[$trigger],"types":["completed"]}}
+  and .concurrency.group == "plugin-previews"
+  and .permissions == {"contents":"read"} and (.jobs | keys == ["preview","select"])
+  and (.jobs | tostring | contains("secrets.") | not)
+  and all(.jobs[]; (has("permissions") or has("environment") | not)
+    and .steps[0].uses == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+    and .steps[0].with == {"ref":"${{ github.sha }}","fetch-depth":0,"persist-credentials":false})
+  and any(.jobs.select.steps[]; .id == "plan" and (.run | contains("prepare-overdue.py --matrix")))
+  and .jobs.select.outputs.plugins == "${{ steps.plan.outputs.plugins }}"
+  and .jobs.preview.needs == "select" and (.jobs.preview | has("outputs") | not)
+  and .jobs.preview.strategy == {"fail-fast":false,"matrix":{"plugin":"${{ fromJSON(needs.select.outputs.plugins) }}"}}
+  and any(.jobs.preview.steps[]; .env.PLUGIN == "${{ matrix.plugin }}" and .["timeout-minutes"] == 35
+    and (.run | contains("prepare-overdue.py --plugin \"$PLUGIN\" --output-dir")))
+  and any(.jobs.preview.steps[]; .uses == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    and .with.name == "plugin-previews-${{ matrix.plugin }}-${{ github.run_attempt }}"
+    and .with.path == "${{ runner.temp }}/previews/*.patch" and .with["retention-days"] == 7)' \
+  "$TMP/previews.json" >/dev/null || die 'preview trigger, isolation or per-plugin budget'
+pass 'review-only previews have their own lock, independent timeouts and distinct artifacts'
+
 # The pins refresh runs downloaded programs, so only a read-only job with no secret may
 # run them, and the job holding the bot's key takes nothing from it but rows that apply
 # checks against the default branch it checked out itself.
 yq -o=json '.' .github/workflows/release-pins-refresh.yml >"$TMP/release-pins-refresh.yml.json"
 jq -e --arg main '${{ github.event.repository.default_branch }}' '
   .permissions == {"contents":"read"} and (.jobs | keys == ["land","refresh"])
+  and .concurrency == {"group":"release-pins-refresh","cancel-in-progress":false}
+  and (.jobs.refresh | has("needs") | not)
   and .jobs.refresh.permissions == {"contents":"read"} and (.jobs.refresh | has("environment") | not)
   and (.jobs.refresh | tostring | contains("secrets.") | not)
   and (.jobs.refresh.outputs | keys == ["rows"])
@@ -254,7 +273,7 @@ jq -e --arg main '${{ github.event.repository.default_branch }}' '
   and all(.jobs[].steps[] | select((.uses // "") | startswith("actions/checkout"));
     .uses == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
     and .with.ref == $main and .with["persist-credentials"] == false)
-  and ([.jobs[] | .steps[] | select((.uses // "") | startswith("actions/checkout"))] | length == 2)
+  and all(.jobs[]; [.steps[] | select((.uses // "") | startswith("actions/checkout"))] | length == 1)
   and all(.jobs.land.steps[] | select(has("uses"));
     .uses == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
     or .uses == "actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1")
@@ -275,6 +294,20 @@ land_tokens() { # workflow-json job
     and all(.jobs[$job].steps[] | select(.run == "./release/scripts/repin-land.sh");
       .env.GH_TOKEN == $bot and .env.CHECKS_TOKEN == $own)' "$1" >/dev/null
 }
+# A plugin's next version waits until its pinned release is public, so the version writer
+# runs after the job that publishes it, and still runs when that job failed.
+jq -e '
+  .jobs.versions as $v | $v.environment == "release" and $v.permissions.contents == "read"
+  and $v.permissions.checks == "read"
+  and $v.needs == "reconcile" and ($v.if | startswith("${{ !cancelled() && ") and (contains("needs.") | not))
+  and any(.jobs.reconcile.steps[]; (.run // "") | contains("release/scripts/repin-publish.sh"))
+  and $v.steps[0].with.ref == "main" and $v.steps[0].with["fetch-depth"] == 0
+  and $v.steps[0].with["persist-credentials"] == false
+  and $v.steps[-1].env.GH_TOKEN == "${{ steps.bot.outputs.token }}"
+  and $v.steps[-1].env.CHECKS_TOKEN == "${{ github.token }}"
+  and $v.steps[-1].run == "bash release/scripts/allocate-versions.sh"
+' "$TMP/repin-reconcile.yml.json" >/dev/null || die 'isolated release allocation from main'
+pass 'the version writer reads main after repins publish, even when a repin fails, with no persisted checkout token'
 land_tokens "$TMP/repin-reconcile.yml.json" reconcile || die 'repin land step tokens'
 land_tokens "$TMP/release-pins-refresh.yml.json" land || die 'pins land step tokens'
 jq 'del(.jobs.reconcile.permissions.checks)' "$TMP/repin-reconcile.yml.json" >"$TMP/tokens-mutant.json"
@@ -378,9 +411,9 @@ pass 'every workflow pins actions and reusable workflows to a commit SHA and no 
 
 if command -v actionlint >/dev/null; then
   workflows=()
-  for file in "${files[@]}" release-pins-refresh.yml; do workflows+=(".github/workflows/$file"); done
+  for file in "${files[@]}" release-pins-refresh.yml plugin-previews.yml; do workflows+=(".github/workflows/$file"); done
   actionlint -config-file .github/actionlint.yaml "${workflows[@]}" || die 'actionlint root workflows'
-  pass 'actionlint accepts the five root workflows and the pins refresh'
+  pass 'actionlint accepts the root release workflows, pins refresh and previews'
 fi
 
 printf '%s root-workflows checks passed\n' "$PASS"

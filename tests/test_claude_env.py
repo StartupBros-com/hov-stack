@@ -127,5 +127,135 @@ class ModuleCacheTests(unittest.TestCase):
         self.assertFalse(cache.exists())
 
 
+class GuardRmTests(unittest.TestCase):
+    """HOV_GUARD_RM=on puts hov-guard's rm stand-in first on a tool shell's PATH.
+    Nothing else does: an installed stand-in stays unused until the switch is set."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="guard-rm-env-"))
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.dir = self.home / ".local" / "lib" / "hov-guard" / "bin"
+        self._stand_in(self.dir)
+
+    @staticmethod
+    def _stand_in(folder):
+        folder.mkdir(parents=True)
+        (folder / "rm").write_text("#!/bin/sh\n")
+        (folder / "rm").chmod(0o755)
+
+    def path(self, times=1, start="/usr/bin:/bin", **extra):
+        env = {
+            "HOME": str(self.home),
+            "PATH": start,
+            "CLAUDE_CODE_SESSION_ID": "abc",
+            "CLAUDE_CONFIG_DIR": str(self.home / "no-config"),
+            "HOV_STACK_OVERLAY": str(self.home / "overlay"),
+            "HOV_STACK_TOOL_SCOPE_TEST_MODE": "1",
+            "HOV_STACK_TOOL_SCOPE_TEST_CGROUP_ROOT": str(self.home / "no-cgroup"),
+        }
+        env.update(extra)
+        env = {k: v for k, v in env.items() if v is not None}
+        sources = "; ".join(['source "$1"'] * times)
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'set -u; {sources}; printf "%s" "$PATH"',
+                "_",
+                str(ENV_FILE),
+            ],
+            env=env,
+            cwd=self.home,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split(":")
+
+    def test_off_until_the_switch_is_set(self):
+        for value in (None, "", "off", "1", "true", "ON"):
+            self.assertEqual(self.path(HOV_GUARD_RM=value), ["/usr/bin", "/bin"], value)
+
+    def test_on_puts_the_stand_in_first_once(self):
+        self.assertEqual(
+            self.path(times=3, HOV_GUARD_RM="on"), [str(self.dir), "/usr/bin", "/bin"]
+        )
+
+    def test_a_line_in_the_overlay_env_file_turns_it_on(self):
+        (self.home / "overlay").mkdir()
+        (self.home / "overlay" / "env").write_text("HOV_GUARD_RM=on\n")
+        self.assertEqual(self.path()[0], str(self.dir))
+
+    def test_only_a_claude_code_tool_shell_gets_it(self):
+        self.assertEqual(
+            self.path(HOV_GUARD_RM="on", CLAUDE_CODE_SESSION_ID=None),
+            ["/usr/bin", "/bin"],
+        )
+
+    def test_a_missing_stand_in_changes_nothing(self):
+        (self.dir / "rm").unlink()
+        self.assertEqual(self.path(HOV_GUARD_RM="on"), ["/usr/bin", "/bin"])
+
+    def test_another_folder_can_be_named_and_must_be_usable_on_path(self):
+        other = self.home / "other"
+        self._stand_in(other)
+        self.assertEqual(
+            self.path(HOV_GUARD_RM="on", HOV_GUARD_RM_DIR=str(other))[0], str(other)
+        )
+        colon = self.home / "a:b"
+        self._stand_in(colon)
+        # The relative folder exists, with an executable rm, under the directory the
+        # shell runs in: only the absolute-path check keeps it off PATH.
+        self._stand_in(self.home / "relative" / "bin")
+        for unusable in (str(colon), "relative/bin", ""):
+            got = self.path(HOV_GUARD_RM="on", HOV_GUARD_RM_DIR=unusable)
+            expected = [str(self.dir)] if unusable == "" else []
+            self.assertEqual(got, expected + ["/usr/bin", "/bin"], unusable)
+
+    def test_in_place_means_first_on_path(self):
+        d = str(self.dir)
+        self.assertEqual(
+            self.path(start=f"/usr/bin:{d}:/bin", HOV_GUARD_RM="on"),
+            [d, "/usr/bin", "/bin"],
+        )
+        self.assertEqual(
+            self.path(start=f"{d}:/usr/bin:/bin", HOV_GUARD_RM="on"),
+            [d, "/usr/bin", "/bin"],
+        )
+
+    def test_a_wrapper_inherited_from_another_session_is_dropped(self):
+        # Claude Code puts its own rm wrapper in front of this PATH afterwards, and that
+        # wrapper runs the first rm behind its LAST entry. A session started from another
+        # session's shell inherits such an entry, and left in place it hides the stand-in.
+        d = str(self.dir)
+        old = f"{self.home}/.claude/rm-guard/0123abcd"
+        for start in (
+            f"{old}:{d}:/usr/bin:/bin",
+            f"{old}:{old}2:/usr/bin:/bin",
+            f"/usr/bin:{old}:{old}:/bin",
+            f"{d}:/usr/bin:/bin:{old}",
+            f"{d}:{old}:/usr/bin:/bin",
+        ):
+            self.assertEqual(
+                self.path(start=start, HOV_GUARD_RM="on"),
+                [d, "/usr/bin", "/bin"],
+                start,
+            )
+        # With the stand-in off, that wrapper is the only check there is, and it stays.
+        self.assertEqual(self.path(start=f"{old}:/usr/bin:/bin")[0], old)
+
+    def test_a_trailing_slash_on_the_folder_is_ignored(self):
+        d = str(self.dir)
+        self.assertEqual(
+            self.path(times=2, HOV_GUARD_RM="on", HOV_GUARD_RM_DIR=d + "/"),
+            [d, "/usr/bin", "/bin"],
+        )
+        self.assertEqual(
+            self.path(
+                start=f"{d}:/usr/bin", HOV_GUARD_RM="on", HOV_GUARD_RM_DIR=d + "/"
+            ),
+            [d, "/usr/bin"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

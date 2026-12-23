@@ -109,5 +109,54 @@ class QueryWindow(unittest.TestCase):
         self.assertEqual((body["startDate"], body["endDate"]), ("2026-10-16", "2026-10-23"))
 
 
+class RowLimitTests(unittest.TestCase):
+    """A result cut at the row limit must say so; a complete one must not."""
+
+    def run_with(self, available, argv):
+        """Answer like Google does: at most rowLimit of the `available` rows."""
+        rows = [
+            {"keys": [f"q{i}"], "clicks": 1, "impressions": 2, "ctr": 0.5, "position": 3.0}
+            for i in range(available)
+        ]
+        api = MagicMock()
+        query = api.searchanalytics.return_value.query
+        query.side_effect = lambda siteUrl, body: MagicMock(
+            **{"execute.return_value": {"rows": rows[: body["rowLimit"]]}}
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(gsc, "service", return_value=api), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(gsc.main(["--json", *argv, "--site", "example.com"]), 0)
+        return json.loads(out.getvalue()), err.getvalue(), query.call_args.kwargs["body"]["rowLimit"]
+
+    def test_warns_only_when_a_row_was_left_out(self):
+        for command in ("query", "pages"):
+            for available, warns in ((0, False), (4, False), (5, False), (6, True)):
+                with self.subTest(command=command, available=available):
+                    rows, err, _ = self.run_with(available, [command, "--limit", "5"])
+                    self.assertEqual([r["keys"][0] for r in rows], [f"q{i}" for i in range(min(available, 5))])
+                    self.assertEqual("WARNING" in err, warns)
+
+    def test_default_limit_warns(self):
+        rows, err, _ = self.run_with(101, ["query"])
+        self.assertEqual(len(rows), 100)
+        self.assertIn("first 100 rows", err)
+
+    def test_a_limit_below_one_is_refused(self):
+        # The spare row would turn 0 into a valid request with an empty answer.
+        for limit in ("0", "-1"):
+            with self.subTest(limit=limit), self.assertRaises(SystemExit) as stop:
+                self.run_with(5, ["query", "--limit", limit])
+            self.assertEqual(stop.exception.code, 2)
+
+    def test_full_page_at_googles_maximum_warns(self):
+        # Google rejects a rowLimit above 25,000, so there is no spare row to ask for.
+        for available, warns in ((gsc.MAX_ROWS - 1, False), (gsc.MAX_ROWS, True)):
+            with self.subTest(available=available):
+                rows, err, asked = self.run_with(available, ["query", "--limit", str(gsc.MAX_ROWS)])
+                self.assertEqual((len(rows), asked), (available, gsc.MAX_ROWS))
+                self.assertEqual("WARNING" in err, warns)
+
+
 if __name__ == "__main__":
     unittest.main()

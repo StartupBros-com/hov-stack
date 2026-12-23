@@ -19,7 +19,7 @@ set -euo pipefail
 # per-repository publish workflow checked: the tag, the version, the tag commit,
 # and that the commit is on the default branch. It also refuses while assets are
 # still uploading: a release can be created as a draft before its assets finish
-# (pro-gate's runtime tarball), and the reconciler may pin it inside that window.
+# (as pro-gate's runtime tarball did), and the reconciler may pin it inside that window.
 #
 # Usage:
 #   release/scripts/repin-publish.sh            # publish matching drafts

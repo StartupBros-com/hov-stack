@@ -63,14 +63,15 @@ second one.
 ~/.claude/bin/open-deliverable --measure <page.md>
 ```
 
-`--measure` opens nothing. It prints what the reader faces, and one line for each limit the
-page is past. Fix what it names and measure again.
+`--measure` opens nothing. It prints what the reader faces (words showing, pictures, words
+before the first one) and a `fix:` line for each part that could not be drawn as written. Fix
+what it names and measure again.
 
 ```bash
 ~/.claude/bin/open-deliverable <page.md>
 ```
 
-Open the page once, when it is checked and within the limits.
+Open the page once, when it is checked and no part needs a fix.
 
 ## 5. Put the answer in the reply too
 

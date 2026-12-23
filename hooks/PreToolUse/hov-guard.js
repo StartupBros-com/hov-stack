@@ -1,0 +1,309 @@
+#!/usr/bin/env node
+/**
+ * hov-guard command layer (PreToolUse, Bash). Off unless HOV_GUARD_COMMANDS=on.
+ *
+ * Refuses a command that would destroy work nobody can get back, before it runs:
+ * a recursive removal of a kept folder that is written out in the command, a removal
+ * spelled so that hov-guard's `rm` stand-in will not see it run (sudo, a full path
+ * to rm, find's own delete, rimraf, an rsync that deletes, Python or Node code),
+ * moving the home folder away, writing over a disk, and the calls that delete a
+ * server, a virtual machine, a storage pool, a hosted or served database, a container
+ * volume, a repository or a WSL distribution, here or over ssh. It also checks specific
+ * truncating redirects and literal SQL passed to a database client.
+ *
+ * The judgment is not made here. This file decides whether the command could be one
+ * of those from its text, and only then asks the `decide` program that
+ * scripts/install-hov-guard-rm.sh builds from tools/hov-guard/redirects, which reads
+ * the command with a shell parser and applies the same policy the stand-in applies
+ * when a removal runs. What it covers and what it leaves out:
+ * tools/hov-guard/README.md.
+ *
+ * The switch is read from this process's environment and, when it is not set there,
+ * from the `env` file in the hov-stack overlay: a hook is not a tool shell, so the
+ * overlay's exports never reach it on their own.
+ */
+
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { deny, setDenyContext } = require('../lib/pretooluse-decision');
+const { writeHookOutput } = require('../lib/hook-output');
+
+const SWITCH = 'HOV_GUARD_COMMANDS';
+const DECIDE_TIMEOUT_MS = 5000;
+
+// Spellings only this layer covers: the stand-in never sees what they remove. Kept in
+// step with `uncovered` in tools/hov-guard/redirects/decide.go.
+const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
+
+/**
+ * Each line is a necessary condition for one family of refusals: a command that
+ * meets none of them cannot be refused, so the checker is never started for it.
+ * Written out one test at a time: the native build cannot compile a table that
+ * mixes patterns with "no second pattern".
+ */
+function shapes(command, cwd) {
+  // Ignore only complete descriptor copies and null sinks, never a second
+  // redirect or a filename that just starts with the same characters.
+  return (command.includes('>')
+      && (/<|\b(cat|sort|uniq|wc|head|tail|grep|sed|awk|jq)\b|\.(git|ssh|env|netrc|pgpass)|authorized_keys/.test(command)
+        || (typeof cwd === 'string' && /(?:^|\/)\.(git|ssh)(?:\/|$)/.test(cwd)))
+      && command.replace(/>(?:&[012]|[ \t]*\/dev\/null)(?:$|[ \t\n;|&])/g, '').includes('>'))
+    || /\b(psql|mysql|mariadb|sqlite3)\b/.test(command)
+    || (/\brm\b/.test(command) && /-[a-zA-Z]*[rR]/.test(command))
+    || (/\bfind\b/.test(command) && (/-delete\b/.test(command) || (/-(exec|ok)/.test(command) && /\brm\b/.test(command))))
+    || (/\brsync\b/.test(command) && command.includes('--del'))
+    || /\brimraf\b/.test(command)
+    || (/\bdd\b/.test(command) && /\bof=/.test(command))
+    || /\b(mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup)\b/.test(command)
+    || (/\b(tee|cp)\b|>/.test(command) && nearDevice(command, cwd))
+    || (/\bwsl(\.exe)?\b/.test(command) && /--unregister\b/.test(command))
+    || (/\b(terraform|tofu)\b/.test(command) && /destroy/.test(command))
+    || (/\bhcloud\b/.test(command) && /\b(delete|rebuild|disable-protection)\b/.test(command))
+    || (/\bgh\b/.test(command) && repoThenDelete(command))
+    || (/\bgh\b/.test(command) && /\bapi\b/.test(command) && /delete/i.test(command))
+    || (/\bdocker\b/.test(command) && volumesToo(command))
+    || (/\bsupabase\b/.test(command) && /\b(reset|delete|push|down|query|unset|rm)\b/.test(command))
+    || (/\bgh\b/.test(command) && /\b(issue|gist|release)\b/.test(command) && /\bdelete\b/.test(command))
+    || (/\bgh\b/.test(command) && /visibility|\bprivate=/i.test(command))
+    || (/\bgh\b/.test(command) && /\.env\b|\.netrc|\.pgpass|\.git-credentials|credentials\.json|\.npmrc|\.pypirc|\.ssh\/|\.aws\/|\/shadow\b/.test(command))
+    || (/\bcurl\b/.test(command) && /DELETE/i.test(command) && /\bgithub\b/i.test(command))
+    || /\bdropdb\b/.test(command)
+    || /\b(lvremove|vgremove|pvremove|lvreduce|lvresize)\b/.test(command)
+    || /\b(btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil)\b/.test(command)
+    || (/\b(scrub|wipe)\b/.test(command) && nearDevice(command, cwd))
+    || /\b(diskpart|vssadmin|wbadmin|format\.com)\b/i.test(command)
+    || (/\bwmic\b/i.test(command) && /delete/i.test(command))
+    || (/\b(powershell|pwsh|cmd\.exe)\b/i.test(command) && /disk|format|partition|delete|vhd|\b(rm|ri|rd|rmdir|del|erase|remove-item)\b/i.test(command))
+    || (/\b(zpool|zfs|qm|pct)\b/.test(command) && /\bdestroy\b/.test(command))
+    || (/\b(mv|chmod|chown|chgrp)\b/.test(command) && wholeFolder(command, cwd))
+    || (/\bfind\b/.test(command) && /\bxargs\b/.test(command) && /\brm\b/.test(command))
+    || (/\b(python[\d.]*|node|nodejs|bun)\b/.test(command) && /\b(rmtree|rm(?:dir)?(?:Sync)?)\(/.test(command));
+}
+
+// Whether a word may name the home folder or a system folder, or all that is in it:
+// written as a path that ends there, or as * or . where the command starts in one.
+function wholeFolder(command, cwd) {
+  return /(?:~|\$\{?HOME\}?|(?:^|[^\w.~$}-])\/(?:(?:home|Users)(?:\/[^\s\/'";&|)]+)?|[A-Za-z]+\d*)?)["']?\/?["']?(?:[.*]\/?)?["']?(?:[\s;&|)]|$)/.test(command)
+    || (typeof cwd === 'string' && /^\/(?:(?:home|Users)\/[^/]+|[A-Za-z]*\d*)\/?$/.test(cwd) && /\s["']?\.?\/?[.*]\/?["']?(?:[\s;&|)]|$)/.test(command));
+}
+
+// Whether a write may land in /dev on something other than the names every script
+// uses there.
+function nearDevice(command, cwd) {
+  return (typeof cwd === 'string' && /^\/dev(?:\/|$)/.test(cwd))
+    || /(?:^|[^\w.~-])\/dev(?:\/|[\s;&|)]|$)/.test(
+      command.replace(/\/dev\/(?:null|zero|full|u?random|tty|std(?:in|out|err)|fd|shm|pts|ptmx|tcp|udp)\b/g, ''));
+}
+
+function volumesToo(command) {
+  return (/\bvolume\b/.test(command) && /\b(rm|remove|prune)\b/.test(command))
+    || (/\bcompose\b/.test(command) && /\b(down|rm)\b/.test(command) && /\s-[a-z]*v|--volumes\b/.test(command))
+    || (/\bsystem\b/.test(command) && /--volumes\b/.test(command));
+}
+
+/**
+ * The word `repo` and, somewhere after it, the word `delete`. Looked for in two
+ * steps: one pattern for both walks the rest of the command again for every `repo`
+ * in it, which took seconds on a long command, switched on or not.
+ */
+function repoThenDelete(command) {
+  const repo = /\brepo\b/.exec(command);
+  return repo !== null && /\bdelete\b/.test(command.slice(repo.index + repo[0].length));
+}
+
+// Adjacent quoted and unquoted pieces make one shell word. This is only a
+// reachability check: the parser always receives the original command.
+function joined(command) {
+  return command.replace(/\\\n|[\\'"]/g, '');
+}
+
+// The line breaks in printf 'cd x\nmake\n' | sh, as the space between two words they are.
+function broken(command) {
+  return command.replace(/\\[nt]/g, ' ');
+}
+
+function shaped(command, cwd) {
+  return shapes(command, cwd)
+    || (/[\\'"]/.test(command) && shapes(joined(command), cwd))
+    || (/\\[nt]/.test(command) && shapes(broken(command), cwd));
+}
+
+function uncovered(command) {
+  return UNCOVERED.test(command) || UNCOVERED.test(joined(command)) || UNCOVERED.test(broken(command));
+}
+
+function homeOf(env) {
+  return env.HOME || os.homedir();
+}
+
+function overlayDir(env) {
+  return env.HOV_STACK_OVERLAY || path.join(env.XDG_CONFIG_HOME || path.join(homeOf(env), '.config'), 'hov-stack');
+}
+
+/**
+ * The value the overlay's env file gives the switch: its last assignment wins. The
+ * file is shell that a tool shell sources, so a quoted value and a trailing comment
+ * are read the way the shell reads them.
+ */
+function overlaySwitch(env) {
+  let text;
+  try {
+    text = fs.readFileSync(path.join(overlayDir(env), 'env'), 'utf8');
+  } catch {
+    return '';
+  }
+  let value = '';
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^\s*(?:export\s+)?HOV_GUARD_COMMANDS=(.*)$/.exec(lines[i]);
+    if (!m) continue;
+    const rest = m[1].trim();
+    const quote = rest.charAt(0);
+    if (quote === '"' || quote === "'") {
+      const end = rest.indexOf(quote, 1);
+      value = end > 0 ? rest.slice(1, end) : '';
+    } else {
+      value = rest.split(/[\s#;]/)[0];
+    }
+  }
+  return value;
+}
+
+function switchedOn(env = process.env) {
+  const own = env[SWITCH];
+  return (typeof own === 'string' && own !== '' ? own : overlaySwitch(env)) === 'on';
+}
+
+function decideProgram(env = process.env) {
+  return env.HOV_GUARD_DECIDE || path.join(homeOf(env), '.local', 'lib', 'hov-guard', 'decide');
+}
+
+/**
+ * Ask the checker about one command. Returns its answer, or `{ failed: <why> }` when
+ * it could not be asked or did not answer.
+ */
+function ask(command, cwd, noStandIn, env = process.env) {
+  const program = decideProgram(env);
+  const res = spawnSync(program, ['--decide'], {
+    input: `${JSON.stringify({ command, cwd: typeof cwd === 'string' ? cwd : '', noStandIn })}\n`,
+    encoding: 'utf8',
+    timeout: DECIDE_TIMEOUT_MS,
+    killSignal: 'SIGKILL',
+    maxBuffer: 4 * 1024 * 1024,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  if (res.error) {
+    const missing = res.error.code === 'ENOENT';
+    return { failed: missing ? `its checker is not installed at ${program}` : `its checker did not answer (${res.error.code || res.error.message})` };
+  }
+  if (res.status !== 0) return { failed: `its checker stopped with status ${res.status === null ? res.signal : res.status}` };
+  try {
+    const answer = JSON.parse(res.stdout);
+    if (answer && (answer.decision === 'allow' || answer.decision === 'deny')) return answer;
+  } catch {
+    // fall through
+  }
+  return { failed: 'its checker gave an answer that could not be read' };
+}
+
+// Ways a command can stop finding the stand-in under the name rm: changing PATH, or
+// giving the name another meaning. Any mention counts.
+const MOVES_RM = /\bPATH\b|\b(hash|alias|enable)\b|\brm\s*\(|\bfunction\s+rm\b/;
+
+/**
+ * Whether the stand-in will check an `rm` this command runs. Its folder is not on this
+ * process's PATH: each tool shell adds it, from the env file. So load that file the
+ * way the tool shell will and look at the PATH it leaves. Claude Code then puts a
+ * wrapper of its own in front, which runs the first rm behind the last PATH entry that
+ * holds the wrapper: with one already in there, the stand-in would be passed over.
+ *
+ * This starts a shell, so it is asked only when the answer decides a refusal.
+ */
+function standInComing(command, env = process.env) {
+  const file = env.CLAUDE_ENV_FILE;
+  const dir = (env.HOV_GUARD_RM_DIR || path.join(homeOf(env), '.local', 'lib', 'hov-guard', 'bin')).replace(/\/$/, '');
+  if (env.HOV_GUARD_RM !== 'on' || !file || !path.isAbsolute(dir) || MOVES_RM.test(joined(command))) return false;
+  try {
+    const program = path.join(dir, 'rm');
+    fs.accessSync(program, fs.constants.X_OK);
+    if (!fs.statSync(program).isFile()) return false;
+  } catch {
+    return false;
+  }
+  // The env file moves a tool shell into a memory scope of its own. Not this one. The
+  // switch is set in the shell, which inherits the rest: the compiled hook handed over
+  // an empty environment when this call built one (#1594).
+  const script = 'export HOV_STACK_TOOL_RESCOPE=off; . "$1" >/dev/null 2>&1; printf %s "$PATH"';
+  const res = spawnSync('bash', ['--noprofile', '--norc', '-c', script, 'hov-guard', file], {
+    encoding: 'utf8',
+    timeout: 2000,
+    killSignal: 'SIGKILL',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (res.error || res.status !== 0) return false;
+  const entries = res.stdout.split(':');
+  return entries[0] === dir && !entries.some((entry) => entry.includes('/rm-guard/'));
+}
+
+function unanswered(command, why) {
+  const repair = 'Repair it with `scripts/install-hov-guard-rm.sh` from the hov-stack checkout, or tell the person you work for.';
+  if (!uncovered(command) && standInComing(command)) {
+    process.stderr.write(`[hov-guard] the command was not checked before it ran: ${why}. ${repair}\n`);
+    return null;
+  }
+  return [
+    `hov-guard could not check this command before it ran, because ${why}. Nothing was run.`,
+    'hov-guard cannot confirm another check will cover this command, so it is refused rather than let through unchecked.',
+    repair,
+  ].join('\n');
+}
+
+function run(rawInput, ctx) {
+  try {
+    const input = ctx ? ctx.input : JSON.parse(rawInput);
+    if (!input || (input.tool_name !== 'Bash' && input.tool_name !== 'Monitor')) return rawInput;
+    const command = input.tool_input && input.tool_input.command;
+    if (typeof command !== 'string' || !shaped(command, input.cwd) || !switchedOn()) return rawInput;
+
+    setDenyContext({
+      guard: 'hov-guard',
+      cwd: input.cwd,
+      sessionId: input.session_id,
+      agentId: input.agent_id,
+      tool: input.tool_name,
+      // The logger retains a command excerpt. SQL and redirected values can be private.
+    });
+
+    let answer = ask(command, input.cwd, true);
+    if (answer.rule === 'unchecked' && standInComing(command)) answer = ask(command, input.cwd, false);
+    if (answer.failed) {
+      const refusal = unanswered(command, answer.failed);
+      return refusal === null ? rawInput : deny(refusal);
+    }
+    if (answer.decision !== 'deny') return rawInput;
+    return deny(typeof answer.message === 'string' && answer.message !== ''
+      ? answer.message
+      : 'hov-guard refused this command before it ran.');
+  } catch (err) {
+    process.stderr.write(`[hov-guard] the command was not checked before it ran: ${(err && err.message) || err}\n`);
+  }
+  return rawInput;
+}
+
+if (require.main === module) {
+  let data = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    if (data.length < 1024 * 1024) data += chunk;
+  });
+  process.stdin.on('end', () => {
+    writeHookOutput(run(data), data);
+    process.exit(0);
+  });
+}
+
+module.exports = { run, shaped, switchedOn, decideProgram, UNCOVERED };

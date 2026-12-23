@@ -548,7 +548,7 @@ report() {
     age=$(($(date -u +%s) - $(date -u -d "$(jq -r .verifiedAt "$RECORD" 2>/dev/null)" +%s 2>/dev/null || echo 0)))
     days=$((age / 86400))
     [ "$days" -ge 7 ] &&
-      echo "WARN codex verified-version record is $days days old (better-ccflare treats >30 days as stale)"
+      echo "WARN codex verified-version record is $days days old (HoV Router treats >30 days as stale)"
   fi
   return 0
 }

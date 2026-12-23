@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# compute-pool: one read-only view of every compute venue the fleet can spend on
+# (venues, credit and expiry, what is billing, live GPU prices), plus owner/expiry
+# labels and a sweep of labelled machines past their own expiry. Renting stays in
+# each venue's own tool (`vastai`, the host's Nebius helper).
+#
+# Deploy mechanism: versioned at bin/compute-pool and symlinked to
+# ~/.local/bin/compute-pool by ./setup (lib/manifest.sh's DATA_CLIS).
+# The venue file is the host's: see compute_pool.py's docstring.
+set -euo pipefail
+# Venue tools (vastai, bws behind it) live in ~/.local/bin; a non-login caller
+# (a systemd user timer, the Windows hop) arrives without it on PATH.
+if [ -n "${HOME:-}" ] && [ -d "$HOME/.local/bin" ]; then
+  case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) PATH="$HOME/.local/bin:$PATH" ;;
+  esac
+  export PATH
+fi
+exec python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/compute_pool.py" "$@"

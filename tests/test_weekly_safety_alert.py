@@ -83,7 +83,7 @@ exit 0
         self.assertFalse(self.toasts.exists())
 
     def test_routine_and_already_owned_findings_do_not_page(self):
-        _, args = self.run_report("WARN routine drift\npro-lane-flagged:3\n"
+        _, args = self.run_report("WARN routine drift\n"
                                   "stash-flagged:9\npapercuts-flagged:99\nseam-flagged:0\n")
         self.assertEqual(args, [])
         self.assertTrue(self.toasts.exists())

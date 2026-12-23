@@ -94,8 +94,7 @@ SQL = {"sql"}
 HEREDOC = re.compile(r"""(?<!<)<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([A-Za-z_][A-Za-z0-9_]*))""")
 SKIP_PATH = re.compile(r"(^|/)(vendor|node_modules|dist|build|third_party|\.venv|venv|__generated__|generated)(/|$)"
                        r"|\.min\.|\.lock$|_pb2\.py$|\.d\.ts$")
-TRAIL_C = re.compile(r"""^[^'"`]*?[^'"`\s][^'"`]*?\s(//\s?\S.*)$""")
-TRAIL_H = re.compile(r"""^[^'"]*?[^'"\s][^'"]*?\s(#\s?\S.*)$""")
+HUNK_HDR = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def ext_of(path):
@@ -129,15 +128,46 @@ def is_full_comment(line, lang, in_block):
     return False
 
 
+def _trailing_comment_scan(line, quotes, marker):
+    """Single-pass linear scan for a trailing comment marker after quote-free code and whitespace."""
+    if marker not in line:
+        return None
+    end = len(line)
+    if end and line[end - 1] == "\n":
+        end -= 1
+    last_nl = line.rfind("\n", 0, end)
+    mlen = len(marker)
+    m0 = marker[0]
+    seen_code = False
+    prev_space = False
+    for i in range(end):
+        ch = line[i]
+        if seen_code and prev_space and ch == m0 and line.startswith(marker, i):
+            j = i + mlen
+            if j < end:
+                if not line[j].isspace():
+                    if last_nl < j:
+                        return line[i:end]
+                elif j + 1 < end and not line[j + 1].isspace():
+                    if last_nl < j + 1:
+                        return line[i:end]
+        if ch in quotes:
+            return None
+        if ch.isspace():
+            prev_space = True
+        else:
+            seen_code = True
+            prev_space = False
+    return None
+
+
 def trailing_comment(line, lang):
     if lang == "c":
-        m = TRAIL_C.match(line)
-        if m and "://" not in m.group(1)[:6]:
-            return m.group(1)
+        m = _trailing_comment_scan(line, "'\"`", "//")
+        if m and "://" not in m[:6]:
+            return m
     elif lang == "hash":
-        m = TRAIL_H.match(line)
-        if m:
-            return m.group(1)
+        return _trailing_comment_scan(line, "'\"", "#")
     return None
 
 
@@ -212,32 +242,67 @@ def parse_diff(diff):
     files = defaultdict(list)
     path = None
     newno = 0
+    old_rem = 0
+    new_rem = 0
     run = []
     shell = False
     ends = []
     script = None
     for raw in diff.split("\n"):  # git counts lines by newline; splitlines would also break at a form feed
         raw = raw.removesuffix("\r")
-        if raw.startswith("diff --git"):
+        in_hunk = old_rem > 0 or new_rem > 0
+        if not in_hunk and raw.startswith("diff --git"):
             if path and run:
                 files[path].append(run)
             run = []
             path = None
+            old_rem = new_rem = 0
             continue
-        if raw.startswith("+++ "):
+        if not in_hunk and raw.startswith("+++ "):
+            if path and run:
+                files[path].append(run)
+            run = []
             path = diff_path(raw[4:])
             shell = bool(path) and ext_of(path) in SHELL
             continue
-        if raw.startswith("@@"):
+        if not in_hunk and raw.startswith("@@"):
             if path and run:
                 files[path].append(run)
             run = []
             ends = []
             script = None
-            m = re.search(r"\+(\d+)", raw)
-            newno = int(m.group(1)) if m else 0
+            m = HUNK_HDR.match(raw)
+            if m:
+                old_rem = int(m.group(2)) if m.group(2) is not None else 1
+                newno = int(m.group(3))
+                new_rem = int(m.group(4)) if m.group(4) is not None else 1
+            else:
+                m2 = re.search(r"\+(\d+)", raw)
+                newno = int(m2.group(1)) if m2 else 0
+                old_rem = new_rem = 0
             continue
-        if path is None or raw.startswith("-") or raw.startswith("\\"):
+        if raw.startswith("\\"):
+            continue
+        if raw.startswith("-"):
+            if old_rem > 0:
+                old_rem -= 1
+            continue
+        if raw.startswith("+"):
+            if new_rem > 0:
+                new_rem -= 1
+        elif raw.startswith(" "):
+            if old_rem > 0:
+                old_rem -= 1
+            if new_rem > 0:
+                new_rem -= 1
+        elif in_hunk and raw == "":
+            if old_rem > 0:
+                old_rem -= 1
+            if new_rem > 0:
+                new_rem -= 1
+        elif not in_hunk:
+            continue
+        if path is None:
             continue
         text = raw[1:]
         in_body = False

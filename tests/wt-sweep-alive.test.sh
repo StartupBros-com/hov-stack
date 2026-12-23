@@ -101,9 +101,11 @@ fi
 mkdir -p "$TMP/sweep/repo/.git" "$TMP/sweep/worktree" "$TMP/bin" "$TMP/home"
 cat > "$TMP/bin/git" <<'STUB'
 #!/usr/bin/env bash
+if [ "${1-}" = --no-optional-locks ] && [ "${2-}" = -c ] && [ "${3-}" = core.fsmonitor=false ]; then shift 3; fi
 r=$2; shift 2
 case "$*" in
-  'rev-parse --git-dir') echo "$FAKE_SWEEP_ROOT/repo/.git" ;;
+  'ls-files -v --stage -z') : ;;  # fixture has no tracked files
+  'rev-parse --git-dir'|'rev-parse --absolute-git-dir') echo "$FAKE_SWEEP_ROOT/repo/.git" ;;
   'rev-parse --git-common-dir') echo "$FAKE_SWEEP_ROOT/repo/.git" ;;
   'worktree list --porcelain') printf 'worktree %s/repo\n\nworktree %s/worktree\n' "$FAKE_SWEEP_ROOT" "$FAKE_SWEEP_ROOT" ;;
   'worktree prune'|'for-each-ref '*) : ;;
@@ -112,10 +114,10 @@ case "$*" in
   'symbolic-ref --short HEAD') echo fixture-branch ;;
   remote) echo origin ;;
   'rev-parse --verify -q origin/main'|'rev-parse -q --verify HEAD') echo fixture-head ;;
-  'status --porcelain') : ;;
+  'status --porcelain --untracked-files=normal') : ;;
   'rev-list --count '*) echo 0 ;;
   'log -1 --format=%ct') echo 1000000000 ;;
-  'worktree remove --force '*) rm -rf -- "$r/../worktree" ;;
+  "worktree remove $FAKE_SWEEP_ROOT/worktree") rmdir -- "$r/../worktree" ;;
   *) echo "unexpected git fixture: $*" >&2; exit 91 ;;
 esac
 STUB
@@ -124,23 +126,13 @@ cat > "$TMP/route.py" <<'STUB'
 print('{"schema":"repo-route-scan.v1","verified":true,"routes":[]}')
 STUB
 chmod +x "$TMP/bin/git" "$TMP/route.py"
-# State writes, including fixture records, use the shared writer.
-# shellcheck source=../scripts/lib/pr-owner-state.sh
-source "$LIB/pr-owner-state.sh"
-owner_dir="$TMP/home/.claude/.loop-state/pr-owner/fixture--repo--42"
-pr_owner_write "$owner_dir" "$(jq -nc --arg tree "$TMP/sweep/worktree" '{state:"owned",worktree:$tree}')"
 sweep_fixture() {
   HOME="$TMP/home" PATH="$TMP/bin:$PATH" FAKE_SWEEP_ROOT="$TMP/sweep" ROOT="$TMP/sweep" \
     REPO_ROUTE_RESOLVER="$TMP/route.py" WT_SWEEP_ALLOW_TMP=1 ACTIVE_MIN=0 DRY_RUN=0 bash "$SCRIPT"
 }
 out=$(sweep_fixture 2>&1)
-if [ -d "$TMP/sweep/worktree" ] && [[ "$out" == *'skip (PR owner)'* ]]; then
-  echo '  ok: idle owned worktree survives sweep'; pass=$((pass+1))
-else echo "  FAIL: owned worktree swept: $out"; fail=$((fail+1)); fi
-pr_owner_write "$owner_dir" "$(jq -nc --arg tree "$TMP/sweep/worktree" '{state:"merged",worktree:$tree}')"
-out=$(sweep_fixture 2>&1)
 if [ ! -d "$TMP/sweep/worktree" ] && [[ "$out" == *'removed:1'* ]]; then
-  echo '  ok: same worktree swept after merged'; pass=$((pass+1))
+  echo '  ok: an idle merged worktree is swept'; pass=$((pass+1))
 else echo "  FAIL: merged worktree retained: $out"; fail=$((fail+1)); fi
 
 echo

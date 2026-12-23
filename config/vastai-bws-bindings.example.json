@@ -1,0 +1,10 @@
+{
+  "_comment": "Optional exact-record Bitwarden Secrets Manager binding for bin/vastai. With it the wrapper reads VAST_API_KEY with one `bws secret get <id>` and accepts the value only when the record's id, key and project match; without it, or when that get fails for any reason but bws's rate limit, the wrapper lists the bws project as before. The get is lighter on bws's rate limit and reads one value instead of every value in the project. Replace these placeholder UUIDs in your private overlay; find the id without listing values (docs/solutions/best-practices/find-one-bws-record-id-with-the-sdk-identifier-list-not-bws-secret-list.md).",
+  "project_id": "00000000-0000-4000-8000-000000000000",
+  "records": {
+    "VAST_API_KEY": {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "key": "VAST_API_KEY"
+    }
+  }
+}

@@ -20,6 +20,7 @@ import os
 import random
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1449,6 +1450,367 @@ class RecoveryRunTests(RecoveryCase):
         self.assertEqual(code, 0, err.getvalue())
         hit, = json.loads(out.getvalue())["hits"]
         self.assertEqual((hit["session"], hit["agent"], hit["stream"]), (U1, "claude", U1 + ".jsonl"))
+
+
+class Ext:
+    def __init__(self, kind, data):
+        self.kind, self.data = kind, data
+
+
+def pack(value):
+    """MessagePack, as cass stores a message's record (only the forms these tests need)."""
+    if value is None:
+        return b"\xc0"
+    if isinstance(value, bool):
+        return b"\xc3" if value else b"\xc2"
+    if isinstance(value, int):
+        return bytes([value]) if 0 <= value < 128 else b"\xd3" + struct.pack(">q", value)
+    if isinstance(value, float):
+        return b"\xcb" + struct.pack(">d", value)
+    if isinstance(value, str):
+        raw = value.encode()
+        return (bytes([0xA0 | len(raw)]) if len(raw) < 32 else b"\xdb" + struct.pack(">I", len(raw))) + raw
+    if isinstance(value, bytes):
+        return b"\xc6" + struct.pack(">I", len(value)) + value
+    if isinstance(value, Ext):
+        return b"\xc9" + struct.pack(">Ib", len(value.data), value.kind) + value.data
+    if isinstance(value, list):
+        return b"\xdd" + struct.pack(">I", len(value)) + b"".join(pack(item) for item in value)
+    if isinstance(value, dict):
+        return b"\xdf" + struct.pack(">I", len(value)) + b"".join(pack(k) + pack(v) for k, v in value.items())
+    raise TypeError(type(value))
+
+
+def turn(session, who, words, ts="2026-01-10T08:00:00.000Z", **more):
+    """One Claude Code transcript record, as cass keeps it beside the message it made of it."""
+    return {"type": who, "timestamp": ts, "cwd": "/work/alpha", "sessionId": session,
+            "message": {"role": who, "content": words}, **more}
+
+
+def line(record):
+    return (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+class CassDb:
+    """cass's database: the tables and columns the lane reads, filled the way cass fills them."""
+
+    def __init__(self, path):
+        self.path = path
+        self.agents, self.workspaces = {}, {}
+        os.makedirs(os.path.dirname(path))
+        con = sqlite3.connect(path)
+        con.executescript(
+            "CREATE TABLE agents(id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT);"
+            "CREATE TABLE workspaces(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE);"
+            "CREATE TABLE conversations(id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL, workspace_id INTEGER,"
+            " source_id TEXT NOT NULL DEFAULT 'local', external_id TEXT, title TEXT, source_path TEXT NOT NULL);"
+            "CREATE TABLE messages(id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, idx INTEGER NOT NULL,"
+            " role TEXT NOT NULL, created_at INTEGER, content TEXT NOT NULL, extra_bin BLOB,"
+            " UNIQUE(conversation_id, idx));")
+        con.close()
+
+    def add(self, slug, path, messages, workspace="/work/alpha", external=None):
+        """One conversation; `messages` are (role, text, record or None[, ms]). Returns its id."""
+        con = sqlite3.connect(self.path)
+        try:
+            agent = con.execute("INSERT OR IGNORE INTO agents(slug, name) VALUES (?, ?)", (slug, slug)) and \
+                con.execute("SELECT id FROM agents WHERE slug=?", (slug,)).fetchone()[0]
+            place = None
+            if workspace:
+                con.execute("INSERT OR IGNORE INTO workspaces(path) VALUES (?)", (workspace,))
+                place = con.execute("SELECT id FROM workspaces WHERE path=?", (workspace,)).fetchone()[0]
+            cid = con.execute("INSERT INTO conversations(agent_id, workspace_id, external_id, source_path) "
+                              "VALUES (?, ?, ?, ?)", (agent, place, external, path)).lastrowid
+            for idx, (role, words, record, *ms) in enumerate(messages):
+                con.execute("INSERT INTO messages(conversation_id, idx, role, created_at, content, extra_bin) "
+                            "VALUES (?, ?, ?, ?, ?, ?)", (cid, idx, role, ms[0] if ms else 1_768_032_000_000 + idx,
+                                                          words, None if record is None else pack(record)))
+            con.commit()
+            return cid
+        finally:
+            con.close()
+
+
+class CassDbCase(Case):
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.tmp, "home")
+        self.cass = CassDb(os.path.join(self.tmp, "cass", "agent_search.db"))
+
+    def importer_for(self, **options):
+        return I.CassDbImporter(A, options.pop("store", self.store), self.roots, self.cass.path, home=self.home,
+                                **options)
+
+    def cass_import(self, plan=False, names=None, **options):
+        err = io.StringIO()
+        importer = self.importer_for(**options)
+        with contextlib.redirect_stderr(err):
+            report = importer.plan(names) if plan else importer.run(names)
+        self.stderr = err.getvalue()
+        return report
+
+    def cass_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        roots = ["--root", f"claude={self.claude}:1", "--root", f"codex={self.codex}:0"]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = I.main(["--store", self.store, *roots, "cassdb", "--db", self.cass.path, "--home", self.home,
+                           "--capture-every", "0", "--min-free-bytes", "0", *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def cass_ledger(self, outcome=None):
+        path = os.path.join(self.store, "imports", "cass-db.jsonl")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as fh:
+            rows = [json.loads(row) for row in fh if row.strip()]
+        return [row for row in rows if (row["outcome"] == outcome if outcome else row["outcome"] != "begun")]
+
+    def search(self, *words, agent=None):
+        index = os.path.join(self.tmp, "index")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = S.main(["--store", self.store, "--index", index, "--backend", str(BACKEND), "index", "--json"])
+        self.assertEqual(code, 0, err.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = S.main(["--store", self.store, "--index", index, "--backend", str(BACKEND), "search", "--json",
+                           *(["--agent", agent] if agent else []), *words])
+        self.assertEqual(code, 0, err.getvalue())
+        return json.loads(out.getvalue())["hits"]
+
+    def show(self, ref):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = S.main(["--store", self.store, "--index", os.path.join(self.tmp, "index"), "--backend",
+                           str(BACKEND), "show", ref])
+        self.assertEqual(code, 0, err.getvalue())
+        return out.getvalue()
+
+
+class CassDbStoreTests(CassDbCase):
+    def test_a_gone_conversation_is_rebuilt_from_its_records_under_the_key_its_file_had(self):
+        first = turn(U1, "user", "where did the quillfeather notes go")
+        second = turn(U1, "assistant", [{"type": "text", "text": "in the ops folder"}])
+        split = {"tool_use_id": "toolu_1", "source": "tool_result", "is_error": False}
+        self.cass.add("claude_code", self.source("proj-a/" + U1 + ".jsonl"), [
+            ("user", "where did the quillfeather notes go", first),
+            ("assistant", "in the ops folder", second),
+            ("assistant", "in the ops folder", second),          # cass made two messages of one line
+            ("tool", "ls: ops/notes.md", split, 1_768_032_000_500),
+            ("system", "context was compacted", None, 1_768_032_001_000)])
+        report = self.cass_import()
+        self.assertEqual((report["conversations"], report["stored"], report["placed_native"],
+                          report["repeated_records"]), (1, 1, 1, 1), self.stderr)
+        tool = {"type": "user", "timestamp": "2026-01-10T08:00:00.500Z", "cwd": "/work/alpha",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1",
+                                                         "content": "ls: ops/notes.md", "is_error": False}]}}
+        system = {"type": "user", "timestamp": "2026-01-10T08:00:01.000Z", "cwd": "/work/alpha",
+                  "message": {"role": "user", "content": [{"type": "text", "text": "context was compacted"}]}}
+        self.assertEqual(self.stored(U1 + ".jsonl", agent="claude-cassdb"),
+                         line(first) + line(second) + line(tool) + line(system))
+        self.assertEqual(self.rows("sources"), [])
+        row, = self.cass_ledger()
+        self.assertEqual({k: row[k] for k in ("conversation", "agent", "key", "method", "outcome", "version")},
+                         {"conversation": "1", "agent": "claude-cassdb", "key": U1 + ".jsonl", "method": "native",
+                          "outcome": "stored", "version": 1})
+
+    def test_the_rebuild_is_the_same_bytes_every_time_and_values_json_cannot_hold_become_counted_text(self):
+        odd = turn(U1, "user", "binary fields", blob=b"plain words", raw=b"\xff\xfe\x00", tag=Ext(7, b"abc"))
+        self.cass.add("claude_code", self.source("proj-a/" + U1 + ".jsonl"), [("user", "binary fields", odd)])
+        self.cass.add("codex", os.path.join(self.codex, "2026/01/10/rollout-2026-01-10T08-00-00-" + U2 + ".jsonl"),
+                      [("user", "codex question", None), ("assistant", "codex answer", None),
+                       ("tool", "codex tool output", None)])
+        first = self.cass_import()
+        again = self.cass_import(store=os.path.join(self.tmp, "second-store"))
+        self.assertEqual((first["stored"], first["binary_values"], again["stored"]), (2, 3, 2))
+        stored = self.stored(U1 + ".jsonl", agent="claude-cassdb")
+        record = json.loads(stored)
+        self.assertEqual((record["blob"], record["raw"], record["tag"]),
+                         ("plain words", "[binary: 3 bytes]", "[extension type 7: 3 bytes]"))
+        files = self.store_files()
+        second = self.store
+        self.store = os.path.join(self.tmp, "second-store")
+        self.assertEqual(self.store_files(), files)
+        self.store = second
+        codex = [json.loads(raw) for raw in self.stored("2026/01/10/rollout-2026-01-10T08-00-00-" + U2 + ".jsonl",
+                                                        agent="codex-cassdb").splitlines()]
+        self.assertEqual([(role, kind, words) for record in codex for role, kind, words in S.codex_docs(record)],
+                         [("user", "user_prompt", "codex question"), ("assistant", "assistant_text", "codex answer"),
+                          ("tool", "tool_output", "codex tool output")])
+
+    def test_copies_of_one_key_run_shortest_first_so_a_longer_one_extends_and_a_different_one_is_a_version(self):
+        said_ = [("user" if n % 2 == 0 else "assistant", f"step {n}",
+                  turn(U2, "user" if n % 2 == 0 else "assistant", f"step {n}")) for n in range(4)]
+        other = turn(U2, "assistant", "a different second step")
+        unplaced = "remote-box:conversation"          # no root, no made-up path: the records name the session
+        self.cass.add("claude_code", unplaced, said_)                                       # the longest first
+        self.cass.add("claude_code", unplaced, said_[:2])
+        self.cass.add("claude_code", unplaced, [said_[0], ("assistant", "a different second step", other)])
+        report = self.cass_import()
+        self.assertEqual({k: report.get(k, 0) for k in ("placed_record", "stored", "extended", "new_version")},
+                         {"placed_record": 3, "stored": 1, "extended": 1, "new_version": 1}, self.stderr)
+        self.assertEqual(self.stored(U2 + ".jsonl", agent="claude-cassdb"),
+                         b"".join(line(record) for _role, _words, record in said_))
+        self.assertEqual(self.stored(U2 + ".jsonl", 2, agent="claude-cassdb"), line(said_[0][2]) + line(other))
+        self.assertEqual([(row["conversation"], row["outcome"]) for row in self.cass_ledger()],
+                         [("2", "stored"), ("3", "new_version"), ("1", "extended")])
+
+
+class CassDbHeldTests(CassDbCase):
+    def test_a_key_another_label_holds_keeps_its_store_bytes_and_state_rows(self):
+        self.put("proj-a/" + U1 + ".jsonl", said("captured before it went"))
+        self.capture()
+        os.remove(self.source("proj-a/" + U1 + ".jsonl"))
+        other = os.path.join(self.tmp, "home", "elsewhere")
+        os.makedirs(os.path.join(other, "proj-b"))
+        with open(os.path.join(other, "proj-b", U2 + ".jsonl"), "wb") as fh:
+            fh.write(said("held under another claude label"))
+        self.capture(roots=[A.Root("claude-elsewhere", other, 1)])
+        os.remove(os.path.join(other, "proj-b", U2 + ".jsonl"))
+        files, rows = self.store_files(), self.rows()
+        for key in (U1, U2):
+            self.cass.add("claude_code", self.source("proj-a/" + key + ".jsonl"),
+                          [("user", "a longer copy of " + key, turn(key, "user", "a longer copy of " + key))])
+        self.assertEqual(self.cass_import(plan=True)["key_in_archive"], 2)
+        report = self.cass_import()
+        self.assertEqual((report["key_in_archive"], report.get("stored", 0)), (2, 0))
+        self.assertEqual((self.store_files(), self.rows(), self.cass_ledger()), (files, rows, []))
+
+    def test_a_key_a_capture_stores_after_the_listing_is_left_to_it(self):
+        self.cass.add("claude_code", self.source("proj-a/" + U1 + ".jsonl"),
+                      [("user", "from cass", turn(U1, "user", "from cass"))])
+        importer = self.importer_for()
+        prepare = importer.prepare
+
+        def capture_first(name):
+            self.put("proj-a/" + U1 + ".jsonl", said("written and captured meanwhile"))
+            self.capture()
+            return prepare(name)
+        importer.prepare = capture_first
+        with contextlib.redirect_stderr(io.StringIO()):
+            report = importer.run()
+        self.assertEqual((report["key_in_archive_left_for_later"], report.get("stored", 0)), (1, 0))
+        self.assertEqual(self.stored(U1 + ".jsonl"), said("written and captured meanwhile"))
+        self.assertFalse(os.path.exists(self.store_path(U1 + ".jsonl", agent="claude-cassdb")))
+        self.assertEqual(self.cass_ledger("begun"), [])
+
+    def test_a_conversation_whose_file_is_still_there_is_left_for_capture(self):
+        self.put("proj-a/" + U1 + ".jsonl", said("still on disk"))
+        self.cass.add("claude_code", self.source("proj-a/" + U1 + ".jsonl"),
+                      [("user", "still on disk", turn(U1, "user", "still on disk"))])
+        report = self.cass_import()
+        self.assertEqual((report["live_file_left_for_capture"], report.get("stored", 0)), (1, 0))
+        self.assertEqual(self.store_files(), {})
+
+    def test_a_conversation_that_repeats_one_the_archive_has_is_a_duplicate_and_stores_nothing(self):
+        self.put("proj-a/" + U1 + ".jsonl", said("alpha one"))
+        self.capture()
+        os.remove(self.source("proj-a/" + U1 + ".jsonl"))
+        words = ["alpha one", "beta two", "gamma three"]
+        held = self.cass.add("claude_code", self.source("proj-a/" + U1 + ".jsonl"),
+                             [("user", w, turn(U1, "user", w)) for w in words])
+        no_session = [("user", "alpha one", {"type": "user", "message": {"role": "user", "content": "alpha one"}})]
+        repeat = self.cass.add("claude_code", "remote-box:one", no_session)
+        fresh = self.cass.add("claude_code", "remote-box:two", [("user", "something else entirely", None)])
+        report = self.cass_import()
+        self.assertEqual({k: report.get(k, 0) for k in ("duplicate", "stored", "placed_made_up")},
+                         {"duplicate": 1, "stored": 1, "placed_made_up": 2}, self.stderr)
+        by_name = {row["conversation"]: row for row in self.cass_ledger()}
+        self.assertEqual((by_name[str(repeat)]["outcome"], by_name[str(repeat)]["repeats"]), ("duplicate", str(held)))
+        self.assertEqual(by_name[str(fresh)]["outcome"], "stored")
+        self.assertEqual(self.cass_import()["settled_before"], 2)
+
+
+class CassDbSearchTests(CassDbCase):
+    def test_a_subagent_conversation_joins_its_parents_session_and_its_hit_opens_with_show(self):
+        self.put("proj-a/" + U1 + ".jsonl", said("the parent conversation"))
+        self.capture()
+        os.remove(self.source("proj-a/" + U1 + ".jsonl"))
+        side = turn(U1, "user", "find the wrenfield cache bug", isSidechain=True, agentId="a7")
+        self.cass.add("claude_code", "remote-box:side", [("user", "find the wrenfield cache bug", side)])
+        self.assertEqual(self.cass_import()["stored"], 1, self.stderr)
+        hit, = self.search("wrenfield")
+        self.assertEqual((hit["session"], hit["agent"], hit["stream"], hit["workspace"]),
+                         (U1, "claude-cassdb", U1 + "/subagents/agent-a7.jsonl", "/work/alpha"))
+        self.assertIn("wrenfield", self.show(hit["ref"]))
+
+    def test_a_rebuilt_codex_pi_or_factory_file_names_casss_workspace_in_a_header_and_claude_gets_none(self):
+        pi = {"type": "message", "id": "m1", "timestamp": "2026-01-10T08:00:00.000Z",
+              "message": {"role": "user", "content": [{"type": "text", "text": "the halyard pi question"}]}}
+        factory = {"type": "message", "id": "m2",
+                   "message": {"role": "user", "content": [{"type": "text", "text": "the halyard factory question"}]}}
+        codex = {"type": "response_item", "timestamp": "2026-01-10T08:00:00.000Z",
+                 "payload": {"type": "message", "role": "user",
+                             "content": [{"type": "input_text", "text": "the halyard codex question"}]}}
+        self.cass.add("pi_agent", "remote-box:pi", [("user", "the halyard pi question", pi)], workspace="/work/pi")
+        self.cass.add("factory", "remote-box:factory", [("user", "the halyard factory question", factory)],
+                      workspace="/work/factory")
+        self.cass.add("codex", "remote-box:codex", [("user", "the halyard codex question", codex)],
+                      workspace="/work/codex")
+        self.cass.add("claude_code", "remote-box:claude", [("user", "the halyard claude question", None)])
+        self.assertEqual(self.cass_import()["stored"], 4, self.stderr)
+        self.assertEqual(sorted((hit["agent"], hit["workspace"]) for hit in self.search("halyard")),
+                         [("claude-cassdb", "/work/alpha"), ("codex-cassdb", "/work/codex"),
+                          ("factory-cassdb", "/work/factory"), ("pi-cassdb", "/work/pi")])
+        firsts = {}
+        for key in self.store_files():
+            label = key.split("/", 1)[0]
+            firsts[label] = json.loads(zstd_decode(os.path.join(self.store, "data", key)).splitlines()[0])
+        self.assertEqual(firsts["pi-cassdb"], {"type": "session", "cwd": "/work/pi",
+                                               "timestamp": "2026-01-10T08:00:00.000Z"})
+        self.assertEqual(firsts["codex-cassdb"]["payload"], {"cwd": "/work/codex"})
+        self.assertEqual(firsts["factory-cassdb"]["type"], "session_start")
+        self.assertEqual(firsts["claude-cassdb"]["type"], "user")
+
+    def test_conversations_with_no_session_get_distinct_sessions_and_an_agent_with_no_parser_is_searched(self):
+        for n in range(2):
+            self.cass.add("cursor", "/home/user/.cursor/state.vscdb", [("user", f"the larkspur rollout {n}", None)],
+                          external=f"composer-{n}", workspace=None)
+            self.cass.add("claude_code", "remote-box:same", [("user", f"the larkspur notes {n}", None)])
+        report = self.cass_import()
+        self.assertEqual((report["stored"], report["no_parser"]), (4, 2), self.stderr)
+        hits = self.search("larkspur", agent="claude")
+        self.assertEqual(len({hit["session"] for hit in hits}), 4)
+        self.assertEqual(sorted(hit["agent"] for hit in hits),
+                         ["claude-cassdb", "claude-cassdb", "claude-cassdb-cursor", "claude-cassdb-cursor"])
+
+
+class CassDbRunTests(CassDbCase):
+    def test_a_plan_writes_nothing_and_a_second_run_settles_nothing_again(self):
+        self.cass.add("claude_code", self.source("proj-a/" + U1 + ".jsonl"), [("user", "one", turn(U1, "user", "one"))])
+        self.cass.add("pi_agent", "remote-box:pi", [("user", "pi question", None), ("tool", "pi output", None)])
+        code, out, err = self.cass_cli("--plan", "--json")
+        self.assertEqual((code, json.loads(out)["key_new"], json.loads(out)["key_new_keys"]), (0, 2, 2), err)
+        self.assertFalse(os.path.exists(self.store))
+        code, out, err = self.cass_cli("--json")
+        self.assertEqual((code, json.loads(out)["stored"]), (0, 2), err)
+        files = self.store_files()
+        code, out, err = self.cass_cli("--json")
+        self.assertEqual((code, json.loads(out)["settled_before"], json.loads(out).get("stored", 0)), (0, 2, 0))
+        self.assertEqual(self.store_files(), files)
+        pi = next(key for key in files if key.startswith("pi-cassdb/"))
+        lines = [json.loads(raw) for raw in zstd_decode(os.path.join(self.store, "data", pi)).splitlines()]
+        self.assertEqual([kind for record in lines for _role, kind, _words in S.pi_docs(record)],
+                         ["user_prompt", "tool_output"])
+
+    def test_a_database_without_the_tables_is_refused_before_anything_is_written(self):
+        os.remove(self.cass.path)
+        sqlite3.connect(self.cass.path).close()
+        code, _out, err = self.cass_cli("--json")
+        self.assertEqual(code, 2)
+        self.assertIn("lacks", err)
+        self.assertEqual(self.store_files(), {})
+
+    def test_messagepack_values_decode_and_bytes_that_are_not_messagepack_are_counted(self):
+        value = {"a": [1, -3, 2.5, None, True], "b": b"\x01", "c": Ext(-2, b""), "long": "x" * 40}
+        decoded, problem = I.decode_record(pack(value))
+        self.assertIsNone(problem)
+        self.assertEqual(decoded["a"], [1, -3, 2.5, None, True])
+        self.assertEqual((decoded["b"], decoded["c"], decoded["long"]), (b"\x01", ("ext", -2, b""), "x" * 40))
+        self.assertEqual(I.decode_record(b"\xdb\x00\x00\x00\x09abc"), (None, "undecodable"))
+        self.assertEqual(I.decode_record(pack("x") + b"\x00"), (None, "undecodable"))
+        self.assertEqual((I.iso_time(1_768_032_000_123), I.iso_time(1_768_032_000), I.iso_time(None)),
+                         ("2026-01-10T08:00:00.123Z", "2026-01-10T08:00:00.000Z", None))
 
 
 if __name__ == "__main__":

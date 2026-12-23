@@ -167,7 +167,7 @@ mandatory and the outcome typed. A carefully recorded negative result is a posit
 time delay.
 
 Durability: NOTES.md is gitignored and dies with the worktree; the PR body is the durable copy.
-For repos with real perf/eval surface (a private evals repository, better-ccflare) prefer an in-tree
+For repos with real perf/eval surface (a private evals repository, HoV Router) prefer an in-tree
 `docs/NEGATIVE_EVIDENCE.md` so the ledger accumulates and stays greppable. Everywhere else the
 PR body is enough — a per-repo ledger in a docs site fails the Ceremony Test.
 
@@ -197,11 +197,7 @@ and Markdown beneath a `harness/` path-segment pair carry the existing
 security domain alongside docs, including nested and case-variant paths. A CLEAN
 result therefore does not take the docs-only CE skip. This is filename/path
 classification, not semantic detection of every platform/model-behavior claim;
-the broader inward-vet trigger above still applies. Domain tags do not establish
-terminal Pro exemption: the separate ordinary-prose check in
-`skills-stack/review-adversarial-first/SKILL.md` requires current trusted CLEAN
-review evidence plus complete revision-bound file eligibility. It preserves
-this inward vet, CI and the existing CE routing.
+the broader inward-vet trigger above still applies.
 
 Receipt (2026-08-11, wf_79595f46, 3 Sonnet agents, ~8 min, on PR #325): it
 corrected 3 of the reviewer's 4 claim-halves, surfaced two documented
@@ -371,7 +367,7 @@ boolean `args.continue_past_freeze: true` admits one override invocation. It
 stores `override: true` with the underlying verdict; if it still churns,
 including on a re-run, frozen state persists and the next unflagged admission
 blocks. A converging scored override resets the streak. FROZEN stops adversarial
-repetition, not mandatory CE/security/CI or terminal Pro review, and grants no
+repetition, not mandatory CE/security/CI review, and grants no
 merge permission. Freeze-and-ship rests on the operator's prevalence
 measurement, and a known unrefuted bypass of a blocking (enforced) control is
 not frozen-and-shipped on low prevalence alone: fix it, narrow it, or

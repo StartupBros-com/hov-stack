@@ -320,12 +320,18 @@ test('run: writes a labelled note, logs the read, and frees the lock', async () 
     assert.strictEqual(fs.existsSync(job.lock), false, 'the lock is released');
 
     const argv = fs.readFileSync(path.join(stub.dir, 'argv.txt'), 'utf8').split('\n');
-    assert.deepStrictEqual(argv.slice(0, 7), ['-p', '--bare', '--no-session-persistence', '--tools', '', '--output-format', 'json']);
-    assert.ok(!argv.includes('--model'), 'the reader never pins a model');
+    assert.deepStrictEqual(argv.slice(0, 11), [
+      '-p', '--bare', '--no-session-persistence', '--tools', '',
+      '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--thinking-display', 'summarized',
+    ]);
+    assert.ok(!argv.includes('--model'), 'the reader omits --model when config.model is unset');
     const stdin = fs.readFileSync(path.join(stub.dir, 'stdin.txt'), 'utf8');
     // This host file names no line patterns, so the record is whole; the typed password is dropped by default.
     const whole = EXPECTED.replace('Reading the export code.\n', 'Reading the export code.\nthe codename line goes\n');
-    assert.strictEqual(stdin, outsideRead.ASK + whole);
+    const anchors = outsideRead.buildAnchorsSection(job.transcript, job.cwd, env, outsideRead.loadConfig(env));
+    assert.strictEqual(stdin, outsideRead.ASK + whole + anchors);
+    assert.ok(anchors.includes('/repo/src/export.js'), 'Part 2b anchors include active files');
     assert.doesNotMatch(stdin, /hunter2/, 'a typed password never reaches the reader');
 
     const childEnv = fs.readFileSync(path.join(stub.dir, 'env.txt'), 'utf8');
@@ -722,21 +728,27 @@ test('hook: on, it adds the line after the list and the reader outlives the hook
     assert.strictEqual(res.code, 0);
     const lines = res.stdout.trimEnd().split('\n');
     assert.strictEqual(lines[0], PRESERVE_FIRST);
-    assert.strictEqual(lines.length, LIST_LINES + 1, 'the list and one line for the read');
-    const note = lines[LIST_LINES].match(/open the file (\S+\.md) and answer the question in it/);
-    assert.ok(note, `the last line names the note: ${lines[LIST_LINES]}`);
+    assert.ok(lines.length > LIST_LINES, 'the list, mechanical anchors, and one trailing line for the read');
+    const lastLine = lines[lines.length - 1];
+    const note = lastLine.match(/open the file (\S+\.md) and answer the question in it/);
+    assert.ok(note, `the last line names the note: ${lastLine}`);
     assert.ok(note[1].startsWith(env.CLAUDE_OUTSIDE_READ_DIR));
     // The hook has already exited; the note arrives from the detached reader.
     assert.ok(await waitFor(note[1], 15_000), 'the reader wrote its note after the hook returned');
     assert.match(fs.readFileSync(note[1], 'utf8'), /why is the button not shipped\?/);
-    const log = logLines(env);
+    // The reader logs a moment after it writes the note.
+    let log = logLines(env);
+    for (let i = 0; log.length < 2 && i < 100; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      log = logLines(env);
+    }
     assert.deepStrictEqual(log.map((l) => l.outcome), ['started', 'written']);
   } finally {
     rmTmp(tmp);
   }
 });
 
-test('hook: off, stdout is the list alone and HOME stays untouched', async () => {
+test('hook: off, no outside-read line is emitted and HOME stays untouched', async () => {
   const tmp = mkTmp();
   try {
     const env = host(tmp, null);
@@ -744,8 +756,10 @@ test('hook: off, stdout is the list alone and HOME stays untouched', async () =>
     const transcript = writeTranscript(tmp, RECORDS);
     const withSession = await runHook(HOOK, payload(transcript), { env });
     const without = await runHook(HOOK, { hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' }, { env });
-    assert.strictEqual(withSession.stdout, without.stdout);
-    assert.strictEqual(withSession.stdout.trimEnd().split('\n').length, LIST_LINES);
+    assert.strictEqual(withSession.code, 0);
+    assert.doesNotMatch(withSession.stdout, /FIRST ACTION AFTER THIS SUMMARY/);
+    assert.ok(withSession.stdout.startsWith(without.stdout));
+    assert.strictEqual(without.stdout.trimEnd().split('\n').length, LIST_LINES);
     assert.deepStrictEqual(fs.readdirSync(env.HOME), []);
     assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false);
   } finally {
@@ -771,14 +785,662 @@ test('hook: a compaction the user focused, or one it cannot parse, starts no rea
   }
 });
 
-test('hook: a skipped session gets the list alone', async () => {
+test('hook: a skipped session gets no outside-read line and leaves no state', async () => {
   const tmp = mkTmp();
   try {
     const env = host(tmp, { enabled: true, skip_path_contains: ['client-work'] });
     const transcript = writeTranscript(tmp, RECORDS);
     const res = await runHook(HOOK, payload(transcript, { cwd: '/work/client-work/app' }), { env });
-    assert.strictEqual(res.stdout.trimEnd().split('\n').length, LIST_LINES);
+    assert.strictEqual(res.code, 0);
+    assert.doesNotMatch(res.stdout, /FIRST ACTION AFTER THIS SUMMARY/);
     assert.strictEqual(fs.existsSync(env.CLAUDE_OUTSIDE_READ_DIR), false);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('loadConfig: parses valid optional model and ignores malformed values', () => {
+  const tmp = mkTmp();
+  try {
+    for (const [raw, expected] of [
+      ['sonnet', 'sonnet'],
+      ['  claude-opus-5-5  ', 'claude-opus-5-5'],
+      ['claude-bccf-route-codex-pool-astra[1m]', 'claude-bccf-route-codex-pool-astra[1m]'],
+      ['a'.repeat(128), 'a'.repeat(128)],
+    ]) {
+      const env = host(tmp, { enabled: true, model: raw });
+      assert.strictEqual(outsideRead.loadConfig(env).model, expected, `valid model: ${raw}`);
+    }
+    for (const bad of [
+      undefined,
+      null,
+      '',
+      '   ',
+      42,
+      true,
+      ['sonnet'],
+      { model: 'sonnet' },
+      '-sonnet',
+      '--dangerously-skip-permissions',
+      'sonnet opus',
+      'sonnet\topus',
+      'sonnet\nopus',
+      'sonnet\x00opus',
+      'sonnet\x1b[31m',
+      'a'.repeat(129),
+    ]) {
+      const cfg = bad === undefined ? { enabled: true } : { enabled: true, model: bad };
+      const env = host(tmp, cfg);
+      assert.strictEqual(outsideRead.loadConfig(env).model, null, `invalid model ignored: ${JSON.stringify(bad)}`);
+    }
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: passes --model when configured and omits it when invalid or absent', async () => {
+  const tmp1 = mkTmp();
+  const tmp2 = mkTmp();
+  try {
+    const stub1 = stubReader(tmp1, 'on course\n\nState: on course');
+    const configured = { ...host(tmp1, { enabled: true, model: '  claude-bccf-route-codex-pool-astra[1m]  ' }), CLAUDE_BIN: stub1.bin };
+    await planAndRun(tmp1, configured);
+    const argvSet = fs.readFileSync(path.join(stub1.dir, 'argv.txt'), 'utf8').trimEnd().split('\n');
+    assert.deepStrictEqual(argvSet, [
+      '-p', '--bare', '--no-session-persistence', '--tools', '',
+      '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--thinking-display', 'summarized',
+      '--model', 'claude-bccf-route-codex-pool-astra[1m]',
+    ]);
+
+    const stub2 = stubReader(tmp2, 'on course\n\nState: on course');
+    const invalid = { ...host(tmp2, { enabled: true, model: '--bad flag' }), CLAUDE_BIN: stub2.bin };
+    await planAndRun(tmp2, invalid);
+    const argvBad = fs.readFileSync(path.join(stub2.dir, 'argv.txt'), 'utf8').trimEnd().split('\n');
+    assert.deepStrictEqual(argvBad, [
+      '-p', '--bare', '--no-session-persistence', '--tools', '',
+      '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--thinking-display', 'summarized',
+    ]);
+  } finally {
+    rmTmp(tmp1);
+    rmTmp(tmp2);
+  }
+});
+
+test('buildAnchorsSection: includes git dirty files and check outcomes, respecting dropAgentLines', () => {
+  const tmp = mkTmp();
+  try {
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    spawnSync('git', ['init', '-b', 'feat-check'], { cwd: repo });
+    spawnSync('git', ['config', 'user.email', 't@example.com'], { cwd: repo });
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'app.js'), 'console.log(1);\n');
+    spawnSync('git', ['add', 'app.js'], { cwd: repo });
+    spawnSync('git', ['commit', '-m', 'init'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'app.js'), 'console.log(2);\n');
+    fs.writeFileSync(path.join(repo, 'codename-secret.txt'), 'hidden\n');
+
+    const transcript = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Fix #42 and run pytest.', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      agent('2026-01-05T10:01:00.000Z', [
+        { type: 'tool_use', id: 'c1', name: 'Bash', input: { command: 'pytest tests/test_ok.py' } },
+        { type: 'tool_use', id: 'c2', name: 'Bash', input: { command: 'pytest tests/test_fail.py' } },
+        { type: 'tool_use', id: 'c3', name: 'Bash', input: { command: 'pytest tests/codename_only.py' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'c1', is_error: false, content: 'ok' },
+            { type: 'tool_result', tool_use_id: 'c2', is_error: true, content: 'failed' },
+            { type: 'tool_result', tool_use_id: 'c3', is_error: false, content: 'ok' },
+          ],
+        },
+      },
+    ]);
+
+    const section = outsideRead.buildAnchorsSection(transcript, repo, process.env, {
+      dropAgentLines: [/codename/i],
+    });
+    assert.ok(section.includes('# Part 2b. Mechanical workspace and check anchors'));
+    assert.ok(section.includes('branch=feat-check'));
+    assert.ok(section.includes('M app.js'));
+    assert.ok(section.includes('[tool-ok] pytest tests/test_ok.py'));
+    assert.ok(section.includes('[tool-error] pytest tests/test_fail.py'));
+    assert.ok(section.includes('#42'));
+    assert.ok(!section.includes('codename'), 'dropAgentLines filters dirty files and check commands');
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: sends Part 2b anchors to reader and writes pending.json only on written notes', async () => {
+  const tmp1 = mkTmp();
+  const tmp2 = mkTmp();
+  try {
+    const stubOk = stubReader(tmp1, 'I asked for export.\n\nYou ran tests.\n\nOn course.\n\nState: on course');
+    const envOk = { ...host(tmp1, { enabled: true }), CLAUDE_BIN: stubOk.bin };
+    const transcriptOk = writeTranscript(tmp1, [
+      human('2026-01-05T10:00:00.000Z', 'Run pytest on #99.'),
+      agent('2026-01-05T10:01:00.000Z', [
+        say('Running tests.'),
+        { type: 'tool_use', id: 'u1', name: 'Bash', input: { command: 'pytest tests/a.py' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'u1', is_error: true, content: 'fail' }] },
+      },
+    ]);
+    const planned = outsideRead.plan(payload(transcriptOk, { cwd: tmp1 }), envOk);
+    await outsideRead.run(planned.job, envOk);
+
+    const promptSent = fs.readFileSync(path.join(stubOk.dir, 'stdin.txt'), 'utf8');
+    assert.ok(promptSent.includes('# Part 2b. Mechanical workspace and check anchors'));
+    assert.ok(promptSent.includes('[tool-error] pytest tests/a.py'));
+    const pendingPath = path.join(path.dirname(planned.job.note), outsideRead.PENDING_FILE);
+    assert.strictEqual(fs.existsSync(pendingPath), true, 'pending.json written for real note');
+    const pending = JSON.parse(fs.readFileSync(pendingPath, 'utf8'));
+    assert.strictEqual(pending.note, planned.job.note);
+    assert.strictEqual(pending.state, 'on course');
+
+    // Real non-zero reader exit (even with non-empty result text) must NOT write pending.json
+    const stubFail = stubReader(tmp2, 'I asked for export.\n\nShould not be saved.\n\nState: on course');
+    fs.writeFileSync(path.join(stubFail.dir, 'exit'), '1');
+    const envFail = { ...host(tmp2, { enabled: true }), CLAUDE_BIN: stubFail.bin };
+    const plannedFail = outsideRead.plan(payload(writeTranscript(tmp2, RECORDS), { cwd: tmp2 }), envFail);
+    await outsideRead.run(plannedFail.job, envFail);
+    const pendingFail = path.join(path.dirname(plannedFail.job.note), outsideRead.PENDING_FILE);
+    assert.strictEqual(fs.existsSync(pendingFail), false, 'failed read writes no pending.json');
+  } finally {
+    rmTmp(tmp1);
+    rmTmp(tmp2);
+  }
+});
+
+test('buildAnchorsSection: many long dirty files shrink cleanly and never starve recent_checks or refs', () => {
+  const { execFileSync } = require('node:child_process');
+  const tmp = mkTmp();
+  try {
+    const repo = path.join(tmp, 'dirty-repo');
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'seed.txt'), 'ok\n');
+    execFileSync('git', ['add', 'seed.txt'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+    // Create 12 deeply nested dirty files (~105 chars each) that would exhaust ANCHORS_BUDGET if placed first.
+    const deep = path.join('packages', 'very-long-workspace-package-name', 'submodules', 'deeply-nested-directory-segment', 'handlers');
+    fs.mkdirSync(path.join(repo, deep), { recursive: true });
+    for (let i = 0; i < 12; i += 1) {
+      fs.writeFileSync(path.join(repo, deep, `component-handler-implementation-file-${String(i).padStart(2, '0')}.js`), `// ${i}\n`);
+    }
+
+    const transcript = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Verify #1589 checks stay visible.', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      agent('2026-01-05T10:01:00.000Z', [
+        say('Running checks.'),
+        { type: 'tool_use', id: 'c1', name: 'Bash', input: { command: 'node --test hooks/tests/outside-read-deliver.test.js' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', is_error: true, content: 'fail' }] },
+      },
+    ]);
+
+    const section = outsideRead.buildAnchorsSection(transcript, repo, {}, { anchorsBudget: 600 });
+    assert.ok(section.includes('[tool-error] node --test hooks/tests/outside-read-deliver.test.js'), 'recent_checks survived tight budget');
+    assert.ok(section.includes('#1589'), 'refs survived tight budget');
+    if (section.includes('- dirty: [')) {
+      const dirtyLine = section.split('\n').find((l) => l.startsWith('- dirty: ['));
+      assert.ok(dirtyLine.endsWith(']'), `dirty list closed cleanly: ${dirtyLine}`);
+    }
+    assert.ok(section.length <= 600, `section stayed within budget (${section.length} <= 600)`);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('run: caps Part 2b anchors at job.size so post-PreCompact compact_boundary + reads never drop pre-compaction checks', async () => {
+  const tmp = mkTmp();
+  try {
+    const stub = stubReader(tmp, 'I asked for tests.\n\nThe pre-compaction check failed.\n\nFix test_pre.py?\n\nState: new gap');
+    const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+    const transcript = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Fix #1598 and run pytest.', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      agent('2026-01-05T10:01:00.000Z', [
+        say('Running pytest.'),
+        { type: 'tool_use', id: 'pre1', name: 'Bash', input: { command: 'pytest tests/pre_compact.py' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'pre1', is_error: true, content: 'FAILED' }] },
+      },
+    ]);
+    const planned = outsideRead.plan(payload(transcript, { cwd: tmp }), env);
+    assert.ok(planned && planned.job && planned.job.size > 0);
+
+    // Simulate automatic compaction completing and turn 1 issuing 3 quick Read calls before detached run() reads anchors.
+    const postCompaction = [
+      { type: 'system', subtype: 'compact_boundary', timestamp: '2026-01-05T10:03:00.000Z' },
+      agent('2026-01-05T10:03:05.000Z', [
+        { type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: path.join(tmp, 'a.js') } },
+        { type: 'tool_use', id: 'r2', name: 'Read', input: { file_path: path.join(tmp, 'b.js') } },
+        { type: 'tool_use', id: 'r3', name: 'Read', input: { file_path: path.join(tmp, 'c.js') } },
+      ]),
+    ];
+    fs.appendFileSync(transcript, postCompaction.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+    await outsideRead.run(planned.job, env);
+    const promptSent = fs.readFileSync(path.join(stub.dir, 'stdin.txt'), 'utf8');
+    assert.ok(promptSent.includes('[tool-error] pytest tests/pre_compact.py'), 'pre-compaction failing check preserved across post-PreCompact boundary');
+    assert.ok(!promptSent.includes('a.js'), 'post-compaction reads excluded by job.size cap');
+
+    // Without maxBytes, compact-anchors must NOT bleed pre-boundary checks when the post-boundary window already has >=3 active files.
+    const compactAnchors = require('../lib/compact-anchors');
+    const uncapped = compactAnchors.extractTranscriptAnchors(transcript, tmp, env);
+    assert.ok(uncapped && !uncapped.checks.some((c) => c.cmd === 'pytest tests/pre_compact.py'));
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('buildAnchorsSection: preserves exact-fit lines, keeps newest recent_checks under tight budget, and filters skip paths & emails', () => {
+  const tmp = mkTmp();
+  try {
+    const transcript = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Check alice@example.com secret-client/file.js', { origin: { kind: 'human' }, promptSource: 'typed' }),
+      agent('2026-01-05T10:01:00.000Z', [
+        { type: 'tool_use', id: 'c1', name: 'Bash', input: { command: 'pytest tests/oldest_pass.py' } },
+        { type: 'tool_use', id: 'c2', name: 'Bash', input: { command: 'pytest tests/newest_fail.py' } },
+        { type: 'tool_use', id: 'c3', name: 'Bash', input: { command: 'pytest secret-client/skip_me.py' } },
+        { type: 'tool_use', id: 'c4', name: 'Read', input: { file_path: '/work/secret-client/hidden.js' } },
+        { type: 'tool_use', id: 'c5', name: 'Read', input: { file_path: '/work/bob@example.com/notes.js' } },
+      ]),
+      {
+        type: 'user',
+        timestamp: '2026-01-05T10:02:00.000Z',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'c1', is_error: false, content: 'ok' },
+            { type: 'tool_result', tool_use_id: 'c2', is_error: true, content: 'fail' },
+            { type: 'tool_result', tool_use_id: 'c3', is_error: false, content: 'ok' },
+          ],
+        },
+      },
+    ]);
+
+    // Full budget: skip path removed and email redacted.
+    const full = outsideRead.buildAnchorsSection(transcript, null, {}, { skip: ['secret-client'] });
+    assert.ok(!full.includes('secret-client'), 'skip path filtered from checks and active_files');
+    assert.ok(!full.includes('bob@example.com'), 'email redacted in anchors');
+    assert.ok(full.includes('[address]'));
+
+    // Exact-fit budget: header (97 chars) + checksLine + 2 trailing newlines must NOT drop the line.
+    const headerLen = '# Part 2b. Mechanical workspace and check anchors (read-only facts from git and tool results)\n\n'.length;
+    const onlyNewestLine = '- recent_checks (tool exit status only, not proof tests passed): +1 earlier; [tool-error] pytest tests/newest_fail.py';
+    const exactBudget = headerLen + onlyNewestLine.length + 2;
+    const tight = outsideRead.buildAnchorsSection(transcript, null, {}, { skip: ['secret-client'], anchorsBudget: exactBudget });
+    assert.ok(tight.includes(onlyNewestLine), `expected exact-fit newest check line in:\n${tight}`);
+    assert.ok(!tight.includes('oldest_pass.py'), 'older check dropped first so newest failure survives');
+    assert.ok(tight.length <= exactBudget, `stayed within exact budget (${tight.length} <= ${exactBudget})`);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('caller-aware chains: detects caller family, passes stream-json + --thinking-display summarized + --effort, and fails over cleanly without cooldown.json', async () => {
+  const tmp = mkTmp();
+  try {
+    // 1. classifyFamily and stream progress event classification
+    assert.strictEqual(outsideRead.classifyFamily('claude-opus-5-6'), 'claude');
+    assert.strictEqual(outsideRead.classifyFamily('opus'), 'claude');
+    assert.strictEqual(outsideRead.classifyFamily('fable'), 'claude');
+    assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-codex-pool-astra[1m]'), 'codex');
+    assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-gemini-neon'), 'gemini');
+    assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-grok-primary'), 'grok');
+    assert.strictEqual(outsideRead.classifyFamily('claude-bccf-route-ai-gateway-chat[1m]'), 'unknown');
+
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'stream_event', event: { type: 'ping' } }), false);
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'system', subtype: 'init' }), false);
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: '' } } }), false);
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'analyzing' } } }), true);
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'hi' } } }), true);
+    assert.strictEqual(outsideRead.isClaudeProgressEvent({ type: 'result', subtype: 'success' }), true);
+
+    // Dynamic stub claude that logs argv/env and emits real stream-json NDJSON
+    const callLog = path.join(tmp, 'calls.jsonl');
+    const dynBin = path.join(tmp, 'dyn-claude');
+    fs.writeFileSync(dynBin, `#!${process.execPath}
+'use strict';
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const mIdx = args.indexOf('--model');
+const eIdx = args.indexOf('--effort');
+const tdIdx = args.indexOf('--thinking-display');
+const ofIdx = args.indexOf('--output-format');
+const model = mIdx >= 0 ? args[mIdx + 1] : null;
+const effort = eIdx >= 0 ? args[eIdx + 1] : null;
+fs.appendFileSync(${JSON.stringify(callLog)}, JSON.stringify({
+  model,
+  effort,
+  thinkingDisplay: tdIdx >= 0 ? args[tdIdx + 1] : null,
+  outputFormat: ofIdx >= 0 ? args[ofIdx + 1] : null,
+  maxRetries: process.env.CLAUDE_CODE_MAX_RETRIES || null,
+}) + '\\n');
+const mode = process.env.STUB_MODE || 'fail-first';
+if (mode === 'fail-first' && model === 'claude-bccf-route-codex-pool-astra[1m]') {
+  process.stderr.write('503 account_capacity_exhausted');
+  process.exit(1);
+}
+if (mode === 'safeguard-first' && model === 'opus') {
+  process.stdout.write(JSON.stringify({
+    type: 'result',
+    subtype: 'success',
+    is_error: true,
+    result: "API Error: claude-opus-5-6's safeguards flagged this message (https://www.anthropic.com/legal/aup).",
+    usage: { input_tokens: 100, output_tokens: 0 },
+    modelUsage: { 'claude-opus-5-6': { inputTokens: 100, outputTokens: 0 } },
+  }) + '\\n');
+  process.exit(0);
+}
+if (mode === 'subtype-fail' && model === 'fable') {
+  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'error_max_turns', is_error: false, result: 'Reached max turns' }) + '\\n');
+  process.exit(0);
+}
+process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'thinking...' } } }) + '\\n');
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'I asked for clean failover.\\n\\nYou switched cleanly to ' + model + '.\\n\\non course\\nState: on course',
+  usage: { input_tokens: 500, output_tokens: 80 },
+  modelUsage: { [model || 'default']: { inputTokens: 500, outputTokens: 80 } },
+}) + '\\n');
+process.exit(0);
+`, { mode: 0o755 });
+
+    const chainConfig = {
+      enabled: true,
+      model: 'claude-bccf-route-codex-pool-astra[1m]',
+      chains: {
+        claude: [
+          { model: 'claude-bccf-route-codex-pool-astra[1m]', effort: 'xhigh' },
+          { model: 'fable', effort: 'high' },
+          { model: 'opus', effort: 'xhigh' },
+        ],
+        codex: [
+          { model: 'opus', effort: 'xhigh' },
+          { model: 'fable', effort: 'high' },
+        ],
+      },
+    };
+    const baseEnv = { ...host(tmp, chainConfig), CLAUDE_BIN: dynBin };
+
+    // 2. Claude-caller transcript: rung 1 (astra) fails 503 -> fails over to rung 2 (fable --effort high), writes NO cooldown.json
+    const claudeTr = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Build the feature.'),
+      { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Working on it.')] } },
+      { type: 'assistant', timestamp: '2026-01-05T10:02:00.000Z', message: { role: 'assistant', model: '<synthetic>', content: [say('Noise.')] } },
+    ], '11111111-1111-2222-3333-444444444444.jsonl');
+
+    const env1 = { ...baseEnv, STUB_MODE: 'fail-first' };
+    const plan1 = outsideRead.plan(payload(claudeTr, { cwd: tmp, session_id: '11111111-1111-2222-3333-444444444444' }), env1);
+    await outsideRead.run(plan1.job, env1);
+
+    const note1 = fs.readFileSync(plan1.job.note, 'utf8');
+    assert.ok(note1.includes('You switched cleanly to fable.'), `expected failover note from fable, got:\n${note1}`);
+    assert.strictEqual(fs.existsSync(path.join(outsideRead.stateDir(env1), 'cooldown.json')), false, 'no duplicate cooldown.json state file written');
+
+    const calls1 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepStrictEqual(calls1, [
+      { model: 'claude-bccf-route-codex-pool-astra[1m]', effort: 'xhigh', thinkingDisplay: 'summarized', outputFormat: 'stream-json', maxRetries: '1' },
+      { model: 'fable', effort: 'high', thinkingDisplay: 'summarized', outputFormat: 'stream-json', maxRetries: '1' },
+    ]);
+
+    const logLines1 = fs.readFileSync(path.join(outsideRead.stateDir(env1), 'reads.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const done1 = logLines1.filter((e) => e.outcome === 'written').pop();
+    assert.strictEqual(done1.caller_model, 'claude-opus-5-6');
+    assert.strictEqual(done1.caller_family, 'claude');
+    assert.strictEqual(done1.requested_model, 'fable');
+    assert.strictEqual(done1.effort, 'high');
+    assert.strictEqual(done1.attempts.length, 2);
+    assert.strictEqual(done1.attempts[0].ok, false);
+    assert.strictEqual(done1.attempts[1].ok, true);
+
+    // 3. Next session still starts at rung 1 (no sticky local blackout) and succeeds immediately when rung 1 is healthy
+    fs.writeFileSync(callLog, '');
+    const claudeTr2 = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Second session.'),
+      { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Still going.')] } },
+    ], '22222222-1111-2222-3333-444444444444.jsonl');
+    const plan2 = outsideRead.plan(payload(claudeTr2, { cwd: tmp, session_id: '22222222-1111-2222-3333-444444444444' }), { ...baseEnv, STUB_MODE: 'ok' });
+    await outsideRead.run(plan2.job, { ...baseEnv, STUB_MODE: 'ok' });
+    const calls2 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.strictEqual(calls2.length, 1);
+    assert.strictEqual(calls2[0].model, 'claude-bccf-route-codex-pool-astra[1m]');
+
+    // 4. Codex-caller transcript: picks chains.codex (opus -> fable), safeguard refusal fails over immediately
+    fs.writeFileSync(callLog, '');
+    const codexTr = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Check Ramsey bound.'),
+      { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'gpt-6.3-astra', content: [say('Running verifier.')] } },
+    ], '33333333-1111-2222-3333-444444444444.jsonl');
+    const env3 = { ...baseEnv, STUB_MODE: 'safeguard-first' };
+    const plan3 = outsideRead.plan(payload(codexTr, { cwd: tmp, session_id: '33333333-1111-2222-3333-444444444444' }), env3);
+    await outsideRead.run(plan3.job, env3);
+    const calls3 = fs.readFileSync(callLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepStrictEqual(calls3.map((c) => c.model), ['opus', 'fable']);
+
+    // 5. Non-success subtype (is_error: false, subtype: error_max_turns) fails over cleanly
+    fs.writeFileSync(callLog, '');
+    const env4 = { ...baseEnv, STUB_MODE: 'subtype-fail' };
+    const claudeTr3 = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Subtype fail test.'),
+      { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Checking.')] } },
+    ], '44444444-1111-2222-3333-444444444444.jsonl');
+    const subtypeCfg = { ...chainConfig, chains: { claude: [{ model: 'fable', effort: 'high' }, { model: 'opus', effort: 'xhigh' }] } };
+    const subEnv = { ...host(tmp, subtypeCfg), CLAUDE_BIN: dynBin, STUB_MODE: 'subtype-fail' };
+    const plan4 = outsideRead.plan(payload(claudeTr3, { cwd: tmp, session_id: '44444444-1111-2222-3333-444444444444' }), subEnv);
+    await outsideRead.run(plan4.job, subEnv);
+    assert.match(fs.readFileSync(plan4.job.note, 'utf8'), /You switched cleanly to opus/);
+  } finally {
+    rmTmp(tmp);
+  }
+});
+
+test('hook + native parity + stream stall watchdog: active streaming outlives stall_timeout_ms while ping-only hangs stall and fail over', async () => {
+  const tmp = mkTmp();
+  try {
+    const mixedConfig = {
+      enabled: true,
+      model: 'opus',
+      effort: 'high',
+      stall_timeout_ms: 999999,
+      models: ['opus', { model: 'sonnet', effort: 'minimal' }],
+      chains: {
+        claude: [
+          'claude-bccf-route-codex-pool-astra[1m]',
+          { model: 'fable', effort: 'high' },
+          { model: 'opus' },
+        ],
+        default: ['opus'],
+      },
+    };
+    const stub = stubReader(tmp, 'mixed chains worked cleanly?');
+    const env = { ...host(tmp, mixedConfig), CLAUDE_BIN: stub.bin };
+    // 1. Exercise full PreCompact hook (compiled hov-hooks under run-native-hook-suites.mjs)
+    const tr = writeTranscript(tmp, [
+      human('2026-01-05T10:00:00.000Z', 'Verify native hook with mixed chains.'),
+      { type: 'assistant', timestamp: '2026-01-05T10:01:00.000Z', message: { role: 'assistant', model: 'claude-opus-5-6', content: [say('Checking.')] } },
+    ], '55555555-1111-2222-3333-444444444444.jsonl');
+    const hookRes = await runHook(HOOK, payload(tr, { session_id: '55555555-1111-2222-3333-444444444444' }), { env });
+    assert.strictEqual(hookRes.code, 0);
+    const noteMatch = hookRes.stdout.match(/open the file (\S+\.md) and answer the question in it/);
+    assert.ok(noteMatch, `PreCompact hook must emit outside-read line with mixed chains config:\n${hookRes.stdout}`);
+    assert.ok(await waitFor(noteMatch[1], 15_000), 'detached reader wrote note');
+
+    // 2. Verify loadConfig normalization: minimal rejected, stall_timeout_ms clamped, string rung inherits top-level effort
+    const cfg = outsideRead.loadConfig(env);
+    assert.strictEqual(outsideRead.parseEffort('minimal'), '');
+    assert.strictEqual(cfg.stallTimeoutMs, 420_000);
+    assert.strictEqual(cfg.chains.claude[0].effort, 'high');
+    assert.strictEqual(cfg.models[1].effort, 'high', 'invalid minimal effort falls back to top-level high');
+
+    // 3. Stream-progress stall watchdog:
+    //    - Active streaming (thinking_delta every 80ms for 480ms) with stall_timeout_ms=220 MUST FINISH ON RUNG 1!
+    //    - Ping-only silence (ping every 80ms, no real deltas) with stall_timeout_ms=220 MUST STALL AND FAIL OVER TO RUNG 2!
+    const streamLog = path.join(tmp, 'stream-calls.jsonl');
+    const streamBin = path.join(tmp, 'stream-claude');
+    fs.writeFileSync(streamBin, `#!${process.execPath}
+'use strict';
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const model = args[args.indexOf('--model') + 1] || '';
+fs.appendFileSync(${JSON.stringify(streamLog)}, model + '\\n');
+const mode = process.env.STREAM_MODE || '';
+if (mode === 'active-slow' && model === 'm-primary') {
+  let ticks = 0;
+  const iv = setInterval(() => {
+    ticks += 1;
+    process.stdout.write(JSON.stringify({
+      type: 'stream_event',
+      event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'step ' + ticks } },
+    }) + '\\n');
+    if (ticks >= 6) {
+      clearInterval(iv);
+      process.stdout.write(JSON.stringify({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        result: 'I asked for patience.\\n\\nFinished on slow healthy m-primary.\\n\\non course\\nState: on course',
+        usage: { input_tokens: 100, output_tokens: 20 },
+        modelUsage: { 'm-primary': { inputTokens: 100, outputTokens: 20 } },
+      }) + '\\n');
+      process.exit(0);
+    }
+  }, 80);
+  return;
+}
+if (mode === 'ping-stall' && model === 'm-primary') {
+  // Emit only keepalive pings + empty thinking_delta (zero real progress) -> must stall-kill!
+  setInterval(() => {
+    process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'ping' } }) + '\\n');
+    process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: '' } } }) + '\\n');
+  }, 80);
+  return;
+}
+process.stdout.write(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'I asked for failover.\\n\\nRecovered on ' + model + '.\\n\\non course\\nState: on course',
+  usage: { input_tokens: 100, output_tokens: 20 },
+  modelUsage: { [model]: { inputTokens: 100, outputTokens: 20 } },
+}) + '\\n');
+process.exit(0);
+`, { mode: 0o755 });
+
+    const streamCfg = {
+      enabled: true,
+      stall_timeout_ms: 220,
+      chains: {
+        default: [
+          { model: 'm-primary', effort: 'xhigh' },
+          { model: 'm-backup', effort: 'high' },
+        ],
+      },
+    };
+    const activeEnv = {
+      ...host(tmp, streamCfg),
+      CLAUDE_BIN: streamBin,
+      STREAM_MODE: 'active-slow',
+      CLAUDE_OUTSIDE_READ_TIMEOUT_MS: '3000',
+    };
+    const trActive = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'Slow healthy stream.')], '66666666-1111-2222-3333-444444444444.jsonl');
+    const pActive = outsideRead.plan(payload(trActive, { cwd: tmp, session_id: '66666666-1111-2222-3333-444444444444' }), activeEnv);
+    await outsideRead.run(pActive.job, activeEnv);
+    const activeCalls = fs.readFileSync(streamLog, 'utf8').trim().split('\n');
+    assert.deepStrictEqual(activeCalls, ['m-primary'], 'active slow streaming outlives stall_timeout_ms without wasting tokens on rung 2');
+    assert.match(fs.readFileSync(pActive.job.note, 'utf8'), /Finished on slow healthy m-primary/);
+
+    // Ping-only hang MUST stall-kill m-primary at ~220ms and fail over cleanly to m-backup
+    fs.writeFileSync(streamLog, '');
+    const stallEnv = {
+      ...host(tmp, streamCfg),
+      CLAUDE_BIN: streamBin,
+      STREAM_MODE: 'ping-stall',
+      CLAUDE_OUTSIDE_READ_TIMEOUT_MS: '3000',
+    };
+    const trStall = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'Ping-only hang.')], '77777777-1111-2222-3333-444444444444.jsonl');
+    const pStall = outsideRead.plan(payload(trStall, { cwd: tmp, session_id: '77777777-1111-2222-3333-444444444444' }), stallEnv);
+    await outsideRead.run(pStall.job, stallEnv);
+    const stallCalls = fs.readFileSync(streamLog, 'utf8').trim().split('\n');
+    assert.deepStrictEqual(stallCalls, ['m-primary', 'm-backup'], 'ping-only hung stream stalls and fails over to m-backup');
+    assert.match(fs.readFileSync(pStall.job.note, 'utf8'), /Recovered on m-backup/);
+    const stallLog = fs.readFileSync(path.join(outsideRead.stateDir(stallEnv), 'reads.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const stallEntry = stallLog.filter((e) => e.session === '77777777-1111-2222-3333-444444444444' && e.outcome === 'written').pop();
+    assert.match(stallEntry.attempts[0].reason, /stalled with no progress/);
+
+    // 4. Chunk-split multi-byte UTF-8 (—, →), errors[] fallback without result, system/init-only output, and legacy config keys ignored
+    assert.strictEqual(outsideRead.parseClaudeOutput('{"type":"system","subtype":"init"}\n'), null);
+    const legacyEnv = host(tmp, {
+      enabled: true,
+      cooldown_seconds: 600,
+      rung_timeout_ms: 75000,
+      chains: { default: [{ model: 'opus', effort: 'xhigh', timeout_ms: 60000 }] },
+    });
+    const legacyCfg = outsideRead.loadConfig(legacyEnv);
+    assert.strictEqual(legacyCfg.chains.default[0].model, 'opus');
+    assert.strictEqual(legacyCfg.chains.default[0].effort, 'xhigh');
+
+    const utf8Bin = path.join(tmp, 'utf8-claude');
+    fs.writeFileSync(utf8Bin, `#!${process.execPath}
+'use strict';
+if (process.env.UTF8_MODE === 'errors-only') {
+  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['HTTP 503 capacity exhausted'] }) + '\\n');
+  process.exit(1);
+}
+const payload = Buffer.from(JSON.stringify({
+  type: 'result',
+  subtype: 'success',
+  is_error: false,
+  result: 'I asked for UTF-8 — arrow → clean.\\n\\nDone.\\n\\non course\\nState: on course',
+  usage: { input_tokens: 50, output_tokens: 10 },
+  modelUsage: { opus: { inputTokens: 50, outputTokens: 10 } },
+}) + '\\n', 'utf8');
+const cut = payload.indexOf(Buffer.from('—', 'utf8')) + 1;
+process.stdout.write(payload.subarray(0, cut));
+setTimeout(() => {
+  process.stdout.write(payload.subarray(cut));
+  process.exit(0);
+}, 20);
+`, { mode: 0o755 });
+
+    const utf8Env = { ...host(tmp, { enabled: true, model: 'opus' }), CLAUDE_BIN: utf8Bin, CLAUDE_CODE_MAX_RETRIES: '20' };
+    const trUtf8 = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'UTF-8 chunk test.')], '88888888-1111-2222-3333-444444444444.jsonl');
+    const pUtf8 = outsideRead.plan(payload(trUtf8, { cwd: tmp, session_id: '88888888-1111-2222-3333-444444444444' }), utf8Env);
+    await outsideRead.run(pUtf8.job, utf8Env);
+    const utf8Note = fs.readFileSync(pUtf8.job.note, 'utf8');
+    assert.ok(utf8Note.includes('UTF-8 — arrow → clean.'), `multi-byte UTF-8 must survive chunk split cleanly:\n${utf8Note}`);
+    assert.ok(!utf8Note.includes('\uFFFD'), 'no replacement char corruption');
+
+    const errOnlyEnv = { ...host(tmp, { enabled: true, model: 'opus' }), CLAUDE_BIN: utf8Bin, UTF8_MODE: 'errors-only' };
+    const trErr = writeTranscript(tmp, [human('2026-01-05T10:00:00.000Z', 'Errors array test.')], '99999999-1111-2222-3333-444444444444.jsonl');
+    const pErr = outsideRead.plan(payload(trErr, { cwd: tmp, session_id: '99999999-1111-2222-3333-444444444444' }), errOnlyEnv);
+    await outsideRead.run(pErr.job, errOnlyEnv);
+    const errLog = fs.readFileSync(path.join(outsideRead.stateDir(errOnlyEnv), 'reads.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const errEntry = errLog.filter((e) => e.session === '99999999-1111-2222-3333-444444444444' && e.outcome === 'failed').pop();
+    assert.match(errEntry.reason, /HTTP 503 capacity exhausted/);
   } finally {
     rmTmp(tmp);
   }

@@ -1,0 +1,10 @@
+{
+  "name": "hov-omp",
+  "version": "0.1.0",
+  "description": "The hov-stack pieces an omp session loads as a Claude-format plugin through bin/hov-omp: the hov mailbox MCP server, registered under the session's own HOV_AS name.",
+  "author": {
+    "name": "StartupBros / House of Vibe",
+    "url": "https://houseofvibe.ai"
+  },
+  "license": "MIT"
+}

@@ -62,7 +62,5 @@ After: the operator accepts the disclosure and `1` is written to `~/.config/pro-
 
 ## Related
 
-- `harness/oracle-pro-extended-setup.md` — the runbook this learning corrects; fix pending in #872.
-- `harness/pro-capacity-lanes.md` — where the daemon sits in the Pro-lane routing; merged in #851.
 - Umbrella issue #849, step 0.
 - `docs/solutions/best-practices/diagnose-against-installed-versions-not-plugin-caches.md` — same runtime, same rule: the consent check quoted here is from the installed 0.38.0 runtime, and the `~/SITES/pro-gate` checkout is older.

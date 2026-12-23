@@ -1,21 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-TMP="$(mktemp -d)" || exit 1
-trap 'rm -rf "$TMP"' EXIT
-# An unguarded command that fails under set -e would otherwise end the suite with no
-# reason in the CI log; name the line and show the stderr the last case captured.
-trap 'printf "not ok - unguarded command failed at line %s\n" "$LINENO" >&2; [ ! -s "$TMP/err" ] || cat "$TMP/err" >&2' ERR
-PASS=0
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-pass() { printf 'ok - %s\n' "$*"; PASS=$((PASS + 1)); }
-die() { printf 'not ok - %s\n' "$*" >&2; exit 1; }
-reject() {
-  local reason="$1"; shift
-  if "$@" >"$TMP/out" 2>"$TMP/err"; then die "accepted: $reason"; fi
-  grep -Fq -- "$reason" "$TMP/err" || { cat "$TMP/err"; die "missing reason: $reason"; }
-}
+# shellcheck source=/dev/null
+source "$(dirname "${BASH_SOURCE[0]}")/prelude.sh"
 
 SCRIPT="$ROOT/release/scripts/release-gate.sh"
 export FIX="$TMP/fix" CALLS="$TMP/calls" SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -159,6 +146,11 @@ printf '{"workflow_runs":[{"id":60,"path":".github/workflows/validate.yml","stat
 bash "$SCRIPT" pro-gate "$SHA" >"$TMP/out" || die 'green validation with a skipped pinned-sources job'
 grep -Fq 'job Trusted syntax and policy in validate.yml run 60 passed' "$TMP/out" || die 'validation job not consulted'
 pass 'a green marketplace validation passes while its variable-gated pinned-sources job is skipped'
+printf '{"workflow_runs":[{"id":62,"path":".github/workflows/plugin-previews.yml","status":"completed","conclusion":"failure"},{"id":64,"path":".github/workflows/plugin-previews.yml","status":"completed","conclusion":"timed_out"}]}\n' >"$FIX/all"
+bash "$SCRIPT" pro-gate "$SHA" >"$TMP/out" || die 'failed or timed-out review-only preview blocked staging'
+printf '{"workflow_runs":[{"id":63,"path":".github/workflows/release-pins-refresh.yml","status":"completed","conclusion":"failure"}]}\n' >>"$FIX/all"
+reject 'unregistered workflow .github/workflows/release-pins-refresh.yml run 63 concluded failure' bash "$SCRIPT" pro-gate "$SHA"
+pass 'a red preview cannot veto a release; a red pins refresh on the same commit still does'
 rm "$FIX/validate.yml"
 reject "no validate.yml run found for $SHA on main" bash "$SCRIPT" pro-gate "$SHA"
 pass 'a missing marketplace validation run at the release commit blocks at the deadline'

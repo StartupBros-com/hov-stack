@@ -132,7 +132,12 @@ try {
     };
     showResult();
 
-    const hash = require(path.join(root, "lib/settings-apply.js")).gateHash({
+    // A session trying out an overlay that is not merged neither merges settings.json nor starts a
+    // sync (trialOverlay says why); ./setup --sync and sync.sh apply-settings refuse it too.
+    const { trialOverlay, gateHash } = require(path.join(root, "lib/settings-apply.js"));
+    const trial = trialOverlay({ home });
+
+    const hash = gateHash({
       cfg,
       home,
       env: process.env,
@@ -143,7 +148,11 @@ try {
         .readFileSync(path.join(cfg, ".hov-stack/settings-apply.stamp"), "utf8")
         .trim();
     } catch {}
-    if (stamp !== hash) {
+    if (stamp !== hash && trial) {
+      say(
+        `[settings-apply] settings.json left as it is: this session's overlay is in the git worktree ${trial}, and every session shares this file`,
+      );
+    } else if (stamp !== hash) {
       const timeout = Number(process.env.HOV_SETTINGS_APPLY_TIMEOUT_MS) || 15000;
       if (!syncBase && seedBase && exists(setupFile)) {
         // An install ./setup keeps a record for: the merge ./setup --sync makes, without a
@@ -219,6 +228,7 @@ try {
     // 5 minutes where sync.sh keeps the record (an owner host), a day for a member.
     try {
       if (
+        !trial &&
         process.env.HOV_UPDATE !== "off" &&
         exists(setupFile) &&
         (syncBase || seedBase)

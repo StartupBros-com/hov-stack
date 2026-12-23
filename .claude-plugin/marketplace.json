@@ -15,44 +15,21 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/token-eater",
-        "sha": "7dbcde4f612b05ae380385805503703ec55a4adf"
+        "sha": "6288457e72d916298beec313020ec8605a24e487"
       },
-      "description": "Spend expiring AI credits on isolated, verified code cleanup that opens a draft pull request and never merges.",
+      "description": "Spend expiring AI credit on maintenance your repos need: cheap Grok sessions do the work, your session checks every result, and what passes lands as a pull request.",
       "metadata": {
-        "version": "0.1.4",
-        "releaseId": 446520814,
-        "releaseTag": "token-eater--v0.1.4"
+        "version": "0.4.2",
+        "releaseId": 473415280,
+        "releaseTag": "token-eater--v0.4.2"
       },
       "card": {
         "rows": [
-          "\u26a1 **Use it or lose it** \u00b7 your AI credits expire monthly; this spends the leftovers",
-          "\ud83e\uddf9 **Safe cleanup** \u00b7 works in an isolated copy, verifies + reviews its own changes",
-          "\ud83d\udee1\ufe0f **You stay in control** \u00b7 opens a draft PR, never merges without you"
+          "\u26a1 **Use it or lose it** \u00b7 spare AI credit goes to maintenance your repos actually need",
+          "\ud83e\udded **Your session picks and judges** \u00b7 cheap Grok workers do the jobs; every result is checked before a pull request",
+          "\ud83e\uddea **The check comes first** \u00b7 each job's check is frozen before a worker starts, then re-run on today's main before anything lands"
         ],
-        "run": "Then run `/token-eater` on your messiest repo"
-      }
-    },
-    {
-      "name": "pro-gate",
-      "source": {
-        "source": "git-subdir",
-        "url": "https://github.com/StartupBros-com/hov-stack.git",
-        "path": "plugins/pro-gate",
-        "sha": "1de00084ae17492e221095d289549501c09e4d3e"
-      },
-      "description": "Run a final pull request review using the Pro model selected by your ChatGPT account, with guided runtime setup and no automatic merge.",
-      "metadata": {
-        "version": "0.66.0",
-        "releaseId": 451379098,
-        "releaseTag": "pro-gate--v0.66.0"
-      },
-      "card": {
-        "rows": [
-          "\u26a1 **The deepest review, last** \u00b7 your ChatGPT Pro model reads the whole PR before merge",
-          "\ud83d\udd0d **Finds what earlier tiers missed** \u00b7 logic, security, integrity, race conditions",
-          "\ud83d\udee1\ufe0f **You stay in control** \u00b7 findings and a verdict, never an auto-merge"
-        ],
-        "run": "Then run `/pro-gate` on your next PR"
+        "run": "Then run `/token-eater` with hov-router set up, or `/token-eater manual` without it"
       }
     },
     {
@@ -84,13 +61,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/wsl-cdp",
-        "sha": "7dbcde4f612b05ae380385805503703ec55a4adf"
+        "sha": "758b57712a694a06e55bf854275e7569b7faa76b"
       },
       "description": "Drive your real, logged-in Windows browser (Chrome, Edge, or Brave) from Claude Code inside WSL2 over the Chrome DevTools Protocol. Read authenticated dashboards, take real screenshots, and run a guided one-time setup; sends native-Windows users to the official extension instead.",
       "metadata": {
-        "version": "0.3.8",
-        "releaseId": 446520587,
-        "releaseTag": "wsl-cdp--v0.3.8"
+        "version": "0.10.1",
+        "releaseId": 484089017,
+        "releaseTag": "wsl-cdp--v0.10.1"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 WSL2 only \u00b7 2-min setup \u00b7 auto-updates",
@@ -108,13 +85,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/memory-dream",
-        "sha": "ec0689a20ec1aac2293a624fa0391c91b18ebadc"
+        "sha": "b42a9f24b814981cf0cfa9300241eb6b6d841d19"
       },
       "description": "The sleep cycle for Claude Code's auto-memory. /memory-dream:dream runs an operator-gated consolidation pass: deterministic triage finds superseded, stale, and oversized notes, a zero-tool subagent drafts the fixes it cannot apply, and you approve each change by hand before anything is written. /memory-dream:eval measures whether recall actually improved. Also a standalone stdlib-only CLI; it never merges, deletes, or compresses a note on its own.",
       "metadata": {
-        "version": "0.4.4",
-        "releaseId": 449521565,
-        "releaseTag": "memory-dream--v0.4.4"
+        "version": "0.4.6",
+        "releaseId": 492210449,
+        "releaseTag": "memory-dream--v0.4.6"
       },
       "card": {
         "rows": [
@@ -200,13 +177,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/papercut",
-        "sha": "fb383badb8affa7cee120f8d740baa7801d97df2"
+        "sha": "576c366e26f45def7ab6f30fd57b30cfbd882e31"
       },
       "description": "Friction your agents route around silently, captured automatically and mined into ranked, verified fixes. A PostToolUseFailure hook logs every hard tool failure; a stdlib-only CLI ranks by distinct sessions hit, folds duplicates into causal families, and refuses to call a fix verified on silence alone.",
       "metadata": {
-        "version": "0.1.23",
-        "releaseId": 431966365,
-        "releaseTag": "papercut--v0.1.23"
+        "version": "0.1.26",
+        "releaseId": 492751233,
+        "releaseTag": "papercut--v0.1.26"
       },
       "card": {
         "rows": [
@@ -223,13 +200,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/product-video",
-        "sha": "7d91d69e8c5e6d8510f07c40dd93983164fba850"
+        "sha": "1cb923501a7fe17efa7c5e1de57bd1a88e3f0678"
       },
       "description": "Agent-native product walkthrough videos. Capture a real authenticated browser tour over CDP at a forced 16:9 geometry so a tall operator window cannot letterbox the recording, overlay a real cursor driven by telemetry that carries no URLs, DOM text, or account data, compose in Remotion, and render a digest-bound H.264 you can verify frame by frame.",
       "metadata": {
-        "version": "0.4.0",
-        "releaseId": 465588158,
-        "releaseTag": "product-video--v0.4.0"
+        "version": "0.5.0",
+        "releaseId": 494030669,
+        "releaseTag": "product-video--v0.5.0"
       },
       "card": {
         "rows": [
@@ -293,13 +270,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov",
-        "sha": "28b74e090072897c5b3998182cda733a3f358c89"
+        "sha": "f110dd03ef49328b14a44d8196c8caad2b55d716"
       },
       "description": "Fleet mailbox for coding agents. A per-host SQLite mailbox with FTS5 search, a stdlib-only CLI (send, inbox, thread, search, ls), hooks that deliver mail into Claude Code sessions as hook context text at the next prompt or tool call and wake a session idle at its prompt when direct mail arrives, an outbound ssh link that carries mail between hosts store-and-forward, and an MCP server plus a count-only notifier for agents without a Claude Code hook (Codex, oh-my-pi). Mail changes what a session reads, never what it may do.",
       "metadata": {
-        "version": "0.1.18",
-        "releaseId": 465645892,
-        "releaseTag": "hov--v0.1.18"
+        "version": "0.3.0",
+        "releaseId": 493990979,
+        "releaseTag": "hov--v0.3.0"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 macOS, Linux, WSL \u00b7 needs Python 3.9+ \u00b7 auto-updates",
@@ -317,22 +294,25 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "352969ca97f12e5a24a4c80b77b66f6c22563600"
+        "sha": "8844a13546f8a8d2413ed1cc99895b7c635b7442"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.3.11",
-        "releaseId": 458939910,
-        "releaseTag": "hov-stack--v0.3.11"
+        "version": "0.15.3",
+        "releaseId": 494230033,
+        "releaseTag": "hov-stack--v0.15.3"
       },
       "card": {
         "rows": [
-          "\u26a1 **48 skills in one install** \u00b7 design review, writing, research, verification and agent workflows",
+          "\u26a1 **50 skills in one install** \u00b7 design review, writing, research, verification and agent workflows",
           "\ud83c\udfa8 **Review and polish, not just generate** \u00b7 interface, accessibility, color, layout and writing passes that catch what you would miss",
           "\ud83d\udee1\ufe0f **Skills, not a takeover** \u00b7 installing it changes no settings or hooks; /hov-setup runs only when typed and asks before each change; the full harness is a separate ./setup"
         ],
         "run": "Then run `/hov-stack:interface-review` on your next UI change"
       }
     }
-  ]
+  ],
+  "renames": {
+    "pro-gate": null
+  }
 }

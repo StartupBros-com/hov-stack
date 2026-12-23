@@ -15,17 +15,6 @@
 # is every non-Omarchy machine.
 [[ -r /usr/share/omarchy/default/bash/env-bootstrap ]] && source /usr/share/omarchy/default/bash/env-bootstrap
 
-# cass (dotfiles#1235). On cass 0.9.0 a `cass search` against an unusable,
-# over-budget lexical index spawns a detached, uncapped `cass index --full
-# --background`. This keeps terminals, and the pi and Codex sessions launched
-# from them, from starting one. ALSO before the guard: WezTerm launches agents as
-# `bash -lc 'exec ...'`, which is non-interactive (that path reaches this file
-# only through the host's own ~/.profile, which sources ~/.bashrc). Only where
-# the cass-index timer is installed (the workstation bundle): elsewhere cass's
-# on-read refresh is the only indexer, and the knob would switch it off.
-# Revisit with the knob's other placements once upstream cass #494 is fixed.
-[[ -e $HOME/.config/systemd/user/cass-index.timer ]] && export CASS_AUTO_REFRESH=0
-
 # Exit early for non-interactive shells
 [[ $- != *i* ]] && return
 
@@ -175,7 +164,7 @@ save() {
 }
 
 # --- hov-router-launcher begin (tests redirect only the fixed policy-root literal) ---
-# better-ccflare probe-then-decide launcher (the author's infrastructure repository plan
+# HoV Router probe-then-decide launcher (the author's infrastructure repository plan
 # 2026-08-30-0030, R8/R11/R13/R14, KTD4/KTD5). A bash function, not a
 # ~/.local/bin shadow, because mise's shim PATH ordering would bypass a file
 # shadow — function precedence over PATH lookup is the mechanism (new pattern;
@@ -257,7 +246,7 @@ claude() {
         # ("x-api-key: btr-…"), NOT ANTHROPIC_AUTH_TOKEN: Claude Code treats a
         # token var as an auth source and disables claude.ai login/connectors,
         # while a custom header is invisible to that detection — and x-api-key
-        # is the channel better-ccflare checks FIRST (extract-api-key.ts), so
+        # is the channel HoV Router checks FIRST (extract-api-key.ts), so
         # it wins even alongside the login's own Authorization header.
         { IFS= read -r base_url; IFS= read -r auth_hdr; IFS= read -r model_pin; } \
             < <(jq -r '(.env.ANTHROPIC_BASE_URL // ""), (.env.ANTHROPIC_CUSTOM_HEADERS // ""), (.model // "")' "$settings" 2>/dev/null)

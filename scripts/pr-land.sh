@@ -6,7 +6,7 @@
 # wt-done. Each poll woke the model and cost a turn. This script does the waiting outside
 # the model. Its stdout is exactly one line, the verdict:
 #
-#   merged <sha>[ (<note>)]      the PR merged (and, from its worktree, wt-done ran)
+#   merged <sha>                 the PR merged (and, from its worktree, wt-done ran)
 #   red: <check> <url>[; ...]    a check failed at the head; nothing merged
 #   blocked: <reason>            refused before or at the merge; nothing merged
 #   pending: <reason>            still waiting, or a read failed; nothing merged, safe to re-run
@@ -16,6 +16,11 @@
 # review bodies and inline comments posted after the head commit's committer date (a proxy,
 # not the push time). It reports `none` or `unavailable` rather than holding the merge or
 # changing its exit status. The links are advisory; comment bodies never reach the verdict.
+# The verdict also says when the base branch is red: a workflow whose last finished push run
+# there failed. A test can pass on the pull request and fail only on main, and nothing else tells
+# the session that landed it: on 2026-12-22 main stayed red for 13 runs. This merge's own run has
+# not finished yet, so a break shows at the next landing. It reads the branch's newest 100 push
+# runs, a few hours on a busy repository, so a workflow that seldom runs can fail and drop out.
 # Progress and wt-done's own output (its `activation:` lines) go to stderr. Run it in the
 # background: the default waits are longer than a foreground shell call may last.
 #
@@ -27,17 +32,12 @@
 # Its wait-and-merge core is marketplace-repin-merge.sh's, without that script's bot-repin
 # identity checks.
 #
-# A reviewed operator decision in pr-land-review-substitutions.json can substitute
-# CE for one exact repo/PR/head/base; it never counts as a Pro pass or skips other
-# checks. There is no command-line or environment switch for granting exceptions.
-# Otherwise it refuses when a Pro round is due and has not finished clean. A round is due
-# when the diff touches .github/ or a migrations directory, or when --pro says so (billing,
-# auth, real money or user data: paths alone cannot show those). An expired rounds record
-# uses the runtime's retained decision with fresh proof, never a new review or fabricated
-# record. Otherwise the record must show 0 open P0 and 0 open P1, or,
-# with --pro-fixed, the PR must have a non-merge commit newer than that round: the "fix its
-# P0/P1, push, no second round" path. That merge is reported as such, never as a Pro pass.
-# It also refuses under CLAUDE_LOOP_GUARD=1: loop-guard fences `gh pr merge` by its command
+# It does not check for a code review. The fresh read that CLAUDE.md asks for happens
+# before the push. --pro, --pro-fixed and --review-team belonged to the retired pro-gate review
+# (#1553): they are accepted and ignored with a note, so a session still following the old rule
+# can land.
+#
+# It refuses under CLAUDE_LOOP_GUARD=1: loop-guard fences `gh pr merge` by its command
 # text, which it cannot see inside this script.
 #
 # Right before each merge attempt it reads the PR body and the issues GitHub will close
@@ -54,14 +54,12 @@
 # pending, naming the holder, the end time and the reason. A PR the freeze allows, or one run by
 # the freeze's own holder, merges through it. A freeze file that does not parse holds the merge.
 #
-# Usage: pr-land.sh [<pr>] [--repo OWNER/NAME] [--pro] [--pro-fixed] [--wait SECONDS]
+# Usage: pr-land.sh [<pr>] [--repo OWNER/NAME] [--wait SECONDS]
 #                   [--queue-wait SECONDS] [--updates N] [--no-closeout] [--allow-no-checks]
 #                   [--allow-prose-closes]
 #   <pr>               PR number (default: the open, else merged, PR of the current branch)
 #   --repo             default: the current checkout's GitHub repo: the gh default if one is
 #                      set, else origin (never an `upstream` remote gh might guess)
-#   --pro              a Pro round is due for a reason the paths cannot show
-#   --pro-fixed        the due round left open P0/P1 and the fixes are pushed (no second round)
 #   --wait N           wait up to N seconds for the checks (default 3600)
 #   --queue-wait N     wait up to N seconds for a merge queue to land the PR (default 3600)
 #   --updates N        branch updates allowed when the base requires up-to-date branches (default 2)
@@ -82,16 +80,18 @@ refuse() { finish 1 "blocked: $1"; }
 retry() { finish 2 "pending: $1"; }
 unconfirmed() { finish 3 "unconfirmed: $1"; }
 usage() {
-  say 'usage: pr-land.sh [<pr>] [--repo OWNER/NAME] [--pro] [--pro-fixed] [--wait S] [--queue-wait S] [--updates N] [--no-closeout] [--allow-no-checks] [--allow-prose-closes]'
+  say 'usage: pr-land.sh [<pr>] [--repo OWNER/NAME] [--wait S] [--queue-wait S] [--updates N] [--no-closeout] [--allow-no-checks] [--allow-prose-closes]'
   exit 64
 }
 
-PR="" REPO="" PRO=0 PRO_FIXED=0 WAIT=3600 QUEUE_WAIT=3600 MAX_UPDATES=2 CLOSEOUT=1 ALLOW_NO_CHECKS=0 ALLOW_PROSE=0
+PR="" REPO="" WAIT=3600 QUEUE_WAIT=3600 MAX_UPDATES=2 CLOSEOUT=1 ALLOW_NO_CHECKS=0 ALLOW_PROSE=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo) [[ "${2:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage; REPO=$2; shift 2 ;;
-    --pro) PRO=1; shift ;;
-    --pro-fixed) PRO_FIXED=1; shift ;;
+    --pro|--pro-fixed) say "$1 ignored: the pro-gate review it asked for is retired"; shift ;;
+    --review-team)
+      [[ "${2:-}" =~ ^(claude|codex|gemini|grok),(claude|codex|gemini|grok)$ ]] || usage
+      say "$1 ignored: the pro-gate review it asked for is retired"; shift 2 ;;
     --wait) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; WAIT=$2; shift 2 ;;
     --queue-wait) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; QUEUE_WAIT=$2; shift 2 ;;
     --updates) [[ "${2:-}" =~ ^[0-9]+$ ]] || usage; MAX_UPDATES=$2; shift 2 ;;
@@ -124,27 +124,53 @@ if [ -z "$PR" ]; then
 fi
 
 # 1. The PR itself.
-gh pr view "$PR" --repo "$REPO" --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit \
+gh pr view "$PR" --repo "$REPO" --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,isCrossRepository \
   >"$S/pr.json" || retry "PR #$PR read failed"
 STATE=$(jq -r .state "$S/pr.json") BASE=$(jq -r .baseRefName "$S/pr.json")
 HEAD_BRANCH=$(jq -r .headRefName "$S/pr.json") HEAD=$(jq -r .headRefOid "$S/pr.json")
-MERGED="" NOTE="" UPDATES=0
+# Anything but a plain false (a fork's head, or a field gh did not return) counts as a fork.
+CROSS_REPO=$(jq -r 'if .isCrossRepository == false then "false" else "true" end' "$S/pr.json")
+MERGED="" UPDATES=0
+
+# PR #N's own worktree: its head branch checked out, origin at $REPO, and the head branch in
+# $REPO itself. pr-land moves a local tip only there, never in another checkout: from main, a
+# fast-forward would move main to the PR, and a fork's head branch is often named main too.
+in_pr_worktree() {
+  local cur origin
+  [ "$CROSS_REPO" = false ] || return 1
+  cur=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  origin=$(git remote get-url origin 2>/dev/null || true)
+  [ "$cur" = "$HEAD_BRANCH" ] && [[ "$origin" == *"$REPO" || "$origin" == *"$REPO.git" ]]
+}
+# Fast-forward the local tip to $HEAD, the head GitHub reports: the branch moves on GitHub when
+# pr-land updates it from the base (#1552) or a base merge is pushed from elsewhere. Exit 2: the
+# fetch failed or did not bring $HEAD (GitHub's refs/pull/N/head can trail the head it reports
+# for a moment); 1: no fast-forward (local commits not on the PR, or local changes in its way);
+# 3: the tip is past $HEAD ("already up to date" on a tip ahead of it exits 0 too).
+ff_to_pr_head() {
+  git fetch -q origin "refs/pull/$PR/head" >&2 || return 2
+  git cat-file -e "$HEAD^{commit}" 2>/dev/null || return 2
+  git merge -q --ff-only --no-autostash --no-overwrite-ignore "$HEAD" >&2 || return 1
+  [ "$(git rev-parse HEAD)" = "$HEAD" ] || return 3
+}
 
 closeout() {
   # wt-done only from the PR's own worktree: it closes out the branch it is run on.
   if [ "$CLOSEOUT" = 0 ]; then say 'closeout skipped (--no-closeout)'; return 0; fi
-  local cur origin
-  cur=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-  origin=$(git remote get-url origin 2>/dev/null || true)
-  if [ "$cur" != "$HEAD_BRANCH" ] || [[ "$origin" != *"$REPO" && "$origin" != *"$REPO.git" ]]; then
+  if ! in_pr_worktree; then
     say "closeout skipped: not run from PR #$PR's worktree (branch $HEAD_BRANCH); run wt-done there"
     return 0
   fi
+  # wt-done proves "merged this exact tip" only once the local tip is the head that merged; a tip
+  # past it holds commits the merge does not, so wt-done is not run on it.
   if [ "$(git rev-parse HEAD)" != "$HEAD" ]; then
-    # The branch moved on GitHub (an update from the base): wt-done proves "merged this exact
-    # tip" only once the local tip is the head that merged.
-    git fetch -q origin "refs/pull/$PR/head" >&2 && git merge -q --ff-only --no-autostash FETCH_HEAD >&2 \
-      || { say "closeout: the local tip is not PR #$PR's merged head ${HEAD:0:12} and cannot fast-forward to it"; return 1; }
+    local ff=0
+    ff_to_pr_head || ff=$?
+    case "$ff" in
+      0) ;;
+      3) say "closeout: the local tip is past PR #$PR's merged head ${HEAD:0:12} (commits the merge does not hold); wt-done not run"; return 1 ;;
+      *) say "closeout: the local tip is not PR #$PR's merged head ${HEAD:0:12} and cannot fast-forward to it"; return 1 ;;
+    esac
   fi
   DRY_RUN=0 "$WT_DONE" >&2
 }
@@ -168,16 +194,24 @@ comment_links() {
         | "\($url)#\($kind)\(if $kind == "discussion_r" then "" else "-" end)\(.id)"' || return 1
   done
 }
+# Cancelled and skipped runs say nothing about the branch, so the last pass or failure stands.
+base_red() {
+  local ref; ref=$(jq -rn --arg b "$BASE" '$b | @uri') || return 1
+  gh api "repos/$REPO/actions/runs?branch=$ref&event=push&status=completed&per_page=100" |
+    jq -r --arg url "https://github.com/$REPO/actions/runs" '
+      [.workflow_runs[] | select(.conclusion | IN("success", "failure", "timed_out", "startup_failure"))]
+      | group_by(.workflow_id) | map(max_by(.created_at)) | map(select(.conclusion != "success"))
+      | map("\(.name | gsub("[^A-Za-z0-9 ._-]"; "")) \($url)/\(.id)") | join(", ")'
+}
 land_done() {
-  local rc=0 tail=""
-  [ -z "$NOTE" ] || tail=" ($NOTE)"
-  local links
+  local rc=0 links red tail
   if links=$(comment_links | jq -Rs 'split("\n") | map(select(length > 0)) | unique | join(" ")' -r); then
     links=${links:-none}
   else
     links=unavailable
   fi
-  tail+="; comments after head commit date (push-time proxy): $links"
+  if red=$(base_red); then red=${red:+"; $BASE is red: $red"}; else red="; $BASE's own runs unavailable"; fi
+  tail="$red; comments after head commit date (push-time proxy): $links"
   closeout || rc=$?
   [ "$rc" = 0 ] || finish 4 "merged $MERGED$tail; wt-done failed, exit $rc"
   finish 0 "merged $MERGED$tail"
@@ -192,158 +226,7 @@ esac
 [ "$(jq -r .isDraft "$S/pr.json")" = false ] || refuse "PR #$PR is a draft; mark it ready (gh pr ready $PR) first"
 [[ "$HEAD" =~ ^[0-9a-f]{40}$ ]] || retry 'PR head unreadable'
 
-# Operator decisions live beside this reviewed script, never in a caller-selected
-# file or a Pro record. Adding a decision requires the operator's approval; PR
-# text is evidence, not authority. Missing entries retain the normal Pro gate.
-SUBSTITUTION=0
-select_substitution() {
-  local table="$HERE/pr-land-review-substitutions.json"
-  [ -f "$table" ] || return 1
-  # Read the policy once: jq -e alone accepts a valid final document after an invalid one.
-  jq -ces 'if length == 1 then .[0] else error("expected one JSON document") end' "$table" >"$S/substitutions.json" \
-    || refuse 'review substitutions are invalid; no substitution granted'
-  jq -e '
-    .version == 1 and (.substitutions | type == "array") and
-    all(.substitutions[]; . as $entry |
-      (.repo | type == "string" and test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) and
-      (.pr | type == "number" and . > 0 and . == floor) and
-      (.head | type == "string" and test("^[0-9a-f]{40}$")) and
-      (.base | type == "string" and test("^[0-9a-f]{40}$")) and
-      .decision == "operator-approved-ce-substitution" and
-      .review == "ce-code-review" and .resolution == "findings-fixed" and
-      (.reason | type == "string" and length > 0) and
-      (.evidence | type == "string" and
-        startswith("https://github.com/" + $entry.repo + "/pull/" + ($entry.pr | tostring) + "#issuecomment-") and
-        (ltrimstr("https://github.com/" + $entry.repo + "/pull/" + ($entry.pr | tostring) + "#issuecomment-") | test("^[0-9]+$"))) and
-      (.authorization | type == "string" and
-        startswith("https://github.com/" + $entry.repo + "/issues/") and
-        (ltrimstr("https://github.com/" + $entry.repo + "/issues/") | test("^[0-9]+#issuecomment-[0-9]+$")))) and
-    (.substitutions | group_by([.repo,.pr,.head,.base]) | all(length == 1))
-  ' "$S/substitutions.json" >/dev/null || refuse 'review substitutions are invalid; no substitution granted'
-  jq -e --arg repo "$REPO" --argjson pr "$PR" --arg head "$HEAD" '
-    any(.substitutions[]; .repo == $repo and .pr == $pr and .head == $head)
-  ' "$S/substitutions.json" >/dev/null || return 1
-  gh pr view "$PR" --repo "$REPO" --json headRefOid,baseRefOid >"$S/identity.json" \
-    || retry 'review substitution identity could not be read; nothing merged'
-  jq -e 'all(.headRefOid,.baseRefOid; type == "string" and test("^[0-9a-f]{40}$"))' "$S/identity.json" >/dev/null \
-    || retry 'review substitution identity is unreadable; nothing merged'
-  jq -ce --arg repo "$REPO" --argjson pr "$PR" --arg head "$HEAD" --slurpfile identity "$S/identity.json" '
-    [.substitutions[] | select(.repo == $repo and .pr == $pr and .head == $head
-      and .head == $identity[0].headRefOid and .base == $identity[0].baseRefOid)]
-    | if length == 1 then .[0] else empty end
-  ' "$S/substitutions.json" >"$S/substitution.json"
-}
-check_substitution_identity() {
-  [ "$SUBSTITUTION" = 1 ] || return 0
-  gh pr view "$PR" --repo "$REPO" --json headRefOid,baseRefOid >"$S/identity.json" \
-    || retry 'review substitution identity could not be read; nothing merged'
-  jq -e --arg head "$HEAD" --slurpfile decision "$S/substitution.json" '
-    .headRefOid == $head and .headRefOid == $decision[0].head and .baseRefOid == $decision[0].base
-  ' "$S/identity.json" >/dev/null || refuse 'review substitution identity no longer matches the approved head and base; nothing merged'
-}
-
-# An expired round-budget summary is not a missing review. Recover only through
-# the runtime's no-spend proof/decision API; never rebuild its records or dispatch
-# an effect. Recheck after CI/freezes, immediately before each merge attempt.
-DURABLE_REVIEW=0 PROOF_SEQ=0
-check_retained_review() {
-  local runtime="${PRO_GATE_HOME:-$HOME/.pro-review-daemon}" plugin="$HERE/../plugins/pro-gate"
-  local fields version cid cv cd xd checkout proof decision
-  local oracle="$runtime/oracle-review.sh" resolver="$plugin/skills/pro-gate/scripts/resolve-identity.sh"
-  [ -x "$oracle" ] && [ -x "$resolver" ] && [ -f "$runtime/lib.sh" ] \
-    || refuse "a Pro round is due ($WHY); no usable retained review runtime is available"
-  fields=$(CLAUDE_PLUGIN_ROOT="$plugin" PRO_GATE_PLUGIN_MANIFEST="$plugin/.claude-plugin/plugin.json" "$resolver") \
-    || refuse 'the promoted Pro review identity is unreadable'
-  IFS=$'\t' read -r version cid cv cd xd <<<"$fields"
-  [ -f "$runtime/VERSION" ] && [ "$(tr -d '[:space:]' <"$runtime/VERSION")" = "$version" ] \
-    || refuse 'Pro runtime version differs from the promoted adapter; align them before landing'
-  jq -e --arg id "$cid" --argjson v "$cv" --arg cd "$cd" --arg xd "$xd" \
-    '. == {contract_id:$id,contract_version:$v,contract_digest:$cd,corpus_digest:$xd}' \
-    "$runtime/review-decision-v1.json" >/dev/null \
-    || refuse 'Pro runtime identity differs from the promoted adapter'
-  checkout=$(git rev-parse --show-toplevel) || refuse 'retained review validation needs a local PR worktree'
-  [ "$(git rev-parse HEAD)" = "$HEAD" ] \
-    || refuse "retained review validation must run from PR #$PR at ${HEAD:0:12}; no review was started"
-  PROOF_SEQ=$((PROOF_SEQ + 1))
-  proof="$S/review-proof-$PROOF_SEQ"
-  decision="$S/review-decision.json"
-  "$oracle" --prepare-review-evidence "$proof" --repo "$checkout" \
-    --pr "https://github.com/$REPO/pull/$PR" --candidate-head "$HEAD" >"$S/review-paths.json" \
-    || refuse 'fresh Pro review evidence could not be prepared; no review was started'
-  PRO_GATE_REVIEW_ENDPOINT_PATCH="$proof/endpoint.patch" PRO_GATE_REVIEW_PR_EVIDENCE="$proof/pr-evidence.json" \
-    "$oracle" --review-decision --json --repo "$checkout" --pr "https://github.com/$REPO/pull/$PR" \
-    --diff "$proof/endpoint.patch" >"$decision" \
-    || refuse 'retained Pro review decision could not be read; no review was started'
-  # Use the shared validator, including its reducer replay, rather than trusting
-  # a plausible outer action or a successful command exit. Keep sourcing scoped.
-  if ! (
-    # shellcheck source=/dev/null
-    source "$runtime/lib.sh"
-    [ "$(pg_review_decision_identity_json)" = "$(jq -cS . "$runtime/review-decision-v1.json")" ] &&
-      jq -es 'length == 1' "$decision" >/dev/null &&
-      pg_review_decision_envelope_valid "$decision"
-  ); then refuse 'retained Pro review decision is invalid or incompatible'; fi
-  jq -e --arg owner "${REPO%/*}" --arg repo "${REPO#*/}" --argjson pr "$PR" --arg head "$HEAD" '
-    .facts.target == {host:"github.com",owner:$owner,repo:$repo,pr:$pr,head_oid:$head} and
-    .action == "allow-existing-merge-workflow" and .effect_request.execution_class == "report-only" and
-    .facts.open_blocking == 0
-  ' "$decision" >/dev/null \
-    || refuse "retained Pro review does not authorize this merge ($(jq -r .reason "$decision")); no review was started"
-  gh pr view "$PR" --repo "$REPO" --json headRefOid,baseRefOid >"$S/review-identity.json" \
-    || retry 'retained review target could not be rechecked; nothing merged'
-  jq -e --arg head "$HEAD" --slurpfile proof "$proof/pr-evidence.json" '
-    .headRefOid == $head and .headRefOid == $proof[0].metadata.target.head_oid and
-    .baseRefOid == $proof[0].metadata.target.base_oid
-  ' "$S/review-identity.json" >/dev/null \
-    || refuse 'retained review target changed after proof preparation; nothing merged'
-  [ "$(git rev-parse HEAD)" = "$HEAD" ] || refuse 'local review head changed; nothing merged'
-  say "Pro round due ($WHY): retained review permits this merge ($(jq -r .reason "$decision"))"
-}
-
-# 2. A due Pro round must have finished, unless this exact identity has a
-# separately reviewed operator-approved substitute. Neither path skips CI.
-gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" --jq '.[].filename' >"$S/files.txt" \
-  || retry "PR #$PR file list unreadable"
-WHY=""
-if grep -q -E '^\.github/' "$S/files.txt"; then WHY=".github/"; fi
-if grep -q -E '(^|/)migrations?/' "$S/files.txt"; then WHY="${WHY:+$WHY, }a migrations directory"; fi
-if [ "$PRO" = 1 ]; then WHY="${WHY:+$WHY, }--pro"; fi
-if [ -n "$WHY" ] && select_substitution; then
-  SUBSTITUTION=1
-  NOTE="operator-approved CE substitution; not a Pro pass"
-  say "$NOTE for $REPO#$PR at $HEAD; evidence $(jq -r .evidence "$S/substitution.json")"
-elif [ -n "$WHY" ]; then
-  REC="${PRO_GATE_ROUNDS_DIR:-${PRO_GATE_HOME:-$HOME/.pro-review-daemon}/rounds}/${REPO/\//-}-$PR.last"
-  if [ ! -e "$REC" ] && [ ! -L "$REC" ]; then
-    DURABLE_REVIEW=1
-    check_retained_review
-  else
-  EPOCH="" P0="" P1=""
-  IFS=$'\t' read -r EPOCH P0 P1 <"$REC" || true
-  [[ "$EPOCH" =~ ^[0-9]+$ && "$P0" =~ ^[0-9]+$ && "$P1" =~ ^[0-9]+$ ]] || refuse "the Pro rounds record $REC is unreadable"
-  if [ "$P0" = 0 ] && [ "$P1" = 0 ]; then
-    say "Pro round due ($WHY): the last completed round left 0 open P0/P1"
-  elif [ "$PRO_FIXED" = 1 ]; then
-    # Committer dates of the PR's own (non-merge) commits; a base update is a merge and
-    # does not count as a fix.
-    gh api --paginate "repos/$REPO/pulls/$PR/commits?per_page=100" \
-      --jq '.[] | select((.parents | length) == 1) | .commit.committer.date' >"$S/dates.txt" \
-      || retry "PR #$PR commit list unreadable"
-    NEWER=0
-    while IFS= read -r d; do
-      t=$(date -d "$d" +%s 2>/dev/null) || continue
-      [ "$t" -le "$EPOCH" ] || NEWER=$((NEWER + 1))
-    done <"$S/dates.txt"
-    [ "$NEWER" -gt 0 ] || refuse "--pro-fixed, but PR #$PR has no commit newer than its Pro round ($(date -u -d "@$EPOCH" +%FT%TZ)); push the fixes first"
-    NOTE="the Pro round left $P0 P0 and $P1 P1 open; fixes pushed after it, no second round; not a Pro pass"
-    say "Pro round due ($WHY): $NOTE"
-  else
-    refuse "the last Pro round on PR #$PR left $P0 open P0 and $P1 open P1; fix them, push (no second round), then re-run with --pro-fixed"
-  fi
-  fi
-fi
-
-# 3. What the base branch requires: rulesets and classic protection, unioned (either alone
+# 2. What the base branch requires: rulesets and classic protection, unioned (either alone
 # undercounts). A 404 from classic protection means none; anything else is not a "none",
 # with one exception. A private repo on a plan without branch protection (a free personal
 # account) cannot carry rulesets or protection at all, and GitHub answers both reads with a
@@ -365,11 +248,6 @@ REQUIRED=$(jq -cn --slurpfile r "$S/rules.json" --slurpfile c "$S/classic.json" 
 STRICT=$(jq -rn --slurpfile r "$S/rules.json" --slurpfile c "$S/classic.json" \
   '[$r[0][] | select(.type == "required_status_checks") | .parameters.strict_required_status_checks_policy] + [$c[0].strict // false] | any')
 QUEUE=$(jq -r 'any(.[]; .type == "merge_queue")' "$S/rules.json")
-# GitHub atomically pins only the head. A base read cannot bind a delayed queued merge.
-if [ "$SUBSTITUTION" = 1 ] && [ "$QUEUE" = true ]; then
-  refuse 'CE substitution cannot use a merge queue; the base identity is only a fresh pre-merge read'
-fi
-
 # Every reported check and every required one. A check passes on SUCCESS, SKIPPED or
 # NEUTRAL, as GitHub's merge does. Within one workflow a not-yet-finished run (a queued
 # re-run) is pending; otherwise the last to complete stands, so a re-run replaces the
@@ -432,7 +310,6 @@ wait_checks() {
 }
 
 update_branch() {
-  [ "$SUBSTITUTION" = 0 ] || refuse 'review substitution identity would change on a branch update; obtain a new operator decision after updating separately'
   [ "$UPDATES" -lt "$MAX_UPDATES" ] || refuse "PR #$PR is still behind $BASE after $UPDATES update(s); $BASE keeps moving, re-run later"
   gh pr update-branch "$PR" --repo "$REPO" >&2 || retry "updating PR #$PR's branch from $BASE failed"
   UPDATES=$((UPDATES + 1))
@@ -498,7 +375,7 @@ wait_freeze() {
   done
 }
 
-# 4. Wait, merge the exact head; on a strict base with no queue, update a behind branch first.
+# 3. Wait, merge the exact head; on a strict base with no queue, update a behind branch first.
 if [ "$STRICT" = true ] && [ "$QUEUE" = false ] && [ "$(jq -r .mergeStateStatus "$S/pr.json")" = BEHIND ]; then
   update_branch
 fi
@@ -506,8 +383,6 @@ while :; do
   wait_checks
   check_closes
   if wait_freeze; then continue; fi
-  check_substitution_identity
-  if [ "$DURABLE_REVIEW" = 1 ]; then check_retained_review; fi
   if gh pr merge "$PR" --repo "$REPO" --squash --match-head-commit "$HEAD" >"$S/merge.out" 2>&1; then break; fi
   # The command can fail after GitHub merged (a client timeout): read the state before deciding.
   POST=$(gh pr view "$PR" --repo "$REPO" --json state,mergeStateStatus --jq '"\(.state) \(.mergeStateStatus)"') \
@@ -520,7 +395,7 @@ while :; do
   esac
 done
 
-# 5. Wait for the merge. A PR seen in a merge queue is waited on until --queue-wait runs out;
+# 4. Wait for the merge. A PR seen in a merge queue is waited on until --queue-wait runs out;
 # out of the queue and still open twice in a row means the queue dropped it.
 STATE_QUERY='query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state isInMergeQueue mergeCommit{oid}}}}'
 QUEUED=0 GONE=0 TRIES=0

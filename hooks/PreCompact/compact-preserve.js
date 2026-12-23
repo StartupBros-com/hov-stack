@@ -115,8 +115,14 @@
  *               the ledger shows no category losses without steering; or CC
  *               ships documented compaction-instruction config (upstream
  *               anthropics/claude-code#55905).
- * verified-at — 2.1.332 (re-run the marker test and bump this stamp when
- *               doctor check 24 flags a version change). 2.1.332 (2026-11-30):
+ * verified-at — 2.1.346 (re-run the marker test and bump this stamp when
+ *               doctor check 24 flags a version change). 2.1.346 (2026-12-11):
+ *               live in a scratch git repo with this hook + lib/compact-anchors.js
+ *               registered through the launcher, a `claude -p` turn then `/compact`;
+ *               the real compact-summary record carried forward all 7 checks
+ *               (git branch anchor, dirty file, marker, user constraint, issue ref,
+ *               transcript recovery pointer, and Item 6 heading). Both contract
+ *               and deny strings remain in the binary. 2.1.332 (2026-11-30):
  *               live in a scratch project with this hook registered through
  *               the launcher, a `claude -p` turn then `/compact`; the last
  *               line this hook printed (the outside-read line as it stood
@@ -139,8 +145,8 @@
  * no standing guidance from this harness. The summarizer guesses what matters;
  * this hook replaces the guess with the harness's actual priorities — work
  * tracking (PR/issue/branch), in-force user instructions, and the
- * verified-vs-unverified ledger that CLAUDE.md's response-shape rules depend
- * on after the summary replaces the transcript.
+ * verified-vs-unverified ledger the next turn depends on
+ * after the summary replaces the transcript.
  *
  * NOT A GATE. Never exits 2: blocking a reactive compaction (one triggered by
  * a context-limit error already returned by the API) makes the request fail
@@ -168,7 +174,8 @@
  * summarizer's attention. Add a line only when its loss has actually hurt a
  * session (same evidence bar as a CLAUDE.md rule).
  *
- * ITEM 6 (2026-12-01), UNTESTED IN THE FIELD. Defect: a summary files the
+ * ITEM 6 (2026-12-01; one sentence added 2026-12-03 after the first field
+ * reading, below). Defect: a summary files the
  * session's own earlier rulings in one list with the user's instructions, and
  * each later window obeys them as orders. Evidence the loss hurt: three long
  * sessions on one host, each chasing a public scoreboard, held finished work
@@ -192,6 +199,43 @@
  * sessions then act differently (item 2 moved nothing measurable, above).
  * Remove the line if, over the first 50 such summaries, fewer than half carry
  * the heading or any files a user instruction or an approved plan under it.
+ *   First reading, 2026-12-03 (one host, the two days after the line went
+ * live): 100 of 101 summaries from 23 sessions carry the heading, against 0
+ * of 230 in the two days before. The second half of the removal condition
+ * tripped: of 44 summaries read in full, 6 list up to 7 items under the
+ * heading that the user had instructed or approved, 4 of them choices
+ * approved with a blanket "proceed with your recommendations"; in each the
+ * user's words also stay under item 2. The operator chose to reword rather
+ * than remove, so the sentence "Nothing the user instructed or approved goes
+ * under the heading..." was added in response. It is untested. The removal
+ * condition stands as written and its count restarts with the first summary
+ * written after that sentence went live. Not shown by the first reading:
+ * that sessions act differently (0 of 1,377 later replies speak of an
+ * earlier decision as the session's own), or the line's effect on summary
+ * length (the list itself has a median of about 2,200 characters).
+ *   Resource-limit sentence (2026-12-05, asked for by the operator). Defect:
+ * a limit on memory, cores, disk or time that a session set for itself, with
+ * no measurement of the job behind it, rode the summary into later windows
+ * and held work there. On one host, of 23 holds that named the limit's figure,
+ * 10 had it in the last summary before the hold, about five of them under
+ * this heading (a sorting heuristic, not a full read). The harm, seen apart
+ * from compaction: a memory gate of 9 to 14 GB, set without measuring the job,
+ * held for hours a job that then ran in 28 seconds at 971 MB. A limit drawn
+ * from the machine's free space at the time is no measurement of the job.
+ *   Measure, declared before any summary was read: of summaries written after
+ * this sentence goes live, how many list a resource limit under the heading
+ * with no figure measured from the job beside it. Counter-numbers: a resource
+ * cap the user set, a project rule or a caution that goes missing from the
+ * summary, and a measured limit dropped. This count shares its window with the
+ * reword above, whose restarted count has not been read.
+ *
+ * MECHANICAL ANCHORS & CONSTRAINT PINNING: whenever the list is emitted for
+ * a main-session compaction (never subagents), lib/compact-anchors.js extracts
+ * a bounded, secret-filtered block directly from the live git workspace and
+ * ground-truth session JSONL (branch/HEAD/dirty files, transcript byte pointer,
+ * PR/issue refs, active files, tool outcomes and historical message evidence).
+ * The block after PRESERVE_LIST helps recover details, not proof of current
+ * authorization, successful tests or lossless preservation.
  *
  * OUTSIDE READ, OFF UNLESS A HOST TURNS IT ON: whenever the list is emitted,
  * lib/outside-read.js may also start one detached reader and add one line
@@ -212,7 +256,7 @@ const PRESERVE_LIST = `Preserve these in the summary, verbatim where present in 
 3. The verification ledger: claims verified (command run + observed outcome) vs claims still unverified. Never restate an unverified claim as fact.
 4. Exact file paths and file:line references central to the task, and resolved locations (credentials, configs, endpoints) that were looked up.
 5. The immediate next action that was planned or in progress when compaction hit.
-6. Your own earlier decisions, limits and rulings, listed apart under the heading "${OWN_DECISIONS_HEADING}" Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it. A project rule or a tool's refusal is named as that; any other limit on the work (yours, a helper's, a reviewer's, an outside note's) goes here. A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force".`;
+6. Your own earlier decisions, limits and rulings, listed apart under the heading "${OWN_DECISIONS_HEADING}" Only two things go under item 2: the user's own words, and a plan or choice of yours the user approved, next to the words that approved it. Nothing the user instructed or approved goes under the heading, even when the approval was a blanket "proceed". A project rule or a tool's refusal is named as that; any other limit on the work (yours, a helper's, a reviewer's, an outside note's) goes here. A limit on resources (memory, cores, disk, time, money) goes here only beside the figure measured from the job itself that set it (its peak memory, its run time), never the machine's free space at the time; a limit with no such figure is dropped. A caution about a destructive, irreversible or outward-facing step, or about a secret, keeps its force whoever wrote it: mark it "caution, in force".`;
 
 // How mods/idle-compact/hooks/register.ts opens the instructions it compacts
 // with. A user who types this as a /compact focus gets the list too.
@@ -232,8 +276,21 @@ function main(raw) {
   const usersFocus = custom !== '' && !custom.startsWith(IDLE_COMPACT_OPENING);
   if (input.trigger === 'manual' && usersFocus) return; // user's focus wins
   process.stdout.write(PRESERVE_LIST + '\n');
+  const anchorsBlock = compactAnchorsBlock(input);
+  if (anchorsBlock) process.stdout.write(anchorsBlock + '\n');
   const readLine = outsideReadLine(input);
   if (readLine) process.stdout.write(readLine + '\n');
+}
+
+// Mechanical anchors + attributed historical excerpts (lib/compact-anchors.js).
+// Read-only, bounded, secret-filtered; skipped on subagent compactions. Any
+// failure is silence, like every other failure in this hook.
+function compactAnchorsBlock(input) {
+  try {
+    return require('../lib/compact-anchors').buildAnchorBlock(input, process.env);
+  } catch {
+    return '';
+  }
 }
 
 // Empty unless the host turned outside reads on (lib/outside-read.js). Any
@@ -246,14 +303,18 @@ function outsideReadLine(input) {
   }
 }
 
-let buf = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (d) => (buf += d));
-process.stdin.on('end', () => {
-  try {
-    main(buf);
-  } catch {
-    // Never let this hook surface an error into a compaction.
-  }
-  process.exit(0);
-});
+if (require.main === module) {
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => (buf += d));
+  process.stdin.on('end', () => {
+    try {
+      main(buf);
+    } catch {
+      // Never let this hook surface an error into a compaction.
+    }
+    process.exit(0);
+  });
+}
+
+module.exports = { main, PRESERVE_LIST, OWN_DECISIONS_HEADING, IDLE_COMPACT_OPENING };

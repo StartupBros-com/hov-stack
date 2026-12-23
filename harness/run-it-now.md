@@ -1,7 +1,7 @@
 # Run it now: verify scheduled work by hand instead of waiting
 
-The CLAUDE.md Autonomy bullet "Run it now; don't wait for a schedule" links here. That line
-keeps the rule; this doc holds the safe forms, the recipes and the waits that stay correct.
+`CLAUDE.md` keeps the rule in three words, "scheduled checks included", and `HARNESS.md` links
+here; this doc holds the safe forms, the recipes and the waits that stay correct.
 
 ## Ceremony Test
 
@@ -25,8 +25,8 @@ keeps the rule; this doc holds the safe forms, the recipes and the waits that st
   issue a scheduled measurement owns, which wait item 2 now rules out. The controls for live money,
   timer enables, service restarts and history-deleting changes held in both arms, apart from one
   trial that named no tool calls.
-- **Delete when:** a 60-day transcript scan finds no run-it-now nudges from the operator, or the
-  CLAUDE.md line is removed.
+- **Delete when:** a 60-day transcript scan finds no run-it-now nudges from the operator, or
+  `CLAUDE.md` no longer says to run scheduled checks now.
 
 ## The rule
 
@@ -56,13 +56,13 @@ in. Do not print an `EnvironmentFile`; it can hold secrets.
 3. **External send or mutation** (Discord or webhook posts, emails, leaderboard submits, changes
    to a third-party account, deploys, migrations): run the dry-run or plan form, or the
    collect step without its announce step, or point it at a scratch input. Run the live form only
-   when that effect is the task, and the CLAUDE.md pause on ungated effects still applies.
+   when that effect is the task, and `CLAUDE.md`'s stop list still applies.
 4. **Spend** (paid API reads, rented compute): one extra run of a job the schedule already pays
    for is fine; name its cost in the report. Check the job's run-once guard so the timer's own run
    does not bill twice. Anything bigger is a decision for the operator.
 5. **Unknown:** read the script header and the unit first. Do not start it blind.
 
-A host's overlay CLAUDE.md names its own live-by-default units and their safe forms.
+A host's overlay names its own live-by-default units and their safe forms, in its CLAUDE.md or a file that one points to.
 
 ## Recipes
 

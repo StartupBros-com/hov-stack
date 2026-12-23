@@ -24,11 +24,11 @@
 #                          those catalogs that hov-stack offers and you have installed. It never
 #                          passes -y or --accept-command: if Claude Code refuses an update,
 #                          its line is shown and the rest goes on.
-#                        - updates gh, uv, cass and jsm with hov-setup's install-release.sh
+#                        - updates gh, uv and jsm with hov-setup's install-release.sh
 #                          --update, only where hov-stack installed them and the file is
 #                          unchanged since (its record is under ~/.local/state/hov-stack),
 #                          and never to an older version; one you installed some other way,
-#                          or one that updated itself (jsm, cass upgrade), is left alone.
+#                          or one that updated itself (jsm), is left alone.
 #                        - runs `uv tool upgrade` for the uv tools hov-stack offers that you
 #                          have installed, never installing one you lack; the git-tag offer is
 #                          re-installed at its current tag only when uv's own record says it was
@@ -122,8 +122,8 @@
 #      ours still runs as ~/.claude/bin/<name>. Nothing turns this off: a link you remove is
 #      reported missing by --check. setup installs none of their Python packages; gsc, ga4
 #      and vastai each say how to add theirs when it is missing.
-#      The same way, a "helpers" row links papercut (bin/papercut.py) and open-deliverable,
-#      the commands CLAUDE.md tells agents to run by name (lib/manifest.sh's HELPER_CLIS).
+#      The same way, a "helpers" row links papercut (bin/papercut.py), open-deliverable,
+#      and hov-advise, the harness helper commands agents run by name (lib/manifest.sh's HELPER_CLIS).
 #   2. Installs dcg, the destructive-command guard, with dcg/install.sh: one pinned release,
 #      checked against its checksum and a minisign signature before it lands. Its licence
 #      is shown first. A platform with no build, a missing tool or no network is a skip; a
@@ -175,6 +175,8 @@
 #                       and names taken by pack/default/retired skills, synced, plugins,
 #                       mods or an earlier accepted entry. --check names a missing link,
 #                       a shared bare name, a turned-off plugin and one Claude Code does not list.
+#        omp/models.yml linked as ~/.omp/agent/models.yml (omp's HoV Router lane) when omp
+#                       is set up; omp/overlay.yml and the rest of omp/ are read by bin/hov-omp.
 #   5. With Claude Code 2.1.76 or later on PATH (older releases refuse the hov manifest),
 #      adds the hov marketplace and installs the plugins lib/default-plugins.txt names.
 #      Then it turns on auto-update for the hov marketplace when settings.json is setup's
@@ -183,14 +185,15 @@
 #      any other settings.json it only says whether auto-update is on.
 #      --check reads what Claude Code reports installed; it writes no record of its own.
 #      Then it regenerates rules/hov-stack-tools.md: a line for each installed gh, ast-grep,
-#      codex, pro-gate and cass whose program is on PATH, and one naming the data commands
+#      codex and hov-search whose program is on PATH, and one naming the data commands
 #      PATH runs from this checkout. Only setup's own regular file is
 #      replaced or removed; into a rules/ that is a symlink it writes nothing and names the
 #      lines to add there, and it leaves a symlink or a file of yours at that path alone.
 #   6. Never reads or writes memory, projects/, credentials, or anything outside the config
 #      dir, ~/.hov-stack-backups, ~/.local (dcg and the data commands' links in ~/.local/bin;
-#      with --update also the install records under ~/.local/state/hov-stack and gh, uv,
-#      cass and jsm in ~/.local/bin) and this
+#      with --update or agy also records under ~/.local/state/hov-stack and gh, uv,
+#      and jsm in ~/.local/bin), ~/.gemini (only when agy is on PATH), links in
+#      ~/.omp/agent and ~/.local/bin/hov-omp (only when omp 19.4.10 or later is on PATH) and this
 #      checkout (its git state, with --update, and with --adopt in a shallow checkout),
 #      apart from reading the overlay. No sudo.
 #      Only dcg's download and the claude plugin commands use the network; with --update
@@ -441,7 +444,7 @@ checkout_advance() {  # checkout_advance update|sync
     # the merge. It sets pull_status itself when it stops the move.
     if ! sync_before_move; then return 0; fi
   fi
-  if ! out=$(git_in -c merge.autostash=false merge --ff-only '@{u}' 2>&1); then
+  if ! out=$(git_in -c merge.autostash=false merge --ff-only --no-overwrite-ignore '@{u}' 2>&1); then
     first=$(printf '%s\n' "$out" | grep -m1 '^error:') || first=${out%%$'\n'*}
     pull_first=$first
     pull_status=ffrefused
@@ -450,6 +453,12 @@ checkout_advance() {  # checkout_advance update|sync
   new=$(git_in rev-parse HEAD)
   pull_new=$new
   pull_status=moved
+}
+checkout_history_hint() {
+  if command -v python3 >/dev/null 2>&1 && [ -f "$HOV_STACK/scripts/plugin-delivery-report.py" ]; then
+    printf 'Checkout changes: python3 -IB %q --history %s %s\n' "$HOV_STACK/scripts/plugin-delivery-report.py" "$1" "$2"
+  fi
+  return 0
 }
 update_checkout() {
   local head ahead
@@ -462,7 +471,8 @@ update_checkout() {
       urow checkout skipped "$HOV_STACK has no commits, so there is nothing to pull" ;;
     handoff)
       echo "hov-stack: ${pull_old:0:7} -> ${head:0:7}"
-      urow checkout ok "updated ${pull_old:0:7} -> ${head:0:7}" ;;
+      urow checkout ok "updated ${pull_old:0:7} -> ${head:0:7}"
+      checkout_history_hint "$pull_old" "$head" ;;
     detached)
       urow checkout skipped "HEAD is detached, so there is no branch to pull: git -C $HOV_STACK switch <your branch>, then re-run ./setup --update" ;;
     noupstream)
@@ -747,7 +757,8 @@ const a = ver(ref), b = ver(want);
 console.log(a && b && (a[0] - b[0] || a[1] - b[1] || a[2] - b[2]) < 0 ? "older-tag" : "other-rev");'
 
 update_plugins() {  # marketplaces and plugins; needs the hov marketplace listed
-  local mjson pjson plan line name id m_ok=0 m_fail=0 p_ok=0 p_fail=0 out marks="" plugs="" detail
+  local mjson pjson after plan line name id m_ok=0 m_fail=0 p_ok=0 p_fail=0 out marks="" detail
+  local plugs=()
   echo "hov-stack: refreshing the marketplaces hov-stack offers plugins from"
   if ! mjson=$(claude plugin marketplace list --json) || ! pjson=$(claude plugin list --json); then
     urow refresh skipped "could not read what Claude Code lists: re-run ./setup --update"
@@ -760,7 +771,7 @@ update_plugins() {  # marketplaces and plugins; needs the hov marketplace listed
   while IFS= read -r line; do
     case "$line" in
       'M '*) marks="$marks ${line#M }" ;;
-      'P '*) plugs="$plugs ${line#P }" ;;
+      'P '*) plugs+=("${line#P }") ;;
     esac
   done <<EOF
 $plan
@@ -772,24 +783,37 @@ EOF
     if out=$(claude plugin marketplace update "$name" 2>&1 < /dev/null); then m_ok=$((m_ok + 1)); else m_fail=$((m_fail + 1)); fi
     [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/  /'
   done
-  [ -z "$plugs" ] || echo "hov-stack: updating the plugins hov-stack offers that you have installed"
-  for id in $plugs; do
+  if [ -n "${plugs[0]:-}" ]; then
+    echo "hov-stack: updating the plugins hov-stack offers that you have installed"
+  fi
+  for id in ${plugs[@]+"${plugs[@]}"}; do
     if out=$(claude plugin update "$id" --scope user 2>&1 < /dev/null); then p_ok=$((p_ok + 1)); else p_fail=$((p_fail + 1)); fi
     [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/  /'
   done
-  detail="refreshed $m_ok marketplaces, updated $p_ok plugins"
+  detail="refreshed $m_ok marketplaces, $p_ok plugin update commands completed"
   if [ $((m_fail + p_fail)) -gt 0 ]; then
     urow refresh skipped "$detail; $m_fail marketplace and $p_fail plugin commands did not finish (their lines are above; offline? re-run ./setup --update)"
   else
     urow refresh ok "$detail"
   fi
-  if [ "$p_ok" -gt 0 ]; then echo "hov-stack: Claude Code sessions started from now on load the new plugin versions."; fi
+  if [ $((p_ok + p_fail)) -eq 0 ]; then return 0; fi
+  # Reuse the list that planned the updates; take one more only when there were attempts.
+  # A successful command can be a no-op, and an error can leave a partial update.
+  if command -v python3 >/dev/null 2>&1 && [ -r "$HOV_STACK/scripts/plugin-upgrades.py" ]; then
+    if after=$(claude plugin list --json) && python3 -IB "$HOV_STACK/scripts/plugin-upgrades.py" --repo "$HOV_STACK" \
+      --installed <(printf '%s' "$pjson") <(printf '%s' "$after") ${plugs[@]+"${plugs[@]}"}; then
+      return 0
+    fi
+    echo "  Installed plugin version comparison unavailable: could not compare Claude Code lists."
+  else
+    echo "  Installed plugin version comparison unavailable: needs Python 3.9+ and the checkout's plugin-upgrades.py."
+  fi
 }
 
-update_programs() {  # gh, uv, cass, jsm through install-release.sh --update
+update_programs() {  # gh, uv, jsm through install-release.sh --update
   local t rc out first
-  echo "hov-stack: updating gh, uv, cass and jsm where hov-stack installed them"
-  for t in gh uv cass jsm; do
+  echo "hov-stack: updating gh, uv and jsm where hov-stack installed them"
+  for t in gh uv jsm; do
     rc=0
     out=$(bash "$INSTALL_RELEASE" "$t" --update 2>&1 < /dev/null) || rc=$?
     first=${out%%$'\n'*}
@@ -1322,7 +1346,7 @@ link_cmds_row() {
 commands_row() {  # commands_row run|check
   link_cmds_row commands "data command" "$1" "${DATA_CLIS[@]}"
 }
-# The helper commands CLAUDE.md names (papercut, open-deliverable): HELPER_CLIS in lib/manifest.sh.
+# The harness helper commands (papercut, open-deliverable, hov-advise): HELPER_CLIS in lib/manifest.sh.
 helpers_row() {  # helpers_row run|check
   link_cmds_row helpers "helper command" "$1" "${HELPER_CLIS[@]}"
 }
@@ -1368,6 +1392,78 @@ role_row() {
   [ -n "$role_text" ] || return 0
   if [ "$1" = check ] && [ "$role_text" != "nothing to change" ] && [ "$state" = ok ]; then state=missing; fi
   row role "$state" "$role_text"
+}
+
+# Antigravity CLI (agy) setup: silent no-op unless agy is on PATH.
+agy_run() {  # agy_run check|install
+  local output rc=0 first=""
+  agy_text=
+  command -v agy >/dev/null 2>&1 && [ -f "$HOV_STACK/agy/sync.sh" ] || return 0
+  output=$(HOV_STACK="$HOV_STACK" CLAUDE_CONFIG_DIR="$CFG" AGY_NO_DCG="${no_dcg:-0}" \
+    AGY_BACKUP_DIR="${BACKUP:-}" bash "$HOV_STACK/agy/sync.sh" "$1" 2>&1) || rc=$?
+  if [ "$1" = install ] && [ -n "$output" ]; then
+    printf '%s\n' "$output" | sed 's/^/  agy: /'
+  fi
+  if [ "$rc" -eq 0 ]; then
+    agy_text=$(printf '%s\n' "$output" | tail -n 1)
+    [ -n "$agy_text" ] || agy_text="in sync"
+  else
+    first=$(printf '%s\n' "$output" | sed -n -e '/^DRIFT: /p' -e '/^BROKEN: /p' | head -n 1)
+    [ -n "$first" ] || first=$(printf '%s\n' "$output" | tail -n 1)
+    agy_text=${first:-"agy sync $1 failed (exit $rc)"}
+  fi
+  return "$rc"
+}
+
+agy_row() {  # agy_row run|check
+  local mode=install state=ok
+  [ "$1" = check ] && mode=check
+  command -v agy >/dev/null 2>&1 && [ -f "$HOV_STACK/agy/sync.sh" ] || return 0
+  agy_run "$mode" || state=failed
+  if [ "$1" = check ] && [ "$state" = failed ]; then
+    state=missing
+    agy_text="$agy_text; run ./setup"
+  fi
+  row agy "$state" "$agy_text"
+}
+
+# omp (Oh My Pi) setup: silent unless there is an omp (on PATH, or hov-stack's own release binary,
+# omp/lib/binary.sh); when omp does not start (on the newest bun
+# found, omp/lib/bun.sh) or is below omp/OMP_VERSION's minimum, it prints why and what to do and
+# skips (exit 3 from omp/link.sh). Links only, never copies (omp/link.sh).
+omp_present() {  # omp_resolve finds an omp: the release binary scripts/omp-update.sh installed, or one on PATH (#1297)
+  [ -f "$HOV_STACK/omp/lib/binary.sh" ] || return 1
+  # shellcheck source=omp/lib/binary.sh
+  (. "$HOV_STACK/omp/lib/binary.sh" && omp_resolve && [ "$OMP_BIN_KIND" != none ])
+}
+
+omp_run() {  # omp_run check|install
+  local output rc=0
+  omp_text=
+  omp_present && [ -f "$HOV_STACK/omp/link.sh" ] || return 0
+  if overlay_usable; then
+    output=$(OMP_OVERLAY_DIR="$OVERLAY/omp" bash "$HOV_STACK/omp/link.sh" "$1" 2>&1) || rc=$?
+  else
+    output=$(bash "$HOV_STACK/omp/link.sh" "$1" 2>&1) || rc=$?
+  fi
+  if [ "$1" = install ] && [ -n "$output" ]; then
+    printf '%s\n' "$output" | sed '$d' | sed 's/^/  omp: /'
+  fi
+  omp_text=$(printf '%s\n' "$output" | tail -n 1)
+  [ -n "$omp_text" ] || omp_text="omp/link.sh $1 printed nothing (exit $rc)"
+  return "$rc"
+}
+
+omp_row() {  # omp_row run|check
+  local mode=install rc=0
+  [ "$1" = check ] && mode=check
+  omp_present && [ -f "$HOV_STACK/omp/link.sh" ] || return 0
+  omp_run "$mode" || rc=$?
+  case "$rc" in
+    0) row omp ok "$omp_text" ;;
+    3) urow omp skipped "$omp_text" ;;
+    *) if [ "$mode" = check ]; then row omp missing "$omp_text"; else row omp failed "$omp_text"; fi ;;
+  esac
 }
 
 # --adopt (#650): give a settings.json setup has no record of creating the record it would have
@@ -1918,13 +2014,51 @@ sync_merge() {
   esac
 }
 
+# Claude's tool instructions (instructions_row above): a merged change to an instructions/*.md
+# line, or a plugin installed or removed, reaches rules/hov-stack-tools.md at the next sync, not
+# only at the next full ./setup (the pr-land line of #1547 waited for a hand run). The generator
+# writes only when the file differs, atomically, and changes nothing when it cannot read the
+# installed plugins, so that failure keeps the old file and is a warning, never a failed sync.
+# It reads the plugins through claude, which --sync does not probe: no claude on PATH, no step.
+sync_rules_text='' sync_rules_failed=0
+sync_rules() {
+  local out rc=0
+  sync_rules_text='' sync_rules_failed=0
+  # --no-pull is settings-apply's foreground sync, inside a 15 s hook budget: it pulled nothing,
+  # so the next pulling sync refreshes the file instead.
+  [ "$no_pull" = 0 ] || return 0
+  command -v claude > /dev/null 2>&1 || return 0
+  # A hung claude would hold the sync lock: each of the generator's two claude calls stops at
+  # 12 s (spawnSync's own limit, which also stops claude, and needs no `timeout` command).
+  # --sync: Claude Code's PATH can be narrower than a terminal's, so the generator writes what a
+  # terminal's PATH would, and a tool this PATH misses keeps its line.
+  out=$(HOV_SETUP_CLAUDE_TIMEOUT_MS=12000 node "$HOV_STACK/plugins/hov-stack/skills/hov-setup/scripts/instructions.mjs" \
+    --config-dir "$CFG" --sync 2>&1 < /dev/null) || rc=$?
+  out=${out//$'\n'/ }
+  # An update is said, and so is a file kept because no tool is found here (--sync never
+  # removes it; ./setup does); a failed plugin read is a warning. Current, a symlinked rules/ (3)
+  # and a rules path that is the user's own (blocked: rules/...) are quiet: those are the user's
+  # layout, which ./setup --check names.
+  case "$rc:$out" in
+    "0:ok: rules/hov-stack-tools.md updated;"*) sync_rules_text="tool instructions updated (rules/hov-stack-tools.md)" ;;
+    "0:kept: "*) sync_rules_text="tool instructions not refreshed here: ${out#kept: }" ;;
+    0:*|3:*|"1:blocked: rules/"*) ;;
+    *) sync_rules_failed=1; sync_rules_text="tool instructions not refreshed: ${out#*: }" ;;
+  esac
+}
+
 # sync_main: 0 or 1, the exit status of the run.
 sync_main() {
-  local hooks_real lock_rc=0 moved=0 from= to= n pulled=0 text head mv_text=
+  local hooks_real trial lock_rc=0 moved=0 from= to= n pulled=0 text head mv_text=
   # 0. Identity.
   hooks_real=$(cd "$CFG/hooks" 2>/dev/null && pwd -P) || hooks_real=
   if [ "$hooks_real" != "$HOV_STACK/hooks" ]; then
     echo "sync: blocked: $CFG/hooks does not lead into this checkout ($HOV_STACK/hooks), so ./setup --sync from here would merge this tree's template into settings.json: run it from the checkout $CFG/hooks leads to"
+    return 1
+  fi
+  trial=$(node "$HOV_STACK/lib/settings-apply.js" --trial-overlay 2>/dev/null) || trial=
+  if [ -n "$trial" ]; then
+    echo "sync: blocked: the overlay in use is in the git worktree $trial, and every session shares $CFG/settings.json: unset HOV_STACK_OVERLAY (or XDG_CONFIG_HOME)"
     return 1
   fi
   # 1. Lock.
@@ -2004,6 +2138,24 @@ sync_main() {
   role_refresh_failed=0
   role_run refresh || role_refresh_failed=1
   if [ -n "$role_text" ] && [ "$role_text" != "nothing to change" ]; then text="$text; $role_text"; fi
+  agy_refresh_failed=0
+  if command -v agy >/dev/null 2>&1 && [ -f "$HOV_STACK/agy/sync.sh" ]; then
+    agy_run install || agy_refresh_failed=1
+    if [ "$agy_refresh_failed" = 1 ]; then
+      text="$text; agy sync warning: $agy_text"
+    elif [ -n "$agy_text" ] && [ "$agy_text" != "agy config already in sync" ]; then
+      text="$text; agy config updated"
+    fi
+  fi
+  omp_refresh_failed=0 omp_rc=0
+  omp_run install || omp_rc=$?
+  case "$omp_rc" in
+    0) case "$omp_text" in *" linked now"*) text="$text; omp links updated" ;; esac ;;
+    3) ;;
+    *) omp_refresh_failed=1; text="$text; omp link warning: $omp_text" ;;
+  esac
+  sync_rules
+  [ -z "$sync_rules_text" ] || text="$text; $sync_rules_text"
   [ "$sync_kept" = 0 ] || text="$text; $sync_kept path(s) left alone"
   if [ "$moved" = 1 ]; then
     n=$(git_in rev-list --count "$from..$to" 2>/dev/null) || n="?"
@@ -2018,9 +2170,13 @@ sync_main() {
     return 1
   fi
   [ -z "$sync_merge_warn" ] || text="$text; the merge left something for you: $sync_merge_warn"
-  # 6. Result.
+  # 6. Store the checkout range in the one result the next session sees, not
+  # just on the background process's stdout. Never include commit subjects.
   if [ "$moved" = 1 ]; then
-    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ]; then sync_finish warning "$mv_text; $text"
+    local hint
+    hint=$(checkout_history_hint "${from:0:12}" "${to:0:12}")
+    if [ -n "$hint" ]; then text="$text; $hint"; fi
+    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ] || [ "$omp_refresh_failed" = 1 ] || [ "$sync_rules_failed" = 1 ]; then sync_finish warning "$mv_text; $text"
     else sync_finish moved "$mv_text; $text"
     fi
   else
@@ -2028,7 +2184,7 @@ sync_main() {
     if [ "$pulled" = 1 ]; then text="hov-stack is up to date at ${head:0:7}; $text"
     else text="hov-stack is at ${head:0:7} (no pull); $text"
     fi
-    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ]; then sync_finish warning "$text"
+    if [ -n "$sync_merge_warn" ] || [ "$role_refresh_failed" = 1 ] || [ "$agy_refresh_failed" = 1 ] || [ "$omp_refresh_failed" = 1 ] || [ "$sync_rules_failed" = 1 ]; then sync_finish warning "$text"
     else sync_finish current "$text"
     fi
   fi
@@ -2126,6 +2282,8 @@ if [ "$check" = 1 ]; then
   fi
 
   instructions_row --check
+  agy_row check
+  omp_row check
   printf '%s\n' "${rows[@]}"
   if [ "$not_ok" -eq 0 ]; then
     echo "hov-stack --check: every step is in place."
@@ -2450,13 +2608,55 @@ if [ "$update" = 1 ]; then
   fi
   update_programs
   update_uv_tools
+  if [ -x "$HOME/.local/bin/hov-search" ] && [ -f "$HOV_STACK/scripts/install-hov-search.sh" ]; then
+    _hs_out=$(bash "$HOV_STACK/scripts/install-hov-search.sh" --if-stale --best-effort 2>&1) || _hs_rc=$?
+    if [ "${_hs_rc:-0}" -eq 0 ]; then
+      urow hov-search ok "$_hs_out"
+    else
+      urow hov-search warning "rebuild failed (exit ${_hs_rc}): ${_hs_out}"
+    fi
+    unset _hs_rc _hs_out
+  fi
+  # hov-guard's stand-ins: rebuilt where rm's is already installed, never first installed here.
+  if [ -x "${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}/rm" ] && [ -f "$HOV_STACK/scripts/install-hov-guard-rm.sh" ]; then
+    _hg_out=$(bash "$HOV_STACK/scripts/install-hov-guard-rm.sh" --if-stale --best-effort 2>&1 < /dev/null) || _hg_rc=$?
+    _hg_out=${_hg_out//$'\n'/; }  # one line for each stand-in, one for the command check
+    if [ "${_hg_rc:-0}" -eq 0 ]; then
+      case $_hg_out in
+        *"skipped ("*) urow hov-guard-rm skipped "$_hg_out" ;;
+        *) urow hov-guard-rm ok "$_hg_out" ;;
+      esac
+    else
+      urow hov-guard-rm warning "rebuild failed (exit ${_hg_rc}): ${_hg_out}"
+    fi
+    unset _hg_rc _hg_out
+  fi
+  if [ -x "$HOME/.local/bin/hov-skills" ] && [ -f "$HOV_STACK/scripts/install-hov-skills.sh" ]; then
+    _hsk_out=$(bash "$HOV_STACK/scripts/install-hov-skills.sh" --if-stale --best-effort 2>&1) || _hsk_rc=$?
+    if [ "${_hsk_rc:-0}" -eq 0 ]; then
+      urow hov-skills ok "$_hsk_out"
+    else
+      urow hov-skills warning "rebuild failed (exit ${_hsk_rc}): ${_hsk_out}"
+    fi
+    unset _hsk_rc _hsk_out
+  fi
   # jsm's skills are the user's paid account: setup names the command and leaves it to them.
   if command -v jsm >/dev/null 2>&1; then
     echo "hov-stack: jsm's skills are not updated here. To update them, run: jsm upgrade"
   fi
 fi
 
+# Keep the jsm policy shim linked whenever both hov-skills and jsm are installed.
+if [ -x "$HOME/.local/bin/hov-skills" ] && [ -x "$HOME/.local/bin/jsm" ] && [ -x "$HOV_STACK/scripts/jsm-policy-wrap.sh" ]; then
+  _hsk_shim_dir="${XDG_DATA_HOME:-$HOME/.local/share}/hov-stack/shims"
+  mkdir -p "$_hsk_shim_dir"
+  ln -sfn "$HOV_STACK/scripts/jsm-policy-wrap.sh" "$_hsk_shim_dir/jsm"
+  unset _hsk_shim_dir
+fi
+
 instructions_row
+agy_row run
+omp_row run
 role_row refresh
 echo "hov-stack: status"
 printf '%s\n' "${rows[@]}"
@@ -2478,6 +2678,14 @@ if [ "$st_commands" = ok ]; then
 fi
 if [ "$st_dcg" = ok ]; then
   echo "  - dcg, which stops a command that would wipe files or git history before it runs."
+  have_any=1
+fi
+if [ "${st_agy:-}" = ok ]; then
+  echo "  - Antigravity CLI (agy) rules, guards, skills and settings synced under ~/.gemini/."
+  have_any=1
+fi
+if [ "${st_omp:-}" = ok ]; then
+  echo "  - omp (Oh My Pi) reads these rules, skills and plugins in place; start it with hov-omp."
   have_any=1
 fi
 if [ "$st_plugins" = ok ]; then

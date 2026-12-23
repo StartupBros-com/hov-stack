@@ -211,9 +211,8 @@ Code captures the file's text once per process, so a session that was already
 running when the file changed keeps the old text until it restarts:
 
 - **In `/init.scope` or `/non-systemd`**, when `CLAUDE_CODE_TOOL_MEMORY_LIMIT`
-  is a size, that cgroup's own `memory.max` is `max`, and the user bus socket and
-  `busctl` exist, the shell asks the user manager (`StartTransientUnit`,
-  2 s timeout) to move its own PID into `hov-tool-<pid>-<n>.scope` with
+  is a size and the cgroup has no known RAM cap, the shell asks the user manager
+  (`StartTransientUnit`) to move its own PID into `hov-tool-<pid>-<n>.scope` with
   `MemoryMax=` the cap, `MemorySwapMax=` the swap bound, `TasksMax=infinity`,
   `OOMPolicy=continue` and `CollectMode=inactive-or-failed`, then waits up to
   250 ms for the move to land. `systemd-run --scope` would not do: it starts
@@ -244,10 +243,18 @@ paths handle a kill badly, as described above. An agent sees exit 137 on
 the call that overran and can rerun it with a larger
 `CLAUDE_CODE_TOOL_MEMORY_LIMIT` or `HOV_STACK_TOOL_SWAP_LIMIT=off`.
 
-The prelude fails open and never writes to stdout. Without cgroup v2, a bus,
-`busctl`, a limit, or a writable pool, the command runs where it was. A
-malformed limit, a failed `busctl` call (its first error line is quoted) or a
-move that did not land in 250 ms each print one `hov-stack:` line to stderr.
+The normal request uses `busctl --user`. If the session bus is missing or its transport
+fails, the shell checks its actual placement before trying the same unit name over
+`$XDG_RUNTIME_DIR/systemd/private`. Only that fallback needs `/usr/bin/python3` with
+PyGObject/GIO (`python3-gi` on Ubuntu). A manager or bus policy refusal is not retried.
+Each transport has a one-second budget; a queued request can still complete after a lost
+reply. The shell checks its own cgroup for the named scope and reads back the requested
+RAM and swap bounds (kernel values are rounded down to whole pages).
+
+The prelude fails open and never writes to stdout. Without cgroup v2, a configured limit
+or a writable native pool, the command runs where it was. On the re-scope path, if neither
+transport produces verified limits it warns once on stderr for that command and continues.
+It does not restart D-Bus, move the Claude session or impose an aggregate limit.
 Bash only; dash and other shells skip it. It covers Bash tool commands
 only: Claude Code itself, and MCP servers in an `/init.scope` or
 `/non-systemd` session, stay where they are.

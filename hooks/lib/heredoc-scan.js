@@ -15,7 +15,7 @@
  * ordered list of shell texts. Each text has every here-document body and
  * comment removed. The newline that ends a heredoc's opening line is kept, so
  * the text before a body and the text after its terminator stay separate
- * words (shape-rewrite's #1295 round-5 defect was the fused word). A hook
+ * words (a fused word hides the second one, #1295). A hook
  * lexes each piece on its own and never joins them, because a runnable body
  * may itself hold an unbalanced quote.
  *
@@ -226,79 +226,109 @@ function runnableKind(name) {
 // append per character left most of a deep scan's time to the garbage collector.
 function unquote(raw) {
   const n = raw.length;
-  let value = '';
+  const parts = [];
+  let modified = false;
   let dynamic = false;
   let from = 0;
   let k = 0;
   while (k < n) {
-    const c = raw[k];
-    if (c === "'") {
+    const code = raw.charCodeAt(k);
+    if (code === 39) {
+      modified = true;
       const close = raw.indexOf("'", k + 1);
       const end = close === -1 ? n : close;
-      value += raw.slice(from, k) + raw.slice(k + 1, end);
+      if (k > from) parts.push(raw.slice(from, k));
+      if (end > k + 1) parts.push(raw.slice(k + 1, end));
       k = end + 1;
       from = k;
       continue;
     }
-    if (c === '\\') {
-      value += raw.slice(from, k);
-      if (k + 1 < n && raw[k + 1] !== '\n') value += raw[k + 1];
+    if (code === 92) {
+      modified = true;
+      if (k > from) parts.push(raw.slice(from, k));
+      if (k + 1 < n && raw.charCodeAt(k + 1) !== 10) parts.push(raw[k + 1]);
       k += 2;
       from = k;
       continue;
     }
-    if (c === '"') {
-      value += raw.slice(from, k);
+    if (code === 34) {
+      modified = true;
+      if (k > from) parts.push(raw.slice(from, k));
       k += 1;
       from = k;
-      while (k < n && raw[k] !== '"') {
-        if (raw[k] === '\\' && '"\\$`'.includes(raw[k + 1])) {
-          value += raw.slice(from, k) + raw[k + 1];
-          k += 2;
-          from = k;
-          continue;
+      while (k < n) {
+        const dc = raw.charCodeAt(k);
+        if (dc === 34) break;
+        if (dc === 92) {
+          const nc = raw.charCodeAt(k + 1);
+          if (nc === 34 || nc === 92 || nc === 36 || nc === 96) {
+            if (k > from) parts.push(raw.slice(from, k));
+            parts.push(raw[k + 1]);
+            k += 2;
+            from = k;
+            continue;
+          }
+        } else if (dc === 36 || dc === 96) {
+          dynamic = true;
         }
-        if (raw[k] === '$' || raw[k] === '`') dynamic = true;
         k += 1;
       }
-      value += raw.slice(from, k);
+      if (k > from) parts.push(raw.slice(from, k));
       k += 1;
       from = k;
       continue;
     }
-    if (c === '$' && raw[k + 1] === "'") {
-      let end = k + 2;
-      while (end < n && raw[end] !== "'") end += raw[end] === '\\' ? 2 : 1;
-      value += raw.slice(from, k) + raw.slice(k + 2, Math.min(end, n));
-      k = end + 1;
-      from = k;
+    if (code === 36) {
+      if (raw.charCodeAt(k + 1) === 39) {
+        modified = true;
+        let end = k + 2;
+        while (end < n && raw.charCodeAt(end) !== 39) end += raw.charCodeAt(end) === 92 ? 2 : 1;
+        if (k > from) parts.push(raw.slice(from, k));
+        const sliceEnd = Math.min(end, n);
+        if (sliceEnd > k + 2) parts.push(raw.slice(k + 2, sliceEnd));
+        k = end + 1;
+        from = k;
+        continue;
+      }
+      dynamic = true;
+      k += 1;
       continue;
     }
-    if (c === '$' || c === '`') dynamic = true;
+    if (code === 96) dynamic = true;
     k += 1;
   }
-  if (from < n) value += raw.slice(from, n);
-  return { value, dynamic };
+  if (!modified) return { value: raw, dynamic };
+  if (from < n) parts.push(raw.slice(from, n));
+  return { value: parts.length === 1 ? parts[0] : parts.join(''), dynamic };
 }
 
 // The heredoc delimiter word starting at command[j]: its quote-removed text,
 // whether any quoting made the body literal, and the index just past it.
 function readDelimiter(command, j) {
   const n = command.length;
-  let delimiter = '';
+  const parts = [];
+  let runStart = -1;
   let quoted = false;
   let k = j;
+  const flushRun = (end) => {
+    if (runStart >= 0) {
+      parts.push(command.slice(runStart, end));
+      runStart = -1;
+    }
+  };
   while (k < n && !' \t\n;&|<>()'.includes(command[k])) {
     const c = command[k];
     if (c === "'") {
+      flushRun(k);
       quoted = true;
       const close = command.indexOf("'", k + 1);
       const end = close === -1 ? n : close;
-      delimiter += command.slice(k + 1, end);
+      if (end > k + 1) parts.push(command.slice(k + 1, end));
       k = end + 1;
       continue;
     }
     if (c === '$' && (command[k + 1] === "'" || command[k + 1] === '"')) {
+      flushRun(k);
       if (command[k + 1] === '"') {
         k += 1;
         continue;
@@ -306,37 +336,45 @@ function readDelimiter(command, j) {
       quoted = true;
       let end = k + 2;
       while (end < n && command[end] !== "'") end += command[end] === '\\' ? 2 : 1;
-      delimiter += command.slice(k + 2, Math.min(end, n));
+      const sliceEnd = Math.min(end, n);
+      if (sliceEnd > k + 2) parts.push(command.slice(k + 2, sliceEnd));
       k = end + 1;
       continue;
     }
     if (c === '"') {
+      flushRun(k);
       quoted = true;
       k += 1;
+      let dqStart = k;
       while (k < n && command[k] !== '"') {
         if (command[k] === '\\' && '"\\$`\n'.includes(command[k + 1])) {
-          if (command[k + 1] !== '\n') delimiter += command[k + 1];
+          if (k > dqStart) parts.push(command.slice(dqStart, k));
+          if (command[k + 1] !== '\n') parts.push(command[k + 1]);
           k += 2;
+          dqStart = k;
           continue;
         }
-        delimiter += command[k];
         k += 1;
       }
+      if (k > dqStart) parts.push(command.slice(dqStart, k));
       k += 1;
       continue;
     }
     if (c === '\\') {
+      flushRun(k);
       if (command[k + 1] !== '\n') {
         quoted = true;
-        if (k + 1 < n) delimiter += command[k + 1];
+        if (k + 1 < n) parts.push(command[k + 1]);
       }
       k += 2;
       continue;
     }
-    delimiter += c;
+    if (runStart < 0) runStart = k;
     k += 1;
   }
   if (k === j) return null;
+  flushRun(k);
+  const delimiter = parts.length === 0 ? '' : (parts.length === 1 ? parts[0] : parts.join(''));
   return { delimiter, quoted, end: Math.min(k, n) };
 }
 
@@ -352,32 +390,41 @@ function skipContinuations(command, j) {
 // removed, and a backslash before another character is kept with it.
 function joinContinuations(body) {
   if (!body.includes('\\\n')) return body;
-  let out = '';
+  const parts = [];
+  let from = 0;
   for (let k = 0; k < body.length; k += 1) {
     if (body[k] === '\\') {
-      if (body[k + 1] !== '\n') out += body.slice(k, k + 2);
-      k += 1;
-      continue;
+      if (body[k + 1] === '\n') {
+        if (k > from) parts.push(body.slice(from, k));
+        k += 1;
+        from = k + 1;
+      } else {
+        k += 1;
+      }
     }
-    out += body[k];
   }
-  return out;
+  if (parts.length === 0 && from === 0) return body;
+  if (from < body.length) parts.push(body.slice(from));
+  return parts.join('');
 }
 
 // The text a shell gets from an unquoted body once the outer shell has
 // expanded it: a backslash quotes only `$`, a backquote and itself, so
 // `\$(cmd)` reaches the runner as `$(cmd)`. Substitutions stay as written.
 function unescapeBody(joined) {
-  let out = '';
+  if (!joined.includes('\\')) return joined;
+  const parts = [];
+  let from = 0;
   for (let k = 0; k < joined.length; k += 1) {
     if (joined[k] === '\\' && '$`\\'.includes(joined[k + 1])) {
-      out += joined[k + 1];
+      if (k > from) parts.push(joined.slice(from, k));
+      from = k + 1;
       k += 1;
-      continue;
     }
-    out += joined[k];
   }
-  return out;
+  if (parts.length === 0 && from === 0) return joined;
+  if (from < joined.length) parts.push(joined.slice(from));
+  return parts.join('');
 }
 
 function op(value, heredoc) {
@@ -399,16 +446,20 @@ function scanCore(command, inComsub) {
   const heredocs = [];
   const safePoints = [];
   let pending = [];
-  let out = '';
+  const outParts = [];
+  let outLen = 0;
   let copyFrom = 0;
   let closedAt = -1;
 
   const remove = (start, end) => {
     if (end <= start) return;
-    out += command.slice(copyFrom, start);
+    if (start > copyFrom) {
+      outParts.push(command.slice(copyFrom, start));
+      outLen += start - copyFrom;
+    }
     copyFrom = end;
   };
-  const textLength = (at) => out.length + (at - copyFrom);
+  const textLength = (at) => outLen + (at - copyFrom);
   const cont = (j) => skipContinuations(command, j);
   const pushFrame = (frame) => {
     if (stack.length >= MAX_NESTING) throw new NestingTooDeep(MAX_NESTING);
@@ -442,7 +493,7 @@ function scanCore(command, inComsub) {
     const start = f.word.start;
     const raw = command.slice(start, i);
     const { value, dynamic } = unquote(raw);
-    const keyword = raw.replace(/\\\n/g, '');
+    const keyword = raw.includes('\\\n') ? raw.replace(/\\\n/g, '') : raw;
     // A bare `]]` ends the conditional even when `=~` was a literal operand
     // (for example `[[ -n =~ ]]`), not the binary regex operator.
     if (f.conditional && keyword === ']]') {
@@ -489,7 +540,8 @@ function scanCore(command, inComsub) {
   // the joined line with the delimiter, so `x \` then `EOF` ends nothing.
   // `physical` maps an offset in the joined line back into the command.
   const readLine = (pos, joins) => {
-    let line = '';
+    const parts = [];
+    let lineLen = 0;
     const segments = [];
     let p = pos;
     for (;;) {
@@ -497,14 +549,19 @@ function scanCore(command, inComsub) {
       const atEof = lineEnd === -1;
       if (atEof) lineEnd = n;
       let run = 0;
-      while (run < lineEnd - p && command[lineEnd - 1 - run] === '\\') run += 1;
-      segments.push([line.length, p]);
+      if (joins && !atEof) {
+        while (run < lineEnd - p && command.charCodeAt(lineEnd - 1 - run) === 92) run += 1;
+      }
+      segments.push([lineLen, p]);
       if (joins && !atEof && run % 2 === 1) {
-        line += command.slice(p, lineEnd - 1);
+        const piece = command.slice(p, lineEnd - 1);
+        parts.push(piece);
+        lineLen += piece.length;
         p = lineEnd + 1;
         continue;
       }
-      line += command.slice(p, lineEnd);
+      const piece = command.slice(p, lineEnd);
+      const line = parts.length === 0 ? piece : (parts.push(piece), parts.join(''));
       const physical = (at) => {
         let s = segments.length - 1;
         while (s > 0 && segments[s][0] > at) s -= 1;
@@ -517,41 +574,88 @@ function scanCore(command, inComsub) {
   const readBodies = (pos) => {
     const startText = textLength(pos);
     const first = pos;
+    const sameLineEnd = first - 1;
     const inSubstitution = stack.some((fr) => fr.kind === 'cmd' && (fr.sub === 'comsub' || fr.sub === 'procsub'));
-    while (pending.length) {
-      const h = pending.shift();
+    let pIdx = 0;
+    while (pIdx < pending.length) {
+      const h = pending[pIdx];
+      pIdx += 1;
+      h.sameLineEnd = sameLineEnd;
       h.startText = startText;
       h.bodyStart = pos;
       let closesParen = false;
-      for (;;) {
-        const { line, lineEnd, atEof, physical } = readLine(pos, !h.quoted);
-        const cmp = h.dash ? line.replace(/^\t+/, '') : line;
-        if (cmp === h.delimiter) {
-          h.bodyEnd = pos;
-          h.terminated = true;
-          pos = atEof ? n : lineEnd + 1;
-          break;
+      if (h.quoted) {
+        // Quoted heredocs perform no backslash-newline continuation joining, so
+        // scan line-by-line directly in `command` without per-line slices or closures.
+        const delim = h.delimiter;
+        const dLen = delim.length;
+        for (;;) {
+          let lineEnd = command.indexOf('\n', pos);
+          const atEof = lineEnd === -1;
+          if (atEof) lineEnd = n;
+          let cmpStart = pos;
+          if (h.dash) {
+            while (cmpStart < lineEnd && command.charCodeAt(cmpStart) === 9) cmpStart += 1;
+          }
+          const cmpLen = lineEnd - cmpStart;
+          if (cmpLen === dLen && command.startsWith(delim, cmpStart)) {
+            h.bodyEnd = pos;
+            h.terminated = true;
+            pos = atEof ? n : lineEnd + 1;
+            break;
+          }
+          if (inSubstitution && cmpLen > dLen && command.startsWith(delim, cmpStart)) {
+            let q = cmpStart + dLen;
+            while (q < lineEnd && (command.charCodeAt(q) === 32 || command.charCodeAt(q) === 9)) q += 1;
+            if (q < lineEnd && command.charCodeAt(q) === 41) {
+              h.bodyEnd = pos;
+              h.terminated = true;
+              pos = cmpStart + dLen;
+              closesParen = true;
+              break;
+            }
+          }
+          if (atEof) {
+            h.bodyEnd = n;
+            h.terminated = false;
+            pos = n;
+            break;
+          }
+          pos = lineEnd + 1;
         }
-        if (inSubstitution && cmp.startsWith(h.delimiter) && /^[ \t]*\)/.test(cmp.slice(h.delimiter.length))) {
-          h.bodyEnd = pos;
-          h.terminated = true;
-          pos = physical(line.length - cmp.length + h.delimiter.length);
-          closesParen = true;
-          break;
+      } else {
+        for (;;) {
+          const { line, lineEnd, atEof, physical } = readLine(pos, true);
+          const cmp = h.dash ? line.replace(/^\t+/, '') : line;
+          if (cmp === h.delimiter) {
+            h.bodyEnd = pos;
+            h.terminated = true;
+            pos = atEof ? n : lineEnd + 1;
+            break;
+          }
+          if (inSubstitution && cmp.startsWith(h.delimiter) && /^[ \t]*\)/.test(cmp.slice(h.delimiter.length))) {
+            h.bodyEnd = pos;
+            h.terminated = true;
+            pos = physical(line.length - cmp.length + h.delimiter.length);
+            closesParen = true;
+            break;
+          }
+          if (atEof) {
+            h.bodyEnd = n;
+            h.terminated = false;
+            pos = n;
+            break;
+          }
+          pos = lineEnd + 1;
         }
-        if (atEof) {
-          h.bodyEnd = n;
-          h.terminated = false;
-          pos = n;
-          break;
-        }
-        pos = lineEnd + 1;
       }
       h.end = pos;
       const raw = command.slice(h.bodyStart, h.bodyEnd);
       h.body = raw.endsWith('\n') ? raw.slice(0, -1) : raw;
       if (closesParen) break;
     }
+    if (pIdx >= pending.length) pending = [];
+    else pending = pending.slice(pIdx);
     remove(first, pos);
     return pos;
   };
@@ -820,7 +924,21 @@ function scanCore(command, inComsub) {
       return i + 1;
     }
     startWord(f, i);
-    return i + 1;
+    let next = i + 1;
+    if (!f.regexWord && !f.patternDepth) {
+      while (next < n) {
+        const c = command.charCodeAt(next);
+        if (
+          (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) ||
+          c === 95 || c === 45 || c === 46 || c === 47 || c === 61 || c === 58 || c === 44
+        ) {
+          next += 1;
+        } else {
+          break;
+        }
+      }
+    }
+    return next;
   };
 
   const arithStep = (f, i) => {
@@ -866,27 +984,42 @@ function scanCore(command, inComsub) {
   let i = 0;
   while (i < n && closedAt === -1) {
     const f = stack[stack.length - 1];
-    const ch = command[i];
     if (f.kind === 'cmd') {
       i = cmdStep(f, i);
     } else if (f.kind === 'sq') {
-      if (ch === "'") stack.pop();
-      i += 1;
+      const close = command.indexOf("'", i);
+      if (close === -1) {
+        i = n;
+      } else {
+        stack.pop();
+        i = close + 1;
+      }
     } else if (f.kind === 'ansi') {
+      const ch = command[i];
       if (ch === '\\') i += 2;
       else {
         if (ch === "'") stack.pop();
         i += 1;
       }
     } else if (f.kind === 'dq') {
-      if (ch === '\\') i += 2;
-      else if (ch === '"') {
+      const c = command.charCodeAt(i);
+      if (c === 92) i += 2;
+      else if (c === 34) {
         stack.pop();
         i += 1;
-      } else if (ch === '`') i = backtick(i);
-      else if (ch === '$') i = dollar(i);
-      else i += 1;
+      } else if (c === 96) i = backtick(i);
+      else if (c === 36) i = dollar(i);
+      else {
+        let j = i + 1;
+        while (j < n) {
+          const jc = command.charCodeAt(j);
+          if (jc === 92 || jc === 34 || jc === 96 || jc === 36) break;
+          j += 1;
+        }
+        i = j;
+      }
     } else if (f.kind === 'brace') {
+      const ch = command[i];
       if (ch === '\\') i += 2;
       else if (ch === '}') {
         stack.pop();
@@ -906,8 +1039,15 @@ function scanCore(command, inComsub) {
   }
   const end = Math.min(i, n);
   for (let k = stack.length - 1; k >= 0; k -= 1) if (stack[k].kind === 'cmd') endWord(stack[k], end);
-  const text = out + command.slice(copyFrom);
+  let text;
+  if (outParts.length === 0) {
+    text = copyFrom === 0 ? command : command.slice(copyFrom);
+  } else {
+    if (copyFrom < n) outParts.push(command.slice(copyFrom));
+    text = outParts.join('');
+  }
   for (const h of pending) {
+    h.sameLineEnd = undefined;
     h.startText = text.length;
     h.bodyStart = n;
     h.bodyEnd = n;
@@ -922,8 +1062,8 @@ function scanCore(command, inComsub) {
 // one after. The verdict helpers below memoize per frame (segment bounds,
 // describe, compound parents, pipe walks), because many heredocs can share a
 // command or a pipeline (`cat <<A <<B …`, `cat <<A | cat <<B | …`) and
-// redoing that work for each was quadratic; shape-rewrite.test.js times
-// thousands of heredocs on one line through heavy-job-admission.
+// redoing that work for each was quadratic; heredoc-scan.test.js times
+// thousands of heredocs on one line.
 function segmentAt(frame, idx) {
   const tokens = frame.tokens;
   if (!frame.segStart) {
@@ -1099,10 +1239,11 @@ function compoundPairs(tokens) {
       cmdPos = false;
       continue;
     }
+    const closers = COMPOUND_CLOSERS.get(word);
     if (COMPOUND_OPENERS.has(word)) {
       open(k, word);
       cmdPos = word !== 'for' && word !== 'select' && word !== 'case';
-    } else if (COMPOUND_CLOSERS.has(word) && top && COMPOUND_CLOSERS.get(word).includes(top.kind)) {
+    } else if (closers && top && closers.includes(top.kind)) {
       close(k);
       cmdPos = false;
     } else if (word === 'function') {
@@ -1314,15 +1455,16 @@ function isAssignmentWord(d, j, t) {
 // b.md)` names no file itself. An open substitution runs to the word's end.
 function literalValue(children, t) {
   if (!children) return t.value;
-  let text = '';
+  const parts = [];
   let from = 0;
   for (const c of children) {
     const s = c.srcStart - t.start;
     if (!(s >= from && s < t.raw.length)) continue;
-    text += t.raw.slice(from, s);
+    if (s > from) parts.push(t.raw.slice(from, s));
     from = c.srcEnd === undefined ? t.raw.length : Math.min(t.raw.length, c.srcEnd + 1 - t.start);
   }
-  return unquote(text + t.raw.slice(from)).value;
+  if (from < t.raw.length) parts.push(t.raw.slice(from));
+  return unquote(parts.length === 1 ? parts[0] : parts.join('')).value;
 }
 
 // What a DATA command's output reaches and the files it writes, once per
@@ -1438,6 +1580,7 @@ function scanHeredocs(command) {
       end: h.end,
       terminated: h.terminated,
       body: h.body,
+      sameLineEnd: h.sameLineEnd,
       runnable: verdict.runnable,
       kind: verdict.kind,
       consumer: verdict.consumer,
@@ -1492,4 +1635,45 @@ function executedPieces(command, { maxDepth = DEFAULT_MAX_DEPTH } = {}) {
   return pieces;
 }
 
-module.exports = { executedPieces, scanHeredocs, NestingTooDeep, MAX_NESTING, DATA_COMMANDS, INTERPRETER };
+/**
+ * True iff `needle` appears in `str` with only shell quote/escape glue
+ * (`'`, `"`, `\`, `$`, `\n`) allowed between consecutive characters of `needle`.
+ * Sound necessary condition for any literal, quote-split, backslash-escaped,
+ * `$''`-split, or backslash-newline-continued spelling without false hits
+ * across unrelated lines of long scripts.
+ */
+function hasTokenSpan(str, needle) {
+  const nLen = needle.length;
+  if (nLen === 0) return true;
+  const first = needle[0];
+  const sLen = str.length;
+  let pos = str.indexOf(first, 0);
+  while (pos !== -1) {
+    let i = pos + 1;
+    let j = 1;
+    while (j < nLen && i < sLen) {
+      const c = str.charCodeAt(i);
+      if (c === needle.charCodeAt(j)) {
+        j += 1;
+        i += 1;
+      } else if (c === 39 || c === 34 || c === 92 || c === 36 || c === 10) {
+        i += 1;
+      } else {
+        break;
+      }
+    }
+    if (j === nLen) return true;
+    pos = str.indexOf(first, pos + 1);
+  }
+  return false;
+}
+
+module.exports = {
+  executedPieces,
+  scanHeredocs,
+  NestingTooDeep,
+  MAX_NESTING,
+  DATA_COMMANDS,
+  INTERPRETER,
+  hasTokenSpan,
+};

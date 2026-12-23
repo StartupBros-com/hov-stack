@@ -1838,3 +1838,23 @@ test('a gap count with no room leaves the row that width draws without a read, t
   }
   assert.ok(band > 0, 'no width had room for "fast" and none for the count');
 }));
+
+test('servedModel falls back from 64 KiB fast tail to 1 MiB when the final assistant record exceeds 64 KiB', () => {
+  const f = fixture();
+  try {
+    const bigAssistant = {
+      type: 'assistant',
+      timestamp: new Date().toISOString(),
+      message: { model: 'gpt-6.1-sol', content: 'x'.repeat(80000) },
+    };
+    const transcript = writeTranscript(f, [
+      assistant('claude-opus-5-5', { timestamp: new Date(Date.now() - 60000).toISOString() }),
+      bigAssistant,
+    ]);
+    const output = runStatusline(f, 'gpt', { transcript });
+    assert.match(output, /last reply gpt-6\.1-sol/, output);
+    assert.doesNotMatch(output, /last reply claude-opus-5-5/, output);
+  } finally {
+    fs.rmSync(f.dir, { recursive: true, force: true });
+  }
+});

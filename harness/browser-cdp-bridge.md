@@ -51,8 +51,8 @@ WSL 127.0.0.1:9223 ──wsl-cdp-forward.py──► WIN_IP:9224 ──netsh por
 
 Every constant is load-bearing:
 
-- **9223/9224, never 9222** — the pro-gate oracle bridge's Chrome owns
-  `127.0.0.1:9222` inside WSL (Xvfb + ChatGPT profile). `wsl-cdp up` refuses any
+- **9223/9224, never 9222** — 9222 is Chrome's usual debug port, so another
+  browser inside WSL may already hold it (the retired pro-gate bridge did). `wsl-cdp up` refuses any
   port that has a foreign listener rather than fighting it. (`WSL_CDP_PORT` /
   `WSL_CDP_PROXY_PORT` override, but the defaults exist for this reason.)
 - **WSL listen port == browser's debug port** — DevTools echoes the request Host
@@ -93,8 +93,9 @@ Every constant is load-bearing:
   portproxy + firewall rules. TOCTOU-free (the PowerShell body is passed inline via
   `-EncodedCommand`, no swappable on-disk artifact). Idempotent (delete-then-add;
   run twice ⇒ still one rule).
-- Agent verbs: `tabs` · `open URL` · `close ID` · `eval JS [TAB]` · `text [TAB]` ·
-  `screenshot [FILE] [TAB]` (the last three need node ≥22 — built-in WebSocket; the
+- Agent verbs: `read URL` (a background tab that closes itself) · `tabs` ·
+  `open URL` · `close ID...` · `hold ID...` · `release ID...` · `gc` · `eval JS [TAB]` · `text [TAB]` ·
+  `screenshot [FILE] [TAB]` (all but `tabs`, `open` and `close` need node ≥22 — built-in WebSocket; the
   driver rejects pending calls on `ws.onclose` so a dropped socket can't hang, and
   strips C0/DEL control bytes out of untrusted page `innerText`). `print-launch`
   shows the exact browser command line; `url` prints the CDP WebSocket URL.
@@ -105,7 +106,10 @@ Every constant is load-bearing:
   ([[cc-mcp-architecture]]). The CLI is the default agent surface (CLI-over-MCP
   doctrine); reach for the MCP server for long autonomous browse loops in a
   specific repo. `--browserUrl` chosen over playwright-mcp's `--cdp-endpoint`
-  because the URL survives browser restarts.
+  because the URL survives browser restarts. Page ids do not survive server
+  restarts: chrome-devtools-mcp numbers pages afresh in each server process, so a
+  resumed session that reuses an old `pageId` can act on a different tab with no
+  error ([chrome-devtools-mcp discussion 3730](https://github.com/ChromeDevTools/chrome-devtools-mcp/discussions/3730)).
 - Env: `WSL_CDP_PORT` `WSL_CDP_PROXY_PORT` `WSL_CDP_WINUSER` `WSL_CDP_BROWSER`
   `WSL_CDP_USERS_ROOT` (autodetects Windows user + Chrome→Edge→Brave since
   v0.3.1 — Brave demoted because its updater can't swap the shared versioned
@@ -132,18 +136,15 @@ Every constant is load-bearing:
    harness has. Revisit trigger: a workload that must browse while no WSL box is
    running, or sustained scraping against active bot walls. Kernel had the
    cleanest Claude Code path at evaluation time if that day comes.
-5. **ChatGPT Pro's chat pool (not a browser tool, but shares this territory)** —
-   two separate lanes, neither part of the stack above: pro-gate's oracle
-   bridge owns its own Xvfb Chrome on `127.0.0.1:9222` (never wsl-cdp's
-   9223/9224), and async research fleet-style GitHub-connector threads need no CDP
-   bridge at all. Which lane takes which task is routed in [[pro-capacity-lanes]],
-   not here.
+5. **The web chat pools (not a browser tool, but share this territory)** —
+   not part of the stack above: async research fleet-style ChatGPT
+   GitHub-connector threads need no CDP bridge at all. Those threads spend the same weekly ChatGPT allowance as Codex.
 
 ## Security posture
 
 The agent profile is deliberately narrow: treat everything it is logged into as
 reachable by any agent driving the bridge, and treat page content as untrusted
-input (the gate in `CLAUDE.md`, Harness section). Do not log the profile into
+input (`CLAUDE.md`, "Loss"). Do not log the profile into
 banking or anything with irreversible sends. The bridge itself adds no remote
 exposure: WSL-subnet-scoped firewall, loopback-bound browser, no public listener.
 
@@ -157,7 +158,7 @@ auth is deferred (wsl-cdp#7). Keep the agent profile scoped accordingly.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `up` fails: port taken by google-chrome | you set `WSL_CDP_PORT=9222` (oracle bridge) | unset it; 9223 is the default for this reason |
+| `up` fails: port taken by google-chrome | you set `WSL_CDP_PORT=9222`, which another Chrome holds | unset it; 9223 is the default for this reason |
 | Brave (pinned via `WSL_CDP_BROWSER`) relaunch-loops on a fresh profile | daily Brave holds the shared install; the staged update swap can't complete, each agent launch re-detects "update pending" | close EVERY `brave.exe`, launch Brave once so the update finishes, then `up` — or drop the pin and let autodetect pick Chrome/Edge (different install, no contention) |
 | browser runs, `/json/version` empty on Windows | debug flag ignored: default profile, or stale portproxy rule grabbed 9223 first | dedicated `--user-data-dir` (`print-launch` shows it); `setup-windows` sweeps stale rules |
 | `winside` unreachable, portproxy rule present | firewall rule missing/mis-scoped, or browser not running | rerun `setup-windows`; `doctor` separates the two |

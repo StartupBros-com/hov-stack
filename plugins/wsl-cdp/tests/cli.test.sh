@@ -326,6 +326,23 @@ case "$pw" in '& "'*) _ok "print-launch --windows uses the call operator" ;; *) 
 assert_contains "--windows quotes wildcard args" "$pw" '"--remote-allow-origins=*"'
 assert_exit "print-launch --bogus -> 2" 2 "$CLI" print-launch --bogus
 
+# click/type/key: the tab id is required and checked before any network
+#     call; a stray word is an error, never shifted into the tab id
+out="$("$CLI" click '#q' 2>&1)"; rc=$?
+assert_eq "click (no tab id) -> 2" 2 "$rc"
+assert_contains "click names the missing tab id" "$out" "the tab id is required"
+assert_exit "click (no args) -> 2" 2 "$CLI" click
+assert_exit "click bad tab id -> 2" 2 "$CLI" click '#q' 'zzz;rm'
+assert_exit "click extra word -> 2" 2 "$CLI" click '#q' ABC123 extra
+out="$("$CLI" type '#q' hello 2>&1)"; rc=$?
+assert_eq "type (no tab id) -> 2" 2 "$rc"
+assert_contains "type names the missing tab id" "$out" "the tab id is required"
+assert_exit "type unquoted TEXT -> 2" 2 "$CLI" type '#q' hello world ABC123
+assert_exit "type --replace (no tab id) -> 2" 2 "$CLI" type --replace '#q' hello
+assert_exit "type bad tab id -> 2" 2 "$CLI" type '#q' hello 'x/../y'
+assert_exit "key (no tab id) -> 2" 2 "$CLI" key Enter
+assert_exit "key bad tab id -> 2" 2 "$CLI" key Enter 'not hex'
+
 # --- upload: argument validation fires before any network dependency
 assert_exit "upload (no args) -> 2" 2 "$CLI" upload
 assert_exit "upload (one arg) -> 2" 2 "$CLI" upload /tmp/x

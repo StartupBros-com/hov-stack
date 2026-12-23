@@ -40,6 +40,14 @@
 #          nightly reindex needs the unreleased large-archive fixes. Installing a tagged
 #          release would DOWNGRADE it. Hash-pinned in tool-staleness.sh instead.
 #
+# pipx-installed tools are upgraded by pipx-update.sh, which this script runs after the
+# table below (its header has the release-age floor and the skip rules). `tool-update.sh pipx`
+# runs only that pass. uv-tool-update.sh does the same for `uv tool` installs, after the pipx
+# pass (pipx can itself be a uv tool); `tool-update.sh uvtools` runs only that one. The
+# TOOL_UPDATE_TABLE test override turns both off. venv-update.sh runs after them and upgrades
+# everything except the pins in the gsc and vastai venvs (venv-install.sh's PINS), under the same
+# floor; `tool-update.sh venvs` runs only that pass, and the override turns it off too.
+#
 # Usage:  tool-update.sh [tool...]      report only (default)
 #         DRY_RUN=0 tool-update.sh      download, verify, install, smoke-check
 #         tool-update.sh --any-installed [tool...]
@@ -55,6 +63,15 @@ BACKUP_DIR=${TOOL_UPDATE_BACKUP_DIR:-$HOME/.local/lib/tool-backups}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 say() { [ -x "$HERE/notify.sh" ] && "$HERE/notify.sh" "$1" "${2:-default}" >/dev/null 2>&1; return 0; }
+
+# Production runs the pipx and uv tool passes; the test table override does not (it would
+# reach the real host's tools).
+PIPX_PASS=1
+[ -n "${TOOL_UPDATE_TABLE:-}" ] && PIPX_PASS=0
+
+# uv_tools_here: the uv pass would find a tool. Its exit 2 (receipts unreadable) counts as
+# yes, so the run itself prints the FAIL and exits 1 instead of the gate hiding the fault.
+uv_tools_here() { bash "$HERE/uv-tool-update.sh" --any-installed; local r=$?; [ "$r" -eq 0 ] || [ "$r" -eq 2 ]; }
 
 ANY_INSTALLED=0
 if [ "${1:-}" = --any-installed ]; then ANY_INSTALLED=1; shift; fi
@@ -121,6 +138,9 @@ if [ "$ANY_INSTALLED" = 1 ]; then
     selected "$name" || continue
     [ -n "$(installed_ver "$as")" ] && exit 0
   done <<<"$TOOLS"
+  [ "$PIPX_PASS" = 1 ] && bash "$HERE/pipx-update.sh" --any-installed && exit 0
+  [ "$PIPX_PASS" = 1 ] && selected uvtools && uv_tools_here && exit 0
+  [ "$PIPX_PASS" = 1 ] && selected venvs && bash "$HERE/venv-update.sh" --any-installed && exit 0
   exit 1
 fi
 
@@ -277,13 +297,47 @@ done <<<"$TOOLS"
 # rotation is independent of whether any install this run actually succeeded.
 reap_tool_backups "${all_as[@]}"
 
+# One time budget for both passes, counted from here (see TimeoutStartSec in systemd/tools-auto-update.service):
+# a pass starts no tool after this, so none is killed mid-upgrade.
+export PY_ENV_DEADLINE=${PY_ENV_DEADLINE:-$(( $(date +%s) + ${PY_ENV_BUDGET_SECS:-2000} ))}
+
+# pipx tools: independent of the table's result, and its failure counts toward rc.
+pipx_present=0
+if [ "$PIPX_PASS" = 1 ] && selected pipx; then
+  pw=("${want[@]}"); [ "${pw[*]:-}" = pipx ] && pw=()
+  if bash "$HERE/pipx-update.sh" --any-installed; then
+    pipx_present=1
+    bash "$HERE/pipx-update.sh" "${pw[@]}" || rc=1
+  fi
+fi
+
+# uv tools: after pipx, which may itself be one; same independence, same exit code rule.
+uvtools_present=0
+if [ "$PIPX_PASS" = 1 ] && selected uvtools; then
+  uw=("${want[@]}"); [ "${uw[*]:-}" = uvtools ] && uw=()
+  if uv_tools_here; then
+    uvtools_present=1
+    bash "$HERE/uv-tool-update.sh" "${uw[@]}" || rc=1
+  fi
+fi
+
+# gsc and vastai venvs: after the others, same independence, same exit code rule.
+venvs_present=0
+if [ "$PIPX_PASS" = 1 ] && selected venvs; then
+  vw=("${want[@]}"); [ "${vw[*]:-}" = venvs ] && vw=()
+  if bash "$HERE/venv-update.sh" --any-installed; then
+    venvs_present=1
+    bash "$HERE/venv-update.sh" "${vw[@]}" || rc=1
+  fi
+fi
+
 if [ ${#promoted[@]} -gt 0 ]; then
   say "tools auto-updated: ${promoted[*]}" complete
 fi
 
 # Every tool missing means the environment is wrong, not that the box has no tools.
 # Exiting 0 here is how the first live systemd run looked healthy while doing nothing.
-if [ "$seen" -gt 0 ] && [ "$skipped" -eq "$seen" ]; then
+if [ "$seen" -gt 0 ] && [ "$skipped" -eq "$seen" ] && [ "$pipx_present" = 0 ] && [ "$uvtools_present" = 0 ] && [ "$venvs_present" = 0 ]; then
   echo "FAIL: none of the $seen tools were found under $BIN_DIR or on PATH."
   echo "      PATH=$PATH"
   echo "      This is an environment fault (systemd units get a minimal PATH), not an"

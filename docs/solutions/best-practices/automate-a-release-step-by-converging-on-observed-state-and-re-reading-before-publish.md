@@ -126,7 +126,7 @@ After #209, the merge commit's smoke run printed `closed 0 superseded repin PR(s
 
 ## Related
 
-- `merging-a-plugin-version-bump-is-the-ship-moment.md` (what the automated train means for review: the VERSION-bump merge is when a release ships)
+- `merging-a-plugin-version-bump-is-the-ship-moment.md` (what the automated train means for review: merging a change with a release note ships it)
 - `../integration-issues/drive-post-merge-activation-instead-of-handing-back.md` (the same move, automating a post-merge human step, for host activation)
 - hov-marketplace#209 (this change), #168 (drafts invisible to the reconciler), #130 (superseded repin PRs never closed), #202 (review vs. no-review rationale); dotfiles#1832 (repins merge on checks), #1834 (fleet merge), #1873 (fleet retired)
 - `docs/release/plugin-release-recipe.md` ("The chain": "Merging the version bump is the ship moment. No step after it is a human step"; step 4 lists the reconciler's wake-ups)

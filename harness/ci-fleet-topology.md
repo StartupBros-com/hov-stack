@@ -8,15 +8,15 @@ not the current topology.
 ## Ceremony Test (required of any new process artifact, evidence-regime section 1)
 
 - **Consumer:** any agent about to push to, cancel, or wait on a PR whose required check runs on
-  a shared runner label, reached through the one CLAUDE.md Worktree Lifecycle bullet that links
-  here. Not a human-read-only doc.
+  a shared runner label, reached through the "CI queues" line in `HARNESS.md`. Not a
+  human-read-only doc.
 - **Defect it exists for:** the 2026-07-29 incident below (four pushes, zero completions, the
   wanted PR starved), plus the rule's own admission that a cached topology example rots: the
   fleet changed on 2026-09-04/05 and the always-on line still described the old one.
-- **Gate:** none; no hook can see runner width. The lever is the always-on rule plus the live
-  check in this doc.
+- **Gate:** none; no hook can see runner width. The lever is the live check in this
+  doc; `CLAUDE.md`'s "Never force-push a pushed branch" covers only the force-push half.
 - **Delete when:** the fleet table below is next found stale against `runners.manifest`, or the
-  CLAUDE.md link is removed. Rewrite or retire; do not leave it standing.
+  `HARNESS.md` line is removed. Rewrite or retire; do not leave it standing.
 
 ## The rule
 
@@ -48,7 +48,7 @@ leave the rest alone.
 
 Cancelling queued runs to clear a path is almost never a net win either: those branches re-run
 later and retake the slot. The only cancellations that help are genuinely superseded runs, where
-the run's `head_sha` is no longer the branch tip. CLAUDE.md keeps that check inline.
+the run's `head_sha` is no longer the branch tip.
 
 ## The fleet since 2026-09-04/05
 

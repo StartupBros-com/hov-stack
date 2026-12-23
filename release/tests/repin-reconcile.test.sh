@@ -39,11 +39,19 @@ while [ \$# -gt 0 ]; do
 done
 emit() { if [ -n "\$jqexpr" ]; then jq -r "\$jqexpr"; else cat; fi; }
 repo="\${path#repos/}"; repo="\${repo%/releases*}"
+repo="\$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"\$repo")"
+shopt -s nocasematch
 case "\$path" in
   repos/acme/widget/releases*|repos/acme/mono/releases*)
     if [ -f "\$FIX/\$repo/page-1.json" ]; then
       if [ "\$paginate" = true ]; then
-        for page in "\$FIX/\$repo"/page-*.json; do cat "\$page"; done
+        for page in "\$FIX/\$repo"/page-*.json; do
+          if [ "\$repo/\${page##*/}" = "\${FAIL_PAGE:-}" ]; then
+            printf 'fixture: failed to read %s\n' "\$page" >&2
+            exit 1
+          fi
+          cat "\$page"
+        done
       else cat "\$FIX/\$repo/page-1.json"; fi
     else emit < "\$FIX/releases.json"; fi ;;
   repos/acme/widget/git/ref/tags/*|repos/acme/mono/git/ref/tags/*) emit < "\$FIX/tagref.json" ;;
@@ -186,6 +194,46 @@ ONLY_PLUGIN=gadget run_reconcile "$TMP/mixed.json" >"$TMP/out" || die 'targeted 
 [ "$(jq -c '.plugins[0]' "$TMP/mixed.json")" = "$before" ] || die 'targeted reconcile touched widget'
 jq -e '.plugins[1].metadata.version == "2.0.0"' "$TMP/mixed.json" >/dev/null || die 'targeted reconcile missed gadget'
 pass 'ONLY_PLUGIN=gadget touches only the gadget card'
+
+# Two cards share the complete mono list, even with an independent repo in between.
+jq --arg s "$OLD_SHA" '
+  .plugins = [.plugins[1], .plugins[0],
+    {name:"gizmo",source:{source:"git-subdir",url:"https://github.com/Acme/Mono",path:"plugins/gizmo",sha:$s}}]
+' "$TMP/mixed.json" > "$TMP/shared.json"
+# Put the newest gizmo release on a later page as well, ahead of a prerelease.
+printf '[{"id":1200,"tag_name":"gizmo--v10.0.0","draft":false,"prerelease":false,"created_at":"2026-08-26"},{"id":1300,"tag_name":"gizmo--v11.0.0-rc1","draft":false,"prerelease":true,"created_at":"2026-08-27"}]\n' > "$FIX/acme/mono/page-3.json"
+cp "$TMP/shared.json" "$TMP/shared.orig"
+DRY_RUN=1 run_reconcile "$TMP/shared.json" > "$TMP/out" || { cat "$TMP/err" >&2; die 'shared dry run failed'; }
+expected="$(printf 'widget\t2.0.0\tv2.0.0\t900\t%s\tfalse\ngizmo\t10.0.0\tgizmo--v10.0.0\t1200\t%s\tfalse' "$NEW_SHA" "$NEW_SHA")"
+[ "$(cat "$TMP/plan.tsv")" = "$expected" ] || die 'shared dry-run plan rows differ'
+cmp "$TMP/shared.orig" "$TMP/shared.json" || die 'shared dry run changed manifest'
+[ "$(grep -Fixc 'api --paginate repos/acme/mono/releases?per_page=100' "$CALLS")" -eq 1 ] || die 'shared repo was not listed exactly once'
+[ "$(grep -Fxc 'api --paginate repos/acme/widget/releases?per_page=100' "$CALLS")" -eq 1 ] || die 'independent repo was not listed exactly once'
+pass 'interleaved prefix cards share one complete repo listing; dry-run plan selects both repos'
+
+printf '[{"id":1400,"tag_name":"gadget--v2.1.0","draft":true,"prerelease":false,"created_at":"2026-08-28"}]\n' > "$FIX/acme/mono/page-4.json"
+run_reconcile "$TMP/shared.json" > "$TMP/out" || { cat "$TMP/err" >&2; die 'fresh shared run failed'; }
+expected="$(printf 'gadget\t2.1.0\tgadget--v2.1.0\t1400\t%s\ttrue\n%s' "$NEW_SHA" "$expected")"
+[ "$(cat "$TMP/plan.tsv")" = "$expected" ] || die 'new run did not plan from fresh listings'
+jq -e '[.plugins[].metadata.releaseId] == [1400, 900, 1200]' "$TMP/shared.json" >/dev/null || die 'fresh shared pins wrong'
+cp "$TMP/shared.json" "$TMP/shared.current"
+run_reconcile "$TMP/shared.json" > "$TMP/out" || { cat "$TMP/err" >&2; die 'shared no-op run failed'; }
+grep -Fq 'checked 3 plugin(s): manifest already matches' "$TMP/out" || die 'shared no-op was not recognized'
+cmp "$TMP/shared.current" "$TMP/shared.json" || die 'shared no-op changed manifest'
+[ ! -e "$TMP/plan.tsv" ] || die 'shared no-op left a plan'
+pass 'a second invocation sees newly listed releases; convergence leaves no plan'
+
+# Put the independent drift first to prove no manifest write even after one row was planned.
+jq '.plugins |= [.[1], .[0], .[2]]' "$TMP/shared.orig" > "$TMP/later-error.json"
+cp "$TMP/later-error.json" "$TMP/later-error.orig"
+if FAIL_PAGE=acme/mono/page-2.json run_reconcile "$TMP/later-error.json" > "$TMP/out"; then
+  die 'a later-page failure was treated as success'
+fi
+grep -Fq 'drift widget:' "$TMP/err" || die 'independent drift did not precede the failure'
+grep -Fq 'fixture: failed to read' "$TMP/err" || die 'later-page failure did not occur'
+grep -Fq 'listing releases of acme/mono failed' "$TMP/err" || die 'later-page failure was not diagnosed'
+cmp "$TMP/later-error.orig" "$TMP/later-error.json" || die 'later-page failure changed manifest'
+pass 'a later-page failure exits nonzero without applying even previously found drift'
 
 # Literal shell/Actions expressions are the workflow contract.
 # shellcheck disable=SC2016

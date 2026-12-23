@@ -95,7 +95,7 @@ function lastAttempt(transcriptPath) {
         if (!block) continue;
         if (block.type === 'tool_use' && block.name === 'StructuredOutput') {
           uses.set(block.id, block.input);
-        } else if (block.type === 'tool_result' && uses.has(block.tool_use_id)) {
+        } else if (block.type === 'tool_result' && typeof block.tool_use_id === 'string' && uses.has(block.tool_use_id)) {
           last = { input: uses.get(block.tool_use_id), text: resultText(block) };
         }
       }
@@ -123,7 +123,8 @@ function candidateTranscripts(input) {
       const stack = [sub];
       while (stack.length && out.length < 8) {
         const dir = stack.pop();
-        for (const name of fs.readdirSync(dir)) {
+        for (const rawName of fs.readdirSync(dir)) {
+          const name = String(rawName);
           const full = path.join(dir, name);
           if (name === `agent-${agentId}.jsonl`) out.push(full);
           else if (!name.includes('.')) stack.push(full);

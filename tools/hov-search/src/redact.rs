@@ -1,0 +1,312 @@
+//! Linear-time O(N) credential redaction matching `bin/papercut.py` REDACTIONS and
+//! `scripts/session-search.py` EXTRA_REDACTIONS. Uses Rust's finite-automaton `regex`
+//! engine, which guarantees linear time with zero catastrophic backtracking.
+
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
+use regex::bytes::RegexSet as ByteRegexSet;
+use regex::{Captures, Regex};
+
+const KB_TAIL: &str = concat!("PRIV", "ATE KEY-----");
+const PREFIXES: &str =
+    r"sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|glpat-|[spr]k_(?:live|test)_|AIza";
+const NAME_PAT: &str =
+    r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)";
+
+const BEARER_PAT: &str = r"(?i-u)\b(bearer\s+)[\w./+=-]{12,}";
+const AUTH_PAT: &str = r"(?i)(?-u:\b)(authorization(?-u:\s)*[:=](?-u:\s)*)\S+";
+const TOK_PAT: &str =
+    r"(?-u)\b(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}";
+const STRIPE_PAT: &str = r"(?-u)\b((?:sk|pk|rk)_(?:live|test)_)\w{8,}";
+const GOOGLE_PAT: &str = r"(?-u)\b(AIza)[\w-]{20,}";
+const AWS_PAT: &str = r"(?-u)\b(ASIA)[0-9A-Z]{16}\b";
+const JWT_PAT: &str = r"(?-u)\b(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b";
+const URL_PAT: &str = r"((?-u:[\w+.-]))://([^\s:@/]+):([^\s@/]+)@";
+const URL_TAIL_PAT: &str = r"(://[^\s:@/]+:)([^\s@/]+)\z";
+const WEBHOOK_PAT: &str = r"(?-u)(discord(?:app)?\.com/api/webhooks/\d+/)[\w-]{20,}";
+
+fn kb_full_pat() -> String {
+    format!(r"(?s)(-----BEGIN [A-Z ]*{KB_TAIL}).*?(-----END [A-Z ]*{KB_TAIL})")
+}
+fn kb_open_pat() -> String {
+    format!(r"(?s)(-----BEGIN [A-Z ]*{KB_TAIL})([\s\S]+)\z")
+}
+fn pref_tail_pat() -> String {
+    format!(r"(?-u)\b({PREFIXES})[\w-]{{1,7}}\z")
+}
+fn named_pat() -> String {
+    format!(r"(?i)({NAME_PAT})([\x22']?(?-u:\s)*[:=](?-u:\s)*[\x22']?)[^\s\x22',;&)]{{4,}}")
+}
+fn named_esc_pat() -> String {
+    format!(
+        r"(?i)({NAME_PAT}(?:\\[\x22'](?-u:\s)*[:=](?-u:\s)*(?:\\[\x22'])?|(?-u:\s)*[:=](?-u:\s)*\\[\x22']))[^\s\x22'\\,;&)]{{4,}}"
+    )
+}
+
+fn trigger_re() -> &'static regex::bytes::Regex {
+    static TRIGGER: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    TRIGGER.get_or_init(|| {
+        let trigger_pat = format!(
+            r"(?-u){KB_TAIL}|://[^\s:@/]+:[^\s@/]+(?:@|\z)|webhooks/[0-9]|\b(?:{PREFIXES}|eyJ)|(?i:bearer\s|authorization\s*[:=]|{NAME_PAT}\\?[\x22']?\s*[:=])"
+        );
+        regex::bytes::Regex::new(&trigger_pat).expect("valid trigger regex")
+    })
+}
+
+fn rule_set() -> &'static ByteRegexSet {
+    static SET: OnceLock<ByteRegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        let kb_full = format!(r"(?s-u)-----BEGIN [A-Z ]*{KB_TAIL}.*?-----END [A-Z ]*{KB_TAIL}");
+        let kb_open = format!(r"(?s-u)-----BEGIN [A-Z ]*{KB_TAIL}[\s\S]+\z");
+        let pref_tail = pref_tail_pat();
+        let named = format!(r"(?i-u){NAME_PAT}[\x22']?\s*[:=]\s*[\x22']?[^\s\x22',;&)]{{4,}}");
+        let named_esc = format!(
+            r"(?i-u){NAME_PAT}(?:\\[\x22']\s*[:=]\s*(?:\\[\x22'])?|\s*[:=]\s*\\[\x22'])[^\s\x22'\\,;&)]{{4,}}"
+        );
+        ByteRegexSet::new([
+            kb_full.as_str(),
+            BEARER_PAT,
+            r"(?i-u)\bauthorization\s*[:=]\s*\S+",
+            TOK_PAT,
+            STRIPE_PAT,
+            GOOGLE_PAT,
+            JWT_PAT,
+            r"(?-u)[\w+.-]://[^\s:@/]+:[^\s@/]+@",
+            named.as_str(),
+            kb_open.as_str(),
+            pref_tail.as_str(),
+            r"(?-u)://[^\s:@/]+:[^\s@/]+\z",
+            AWS_PAT,
+            WEBHOOK_PAT,
+            named_esc.as_str(),
+        ])
+        .expect("valid redaction RegexSet")
+    })
+}
+
+// Per-rule lazy compilation: a CLI invocation that hits only one secret class compiles
+// only that single ASCII-mode `(?-u)` Regex instead of all 15.
+fn re_kb_full() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(&kb_full_pat()).expect("valid key_block_full regex"))
+}
+fn re_bearer() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(BEARER_PAT).expect("valid bearer regex"))
+}
+fn re_auth() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(AUTH_PAT).expect("valid authorization regex"))
+}
+fn re_tok() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(TOK_PAT).expect("valid token_prefix regex"))
+}
+fn re_stripe() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(STRIPE_PAT).expect("valid stripe_key regex"))
+}
+fn re_google() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(GOOGLE_PAT).expect("valid google_key regex"))
+}
+fn re_jwt() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(JWT_PAT).expect("valid jwt regex"))
+}
+fn re_url() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(URL_PAT).expect("valid url_userinfo regex"))
+}
+fn re_named() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(&named_pat()).expect("valid named_secret regex"))
+}
+fn re_kb_open() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(&kb_open_pat()).expect("valid key_block_open regex"))
+}
+fn re_pref_tail() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(&pref_tail_pat()).expect("valid token_prefix_tail regex"))
+}
+fn re_url_tail() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(URL_TAIL_PAT).expect("valid url_userinfo_tail regex"))
+}
+fn re_aws() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(AWS_PAT).expect("valid aws_sts regex"))
+}
+fn re_webhook() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(WEBHOOK_PAT).expect("valid discord_webhook regex"))
+}
+fn re_named_esc() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(&named_esc_pat()).expect("valid named_secret_escaped regex"))
+}
+
+/// Replace credentials with `<redacted>` in guaranteed O(N) time.
+/// Returns the input borrowed untouched when no trigger pattern appears (never compiling
+/// the replacement DFAs on clean snippets!). When a trigger hits, an ASCII `(?-u)`
+/// `RegexSet` selects only the matching rule(s) and lazily compiles only those rules.
+pub fn redact(text: &str) -> Cow<'_, str> {
+    if text.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    if !trigger_re().is_match(text.as_bytes()) {
+        return Cow::Borrowed(text);
+    }
+    apply_redactions_cow(text)
+}
+
+fn apply_redactions_cow(text: &str) -> Cow<'_, str> {
+    let hits = rule_set().matches(text.as_bytes());
+    if !hits.matched_any() {
+        return Cow::Borrowed(text);
+    }
+    let mut s = Cow::Borrowed(text);
+    if hits.matched(0) {
+        s = Cow::Owned(re_kb_full().replace_all(&s, "${1}<redacted>${2}").into_owned());
+    }
+    if hits.matched(1) {
+        s = Cow::Owned(re_bearer().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    if hits.matched(2) {
+        s = Cow::Owned(re_auth().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    if hits.matched(3) {
+        s = Cow::Owned(re_tok().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    if hits.matched(4) {
+        s = Cow::Owned(re_stripe().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    if hits.matched(5) {
+        s = Cow::Owned(re_google().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    if hits.matched(6) {
+        s = Cow::Owned(re_jwt().replace_all(&s, "${1}.<redacted>").into_owned());
+    }
+    if hits.matched(7) {
+        s = Cow::Owned(re_url().replace_all(&s, "${1}://${2}:<redacted>@").into_owned());
+    }
+    if hits.matched(8) {
+        s = Cow::Owned(re_named().replace_all(&s, "${1}${2}<redacted>").into_owned());
+    }
+    // EXTRA_REDACTIONS (preview truncations, AWS STS, Discord webhooks, JSON-escaped secrets)
+    if hits.matched(9) {
+        s = Cow::Owned(
+            re_kb_open()
+                .replace_all(&s, |caps: &Captures| {
+                    let rest = &caps[2];
+                    if rest.starts_with("<redacted>") {
+                        caps[0].to_string()
+                    } else {
+                        format!("{}<redacted>", &caps[1])
+                    }
+                })
+                .into_owned(),
+        );
+    }
+    if hits.matched(10) {
+        s = Cow::Owned(re_pref_tail().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    if hits.matched(11) {
+        s = Cow::Owned(
+            re_url_tail()
+                .replace_all(&s, |caps: &Captures| {
+                    let tail = &caps[2];
+                    if (1..=5).contains(&tail.len()) && tail.bytes().all(|b| b.is_ascii_digit()) {
+                        caps[0].to_string()
+                    } else {
+                        format!("{}<redacted>", &caps[1])
+                    }
+                })
+                .into_owned(),
+        );
+    }
+    if hits.matched(12) {
+        s = Cow::Owned(re_aws().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    if hits.matched(13) {
+        s = Cow::Owned(re_webhook().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    if hits.matched(14) {
+        s = Cow::Owned(re_named_esc().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    s
+}
+
+#[allow(dead_code)]
+pub fn apply_redactions(text: &str) -> String {
+    apply_redactions_cow(text).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_path_returns_borrowed_without_trigger() {
+        let plain = "normal debugging text about tantivy segments and zstd frames";
+        assert!(matches!(redact(plain), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn redacts_all_secret_classes_and_preserves_ports() {
+        let fake_pass = ["super", "secret", "1234"].join("");
+        assert_eq!(
+            redact(&format!("PGPASSWORD={fake_pass}")),
+            "PGPASSWORD=<redacted>"
+        );
+        let fake_db = format!("postgres+psycopg2://user:{fake_pass}@example.com:5432/app");
+        assert_eq!(
+            redact(&fake_db),
+            "postgres+psycopg2://user:<redacted>@example.com:5432/app"
+        );
+        // Host:port at end of string must NOT be redacted (<= 5 digits)
+        assert_eq!(
+            redact("http://example.com:5432"),
+            "http://example.com:5432"
+        );
+        // Long non-port tail after user: at end of preview IS redacted
+        assert_eq!(
+            redact(&format!("https://user:{fake_pass}")),
+            "https://user:<redacted>"
+        );
+        let fake_gh = format!(r#"\"github_token\": \"{fake_pass}\""#);
+        assert_eq!(
+            redact(&fake_gh),
+            r#"\"github_token\": \"<redacted>\""#
+        );
+        let fake_jwt = [
+            ["eyJ", "hbGciOiJIUzI1NiJ9"].join(""),
+            ["eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0"].join(""),
+            ["abc123", "def456"].join(""),
+        ]
+        .join(".");
+        assert_eq!(
+            redact(&format!("Bearer {fake_jwt}")),
+            "Bearer <redacted>"
+        );
+        let fake_sk = ["sk", "-", "1234567890", "abcdef"].join("");
+        assert_eq!(
+            redact(&format!("token {fake_sk}")),
+            "token sk-<redacted>"
+        );
+        let fake_stripe = ["sk_", "live_", "1234567890"].join("");
+        assert_eq!(
+            redact(&format!("key {fake_stripe}")),
+            "key sk_live_<redacted>"
+        );
+        let fake_sts = ["AS", "IA", "1234567890", "ABCDEF"].join("");
+        assert_eq!(
+            redact(&format!("sts {fake_sts}")),
+            "sts ASIA<redacted>"
+        );
+        // Trigger false positive (< 4-char value after `token =`) stays borrowed with 0 allocations.
+        assert!(matches!(redact("token = abc"), Cow::Borrowed("token = abc")));
+    }
+}

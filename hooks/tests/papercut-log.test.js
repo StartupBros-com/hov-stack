@@ -234,72 +234,7 @@ test('guard blocks are attributed to the guard that fired', () => {
   );
 });
 
-// --- shape-rewrite refused (AE5, KTD7): the verifier still refuses a rewrite -
-
-// The doc's verbatim too-complex refusal (harness/worktree-command-shapes.md).
-const VERIFIER_REFUSAL =
-  'This session is isolated in the worktree `/home/user/dotfiles/.claude/worktrees/x`, '
-  + 'but this command is too complex to verify that it stays inside the worktree. '
-  + "Refusing to run it — a worktree-isolated session's git operations must target "
-  + 'its own worktree. Split it into plain, separate commands and run them from '
-  + '`/home/user/dotfiles/.claude/worktrees/x`.';
-const rewriteScript = (shapes, id = 'toolu_01A2B3C4D5E6F7G8H9J0K1L2') =>
-  `bash /home/user/.claude/jobs/job123/tmp/shape-rewrite-${shapes}-${id}.sh`;
-
-test('AE5: a refused rewrite script is keyed under its own signature, shapes preserved', () => {
-  assert.strictEqual(
-    signature(VERIFIER_REFUSAL, 'Bash', '', rewriteScript('cmdsub')),
-    'guard_blocked:shape-rewrite-refused:cmdsub',
-  );
-  // A compound shape name (KTD4's sorted `cmdsub+loopvar`) survives intact.
-  assert.strictEqual(
-    signature(VERIFIER_REFUSAL, 'Bash', '', rewriteScript('cmdsub+loopvar')),
-    'guard_blocked:shape-rewrite-refused:cmdsub+loopvar',
-  );
-});
-
-test('AE5: through the real hook — a refused rewrite is captured with the refused signature', async () => {
-  const { home, env } = sandbox();
-  try {
-    const p = failure({
-      tool_input: { command: rewriteScript('cmdsub') },
-      error: VERIFIER_REFUSAL,
-    });
-    await runHook(HOOK, p, { env });
-    const recs = readRecords(home, p.cwd);
-    assert.strictEqual(recs.length, 1);
-    assert.strictEqual(recs[0].sig, 'guard_blocked:shape-rewrite-refused:cmdsub');
-  } finally { rmTmp(home); }
-});
-
-test('a rewrite script that fails on its own (no verifier message) stays on the ordinary failure path', async () => {
-  const { home, env } = sandbox();
-  try {
-    const p = failure({
-      tool_input: { command: rewriteScript('cmdsub') },
-      error: 'Exit code 1\nsome_command: syntax error near unexpected token',
-    });
-    await runHook(HOOK, p, { env });
-    const recs = readRecords(home, p.cwd);
-    assert.strictEqual(recs.length, 1);
-    assert.ok(!recs[0].sig.startsWith('guard_blocked:shape-rewrite-refused'),
-      `a plain non-zero exit must not be classified as a refused rewrite, got ${recs[0].sig}`);
-  } finally { rmTmp(home); }
-});
-
-test('a verifier refusal of a non-rewrite command is unchanged', () => {
-  // Same error text, but the command never carries the shape-rewrite script
-  // marker: this must classify exactly as it did before the new branch existed.
-  const before = signature(VERIFIER_REFUSAL, 'Bash', '');
-  const withUnrelatedCmd = signature(VERIFIER_REFUSAL, 'Bash', '', 'git -C /home/user/dotfiles status');
-  assert.strictEqual(withUnrelatedCmd, before);
-  assert.ok(!withUnrelatedCmd.startsWith('guard_blocked:shape-rewrite-refused'));
-});
-
-test('every existing guard_blocked:* fixture keeps its pre-change signature (regression)', () => {
-  // Pins the placement requirement: the new branch sits after every hard-coded
-  // guard_blocked:* branch, so it must never be able to steal one of these,
-  // whether or not a cmd argument is supplied at all.
+test('every guard_blocked:* fixture keys on the guard it names', () => {
   const fixtures = [
     ['BLOCKED by dcg\nReason: destructive', 'guard_blocked:dcg'],
     ['Blocked: commit on main. Escape with ALLOW_MAIN_COMMIT=1', 'guard_blocked:git-guard'],
@@ -307,9 +242,7 @@ test('every existing guard_blocked:* fixture keeps its pre-change signature (reg
     ['Codex circuit breaker TRIPPED — doghouse active', 'guard_blocked:codex-doghouse'],
   ];
   for (const [err, expected] of fixtures) {
-    assert.strictEqual(signature(err, 'Bash'), expected, `regressed with no cmd arg: ${err}`);
-    assert.strictEqual(signature(err, 'Bash', '', 'pytest -q'), expected,
-      `regressed with an unrelated cmd arg: ${err}`);
+    assert.strictEqual(signature(err, 'Bash'), expected, `regressed: ${err}`);
   }
 });
 
@@ -409,7 +342,7 @@ test('the hook emits additionalContext JSON for an oversized jsonl read', async 
     }, { env });
     const parsed = JSON.parse(out.stdout);
     assert.strictEqual(parsed.hookSpecificOutput.hookEventName, 'PostToolUseFailure');
-    assert.match(parsed.hookSpecificOutput.additionalContext, /cass/);
+    assert.match(parsed.hookSpecificOutput.additionalContext, /hov-search/);
     // The failure is still captured — the hint never replaces the record.
     const recs = readRecords(home, '/home/user/SITES/demo');
     assert.strictEqual(recs.length, 1);
@@ -426,11 +359,11 @@ test('read-limit hint fires on oversized jsonl, names the right tool per shape',
   };
   const transcript = readLimitHint({ ...base,
     tool_input: { file_path: '/home/u/.claude/projects/-home-u-x/abc.jsonl' } });
-  assert.match(transcript, /cass/);
+  assert.match(transcript, /hov-search/);
   const store = readLimitHint({ ...base,
     tool_input: { file_path: '/home/u/.claude/papercuts/-x.jsonl' } });
   assert.match(store, /jq/);
-  assert.ok(!/cass/.test(store), 'store hint does not claim transcript search');
+  assert.ok(!/hov-search/.test(store), 'store hint does not claim transcript search');
 });
 
 test('transcript detection honors CLAUDE_CONFIG_DIR (refute-vet finding)', () => {
@@ -442,7 +375,7 @@ test('transcript detection honors CLAUDE_CONFIG_DIR (refute-vet finding)', () =>
       error: 'File content (85675 tokens) exceeds maximum allowed tokens (25000).',
       tool_input: { file_path: '/srv/claude-state/projects/-x/abc.jsonl' },
     });
-    assert.match(hint, /cass/, 'overridden config dir still routes to the transcript hint');
+    assert.match(hint, /hov-search/, 'overridden config dir still routes to the transcript hint');
   } finally {
     if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = saved;
@@ -526,37 +459,6 @@ test('a hint-only failure is as content-free as a bare exit code', async () => {
     }), { env });
     assert.strictEqual(readRecords(home, '/home/user/SITES/demo').length, 0,
       'harness metadata alone carries no signal to record');
-  } finally { rmTmp(home); }
-});
-
-// shape-rewrite.js echoes this receipt as the first line of every rewritten
-// call, so a rewritten command that fails used to be keyed on the receipt
-// (566 records in the 30 days to 2026-10-17, dotfiles#1840 decision 6).
-const { rewriteReceipt } = require('../PreToolUse/shape-rewrite.js');
-const receipt = (shapes) => rewriteReceipt(shapes,
-  `/home/user/.claude/jobs/job123/tmp/shape-rewrite-${shapes}-toolu_01.sh`);
-
-test('a shape-rewrite receipt line never becomes the key', () => {
-  const cause = 'ERR_PNPM_NO_SCRIPT  Missing script: typecheck';
-  const bare = signature(`Exit code 1\n${cause}`, 'Bash');
-  assert.ok(!bare.includes('shape-rewrite'), `control key is the cause: ${bare}`);
-  assert.strictEqual(signature(`Exit code 1\n${receipt('pkgmgr')}\n${cause}`, 'Bash'), bare);
-  assert.strictEqual(signature(`Exit code 1\n${receipt('cmdsub+loopvar')}\n${cause}`, 'Bash'), bare);
-  // Planted negative: a line that only starts like the receipt is output, not
-  // the hook's own echo, and keeps its key.
-  assert.match(signature('Exit code 1\n[shape-rewrite] rewritten: by hand\nlater', 'Bash'),
-    /^bash:\[shape-rewrite\] rewritten: by hand/);
-});
-
-test('a receipt-only failure is as content-free as a bare exit code', async () => {
-  const { home, env } = sandbox();
-  try {
-    await runHook(HOOK, failure({
-      tool_input: { command: 'bash /home/user/.claude/jobs/job123/tmp/shape-rewrite-pkgmgr-toolu_01.sh' },
-      error: `Exit code 1\n${receipt('pkgmgr')}`,
-    }), { env });
-    assert.strictEqual(readRecords(home, '/home/user/SITES/demo').length, 0,
-      'the receipt alone carries no signal to record');
   } finally { rmTmp(home); }
 });
 
@@ -1276,5 +1178,50 @@ test('a blank PAPERCUT_STORE falls back to the default store', async () => {
     await runHook(HOOK, p, { env: { ...env, PAPERCUT_STORE: '   ' } });
     assert.strictEqual(readRecords(home, p.cwd).length, 1,
       'a blank override must not redirect the write');
+  } finally { rmTmp(home); }
+});
+
+test('read-limit repeatCount tail reader respects the 300-line window across multi-chunk UTF-8 stores', async () => {
+  const { home, env } = sandbox();
+  try {
+    const cwd = '/work/tail-test';
+    const target = '/work/tail-test/big.ts';
+    const err = 'File content (30000 tokens) exceeds maximum allowed tokens (25000).';
+    const sig = signature(err, 'Read', target);
+    const storeDirPath = path.join(home, '.claude', 'papercuts');
+    fs.mkdirSync(storeDirPath, { recursive: true });
+    const storeFile = path.join(storeDirPath, '-work-tail-test.jsonl');
+    const oldMatch = JSON.stringify({
+      ts: '2026-09-01T00:00:00Z', sig, tool: 'Read', err, cmd: '', target,
+      cwd, session: '11223344', agent: '', ms: null, source: 'auto',
+    });
+    // Multi-byte UTF-8 filler (>128 KiB, >305 lines) pushes oldMatch past the
+    // 300-line tail window and forces multi-chunk reading across UTF-8 boundaries.
+    const fillerLine = JSON.stringify({
+      ts: '2026-09-01T00:00:01Z', sig: 'bash:other', tool: 'Bash',
+      err: 'café—日本語 ' + 'x'.repeat(350), cmd: '', target: '', cwd,
+      session: '99999999', agent: '', ms: null, source: 'auto',
+    });
+    const lines = [oldMatch, oldMatch, oldMatch];
+    for (let i = 0; i < 310; i += 1) lines.push(fillerLine);
+    fs.writeFileSync(storeFile, lines.join('\n') + '\n');
+
+    const payload = {
+      hook_event_name: 'PostToolUseFailure',
+      session_id: 'abcdef0011223344',
+      cwd,
+      tool_name: 'Read',
+      tool_input: { file_path: target },
+      error: err,
+    };
+    // Attempt 1 & 2 inside the 300-line window must NOT trigger the >=3 repeat hint
+    // (oldMatch records above the 300-line window are excluded).
+    const r1 = await runHook(HOOK, payload, { env });
+    assert.ok(!r1.stdout.includes('Attempt 3'), `old records outside 300-line tail must not count: ${r1.stdout}`);
+    const r2 = await runHook(HOOK, payload, { env });
+    assert.ok(!r2.stdout.includes('Attempt 3'), `2nd recent attempt must not trigger repeat hint: ${r2.stdout}`);
+    // Attempt 3 inside the 300-line window MUST trigger the repeat hint.
+    const r3 = await runHook(HOOK, payload, { env });
+    assert.ok(r3.stdout.includes('Attempt 3 on this file in this session'), `3rd recent attempt must trigger repeat hint: ${r3.stdout}`);
   } finally { rmTmp(home); }
 });

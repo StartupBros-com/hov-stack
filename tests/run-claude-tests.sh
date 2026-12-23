@@ -5,7 +5,8 @@
 # Discovery, relative to the repo root, sorted by path:
 #   tests/*.test.sh, scripts/tests/*.test.sh   bash <file>
 #   tests/*.test.py                                    python3 <file>
-#   tests/test_*.py    python3 -m unittest discover -s tests -p <name> -v
+#   tests/test_*.py, tools/hov-guard/tests/test_prepare_release.py
+#                             python3 -m unittest discover -s <dir> -p <name> -v
 #                             (top-level import; a run that
 #                             collects 0 tests is a failure, since three suites
 #                             carry no __main__ guard and would pass vacuously)
@@ -52,7 +53,7 @@
 # shim stops short of the host config. A PATH with no shim is left untouched.
 # hooks/tests/run.sh carries the same pin; keep the two in step.
 #
-#   bash tests/run-claude-tests.sh [-j N] [-o DIR] [--list] [suite...]
+#   bash tests/run-claude-tests.sh [-j N] [-o DIR] [--shard K/N] [--list] [suite...]
 set -uo pipefail
 
 SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")
@@ -60,7 +61,7 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 SKIPS=$ROOT/tests/claude-tests.skips
 TIMEOUT=${CLAUDE_TESTS_TIMEOUT:-600}
 
-usage() { echo "usage: bash tests/run-claude-tests.sh [-j N] [-o DIR] [--list]"; }
+usage() { echo "usage: bash tests/run-claude-tests.sh [-j N] [-o DIR] [--shard K/N] [--list] [suite...]"; }
 
 # pin_real_binaries <bindir>: for node and python3, when `command -v` finds a mise
 # shim, link what `mise which` names into <bindir> and put <bindir> first on PATH.
@@ -157,11 +158,33 @@ cd "$ROOT" || exit 2
 jobs=$(nproc 2>/dev/null || echo 4)
 logdir=
 list=0
+shard_index=
+shard_total=
 only=()
 while [ $# -gt 0 ]; do
   case $1 in
     -j) [ $# -ge 2 ] || { usage >&2; exit 2; }; jobs=$2; shift 2 ;;
     -o) [ $# -ge 2 ] || { usage >&2; exit 2; }; logdir=$2; shift 2 ;;
+    --shard)
+      [ $# -ge 2 ] || { usage >&2; exit 2; }
+      case $2 in
+        */*)
+          shard_index=${2%%/*}
+          shard_total=${2#*/}
+          ;;
+        *)
+          echo "run-claude-tests: --shard wants K/N (1 <= K <= N), got '$2'" >&2; exit 2 ;;
+      esac
+      case $shard_index in ''|*[!0-9]*|0)
+        echo "run-claude-tests: --shard wants K/N (1 <= K <= N), got '$2'" >&2; exit 2 ;;
+      esac
+      case $shard_total in ''|*[!0-9]*|0)
+        echo "run-claude-tests: --shard wants K/N (1 <= K <= N), got '$2'" >&2; exit 2 ;;
+      esac
+      if [ "$shard_index" -gt "$shard_total" ]; then
+        echo "run-claude-tests: --shard wants K <= N, got '$2'" >&2; exit 2
+      fi
+      shift 2 ;;
     --list) list=1; shift ;;
     -h|--help) usage; exit 0 ;;
     -*) echo "run-claude-tests: unknown option '$1'" >&2; usage >&2; exit 2 ;;
@@ -216,7 +239,7 @@ discover() {
     for f in tests/*.test.py; do
       [ -e "$f" ] && printf 'pys\t%s\n' "$f"
     done
-    for f in tests/test_*.py; do
+    for f in tests/test_*.py tools/hov-guard/tests/test_prepare_release.py; do
       [ -e "$f" ] && printf 'py\t%s\n' "$f"
     done
     [ -d plugins/hov-stack/skills ] && find plugins/hov-stack/skills -type f -name '*.test.mjs' | while IFS= read -r f; do
@@ -263,11 +286,66 @@ if [ ${#only[@]} -gt 0 ]; then
   label="${#want[@]} of $total suites selected"
 fi
 
-if [ "$list" = 1 ]; then
+# Order <kind>\t<path> lines by descending file size (path ascending tie-break)
+# so the largest/slowest suites launch first (shrinking parallel tail latency)
+# and --shard K/N balances work deterministically with zero external state.
+order_by_size() {
+  local _k _p _sz
+  local -a _paths=()
+  local -A _kmap=()
+  while IFS=$'\t' read -r _k _p; do
+    [ -n "$_p" ] || continue
+    _paths+=("$_p")
+    _kmap[$_p]=$_k
+  done
+  [ "${#_paths[@]}" -gt 0 ] || return 0
+  {
+    if stat -c '%s' "${_paths[0]}" >/dev/null 2>&1; then
+      stat -c $'%s\t%n' -- "${_paths[@]}"
+    elif stat -f '%z' "${_paths[0]}" >/dev/null 2>&1; then
+      stat -f $'%z\t%N' -- "${_paths[@]}"
+    else
+      for _p in "${_paths[@]}"; do
+        _sz=$(wc -c <"$_p" 2>/dev/null | tr -d ' ' || echo 0)
+        printf '%s\t%s\n' "$_sz" "$_p"
+      done
+    fi
+  } | sort -t "$(printf '\t')" -k1,1nr -k2,2 | while IFS=$'\t' read -r _sz _p; do
+    printf '%s\t%s\n' "${_kmap[$_p]}" "$_p"
+  done
+}
+
+if [ -n "$shard_total" ]; then
+  sized=$(order_by_size <<<"$manifest")
+  sharded=
+  idx=0
+  shard_count=0
   while IFS=$'\t' read -r kind path; do
     [ -n "$path" ] || continue
-    printf '%-5s %-6s %s\n' "$kind" "${skip_kind[$path]:-run}" "$path"
-  done <<<"$manifest"
+    blk=$((idx / shard_total))
+    rem=$((idx % shard_total))
+    if [ $((blk % 2)) -eq 0 ]; then
+      owner=$((rem + 1))
+    else
+      owner=$((shard_total - rem))
+    fi
+    if [ "$owner" -eq "$shard_index" ]; then
+      sharded+="$kind"$'\t'"$path"$'\n'
+      shard_count=$((shard_count + 1))
+    fi
+    idx=$((idx + 1))
+  done <<<"$sized"
+  manifest=${sharded%$'\n'}
+  label="shard $shard_index/$shard_total ($shard_count of $total suites)"
+fi
+
+if [ "$list" = 1 ]; then
+  if [ -n "$manifest" ]; then
+    while IFS=$'\t' read -r kind path; do
+      [ -n "$path" ] || continue
+      printf '%-5s %-6s %s\n' "$kind" "${skip_kind[$path]:-run}" "$path"
+    done <<<"$manifest"
+  fi
   exit 0
 fi
 
@@ -286,6 +364,10 @@ export CLAUDE_TESTS_RUN
 runlist=$logdir/runlist
 : >"$runlist"
 discovered=0 skipped=0
+exec_manifest=$manifest
+if [ -z "$shard_total" ] && [ -n "$manifest" ]; then
+  exec_manifest=$(order_by_size <<<"$manifest")
+fi
 while IFS=$'\t' read -r kind path; do
   [ -n "$path" ] || continue
   discovered=$((discovered + 1))
@@ -298,7 +380,7 @@ while IFS=$'\t' read -r kind path; do
     *)     rm -f -- "$logdir/$slug.meta" "$logdir/$slug.log" "$logdir/$slug.sig"
            printf '%s %s pass\n' "$kind" "$path" >>"$runlist" ;;
   esac
-done <<<"$manifest"
+done <<<"$exec_manifest"
 
 # checkout_state: the commit and branch the checkout under test points at. A suite that
 # moves it (a SessionStart hook run against the real checkout healed a detached CI
@@ -316,8 +398,11 @@ checkout_before=$(checkout_state)
 
 t_start=$(date +%s)
 echo "run-claude-tests: $label, $skipped skipped, running the rest $jobs at a time; logs in $logdir"
-xargs -d '\n' -P "$jobs" -n 1 bash "$SELF" --one <"$runlist"
-launch_rc=$?
+launch_rc=0
+if [ -s "$runlist" ]; then
+  xargs -d '\n' -P "$jobs" -n 1 bash "$SELF" --one <"$runlist"
+  launch_rc=$?
+fi
 if [ "$launch_rc" != 0 ]; then
   echo "run-claude-tests: the launcher (xargs) exited $launch_rc: a runner child was killed or could not start, so some results below may be missing" >&2
 fi

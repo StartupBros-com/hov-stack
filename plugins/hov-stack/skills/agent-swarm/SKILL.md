@@ -18,18 +18,18 @@ description: >-
 
 ## The primitive map
 
-| Old jsm swarm | Native replacement |
-|---|---|
-| `ntm` — spawn N terminal agents | **Claude Code subagents** (Agent tool): launch many in one message → concurrent; specialized agent types; background by default |
-| `beads` — shared task pool + dependency graph | **The Workflow tool**: deterministic `pipeline`/`parallel`, fan-out, loop-until-dry, adversarial-verify, budget-scaled |
-| `agent-mail` — file-reservation coordination | **Worktree isolation** (`isolation:"worktree"` / `codex exec --cd <wt>`): physical isolation ⇒ no protocol |
-| `bv` / triage | plain code in a Workflow script, or a judgment subagent |
-| multi-model peer scoring | **`/ce-pov oracle`** (compound-engineering cross-model panel), or `/ce-pov` with a named peer such as `codex` (compose, don't re-implement) |
+| Old jsm swarm | Claude Code native | Antigravity CLI (`agy`) native |
+|---|---|---|
+| `ntm` — spawn N terminal agents | **Subagents** (`Agent` tool): launch many in one message → concurrent; specialized agent types; background by default | **Subagents** (`invoke_subagent` with `TypeName`, `Role`, `Model`): launch many in one message → concurrent; reactive wakeup on reply |
+| `beads` — shared task pool + dependency graph | **The Workflow tool** (`Workflow`): deterministic `pipeline`/`parallel`, fan-out, loop-until-dry, adversarial-verify | **`run_workflow`** (Python): deterministic `parallel`/`pipeline`/`phase`/`agent(schema=...)` with full Python stdlib |
+| `agent-mail` — file-reservation coordination | **Worktree isolation** (`isolation:"worktree"` / `codex exec --cd <wt>`): physical isolation ⇒ no protocol | **Workspace isolation** (`invoke_subagent(..., Workspace:"share"\|"branch")`, `agent(..., workspace="share"\|"branch")` inside `run_workflow`, or `wt-new.sh`) |
+| `bv` / triage | plain code in a Workflow script, or a judgment subagent | plain Python in `run_workflow`, or a judgment subagent; `/swarm` board when explicitly invoked |
+| multi-model peer scoring | **`/ce-pov oracle`** (compound-engineering cross-model panel), or `/ce-pov` with a named peer such as `codex` (compose, don't re-implement) | **`/codex-consult`** / `codex exec -s read-only` (and `/review-adversarial-first` via `workflows/review-adversarial-first.py` when requested by name) |
 
 ## Pick the lightest engine that fits
 
-- **Solo / inline** — < ~5–7 independent units. Orchestration overhead isn't worth it; a single Sonnet
-  subagent or inline work is cheaper. Don't build a swarm for a small job.
+- **Solo / inline** — keep tightly coupled edits together. If explaining the change and checking a
+  handoff is more work than making it, do it in the current session.
 - **Parallel subagents (Agent tool)** — independent **read/analysis/search** fan-out with no cross-item
   dependency: search sweeps, per-file analysis, collecting findings, multi-angle exploration. Launch
   **multiple Agent calls in one message** so they run concurrently. Pin `model` (sonnet/haiku for
@@ -40,10 +40,10 @@ description: >-
   or scaling depth to a token budget. This is the beads-task-pool replacement — a real orchestration
   engine. Reach for it for comprehensive reviews (find → adversarially verify → synthesize), migrations
   (discover → transform → verify), and any "fan out N, verify each, synthesize" shape.
-- **Codex delegation** — **implementation batches ≥ 5–7 units** (upstream-measured breakeven; below
-  that a Sonnet subagent is cheaper). `codex exec --cd <worktree>` (sets cwd = writable root), or the CE
-  plan→Codex-host handoff for planned work, or token-eater's grok launcher for bulk grunt. **Codex edits,
-  the session model reviews the diff; always give Codex an explicit testing directive.**
+- **Implementation** — a native general-purpose worker is an option for a scoped, independently
+  testable change. When delegating, the coordinator reviews the diff and runs the acceptance
+  checks on the integrated change. If Codex is explicitly selected,
+  use `codex exec --cd <worktree>` for worktree edits; `/codex:rescue` writes in its launch directory.
 - **Retained background specialist (rare; Claude Code 2.1.224)** — only when a known later follow-up needs
   the same conversation context; normal Agent/Workflow fan-out remains the default. Launch a persistent
   background CLI session with a unique `--name` (never `--no-session-persistence`), then wait for its exact
@@ -114,26 +114,23 @@ Full mechanism: `harness/gh-tracking-and-claims.md`.
 - **Pipeline, not barrier, by default.** Only force a `parallel` barrier when a stage genuinely needs all
   prior results at once (dedup across the full set, early-exit on zero, cross-item comparison). Otherwise
   `pipeline` — item A verifies while item B is still being reviewed.
-- **Worker brief schema.** Every packet handed to a worker carries labeled fields: GOAL, CONTEXT (why it
-  exists, what it must not assume), SCOPE (files or surface it owns), ACCEPTANCE, VERIFY (the exact suite
-  or command), TIMEBOX (dollars or minutes), FORBIDDEN, REPORT (the return shape, with a literal example
-  when parallel workers must agree on it), STANDING (what to do when blocked). TIMEBOX and FORBIDDEN are
-  never empty; the rest may be one line. Two parallel workers once shipped a writer storing objects and a
-  reader parsing epochs with both suites green because their packets never pinned the shape;
-  the dispatcher's child prompt used this schema until the dispatcher was retired.
+
+### Worker briefs
+
+Tell the worker what result you need, what it must preserve, and how to check it. Include a budget
+or stop condition when the task has one. If two workers share an interface, give both the same
+contract and check their changes together: a timestamp writer and reader must agree on the format,
+not just pass their separate tests.
 
 ## Cost routing (operationalizes CLAUDE.md)
 
 - **Mechanical** (search sweeps, file collection, log trawls, summarization, bulk edits) → Sonnet, or
   Haiku for trivial sweeps — pin `model` explicitly (see "Pick the lightest engine that fits" above).
 - **Judgment** (planning, architecture, review, adversarial verification, synthesis) → the session model.
-- **Implementation batches / bulk grunt** → see "Pick the lightest engine that fits" above.
-- **Never silently absorb a delegatable batch into the session model.** If direct Codex is unavailable
-  (explicit quota preflight or auth outage), use a fresh subagent and report the statusline's actual
-  `via` model. That is an implementation fallback, not proof of cross-model independence; use
-  `/pro-gate` or record an adversarial gate as skipped when provenance is unknown.
+- A separate worker is not proof of cross-model independence. Verify the served model before claiming
+  an independent model review; follow the verification ladder below for required reviews.
 
-### Workflow stage tiers (full text; `CLAUDE.md` carries the short form)
+### Workflow stage tiers
 
 - **Inventory, sweep, collect** → `sonnet` (`haiku` for trivial) as `subagent_type: lean-reader`
   when the stage only reads files named in its prompt, judge stages included. It drops CLAUDE.md and
@@ -148,10 +145,8 @@ Full mechanism: `harness/gh-tracking-and-claims.md`.
   files (`experiments/lean-reader-2026-09-19/RESULTS-effort-2026-09-22.md`). A lower tier
   needs a latency reason plus a real-task quality measurement, never a token saving (#1332).
   Escalate only contested or design-level verdicts: a handful, never the fleet.
-- `wf-pin-audit.py` (harness-doctor check 23) scans the week's workflow scripts for missing pins,
-  uncapped fan-outs and over-broad schema `required` lists.
 
-### Fan-out hygiene (full text; `CLAUDE.md` carries the short form)
+### Fan-out hygiene
 
 - Hard-cap every data-driven fan-out with both `.slice(N)` and schema `maxItems`.
 - Dedup findings across producers at a barrier before spawning verifiers.
@@ -161,13 +156,11 @@ Full mechanism: `harness/gh-tracking-and-claims.md`.
 - Mark `required` only the fields a downstream stage actually reads, at any nesting depth; leave the
   rest optional and default them in the reader. Every mismatch silently regenerates the whole
   output, and one- and two-field schemas fail this way too (issue #676 has the live numbers).
-  wf-pin-audit WARNs past 7 required, or 5 paired with `additionalProperties: false`.
 
 ## Verification ladder (compose, don't stack)
 
-Follow merge-and-end in CLAUDE.md: CI, then one `/pro-gate` review only when the diff matches its trigger (billing,
-auth, migrations, CI, money movement or data overwrite; `plugins/hov-stack/skills/hov-setup/instructions/pro-gate.md`). `/review-adversarial-first` and `/ce-code-review` run only when the operator names
-them. `/codex-consult` is an optional cross-model second opinion and bundled
+Follow merge-and-end in CLAUDE.md: one fresh `/ce-code-review` reader on the whole diff before the first push, then CI.
+`/review-adversarial-first` runs only when the operator names it. `/codex-consult` is an optional cross-model second opinion and bundled
 `/code-review` a worker's in-progress bug check on its own diff; neither is a tier. For findings, prefer *diverse-lens*
 verification (correctness / security / does-it-reproduce) over N identical refuters.
 
@@ -183,6 +176,30 @@ The shape a big campaign skill (refactor, audit, migration, dead-code) routes th
 4. **Synthesize** — collect the survivors; dedup; a completeness-critic pass for what was missed.
 5. **Gate** — run the project's real tests + the lightest review tier that fits; never merge un-gated.
 
-Scale to the ask: a quick check → a few finders, single-vote verify. "Be comprehensive" → larger finder
-pool, 3–5-vote adversarial pass, synthesis. Log anything you cap (top-N, no-retry) — silent truncation
-reads as "covered everything" when it didn't.
+A quick check can stay inline. For broader coverage, split by independent questions or methods.
+Log anything you cap (top-N, no-retry) so a partial search isn't reported as complete.
+
+## Scored work: one way to record a try, and rounds from the shell
+
+When the goal is a number (a benchmark, a record, a contest score), two scripts in `scripts/` beside
+this `SKILL.md` keep every attempt comparable. Both are plain Python 3 standard library and call no
+model API. `python3 <skill-dir>/scripts/record.py --help` and `round.py --help` print the full usage.
+
+- **`record.py`** keeps the work's record (brief, notes, scorer, tries) in a git checkout of its own,
+  on a `campaign/<name>` branch. `record.py try <root> <candidate>` runs the scorer the record
+  declares in `frozen/scorer.json` and appends one line to `tries.jsonl`. The try's id is the hash of
+  the candidate, so the same candidate is recorded once on any machine, and a scorer that fails
+  leaves a line with no score, never a zero. A try whose scorer ran out of time or could not start
+  is scored again the next time the same candidate is tried. `record.py tries <root>` ranks them,
+  best first.
+  `open`, `sync` and `list` create a record, push it and list the records on a remote. `sync` pushes
+  only to a remote it can confirm is private and holds back files that look like credentials.
+- **`round.py run <root> --round <n> --workers <k> --brief <file> --launcher '<command>'`** starts k
+  fresh agent sessions with any command-line agent tool, each in a folder of its own holding a copy
+  of the record and the best try of every line of attack. When a worker stops, the script submits
+  what it recorded through the real record's `try`, so the record's own scorer scores every line and
+  a worker cannot write a score into it.
+
+Rounds are an option, not a default: in our own two comparisons against starting every worker at
+once, rounds came out ahead on one scored problem and were not clearly better on a second, noisier
+one. A record's pushed files carry the machine's host name and the record's folder path.

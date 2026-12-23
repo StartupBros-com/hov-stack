@@ -177,7 +177,7 @@ def fuse(hits: list, scores: list[float]) -> list:
     ranks = {i: rank for rank, i in enumerate(order, 1)}
     order = sorted(
         range(count),
-        key=lambda i: (1 / (10 + i + 1) + 0.5 / (10 + ranks[i]), -i),
+        key=lambda i: (1 / (10 + i + 1) + 1 / (10 + ranks[i]), -i),
         reverse=True,
     )
     return [hits[i] for i in order] + hits[count:]

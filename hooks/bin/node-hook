@@ -171,6 +171,23 @@ case $_hn_arm in
       exit 0
     fi
     ;;
+  */PostToolUse/outside-read-deliver.js)
+    _hn_or_skip=
+    if [ -n "$CLAUDE_OUTSIDE_READ_CHILD" ]; then
+      _hn_or_skip=1
+    else
+      _hn_or_dir=
+      if [ -n "$CLAUDE_OUTSIDE_READ_DIR" ]; then _hn_or_dir=$CLAUDE_OUTSIDE_READ_DIR
+      elif [ -n "$CLAUDE_CONFIG_DIR" ]; then _hn_or_dir=$CLAUDE_CONFIG_DIR/run/outside-read
+      elif [ -n "$HOME" ]; then _hn_or_dir=$HOME/.claude/run/outside-read
+      fi
+      [ -n "$_hn_or_dir" ] && [ ! -d "$_hn_or_dir" ] && _hn_or_skip=1
+    fi
+    if [ -n "$_hn_or_skip" ] && command -v cat >/dev/null 2>&1; then
+      command exec cat >/dev/null 2>&1
+      exit 0
+    fi
+    ;;
   */PreToolUse/settings-guard.js)
     if _hn_read; then
       case $_hn_buf in
@@ -212,22 +229,100 @@ case $_hn_arm in
     fi
     ;;
 esac
-# `set -f`: the unquoted $PATH split below must not glob-expand an entry holding
-# `*`, `?` or `[` into other directories, which the shell's own command lookup
-# never does. Nothing after it relies on globbing ("$@" is quoted).
-set -f
-_hn_ifs=$IFS
-IFS=:
-for _hn_d in $PATH; do
-  case $_hn_d in
-    '' | /mnt/* | */mise/shims | */mise/shims/ | */.asdf/shims | */.asdf/shims/ | */asdf/shims | */asdf/shims/) continue ;;
+# Native hook dispatch (Phases 1-4: #1218, #1228, #1251, #1264): when a fresh
+# locally built `hov-hooks` generation exists for this exact hooks checkout
+# (verified via shared `hooks/lib/native-dispatch.sh`), look up the route in
+# the manifest-generated `<gen>/routes` table and exec the compiled binary
+# directly instead of starting Node.js.
+#   - Kill switch: set HOV_NATIVE_HOOKS=0 to force the Node path immediately.
+#   - Single source of truth: adding a compiled route in `lib/native/targets.json`
+#     activates dispatch here automatically without editing `node-hook`.
+#   - Lives in a helper function (4-space indented `case` arms) AFTER the skip-
+#     gate `case` block so tests/test_hook_seam_check.py and
+#     hook-launcher-golden.test.js continue to see only the 5 skippable gates.
+_hn_here=${0%/*}
+[ "$_hn_here" = "$0" ] && _hn_here=.
+_hn_dispatch_lib=$_hn_here/../lib/native-dispatch.sh
+_hn_have_dispatch=0
+if [ -r "$_hn_dispatch_lib" ]; then
+  # shellcheck source=SCRIPTDIR/../lib/native-dispatch.sh
+  . "$_hn_dispatch_lib" && _hn_have_dispatch=1
+fi
+_hn_try_native() {
+  [ "$_hn_have_dispatch" = 1 ] || return
+  [ -z "$_hn_arm" ] && return
+  _hn_ndir=
+  _hn_rkind=
+  _hn_rkey=
+  case $1 in
+    */bin/hov-hooks.js)
+      if [ $# -eq 2 ]; then
+        _hn_ndir=${1%/bin/hov-hooks.js}
+        _hn_rkind=entryArgs
+        _hn_rkey="bin/hov-hooks.js|$2"
+      fi
+      ;;
+    */run-with-flags.js)
+      if [ $# -eq 4 ] && [ -z "$CLAUDE_PLUGIN_ROOT" ]; then
+        _hn_ndir=${1%/run-with-flags.js}
+        _hn_rkind=flagWrap
+        _hn_rkey="$2|$3|$4"
+      fi
+      ;;
+    */PreToolUse/*.js | */PostToolUse/*.js | */PostToolUseFailure/*.js | */UserPromptSubmit/*.js | */SessionStart/*.js | */PreCompact/*.js | */Stop/*.js)
+      if [ $# -eq 1 ]; then
+        _hn_file=${1##*/}
+        _hn_parent=${1%/*}
+        _hn_event=${_hn_parent##*/}
+        _hn_ndir=${_hn_parent%/*}
+        _hn_rkind=script
+        _hn_rkey="$_hn_event/$_hn_file"
+      fi
+      ;;
   esac
-  if [ -f "$_hn_d/node" ] && [ -x "$_hn_d/node" ]; then
-    IFS=$_hn_ifs
-    [ -z "$_hn_stdin" ] || { printf '%s' "$_hn_buf" | "$_hn_d/node" "$@"; exit $?; }
-    exec "$_hn_d/node" "$@"
+  [ -n "$_hn_ndir" ] && [ -n "$_hn_rkind" ] && [ -n "$_hn_rkey" ] || return
+  hov_native_resolve hov-hooks "$_hn_ndir" "${HOV_NATIVE_BIN:-}" || return
+  hov_native_route_lookup "$_HOV_NATIVE_GEN" "$_hn_rkind" "$_hn_rkey" || return
+  case ,$_HOV_NATIVE_FLAGS, in
+    *,node_bin,*)
+      hov_find_node || true
+      if [ -n "$_hn_stdin" ]; then
+        printf '%s' "$_hn_buf" | HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT HOV_NODE_BIN=${_HOV_NODE_BIN:-node} "$_HOV_NATIVE_EXE" "$_HOV_NATIVE_SUBCMD"
+        exit $?
+      fi
+      HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT HOV_NODE_BIN=${_HOV_NODE_BIN:-node} exec "$_HOV_NATIVE_EXE" "$_HOV_NATIVE_SUBCMD"
+      ;;
+  esac
+  if [ -n "$_hn_stdin" ]; then
+    printf '%s' "$_hn_buf" | HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT "$_HOV_NATIVE_EXE" "$_HOV_NATIVE_SUBCMD"
+    exit $?
   fi
-done
-IFS=$_hn_ifs
+  HOV_HOOKS_DIR=$_HOV_NATIVE_ROOT exec "$_HOV_NATIVE_EXE" "$_HOV_NATIVE_SUBCMD"
+}
+_hn_try_native "$@"
+_hn_node=
+if [ "$_hn_have_dispatch" = 1 ]; then
+  hov_find_node && _hn_node=$_HOV_NODE_BIN
+else
+  # Fallback inline PATH walk if native-dispatch.sh was absent (e.g. standalone copy).
+  set -f
+  _hn_ifs=$IFS
+  IFS=:
+  for _hn_d in $PATH; do
+    case $_hn_d in
+      '' | /mnt/* | */mise/shims | */mise/shims/ | */.asdf/shims | */.asdf/shims/ | */asdf/shims | */asdf/shims/) continue ;;
+    esac
+    if [ -f "$_hn_d/node" ] && [ -x "$_hn_d/node" ]; then
+      _hn_node=$_hn_d/node
+      break
+    fi
+  done
+  IFS=$_hn_ifs
+  set +f
+fi
+if [ -n "$_hn_node" ]; then
+  [ -z "$_hn_stdin" ] || { printf '%s' "$_hn_buf" | "$_hn_node" "$@"; exit $?; }
+  exec "$_hn_node" "$@"
+fi
 [ -z "$_hn_stdin" ] || { printf '%s' "$_hn_buf" | node "$@"; exit $?; }
 exec node "$@"

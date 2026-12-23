@@ -1,5 +1,5 @@
 {
- "content": "**House of Vibe tools are live** 🏠\n\nNine Claude Code plugins, one marketplace. Add it once:\n```\n/plugin marketplace add https://github.com/StartupBros-com/hov-marketplace.git\n```\nThen install any tool below with `/plugin install <name>@hov`. New releases post automatically in <#1534388806822920335>.\n​",
+ "content": "**House of Vibe tools are live** 🏠\n\nEight Claude Code plugins, one marketplace. Add it once:\n```\n/plugin marketplace add https://github.com/StartupBros-com/hov-marketplace.git\n```\nThen install any tool below with `/plugin install <name>@hov`. New releases post automatically in <#1534388806822920335>.\n​",
  "embeds": [
   {
    "type": "rich",
@@ -20,13 +20,8 @@
    "color": 8135661,
    "fields": [
     {
-     "name": "🚦 pro-gate — the strongest model reviews your PR before it ships",
-     "value": "**What:** one final, deep review of a pull request by the top model on *your own* ChatGPT account.\n**Why:** you're already paying for ChatGPT Pro — this points it at the code you're about to merge, and it catches what you and your usual tools missed.\n**When:** right before merging anything that matters. Takes ~10–30 min. It reports and suggests fixes; it **never merges**.\n​",
-     "inline": false
-    },
-    {
      "name": "🍽️ token-eater — stop letting paid credits expire",
-     "value": "**What:** turns leftover, about-to-expire AI credits into small, safe code cleanups.\n**Why:** those credits are money you already spent. Burn them on a tidier codebase instead of letting them vanish at midnight.\n**When:** end of a billing cycle, or anytime you want zero-effort cleanup. It works on an isolated copy and only ever opens a *draft* pull request — it **never merges**.\n​",
+     "value": "**What:** your Claude session picks a few small, checkable fixes across your most active repos, and cheap Grok sessions do the work.\n**Why:** credit you already paid for lapses at each reset. Spend it on fixes that are proven before they land instead of letting it vanish.\n**When:** whenever your Grok credit has room to spare. Workers get a copy with pushing switched off. Your session writes the checks before they start, runs them on the result and again on today's main, then opens a normal pull request that follows your repo's merge rules. No hov-router? It runs the old way: draft pull requests only.\n​",
      "inline": false
     },
     {

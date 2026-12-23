@@ -1,0 +1,44 @@
+# Default multi-source skill compilation manifest for hov-skills.
+#
+# Immutable upstream sources are compiled into target harness skill directories
+# with strict per-skill ownership tracking so unmanaged local skills and
+# symlinks are never touched.
+
+state_dir = "~/.local/state/hov-skills"
+jsm_db = "~/.config/jsm/jsm.db"
+plugins_cache = "~/.claude/plugins/cache"
+# External tool installers that write their own skill dir (see scripts/skills-localize.sh).
+unmanaged_allow = ["sbh"]
+
+overlay_dirs = [
+  "${REPO}/skills-patches",
+  "~/.config/hov-stack/skills-overlays",
+]
+
+retired_files = [
+  "${REPO}/retired-skills.txt",
+  "~/.config/hov-stack/retired-skills.txt",
+]
+
+[[sources]]
+name = "jsm"
+dir = "~/.local/share/jsm-upstream/skills"
+mode = "compile"
+
+[[sources]]
+name = "skills_cli"
+dir = "~/.local/share/skills-cli-upstream/.agents/skills"
+lockfile = "~/.local/share/skills-cli-upstream/.agents/.skill-lock.json"
+mode = "compile"
+
+[[targets]]
+name = "claude"
+dir = "~/.claude/skills"
+flavor = "claude"
+sources = ["jsm", "skills_cli"]
+
+[[targets]]
+name = "agents"
+dir = "~/.agents/skills"
+flavor = "codex"
+sources = ["jsm", "skills_cli"]

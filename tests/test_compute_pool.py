@@ -1,0 +1,1710 @@
+#!/usr/bin/env python3
+"""Fixture-only compute-pool checks: fake vastai, fake Nebius helper and fake nebius.
+
+No vendor account, key or network is used. The fakes record every argv they get, so
+a sweep that destroyed an unlabelled machine, or a dry run that destroyed anything,
+fails here.
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "bin/compute-pool"
+MODULE = ROOT / "bin/compute_pool.py"
+spec = importlib.util.spec_from_file_location("compute_pool", MODULE)
+pool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pool)
+
+NOW = 1_800_000_000  # 2027-01-15 08:00Z, pinned through COMPUTE_POOL_NOW
+DAY = 86400
+
+FAKE_VASTAI = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    d = Path(os.environ["FAKE_DIR"])
+    with open(d / "calls.log", "a") as f:
+        f.write(json.dumps(["vastai"] + sys.argv[1:]) + "\\n")
+    a = sys.argv[1:]
+    if a[:1] == ["--retry"]:
+        a = a[2:]
+    fail = os.environ.get("FAKE_VAST_FAIL", "")
+    if a[:2] == ["show", "user"]:
+        print(json.dumps({"credit": 5.6499, "balance": 0}))
+    elif a[:2] == ["show", "instances"]:
+        if fail == "instances":
+            print("Failed with error 401: bad key", file=sys.stderr); sys.exit(1)
+        print((d / "vast_instances.json").read_text())
+    elif a[:2] == ["show", "instance"]:
+        if fail == "instance":
+            print("Failed with error 502: bad gateway", file=sys.stderr); sys.exit(1)
+        override = d / f"recheck_{a[2]}.json"
+        if override.exists():
+            row = json.loads(override.read_text())
+        else:
+            rows = json.loads((d / "vast_instances.json").read_text())
+            row = next((r for r in rows if str(r["id"]) == a[2]), None)
+        # as vast answers (2026-12-08): the bare instance, or {"instances": null} when gone
+        print(json.dumps(row if row else {"instances": None}))
+    elif a[:2] == ["search", "offers"]:
+        (d / "last_query.txt").write_text(a[-1])
+        tier = "bid" if "--type" in a else "od"
+        n = 0  # this call's pass number, claimed atomically: searches run in parallel
+        while True:
+            try:
+                os.close(os.open(d / f"pass_{tier}_{n}", os.O_CREAT | os.O_EXCL)); break
+            except FileExistsError:
+                n += 1
+        if (d / f"fail_{tier}_{n}").exists():  # still rate limited after the vendor's own retries
+            print('{"error": true, "status_code": 429, "msg": "API requests too frequent"}', file=sys.stderr)
+            print("vastai: the vendor reported an API error and exited 0; exiting 1 instead.", file=sys.stderr)
+            sys.exit(1)
+        subset = d / f"vast_{tier}_{n}.json"
+        print((subset if subset.exists() else d / f"vast_{tier}.json").read_text())
+    elif a[:2] in (["destroy", "instance"], ["label", "instance"]):
+        print("ok")
+    else:
+        print("unexpected " + " ".join(a), file=sys.stderr); sys.exit(9)
+''')
+
+FAKE_NEBIUS_HELPER = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    d = Path(os.environ["FAKE_DIR"])
+    a = sys.argv[1:]
+    with open(d / "calls.log", "a") as f:
+        f.write(json.dumps(["nebius-helper"] + (a[:1] if a[:1] == ["--exec"] else a)) + "\\n")
+    if a == ["--projects"]:
+        print("# region\\tproject")
+        print("eu-north1\\tproject-a")
+        print("us-central1\\tproject-b")
+    elif a[:1] == ["--exec"]:
+        os.environ["PATH"] = str(d / "nebius-bin") + os.pathsep + os.environ["PATH"]
+        os.execvp(a[1], a[1:])
+    elif "get" in a:
+        rid = a[a.index("--id") + 1]
+        override = d / f"recheck_{rid}.json"
+        item = json.loads(override.read_text()) if override.exists() else next(
+            (i for f in sorted(d.glob("nebius_*_project-*.json"))
+             for i in json.loads(f.read_text())["items"] if i["metadata"]["id"] == rid), None)
+        if item is None:
+            print(f"Resource not found ResourceNotFound: service compute, resource ID: {rid}", file=sys.stderr)
+            sys.exit(13)
+        print(json.dumps(item))
+    else:
+        print("ok")
+''')
+
+FAKE_NEBIUS = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    d = Path(os.environ["FAKE_DIR"])
+    a = sys.argv[1:]
+    with open(d / "calls.log", "a") as f:
+        f.write(json.dumps(["nebius"] + a) + "\\n")
+    kind = {"instance": "instance", "disk": "disk", "job": "job"}[a[3] if a[2] == "compute" else "job"]
+    project = a[a.index("--parent-id") + 1]
+    fixture = d / f"nebius_{kind}_{project}.json"
+    print(fixture.read_text() if fixture.exists() else json.dumps({"items": []}))
+''')
+
+
+def vast_row(iid, label, gpu="RTX 4090", dph=0.52, status="running"):
+    return {"id": iid, "label": label, "num_gpus": 1, "gpu_name": gpu, "is_bid": False,
+            "actual_status": status, "dph_total": dph, "start_date": NOW - 2 * 3600,
+            "geolocation": "Spain, ES"}
+
+
+def nebius_item(iid, labels, kind="instance"):
+    spec = ({"resources": {"platform": "gpu-h100-sxm", "preset": "1gpu-16vcpu-200gb"}, "preemptible": {}}
+            if kind == "instance" else {"size_gibibytes": 100})
+    return {"metadata": {"id": iid, "name": iid, "labels": labels, "created_at": "2027-01-15T06:00:00Z"},
+            "spec": spec, "status": {"state": "RUNNING" if kind == "instance" else "READY"}}
+
+
+class ComputePoolCLI(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.d = Path(self.temp.name)
+        (self.d / "nebius-bin").mkdir()
+        for path, body in ((self.d / "vastai", FAKE_VASTAI), (self.d / "nebius-helper", FAKE_NEBIUS_HELPER),
+                           (self.d / "nebius-bin/nebius", FAKE_NEBIUS)):
+            path.write_text(body)
+            path.chmod(0o755)
+        self.registry = {"venues": [
+            {"name": "vast", "state": "wired", "adapter": "vast", "tool": str(self.d / "vastai"),
+             "rents": "GPU machines", "credit": []},
+            {"name": "nebius", "state": "wired", "adapter": "nebius", "tool": str(self.d / "nebius-helper"),
+             "credit": [{"what": "promo code", "usd": 25, "expires": None, "as_of": "2027-01-10",
+                         "source": "grant email"}],
+             "missing": ["redeem the code"]},
+            {"name": "azure", "state": "granted", "adapter": None, "tool": None,
+             "credit": [{"what": "sponsorship", "usd": 200, "expires": "2027-01-25", "as_of": "2027-01-10"}],
+             "missing": ["service principal"]},
+            {"name": "oldcloud", "state": "granted", "adapter": None, "tool": None,
+             "credit": [{"what": "trial", "usd": 50, "expires": "2027-01-01", "as_of": "2026-12-01"}]},
+            {"name": "applied-only", "state": "applied", "adapter": None, "tool": None,
+             "credit": [{"what": "requested", "usd": 1000, "as_of": "2027-01-10"}]},
+        ]}
+        self.write_registry()
+        # vast: one live labelled, one expired labelled, one unlabelled (a free-text label)
+        self.vast_instances = [
+            vast_row(101, f"owner=camp-a;expires={NOW + 3600}"),
+            vast_row(102, f"expires={NOW - 600};owner=camp-b"),
+            vast_row(103, "job-129", gpu="A100 PCIE", dph=0.80),
+        ]
+        self.write("vast_instances.json", self.vast_instances)
+        self.write("vast_od.json", [
+            {"id": 7, "gpu_name": "H100 SXM", "dph_total": 2.40, "min_bid": 1.7, "reliability2": 0.997, "geolocation": "LV"},
+            {"id": 8, "gpu_name": "H100 SXM", "dph_total": 1.735, "min_bid": 1.7, "reliability2": 0.989, "geolocation": "US"},
+        ])
+        self.write("vast_bid.json", [
+            {"id": 9, "gpu_name": "H100 SXM", "dph_total": 0.9, "min_bid": 0.80, "reliability2": 0.99, "geolocation": "CZ"},
+            {"id": 10, "gpu_name": "H100 NVL", "dph_total": 0.7, "min_bid": 0.653, "reliability2": 0.99, "geolocation": "CZ"},
+        ])
+        # nebius: an expired labelled instance and an unlabelled disk in project-a,
+        # a live labelled job in project-b
+        self.write("nebius_instance_project-a.json", {"items": [
+            nebius_item("computeinstance-exp", {"pool-owner": "camp-a", "pool-expires": str(NOW - 60)})]})
+        self.write("nebius_disk_project-a.json", {"items": [
+            nebius_item("computedisk-orphan", {}, kind="disk"),
+            nebius_item("computedisk-exp", {"pool-owner": "camp-a", "pool-expires": str(NOW - 60)}, kind="disk")]})
+        self.write("nebius_job_project-b.json", {"items": [
+            {"metadata": {"id": "aijob-live", "labels": {"pool-owner": "camp-c", "pool-expires": str(NOW + 7200)}},
+             "spec": {"platform": "gpu-h200-sxm", "preset": "1gpu"}, "status": {"state": "RUNNING"}}]})
+        self.write("spot.json", {"items": [
+            {"region": "eu-north1", "computeInstance": {"platform": "gpu-h100-sxm"},
+             "price": {"value": "1.275"}, "effectiveTime": "2027-01-15T07:31:00Z"},
+            {"region": "eu-north1", "computeInstance": {"platform": "gpu-h200-sxm"},
+             "price": {"value": "0.9"}, "effectiveTime": "2027-01-15T07:31:00Z"},
+        ]})
+
+    def write(self, name, value):
+        (self.d / name).write_text(json.dumps(value))
+
+    def write_registry(self):
+        self.write("pool.json", self.registry)
+
+    def run_cli(self, *args, env=None):
+        e = {"PATH": os.environ["PATH"], "HOME": str(self.d), "FAKE_DIR": str(self.d),
+             "COMPUTE_POOL_FILE": str(self.d / "pool.json"), "COMPUTE_POOL_NOW": str(NOW),
+             "COMPUTE_POOL_LOCK": str(self.d / "label.lock"),
+             "COMPUTE_POOL_NEBIUS_SPOT_URL": (self.d / "spot.json").as_uri()}
+        e.update(env or {})
+        return subprocess.run([str(CLI), *args], check=False, capture_output=True, text=True, env=e, timeout=60)
+
+    def calls(self):
+        log = self.d / "calls.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def destroy_calls(self):
+        return [c for c in self.calls() if "destroy" in c or "delete" in c]
+
+
+    def test_status_live_balance_and_hand_entered_credit(self):
+        p = self.run_cli("status")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("prepaid balance: $5.65", p.stdout)
+        self.assertIn("live: show user", p.stdout)
+        self.assertIn("promo code: $25.00; as of 2027-01-10; grant email", p.stdout)
+        self.assertIn("expires 2027-01-25 (9d left, USE SOON)", p.stdout)
+        self.assertIn("expires 2027-01-01 (EXPIRED)", p.stdout)
+        self.assertIn("missing: service principal", p.stdout)
+        # wired venues print before granted ones
+        self.assertLess(p.stdout.index("vast  [wired]"), p.stdout.index("azure  [granted]"))
+
+    def test_status_offline_reads_nothing(self):
+        p = self.run_cli("status", "--offline", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.calls(), [])
+        venues = {v["name"]: v for v in json.loads(p.stdout)["venues"]}
+        self.assertEqual(venues["azure"]["credit"][0]["days_left"], 9)
+
+    def test_missing_registry_says_where(self):
+        p = self.run_cli("status", env={"COMPUTE_POOL_FILE": str(self.d / "absent.json")})
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("absent.json is missing or empty", p.stdout)
+
+    def test_bad_registry_is_usage_error(self):
+        for venues, needle in (
+            ([{"name": "x", "state": "maybe"}], "state must be one of"),
+            ([{"name": "x"}, {"name": "x"}], "duplicate venue"),
+            ([{"name": "x", "adapter": "vast"}], 'needs "tool"'),
+            ([{"name": "x", "credit": [{"expires": "soon"}]}], "YYYY-MM-DD"),
+            ([{"name": "x", "adapter": "azure", "tool": "az-helper", "regions": "eastus"}], "list of region names"),
+            ([{"name": "x", "adapter": "gcp", "tool": "gcloud"}], "vast, nebius, azure"),
+        ):
+            self.registry = {"venues": venues}
+            self.write_registry()
+            p = self.run_cli("status", "--offline")
+            self.assertEqual(p.returncode, 2, (venues, p.stdout))
+            self.assertIn(needle, p.stderr)
+
+
+    def test_ls_flags_expired_and_unlabelled_on_both_venues(self):
+        p = self.run_cli("ls", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = {r["id"]: r for r in json.loads(p.stdout)["resources"]}
+        self.assertEqual(rows["101"]["flag"], "")
+        self.assertEqual((rows["101"]["owner"], rows["101"]["expires"]), ("camp-a", NOW + 3600))
+        self.assertEqual(rows["102"]["flag"], "EXPIRED")
+        self.assertEqual(rows["102"]["owner"], "camp-b")
+        self.assertEqual(rows["103"]["flag"], "UNLABELLED")
+        self.assertEqual(rows["computeinstance-exp"]["flag"], "EXPIRED")
+        self.assertEqual(rows["computedisk-orphan"]["flag"], "UNLABELLED")
+        self.assertEqual(rows["aijob-live"]["flag"], "")
+        self.assertEqual(rows["aijob-live"]["where"], "us-central1")
+        # one Nebius sign-in for the whole listing, then nebius runs per project and kind
+        helper = [c for c in self.calls() if c[0] == "nebius-helper"]
+        self.assertEqual([c[1] for c in helper], ["--projects", "--exec"])
+        self.assertEqual(len([c for c in self.calls() if c[0] == "nebius"]), 6)
+
+    def test_ls_text_puts_expired_first_and_sums_known_burn(self):
+        p = self.run_cli("ls")
+        lines = p.stdout.splitlines()
+        self.assertTrue(lines[0].startswith("EXPIRED"), lines[0])
+        self.assertIn("Known burn: $1.84/h", p.stdout)
+
+    def test_one_venue_failing_still_prints_the_other(self):
+        p = self.run_cli("ls", "--json", env={"FAKE_VAST_FAIL": "instances"})
+        self.assertEqual(p.returncode, 1)
+        out = json.loads(p.stdout)
+        self.assertTrue(any("bad key" in e for e in out["errors"]), out["errors"])
+        self.assertIn("computeinstance-exp", {r["id"] for r in out["resources"]})
+
+
+    def test_sweep_dry_run_destroys_nothing(self):
+        p = self.run_cli("sweep")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        self.assertIn("would destroy: vast instance 102", p.stdout)
+        self.assertIn("left alone, no owner/expiry label: vast instance 103", p.stdout)
+        self.assertIn("Dry run.", p.stdout)
+
+    def test_sweep_apply_destroys_only_expired_labelled_instances_before_disks(self):
+        p = self.run_cli("sweep", "--apply", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        destroys = self.destroy_calls()
+        self.assertEqual(destroys, [
+            ["nebius-helper", "compute", "instance", "delete", "--id", "computeinstance-exp"],
+            ["vastai", "destroy", "instance", "102", "-y"],
+            ["nebius-helper", "compute", "disk", "delete", "--id", "computedisk-exp"],
+        ])
+        flat = json.dumps(destroys)
+        for untouchable in ("101", "103", "computedisk-orphan", "aijob-live"):
+            self.assertNotIn(untouchable, flat)
+        report = json.loads(p.stdout)
+        self.assertEqual({r["id"] for r in report["destroyed"]},
+                         {"102", "computeinstance-exp", "computedisk-exp"})
+        # each delete comes straight after a fresh read of that same resource
+        calls = self.calls()
+        for destroy in destroys:
+            before = calls[calls.index(destroy) - 1]
+            self.assertIn("get" if destroy[0] == "nebius-helper" else "show", before)
+            self.assertIn(destroy[-1] if destroy[0] == "nebius-helper" else destroy[3], before)
+
+    def test_sweep_apply_keeps_what_was_relabelled_or_gone_since_the_listing(self):
+        # vast 102: expiry renewed after the listing (the review's reproduction);
+        # the Nebius instance: new owner, still past; the expired disk: deleted by hand meanwhile
+        self.write("recheck_102.json", vast_row(102, f"owner=camp-b;expires={NOW + 7200}"))
+        self.write("recheck_computeinstance-exp.json", nebius_item(
+            "computeinstance-exp", {"pool-owner": "camp-d", "pool-expires": str(NOW - 60)}))
+        self.write("recheck_computedisk-exp.json", None)
+        p = self.run_cli("sweep", "--apply", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        report = json.loads(p.stdout)
+        kept = {r["id"]: r["result"] for r in report["skipped"]}
+        self.assertEqual(set(kept), {"102", "computeinstance-exp", "computedisk-exp"})
+        self.assertIn("relabelled", kept["102"])
+        self.assertIn("owner camp-d", kept["computeinstance-exp"])
+        self.assertEqual(kept["computedisk-exp"], "gone before the delete")
+
+    def test_sweep_apply_does_not_destroy_when_the_recheck_fails(self):
+        p = self.run_cli("sweep", "--apply", "--venue", "vast", "--json", env={"FAKE_VAST_FAIL": "instance"})
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(self.destroy_calls(), [])
+        report = json.loads(p.stdout)
+        self.assertEqual([r["id"] for r in report["failed"]], ["102"])
+        self.assertIn("re-check failed", report["failed"][0]["result"])
+
+    def test_sweep_grace_destroys_only_what_expired_before_it(self):
+        # vast 102 expired 10 minutes ago, exactly at the edge of a 10m grace, so it goes;
+        # the Nebius instance and disk expired a minute ago and stay
+        p = self.run_cli("sweep", "--apply", "--grace", "10m", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [["vastai", "destroy", "instance", "102", "-y"]])
+        report = json.loads(p.stdout)
+        self.assertEqual(report["grace_seconds"], 600)
+        self.assertEqual({r["id"] for r in report["in_grace"]}, {"computeinstance-exp", "computedisk-exp"})
+        self.assertEqual([r["id"] for r in report["destroyed"]], ["102"])
+
+    def test_sweep_grace_dry_run_names_what_it_leaves_for_now(self):
+        p = self.run_cli("sweep", "--grace", "30m")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        self.assertNotIn("would destroy", p.stdout)
+        self.assertNotIn("No labelled resource is past its expiry.", p.stdout)
+        self.assertIn("inside the 30m grace, left for now: vast instance 102", p.stdout)
+        self.assertIn("inside the 30m grace, left for now: nebius instance computeinstance-exp", p.stdout)
+
+    def test_sweep_grace_zero_matches_no_grace(self):
+        p = self.run_cli("sweep", "--apply", "--grace", "0", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual({r["id"] for r in json.loads(p.stdout)["destroyed"]},
+                         {"102", "computeinstance-exp", "computedisk-exp"})
+
+    def test_sweep_rejects_a_bad_grace_before_reading_any_venue(self):
+        for bad in ("30", "-5m", "soon", ""):
+            p = self.run_cli("sweep", "--apply", "--grace", bad)
+            self.assertEqual(p.returncode, 2, (bad, p.stdout, p.stderr))
+            self.assertIn("--grace", p.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_label_waits_for_a_sweep_holding_the_lock(self):
+        import fcntl
+        with open(self.d / "label.lock", "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            p = self.run_cli("label", "vast", "103", "--owner", "job-129", "--ttl", "2h",
+                             env={"COMPUTE_POOL_LOCK_WAIT": "0.5"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("still holds", p.stderr)
+        self.assertEqual([c for c in self.calls() if "label" in c], [])
+
+
+    def test_stamp_labels_parse_back(self):
+        p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h30m", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual(out["expires"], NOW + 5400)
+        label = out["vast"].split("'")[1]
+        self.assertEqual(pool.parse_vast_label(label), ("camp-a", NOW + 5400))
+        self.assertIn(f"pool-owner=camp-a,pool-expires={NOW + 5400}", out["nebius"])
+
+    def test_stamp_rejects_bad_owner_and_ttl(self):
+        for args in (("--owner", "CAMP A", "--ttl", "3h"), ("--owner", "trailing-", "--ttl", "3h"),
+                     ("--owner", "ok", "--ttl", "3 hours"),
+                     ("--owner", "ok", "--ttl", "0h")):
+            p = self.run_cli("stamp", *args)
+            self.assertEqual(p.returncode, 2, args)
+
+    def test_label_writes_through_each_venue_tool(self):
+        p = self.run_cli("label", "vast", "103", "--owner", "job-129", "--ttl", "2h")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_cli("label", "nebius", "computedisk-orphan", "--owner", "camp-a", "--ttl", "1d", "--kind", "disk")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        calls = self.calls()
+        # vast: read the label on the machine first (for its session token), then write
+        self.assertEqual(calls[0], ["vastai", "show", "instance", "103", "--raw"])
+        self.assertEqual(calls[1], ["vastai", "label", "instance", "103", f"owner=job-129;expires={NOW + 7200}"])
+        self.assertEqual(calls[2], ["nebius-helper", "compute", "disk", "update", "--id", "computedisk-orphan",
+                                    "--labels-add", f"pool-owner=camp-a,pool-expires={NOW + DAY}"])
+
+    def label_calls(self):
+        return [c for c in self.calls() if c[:2] == ["vastai", "label"]]
+
+    def test_label_keeps_the_renting_session_token(self):
+        # rented by session 0a1b2c3d with a free-text label; another session adopts and renews it
+        self.write("recheck_103.json", vast_row(103, "job-7.s-0a1b2c3d"))
+        other = {"CLAUDE_CODE_SESSION_ID": "ffffeeee-0000-4000-8000-000000000000"}
+        p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "2h", env=other)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("session 0a1b2c3d kept", p.stdout)
+        first = f"owner=camp-a;expires={NOW + 7200};.s-0a1b2c3d"
+        self.write("recheck_103.json", vast_row(103, first))
+        p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "3h", env=other)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([c[-1] for c in self.label_calls()],
+                         [first, f"owner=camp-a;expires={NOW + 3 * 3600};.s-0a1b2c3d"])
+        self.assertEqual(pool.parse_vast_label(self.label_calls()[-1][-1]), ("camp-a", NOW + 3 * 3600))
+
+    def test_label_never_adds_its_own_session_token(self):
+        p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "2h",
+                         env={"CLAUDE_CODE_SESSION_ID": "ffffeeee-0000-4000-8000-000000000000"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.label_calls()[0][-1], f"owner=camp-a;expires={NOW + 7200}")
+
+    def test_label_writes_nothing_when_the_read_fails_or_the_machine_is_gone(self):
+        p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "2h", env={"FAKE_VAST_FAIL": "instance"})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("nothing was written", p.stderr)
+        p = self.run_cli("label", "vast", "999", "--owner", "camp-a", "--ttl", "2h")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("no instance 999", p.stderr)
+        self.assertEqual(self.label_calls(), [])
+
+    def test_stamp_appends_the_session_token(self):
+        cases = (({"CLAUDE_CODE_SESSION_ID": "0a1b2c3d-1111-4000-8000-000000000000"}, "0a1b2c3d"),
+                 ({"CODEX_COMPANION_SESSION_ID": "9f8e7d6c-2222-4000-8000-000000000000"}, "9f8e7d6c"),
+                 ({"CLAUDE_CODE_SESSION_ID": "0A1B2C3D-upper", "CODEX_COMPANION_SESSION_ID": "9f8e7d6c-x"}, "9f8e7d6c"),
+                 ({"CLAUDE_CODE_SESSION_ID": "0a1b2c3"}, None),
+                 ({}, None))
+        for env, token in cases:
+            p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h", "--json", env=env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["session"], token, env)
+            label = out["vast"].split("'")[1]
+            self.assertEqual(pool.parse_vast_label(label), ("camp-a", NOW + 3600))
+            self.assertEqual(pool.parse_vast_session(label), token)
+            if token:
+                self.assertTrue(label.endswith(f";.s-{token}"))
+                self.assertIn(f"pool-session={token}", out["nebius"])
+                self.assertIn(f"pool-session={token}", out["nebius_boot_disk"])
+            else:
+                self.assertNotIn(".s-", label)
+                self.assertNotIn("pool-session", out["nebius"])
+
+    def test_ls_shows_session_and_idle_now(self):
+        self.write("vast_instances.json", [
+            {**vast_row(201, f"owner=camp-a;expires={NOW + 3600};.s-0a1b2c3d", dph=0.40),
+             "gpu_util": 0.0, "cpu_util": 0.24, "cpu_cores_effective": 3.0},
+            {**vast_row(202, f"owner=camp-a;expires={NOW + 3600}", dph=0.60),
+             "gpu_util": 0.0, "cpu_util": 33.56333333333333, "cpu_cores_effective": 3.0},
+            {**vast_row(203, f"owner=camp-a;expires={NOW + 3600}", status="loading"),
+             "gpu_util": None, "cpu_util": 0.0, "cpu_cores_effective": 3.0},
+        ])
+        self.write("nebius_instance_project-a.json", {"items": [nebius_item(
+            "computeinstance-s", {"pool-owner": "camp-a", "pool-expires": str(NOW + 60), "pool-session": "0a1b2c3d"})]})
+        p = self.run_cli("ls", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = {r["id"]: r for r in json.loads(p.stdout)["resources"]}
+        self.assertEqual([rows[i]["idle_now"] for i in ("201", "202", "203")], [True, False, None])
+        self.assertEqual(rows["201"]["session"], "0a1b2c3d")
+        self.assertIsNone(rows["202"]["session"])
+        self.assertEqual(rows["computeinstance-s"]["session"], "0a1b2c3d")
+        self.assertIsNone(rows["computeinstance-s"]["idle_now"])
+        p = self.run_cli("ls", "--venue", "vast")
+        self.assertIn("running  IDLE NOW", p.stdout)
+        self.assertIn("owner camp-a, session 0a1b2c3d", p.stdout)
+        self.assertIn("Idle now: 1 running vast rental(s) billing $0.40/h", p.stdout)
+
+    def test_label_refuses_a_venue_that_is_not_wired(self):
+        p = self.run_cli("label", "azure", "vm-1", "--owner", "x", "--ttl", "1h")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("not a wired venue", p.stderr)
+
+
+    def test_prices_sorted_with_floor_basis_and_idle_credit(self):
+        p = self.run_cli("prices", "--gpu", "H100", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        query = (self.d / "last_query.txt").read_text()
+        self.assertIn("gpu_name in [H100_SXM,H100_PCIE,H100_NVL]", query)
+        self.assertIn("verified=true", query)
+        by_tier = {}
+        for r in out["rows"]:
+            by_tier.setdefault((r["venue"], r["tier"]), []).append(r["usd_per_gpu_hour"])
+        self.assertEqual(by_tier[("vast", "on-demand")], [1.735, 2.4])
+        self.assertEqual(by_tier[("vast", "interruptible")], [0.653, 0.8])  # by min_bid, not dph_total
+        self.assertEqual(by_tier[("nebius", "preemptible")], [1.275])  # h200 row not matched
+        self.assertEqual([i["venue"] for i in out["credit_not_wired"]], ["azure", "oldcloud"])
+        self.assertEqual(out["credit_on_file"]["nebius"], ["$25.00 promo code (as of 2027-01-10)"])
+        self.assertEqual(out["vast_interruptible_pct_under_on_demand"], 62)  # 1 - 0.653 / 1.735
+        text = self.run_cli("prices", "--gpu", "H100").stdout
+        self.assertIn("vast interruptible floor is 62% under on-demand. Bid when the job saves", text)
+
+    def test_prices_merges_vast_searches_that_return_different_machines(self):
+        # vast answers each search with a different subset of machines: here only the fourth
+        # and sixth searches return machine 80, under two offer ids (one per GPU slot)
+        def offer(oid, machine, dph):
+            return {"id": oid, "machine_id": machine, "gpu_name": "H100 SXM", "dph_total": dph,
+                    "min_bid": 1.7, "reliability2": 0.99, "geolocation": "US"}
+        dear, mid = offer(7, 70, 2.40), offer(10, 90, 2.0)
+        for n in range(6):
+            self.write(f"vast_od_{n}.json", [dear, mid] + ([offer(8, 80, 1.735)] if n == 3 else [])
+                       + ([offer(9, 80, 1.735)] if n == 5 else []))
+        p = self.run_cli("prices", "--gpu", "H100", "--venue", "vast", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        on_demand = [r for r in json.loads(p.stdout)["rows"] if r["tier"] == "on-demand"]
+        # one row per machine: the twin offer 9 does not take a place in the top 3
+        self.assertEqual([r["usd_per_gpu_hour"] for r in on_demand], [1.735, 2.0, 2.4])
+        self.assertEqual((on_demand[0]["searches"], on_demand[0]["machines_seen"]), (6, 3))
+        self.assertIn("6 of 6 searches merged, 3 machines seen", on_demand[0]["basis"])
+        searches = [c for c in self.calls() if c[3:5] == ["search", "offers"]]
+        self.assertEqual(len(searches), 12)  # six per tier
+        self.assertTrue(all(c[1:3] == ["--retry", "8"] for c in searches))
+        # one search alone, as before the merge, misses the floor
+        for f in self.d.glob("pass_*"):
+            f.unlink()
+        p = self.run_cli("prices", "--gpu", "H100", "--venue", "vast", "--json",
+                         env={"COMPUTE_POOL_VAST_PASSES": "1"})
+        one = [r for r in json.loads(p.stdout)["rows"] if r["tier"] == "on-demand"]
+        self.assertEqual([r["usd_per_gpu_hour"] for r in one], [2.0, 2.4])
+
+    def test_prices_reports_vast_searches_lost_to_the_rate_limit(self):
+        for n in (1, 4):
+            (self.d / f"fail_od_{n}").touch()
+        for n in range(6):
+            (self.d / f"fail_bid_{n}").touch()
+        p = self.run_cli("prices", "--gpu", "H100", "--venue", "vast", "--json")
+        out = json.loads(p.stdout)
+        on_demand = [r for r in out["rows"] if r["tier"] == "on-demand"]
+        self.assertEqual([r["searches"] for r in on_demand], [4, 4])  # merged what answered
+        self.assertIn("4 of 6 searches merged", on_demand[0]["basis"])
+        self.assertFalse([r for r in out["rows"] if r["tier"] == "interruptible"])
+        self.assertEqual(p.returncode, 1)  # a tier with no answer is a failed read, not an empty market
+        self.assertEqual(len(out["errors"]), 1)
+        self.assertIn("vast interruptible", out["errors"][0])
+        self.assertIn("429", out["errors"][0])
+
+    def test_prices_for_a_gpu_nebius_does_not_rent(self):
+        p = self.run_cli("prices", "--gpu", "RTX4090", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)
+        self.assertEqual({r["venue"] for r in out["rows"]}, {"vast"})
+        self.assertIn("gpu_name in [RTX_4090]", (self.d / "last_query.txt").read_text())
+
+    def test_prices_nebius_read_failure_is_exit_1(self):
+        p = self.run_cli("prices", "--gpu", "H100", env={"COMPUTE_POOL_NEBIUS_SPOT_URL": (self.d / "nope.json").as_uri()})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("READ FAILED  nebius spot-price", p.stderr)
+        self.assertIn("vast", p.stdout)
+
+
+FAKE_AZURE_HELPER = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    d = Path(os.environ["FAKE_DIR"])
+    a = sys.argv[1:]
+    with open(d / "calls.log", "a") as f:
+        f.write(json.dumps(["azure-helper"] + (a[:1] if a[:1] == ["--exec"] else a)) + "\\n")
+    if a[:1] == ["--exec"]:
+        os.environ["PATH"] = str(d / "azure-bin") + os.pathsep + os.environ["PATH"]
+        os.execvp(a[1], a[1:])
+    elif a[:2] == ["tag", "list"]:
+        rid = a[a.index("--resource-id") + 1]
+        recheck = json.loads((d / "az_recheck.json").read_text()) if (d / "az_recheck.json").exists() else {}
+        recheck = {k.lower(): v for k, v in recheck.items()}
+        if rid.lower() in recheck:
+            tags = recheck[rid.lower()]
+        else:
+            # Azure matches ids without regard to case
+            items = json.loads((d / "az_groups.json").read_text()) + json.loads((d / "az_resources.json").read_text())
+            hit = [i for i in items if i["id"].lower() == rid.lower()]
+            tags = hit[0].get("tags") or {} if hit else None
+        if tags is None:
+            print(f"ERROR: (ResourceNotFound) The Resource '{rid}' was not found.", file=sys.stderr)
+            sys.exit(3)
+        print(json.dumps({"name": "default", "properties": {"tags": tags}}))
+    else:
+        print("ok")
+''')
+
+FAKE_AZ = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    d = Path(os.environ["FAKE_DIR"])
+    a = sys.argv[1:]
+    with open(d / "calls.log", "a") as f:
+        f.write(json.dumps(["az"] + a) + "\\n")
+    name = {"group": "groups", "resource": "resources", "vm": "vms", "disk": "disks"}[a[0]]
+    if os.environ.get("FAKE_AZ_FAIL") == name:
+        print("ERROR: (AuthorizationFailed) no read access", file=sys.stderr); sys.exit(1)
+    print((d / f"az_{name}.json").read_text())
+''')
+
+SUB = "/subscriptions/00000000-0000-4000-8000-000000000000"
+
+
+def az_id(group, rtype=None, name=None):
+    return f"{SUB}/resourceGroups/{group}" + (f"/providers/{rtype}/{name}" if rtype else "")
+
+
+def az_price(size, sku_suffix, price, region="eastus", windows=False):
+    return {"armSkuName": size, "skuName": f"{size}{sku_suffix}", "armRegionName": region, "retailPrice": price,
+            "productName": f"Series {'Windows' if windows else 'Linux'}", "type": "Consumption"}
+
+
+class AzureAdapter(unittest.TestCase):
+    """The Azure adapter alone: a fake venue tool (`--exec`, tag reads and writes, deletes)
+    and a fake `az` for the listing; nothing reaches Azure."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-azure-")
+        self.addCleanup(self.temp.cleanup)
+        self.d = Path(self.temp.name)
+        (self.d / "azure-bin").mkdir()
+        for path, body in ((self.d / "azure-helper", FAKE_AZURE_HELPER), (self.d / "azure-bin/az", FAKE_AZ)):
+            path.write_text(body)
+            path.chmod(0o755)
+        self.write("pool.json", {"venues": [
+            {"name": "azure", "state": "wired", "adapter": "azure", "tool": str(self.d / "azure-helper"),
+             "regions": ["eastus"], "credit": [{"what": "sponsorship", "usd": 200, "as_of": "2027-01-10"}]}]})
+        self.rental = f"pool-camp-a-{NOW - 60}"
+        self.vm = az_id(self.rental.upper(), "Microsoft.Compute/virtualMachines", "gpu1")
+        self.stray = az_id("shared-rg", "Microsoft.Compute/virtualMachines", "stray")
+        self.ip = az_id("shared-rg", "Microsoft.Network/publicIPAddresses", "ip1")
+        self.disk = az_id("shared-rg", "Microsoft.Compute/disks", "data1")
+        expired = {"pool-owner": "camp-a", "pool-expires": str(NOW - 60), "pool-session": "abcdef12"}
+        self.write("az_groups.json", [
+            {"id": az_id(self.rental), "name": self.rental, "location": "eastus", "tags": expired,
+             "properties": {"provisioningState": "Succeeded"}},
+            {"id": az_id("pool-camp-b-1"), "name": "pool-camp-b-1", "location": "eastus",
+             "tags": {"pool-owner": "camp-b", "pool-expires": str(NOW + 3600)},
+             "properties": {"provisioningState": "Succeeded"}},
+            {"id": az_id("shared-rg"), "name": "shared-rg", "location": "eastus", "tags": {"managed-by": "x"},
+             "properties": {"provisioningState": "Succeeded"}},
+        ])
+        self.write("az_resources.json", [
+            {"id": self.vm, "name": "gpu1", "type": "Microsoft.Compute/virtualMachines", "location": "eastus",
+             "resourceGroup": self.rental.upper(), "tags": None},
+            {"id": az_id(self.rental, "Microsoft.Compute/disks", "gpu1_os"), "name": "gpu1_os",
+             "type": "Microsoft.Compute/disks", "location": "eastus", "resourceGroup": self.rental, "tags": {}},
+            {"id": self.stray, "name": "stray", "type": "Microsoft.Compute/virtualMachines", "location": "westus",
+             "resourceGroup": "shared-rg", "tags": None},
+            {"id": self.ip, "name": "ip1", "type": "Microsoft.Network/publicIPAddresses", "location": "eastus",
+             "resourceGroup": "shared-rg", "tags": {"pool-owner": "camp-c", "pool-expires": str(NOW - 5)}},
+            {"id": self.disk, "name": "data1", "type": "Microsoft.Compute/disks", "location": "eastus",
+             "resourceGroup": "shared-rg", "tags": {"pool-owner": "camp-c", "pool-expires": str(NOW + 600)}},
+            {"id": az_id("shared-rg", "Microsoft.Network/virtualNetworks", "vnet"), "name": "vnet",
+             "type": "Microsoft.Network/virtualNetworks", "location": "eastus", "resourceGroup": "shared-rg"},
+        ])
+        self.write("az_vms.json", [
+            {"id": self.vm, "hardwareProfile": {"vmSize": "Standard_NC24ads_A100_v4"}, "priority": "Spot",
+             "powerState": "VM running", "timeCreated": "2027-01-15T07:00:00.1234567+00:00"},
+            {"id": self.stray.upper(), "hardwareProfile": {"vmSize": "Standard_D2as_v5"}, "priority": None,
+             "powerState": "VM deallocated"},
+        ])
+        self.write("az_disks.json", [
+            {"id": az_id(self.rental, "Microsoft.Compute/disks", "gpu1_os"), "diskSizeGB": 30, "diskState": "Attached"},
+            {"id": self.disk, "diskSizeGB": 256, "diskState": "Unattached", "timeCreated": "2027-01-15T06:00:00Z"},
+        ])
+
+    def write(self, name, value):
+        (self.d / name).write_text(json.dumps(value))
+
+    def run_cli(self, *args, env=None):
+        e = {"PATH": os.environ["PATH"], "HOME": str(self.d), "FAKE_DIR": str(self.d),
+             "COMPUTE_POOL_FILE": str(self.d / "pool.json"), "COMPUTE_POOL_NOW": str(NOW),
+             "COMPUTE_POOL_LOCK": str(self.d / "label.lock")}
+        e.update(env or {})
+        return subprocess.run([str(CLI), *args], check=False, capture_output=True, text=True, env=e, timeout=60)
+
+    def calls(self):
+        log = self.d / "calls.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def destroy_calls(self):
+        return [c for c in self.calls() if "delete" in c]
+
+    def test_ls_lists_rental_groups_as_one_row_and_flags_strays(self):
+        p = self.run_cli("ls", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = {r["id"]: r for r in json.loads(p.stdout)["resources"]}
+        group = rows[az_id(self.rental)]
+        self.assertEqual((group["kind"], group["flag"], group["owner"], group["session"]),
+                         ("group", "EXPIRED", "camp-a", "abcdef12"))
+        # the VM is matched to its group although Azure upper-cased the group name in its id
+        self.assertEqual(group["what"], "resource group: vm Standard_NC24ads_A100_v4 Spot, disk 30 GiB")
+        self.assertNotIn(self.vm, rows)
+        self.assertEqual(rows[az_id("pool-camp-b-1")]["what"], "resource group: nothing billable")
+        self.assertEqual(rows[az_id("pool-camp-b-1")]["flag"], "")
+        stray = rows[self.stray]
+        self.assertEqual((stray["kind"], stray["flag"], stray["state"], stray["what"]),
+                         ("vm", "UNLABELLED", "VM deallocated", "vm Standard_D2as_v5"))
+        self.assertEqual((rows[self.ip]["kind"], rows[self.ip]["flag"]), ("ip", "EXPIRED"))
+        self.assertEqual((rows[self.disk]["what"], rows[self.disk]["flag"]), ("disk 256 GiB", ""))
+        self.assertEqual(rows[self.disk]["started"], NOW - 2 * 3600)
+        # the shared group, the network and the second rental's absent VM add no rows
+        self.assertEqual(len(rows), 5)
+        # one sign-in: the helper runs once, with --exec; az then lists four ways inside it
+        self.assertEqual([c for c in self.calls() if c[0] == "azure-helper"], [["azure-helper", "--exec"]])
+        self.assertEqual([c[1] for c in self.calls() if c[0] == "az"], ["group", "resource", "vm", "disk"])
+
+    def test_ls_read_failure_is_exit_1_with_the_rest_printed(self):
+        p = self.run_cli("ls", "--json", env={"FAKE_AZ_FAIL": "vms"})
+        self.assertEqual(p.returncode, 1)
+        out = json.loads(p.stdout)
+        self.assertTrue(any("no read access" in e for e in out["errors"]), out["errors"])
+        self.assertIn(self.ip, {r["id"] for r in out["resources"]})
+
+    def test_without_the_group_list_no_loose_resource_can_be_swept(self):
+        # a rental group renewed to the future, its VM still carrying the stamp's past expiry:
+        # without the group list that VM would read as a loose, expired resource
+        groups = json.loads((self.d / "az_groups.json").read_text())
+        groups[0]["tags"]["pool-expires"] = str(NOW + 3600)
+        self.write("az_groups.json", groups)
+        resources = json.loads((self.d / "az_resources.json").read_text())
+        resources[0]["tags"] = {"pool-owner": "camp-a", "pool-expires": str(NOW - 60)}
+        self.write("az_resources.json", resources)
+        p = self.run_cli("sweep", "--apply", "--json", env={"FAKE_AZ_FAIL": "groups"})
+        self.assertEqual(p.returncode, 1)
+        out = json.loads(p.stdout)
+        self.assertEqual(self.destroy_calls(), [])
+        self.assertEqual(out["expired"], [])
+        self.assertTrue(any("cannot be told from a loose one" in e for e in out["errors"]), out["errors"])
+
+    def test_sweep_keeps_a_loose_resource_whose_group_became_a_rental_group(self):
+        self.write("az_recheck.json", {az_id("shared-rg"): {"pool-owner": "camp-c", "pool-expires": str(NOW + 600)}})
+        p = self.run_cli("sweep", "--apply", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn(self.ip, json.dumps(self.destroy_calls()))
+        kept = {r["id"]: r["result"] for r in json.loads(p.stdout)["skipped"]}
+        self.assertIn("inside the rental group", kept[self.ip])
+
+    def test_sweep_dry_run_deletes_nothing(self):
+        p = self.run_cli("sweep")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        self.assertIn(f"would destroy: azure group {az_id(self.rental)}", p.stdout)
+        self.assertIn(f"left alone, no owner/expiry label: azure vm {self.stray}", p.stdout)
+
+    def test_sweep_apply_deletes_the_expired_group_whole_then_loose_resources(self):
+        p = self.run_cli("sweep", "--apply", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        destroys = self.destroy_calls()
+        self.assertEqual(destroys, [
+            ["azure-helper", "group", "delete", "--name", self.rental, "--yes", "--no-wait"],
+            ["azure-helper", "resource", "delete", "--ids", self.ip],
+        ])
+        flat = json.dumps(destroys)
+        for untouchable in (self.stray, self.disk, "pool-camp-b-1", self.vm):
+            self.assertNotIn(untouchable, flat)
+        calls = self.calls()
+        for destroy, rid in zip(destroys, (az_id(self.rental), self.ip)):
+            self.assertEqual(calls[calls.index(destroy) - 1], ["azure-helper", "tag", "list", "--resource-id", rid,
+                                                                 "-o", "json"])
+
+    def test_sweep_apply_keeps_what_was_renewed_or_gone_since_the_listing(self):
+        self.write("az_recheck.json", {
+            az_id(self.rental): {"pool-owner": "camp-a", "pool-expires": str(NOW + 3600)},
+            self.ip: None,
+        })
+        p = self.run_cli("sweep", "--apply", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        kept = {r["id"]: r["result"] for r in json.loads(p.stdout)["skipped"]}
+        self.assertIn("relabelled", kept[az_id(self.rental)])
+        self.assertEqual(kept[self.ip], "gone before the delete")
+
+    def test_sweep_grace_leaves_a_group_that_expired_a_minute_ago(self):
+        p = self.run_cli("sweep", "--apply", "--grace", "30m", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.destroy_calls(), [])
+        self.assertEqual({r["id"] for r in json.loads(p.stdout)["in_grace"]}, {az_id(self.rental), self.ip})
+
+    def test_label_merges_owner_and_expiry_without_its_own_session(self):
+        p = self.run_cli("label", "azure", self.stray, "--owner", "camp-z", "--ttl", "2h",
+                         env={"CLAUDE_CODE_SESSION_ID": "ffffeeee-0000-4000-8000-000000000000"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.calls(), [
+            ["azure-helper", "tag", "list", "--resource-id", az_id("shared-rg"), "-o", "json"],
+            ["azure-helper", "tag", "update", "--resource-id", self.stray, "--operation", "Merge", "--tags",
+             "pool-owner=camp-z", f"pool-expires={NOW + 7200}"]])
+
+    def test_label_refuses_a_resource_inside_a_rental_group_and_names_the_group(self):
+        p = self.run_cli("label", "azure", self.vm, "--owner", "camp-a", "--ttl", "3h")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn(f"compute-pool label azure {az_id(self.rental.upper())} --owner camp-a --ttl 3h", p.stderr)
+        self.assertEqual([c for c in self.calls() if "update" in c], [])
+
+    def test_stamp_gives_each_rental_its_own_group(self):
+        names = set()
+        for _ in range(2):
+            p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "3h", "--json")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            names.add(json.loads(p.stdout)["azure_group"])
+        self.assertEqual(len(names), 2, names)
+        for name in names:
+            self.assertRegex(name, rf"^pool-camp-a-{NOW + 3 * 3600}-[0-9a-f]{{6}}$")
+
+    def test_stamp_prints_a_tagged_rental_group_and_spot_vm_flags(self):
+        p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "3h",
+                         env={"CLAUDE_CODE_SESSION_ID": "abcdef12-0000-4000-8000-000000000000"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        tags = f"--tags pool-owner=camp-a pool-expires={NOW + 3 * 3600} pool-session=abcdef12"
+        group = p.stdout.split("az group create --name ")[1].split()[0]
+        self.assertRegex(group, rf"^pool-camp-a-{NOW + 3 * 3600}-[0-9a-f]{{6}}$")
+        self.assertIn(f"az group create --name {group} --location <region> {tags}", p.stdout)
+        self.assertIn(f"az vm create --resource-group {group} ... {tags} --priority Spot --eviction-policy Delete",
+                      p.stdout)
+        self.assertIn(f"az group delete --name {group} --yes --no-wait", p.stdout)
+        # what stamp writes, ls reads back
+        owner, expires = pool.parse_nebius_labels(dict(t.split("=") for t in tags.split()[1:]))
+        self.assertEqual((owner, expires), ("camp-a", NOW + 3 * 3600))
+
+    def test_prices_per_gpu_linux_spot_and_on_demand_in_the_venue_regions(self):
+        page2 = self.d / "prices2.json"
+        page2.write_text(json.dumps({"Items": [
+            az_price("Standard_NC48ads_A100_v4", " Spot", 1.357541),
+            az_price("Standard_NC24ads_A100_v4", " Spot", 0.5, region="westus"),
+        ], "NextPageLink": None}))
+        self.write("prices1.json", {"Items": [
+            az_price("Standard_NC24ads_A100_v4", " Spot", 0.67877),
+            az_price("Standard_NC24ads_A100_v4", " Spot", 0.88279, windows=True),
+            az_price("Standard_NC24ads_A100_v4", " Low Priority", 0.4),
+            az_price("Standard_NC24ads_A100_v4", "", 3.673),
+            az_price("Standard_NC24ads_A100_v9", " Spot", 0.1),
+        ], "NextPageLink": page2.as_uri()})
+        p = self.run_cli("prices", "--gpu", "A100", "--json",
+                         env={"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "prices1.json").as_uri()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = [(r["tier"], r["gpu"].split()[0], r["usd_per_gpu_hour"], r["vcpus"], r["where"],
+                 r["usd_per_vm_hour"], r["max_price"])
+                for r in json.loads(p.stdout)["rows"]]
+        # max_price rounds up to Azure's five decimals: a ceiling under the price is refused
+        self.assertEqual(rows, [
+            ("spot", "Standard_NC24ads_A100_v4", 0.6788, 24, "eastus", 0.67877, 0.67877),
+            ("spot", "Standard_NC48ads_A100_v4", 0.6788, 48, "eastus", 1.357541, 1.35755),
+            ("on-demand", "Standard_NC24ads_A100_v4", 3.673, 24, "eastus", 3.673, None),
+        ])
+
+    def test_prices_rate_limit_names_the_retry_and_exits_1(self):
+        p = self.run_cli("prices", "--gpu", "H100", "--json",
+                         env={"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "absent.json").as_uri()})
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("azure retail prices", json.dumps(json.loads(p.stdout)["errors"]))
+
+    def test_prices_for_a_family_azure_does_not_rent_reads_nothing(self):
+        p = self.run_cli("prices", "--gpu", "RTX4090", "--json",
+                         env={"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "absent.json").as_uri()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["rows"], [])
+
+    def test_prices_url_names_every_size_of_the_family_and_each_region(self):
+        url = pool.azure_prices_url(pool.azure_sizes_for("a100", "a100"), ["eastus", "westus3"])
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["$filter"][0]
+        for size in ("Standard_NC24ads_A100_v4", "Standard_NC48ads_A100_v4", "Standard_NC96ads_A100_v4",
+                     "Standard_ND96asr_v4", "Standard_ND96amsr_A100_v4"):
+            self.assertIn(f"armSkuName eq '{size}'", query)
+        self.assertNotIn("H100", query)
+        self.assertIn("(armRegionName eq 'eastus' or armRegionName eq 'westus3')", query)
+        self.assertIn("priceType eq 'Consumption'", query)
+
+
+class Helpers(unittest.TestCase):
+    def test_gpu_family(self):
+        self.assertEqual(pool.gpu_family("H100")[1:], (["H100_SXM", "H100_PCIE", "H100_NVL"], "h100"))
+        self.assertEqual(pool.gpu_family("rtx 4090")[1:], (["RTX_4090"], "4090"))
+        self.assertEqual(pool.gpu_family("L40S")[2], "l40s")
+        self.assertEqual(pool.gpu_family("RTX PRO 6000")[1], ["RTX_PRO_6000"])
+
+    def test_vast_label_needs_both_fields(self):
+        self.assertEqual(pool.parse_vast_label("owner=x"), (None, None))
+        self.assertEqual(pool.parse_vast_label("expires=1800000000"), (None, None))
+        self.assertEqual(pool.parse_vast_label(None), (None, None))
+        self.assertEqual(pool.parse_vast_label("job owner=a-1;expires=1800000000 note"), ("a-1", 1800000000))
+
+    def test_session_token_parse(self):
+        self.assertEqual(pool.parse_vast_session("owner=a;expires=1800000000;.s-0a1b2c3d"), "0a1b2c3d")
+        self.assertEqual(pool.parse_vast_session("job-7.s-0a1b2c3d"), "0a1b2c3d")
+        self.assertIsNone(pool.parse_vast_session("job-7.s-0a1b2c3d note"))
+        self.assertIsNone(pool.parse_vast_session("job-7.s-0A1B2C3D"))
+        self.assertIsNone(pool.parse_vast_session(None))
+        self.assertEqual(pool.parse_nebius_session({"pool-session": "0a1b2c3d"}), "0a1b2c3d")
+        self.assertIsNone(pool.parse_nebius_session({"pool-session": "nope"}))
+
+    def test_idle_now_vectors(self):
+        # readings recorded from a 3-core test rental on 2026-12-06, then the edges
+        cases = [
+            ((None, None, 0.0, 3.0), None), (("loading", None, 0.0, 3.0), None),
+            (("running", 0.0, 0.24, 3.0), True), (("running", 0.0, 33.56333333333333, 3.0), False),
+            (("running", 0.0, 66.74333333333333, 3.0), False), (("running", 0.0, 0.0, 3.0), True),
+            (("exited", 0.0, 0.0, 3.0), None),
+            (("running", 0.0, 12.49, 4.0), True), (("running", 0.0, 12.5, 4.0), False),
+            (("running", 37.0, 0.0, 3.0), False),
+            (("running", None, 0.0, 3.0), None), (("running", -1, 0.0, 3.0), None),
+            (("running", "0", 0.0, 3.0), None), (("running", float("nan"), 0.0, 3.0), None),
+            (("running", 0.0, None, 3.0), None), (("running", 0.0, -2, 3.0), None),
+            (("running", 0.0, 0.0, 0), None), (("running", True, 0.0, 3.0), None),
+        ]
+        for args, want in cases:
+            self.assertIs(pool.idle_now(*args), want, args)
+
+    def test_iso_timestamps_parse_on_any_python(self):
+        # Nebius sends a "Z" and up to nine fraction digits; Python before 3.11 takes neither
+        self.assertEqual(pool._iso_to_ts("2027-01-15T08:00:00Z"), NOW)
+        self.assertEqual(pool._iso_to_ts("2027-01-15T08:00:00.783547123Z"), NOW)
+        self.assertEqual(pool._iso_to_ts("2027-01-15T08:00:00+00:00"), NOW)
+        self.assertIsNone(pool._iso_to_ts("yesterday"))
+
+    def test_ttl(self):
+        self.assertEqual(pool.parse_ttl("2d"), 2 * DAY)
+        self.assertEqual(pool.parse_ttl("45m"), 2700)
+        with self.assertRaises(pool.UsageError):
+            pool.parse_ttl("")
+
+    def test_explicit_adapter_dispatch_fails_closed(self):
+        """Unknown adapter names must raise UsageError rather than falling through to Azure."""
+        for table, action in (
+            (pool.PRICE_ADAPTERS, "prices"),
+            (pool.RESOURCE_ADAPTERS, "ls/sweep"),
+            (pool.LABEL_ADAPTERS, "label"),
+            (pool.CURRENT_ADAPTERS, "sweep current"),
+            (pool.DESTROY_ADAPTERS, "sweep destroy"),
+        ):
+            with self.assertRaises(pool.UsageError):
+                pool._dispatch(table, "bogus-provider", action)
+
+
+FAKE_COLAB_SDK = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import hashlib, json, os, sys
+    from pathlib import Path
+
+    d = Path(os.environ["FAKE_COLAB_DIR"])
+    req = json.loads(sys.stdin.read() or "{}")
+    op = sys.argv[1]
+    payload = req.get("payload") or {}
+    with open(d / "colab_calls.log", "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"op": op, "payload": payload}) + "\\n")
+
+    def read_assignments():
+        p = d / "assignments.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else []
+
+    def write_assignments(rows):
+        (d / "assignments.json").write_text(json.dumps(rows), encoding="utf-8")
+
+    mode = os.environ.get("FAKE_COLAB_MODE", "ok")
+
+    if op == "usage":
+        if mode == "usage_fail":
+            print(json.dumps({"error": "401 unauthorized"}))
+            sys.exit(0)
+        print(json.dumps({
+            "balance_cu": 2725.45,
+            "usage_rate_per_hr": 0.0,
+            "active_assignments": len(read_assignments()),
+            "observed_at": "2027-01-15T08:00:00Z",
+        }))
+    elif op == "assignments":
+        print(json.dumps({"assignments": read_assignments(), "observed_at": "2027-01-15T08:00:00Z"}))
+    elif op == "unassign":
+        ep = payload["endpoint"]
+        if mode == "unassign_fail":
+            print(json.dumps({"released": False, "error": "backend 503"}))
+            sys.exit(0)
+        rows = [r for r in read_assignments() if r["endpoint"] != ep]
+        write_assignments(rows)
+        print(json.dumps({"released": True}))
+    elif op == "reconcile":
+        nbh = payload["notebook_hash"]
+        rec_map = json.loads((d / "reconcile.json").read_text()) if (d / "reconcile.json").is_file() else {}
+        ep = rec_map.get(nbh)
+        print(json.dumps({"found": bool(ep), "endpoint": ep}))
+    elif op == "run_job":
+        binding = payload["binding"]
+        attempt_dir = Path(payload["attempt_dir"])
+        receipt_path = Path(payload["receipt_path"])
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.is_file() else {}
+        if mode == "crash_mid_assign":
+            ep = "m-h100-orphan-1"
+            rows = read_assignments()
+            rows.append({"endpoint": ep, "accelerator": "H100", "variant": "GPU", "machine_shape": "STANDARD"})
+            write_assignments(rows)
+            (d / "reconcile.json").write_text(json.dumps({binding["notebook_hash"]: ep}), encoding="utf-8")
+            print("simulated crash with user@example.com and https://proxy.example.com/?token=secret", file=sys.stderr)
+            sys.exit(1)
+        ep = "m-h100-job-1"
+        if mode == "wrong_hw":
+            actual = {"machine": "x86_64", "cpus": 12, "mem_total_bytes": 80 * 2**30,
+                      "gpus": [{"name": "NVIDIA A100-SXM4-40GB", "compute_cap": "8.0", "memory_total_mib": 40960}]}
+            ok_hw, reason = False, "runtime GPU 'NVIDIA A100-SXM4-40GB' compute capability '8.0' does not match required '9.0'"
+            receipt.update({
+                "runtime_id": ep,
+                "actual_hardware": actual,
+                "state": "refused",
+                "phase": "done",
+                "cleanup_status": "released",
+                "finished_at": "2027-01-15T08:01:00Z",
+                "reason": f"hardware verification failed: {reason}",
+            })
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            print(json.dumps({"receipt": receipt}))
+            sys.exit(0)
+        actual = {"machine": "x86_64", "cpus": 26, "mem_total_bytes": 167 * 2**30,
+                  "gpus": [{"name": "NVIDIA H100 80GB HBM3", "compute_cap": "9.0", "memory_total_mib": 81559}]}
+        out_dir = attempt_dir / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        verified_outputs = {}
+        for name in binding.get("outputs") or []:
+            body = f"result for {name}\\n".encode("utf-8")
+            (out_dir / name).write_bytes(body)
+            verified_outputs[name] = hashlib.sha256(body).hexdigest()
+        cleanup_status = "released"
+        if mode == "release_failed":
+            cleanup_status = "release_failed"
+            rows = read_assignments()
+            rows.append({"endpoint": ep, "accelerator": "H100", "variant": "GPU", "machine_shape": "STANDARD"})
+            write_assignments(rows)
+        receipt.update({
+            "runtime_id": ep,
+            "actual_hardware": actual,
+            "state": "succeeded",
+            "phase": "done",
+            "returncode": 0,
+            "stdout": "QK PASS\\nPV PASS\\n",
+            "stderr": "",
+            "outputs": verified_outputs,
+            "cleanup_status": cleanup_status,
+            "finished_at": "2027-01-15T08:02:00Z",
+            "quota_observation": {
+                "before": {"balance_cu": 2725.45, "usage_rate_per_hr": 0.0, "active_assignments": 0, "observed_at": "2027-01-15T08:00:00Z"},
+                "after": {"balance_cu": 2725.00, "usage_rate_per_hr": 0.0, "active_assignments": 0, "observed_at": "2027-01-15T08:02:00Z"},
+            },
+        })
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        print(json.dumps({"receipt": receipt}))
+    else:
+        print(json.dumps({"error": f"unexpected op {op}"}))
+        sys.exit(2)
+''')
+
+
+class ComputePoolColab(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-colab-")
+        self.d = Path(self.temp.name)
+        self.fake_sdk = self.d / "fake-colab-sdk"
+        self.fake_sdk.write_text(FAKE_COLAB_SDK, encoding="utf-8")
+        self.fake_sdk.chmod(0o755)
+        self.fake_colab_cli = self.d / "colab"
+        self.fake_colab_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.fake_colab_cli.chmod(0o755)
+        (self.d / "assignments.json").write_text("[]", encoding="utf-8")
+        self.pool_file = self.d / "compute-pool.json"
+        self.pool_file.write_text(json.dumps({
+            "venues": [{
+                "name": "colab",
+                "state": "wired",
+                "adapter": "colab",
+                "tool": str(self.fake_colab_cli),
+                "adc_path": str(self.d / "adc.json"),
+                "rents": "Colab GPU/CPU/TPU runtimes",
+                "allowed": "bounded ML/compute; no Docker, no deepfake/proxy serving",
+                "credit": [],
+                "missing": [],
+                "notes": "live CU balance",
+            }]
+        }), encoding="utf-8")
+        self.state_dir = self.d / "state"
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.d),
+            "COMPUTE_POOL_FILE": str(self.pool_file),
+            "COMPUTE_POOL_STATE_DIR": str(self.state_dir),
+            "COMPUTE_POOL_NOW": str(NOW),
+            "COMPUTE_POOL_LOCK": str(self.d / "pool.lock"),
+            "COLAB_RUNNER_FAKE_BIN": str(self.fake_sdk),
+            "FAKE_COLAB_DIR": str(self.d),
+            "CLAUDE_CODE_SESSION_ID": "deadbeef-1111-2222-3333-444444444444",
+        }
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_cli(self, *args, extra_env=None):
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run([str(CLI), *args], capture_output=True, text=True, env=env, check=False)
+
+    def calls(self):
+        p = self.d / "colab_calls.log"
+        if not p.is_file():
+            return []
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_status_reads_live_cu_without_fabricating_usd(self):
+        p = self.run_cli("status", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        v = data["venues"][0]
+        self.assertEqual(v["name"], "colab")
+        c = v["credit"][0]
+        self.assertEqual(c["billing_surface"], "colab_compute_units")
+        self.assertEqual(c["balance_cu"], 2725.45)
+        self.assertNotIn("usd", c)
+
+        p_off = self.run_cli("status", "--offline", "--json")
+        self.assertEqual(p_off.returncode, 0, p_off.stderr)
+        self.assertEqual(json.loads(p_off.stdout)["venues"][0]["credit"], [])
+
+    def test_prices_exposes_subscription_options_without_fake_usd_rows(self):
+        p = self.run_cli("prices", "--gpu", "H100", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["rows"], [])
+        self.assertEqual(len(data["subscription_options"]), 1)
+        opt = data["subscription_options"][0]
+        self.assertEqual(opt["shape"], "H100")
+        self.assertEqual(opt["compute_cap"], "9.0")
+        self.assertEqual(opt["billing_surface"], "colab_compute_units")
+
+    def test_sweep_destroys_only_expired_owned_endpoint_never_external_browser_notebook(self):
+        (self.d / "assignments.json").write_text(json.dumps([
+            {"endpoint": "m-browser-1", "accelerator": "T4", "variant": "GPU", "machine_shape": "STANDARD"},
+            {"endpoint": "m-owned-expired", "accelerator": "H100", "variant": "GPU", "machine_shape": "STANDARD"},
+            {"endpoint": "m-owned-fresh", "accelerator": "G4", "variant": "GPU", "machine_shape": "STANDARD"},
+        ]), encoding="utf-8")
+        leases_dir = self.state_dir / "colab"
+        leases_dir.mkdir(parents=True, exist_ok=True)
+        (leases_dir / "leases.json").write_text(json.dumps({
+            "run-exp": {"run_id": "run-exp", "endpoint": "m-owned-expired", "owner": "camp-a", "expires": NOW - 3600, "status": "active", "created_at": NOW - 7200},
+            "run-ok": {"run_id": "run-ok", "endpoint": "m-owned-fresh", "owner": "camp-a", "expires": NOW + 3600, "status": "active", "created_at": NOW - 600},
+        }), encoding="utf-8")
+
+        p = self.run_cli("sweep", "--venue", "colab", "--apply", "--grace", "30m", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rep = json.loads(p.stdout)
+        self.assertEqual([r["id"] for r in rep["destroyed"]], ["m-owned-expired"])
+        self.assertEqual([r["id"] for r in rep["unlabelled"]], ["m-browser-1"])
+        remaining = [r["endpoint"] for r in json.loads((self.d / "assignments.json").read_text())]
+        self.assertEqual(sorted(remaining), ["m-browser-1", "m-owned-fresh"])
+
+    def test_label_renews_endpoint_and_protects_from_sweep(self):
+        (self.d / "assignments.json").write_text(json.dumps([
+            {"endpoint": "m-ep-1", "accelerator": "G4", "variant": "GPU", "machine_shape": "STANDARD"},
+        ]), encoding="utf-8")
+        p = self.run_cli("label", "colab", "m-ep-1", "--owner", "camp-b", "--ttl", "2h")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("labelled colab m-ep-1: owner camp-b", p.stdout)
+        p_ls = self.run_cli("ls", "--venue", "colab", "--json")
+        rows = json.loads(p_ls.stdout)["resources"]
+        self.assertEqual(rows[0]["owner"], "camp-b")
+        self.assertEqual(rows[0]["flag"], "")
+
+    def test_run_refuses_incompatible_needs_before_any_sdk_call(self):
+        for bad_args in (
+            ("--needs", "docker", "--", "python3", "-c", "print(1)"),
+            ("--needs", "deepfake", "--", "python3", "-c", "print(1)"),
+            ("--gpu", "metal", "--", "python3", "-c", "print(1)"),
+            ("--platform", "darwin-arm64", "--", "python3", "-c", "print(1)"),
+            ("--needs", "sm_90a", "--accelerator", "A100", "--", "python3", "-c", "print(1)"),
+        ):
+            p = self.run_cli("run", "--venue", "colab", "--json", *bad_args)
+            self.assertEqual(p.returncode, 4, (bad_args, p.stdout, p.stderr))
+            self.assertEqual(json.loads(p.stdout)["state"], "refused")
+        self.assertEqual(self.calls(), [])
+
+    def test_run_succeeds_verifies_outputs_idempotent_key_and_result_into(self):
+        inp = self.d / "wgmma_test.py"
+        inp.write_text("print('QK PASS')\n", encoding="utf-8")
+        p = self.run_cli(
+            "run", "--venue", "colab", "--key", "hopper-1", "--needs", "sm_90a",
+            "--input", str(inp), "--output", "report.txt", "--json",
+            "--", "python3", "wgmma_test.py",
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["state"], "succeeded")
+        self.assertEqual(doc["cleanup_status"], "released")
+        self.assertEqual(doc["actual_hardware"]["gpus"][0]["compute_cap"], "9.0")
+        self.assertIn("report.txt", doc["outputs"])
+
+        # Same key + same request returns existing receipt without a second run_job call.
+        before_runs = sum(1 for c in self.calls() if c["op"] == "run_job")
+        p_retry = self.run_cli(
+            "run", "--venue", "colab", "--key", "hopper-1", "--needs", "sm_90a",
+            "--input", str(inp), "--output", "report.txt", "--json",
+            "--", "python3", "wgmma_test.py",
+        )
+        self.assertEqual(p_retry.returncode, 0, p_retry.stderr)
+        after_runs = sum(1 for c in self.calls() if c["op"] == "run_job")
+        self.assertEqual(before_runs, after_runs)
+
+        # Same key + changed command refuses cleanly.
+        p_conflict = self.run_cli(
+            "run", "--venue", "colab", "--key", "hopper-1", "--needs", "sm_90a",
+            "--input", str(inp), "--output", "report.txt", "--json",
+            "--", "python3", "other.py",
+        )
+        self.assertEqual(p_conflict.returncode, 4)
+        self.assertIn("key conflict", json.loads(p_conflict.stdout)["reason"])
+
+        # job-result --into copies SHA-256 verified output into a new directory.
+        out_dest = self.d / "collected"
+        p_res = self.run_cli("job-result", "hopper-1", "--into", str(out_dest), "--json")
+        self.assertEqual(p_res.returncode, 0, p_res.stderr)
+        self.assertEqual((out_dest / "report.txt").read_text(encoding="utf-8"), "result for report.txt\n")
+
+    def test_run_hardware_mismatch_refuses_and_releases(self):
+        p = self.run_cli(
+            "run", "--venue", "colab", "--key", "hw-mismatch", "--needs", "sm_90a", "--json",
+            "--", "python3", "-c", "print(1)",
+            extra_env={"FAKE_COLAB_MODE": "wrong_hw"},
+        )
+        self.assertEqual(p.returncode, 4)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["state"], "refused")
+        self.assertEqual(doc["cleanup_status"], "released")
+        self.assertIn("hardware verification failed", doc["reason"])
+
+    def test_crash_mid_assign_reconciles_by_notebook_hash_and_scrubs_secrets(self):
+        p = self.run_cli(
+            "run", "--venue", "colab", "--key", "crash-1", "--needs", "sm_90a", "--json",
+            "--", "python3", "-c", "print(1)",
+            extra_env={"FAKE_COLAB_MODE": "crash_mid_assign"},
+        )
+        self.assertEqual(p.returncode, 7)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["state"], "unknown")
+        self.assertEqual(doc["runtime_id"], "m-h100-orphan-1")
+        self.assertEqual(doc["cleanup_status"], "released")
+        self.assertNotIn("user@example.com", doc["reason"])
+        self.assertNotIn("token=secret", doc["reason"])
+        self.assertEqual(json.loads((self.d / "assignments.json").read_text()), [])
+
+    def test_release_failed_keeps_lease_active_for_sweep(self):
+        p = self.run_cli(
+            "run", "--venue", "colab", "--key", "leak-1", "--needs", "sm_90a", "--json",
+            "--", "python3", "-c", "print(1)",
+            extra_env={"FAKE_COLAB_MODE": "release_failed"},
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertEqual(doc["cleanup_status"], "release_failed")
+        p_ls = self.run_cli("ls", "--venue", "colab", "--json")
+        rows = json.loads(p_ls.stdout)["resources"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "m-h100-job-1")
+        self.assertEqual(rows[0]["owner"], "colab-job")
+
+
+FAKE_COLAB_STREAM_SDK = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import base64, hashlib, importlib.util, json, os, subprocess, sys, tarfile, tempfile
+    from pathlib import Path
+
+    runner_path = Path(os.environ["COLAB_RUNNER_PY"])
+    spec = importlib.util.spec_from_file_location("real_colab_runner", runner_path)
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+
+    req = json.loads(sys.stdin.read() or "{}")
+    op = sys.argv[1]
+    payload = req.get("payload") or {}
+    if op == "usage":
+        print(json.dumps({"balance_cu": 2725.0, "usage_rate_per_hr": 0.0, "active_assignments": 0, "observed_at": "2027-01-15T08:00:00Z"}))
+        sys.exit(0)
+    if op != "run_job":
+        print(json.dumps({"released": True, "assignments": []}))
+        sys.exit(0)
+
+    binding = payload["binding"]
+    tar_path = Path(payload["tar_path"])
+    attempt_dir = Path(payload["attempt_dir"])
+    receipt_path = Path(payload["receipt_path"])
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8")) if receipt_path.is_file() else {}
+    stream_plan = payload.get("stream_plan")
+
+    with tempfile.TemporaryDirectory(prefix="fake-colab-vm-") as vm_tmp:
+        job_dir = Path(vm_tmp) / f"hov-job-{binding['attempt']}"
+        work_dir = job_dir / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        if tar_path.is_file():
+            with tarfile.open(tar_path, "r:gz") as tf:
+                try:
+                    tf.extractall(work_dir, filter="data")
+                except TypeError:
+                    tf.extractall(work_dir)
+        sup_path = job_dir / "supervisor.py"
+        sup_path.write_text(runner._build_remote_supervisor_script(), encoding="utf-8")
+        ckpt_bind = binding.get("checkpoint") or {}
+        cfg_obj = {
+            "job_dir": str(job_dir),
+            "token": "tok1",
+            "argv": binding["argv"],
+            "outputs": binding.get("outputs") or [],
+            "checkpoint_id": ckpt_bind.get("checkpoint_id"),
+            "restored_generation": ckpt_bind.get("restore_generation"),
+        }
+        cfg_path = job_dir / "cfg.json"
+        cfg_path.write_text(json.dumps(cfg_obj), encoding="utf-8")
+        if stream_plan:
+            up = job_dir / "urls.json"
+            up.write_text(json.dumps(stream_plan), encoding="utf-8")
+            os.chmod(up, 0o600)
+        subprocess.run([sys.executable, str(sup_path), str(cfg_path)], check=True)
+        meta = json.loads((job_dir / "meta.json").read_text(encoding="utf-8"))
+        stdout = (job_dir / "stdout.log").read_text(encoding="utf-8", errors="replace") if (job_dir / "stdout.log").is_file() else ""
+        stderr = (job_dir / "stderr.log").read_text(encoding="utf-8", errors="replace") if (job_dir / "stderr.log").is_file() else ""
+
+        ds_timings = meta.get("dataset_timings") or {}
+        for entry in receipt.get("datasets") or []:
+            if entry.get("name") in ds_timings:
+                entry["staging_seconds"] = ds_timings[entry["name"]]
+        if meta.get("checkpoint_restore_seconds") is not None and isinstance(receipt.get("checkpoint"), dict):
+            receipt["checkpoint"]["restore_seconds"] = meta["checkpoint_restore_seconds"]
+
+        out_dir = attempt_dir / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        verified_outputs = {}
+        rc = meta.get("returncode")
+        if not meta.get("staging_error") and rc == 0:
+            for name in binding.get("outputs") or []:
+                src = work_dir / name
+                if src.is_file():
+                    raw = src.read_bytes()
+                    (out_dir / name).write_bytes(raw)
+                    verified_outputs[name] = hashlib.sha256(raw).hexdigest()
+
+        receipt.update({
+            "runtime_id": f"m-stream-{binding['attempt'][:8]}",
+            "actual_hardware": {"machine": "x86_64", "cpus": 2, "mem_total_bytes": 13 * 2**30, "gpus": []},
+            "returncode": rc,
+            "stdout": runner.scrub_text(stdout),
+            "stderr": runner.scrub_text(stderr),
+            "outputs": verified_outputs,
+            "cleanup_status": "released",
+            "phase": "done",
+            "finished_at": "2027-01-15T08:05:00Z",
+        })
+        if meta.get("staging_error"):
+            receipt["state"] = "incomplete"
+            receipt["reason"] = runner.scrub_text(f"streaming staging failed: {meta['staging_error']}")
+        elif rc == 0:
+            receipt["state"] = "succeeded"
+        else:
+            receipt["state"] = "failed"
+            receipt["reason"] = meta.get("error") or f"command exited {rc}"
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        print(json.dumps({"receipt": receipt, "checkpoint_upload": meta.get("checkpoint_upload") or {}}))
+''')
+
+
+class ComputePoolColabStreaming(unittest.TestCase):
+    """End-to-end offline tests running the real remote supervisor + real curl against local HTTP."""
+
+    def setUp(self):
+        import http.server
+        import threading
+
+        self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-stream-")
+        self.d = Path(self.temp.name)
+        self.gcs_dir = self.d / "fake-gcs"
+        self.gcs_dir.mkdir()
+        self.faults = {"tamper_get": False, "fail_put": False}
+
+        gcs_base = os.path.normpath(str(self.gcs_dir.resolve()))
+        faults = self.faults
+
+        class FakeGCSHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                obj = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path.lstrip("/"))
+                fullpath = os.path.normpath(os.path.join(gcs_base, obj))
+                if not fullpath.startswith(gcs_base + os.sep):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if not os.path.isfile(fullpath):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                with open(fullpath, "rb") as fh:
+                    body = fh.read()
+                if faults["tamper_get"]:
+                    body = b"corrupted-" + body
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(length) if length > 0 else b""
+                if faults["fail_put"]:
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b"simulated gcs outage")
+                    return
+                obj = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path.lstrip("/"))
+                fullpath = os.path.normpath(os.path.join(gcs_base, obj))
+                if not fullpath.startswith(gcs_base + os.sep):
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                os.makedirs(os.path.dirname(fullpath), exist_ok=True)
+                with open(fullpath, "wb") as fh:
+                    fh.write(body)
+                self.send_response(200)
+                self.end_headers()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGCSHandler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+        self.fake_sdk = self.d / "fake-stream-sdk"
+        self.fake_sdk.write_text(FAKE_COLAB_STREAM_SDK, encoding="utf-8")
+        self.fake_sdk.chmod(0o755)
+        self.fake_colab_cli = self.d / "colab"
+        self.fake_colab_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.fake_colab_cli.chmod(0o755)
+        self.pool_file = self.d / "compute-pool.json"
+        self.pool_file.write_text(json.dumps({
+            "storage": {
+                "provider": "gcs",
+                "bucket": "test-stage-bucket",
+                "project": "test-project",
+                "account": "tester@example.com",
+                "signer_sa": "colab-stage@test-project.example",
+                "region": "us-central1",
+                "sign_ttl_seconds": 1800,
+            },
+            "venues": [{
+                "name": "colab",
+                "state": "wired",
+                "adapter": "colab",
+                "tool": str(self.fake_colab_cli),
+                "adc_path": str(self.d / "adc.json"),
+                "rents": "Colab runtimes",
+                "allowed": "bounded jobs",
+                "credit": [],
+                "missing": [],
+                "notes": "streaming test",
+            }],
+        }), encoding="utf-8")
+        self.state_dir = self.d / "state"
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.d),
+            "COMPUTE_POOL_FILE": str(self.pool_file),
+            "COMPUTE_POOL_STATE_DIR": str(self.state_dir),
+            "COMPUTE_POOL_NOW": str(NOW),
+            "COMPUTE_POOL_LOCK": str(self.d / "pool.lock"),
+            "COLAB_RUNNER_FAKE_BIN": str(self.fake_sdk),
+            "COLAB_RUNNER_PY": str(ROOT / "bin" / "colab_runner.py"),
+            "COMPUTE_POOL_STORAGE_FAKE_DIR": str(self.gcs_dir),
+            "COMPUTE_POOL_STORAGE_FAKE_URL": f"http://127.0.0.1:{self.port}",
+        }
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.temp.cleanup()
+
+    def run_cli(self, *args, extra_env=None):
+        env = dict(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run([str(CLI), *args], capture_output=True, text=True, env=env, check=False)
+
+    def test_dataset_put_dedup_conflict_replace_and_ls_show(self):
+        src = self.d / "ds-src"
+        src.mkdir()
+        (src / "a.txt").write_text("alpha\n", encoding="utf-8")
+        (src / "sub").mkdir()
+        (src / "sub" / "b.bin").write_bytes(b"\x00\x01\x02\x03" * 256)
+
+        p1 = self.run_cli("dataset-put", "vesuvius-mini", str(src), "--note", "v1", "--json")
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        d1 = json.loads(p1.stdout)
+        self.assertFalse(d1["deduplicated"])
+        self.assertEqual(d1["file_count"], 2)
+        old_blob = self.gcs_dir / d1["object_path"]
+        self.assertTrue(old_blob.is_file())
+
+        # Identical repeat deduplicates cleanly.
+        p2 = self.run_cli("dataset-put", "vesuvius-mini", str(src), "--json")
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertTrue(json.loads(p2.stdout)["deduplicated"])
+
+        # Modified content without --replace refuses (exit 2).
+        (src / "a.txt").write_text("alpha-v2\n", encoding="utf-8")
+        p_ref = self.run_cli("dataset-put", "vesuvius-mini", str(src), "--json")
+        self.assertEqual(p_ref.returncode, 2)
+
+        # With --replace updates manifest while retaining old immutable blob.
+        p_rep = self.run_cli("dataset-put", "vesuvius-mini", str(src), "--replace", "--json")
+        self.assertEqual(p_rep.returncode, 0, p_rep.stderr)
+        d2 = json.loads(p_rep.stdout)
+        self.assertNotEqual(d2["digest"], d1["digest"])
+        self.assertTrue(old_blob.is_file())
+        self.assertTrue((self.gcs_dir / d2["object_path"]).is_file())
+
+        # dataset-ls and dataset-show report the current manifest.
+        ls_doc = json.loads(self.run_cli("dataset-ls", "--json").stdout)
+        self.assertEqual([x["name"] for x in ls_doc["datasets"]], ["vesuvius-mini"])
+        show_doc = json.loads(self.run_cli("dataset-show", "vesuvius-mini", "--json").stdout)
+        self.assertEqual(show_doc["digest"], d2["digest"])
+
+    def test_two_runtime_streaming_dataset_and_checkpoint_restore_and_pull(self):
+        src = self.d / "ds-exp"
+        src.mkdir()
+        (src / "input.txt").write_text("frozen-chart-payload\n", encoding="utf-8")
+        ds = json.loads(self.run_cli("dataset-put", "exp-ds", str(src), "--json").stdout)
+        pin = ds["digest"][:12]
+
+        # Runtime 1: streams dataset, asserts urls.json unlinked, writes gen-1 checkpoint.
+        script1 = (
+            "import os; from pathlib import Path; "
+            "assert not (Path('..') / 'urls.json').exists(), 'urls.json must be unlinked'; "
+            "txt = (Path(os.environ['HOV_DATASETS_DIR']) / 'exp-ds' / 'input.txt').read_text().strip(); "
+            "assert txt == 'frozen-chart-payload', txt; "
+            "(Path(os.environ['HOV_CHECKPOINT_OUT']) / 'state.txt').write_text(txt + ':step1\\n'); "
+            "Path('out1.txt').write_text('run1-ok\\n'); print('run1-done')"
+        )
+        r1 = self.run_cli(
+            "run", "--venue", "colab", "--key", "stream-r1", "--mem", "2G",
+            "--dataset", f"exp-ds@{pin}", "--checkpoint-id", "exp-ckpt",
+            "--output", "out1.txt", "--json",
+            "--", sys.executable, "-c", script1,
+        )
+        self.assertEqual(r1.returncode, 0, (r1.stdout, r1.stderr))
+        doc1 = json.loads(r1.stdout)
+        self.assertEqual(doc1["state"], "succeeded", doc1)
+        self.assertEqual(doc1["datasets"][0]["digest"], ds["digest"])
+        self.assertIsNotNone(doc1["datasets"][0]["staging_seconds"])
+        self.assertEqual(doc1["checkpoint"]["status"], "committed")
+        gen1 = doc1["checkpoint"]["committed_generation"]
+        self.assertTrue(gen1.startswith("000001-"), gen1)
+        # Signed URLs must NEVER appear in receipts or bindings.
+        self.assertNotIn("X-Goog-Signature", r1.stdout)
+        req1_text = (self.state_dir / "colab" / "requests" / "stream-r1.json").read_text(encoding="utf-8")
+        self.assertNotIn("X-Goog-Signature", req1_text)
+
+        # Runtime 2 (brand-new runtime): restores gen-1, writes gen-2, retains both generations.
+        script2 = (
+            "import os; from pathlib import Path; "
+            "prev = (Path(os.environ['HOV_CHECKPOINT_IN']) / 'state.txt').read_text().strip(); "
+            "assert prev == 'frozen-chart-payload:step1', prev; "
+            "out = Path(os.environ['HOV_CHECKPOINT_OUT']); "
+            "(out / 'state.txt').write_text(prev + ':step2\\n'); "
+            "(out / 'extra.txt').write_text('gen2\\n'); "
+            "print('restored=' + os.environ['HOV_CHECKPOINT_GEN'])"
+        )
+        r2 = self.run_cli(
+            "run", "--venue", "colab", "--key", "stream-r2", "--mem", "2G",
+            "--checkpoint-id", "exp-ckpt", "--json",
+            "--", sys.executable, "-c", script2,
+        )
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        doc2 = json.loads(r2.stdout)
+        self.assertEqual(doc2["state"], "succeeded", doc2)
+        self.assertEqual(doc2["checkpoint"]["restored_generation"], gen1)
+        self.assertEqual(doc2["checkpoint"]["status"], "committed")
+        gen2 = doc2["checkpoint"]["committed_generation"]
+        self.assertTrue(gen2.startswith("000002-"), gen2)
+        self.assertIn(f"restored={gen1}", doc2["stdout"])
+
+        # checkpoint-show lists both generations with latest == gen2.
+        ck_show = json.loads(self.run_cli("checkpoint-show", "exp-ckpt", "--json").stdout)
+        self.assertEqual(ck_show["latest_generation"], gen2)
+        self.assertEqual([g["generation"] for g in ck_show["generations"]], [gen1, gen2])
+
+        # checkpoint-pull verifies SHA-256 and extracts latest (gen2) and pinned older (gen1).
+        pull_latest = self.d / "pulled-latest"
+        p_lat = self.run_cli("checkpoint-pull", "exp-ckpt", "--into", str(pull_latest), "--json")
+        self.assertEqual(p_lat.returncode, 0, p_lat.stderr)
+        self.assertEqual((pull_latest / "state.txt").read_text().strip(), "frozen-chart-payload:step1:step2")
+        self.assertEqual((pull_latest / "extra.txt").read_text().strip(), "gen2")
+
+        pull_old = self.d / "pulled-gen1"
+        p_old = self.run_cli("checkpoint-pull", "exp-ckpt", "--gen", gen1, "--into", str(pull_old), "--json")
+        self.assertEqual(p_old.returncode, 0, p_old.stderr)
+        self.assertEqual((pull_old / "state.txt").read_text().strip(), "frozen-chart-payload:step1")
+        self.assertFalse((pull_old / "extra.txt").exists())
+
+    def test_dataset_sha256_mismatch_fails_closed_before_workload(self):
+        src = self.d / "ds-bad"
+        src.mkdir()
+        (src / "data.txt").write_text("good\n", encoding="utf-8")
+        self.run_cli("dataset-put", "bad-ds", str(src), "--json")
+
+        self.faults["tamper_get"] = True
+        r = self.run_cli(
+            "run", "--venue", "colab", "--key", "tamper-1", "--mem", "2G",
+            "--dataset", "bad-ds", "--json",
+            "--", sys.executable, "-c", "print('SHOULD_NOT_RUN')",
+        )
+        self.assertEqual(r.returncode, 7)
+        doc = json.loads(r.stdout)
+        self.assertEqual(doc["state"], "incomplete")
+        self.assertIn("SHA-256 mismatch", doc["reason"])
+        self.assertNotIn("SHOULD_NOT_RUN", doc["stdout"])
+
+    def test_checkpoint_upload_failure_preserves_prior_manifest(self):
+        src = self.d / "ds-ckpt-fail"
+        src.mkdir()
+        (src / "a.txt").write_text("ok\n", encoding="utf-8")
+        self.run_cli("dataset-put", "ok-ds", str(src), "--json")
+
+        r1 = self.run_cli(
+            "run", "--venue", "colab", "--key", "cf-1", "--mem", "2G",
+            "--checkpoint-id", "cf-ckpt", "--json",
+            "--", sys.executable, "-c",
+            "import os; from pathlib import Path; (Path(os.environ['HOV_CHECKPOINT_OUT']) / 'v.txt').write_text('v1')",
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        gen1 = json.loads(r1.stdout)["checkpoint"]["committed_generation"]
+
+        self.faults["fail_put"] = True
+        r2 = self.run_cli(
+            "run", "--venue", "colab", "--key", "cf-2", "--mem", "2G",
+            "--checkpoint-id", "cf-ckpt", "--json",
+            "--", sys.executable, "-c",
+            "import os; from pathlib import Path; (Path(os.environ['HOV_CHECKPOINT_OUT']) / 'v.txt').write_text('v2')",
+        )
+        self.assertEqual(r2.returncode, 7)
+        doc2 = json.loads(r2.stdout)
+        self.assertEqual(doc2["state"], "incomplete")
+        self.assertEqual(doc2["checkpoint"]["status"], "upload_failed")
+        # Manifest MUST still point to gen1 untouched.
+        ck_show = json.loads(self.run_cli("checkpoint-show", "cf-ckpt", "--json").stdout)
+        self.assertEqual(ck_show["latest_generation"], gen1)
+        self.assertEqual(len(ck_show["generations"]), 1)
+
+    def test_missing_storage_config_refuses_dataset_and_checkpoint(self):
+        no_storage = self.d / "no-storage.json"
+        no_storage.write_text(json.dumps({
+            "venues": [{
+                "name": "colab",
+                "state": "wired",
+                "adapter": "colab",
+                "tool": str(self.fake_colab_cli),
+                "rents": "Colab",
+                "allowed": "bounded",
+                "credit": [],
+                "missing": [],
+                "notes": None,
+            }]
+        }), encoding="utf-8")
+        r = self.run_cli(
+            "run", "--venue", "colab", "--key", "no-st-1", "--mem", "2G",
+            "--dataset", "anything", "--json",
+            "--", sys.executable, "-c", "print(1)",
+            extra_env={"COMPUTE_POOL_FILE": str(no_storage)},
+        )
+        self.assertEqual(r.returncode, 4)
+        self.assertEqual(json.loads(r.stdout)["state"], "refused")
+
+    def test_composite_gcs_dataset_verifies_crc32c_when_md5_absent(self):
+        src = self.d / "composite_ds"
+        src.mkdir()
+        (src / "big.bin").write_bytes(b"composite-payload-" * 256)
+        r = self.run_cli(
+            "dataset-put", "comp-ds", str(src), "--json",
+            extra_env={"COMPUTE_POOL_STORAGE_FAKE_COMPOSITE": "1"},
+        )
+        self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
+        doc = json.loads(r.stdout)
+        self.assertFalse(doc["deduplicated"])
+        r2 = self.run_cli(
+            "dataset-put", "comp-ds", str(src), "--json",
+            extra_env={"COMPUTE_POOL_STORAGE_FAKE_COMPOSITE": "1"},
+        )
+        self.assertEqual(r2.returncode, 0, (r2.stdout, r2.stderr))
+        self.assertTrue(json.loads(r2.stdout)["deduplicated"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

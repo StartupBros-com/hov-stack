@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# hov-omp: start omp (Oh My Pi) with hov-stack's layer (plan KTD3, KTD4, U3). The one way
+# hov-stack starts omp; every argument after hov-stack's own passes through to omp.
+#
+#   hov-omp [--as NAME] [omp arguments...]
+#   hov-omp <omp subcommand> [arguments...]    e.g. hov-omp models, hov-omp skill list
+#
+# What it adds:
+#   PI_CONFIG_FILES       <checkout>/omp/hov-omp.yml, then <overlay>/omp/overlay.yml when present,
+#                         then any PI_CONFIG_FILES already set. A later file's value or list
+#                         replaces an earlier one's (omp combines only lists that declare a
+#                         merge rule).
+#   --trusted-extension   <checkout>/omp/extension/index.ts (hov mail and the guard shim), then
+#                         each file listed in <overlay>/omp/extensions (one absolute path a line).
+#   --plugin-dir          each Claude Code plugin folder omp/lib/plugin-dirs.py names,
+#                         <checkout>/omp/plugin (the hov MCP server), then each folder listed in
+#                         <overlay>/omp/plugin-dirs.
+#   --session-id          a new lowercase UUID, unless the arguments resume or name a session.
+#   HOV_AS                --as NAME, else omp-<first 8 of the session id>; HOV_SESSION_ID too.
+#   HOV_ROUTER_KEY        the x-api-key in env.ANTHROPIC_CUSTOM_HEADERS of Claude Code's
+#                         settings.json (bin/hov-router-key-install writes it). Never printed.
+#                         When ~/.omp/agent/models.yml names HOV_ROUTER_KEY and no key is found,
+#                         hov-omp stops: omp would send the variable's name as the token.
+#   HOV_OMP_HOOK_DIRS     the plugin folders whose hooks/hooks.json the guard shim runs.
+#   <overlay>/env         its NAME=value lines are exported, as claude-env.sh does for Claude Code.
+#   ANTHROPIC_BASE_URL    unset: Claude Code's settings point it at hov-router, and only omp's
+#                         built-in anthropic provider reads it. The router lane is models.yml's.
+#   PATH                  the newest bun the host has goes first (omp/lib/bun.sh): omp refuses a
+#                         bun older than its engines.bun, and a stale ~/.bun/bin can come first.
+#                         With HOV_GUARD_RM=on (the overlay's env file can set it), hov-guard's
+#                         rm stand-in folder goes ahead of that, for omp and everything it starts.
+#
+# A subcommand (omp models, omp config, omp skill ...) gets the environment only, no flags.
+# The overlay is $HOV_STACK_OVERLAY, else $XDG_CONFIG_HOME/hov-stack, else ~/.config/hov-stack.
+# HOV_OMP_BIN names the omp program. Default (omp/lib/binary.sh): the pinned release
+# scripts/omp-update.sh installed, else the newest installed one at or above the minimum, else the
+# first omp on PATH that is not omp/bin/omp, the wrapper that runs this script.
+set -euo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+STACK=$(cd "$(dirname "$SELF")/.." && pwd -P)
+# shellcheck source=../omp/lib/binary.sh
+. "$STACK/omp/lib/binary.sh"
+if [ -n "${HOV_OMP_BIN:-}" ]; then
+  OMP_BIN=$HOV_OMP_BIN
+else
+  omp_resolve
+  OMP_BIN=${OMP_BIN:-omp}
+fi
+CFG=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+AGENT_DIR=${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}
+
+overlay=${XDG_CONFIG_HOME:-}
+case $overlay in /*) ;; *) overlay=$HOME/.config ;; esac
+overlay=${HOV_STACK_OVERLAY:-$overlay/hov-stack}
+case $overlay in /*) OVERLAY_OMP=$overlay/omp ;; *) overlay="" OVERLAY_OMP="" ;; esac
+
+die() { echo "hov-omp: $*" >&2; exit 1; }
+
+command -v "$OMP_BIN" >/dev/null 2>&1 || die "omp is not installed; install it with: bash $STACK/scripts/omp-update.sh"
+# The wrapper runs this script; running it back would loop forever.
+_omp_self=$(command -v "$OMP_BIN")
+_omp_wrap=$(omp_wrapper)
+if [ -e "$_omp_wrap" ] && [ "$_omp_self" -ef "$_omp_wrap" ]; then
+  die "HOV_OMP_BIN is hov-stack's omp wrapper ($_omp_wrap), which runs hov-omp; point it at an omp binary"
+fi
+unset _omp_self _omp_wrap
+
+# The private overlay's env file, exported as claude-env.sh exports it to Claude Code's commands.
+if [ -n "$overlay" ] && [ -f "$overlay/env" ]; then
+  set -a
+  # shellcheck source=/dev/null
+  . "$overlay/env"
+  set +a
+fi
+
+# Claude Code's shells pass on the file they read before every command. A plugin's SessionStart
+# hook run by omp writes its own session's settings there, and can replace the link to
+# claude-env.sh with a copy that no later change reaches (#1391).
+unset CLAUDE_ENV_FILE
+
+# omp runs on the bun first on PATH; put the newest one the host has there.
+# shellcheck source=../omp/lib/bun.sh
+. "$STACK/omp/lib/bun.sh"
+omp_bun_first
+
+# hov-guard's rm stand-in (tools/hov-guard/README.md, "The rm stand-in"), as claude-env.sh puts it
+# on PATH for Claude Code's tool shells. Off unless HOV_GUARD_RM=on, which the overlay's env file
+# above can set. On, rm in omp's shell tool and in every script it starts refuses a recursive
+# removal of the home folder, a Git checkout, a linked worktree or a folder that holds them. It
+# goes in after the bun step: behind another folder's rm the stand-in does nothing.
+if [ "${HOV_GUARD_RM-}" = on ]; then
+  guard_rm=${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}
+  guard_rm=${guard_rm%/}
+  case $guard_rm in
+    *:*) ;;
+    /*)
+      if [ -x "$guard_rm/rm" ]; then
+        case $PATH in
+          "$guard_rm" | "$guard_rm":*) ;;
+          *)
+            guard_rest=:$PATH:
+            # Until none is left: one pass leaves every second of several copies in a row.
+            while [[ $guard_rest == *":$guard_rm:"* ]]; do
+              guard_rest=${guard_rest//":$guard_rm:"/:}
+            done
+            guard_rest=${guard_rest#:}
+            guard_rest=${guard_rest%:}
+            export PATH="$guard_rm${guard_rest:+:$guard_rest}"
+            hash -r
+            unset guard_rest
+            ;;
+        esac
+      fi
+      ;;
+  esac
+  unset guard_rm
+fi
+
+# --- overlays -------------------------------------------------------------------------------
+config_files=$STACK/omp/hov-omp.yml
+[ -n "$OVERLAY_OMP" ] && [ -f "$OVERLAY_OMP/overlay.yml" ] && config_files="$config_files:$OVERLAY_OMP/overlay.yml"
+[ -n "${PI_CONFIG_FILES:-}" ] && config_files="$config_files:$PI_CONFIG_FILES"
+export PI_CONFIG_FILES=$config_files
+
+# --- subcommands get the environment only -----------------------------------------------------
+SUBCOMMANDS=" launch acp auth auth-broker auth-gateway agents anonymize bench browser-relay cleanse collab commit completions compress config debug dry-balance find gc grep gallery git grievances images img if-bench wm-bench size-bench install join login models mv plugin plugins predict ps say clip play share secrets session setup shell zsh bash sh read render render-system skill skills spot spotlight ssh stats stream update usage tiny-models token toks ttsr worktree wt search "
+is_subcommand=0
+if [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ] && [ "${SUBCOMMANDS#* "$1" }" != "$SUBCOMMANDS" ]; then
+  is_subcommand=1
+fi
+
+unset ANTHROPIC_BASE_URL
+
+if [ "$is_subcommand" = 1 ]; then
+  if [ -z "${HOV_ROUTER_KEY:-}" ]; then
+    key=$(python3 -I - "$CFG/settings.json" <<'PY' || true
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        env = json.load(fh).get("env") or {}
+except (OSError, ValueError, AttributeError):
+    sys.exit(0)
+for line in str(env.get("ANTHROPIC_CUSTOM_HEADERS") or "").splitlines():
+    name, _, value = line.partition(":")
+    if name.strip().lower() == "x-api-key" and value.strip():
+        sys.stdout.write(value.strip())
+        break
+PY
+)
+    if [ -n "$key" ]; then
+      export HOV_ROUTER_KEY=$key
+    fi
+    unset key
+  fi
+  if [ -z "${HOV_ROUTER_KEY:-}" ] && [ -f "$AGENT_DIR/models.yml" ] && grep -q 'HOV_ROUTER_KEY' "$AGENT_DIR/models.yml"; then
+    die "$AGENT_DIR/models.yml uses HOV_ROUTER_KEY, but no router key is in $CFG/settings.json (env.ANTHROPIC_CUSTOM_HEADERS). Install one with: $STACK/bin/hov-router-key-install"
+  fi
+  exec "$OMP_BIN" "$@"
+fi
+
+# --- hov-stack's own arguments ----------------------------------------------------------------
+as_name="" explicit_sid="" session_flag=0
+pass=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --as) [ "$#" -ge 2 ] || die "--as needs a name"; as_name=$2; shift 2 ;;
+    --as=*) as_name=${1#--as=}; shift ;;
+    --) pass+=("$@"); break ;;
+    --session-id)
+      session_flag=1
+      if [ "$#" -ge 2 ]; then explicit_sid=$2; pass+=("$1" "$2"); shift 2; else pass+=("$1"); shift; fi ;;
+    --session-id=*)
+      session_flag=1; explicit_sid=${1#--session-id=}; pass+=("$1"); shift ;;
+    --resume | --resume=* | -r | --session | --session=* | --continue | -c | --restore | --restore=* | --no-session | --fork | --fork=*)
+      session_flag=1; pass+=("$1"); shift ;;
+    *) pass+=("$1"); shift ;;
+  esac
+done
+
+_omp_new_uuid() {
+  local u=""
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IFS= read -r u </proc/sys/kernel/random/uuid || u=""
+  fi
+  if [ -n "$u" ]; then
+    printf '%s' "$u"
+  elif command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr '[:upper:]' '[:lower:]'
+  else
+    python3 -I -c 'import uuid; print(uuid.uuid4())'
+  fi
+}
+
+session_id=""
+if [ "$session_flag" = 0 ]; then
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IFS= read -r session_id </proc/sys/kernel/random/uuid || session_id=""
+  fi
+  [ -n "$session_id" ] || session_id=$(_omp_new_uuid)
+fi
+eff_sid=${session_id:-$explicit_sid}
+short=${eff_sid:0:8}
+if [ -z "$short" ]; then
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    IFS= read -r _u </proc/sys/kernel/random/uuid || _u=""
+    short=${_u:0:8}
+    unset _u
+  fi
+  [ -n "$short" ] || short=$(_omp_new_uuid | cut -c1-8)
+fi
+if [ -n "$as_name" ]; then
+  export HOV_AS=$as_name
+  unset HOV_AS_GENERATED
+else
+  export HOV_AS=omp-$short
+  export HOV_AS_GENERATED=1
+fi
+[ -n "$eff_sid" ] && export HOV_SESSION_ID=$eff_sid
+# --- extension, plugin folders, and router key (single Python invocation) ---------------------
+args=(--trusted-extension "$STACK/omp/extension/index.ts")
+if [ -n "$OVERLAY_OMP" ] && [ -f "$OVERLAY_OMP/extensions" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    args+=(--trusted-extension "$line")
+  done <"$OVERLAY_OMP/extensions"
+fi
+
+launch_tsv=$(CLAUDE_CONFIG_DIR="$CFG" python3 -I "$STACK/omp/lib/plugin-dirs.py" --launch-tsv) \
+  || die "omp/lib/plugin-dirs.py failed; no plugin folder list"
+hook_dirs=""
+while IFS=$'\t' read -r kind col1 col2; do
+  case "$kind" in
+    K)
+      if [ -z "${HOV_ROUTER_KEY:-}" ] && [ -n "$col1" ]; then
+        export HOV_ROUTER_KEY=$col1
+      fi
+      ;;
+    D)
+      [ -n "$col1" ] || continue
+      args+=(--plugin-dir "$col1")
+      if [ "$col2" = 1 ]; then hook_dirs="${hook_dirs:+$hook_dirs:}$col1"; fi
+      ;;
+  esac
+done <<< "$launch_tsv"
+unset launch_tsv
+if [ -z "${HOV_ROUTER_KEY:-}" ] && [ -f "$AGENT_DIR/models.yml" ] && grep -q 'HOV_ROUTER_KEY' "$AGENT_DIR/models.yml"; then
+  die "$AGENT_DIR/models.yml uses HOV_ROUTER_KEY, but no router key is in $CFG/settings.json (env.ANTHROPIC_CUSTOM_HEADERS). Install one with: $STACK/bin/hov-router-key-install"
+fi
+args+=(--plugin-dir "$STACK/omp/plugin")
+if [ -n "$OVERLAY_OMP" ] && [ -f "$OVERLAY_OMP/plugin-dirs" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    args+=(--plugin-dir "$line")
+    hook_dirs="${hook_dirs:+$hook_dirs:}$line"
+  done <"$OVERLAY_OMP/plugin-dirs"
+fi
+export HOV_OMP_HOOK_DIRS=$hook_dirs
+export HOV_OMP_STACK=$STACK
+
+[ -n "$session_id" ] && args+=(--session-id "$session_id")
+
+exec "$OMP_BIN" "${args[@]}" "${pass[@]}"

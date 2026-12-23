@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# install-release.sh — install a fixed, checked release of gh, uv, cass or jsm.
+# install-release.sh — install a fixed, checked release of gh, uv or jsm.
 #
 # Downloads one pinned release archive, checks its sha256 against the value pinned in
 # this file, and installs the program(s) into $HOV_SETUP_BIN_DIR (default ~/.local/bin).
 # It never calls sudo, never runs a vendor installer, and never edits a shell startup file.
 #
 # Ceremony Test (HARNESS.md § Doctrine):
-#   consumer    — /hov-setup's gh, uv, cass and jeffreys-skills sections, run after the
+#   consumer    — /hov-setup's gh, uv and jeffreys-skills sections, run after the
 #                 user says yes.
 #   gate        — the sha256 pinned in this file, computed from the downloaded bytes on
 #                 2026-11-03 (Intel Mac rows: 2026-11-04), matching each maker's published
@@ -23,16 +23,15 @@
 #   consumer    — `install-release.sh <tool> --update` (run by `./setup --update`).
 #   gate        — --update touches a program only when every file in the record is still
 #                 present and still has the recorded sha256.
-#   defect      — replacing a copy the user put in ~/.local/bin some other way (uv's, cass's
+#   defect      — replacing a copy the user put in ~/.local/bin some other way (uv's
 #                 and jsm's own installers also install there) or edited by hand.
 #   delete-when — this script is retired, or --update stops existing.
 #
 # Why this is not scripts/tool-update.sh: that script needs gh (this one installs gh), keeps
-# its table test-only and its tool list is the author's own machine, and it leaves cass out on
-# purpose because the author's machine tracks cass's main branch. A new user gets the tagged
-# release, which is what the table below pins.
+# its table test-only and its tool list is the author's own machine. A new user gets the
+# tagged release, which is what the table below pins.
 #
-# Usage:  install-release.sh <tool> [--force]     tool: gh | uv | cass | jsm
+# Usage:  install-release.sh <tool> [--force]     tool: gh | uv | jsm
 #         install-release.sh <tool> --update      (not with --force: usage error)
 # Exit:   0 installed (or, with --update, already current or updated); 1 download,
 #         checksum, extract, install or --version check failed (the previous copy, if any,
@@ -73,9 +72,6 @@ uv|0.13.10|linux-x86_64|https://github.com/astral-sh/uv/releases/download/0.13.1
 uv|0.13.10|linux-aarch64|https://github.com/astral-sh/uv/releases/download/0.13.10/uv-aarch64-unknown-linux-gnu.tar.gz|14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2|uv-aarch64-unknown-linux-gnu/uv,uv-aarch64-unknown-linux-gnu/uvx
 uv|0.13.10|darwin-arm64|https://github.com/astral-sh/uv/releases/download/0.13.10/uv-aarch64-apple-darwin.tar.gz|e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d|uv-aarch64-apple-darwin/uv,uv-aarch64-apple-darwin/uvx
 uv|0.13.10|darwin-x86_64|https://github.com/astral-sh/uv/releases/download/0.13.10/uv-x86_64-apple-darwin.tar.gz|153e03197588204c04fc4c81cc4bafbfa4280222a385e4ee36a87aeec0ae63b4|uv-x86_64-apple-darwin/uv,uv-x86_64-apple-darwin/uvx
-cass|0.11.0|linux-x86_64|https://github.com/Dicklesworthstone/coding_agent_session_search/releases/download/v0.11.0/cass-linux-amd64.tar.gz|d7b3804847c0b39dd3831e82e4a40d85549147147196810805638f211c5c9812|cass
-cass|0.11.0|linux-aarch64|https://github.com/Dicklesworthstone/coding_agent_session_search/releases/download/v0.11.0/cass-linux-arm64.tar.gz|9ed27b62007d25b1f67feba4208e99dcb53f478d8c13264f7d12aa244472904b|cass
-cass|0.11.0|darwin-arm64|https://github.com/Dicklesworthstone/coding_agent_session_search/releases/download/v0.11.0/cass-darwin-arm64.tar.gz|9f545193dee6061584919367209e3c0471cafe82b481d04e74f91ca963d057fd|cass
 jsm|0.3.51|linux-x86_64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.51/jsm-x86_64-unknown-linux-musl.tar.gz|dd6db9af86fe9ac3da8df3bb9b30c719ed32bbed3ade35e4a04b35882812a6c1|jsm
 jsm|0.3.51|linux-aarch64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.51/jsm-aarch64-unknown-linux-gnu.tar.gz|5bdf2e09aff75849a2c56b928860c1f3a87e94fac3c914fd79b4161365038c66|jsm
 jsm|0.3.51|darwin-arm64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.51/jsm-aarch64-apple-darwin.tar.gz|05e033d84dffe4eed5718dfcd3c3706389903b02c649ef375b028a25d3d747bb|jsm
@@ -83,7 +79,7 @@ jsm|0.3.51|darwin-x86_64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.51
 '}
 
 usage() {
-  echo "usage: install-release.sh <tool> [--force | --update]   (tool: gh | uv | cass | jsm)" >&2
+  echo "usage: install-release.sh <tool> [--force | --update]   (tool: gh | uv | jsm)" >&2
   exit 2
 }
 
@@ -145,7 +141,7 @@ $TABLE
 EOF
 
 if [ "$tool_known" -eq 0 ]; then
-  echo "install-release: unknown tool '$tool' (tools: gh, uv, cass, jsm)" >&2
+  echo "install-release: unknown tool '$tool' (tools: gh, uv, jsm)" >&2
   exit 3
 fi
 if [ -z "$row_url" ]; then
@@ -227,10 +223,9 @@ EOF
           left_alone "$tool: $rpath is no longer the file hov-stack installed (now a symlink or not a regular file); nothing changed (install-release.sh $tool --force replaces it)"
         fi
         if [ "$(sha_of "$rpath")" != "$rsha" ]; then
-          # jsm and cass can replace themselves; say so, or every self-update reads as tampering.
+          # jsm can replace itself; say so, or every self-update reads as tampering.
           case $tool in
             jsm) left_alone "$tool: $rpath changed since hov-stack installed it, most likely by jsm's own auto-update; nothing changed (jsm update updates it; install-release.sh jsm --force puts the pinned copy back)" ;;
-            cass) left_alone "$tool: $rpath changed since hov-stack installed it, possibly by cass upgrade; nothing changed (cass upgrade updates it; install-release.sh cass --force puts the pinned copy back)" ;;
             *) left_alone "$tool: $rpath changed since hov-stack installed it; nothing changed (install-release.sh $tool --force replaces it)" ;;
           esac
         fi

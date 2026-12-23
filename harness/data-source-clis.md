@@ -1,4 +1,4 @@
-# Data-source CLIs: gsc, ga4, discord-cli, resend-cli, dfs, exa-cli, firecrawl-cli, stripe-api, posthog-api, supabase-api, vercel, vastai, and fal-api
+# Data-source CLIs: gsc, ga4, discord-cli, resend-cli, dfs, exa-cli, firecrawl-cli, stripe-api, posthog-api, supabase-api, vercel, vastai, nebius, and fal-api
 
 Detail demoted out of the always-loaded `CLAUDE.md` (2026-08-11). That
 file keeps the routing decision and the measured traps — the facts that change
@@ -35,6 +35,9 @@ require a map.
   `config/resend-bws-bindings.example.json`. This tree holds no bindings file.
   A missing file or an unbound record is `credential_unbound` (exit 3);
   a malformed file is `bindings_invalid` (exit 2).
+- `vastai` reads an optional exact-record binding from `VASTAI_BWS_BINDINGS_FILE`,
+  else `vastai-bws-bindings.json` in the overlay; see
+  `config/vastai-bws-bindings.example.json`. Without one it lists the bws project.
 - `supabase-api PROJECT` takes a 20-letter ref or an alias from the project map
   `supabase-projects.json`, overridden by `SUPABASE_API_PROJECTS_FILE`; see
   `config/supabase-projects.example.json`.
@@ -955,6 +958,12 @@ supabase-api api GET /v1/projects/{ref}/config/auth --project "$PROJECT"
   included, says to GET the resource before repeating it. After a
   configuration write, GET it back yourself. Every refusal, a malformed or
   unknown argument included, prints the JSON error envelope and exits 2.
+- `sql` without `--write` opens with `set transaction read only`. The endpoint
+  runs as `supabase_read_only_user`, and most projects set
+  `default_transaction_read_only` on that role; an older one can lack it. On one
+  such project (2026-12-22) the read route accepted an `UPDATE` on a `pg_net`
+  table, and the role could call a `security definer` function that writes. With
+  `--param` the API takes one statement, so there the project's own setting decides.
 - Verified read-only on 2026-10-07: project listing, advisors, migrations and
   bounded logs returned data; a `select 1` SQL query answered from the
   read-only endpoint. One `create table` probe was sent to
@@ -1019,11 +1028,12 @@ stall.
 | Step | Command |
 |---|---|
 | Find an offer | `vastai search offers --raw --limit 10 -o dph_total 'gpu_name=RTX_4090 num_gpus=1 verified=true rentable=true'`, then pick an `id`. `-o dph_total` sorts by hourly price. Any GPU class, count or price is the agent's call; nothing here caps it. Optional query fields (from `search offers --help`): `dph<2` (an hourly price ceiling, if the job wants one), `num_gpus>=2`, `gpu_ram>=24` (GB per GPU), `cuda_vers>=12.4`, `inet_down>=500` (Mb/s), `reliability>0.98`, `disk_space>=100` (GB), `geolocation=US` or `geolocation in [US,CA]` (two-letter codes). Results carry `dph_total` and `reliability2`; those are result fields, not query fields. `-i`/`--type bid` prices interruptible offers. The `--raw` result is a top-level array; `\| jq -r '.[] \| [.id,.gpu_name,.dph_total,.inet_down,.reliability2,.geolocation] \| @tsv'` prints one line per offer. |
-| Rent | `vastai create instance <offer-id> --image <docker-image> --disk 40 --ssh --direct --label <job> --cancel-unavail --raw` answers `{"new_contract": <instance-id>, "success": true, "instance_api_key": "[redacted by the vastai wrapper]"}`: the vendor prints that per-instance credential in clear (observed live), and the wrapper redacts every `*api_key` string field on both streams, so create output is safe to quote. It redacts `jupyter_token` the same way, which `show instance(s) --raw` otherwise prints in clear for every instance (seen live on 2026-10-14). `--onstart-cmd '<shell>'` runs at boot; `--env '-e KEY=VAL -p 8080:8080'` sets env and port mappings; `--bid_price <$/h>` makes the instance interruptible (omit unless intended). Without `--cancel-unavail` a failed schedule leaves a stopped, storage-billed instance behind. Offer ids churn: a host is relisted under a new id within seconds, and `create instance` on an id from an earlier search answers `no_such_ask` (the wrapper exits 1; seen twice in the first live run). Search and create in one script, and on `no_such_ask` re-search and take the new top row instead of reusing the old id. |
+| Rent | `vastai create instance <offer-id> --image <docker-image> --disk 40 --ssh --direct --label '<label>' --cancel-unavail --raw`, with the `<label>` that `compute-pool stamp --owner <campaign> --ttl 3h` prints (`owner=<owner>;expires=<unix>;.s-<session>`; a free-text label reads `UNLABELLED` to `compute-pool`, so `sweep` never removes it), answers `{"new_contract": <instance-id>, "success": true, "instance_api_key": "[redacted by the vastai wrapper]"}`: the vendor prints that per-instance credential in clear (observed live), and the wrapper redacts every `*api_key` string field on both streams, so create output is safe to quote. It redacts `jupyter_token` the same way, which `show instance(s) --raw` otherwise prints in clear for every instance (seen live on 2026-10-14). `--onstart-cmd '<shell>'` runs at boot; `--env '-e KEY=VAL -p 8080:8080'` sets env and port mappings; `--bid_price <$/h>` makes the instance interruptible (see the Interruptible row). Without `--cancel-unavail` a failed schedule leaves a stopped, storage-billed instance behind. Offer ids churn: a host is relisted under a new id within seconds, and `create instance` on an id from an earlier search answers `no_such_ask` (the wrapper exits 1; seen twice in the first live run). Search and create in one script, and on `no_such_ask` re-search and take the new top row instead of reusing the old id. |
 | Wait for boot | poll `vastai show instance <id> --raw` until `.actual_status == "running"` (about 3.5 minutes observed for an 8x RTX 4090 with a 10 GB devel image; `actual_status` is null for the first seconds, then `loading` while `status_msg` shows the image pull). A slow-link host can sit in `loading` far longer (observed: 26 minutes before it was destroyed, with avoidable cost carried into the job's total); `inet_down>=500` in the query filters those hosts out, and a box still loading long after the image should have pulled is cheaper destroyed than waited out. While loading, `ssh-url` hands back the proxy endpoint and it answers `Connection refused`: the same not-ready state as a connect timeout. One status line with the cost so far, exit 1 once the instance is gone: `vastai show instance <id> --raw \| jq -e 'if .id then {id,label,actual_status,status_msg,dph_total,duration,num_gpus,cost_so_far:((.dph_total//0)*(.duration//0)/3600)} else null end'` (`duration` is seconds since start; the formula matched the bill in the first live run). |
 | Shell, run | `vast-ssh <id> -- nvidia-smi -L` runs one command; `vast-ssh <id>` opens a shell. A connect timeout or `Connection refused` while booting is normal: poll and retry. With `--direct` the endpoint is the host's own IP and port, not the `ssh_host`/`ssh_port` proxy that `show instance` reports. `vast-ssh` passes `LogLevel=ERROR`, so the known-hosts notice and vast.ai's login banner that the first contact with a box used to put on stderr (three lines, observed; a second contact prints neither) are gone, and stderr carries only errors: never filter it, a `2>&1 \| grep -v …` pipe replaces ssh's exit status with grep's (the first live run did that on about 30 calls after seeing the banner once in a wait script's log). Piping a file in with `vast-ssh <id> -- 'cat > path'` works (36 MB observed, checksum matched). The vendor's `execute` is broken in 1.8.3; use ssh. |
 | Logs | `vastai logs <id> --tail 200 --raw` (`--filter <grep>`; `--daemon-logs` for the host daemon). |
-| Audit | `vastai show instances --raw` lists every instance (`id`, `label`, `actual_status`, `gpu_name`, `dph_total`); `--label <job>` and `-s running` filter. |
+| Audit | `vastai show instances --raw` lists every instance (`id`, `label`, `actual_status`, `gpu_name`, `dph_total`); `-s running` filters. `compute-pool ls --venue vast` lists the same instances with owner, expiry, renting session and whether each is idle now. |
+| Interruptible | Same steps with a bid: `search offers --type bid` (alias `-i`) lists offers whose `min_bid` is the machine's interruptible floor. On 2026-12-05 the cheapest verified interruptible floor per GPU ran 0.36 to 0.58 of the cheapest on-demand floor per GPU (H200 0.36, H100 SXM 0.38, RTX 4090 and 5090 0.52, B200 0.58), steady over 48 minutes of polling. `create instance <offer-id> ... --bid_price <$/h>` bids for the whole machine, as its help text says; the "Per gpu bid price changed" message `change bid` prints is wrong. On a 2x RTX 4090 whose search row said `min_bid` 0.418 (the machine's floor, beside its on-demand `dph_total` of 0.420), a 0.627 bid put `dph_base` at 0.627 and the bill read "0.110 hours at $0.627/hour" for the instance, wall-clock hours, so the winner pays its own bid, not the floor. Compare per GPU by dividing by `num_gpus`. Bid above the floor: dstack and SkyPilot bid exactly `min_bid`, and dstack#4516 reports a 4x B200 outbid about 10 minutes in. Once created, the instance's `min_bid` field showed 0.157, not the search row's 0.418, so read the floor from the search. When outbid (forced live with `change bid <id> --price <low>`), the instance went to `exited` within 45 seconds with no notice, processes killed. After a winning `change bid`, it was `running` again about 110 seconds later with its disk intact, and `--onstart-cmd` had run a second time. Storage bills while it waits. A restartable job therefore writes checkpoints to the instance disk and resumes from them in its onstart command. A timed scorer or anything that must not stop stays on-demand. |
 | Stop, resume | `vastai stop instance <id>` (storage still bills), `vastai start instance <id>`. |
 | Destroy | `vastai destroy instance <id> -y`, then confirm with `vastai show instance <id> --raw`, which answers `{"instances": null}` for an id the account no longer owns (observed live for an unowned id; the first real destroy should be watched end to end). `vastai destroy instances -y <id> <id>…` for several. |
 | Account | `vastai show user --raw \| jq '{id, credit, balance, balance_threshold_enabled}'`; never paste the whole object, it echoes `crisp_hmac` and `sid`. `vastai show invoices-v1 --raw` for charges. |
@@ -1042,8 +1052,27 @@ Rules that bite on the first call:
 - **Credential:** env `VAST_API_KEY` → bws `VAST_API_KEY` → `~/.secrets`.
   `vastai --where` names the source and never the value. Exit 4: nothing
   found (seed with the account's secrets helper).
-  Exit 5: bws failed or hung (retry, never re-seed). Exit 3: venv missing, the
-  two recreate commands were printed. Exit 2: refused, reason on stderr.
+  Exit 5: bws failed, hung or stayed rate limited (retry, never re-seed). Exit
+  3: venv missing, the two recreate commands were printed. Exit 2: refused,
+  reason on stderr.
+- **bws rate limit.** bws answers a burst of parallel calls on one token with
+  `429 Too Many Requests` ("Slow down! … Try again in 1s"). Measured
+  2026-12-05: 18 of 24 parallel `bws secret list` calls refused, 0 of 24
+  parallel `bws secret get` calls. That day twelve `vastai` calls from parallel
+  campaign agents ended in exit 5 after two attempts 2 s apart. The wrapper now
+  retries a 429 with jittered exponential backoff (six calls, about 23 s of
+  waiting on average and 35 s at most) and says "rate limited (429)" when it
+  gives up; other bws failures are
+  retried once, as before. Its exit-5 message is its own classification and
+  never relays bws's stderr.
+- **Exact-record binding (optional).** With `vastai-bws-bindings.json` in the
+  overlay (or `VASTAI_BWS_BINDINGS_FILE`; shape in
+  `config/vastai-bws-bindings.example.json`) the wrapper reads the key with
+  one `bws secret get <id>`, checks the record's id, key and project, and
+  never lists the project, which reads every value in it. A bound get that
+  stays rate limited or hangs is exit 5 with no list; any other bound-get
+  failure, or a file that does not bind `VAST_API_KEY`, warns naming the file
+  and lists the project instead.
 - **Refused by the wrapper:** `set api-key` (plaintext key file), `--api-key`
   (key in argv), `--explain` and `--curl` (both print the full key), a
   non-loopback `--url` or `VAST_URL` (sends the key to that host), `update`
@@ -1055,6 +1084,19 @@ Rules that bite on the first call:
   read, misc (offer search). No user write (cannot mint keys or account ssh
   keys), no billing write (cannot move credit). Every write it can do is an
   instance operation; the blast radius is instances and what they cost.
+- **Sandboxes need a VM offer.** A standard instance is a Docker container
+  with no user namespaces and no systemd, so `bwrap`, `unshare -U` and
+  `systemd-run --user` fail there. Search with `vms_enabled=True` and rent the
+  vendor's KVM image by its fully qualified name, `--image
+  docker.io/vastai/kvm:ubuntu_terminal`. Campaign observations, not vendor
+  guarantees: a campaign status line from 2026-11-26 records vast running the
+  kvm image as a plain container until the name was fully qualified (two
+  instances destroyed first). On 2026-12-05 one VM took 3-6 minutes after
+  `actual_status` read `running` before `vast-ssh <id> -- true` answered, so
+  keep polling through the connection refusals; Ubuntu 22.04's bubblewrap
+  0.6.1 lacks `--size`, so that campaign built 0.10.0 from source; and the VM
+  (30 vCPU, about $0.37/h with a 100 GB disk) ran a real `bwrap --unshare-all`
+  sandbox under a systemd user scope for scored jobs.
 - **`ssh-url`** ignores `--raw`, prints `ssh://root@HOST:PORT`, and can cache a
   `-1` port if asked before the instance has one. `vast-ssh` accepts only a
   proper URL line and keeps a per-instance known_hosts file under
@@ -1153,6 +1195,125 @@ Rules that bite on the first call:
   hands any same-user caller the running instance, a deny-only basic-user
   token (`runas /trustlevel:0x20000`) hops fine, and Claude Code on native
   Windows runs its shell commands unsandboxed.
+
+## Nebius AI Cloud GPU rental: `nebius`
+
+Nebius rents preemptible H100, H200, B200 and B300 GPUs (plus RTX PRO 6000 and
+L40S) at spot prices, in 10 regions, each with its own default project. There
+are two ways to rent:
+
+- **Container job** (`nebius ai job`, "Serverless AI"): a stock image plus a
+  command, the same shape as a vast.ai instance with an onstart script. There
+  is no VM to manage.
+- **VM** (`nebius compute instance`): a machine you ssh into.
+
+Checked with CLI 0.12.315 on 2026-12-06.
+
+**Install and sign-in are per host.** `./setup` does not install the CLI, so
+check `command -v nebius` first. The official installer
+(`https://artifacts.nebius.cloud/cli/install.sh`) edits shell rc files. To skip
+that, fetch the binary it would fetch and put it on PATH yourself:
+`https://artifacts.nebius.cloud/cli/release/<version>/<linux|darwin>/<x86_64|arm64>/nebius`.
+`https://artifacts.nebius.cloud/cli/release/stable` names the current version.
+
+Agents sign in as a service account, never as the operator:
+
+- The CLI reads a service-account key only from a file
+  (`profile create <name> --endpoint api.nebius.cloud
+  --service-account-file-path <file> --parent-id <project>`).
+- No environment variable sets the config path, so the profile goes in a
+  config file of its own that every call passes with `-c`.
+- Keep the key file mode 600 in a private directory under `/dev/shm`, and
+  remove it when the work ends.
+- A host that rents on Nebius names its sign-in helper in its own overlay
+  rules.
+
+**This spends real money with no hard stop.** The balance is prepaid, and
+Nebius budgets only send email. Every rental therefore carries all three of
+these:
+
+1. A max-price pricing policy.
+2. A `--timeout` or a timed delete.
+3. A leftovers check after delete.
+
+Never pass `--follows-spot-price`, which has no cap.
+
+| Step | Command |
+|---|---|
+| Price | Keyless: `curl -s 'https://api.nebius.cloud/billing/v1alpha1/spot-price?pageSize=200'`. Each row has `productTitle`, `region` and `price.value` in $/GPU-hour. Prices differ sharply by region. On 2026-12-06 at 08:58 UTC: H100 0.79 in eu-north1; H200 0.79 in eu-north1, eu-north2 and us-central1, and 1.09 in eu-west1; B200 2.00 in us-central1 and 2.05 in me-west1; B300 1.00 in uk-south1, 2.60 in us-north1 and 14.70 in eu-west2. On-demand list prices on nebius.com/prices are several times higher (H100 4.50, B300 9.50). |
+| Cap the price | `nebius billing pricing-policy create --parent-id <project> --name <job> --compute-instance-spec-v1-platform <platform> --pricing-max-price-v1-max-price <$/GPU-h, three decimals>`, then take `.metadata.id`. The platform names the GPU: `gpu-h100-sxm` for H100. The VM or job cannot bill above that price. |
+| Container job | `nebius ai job create --parent-id <project> --name <job> --image <image> --gpu h100:1 --preemptible --spot-pricing-policy-id <policy> --timeout 20m --disk-size 100Gi --inject-file onstart.sh:/opt/onstart.sh --env K=V --container-command bash --args /opt/onstart.sh`, plus the `--labels` flag `compute-pool stamp` prints. Run it with `--dry-run` first, then with `--async`. `--async` prints no job id, so find it with `ai job list --parent-id <project> --filter 'metadata.name = "<job>"'`. `--spot-pricing-policy-id` requires `--preemptible` and cannot be combined with `--follows-spot-price` or `--on-demand`. `--cpu amd:N` replaces `--gpu` for a CPU-only job, but an account's CPU-only quota (`compute.instance.non-gpu.vcpu`) can be 0, and then `--dry-run` already answers `ResourceExhausted` (seen 2026-12-06). |
+| Watch | `nebius --format json ai job get --id <id>`, then read `.status.state`. On the H100 run the job went PROVISIONING, STARTING, IMAGE_PULLING, COMPLETED. Create to container start took 4 min 9 s, most of it the pull of a stock PyTorch image; the script ran 3 s. That run saw no other terminal state. |
+| Logs | `nebius ai job logs <id> --since 2h` (`--follow`, `--tail N`). Container output was there after the job ended. |
+| Clean up a job | `nebius ai job delete --id <id>` took about 94 s. Then `nebius billing pricing-policy delete --id <policy>`: the job before the policy. |
+| VM | A new project has no network: `nebius vpc network create-default --parent-id <project> --name default-network`. `--name` is required even though `--help` lists it as optional. Then `nebius compute instance create --async --parent-id <project> --name <job> --resources-platform <platform> --resources-preset <preset> --preemptible-on-preemption stop --recovery-policy fail --spot-pricing-policy-id <policy>` plus a managed boot disk (`--boot-disk-managed-disk-source-image-family-image-family ubuntu24.04-cuda13.0`), a network interface with a public IP, `--cloud-init-user-data` carrying your ssh key, and the `--labels` and `--boot-disk-managed-disk-labels` flags `compute-pool stamp` prints. The CLI default recovery policy `recover` is rejected for preemptible VMs. `--async` prints a bare operation id; look the VM up with `compute instance get-by-name`. It read STOPPED (reconciling), then STARTING, then RUNNING in 43 to 63 s. Delete took about 40 s. |
+| Leftovers | Per project: `compute instance list`, `compute disk list`, `billing pricing-policy list`, `vpc allocation list` (public IPs) and `ai job list`, each with `--parent-id <project>`. An empty `ai job list` prints `{}`. |
+
+Rules that bite:
+
+- **A preempted VM stops; it is not deleted.** Its boot disk keeps billing
+  until you delete the VM and the disk.
+- **Quota.** Preemptible VMs count against
+  `compute.instance.preemptible.count` (8 per region), not against the GPU
+  quota. A 1x B300 VM ran in uk-south1 with B300 quota 0.
+- **`--timeout` (5m to 168h, default 24h) is the only stop that survives a
+  dead client, and it counts from create, not from container start.** On
+  2026-12-06 a `--timeout 5m` H100 job created at 09:31:08 started its
+  container at 09:33:17 and read `FAILED` with code `TimeoutExceeded` by
+  09:36:16. At that moment its VM still read `RUNNING`, so delete the job and
+  check leftovers anyway. Set the timeout to the provisioning time (2 to 4
+  minutes) plus the run.
+- **`--inject-file`** files are read-only in the container, at most 64 KiB
+  each. A larger payload goes in the image, a `--volume`, or a download the
+  script runs.
+- **Interruptible prices across vendors are not like for like.** A vast.ai
+  `min_bid` is a floor that a higher bid can take from you. A Nebius spot price
+  is what the VM bills, up to your policy's cap.
+- **Launchers add a risk here, not a guard.** SkyPilot 0.14.3 cannot use a key
+  scoped to projects: `sky check nebius` lists the tenant's projects, answers
+  `PERMISSION_DENIED`, and asks for editor on the whole tenant (run
+  2026-12-06). Its Nebius spot VMs are created with `follows_spot_price`, the
+  uncapped mode this guide rules out (its Nebius provisioner at v0.14.3).
+  dstack 0.22.10 does set a max price, from its cached price list, but needs
+  its own server. Rent with the `nebius` CLI.
+
+## Compute venues, prices and leftovers: `compute-pool`
+
+`compute-pool` is the step before and after every rental. It rents nothing: renting
+stays in `vastai`, the host's Nebius helper and `az` run as the agents' Azure identity
+(the host's helper, which takes `--exec CMD` like the Nebius one). It reads the host's venue file (the
+host's own amounts, dates and tool paths, kept in the overlay as
+`compute-pool.json`; shape: `config/compute-pool.example.json`) and the wired
+venues' own tools.
+
+| Need | Command |
+|---|---|
+| Where can I rent, what credit is there, what is missing | `compute-pool status`: every venue with its state (`wired`: an agent can rent there today; `granted`: credit exists but a human step is missing; `applied`, `paid`, `off`), its tool, its credit and expiry (`USE SOON` at 14 days or fewer), allowed use and the missing human steps. Vast prepaid USD balance and Colab compute-unit balance (`billing_surface: colab_compute_units`, never converted into USD) are read live; every other figure prints with its as-of date and source. `--offline` skips live reads. |
+| What one GPU costs now | `compute-pool prices --gpu H100` (families H100, H200, B200, A100, L40S, RTX4090, RTX5090, G4, L4, T4; anything else goes to vast as one `gpu_name`). Lists USD offers for vast/Nebius/Azure (never mixing CU into USD) and a separate `subscription_options` block for Colab shapes with reference CU/h rates and runtime constraints (no Docker daemon, no deepfake/proxy serving, opportunistic capacity). The 3 cheapest single-GPU offers per venue and tier (`--limit N`): vast on-demand (`dph_total`, verified, reliability above 0.98), vast interruptible (`min_bid`, the machine's floor), Nebius preemptible (the public spot price per GPU hour, disk extra), Azure Spot and on-demand (the public Retail Prices API's Linux list price for each whole-GPU size of the family, divided by its GPUs, disk extra; families also T4, A10, V100 and MI300X). Each Azure row names the vCPUs the size takes from quota (`--json`: `vcpus`, `usd_per_vm_hour`, and for Spot `max_price`, the VM price rounded up to the five decimals Azure takes, the lowest `--max-price` it accepts now): a Spot VM of any size draws on the region's one Spot pool (`lowPriorityCores`), an on-demand VM on its family's, and a pool smaller than the size cannot start it. The venue's `regions` list narrows Azure's single query per family; the API allows a handful of requests a minute (`x-ms-ratelimit-remaining-retailprices-requests` read 9 on 2026-12-08) and a 429 prints its retry-after. vast answers each search with a different subset of the matching machines (RTX 4090 on 2026-12-08: 55 per search, about 135 across six), so a single `vastai search offers` shows the cheapest of a sample and usually misses the floor (5 of 30 single searches over 15 minutes found the on-demand floor); `prices` merges six searches per tier, keeps one row per machine at its cheapest offer, and prints how many searches answered and how many machines they covered. It then prints how far the interruptible floor sits under on-demand (2026-12-08: RTX 4090 about 35 to 50%, H100 about 60%). Bid when the job saves its results per unit or checkpoints and a relaunch resumes it: an outbid instance stops with its disk kept (disk keeps billing), so a preemption costs the unit in flight. Rent on-demand only for one long run that cannot resume. Below them: the credit on file at each wired venue, and the credit at venues agents cannot use yet, with the missing step. |
+| Run a bounded Colab job | `compute-pool run --venue colab --key <id> [--accelerator H100\|G4\|A100\|L4\|T4\|V5E1\|V6E1\|CPU] [--gpu cuda\|tpu] [--gpu-mem SIZE] [--mem SIZE] [--needs sm_90a] [--input FILE]... [--output FILE]... [--dataset NAME[@SHA]]... [--checkpoint-id ID [--checkpoint-gen GEN]] [--timeout S] [--detach] [--json] -- <cmd...>`, plus `jobs`, `job-status <id>`, `job-logs <id>`, `job-result <id> --into <new-dir>`, `job-cancel <id>`. Uses `google-colab-cli`'s `Client` with an isolated ADC file (`adc_path` in `compute-pool.json`, default `~/.config/gcloud-colab/application_default_credentials.json`), pre-persists a deterministic `notebook_hash` UUID before allocation so retries recover rather than duplicate, verifies live hardware via `nvidia-smi`, collects and SHA-256-verifies declared outputs before calling `unassign(endpoint)`, and verifies removal from `list_assignments()`. `compute-pool sweep` touches only runner-owned expired endpoints in the lease journal, never external browser notebooks. |
+| Stage datasets & checkpoints | `compute-pool dataset-put <name> <path> [--gzip] [--replace] [--note TEXT]`, `dataset-ls`, `dataset-show <name>`, `checkpoint-ls`, `checkpoint-show <id>`, `checkpoint-pull <id> --into <new-dir> [--gen GEN]`. Streams multi-GB immutable input datasets into `$HOV_DATASETS_DIR/<name>` and generation-manifest checkpoints (`$HOV_CHECKPOINT_IN` / `$HOV_CHECKPOINT_OUT`) over short-lived keyless V4 Signed URLs via `curl` (never `rclone` inside Colab VMs, which Colab revokes per `google-colab-cli#364`). The control plane independently verifies object size and server-computed MD5 in GCS before updating `manifest.json`, retaining prior completed generations. |
+| Label a machine at create time | `compute-pool stamp --owner <campaign> --ttl 3h` prints the flags: `--label 'owner=<owner>;expires=<unix>;.s-<session>'` for `vastai create instance`; `--labels pool-owner=<owner>,pool-expires=<unix>,pool-session=<session>` and `--boot-disk-managed-disk-labels` (same value) for `nebius compute instance create`; `--labels` and `--timeout` for `nebius ai job create`; for Azure, `az group create --name pool-<owner>-<unix>-<6 hex>` (the random suffix keeps two sessions stamping one owner in the same second out of one group, since Azure's group create also updates) with `--tags pool-owner=<owner> pool-expires=<unix> pool-session=<session>`, then `az vm create` inside that group with the same tags, `--priority Spot --eviction-policy Delete --max-price <ceiling>` and the OS-disk and NIC delete options, and `az group delete --name <that group> --yes --no-wait` when the job ends (deleting the VM alone leaves its public IP, and without the delete options its disk and NIC, billing or in place). An owner is a campaign slug, which several sessions can share; the session is the first 8 hex characters of the renting agent session's id (`CLAUDE_CODE_SESSION_ID`, else `CODEX_COMPANION_SESSION_ID`), left out when neither is set, so a session resumed after compaction can find its own machines. `compute-pool label` renews owner and expiry and keeps the session already on the machine; on Azure, renew the rental group itself: `label` refuses a resource inside one, because `sweep` goes by the group's tags. Other tools parse `owner=`, `expires=` and the trailing `.s-<session>` token (and the `pool-` keys), so a change to this format is a breaking change. A vast label of up to 77 characters with `.` in it has not yet been read back from a real rental. |
+| What is billing now | `compute-pool ls`: every vast instance, every Nebius instance, disk and job in all regions (one Nebius sign-in), and on Azure (one sign-in) each resource group tagged `pool-owner`/`pool-expires` as one `group` row naming the VMs, disks, snapshots and public IPs in it, plus every VM, scale set, disk, snapshot and public IP outside such a group with its own tags, with owner, expiry and renting session from its labels or tags. `EXPIRED` and `UNLABELLED` rows print first; the known $/h is summed (Nebius and Azure rows carry no rate). A running vast rental reads `IDLE NOW` when its `gpu_util` is 0 and its `cpu_util` is under 50 / `cpu_cores_effective` (half of one of its cores: `cpu_util` is a percentage of the rental's own cores, so a 3-core rental read 0.24 idle, 33.6 with one busy process and 66.7 with two), else `busy`; the idle ones and their $/h are totalled at the end. vast's readings trail the machine by 20 to 150 s, so a job that just started or just ended can read the other way. `--json` carries `session`, `idle_now` (`null` when not running or a reading is missing) and the three readings. |
+| Clean up | `compute-pool sweep` lists the labelled resources past their own expiry; `--apply` destroys them, instances, jobs and Azure groups before disks, snapshots and IPs; an Azure group goes whole (`group delete --no-wait`, its contents with it), a loose Azure resource by id, after a re-read of its group's tags (a resource that now sits in a rental group is kept). When `az group list` fails, `ls` lists no loose Azure resource at all, since a VM in a renewed group would otherwise read as loose and expired. A loose public IP still attached to a NIC its VM left behind cannot be deleted; the sweep reports that failure. Right before each delete it reads that resource again and keeps it (`kept:`) when its labels changed since the listing or it is gone; `label` and that check-then-delete share a lock on this host, so a renewal through `compute-pool label` on the same host never loses to a sweep already running there. A renewal from another host, or through the vendor's own tool, can still land in the second between check and delete, so renew with `compute-pool label` on the host that sweeps. An unlabelled resource is reported and never destroyed: label it (`compute-pool label <venue> <id> --owner <owner> --ttl 2h`, `--kind disk` for a Nebius disk) or destroy it by hand. `--grace 30m` leaves a resource alone until 30 minutes past its expiry and lists it as inside the grace, so a job that overran can finish or be renewed. A host that runs `sweep --apply --grace 30m` on a timer destroys an unrenewed rental half an hour after its expiry, whether or not the job is done: give `--ttl` the job's length plus margin, and renew with `compute-pool label` before it lapses. |
+
+Every read verb takes `--json`. Exit status: 0 ok; 1 a venue read failed (the
+rows that did read still print); 2 a usage error or a malformed venue file.
+
+- **The tier is where the money goes.** On 2026-12-05 a campaign rented an
+  H100 SXM on-demand at $2.400/h. On 2026-12-08 `prices --gpu H100` read the
+  cheapest verified on-demand at $1.735 and the interruptible floor at $0.653,
+  with Nebius preemptible at $1.275 (different days, so a guide, not a
+  measured loss). Run `prices` before each rental. A job that checkpoints and
+  resumes goes interruptible (the vast Interruptible row: bid above the
+  floor); a timed scorer stays on-demand.
+- **gpuhunt was compared and is not used.** dstack's price catalog (0.1.38,
+  2026-12-08) adds a whole disk to vast's price and serves Nebius from an
+  offline catalog that lagged the live spot price on 2026-12-06. `prices`
+  reads vast's search and Nebius's spot API directly, both without a key.
+- Nebius's spot API answers Python's default User-Agent with 403; `prices`
+  sends its own.
+- Offer ids churn within minutes: search again right before
+  `create instance`.
 
 ## fal.ai model runs: `fal-api`, live money
 
@@ -1355,7 +1516,7 @@ The secrets runbook keeps credentials out of ambient state on purpose. A
   for 20 runs each). `cf` has no command for Workers routes or custom domains.
 - **Writes, and any token mint or delete, wait for the operator.** Minting or
   deleting a token is a credential change and a write changes production, so
-  ask first (`CLAUDE.md`, Autonomy). With a go, mint one narrow token,
+  ask first (`CLAUDE.md`, "How to work"). With a go, mint one narrow token,
   use it, and delete it, as the runbook's "Reachable privilege, demonstrated"
   section shows.
 - **Traps:**
@@ -1376,13 +1537,22 @@ The secrets runbook keeps credentials out of ambient state on purpose. A
   - The dashboard name "StartupBros Terraform" belongs to the Workers deploy
     token `CLOUDFLARE_API_TOKEN`, not to `CLOUDFLARE_TERRAFORM_TOKEN`.
 
+## Verified Gemini 4 Ultra packets (`deep-think`)
+
+`deep-think` (`bin/deep-think`, `bin/deep_think.py`, `bin/deep_think_cdp.mjs`) drives the signed-in Gemini 4 Ultra web UI directly via native Chrome DevTools Protocol (CDP, Node >= 22, zero npm dependencies) for source-linked research and counter-analysis packets without silent downgrade or API fallback:
+
+- `deep-think check [--remote-chrome 127.0.0.1:9223] --json` verifies Node >= 22 (native `WebSocket` + `fetch`), `bin/deep_think_cdp.mjs`, and loopback Chrome CDP reachability (`/json/version`).
+- `deep-think run --prompt "..." [--source FILE]... [--model carbon|neon|hydrogen] [--thinking high|medium|low] [--account-index N] [--no-temporary] [--title "..."] [--project NAME] [--out-dir DIR] [--remote-chrome 127.0.0.1:9223] [--timeout 900] [--json]` hashes every UTF-8 `--source` file (SHA-256 + git commit/dirty state), inlines sources directly into the text prompt, acquires an exclusive per-endpoint `flock`, opens and always closes its own dedicated Chrome tab (`Target.createTarget` / `Target.closeTarget`), auto-discovers the signed-in Ultra `/u/N/app` session, enables Temporary Chat by default (`--no-temporary` to persist), and selects plus independently re-verifies both model and thinking level (`aria-label` + `aria-checked="true"`) before submitting.
+- Sign-in redirects, non-Ultra tiers, missing UI controls, or unreachable CDP exit `4` (`state: "blocked"`); model/thinking downgrades or unverified DOM responses exit `6` (`state: "failed"`); lock contention exits `5` (`busy`).
+- Completed runs write `packet.md`, `answer.md`, `cdp.log`, and `receipt.json` (with `billing_surface: "google_ai_ultra_web"`, `verified_mode_dom: true`, and `release_status: "private_capture"`, strictly separate from any public release ledger) under `.claude/deliverables/deep-think/<run-id>/`.
+
 ## Install mechanics
 
 Every deployed copy is a **symlink**, so edits to the versioned source take
 effect immediately — no re-install step. `./setup` links each wrapper that
 `lib/manifest.sh`'s `DATA_CLIS` names (`bin/gsc`, `bin/dfs`,
 `bin/exa-cli`, `bin/firecrawl-cli`, `bin/ga4`,
-`bin/discord-cli`, `bin/resend-cli`, `bin/stripe-api`, `bin/posthog-api`, `bin/supabase-api`, `bin/fal-api`, `bin/vastai`, `bin/vast-ssh`) into `~/.local/bin/` as a direct symlink into the checkout.
+`bin/discord-cli`, `bin/resend-cli`, `bin/stripe-api`, `bin/posthog-api`, `bin/supabase-api`, `bin/fal-api`, `bin/vastai`, `bin/vast-ssh`, `bin/compute-pool`, `bin/deep-think`) into `~/.local/bin/` as a direct symlink into the checkout.
 A path there that already holds something else (a `vastai` of your own, a link
 into another copy) is left alone and named in setup's `commands` row, and that
 wrapper still runs as `~/.claude/bin/<name>`; `./setup --check` names any not yet

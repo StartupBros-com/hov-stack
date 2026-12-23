@@ -18,7 +18,7 @@
 # instead of reading as no-exposure.
 #
 # Hermetic: fixture homes + throwaway git checkouts under /tmp mktemp scratch,
-# PATH-stubbed systemctl/cass, no network, no live ~/.claude state.
+# PATH-stubbed systemctl/hov-search, no network, no live ~/.claude state.
 set -uo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -55,11 +55,11 @@ case " $* " in
 esac
 exit 0
 STUB
-cat >"$STUBBIN/cass" <<'STUB'
+cat >"$STUBBIN/hov-search" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' '{"healthy":true,"health_level":"healthy","index":{"partial":false}}'
+exit 0
 STUB
-chmod +x "$STUBBIN/systemctl" "$STUBBIN/cass"
+chmod +x "$STUBBIN/systemctl" "$STUBBIN/hov-search"
 
 # A quiet fixture for section 27 so no run touches the operator's real
 # watchlist (same convention as harness-doctor-vacuity).

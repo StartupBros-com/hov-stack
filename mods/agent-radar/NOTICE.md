@@ -69,7 +69,7 @@ and `agents` updates, against each value as it is then.
 
 Upstream sees only the subagents the engine spawns. Much of the work a session
 starts runs as plain processes instead: `codex exec` and `codex review`, a
-`/codex:rescue` job, CE's cross-model peer, a Pro review or gate loop, a
+`/codex:rescue` job, CE's cross-model peer, a
 headless `claude -p`. `hooks/delegates.ts` and `look()` in `hooks/register.tsx`
 give each of those a row in the band and the pane, and a toast when its process
 ends.
@@ -104,11 +104,11 @@ ends.
   again under its own id. It starts over again at the first look that sees the
   new id, as a look in flight at the resume, or one made before the new id
   lands, takes the old conversation's work back.
-- **What a row shows.** A label from the program and a PR number where the
-  command gives one (`Pro review #1660`, `Codex exec`), the elapsed time, and
+- **What a row shows.** A label from the program (`CE cross-model review`,
+  `Codex exec`), the elapsed time, and
   the last part of the directory it runs in. Never any of its command text: a
-  prompt or a path in an argument stays out of the band. One row per chain: a
-  Pro review's own Codex run is not listed again under it.
+  prompt or a path in an argument stays out of the band. One row per chain:
+  a Codex run CE's peer starts is not listed again under it.
 - **When it looks.** Every 5 s while something draws the session
   (`$.session.surfaces()` non-empty; a read that fails counts as drawn), and
   whenever `/radar` opens the pane. One look runs at a time: a `/radar` during

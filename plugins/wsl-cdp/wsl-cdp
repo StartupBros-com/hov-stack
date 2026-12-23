@@ -24,9 +24,10 @@
 #     profile; the dedicated profile is both mandatory and the security
 #     boundary (never point agents at your primary profile).
 #
-# Usage: wsl-cdp <up|down|status|doctor|url|tabs|open URL|close ID|
-#                 eval JS [TAB]|text [TAB]|screenshot [FILE] [TAB]|
-#                 print-launch|setup-windows|mcp-add>
+# Usage: wsl-cdp <up|down|status|doctor|url|tabs|open URL|read URL|close ID...|
+#                 hold ID...|release ID... [--after S]|gc|eval JS [TAB]|text [TAB]|
+#                 screenshot [FILE] [TAB]|click SEL TAB|type [--replace] SEL TEXT TAB|
+#                 key KEY TAB|print-launch|setup-windows|mcp-add|version>
 # Env:   WSL_CDP_PORT=9223  WSL_CDP_PROXY_PORT=9224
 #        WSL_CDP_WINUSER=<Windows username>  WSL_CDP_BROWSER=/mnt/c/.../browser.exe
 #        WSL_CDP_USERS_ROOT=/mnt/c/Users  (override the Windows users root; testing)
@@ -788,6 +789,7 @@ cmd_mcp_add() {
           }})}' >"$tmp" && mv "$tmp" "$f"; then
     echo "wrote chrome-devtools server to $f (bridge URL http://127.0.0.1:$PORT)"
     echo "next: restart your agent session in this repo and approve the server when prompted"
+    echo "note: chrome-devtools-mcp numbers pages afresh each time its server starts, so after a resumed session an old pageId can name a different tab with no error; open a new page instead of reusing one"
   else
     rm -f "$tmp"
     echo "wsl-cdp: FAILED to update $f — is it valid JSON? (left unchanged)" >&2
@@ -796,9 +798,79 @@ cmd_mcp_add() {
 }
 
 need_chain() { e2e >/dev/null || { echo "bridge not up (wsl-cdp up; doctor for detail)" >&2; exit 1; }; }
+# Native fast path (#1264): load the shared POSIX dispatch runtime published
+# alongside compiled binaries (`native-dispatch.sh`, zero copy-pasted protocol
+# logic). When a fresh compiled `wsl-cdp-drive` binary matches `$HERE` (`[ -ef ]`
+# and `! -nt`), skip both `node --version` and `node "$DRIVE"` completely.
+# Set HOV_NATIVE_HOOKS=0 to force the Node.js path immediately.
+_WSL_DRIVE_NATIVE_EXE=""
+_WSL_DRIVE_RESOLVED=0
+_WSL_NODE_BIN=""
+resolve_drive_runtime() {
+  [ "$_WSL_DRIVE_RESOLVED" = 1 ] && return 0
+  _WSL_DRIVE_RESOLVED=1
+  local _bin_dir _disp="" _ov="${WSL_CDP_NATIVE_BIN:-}"
+  _HOV_NATIVE_EXE=""
+  _HOV_NODE_BIN=""
+  _bin_dir="${HOV_NATIVE_BIN_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.hov-stack/bin}"
+  if [ -n "$_ov" ] && [ -r "${_ov%/*}/native-dispatch.sh" ]; then
+    _disp="${_ov%/*}/native-dispatch.sh"
+  elif [ -r "$_bin_dir/native-dispatch.sh" ]; then
+    _disp="$_bin_dir/native-dispatch.sh"
+  elif [ -r "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/lib/native-dispatch.sh" ]; then
+    _disp="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/lib/native-dispatch.sh"
+  elif [ -r "$HERE/../../hooks/lib/native-dispatch.sh" ]; then
+    _disp="$HERE/../../hooks/lib/native-dispatch.sh"
+  fi
+  if [ -n "$_disp" ]; then
+    # shellcheck disable=SC1090
+    . "$_disp"
+    if hov_native_resolve wsl-cdp-drive "$HERE" "$_ov"; then
+      _WSL_DRIVE_NATIVE_EXE="$_HOV_NATIVE_EXE"
+      return 0
+    fi
+    if hov_find_node; then
+      _WSL_NODE_BIN="$_HOV_NODE_BIN"
+    fi
+  fi
+}
+have_node() {
+  local nb="${_WSL_NODE_BIN:-node}" nv
+  nv="$("$nb" --version 2>/dev/null | tr -dc '0-9.' | cut -d. -f1)"
+  [ "${nv:-0}" -ge 22 ] 2>/dev/null
+}
 need_node() {
-  local nv; nv="$(node --version 2>/dev/null | tr -dc '0-9.' | cut -d. -f1)"
-  [ "${nv:-0}" -ge 22 ] 2>/dev/null || { echo "wsl-cdp: node >=22 required for eval/text/screenshot (found: $(node --version 2>/dev/null || echo none))" >&2; exit 1; }
+  have_node || { echo "wsl-cdp: node >=22 required for eval/text/screenshot/read/gc (found: $("${_WSL_NODE_BIN:-node}" --version 2>/dev/null || echo none))" >&2; exit 1; }
+}
+have_drive() {
+  resolve_drive_runtime
+  [ -n "$_WSL_DRIVE_NATIVE_EXE" ] && return 0
+  have_node
+}
+need_drive() {
+  resolve_drive_runtime
+  [ -n "$_WSL_DRIVE_NATIVE_EXE" ] && return 0
+  need_node
+}
+run_drive() {
+  resolve_drive_runtime
+  if [ -n "$_WSL_DRIVE_NATIVE_EXE" ]; then
+    WSL_CDP_PORT="$PORT" "$_WSL_DRIVE_NATIVE_EXE" "$@"
+  else
+    WSL_CDP_PORT="$PORT" "${_WSL_NODE_BIN:-node}" "$DRIVE" "$@"
+  fi
+}
+valid_tab_id() {
+  case "$1" in ''|*[!0-9A-Fa-f-]*) echo "wsl-cdp: invalid tab id '$1' (expected a CDP hex id from wsl-cdp tabs)" >&2; exit 2 ;; esac
+}
+# The plain way to open a tab: one HTTP call, no record. This is what `open`
+# does on a machine without node, and what it falls back to when the node side
+# prints nothing, so a broken record store can never cost a caller its tab.
+open_plain() { # url
+  local u body
+  u="$(jq -rn --arg u "$1" '$u|@uri')"
+  body="$(curl -sf -m 10 -X PUT "http://127.0.0.1:$PORT/json/new?$u")" || cdp_fail "/json/new" $?
+  printf '%s' "$body" | jq -r '[.id, .url] | @tsv'
 }
 cdp_fail() { # endpoint curl_rc — need_chain already proved /json/version, so a
              # per-endpoint failure is specific, not "bridge down".
@@ -810,11 +882,40 @@ print_usage() {
   cat <<'EOF'
 usage: wsl-cdp <command>
   up | down | status [--json] | doctor [--json] | url    bridge lifecycle + health
-  tabs [--json] | open URL | close ID                     tab management (HTTP CDP)
+  read URL [--shot FILE]                     print a page's text from a tab of its
+                                             own, then close it (leaves nothing open)
+  open [--new] URL                           a tab to keep working in: reloads this
+                                             session's own tab on URL if it only ever
+                                             read it, else opens one (--new: always)
+  close ID...                                close tabs
+  tabs [--json] [--mine] [--long]            list tabs (--mine: this session's;
+                                             --long: owner, state, age, last use)
+  hold ID...                                 never close these tabs automatically
+  release ID... [--after SECONDS]            what these hold is saved: close each
+                                             once unused that long (default 3h),
+                                             even a held one, or sooner once its
+                                             session has 2 newer released tabs; a
+                                             later eval, upload, click, type, key
+                                             or hold cancels this
+  gc [--dry-run]                             close recorded tabs that are safe to
+                                             close now (also runs by itself)
   eval JS [TAB] | text [TAB]                              page access (needs node >=22)
   screenshot [FILE] [TAB]
   upload FILE SELECTOR [TAB]                 set FILE on a file-input (drives
-                                             upload UIs that have no API)
+                                             upload UIs that have no API).
+                                             With no TAB, these four use your
+                                             session's newest tab (none open:
+                                             an error); a shell with no session
+                                             must name the TAB
+  click SELECTOR TAB                         real input the page cannot tell from
+  type [--replace] SELECTOR TEXT TAB         a person's (isTrusted events): click
+  key KEY TAB                                the element; type TEXT after what the
+                                             field holds (--replace: instead of
+                                             it); press Enter, Tab, Escape, ...
+                                             (Shift+Tab, Control+Enter). TAB is
+                                             required. Prefer these over eval
+                                             wherever a page checks for a real
+                                             click or keystroke
   browsers [--json]                          installed browsers in autodetect rank
                                              order + recommended/running/recorded
   harden                                     scrub saved passwords + disable the
@@ -825,12 +926,35 @@ usage: wsl-cdp <command>
                                              outages — launch by hand, up adopts)
   setup-windows                              one-time elevated Windows half (UAC)
   mcp-add                                    per-repo chrome-devtools-mcp entry
+  version                                    installed version
+
+Tabs: the CLI records which session opened each tab. A tab with no record is
+never closed or reloaded for you. A recorded one is closed once that is safe:
+only read and unused for 30 minutes; the session has since opened the same
+address again and left this one unused for 30 minutes; its session gone for 6
+hours; on a sign-in page and unused for 10 minutes; or unused for a day. A
+tab you drove (eval, upload, click, type, key) is never reloaded. Held pages
+(ChatGPT temporary chats, WSL_CDP_TAB_HOLD patterns, `hold`) are never closed
+automatically until someone releases them (`release`, once what they hold is
+saved); a session keeps its 2 newest released tabs, and older ones close. With
+WSL_CDP_TAB_SAVE_IDLE set, a held tab unused that long has its text saved
+first, then closes. A pattern never holds a tab while it shows a sign-in page.
+A tab showing in a window and the last tab are never closed automatically. A
+tab the browser discards comes back under a new id; its record follows it.
+Each automatic close is logged in ~/.local/state/wsl-cdp/tabs.log.
 
 Machine output: status/doctor/tabs/browsers accept --json. tabs/open emit TSV
 rows: <id>\t<url>; browsers emits <rank>\t<name>\t<path>\t<flags>.
 Exit codes: 0 ok · 1 chain/forwarder down · 2 usage/invalid argument · 3 end-to-end fail.
 Env: WSL_CDP_PORT WSL_CDP_PROXY_PORT WSL_CDP_WINUSER WSL_CDP_BROWSER WSL_CDP_USERS_ROOT
      WSL_CDP_WIN_EXEC_TIMEOUT (8s; per-call ceiling on Windows-exe interop calls)
+     WSL_CDP_OWNER (name the session a script's tabs belong to; default: the
+     agent session) WSL_CDP_TAB_HOLD (more held-page patterns, * wildcard)
+     WSL_CDP_TAB_SIGNIN (more sign-in page patterns) WSL_CDP_TAB_KEEP_RELEASED (2)
+     WSL_CDP_TAB_REUSE=0 WSL_CDP_TAB_SWEEP=0 (turn reuse / automatic closing off)
+     WSL_CDP_TAB_SAVE_IDLE (0 = off; seconds before an unused held tab is saved
+     and closed)
+     WSL_CDP_READ_TIMEOUT (30s) WSL_CDP_READ_SETTLE (8s)
 EOF
 }
 
@@ -841,15 +965,24 @@ no_args() { [ $# -eq 0 ] || { echo "wsl-cdp: '$cmd' takes no arguments (got: $*)
 # probing capability with `wsl-cdp --help; echo $?` must read 0, not 2.
 case "$cmd" in -h|--help|help) print_usage; exit 0 ;; esac
 
-# status/doctor/tabs accept --json and nothing else. Rejecting any other flag or
-# positional (rather than silently ignoring it) is the point: a wrong guess like
-# `tabs --xml` must be a loud error, never a success exit with the default output.
-JSON=0
+# status/doctor/browsers accept --json and nothing else; tabs also takes --mine
+# and --long. Rejecting any other flag or positional (rather than silently
+# ignoring it) is the point: a wrong guess like `tabs --xml` must be a loud
+# error, never a success exit with the default output.
+JSON=0 MINE=0 LONG=0
 case "$cmd" in
-  status|doctor|tabs|browsers)
+  status|doctor|browsers)
     for arg in "$@"; do case "$arg" in
       --json) JSON=1 ;;
       -*) echo "wsl-cdp: unknown option '$arg' for '$cmd' (supported: --json)" >&2; exit 2 ;;
+      *) echo "wsl-cdp: '$cmd' takes no positional arguments (got '$arg')" >&2; exit 2 ;;
+    esac; done ;;
+  tabs)
+    for arg in "$@"; do case "$arg" in
+      --json) JSON=1 ;;
+      --mine) MINE=1 ;;
+      --long) LONG=1 ;;
+      -*) echo "wsl-cdp: unknown option '$arg' for '$cmd' (supported: --json --mine --long)" >&2; exit 2 ;;
       *) echo "wsl-cdp: '$cmd' takes no positional arguments (got '$arg')" >&2; exit 2 ;;
     esac; done ;;
 esac
@@ -903,7 +1036,15 @@ case "$cmd" in
   upload)        [ $# -ge 2 ] || { echo "usage: wsl-cdp upload FILE SELECTOR [TAB_ID]" >&2; exit 2; }
                  upf="$1"; upsel="$2"; uptab="${3:-}"
                  [ -f "$upf" ] || { echo "wsl-cdp: no such file: $upf" >&2; exit 2; }
-                 need_node; need_chain
+                 need_drive; need_chain
+                 # With no tab id, only a caller with a session identity has a
+                 # tab to default to (defaultTab in the driver; the owner test
+                 # is identity()'s in wsl-cdp-tabs.mjs). Refuse the rest here,
+                 # before the file is staged on the Windows side.
+                 if [ -z "$uptab" ] && ! [[ "${WSL_CDP_OWNER:-${CLAUDE_CODE_SESSION_ID:-}}" =~ ^[A-Za-z0-9._-]{1,80}$ ]]; then
+                   echo "wsl-cdp: upload: no tab id given, and this caller has no session identity to find a tab of its own by; name the tab id wsl-cdp open printed (list tabs: wsl-cdp tabs), or set WSL_CDP_OWNER to a name only this caller uses" >&2
+                   exit 2
+                 fi
                  # The browser opens the file, so it needs a WINDOWS-readable
                  # path. /mnt/<drive> paths translate via wslpath with NO
                  # resolve_win (no interop, no username detection — the fast
@@ -918,31 +1059,143 @@ case "$cmd" in
                       upwin="$WIN_DOT\\uploads\\$(basename "$upf")"
                       echo "staged: $upf -> $upwin (cleared at next launch or 'wsl-cdp harden')" ;;
                  esac
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" upload "$upwin" "$upsel" "$uptab" ;;
-  tabs)          need_chain
+                 run_drive upload "$upwin" "$upsel" "$uptab" ;;
+  tabs)          if [ "$MINE" = 1 ] || [ "$LONG" = 1 ]; then
+                   # Owner, state and last use come from the tab records, which
+                   # only the node side reads.
+                   need_drive; need_chain
+                   targs=()
+                   [ "$JSON" = 1 ] && targs+=(--json)
+                   [ "$MINE" = 1 ] && targs+=(--mine)
+                   [ "$LONG" = 1 ] && targs+=(--long)
+                   run_drive tabs "${targs[@]}"
+                   exit $?
+                 fi
+                 need_chain
                  body="$(curl -sf -m 5 "http://127.0.0.1:$PORT/json/list")" || cdp_fail "/json/list" $?
                  if [ "$JSON" = 1 ]; then
                    printf '%s' "$body" | jq '[.[] | select(.type=="page") | {id, url}]'
                  else
                    printf '%s' "$body" | jq -r '.[] | select(.type=="page") | [.id, .url] | @tsv'
                  fi ;;
-  open)          [ $# -ge 1 ] || { echo "usage: wsl-cdp open URL" >&2; exit 2; }
-                 url="$1"; need_chain
-                 u="$(jq -rn --arg u "$url" '$u|@uri')"
-                 body="$(curl -sf -m 10 -X PUT "http://127.0.0.1:$PORT/json/new?$u")" || cdp_fail "/json/new" $?
-                 printf '%s' "$body" | jq -r '[.id, .url] | @tsv' ;;
-  close)         [ $# -ge 1 ] || { echo "usage: wsl-cdp close TAB_ID" >&2; exit 2; }
-                 id="$1"
-                 case "$id" in *[!0-9A-Fa-f-]*) echo "wsl-cdp: invalid tab id '$id' (expected a CDP hex id from wsl-cdp tabs)" >&2; exit 2 ;; esac
+  open)          # The first word that is not --new is the address. Words
+                 # after it are ignored, as they always were, and an empty
+                 # address opens a blank tab, as it always did.
+                 fresh=0 url="" have_url=0
+                 for arg in "$@"; do
+                   if [ "$arg" = "--new" ]; then fresh=1
+                   elif [ "$have_url" = 0 ]; then
+                     case "$arg" in -*) echo "wsl-cdp: unknown option '$arg' for 'open' (supported: --new)" >&2; exit 2 ;; esac
+                     url="$arg" have_url=1
+                   fi
+                 done
+                 [ "$have_url" = 1 ] || { echo "usage: wsl-cdp open [--new] URL" >&2; exit 2; }
                  need_chain
-                 curl -sf -m 5 "http://127.0.0.1:$PORT/json/close/$id" || cdp_fail "/json/close/$id" $? ;;
+                 out="" rc=0
+                 if [ -n "$url" ] && have_drive; then
+                   oargs=("$url"); [ "$fresh" = 1 ] && oargs+=(--new)
+                   # stdout stays one "<id>\t<url>" line, for a reused tab as for
+                   # a new one; whatever else the node side has to say goes to
+                   # stderr. A line it printed is the answer even if it then
+                   # failed: opening again would make a second tab.
+                   out="$(run_drive open "${oargs[@]}")" || rc=$?
+                 fi
+                 # Exit 3 is the node side saying it asked the browser for a tab
+                 # and got none (it has printed why). A browser that is only
+                 # slow may still make that tab, so it is not asked a second time.
+                 if [ -n "$out" ]; then printf '%s\n' "$out"
+                 elif [ "$rc" = 3 ]; then exit 1
+                 else open_plain "$url"; fi ;;
+  read)          shot="" url=""
+                 while [ $# -gt 0 ]; do case "$1" in
+                   --shot) [ $# -ge 2 ] || { echo "usage: wsl-cdp read URL [--shot FILE]" >&2; exit 2; }
+                           shot="$2"; shift 2 ;;
+                   -*) echo "wsl-cdp: unknown option '$1' for 'read' (supported: --shot FILE)" >&2; exit 2 ;;
+                   *) [ -z "$url" ] || { echo "wsl-cdp: 'read' takes one URL (got '$url' and '$1')" >&2; exit 2; }
+                      url="$1"; shift ;;
+                 esac; done
+                 [ -n "$url" ] || { echo "usage: wsl-cdp read URL [--shot FILE]" >&2; exit 2; }
+                 need_drive; need_chain
+                 rargs=("$url"); [ -n "$shot" ] && rargs+=("$shot")
+                 run_drive read "${rargs[@]}" ;;
+  close)         [ $# -ge 1 ] || { echo "usage: wsl-cdp close TAB_ID..." >&2; exit 2; }
+                 # The first id must be a real one, as it always had to be. A
+                 # later word that is not an id never stops the ids around it
+                 # from closing: an empty one (an unset variable) is skipped,
+                 # and any other is reported once the rest are closed.
+                 valid_tab_id "$1"
+                 ids=() bad=""
+                 for id in "$@"; do
+                   case "$id" in
+                     '') ;;
+                     *[!0-9A-Fa-f-]*) bad="$bad '$id'" ;;
+                     *) ids+=("$id") ;;
+                   esac
+                 done
+                 need_chain
+                 # A closed tab's record is left for the next sweep, which drops
+                 # the record of any tab that is no longer there.
+                 failed=""
+                 for id in "${ids[@]}"; do
+                   if curl -sf -m 5 "http://127.0.0.1:$PORT/json/close/$id"; then
+                     [ "${#ids[@]}" -gt 1 ] && echo
+                   else
+                     failed="$failed $id"
+                   fi
+                 done
+                 [ -z "$failed" ] || cdp_fail "/json/close for$failed" 22
+                 [ -z "$bad" ] || { echo "wsl-cdp: not tab ids, skipped:$bad (expected CDP hex ids from wsl-cdp tabs)" >&2; exit 2; } ;;
+  hold)          [ $# -ge 1 ] || { echo "usage: wsl-cdp hold TAB_ID..." >&2; exit 2; }
+                 for id in "$@"; do valid_tab_id "$id"; done
+                 need_drive
+                 run_drive hold "$@" ;;
+  release)       rargs=() nids=0
+                 while [ $# -gt 0 ]; do case "$1" in
+                   --after) [ $# -ge 2 ] || { echo "wsl-cdp: release --after takes a number of seconds" >&2; exit 2; }
+                            case "$2" in ''|*[!0-9]*|??????????*) echo "wsl-cdp: release --after takes a number of seconds (got '$2')" >&2; exit 2 ;; esac
+                            rargs+=("--after=$2"); shift 2 ;;
+                   --after=*) case "${1#--after=}" in ''|*[!0-9]*|??????????*) echo "wsl-cdp: release --after takes a number of seconds (got '${1#--after=}')" >&2; exit 2 ;; esac
+                              rargs+=("$1"); shift ;;
+                   -*) echo "wsl-cdp: unknown option '$1' for 'release' (supported: --after SECONDS)" >&2; exit 2 ;;
+                   *) valid_tab_id "$1"; rargs+=("$1"); nids=$((nids + 1)); shift ;;
+                 esac; done
+                 [ "$nids" -ge 1 ] || { echo "usage: wsl-cdp release TAB_ID... [--after SECONDS]" >&2; exit 2; }
+                 need_drive
+                 run_drive release "${rargs[@]}" ;;
+  gc)            gargs=(--print)
+                 for arg in "$@"; do case "$arg" in
+                   --dry-run) gargs+=(--dry-run) ;;
+                   -*) echo "wsl-cdp: unknown option '$arg' for 'gc' (supported: --dry-run)" >&2; exit 2 ;;
+                   *) echo "wsl-cdp: 'gc' takes no positional arguments (got '$arg')" >&2; exit 2 ;;
+                 esac; done
+                 need_drive; need_chain
+                 run_drive sweep "${gargs[@]}" ;;
+  version)       no_args "$@"; cat "$HERE/VERSION" 2>/dev/null || echo unknown ;;
   eval)          [ $# -ge 1 ] || { echo "usage: wsl-cdp eval JS [TAB_ID]" >&2; exit 2; }
-                 js="$1"; need_node; need_chain
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" eval "$js" "${2:-}" ;;
-  text)          need_node; need_chain
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" text "${1:-}" ;;
-  screenshot)    need_node; need_chain
-                 WSL_CDP_PORT="$PORT" node "$DRIVE" screenshot "${1:-/tmp/wsl-cdp-$$.png}" "${2:-}" ;;
+                 js="$1"; need_drive; need_chain
+                 run_drive eval "$js" "${2:-}" ;;
+  text)          need_drive; need_chain
+                 run_drive text "${1:-}" ;;
+  # Real (trusted) input. The tab id is required: with none, a page verb picks
+  # your session's newest tab for you, and a click or keystroke sent to a tab
+  # you did not mean cannot be taken back. An extra word is an error, never a different tab:
+  # unquoted TEXT would otherwise shift its last word into the tab id.
+  click)         [ $# -eq 2 ] || { echo "usage: wsl-cdp click SELECTOR TAB_ID (the tab id is required; list yours with wsl-cdp tabs --mine)" >&2; exit 2; }
+                 valid_tab_id "$2"
+                 need_drive; need_chain
+                 run_drive click "$1" "$2" ;;
+  type)          tmode=append
+                 [ "${1:-}" = "--replace" ] && { tmode=replace; shift; }
+                 [ $# -eq 3 ] || { echo "usage: wsl-cdp type [--replace] SELECTOR TEXT TAB_ID (quote TEXT; the tab id is required; list yours with wsl-cdp tabs --mine)" >&2; exit 2; }
+                 valid_tab_id "$3"
+                 need_drive; need_chain
+                 run_drive type "$tmode" "$1" "$2" "$3" ;;
+  key)           [ $# -eq 2 ] || { echo "usage: wsl-cdp key KEY TAB_ID (Enter, Tab, Escape, ..., optionally Shift+/Control+/Alt+/Meta+; the tab id is required)" >&2; exit 2; }
+                 valid_tab_id "$2"
+                 need_drive; need_chain
+                 run_drive key "$1" "$2" ;;
+  screenshot)    need_drive; need_chain
+                 run_drive screenshot "${1:-/tmp/wsl-cdp-$$.png}" "${2:-}" ;;
   setup-windows) cmd_setup_windows "$@" ;;
   mcp-add)       cmd_mcp_add "$@" ;;
   *)             print_usage >&2; exit 2 ;;

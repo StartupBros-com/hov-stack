@@ -119,8 +119,10 @@ function ceilingFailures(storeFile, session, agent, target, getLines = () => nul
     const st = fs.fstatSync(fd);
     if (!st.isFile()) return { count: 0, minLimit: DEFAULT_PAGE, fit: Infinity, denials: 0 };
     const len = Math.min(st.size, SCAN_BYTES);
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, st.size - len);
+    if (len === 0) return { count: 0, minLimit: DEFAULT_PAGE, fit: Infinity, denials: 0 };
+    const buf = Buffer.allocUnsafe(len);
+    const got = fs.readSync(fd, buf, 0, len, st.size - len);
+    const view = got === len ? buf : buf.subarray(0, got);
     let count = 0;
     // The smallest window that actually failed; a failure larger than the
     // default page is reported as what it was (seen live: a 2505-line
@@ -128,14 +130,14 @@ function ceilingFailures(storeFile, session, agent, target, getLines = () => nul
     let minLimit = Infinity;
     let fit = Infinity;
     let denials = 0;
-    for (const line of buf.toString('utf8').split('\n')) {
-      if (!line || !line.includes(session)) continue;
+    const processLine = (line) => {
+      if (!line) return;
       try {
         const r = JSON.parse(line);
         if (r.session === session && String(r.agent || '') === agent
             && r.sig === DENY_SIG && r.cmd === target) {
           denials += 1;
-          continue;
+          return;
         }
         if (r.session === session && String(r.agent || '') === agent
             && r.target === target && CEILING_SIG.test(String(r.sig || ''))) {
@@ -150,7 +152,7 @@ function ceilingFailures(storeFile, session, agent, target, getLines = () => nul
           if (lines !== null) {
             const po = Number(r.page && r.page.offset);
             const from = Number.isFinite(po) && po > 0 ? Math.floor(po) : 1;
-            if (from > lines) continue;
+            if (from > lines) return;
             w = Math.max(1, Math.min(w, lines - from + 1));
           }
           count += 1;
@@ -167,6 +169,24 @@ function ceilingFailures(storeFile, session, agent, target, getLines = () => nul
           }
         }
       } catch { /* skip unparsable or partial line */ }
+    };
+    const sessionBuf = session ? Buffer.from(session, 'utf8') : null;
+    if (sessionBuf && sessionBuf.length > 0) {
+      // Native byte scan skips UTF-8 decoding and splitting of the 2 MiB tail
+      // when this session has no records in the window (the common Read path).
+      let hit = view.indexOf(sessionBuf);
+      while (hit >= 0) {
+        const lineStart = hit > 0 ? view.lastIndexOf(10, hit - 1) + 1 : 0;
+        const nextNl = view.indexOf(10, hit);
+        const lineEnd = nextNl < 0 ? got : nextNl;
+        processLine(view.subarray(lineStart, lineEnd).toString('utf8'));
+        const nextFrom = lineEnd + 1;
+        hit = nextFrom < got ? view.indexOf(sessionBuf, nextFrom) : -1;
+      }
+    } else {
+      for (const line of view.toString('utf8').split('\n')) {
+        processLine(line);
+      }
     }
     if (!Number.isFinite(minLimit)) minLimit = DEFAULT_PAGE;
     return { count, minLimit, fit, denials };

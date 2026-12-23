@@ -99,17 +99,16 @@ TAIL_BYTES = 256 * 1024
 
 # Tools whose PreToolUse dispatch is witnessed by a beat from a node guard that always
 # starts: the first-party guards that load hooks/lib/pretooluse-decision (settings.json:
-# Bash -> grep-cost/heavy-job/whatsapp/git/shape (runner, peer-loop and pgrep-self-match are
-# gated, see
+# Bash -> hov-hooks.js bash-all, which runs git/heavy-job/whatsapp and the rest in one process
+# (peer-loop is gated, see
 # below), EnterWorktree -> canonical-worktree-route-guard). Launcher gates (hooks/bin/node-hook, #369) skip a node
 # start: loop-guard (matcher `*`) unless CLAUDE_LOOP_GUARD=1, settings-guard (matcher
 # Edit|Write|MultiEdit) unless stdin can name a settings file (about 98.5% of Edit/Write calls
 # skip), runner-guard (unless stdin holds `kill` or `systemctl`; about 93% of Bash calls skip), and
 # peer-loop-guard on Bash and SendMessage (unless stdin holds `send` or `SendMessage`), and
 # pgrep-self-match-guard (unless stdin holds `pgrep`, `pkill` or `pidwait`). Bash
-# stays covered by the Bash guards that always start (grep-cost, heavy-job, whatsapp, git,
-# shape-rewrite, which loads heavy-job-admission and so pretooluse-decision);
-# tests/test_hook_seam_check.py fails if every one of them were gated. So a tool outside
+# stays covered by bash-all, which always starts and loads pretooluse-decision;
+# tests/test_hook_seam_check.py fails if every Bash registration were gated. So a tool outside
 # this set produces NO beat in a normal session, and comparing it
 # against beats would flag a healthy session whose last few minutes were Read/Grep/Edit calls.
 # Only these tools are therefore used as "truth". Derived from settings.json by
@@ -129,7 +128,7 @@ TAIL_BYTES = 256 * 1024
 # separate settings-guard from the Bash guards: all are user-scope registrations in the one
 # settings.json. Beats are keyed by cwd, not by matcher, so the Edit beat never proved the
 # Edit matcher specifically either.
-BEAT_COVERED_TOOLS = frozenset({"Bash", "EnterWorktree"})
+BEAT_COVERED_TOOLS = frozenset({"Bash", "EnterWorktree", "Monitor"})
 
 # Unknowns are informational; enumerating dozens of scratch cwds would bury the
 # stale lines that matter.

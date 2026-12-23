@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+_spec = importlib.util.spec_from_file_location(
+    "_hov_cli_parse", Path(__file__).resolve().parent / "hov_cli_parse.py")
+_cli_parse = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_cli_parse)
+bounded_int = _cli_parse.bounded_int
+pair = _cli_parse.pair
+_read = _cli_parse._read
 
 VERSION = "0.1.0"
 API_BASE = "https://api.stripe.com"
@@ -155,25 +164,6 @@ def scrub(text):
     return KEY_SCRUB.sub("[redacted-key]", text) if isinstance(text, str) else text
 
 
-def bounded_int(low, high):
-    def parse(value):
-        try:
-            number = int(value)
-        except ValueError:
-            raise argparse.ArgumentTypeError(f"must be an integer from {low} to {high}") from None
-        if not low <= number <= high:
-            raise argparse.ArgumentTypeError(f"must be an integer from {low} to {high}")
-        return number
-    return parse
-
-
-def pair(value):
-    key, sep, val = value.partition("=")
-    if not sep or not key:
-        raise argparse.ArgumentTypeError("must be key=value")
-    return key, val
-
-
 def method(value):
     upper = value.upper()
     if upper not in METHODS:
@@ -257,17 +247,6 @@ def account_key_name(account):
                        f"(shape: config/stripe-accounts.example.json) or point {ACCOUNTS_ENV} at one.", "usage")
     shown = repr(account) if ACCOUNT_PATTERN.fullmatch(account) else "that name"
     raise CliError(f"{shown} is not a configured account; {path} lists {', '.join(sorted(known))}.", "usage")
-
-
-def _read(path, maximum):
-    try:
-        with Path(path).open("rb") as handle:
-            data = handle.read(maximum + 1)
-        if len(data) > maximum:
-            return None
-        return data.decode("utf-8")
-    except (OSError, UnicodeError):
-        return None
 
 
 def source_metadata():
@@ -413,10 +392,41 @@ def _json_body(source):
     return value
 
 
+def account_choice():
+    """What ACCOUNT may be, for a usage error: the configured names, or where they go."""
+    try:
+        known = accounts()
+    except CliError:
+        known = {}
+    if not known:
+        return f"no accounts are configured yet (add them to {accounts_file()})"
+    return "ACCOUNT is one of " + ", ".join(sorted(known))
+
+
+def misordered_method(argv):
+    """A usage error for `stripe-api GET /v1/...`, the call with the account left out."""
+    first = argv[0] if argv else ""
+    if first.upper() not in METHODS:
+        return None
+    try:
+        known = sorted(accounts())
+    except CliError:
+        known = []
+    if first in known:
+        return None
+    path = argv[1].partition("?")[0] if len(argv) > 1 else ""
+    # Echo only a well-formed API path: any other argv could hold a value.
+    shown = path if PATH_PATTERN.fullmatch(path) else "/v1/..."
+    return CliError(f"stripe-api takes the account before the method: "
+                    f"stripe-api {known[0] if known else 'ACCOUNT'} {first.upper()} {shown} ...; "
+                    f"{account_choice()}.", "usage")
+
+
 def plan(args):
     """Validate the whole request before any credential read or network call."""
     if not (args.account and args.method and args.path):
-        raise CliError("Usage: stripe-api ACCOUNT METHOD PATH [-d key=value ...]; see --help.", "usage")
+        raise CliError(f"Usage: stripe-api ACCOUNT METHOD PATH [-d key=value ...]; {account_choice()}; "
+                       "see --help.", "usage")
     account_key_name(args.account)
     raw_path, _, raw_query = args.path.partition("?")
     if not PATH_PATTERN.fullmatch(raw_path) or "//" in raw_path or "/../" in raw_path + "/" or "/./" in raw_path + "/":
@@ -612,6 +622,9 @@ def run(args):
 def main(argv=None):
     parser = build_parser()
     try:
+        misordered = misordered_method(list(sys.argv[1:] if argv is None else argv))
+        if misordered:
+            raise misordered
         args = parser.parse_args(argv)
         if args.where:
             print(json.dumps(source_metadata(), sort_keys=True))

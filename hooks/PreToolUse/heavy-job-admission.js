@@ -4,10 +4,11 @@
 const path = require('node:path');
 const { deny, setDenyContext } = require('../lib/pretooluse-decision');
 const { writeHookOutput } = require('../lib/hook-output');
-const { executedPieces, NestingTooDeep, MAX_NESTING } = require('../lib/heredoc-scan');
+const { executedPieces, NestingTooDeep, MAX_NESTING, hasTokenSpan } = require('../lib/heredoc-scan');
 const { permissionRuleMayApply } = require('../lib/permission-rule-overlap');
 
-const HEADROOM_SCRIPT = path.resolve(__dirname, '..', '..', 'scripts', 'heavy-job-headroom.js');
+const HOOKS_ROOT = process.env.HOV_HOOKS_DIR || path.resolve(__dirname, '..');
+const HEADROOM_SCRIPT = path.resolve(HOOKS_ROOT, '..', 'scripts', 'heavy-job-headroom.js');
 const HEAVY_SCRIPTS = new Set(['build', 'typecheck', 'compile']);
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh', 'ksh']);
 const PREFIX_WORDS = new Set(['!', '{', 'do', 'then', 'else', 'elif', 'if', 'while', 'until']);
@@ -84,7 +85,11 @@ function parseCommandGroups(tokens, start = 0) {
   const groups = [];
   let job = [];
   let segments = [];
-  const newSegment = () => Object.assign([], { meta: [] });
+  const newSegment = () => {
+    const s = [];
+    s.meta = [];
+    return s;
+  };
   let segment = newSegment();
   const flushSegment = () => {
     if (segment.length) segments.push(segment);
@@ -343,9 +348,26 @@ function inspectSegment(
 // was part of the scanned text and goes straight to analyzeText, since a
 // second scan would read its kept `<<EOF` opener as unterminated and swallow
 // what follows.
-function analyzeCommand(command, depth = 0) {
+function mayTriggerHeavyJob(text) {
+  return hasTokenSpan(text, 'eval')
+    || hasTokenSpan(text, 'tsc')
+    || hasTokenSpan(text, 'velite')
+    || hasTokenSpan(text, 'next')
+    || hasTokenSpan(text, 'astro')
+    || hasTokenSpan(text, 'turbo')
+    || hasTokenSpan(text, 'pnpm')
+    || hasTokenSpan(text, 'bun')
+    || hasTokenSpan(text, 'npx')
+    || hasTokenSpan(text, 'npm')
+    || hasTokenSpan(text, 'yarn')
+    || (hasTokenSpan(text, 'sh') && (text.includes('(') || text.includes('{') || text.includes('`') || text.includes('[')));
+}
+
+function analyzeCommand(command, depth = 0, getInitialPieces = null) {
   const shape = { heavy: false, background: false, unsafeConcurrency: false, dynamicEval: false };
-  for (const piece of executedPieces(command)) {
+  const pieces = depth === 0 && getInitialPieces ? getInitialPieces() : executedPieces(command);
+  for (const piece of pieces) {
+    if (!mayTriggerHeavyJob(piece.text)) continue;
     const pieceShape = analyzeText(piece.text, depth);
     for (const key of Object.keys(shape)) shape[key] ||= pieceShape[key];
   }
@@ -392,16 +414,17 @@ function shellQuote(value) {
 // and a package-manager operand as a quoted argument passes -- both measured
 // live 2026-09-02 -- so the rewritten text now carries nothing the verifier
 // objects to while the file keeps every runtime check verbatim.
-const SUPERVISOR_SCRIPT = path.resolve(__dirname, '..', 'lib', 'heavy-job-admission-run.sh');
+const SUPERVISOR_SCRIPT = path.resolve(HOOKS_ROOT, 'lib', 'heavy-job-admission-run.sh');
+const NODE_BIN = process.env.HOV_NODE_BIN || (process.argv[0] === 'scriptc' ? 'node' : process.execPath);
 
 function admissionCommand(command) {
-  return `bash ${shellQuote(SUPERVISOR_SCRIPT)} ${shellQuote(process.execPath)} ${shellQuote(HEADROOM_SCRIPT)} ${shellQuote(command)}`;
+  return `bash ${shellQuote(SUPERVISOR_SCRIPT)} ${shellQuote(NODE_BIN)} ${shellQuote(HEADROOM_SCRIPT)} ${shellQuote(command)}`;
 }
 
-function run(rawInput) {
+function run(rawInput, ctx) {
   try {
-    const input = JSON.parse(rawInput);
-    if (input.tool_name !== 'Bash') return rawInput;
+    const input = ctx ? ctx.input : JSON.parse(rawInput);
+    if (!input || input.tool_name !== 'Bash') return rawInput;
     const command = input.tool_input?.command;
     if (typeof command !== 'string') return rawInput;
 
@@ -414,7 +437,7 @@ function run(rawInput) {
       command,
     });
 
-    const shape = analyzeCommand(command);
+    const shape = analyzeCommand(command, 0, ctx && ctx.getExecutedPieces ? ctx.getExecutedPieces : null);
     if (shape.dynamicEval) {
       return deny('Blocked: dynamic eval can hide a heavy build or typecheck from admission. Replace eval with a static command or invoke the command directly.');
     }

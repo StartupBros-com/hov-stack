@@ -109,18 +109,18 @@ const KEY_BLOCK = new RegExp(
   '(-----BEGIN [A-Z ]*PRIV' + 'ATE KEY-----)[\\s\\S]*?(-----END [A-Z ]*PRIV' + 'ATE KEY-----)', 'g');
 
 const REDACTIONS = [
-  [KEY_BLOCK, '$1<redacted>$2'],
-  [/\b(bearer\s+)[\w./+=-]{12,}/gi, '$1<redacted>'],
-  [/\b(authorization\s*[:=]\s*)\S+/gi, '$1<redacted>'],
-  [/\b(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}/g, '$1<redacted>'],
+  { re: KEY_BLOCK, rep: '$1<redacted>$2' },
+  { re: /\b(bearer\s+)[\w./+=-]{12,}/gi, rep: '$1<redacted>' },
+  { re: /\b(authorization\s*[:=]\s*)\S+/gi, rep: '$1<redacted>' },
+  { re: /\b(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}/g, rep: '$1<redacted>' },
   // Stripe uses an UNDERSCORE (sk_live_/sk_test_), so the hyphenated `sk-` rule
   // above never matched it. Measured gap: a live Stripe key passed through clean.
-  [/\b((?:sk|pk|rk)_(?:live|test)_)[\w]{8,}/g, '$1<redacted>'],
-  [/\b(AIza)[\w-]{20,}/g, '$1<redacted>'],                       // Google API key
-  [/\b(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b/g, '$1.<redacted>'], // bare JWT, no Bearer label
+  { re: /\b((?:sk|pk|rk)_(?:live|test)_)[\w]{8,}/g, rep: '$1<redacted>' },
+  { re: /\b(AIza)[\w-]{20,}/g, rep: '$1<redacted>' },                       // Google API key
+  { re: /\b(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b/g, rep: '$1.<redacted>' }, // bare JWT, no Bearer label
   // {1,64} rather than +: the leading run is a URI scheme, which is short, and
   // unbounded it is quadratic on long non-matching input (see MAX_INPUT_CHARS).
-  [/([\w+.-]{1,64}):\/\/([^\s:@/]+):([^\s@/]+)@/g, '$1://$2:<redacted>@'],
+  { re: /([\w+.-]{1,64}):\/\/([^\s:@/]+):([^\s@/]+)@/g, rep: '$1://$2:<redacted>@' },
   // No leading \b: the secret-bearing name is usually PREFIXED (PGPASSWORD,
   // MYSQL_PWD, GITHUB_TOKEN), and \b would anchor past the prefix and miss it.
   //
@@ -131,13 +131,13 @@ const REDACTIONS = [
   // (dotfiles#1069). Bounding cannot lose a match: every start position is
   // still attempted, so a longer name matches later in itself and only the
   // captured group is shorter. Truncation stays as the second line of defence.
-  [/([\w-]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key))(["']?\s*[:=]\s*["']?)[^\s"',;&)]{4,}/gi,
-    '$1$2<redacted>'],
+  { re: /([\w-]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key))(["']?\s*[:=]\s*["']?)[^\s"',;&)]{4,}/gi,
+    rep: '$1$2<redacted>' },
 ];
 
 function redact(s) {
   let out = String(s);
-  for (const [re, rep] of REDACTIONS) out = out.replace(re, rep);
+  for (const entry of REDACTIONS) out = out.replace(entry.re, entry.rep);
   return out;
 }
 
@@ -182,17 +182,9 @@ const WRAPPER_LINE = /^\s*(?:exit code\s*\d+|command failed(?: with exit code \d
 // causes either.
 const HINT_LINE = /^\s*<claude-code-hint\b.*\/>\s*$/;
 
-// shape-rewrite.js echoes `[shape-rewrite] rewritten: <shapes>; no action
-// needed; original: <script>; signature: ...` before every rewritten call, so a
-// rewritten command that failed was keyed on that receipt instead of its cause:
-// 566 records in the 30 days to 2026-10-17, quarantined unread by papercut.py's
-// `rewrite-receipt-line` rule (dotfiles#1840). Matched in full so a line that
-// merely starts the same way is still treated as output.
-const RECEIPT_LINE = /^\s*\[shape-rewrite\] rewritten: [a-z0-9+]+; no action needed; original: \S+; signature: guard_blocked:shape-rewrite:[a-z0-9+]+\s*$/;
-
 /** Lines the harness adds around a failure's output: never its content. */
 function harnessLine(l) {
-  return WRAPPER_LINE.test(l) || HINT_LINE.test(l) || RECEIPT_LINE.test(l);
+  return WRAPPER_LINE.test(l) || HINT_LINE.test(l);
 }
 
 // A bare traceback header is as content-free as the exit-code wrapper: measured
@@ -282,22 +274,7 @@ function basename(p) {
 // would push a record past MAX_RECORD_BYTES and drop it entirely.
 const SUBJ = (s) => String(s).slice(0, 100);
 
-// shape-rewrite (KTD2/KTD6/KTD7): the PreToolUse hook writes the rewritten
-// call to `<scratchpad_dir>/shape-rewrite-<shapes>-<tool_use_id>.sh` and runs
-// it as `bash <path>`; a verifier release that starts refusing that
-// script-path form (AE5, issue #436) must be told apart from the script
-// simply failing on its own. The command is checked here rather than the
-// error text because the verifier's refusal names no guard of its own, so it
-// cannot join the `BLOCKED by`-style branches below. Anchored full-string,
-// single unbounded quantifier (no nested repetition), and length-capped
-// before matching — bounded cost on an adversarial or truncation-skipped raw
-// command. The optional quotes tolerate a sibling hook's shellQuote()
-// convention (heavy-job-admission.js) without assuming it.
-const SHAPE_REWRITE_CMD_CAP = 500;
-const SHAPE_REWRITE_SCRIPT = /^\s*bash\s+'?\S+\/shape-rewrite-([a-z0-9]+(?:\+[a-z0-9]+)*)-[\w-]+\.sh'?\s*$/;
-const VERIFIER_ISOLATION_REFUSAL = /isolated in the worktree/i;
-
-function signature(err, toolName, target, cmd) {
+function signature(err, toolName, target) {
   const e = String(err || '');
   let m;
 
@@ -310,13 +287,6 @@ function signature(err, toolName, target, cmd) {
   if (/git-guard|ALLOW_DESTRUCTIVE_GIT|ALLOW_MAIN_COMMIT/.test(e)) return 'guard_blocked:git-guard';
   if (/Codex quota is explicitly unavailable/i.test(e)) return 'guard_blocked:codex-quota-guard';
   if (/circuit breaker TRIPPED|doghouse/i.test(e)) return 'guard_blocked:codex-doghouse';
-  // Placed after every hard-coded guard_blocked:* branch above, never before,
-  // so this can only ever pick up what none of those already claimed — it
-  // cannot shadow an existing guard_blocked:* signature.
-  if (VERIFIER_ISOLATION_REFUSAL.test(e)
-      && (m = SHAPE_REWRITE_SCRIPT.exec(String(cmd || '').slice(0, SHAPE_REWRITE_CMD_CAP)))) {
-    return `guard_blocked:shape-rewrite-refused:${SUBJ(m[1])}`;
-  }
   // `File does not exist` is the Read/Edit/Write phrasing for the same friction
   // Bash reports as ENOENT; without it those fragmented into the generic bucket
   // instead of joining this one (measured by live probe, 2026-08-06).
@@ -531,10 +501,7 @@ function record(input) {
 
   const rec = {
     ts: new Date().toISOString(),
-    // Raw, not `cmd` (which is redacted/trimmed): the shape-rewrite branch
-    // matches a script PATH, never a credential shape, so redaction has
-    // nothing to protect here and the plain field keeps the match exact.
-    sig: signature(err, input.tool_name, target, rawCmd),
+    sig: signature(err, input.tool_name, target),
     tool: String(input.tool_name || 'unknown').slice(0, 40),
     err: err.slice(0, MAX_ERR_CHARS),
     cmd: String(cmd).slice(0, 200),
@@ -619,16 +586,23 @@ function appendRecord(cwd, line, { keepMtime = false } = {}) {
     const dir = storeDir();
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${projectSlug(cwd)}.jsonl`);
-    let before = null;
+    let hasBefore = false;
+    let beforeSize = 0;
+    let beforeAtime = new Date(0);
+    let beforeMtime = new Date(0);
     try {
-      before = fs.statSync(file);
-      if (before.size > MAX_LOG_BYTES) return false;
+      const st = fs.statSync(file);
+      if (st.size > MAX_LOG_BYTES) return false;
+      hasBefore = true;
+      beforeSize = st.size;
+      beforeAtime = st.atime;
+      beforeMtime = st.mtime;
     } catch { /* first write for this project */ }
     fs.appendFileSync(file, line);
     if (keepMtime) {
       try {
-        if (fs.statSync(file).size === (before ? before.size : 0) + Buffer.byteLength(line)) {
-          fs.utimesSync(file, before ? before.atime : new Date(), before ? before.mtime : new Date(0));
+        if (fs.statSync(file).size === (hasBefore ? beforeSize : 0) + Buffer.byteLength(line)) {
+          fs.utimesSync(file, hasBefore ? beforeAtime : new Date(), hasBefore ? beforeMtime : new Date(0));
         }
       } catch { /* best effort: the record is written */ }
     }
@@ -642,7 +616,7 @@ function appendRecord(cwd, line, { keepMtime = false } = {}) {
  * Record a PreToolUse denial. Called by our own guards from their deny paths.
  * Wrapped so any failure here is invisible to the guard's decision.
  */
-function logDenial({ guard, cwd, sessionId, agentId, tool, command, reason }) {
+function logDenial({ guard, cwd = undefined, sessionId = undefined, agentId = undefined, tool = undefined, command = undefined, reason = undefined }) {
   try {
     // Truncate BEFORE the regex work — this runs inside a guard's synchronous
     // deny path, where an unbounded input would stall enforcement. See MAX_INPUT_CHARS.
@@ -730,16 +704,66 @@ function isTranscriptTarget(target) {
 const REPEAT_THRESHOLD = 3;
 const REPEAT_SCAN_LINES = 300;
 
+// Read at most the last `maxLines` lines from EOF without loading the full store
+// (which can grow to MAX_LOG_BYTES = 32 MiB). Stops once `maxLines + 1` newlines
+// have been seen from the tail, concatenating raw buffers before UTF-8 decode so
+// multi-byte characters across chunk boundaries stay intact.
+function readTailLines(storeFile, maxLines) {
+  const limit = Number(maxLines) || 0;
+  if (limit <= 0) return [];
+  let fd;
+  try {
+    fd = fs.openSync(storeFile, 'r');
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size === 0) return [];
+    const CHUNK = 65536;
+    let pos = st.size;
+    let nlCount = 0;
+    const chunks = [];
+    while (pos > 0 && nlCount <= limit) {
+      const len = Math.min(CHUNK, pos);
+      pos -= len;
+      const buf = Buffer.allocUnsafe(len);
+      const got = fs.readSync(fd, buf, 0, len, pos);
+      if (got <= 0) break;
+      const view = got === len ? buf : buf.subarray(0, got);
+      let cut = -1;
+      let searchFrom = got - 1;
+      while (searchFrom >= 0) {
+        const nl = view.lastIndexOf(10, searchFrom);
+        if (nl < 0) break;
+        nlCount += 1;
+        if (nlCount > limit) {
+          cut = nl + 1;
+          break;
+        }
+        searchFrom = nl - 1;
+      }
+      if (cut >= 0) {
+        chunks.push(view.subarray(cut));
+        break;
+      }
+      chunks.push(view);
+    }
+    chunks.reverse();
+    const lines = Buffer.concat(chunks).toString('utf8').split('\n');
+    return lines.length > limit ? lines.slice(lines.length - limit) : lines;
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+  }
+}
+
 // The caller is (session, agent): a fleet's siblings share a session, and
 // counting by session alone summed their single failures into one agent's
 // "attempt N" (vet finding, 2026-09-02). Records written before the agent
 // field existed carry none and read as the main conversation.
 function repeatCount(storeFile, session, target, sig, agent = '') {
   try {
-    const lines = fs.readFileSync(storeFile, 'utf8').split('\n');
+    const lines = readTailLines(storeFile, REPEAT_SCAN_LINES);
+    const fastSession = Boolean(session) && !/[\\"\x00-\x1f]/.test(session);
     let count = 0;
-    for (const line of lines.slice(-REPEAT_SCAN_LINES)) {
-      if (!line) continue;
+    for (const line of lines) {
+      if (!line || (fastSession && !line.includes(session))) continue;
       try {
         const r = JSON.parse(line);
         if (r.session === session && String(r.agent || '') === agent
@@ -759,12 +783,8 @@ function readLimitRepeatHint(input, storeFile) {
   const target = String((input.tool_input && input.tool_input.file_path) || '');
   if (!target) return null;
   const session = String(input.session_id || '').slice(-8);
-  // This path is Read-only (guarded above), so tool_input carries no `command`
-  // and the shape-rewrite branch never fires here — passed through only so
-  // this stays the same signature() the store's records were keyed with.
   const seen = repeatCount(storeFile, session, target,
-    signature(redactThenTrim(err), input.tool_name, target,
-      (input.tool_input && input.tool_input.command) || ''),
+    signature(redactThenTrim(err), input.tool_name, target),
     String(input.agent_id || '').slice(-8));
   if (seen < REPEAT_THRESHOLD) return null;
   return ('Attempt ' + seen + ' on this file in this session: it cannot be '
@@ -781,7 +801,7 @@ function readLimitHint(input) {
   if (!/\.jsonl$/.test(target)) return null;
   if (isTranscriptTarget(target)) {
     return ('This target is a session transcript larger than the Read ceiling. '
-      + 'The cass CLI searches transcripts without loading them; '
+      + 'The hov-search CLI searches transcripts without loading them; '
       + 'jq/grep/tail also work for slicing.');
   }
   return ('This target is a .jsonl store larger than the Read ceiling. '

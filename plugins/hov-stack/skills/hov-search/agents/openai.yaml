@@ -1,0 +1,6 @@
+# NO `policy` BLOCK ON PURPOSE — hov-search is model-invoked by design in both
+# Claude Code and Codex so agents reach for local session recall unprompted.
+interface:
+  display_name: "HoV Search"
+  short_description: "Search past coding-agent sessions with hov-search (hybrid lexical + semantic)"
+  default_prompt: "Use $hov-search to search past coding-agent sessions, inspect transcript lines around a hit, or check session-index health."

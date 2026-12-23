@@ -1,12 +1,8 @@
-# Issue #1345: this ChatGPT-login Codex (~/.codex/config.toml,
-# preferred_auth_method=chatgpt) serves gpt-6-astra plus the 5.6 tiers of
-# sol, terra, and luna (~/.codex/models_cache.json, fetched 2026-09-23);
-# it does not serve gpt-6-luna, the plugin's hardcoded cross-model default
-# (skills/ce-code-review/references/cross-model-review.md:65 documents this
-# cross_model_model override key, compound-engineering 3.28.2 cache).
-cross_model_model: gpt-5.6-luna
-# The model pin above applies to whichever peer target resolves, and every
-# non-Codex route refuses a gpt-* value (the pass is skipped, never
-# substituted). Pinning the target keeps the two keys consistent; a peer named
-# in conversation still outranks both (cross-model-review.md, Step 1).
+# No cross_model_model pin: the Codex peer runs the plugin's own default
+# (M_CODEX in skills/ce-code-review/scripts/cross-model-adversarial-review.sh,
+# gpt-6.1-terra in compound-engineering 3.41.0), so it moves with each plugin
+# release. The gpt-5.6-luna pin added for dotfiles#1345 is gone: that login now
+# serves both gpt-6-luna and gpt-6.1-terra (~/.codex/models_cache.json,
+# fetched 2026-12-16). A peer named in conversation still outranks this key
+# (cross-model-review.md, Step 1).
 cross_model_peer: codex

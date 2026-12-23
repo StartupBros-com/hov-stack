@@ -314,7 +314,7 @@ ANTHROPIC_API_KEY="sk-ant-fake-should-never-reach-claude" CLAUDE_ENV_CHECK_FILE=
 [ "$RC" = 0 ] && ok || bad "U4d loop exit $RC"
 [ "$(cat "$TMP/env-check-u4d" 2>/dev/null)" = "UNSET" ] && ok || bad "U4d ANTHROPIC_API_KEY reached claude's env: $(cat "$TMP/env-check-u4d" 2>/dev/null)"
 
-echo "== U4e: dispatcher-cost reports null cost/tokens when the ccflare DB is missing (real script, scratch HOME) =="
+echo "== U4e: dispatcher-cost reports null cost/tokens when the router DB is missing (real script, scratch HOME) =="
 read -r R4E BARE4E <<<"$(mk_repo_with_origin loop-u4e)"
 WT4E=$(mk_worktree "$R4E" dispatch-u4e)
 : >"$LEDGER_CALLS"
@@ -322,7 +322,7 @@ OUTPUT=$(DISCORD_WEBHOOK_URL="https://stub.invalid/wh" bash "$LOOP" "$R4E" "test
 [ "$RC" = 0 ] && ok || bad "U4e loop exit $RC"
 LOG4E=$(printf '%s\n' "$OUTPUT" | sed -n 's/^==> log:[[:space:]]*//p')
 [ -n "$LOG4E" ] && [ -f "$LOG4E" ] && ok || bad "U4e could not locate the run log from stdout"
-grep -q "WARN" "$LOG4E" 2>/dev/null && ok || bad "U4e missing ccflare DB should WARN into the log: $(cat "$LOG4E" 2>/dev/null)"
+grep -q "WARN" "$LOG4E" 2>/dev/null && ok || bad "U4e missing router DB should WARN into the log: $(cat "$LOG4E" 2>/dev/null)"
 grep -A1 -- '^--cost$' "$LEDGER_CALLS" | grep -q "^<EMPTY>$" && ok || bad "U4e ledger --cost should be null/empty on a missing DB: $(cat "$LEDGER_CALLS")"
 
 echo "== U4e2: dispatcher-cost success path: the real script's window_cost_usd reaches the ledger's --cost and --tokens (writer and reader agree on the key) =="

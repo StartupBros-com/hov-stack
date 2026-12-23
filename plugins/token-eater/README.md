@@ -1,51 +1,46 @@
 # token-eater 🍔
 
-Got AI credits about to expire? token-eater puts them to work.
-
-**Just run `/token-eater`.** It tidies up your code in an isolated copy of your project, double-checks nothing broke, and opens a **draft pull request** for you to review. It **never merges** — you decide.
+Got AI credit that expires unused? token-eater puts it to work on maintenance your repos actually need.
 
 ```
 /token-eater
 ```
 
-## Install
+## What a run does
 
-Two steps, from inside Claude Code:
+1. **Your session picks the work.** It looks at the repos you've pushed to most recently and sends a cheap scout session into a fresh copy of each, told to read and not edit, with pushing disabled. A scout that has used most of its budget or time is told to stop exploring and answer with the jobs it has, so a long scout still returns them. Scouts and workers run in a process of their own, so a shell call stopped by its time limit stops only the waiting, and running the same command again picks up the result. The scout may assign only skills a worker in that copy actually has, which token-eater reads from a session that sends no model request. Besides the five starting skills, each run offers its scouts other installed skills as trials, one per scout, picked by your session, and records what came of it, so the skills a cheap worker is trusted with can grow. Every scout proposes up to three small jobs, each with a command that shows the problem. Your session runs those commands itself and keeps only the jobs whose claim holds and that you would keep even if the tokens were free.
+2. **It freezes the check before any work starts.** Your session writes each job's check as scripts, and `eat.py check` runs them on the unchanged code: the repo's own tests, type checks and lint must pass there. For a refactor, a script prints the behaviour to keep, and a deliberate one-line break must change what it prints. For a bug fix, a script must fail because of the bug. Once frozen, the check cannot change.
+3. **A cheap worker session does the job** in its own throwaway copy of the repo, at the commit the check ran on.
+4. **The frozen check judges the result.** `eat.py judge` re-runs it on the worker's copy and fails any change outside the job's files and their tests. Your session then reads the change itself. The worker's own report never counts as evidence.
+5. **What passes lands as a pull request.** `eat.py land` applies the change to your main branch as it is now and runs the check again there, so a change that main has since overtaken is never pushed. The description lists every check and its result. After that your repo's usual rules apply. Where they let a session merge its own green pull request, it merges once CI passes. Otherwise you merge it.
 
-```
-/plugin marketplace add StartupBros-com/hov-stack
-/plugin install token-eater@hov
-```
+`/token-eater preview` stops after step 2 and shows what it would do. `/token-eater resume <run>` carries a stopped run on from where it was. `/token-eater owner/repo` limits the run to the repos you name.
 
-Then type `/token-eater` in any project you want cleaned up.
+## What it needs
 
-The first time, it asks a couple of plain questions (what to clean up, which credits to spend) and remembers them — after that, `/token-eater` just runs. No flags to learn.
+- [hov-router](https://github.com/StartupBros-com/hov-router) with an xAI (Grok) route. The workers run on that route, and the router's price figures enforce each session's budget.
+- The GitHub CLI, signed in (`gh auth login --web`).
 
-## How it works
+**No hov-router?** A bare `/token-eater` says so and runs the earlier flow instead. You pick a service whose own CLI you're signed in to (Grok, Codex or Claude), and it opens a draft pull request. `/token-eater manual` starts that flow directly; its guide is `skills/token-eater/MANUAL.md`.
 
-1. **Run `/token-eater`.** First time on a project, pick what to do and which credits from a short menu; it saves your choices so it never asks again.
-2. **token-eater does the cleanup** in an isolated copy of your project and checks the result — with your project's own tests/type-check when it has them, or an AI code review when it doesn't (clearly labeled either way).
-3. **You get a draft PR** with a plain-language summary of what changed. Review it — or have AI review it (`/ce-code-review`) — before merging.
+## What it costs
 
-> Power users: you can still pass `/token-eater grok de-monolithize`, `--gate`, `--install-deps`, etc. — see `SKILL.md`. Everyone else can ignore that.
+On 2026-12-07 and 08, at the router's list price, a worker cost $0.49 to $0.94 on a job naming one fix and $3.02 on a six-file refactor. A scout cost $1.21 to $4.44 on small and mid-size repos, and $19.02 on one large repo before the router stop existed. Scouting is most of the bill, so each scout has a budget, 25 minutes and $8 by default, and stops when the router's figure reaches it. Claude Code's own estimate for this model has run anywhere from about right to 2.8 times too low, so token-eater reads the router instead.
 
 ## Safety
 
-- **Informed consent comes first.** Before any shell command runs against a project, token-eater explains that it will execute that project's tests, builds, and lint commands. With a separate opt-in, it can also run dependency lifecycle scripts. Accept only for repositories you trust.
-- Consent is saved outside the project, keyed by its canonical filesystem path and the current caveat version. The same version does not ask again. A changed caveat asks again. A repository cannot bypass the prompt by committing a token-eater config or consent file.
-- **The isolated worktree is not a security sandbox.** It protects your current checkout and uncommitted work, but project code can still access files, credentials, and the network available to your user account. OS sandboxing remains future hardening.
-- **Prefers proof, degrades honestly.** When your project has tests/type-check, it runs them and re-verifies the result independently. When it doesn't, it still helps but the PR is clearly labeled "AI-reviewed only, please read before merging."
-- Every run happens in an isolated copy of your project. Your branch and uncommitted work are never touched.
-- Never merges, never marks a PR ready, never auto-pushes to main.
-- Only spends the credits you chose.
+- **Your source code goes to the worker's provider.** Scouts and workers send the repo's code to xAI through the router and run its code on your machine. Starting `/token-eater` on your own repos is your go for that. Someone else's repo needs its owner's go first.
+- **Workers can't push by accident.** Each scout and worker gets its own fresh copy of the repo with no push target. Its GitHub tokens, git's credential helpers and git over SSH are switched off, so a `git push` fails. A session that set out to undo that could, so this is a guard against mistakes, not a sandbox. Only your session pushes, and only work that passed its check.
+- **Off-limits work.** It never proposes security, auth, credentials, billing or anything else that moves money, migrations, CI config, outside messaging, or copy your members or customers read.
+- **A throwaway copy is not a sandbox.** Code the worker runs can reach your files and network, the same as anything you run yourself.
 
 ## Status
 
-🧪 Beta. Run it manually for now (`disable-model-invocation: true` — a human must type `/token-eater`).
+🧪 Beta. A person starts it by typing `/token-eater`; it never starts itself.
 
 ## For builders
 
-token-eater is a Claude Code skill. The orchestrator is `SKILL.md`; the playbooks are in `references/`; the provider registry is `adapters.yaml`. (The `docs/` design notes predate the simplification — `SKILL.md` and `references/` are the source of truth.)
+`skills/token-eater/SKILL.md` is the run. `scripts/eat.py` is its tooling: `meter`, `repos`, `skills`, `scout`, `check`, `work`, `judge`, `land`, `record`, `status` and `spend`, each printing JSON. `prompts/` holds the scout and worker prompts and `skills.md`, the menu of skills a scout can assign: the five measured to suit a cheap worker, cut to the ones a worker has. `eat.py skills` lists every skill a worker would have, with its description and past verdicts. Pass `--skills <file>` to offer others.
 
 ## Releases and HoVStack
 

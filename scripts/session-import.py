@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""session-import.py: copy the transcripts cass's raw mirror holds into the session archive.
+"""session-import.py: copy the transcripts cass kept into the session archive.
 
 cass kept a byte copy of every transcript file it indexed (its "raw mirror").
 For transcripts the agents have since deleted, that copy is the only one left,
@@ -8,7 +8,9 @@ them. `mirror` reads the mirror's manifests and stores each transcript the
 archive lacks, under the key the file would have had if a capture pass had
 found it, so session-search.py indexes it like any other. `recovery` does the
 same for whole transcript files restored into a recovery folder, from a list
-of the files to take with their sizes and SHA-256 hashes.
+of the files to take with their sizes and SHA-256 hashes. `cassdb` rebuilds the
+conversations that only cass's database still holds, from the records it kept
+with each message.
 
 Rules the code keeps:
 
@@ -74,6 +76,46 @@ The recovery lane (`recovery`) keeps the same rules, with these differences:
   * Which files a recovery folder holds whole is for the list to settle:
     partial or reassembled files are left off it.
 
+The database lane (`cassdb`) keeps the same rules, with these differences:
+
+  * cass's database is opened with SQLite's `immutable` flag: no lock is taken
+    and cass's `-wal` and `-shm` files are never written. Writes cass has not
+    checkpointed yet are not seen; `wal_frames_not_read` counts them.
+  * A conversation is rebuilt with one transcript line per message, from the
+    record cass kept with the message (MessagePack, in `extra_bin`). A record of
+    the shape the agent's parser reads goes as it was, once even when cass made
+    several messages of it. Any other message becomes a line holding its text,
+    cass's time for it and the conversation's working directory; a Codex, pi or
+    Factory file opens with its native header line naming that directory,
+    since their records do not carry it; a system
+    message is written as the user's, since only Codex's parser reads one. A
+    line depends only on its message, the one before and the working
+    directory, so a conversation that continues another rebuilds to bytes that
+    continue its bytes. What JSON cannot hold becomes text: UTF-8 binary its
+    text, other binary `[binary: N bytes]`, an extension value
+    `[extension type T: N bytes]`, counted as `binary_values`.
+  * The key, from the first rule that places it: the conversation's own path
+    under a root (native); a root's folder found once in another machine's path
+    (stage); a path cass made up, `a:b:c:d:` before a path below the agent's
+    root (invented); the session the records name, a subagent's records giving
+    `<session>/subagents/agent-<id>.jsonl` (record); else `cassdb-<uuid>.jsonl`,
+    a uuid5 of what names the conversation in cass, the same on every run
+    (made_up).
+  * Only keys that no label of the agent other than this lane's holds are
+    written, checked when listing, before rebuilding and again under the lock.
+    The files go under `<agent>-cassdb`, a label no capture pass writes;
+    session-search reads it as the agent's, so `--agent claude` includes it.
+  * A conversation whose file is still on disk is left for the capture pass. A
+    conversation with a made-up key, or placed by its records in a session the
+    archive holds, whose messages are another conversation's or their start, is
+    settled as `duplicate` and stores nothing; the ledger names the other.
+  * An agent session-search has no parser for (cursor, opencode and others)
+    has its conversations stored as Claude-shaped text lines under
+    `claude-cassdb-<agent>`, with made-up keys.
+  * The ledger is `<store>/imports/cass-db.jsonl`, keyed by cass's conversation
+    id. A conversation cass goes on adding to after a run is taken again only
+    with `--recheck`.
+
 Usage:
   session-import.py [--store DIR] [--root AGENT=DIR[:DEPTH]]... mirror [--mirror DIR]
                     [--plan] [--names FILE] [--new-keys-only] [--recheck] [--limit N]
@@ -82,6 +124,9 @@ Usage:
   session-import.py [--store DIR] [--root AGENT=DIR[:DEPTH]]... recovery --recovery DIR --list FILE
                     [--home DIR] [--plan] [--recheck] [--limit N] [--max-seconds N]
                     [--max-bytes N] [--min-free-bytes N] [--capture-every N] [--json]
+  session-import.py [--store DIR] [--root AGENT=DIR[:DEPTH]]... cassdb [--db FILE] [--names FILE]
+                    [--home DIR] [--plan] [--recheck] [--limit N] [--max-seconds N] [--max-bytes N]
+                    [--min-free-bytes N] [--capture-every N] [--scratch DIR] [--json]
 
   --plan           read manifests and metadata only and print what a run would do
   --names FILE     only the manifest file names listed in FILE, one per line
@@ -94,7 +139,7 @@ Usage:
 Exit: 0 ok, also when a budget ended the run early · 1 an entry was refused, a
 store error was counted, a named manifest is missing, a file did not fit above
 the free-space floor, or another import is running · 2 usage, or a list that
-cannot be read · 3 zstd is missing.
+cannot be read, or a cass database without the tables this reads · 3 zstd is missing.
 """
 from __future__ import annotations
 
@@ -110,9 +155,12 @@ import re
 import shutil
 import sqlite3
 import stat
+import struct
 import sys
 import tempfile
 import time
+import urllib.parse
+import uuid
 from collections.abc import Callable
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -124,7 +172,7 @@ LEDGER = os.path.join(IMPORTS, "cass-mirror.jsonl")
 RECOVERY_LEDGER = os.path.join(IMPORTS, "cass-recovery.jsonl")
 LIST_HEADER = "path\tsize\tsha256"
 SHA256 = re.compile(r"[0-9a-f]{64}")
-SETTLED = ("stored", "extended", "new_version", "held", "empty")   # outcomes the ledger keeps
+SETTLED = ("stored", "extended", "new_version", "held", "empty", "duplicate")   # outcomes the ledger keeps
 COPY = 1 << 20
 DEFAULT_CAPTURE_EVERY = 600    # session-archive.timer fires every ten minutes
 # The timer adds up to a minute of random delay, so two passes start between
@@ -912,6 +960,689 @@ class RecoveryImporter(Importer):
         return self.summary(started)
 
 
+CASSDB_LEDGER = os.path.join(IMPORTS, "cass-db.jsonl")
+# cass's names for the agents session-search has a parser for. Any other agent's conversations are kept as
+# Claude-shaped lines under `claude-cassdb-<its name>`, so they are searched like Claude's.
+CASS_AGENTS = {"claude_code": "claude", "codex": "codex", "pi_agent": "pi", "factory": "factory"}
+LANE = "cassdb"
+# The shape of the record each agent's parser reads, as cass keeps it.
+RECORD_SHAPES = {"claude": "claude-record", "codex": "codex-record", "pi": "message-record",
+                 "factory": "message-record"}
+# Made-up session ids, for conversations whose records name none, are uuid5 names in this space.
+TOKEN_SPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://github.com/StartupBros-com/hov-stack/session-import/cassdb")
+INVENTED = re.compile(r"[^:/]*:[^:/]*:[^:/]*:[^:/]*:")    # what cass puts before a path it made up
+UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+AGENT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+SLUG = re.compile(r"[a-z0-9_]{1,40}")
+RECORD_SCAN = 40       # how many of a conversation's first records are read for the session it names
+OPENING = 3            # how many messages a conversation's opening is, for finding conversations that repeat it
+OPENING_CHARS = 2000
+SESSION_RECORDS = ("session", "session_meta", "session_start")   # records whose `id` is the session's
+WAL_VERSION = 3007000
+
+
+class BadDatabase(Exception):
+    """cass's database is not one this lane can read: nothing is imported from it."""
+
+
+def default_cass_db() -> str:
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "coding-agent-search", "agent_search.db")
+
+
+def _take(data: bytes, at: int, size: int) -> bytes:
+    raw = data[at:at + size]
+    if len(raw) != size:
+        raise ValueError("MessagePack value runs past the end")
+    return raw
+
+
+_FIXED = {0xCA: ">f", 0xCB: ">d", 0xCC: ">B", 0xCD: ">H", 0xCE: ">I", 0xCF: ">Q", 0xD0: ">b", 0xD1: ">h",
+          0xD2: ">i", 0xD3: ">q"}
+_SIZED = {0xC4: (">B", False), 0xC5: (">H", False), 0xC6: (">I", False), 0xD9: (">B", True), 0xDA: (">H", True),
+          0xDB: (">I", True)}
+
+
+def unpack(data: bytes, at: int = 0) -> tuple:
+    """One MessagePack value of `data` from `at`: (value, the offset after it).
+
+    Binary values come back as bytes and extension values as ('ext', type, bytes). ValueError (or
+    UnicodeDecodeError, for text that is not UTF-8) for bytes that are not MessagePack.
+    """
+    kind = _take(data, at, 1)[0]
+    if kind <= 0x7F:
+        return kind, at + 1
+    if kind >= 0xE0:
+        return kind - 0x100, at + 1
+    if kind <= 0x8F:
+        return _unpack_map(data, at + 1, kind & 0x0F)
+    if kind <= 0x9F:
+        return _unpack_list(data, at + 1, kind & 0x0F)
+    if kind <= 0xBF:
+        size = kind & 0x1F
+        return _take(data, at + 1, size).decode("utf-8"), at + 1 + size
+    if kind == 0xC0:
+        return None, at + 1
+    if kind in (0xC2, 0xC3):
+        return kind == 0xC3, at + 1
+    if kind in _FIXED:
+        size = struct.calcsize(_FIXED[kind])
+        return struct.unpack(_FIXED[kind], _take(data, at + 1, size))[0], at + 1 + size
+    if kind in _SIZED:
+        form, is_text = _SIZED[kind]
+        width = struct.calcsize(form)
+        size = struct.unpack(form, _take(data, at + 1, width))[0]
+        raw = _take(data, at + 1 + width, size)
+        return (raw.decode("utf-8") if is_text else raw), at + 1 + width + size
+    if kind in (0xDC, 0xDD, 0xDE, 0xDF):
+        width = 2 if kind in (0xDC, 0xDE) else 4
+        count = int.from_bytes(_take(data, at + 1, width), "big")
+        read = _unpack_list if kind in (0xDC, 0xDD) else _unpack_map
+        return read(data, at + 1 + width, count)
+    if 0xD4 <= kind <= 0xD8:
+        size = 1 << (kind - 0xD4)
+        ext = struct.unpack(">b", _take(data, at + 1, 1))[0]
+        return ("ext", ext, _take(data, at + 2, size)), at + 2 + size
+    if kind in (0xC7, 0xC8, 0xC9):
+        width = {0xC7: 1, 0xC8: 2, 0xC9: 4}[kind]
+        size = int.from_bytes(_take(data, at + 1, width), "big")
+        ext = struct.unpack(">b", _take(data, at + 1 + width, 1))[0]
+        return ("ext", ext, _take(data, at + 2 + width, size)), at + 2 + width + size
+    raise ValueError(f"MessagePack type byte 0x{kind:02x}")
+
+
+def _unpack_map(data: bytes, at: int, count: int) -> tuple:
+    out = {}
+    for _ in range(count):
+        key, at = unpack(data, at)
+        value, at = unpack(data, at)
+        out[key] = value
+    return out, at
+
+
+def _unpack_list(data: bytes, at: int, count: int) -> tuple:
+    out = []
+    for _ in range(count):
+        value, at = unpack(data, at)
+        out.append(value)
+    return out, at
+
+
+def decode_record(blob) -> tuple:
+    """(the record cass kept with a message, None) or (None, why there is none to use)."""
+    if blob is None:
+        return None, None
+    data = bytes(blob)
+    try:
+        value, end = unpack(data)
+    except (ValueError, TypeError, UnicodeDecodeError, struct.error, RecursionError, OverflowError):
+        return None, "undecodable"
+    if end != len(data):
+        return None, "undecodable"
+    return value, None
+
+
+def shape_of(record) -> str:
+    """Which agent's transcript line a record cass kept is, as far as its parser is concerned."""
+    if not isinstance(record, dict):
+        return "other"
+    if record.get("type") in ("user", "assistant") and isinstance(record.get("message"), dict):
+        return "claude-record"
+    if "tool_use_id" in record and "source" in record and "message" not in record:
+        return "claude-tool"           # a tool result cass split out of the line that carried it
+    if "payload" in record and "type" in record:
+        return "codex-record"
+    if record.get("type") == "message" and isinstance(record.get("message"), dict):
+        return "message-record"        # pi and factory
+    return "other"
+
+
+def jsonable(value, counts: collections.Counter):
+    """`value` with what JSON cannot hold replaced by text, the same way every time: binary that is UTF-8 by its
+    text, other binary and extension values by a placeholder giving their size, map keys by their text."""
+    if isinstance(value, dict):
+        return {key if isinstance(key, str) else _key_text(key, counts): jsonable(item, counts)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [jsonable(item, counts) for item in value]
+    if isinstance(value, (bytes, bytearray)):
+        counts["binary_values"] += 1
+        try:
+            return bytes(value).decode("utf-8")
+        except UnicodeDecodeError:
+            return f"[binary: {len(value)} bytes]"
+    if isinstance(value, tuple):
+        counts["binary_values"] += 1
+        return f"[extension type {value[1]}: {len(value[2])} bytes]"
+    return value
+
+
+def _key_text(key, counts: collections.Counter) -> str:
+    if isinstance(key, (bytes, bytearray, tuple)):
+        return jsonable(key, counts)
+    return json.dumps(key) if key is None or isinstance(key, bool) else str(key)
+
+
+def dump_line(line) -> bytes:
+    return (json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def iso_time(value) -> str | None:
+    """A cass message time (milliseconds since the epoch; seconds for a few agents) as a transcript timestamp."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return None
+    ms = int(value * 1000 if value < 100_000_000_000 else value)
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ms // 1000)) + f".{ms % 1000:03d}Z"
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def speaker(role) -> str:
+    role = (role or "").lower()
+    if role in ("assistant", "agent", "model"):
+        return "assistant"
+    if role in ("tool", "toolresult", "function"):
+        return "tool"
+    if role in ("system", "developer"):
+        return "system"
+    return "user"
+
+
+def message_lines(base: str, role, content, created, record, shape: str, workdir) -> list:
+    """The transcript lines one cass message becomes, for `base`'s parser.
+
+    A record of the shape the parser reads is the original line and goes as it is. A tool result cass split out
+    of a Claude line becomes a tool_result line. Anything else becomes a line holding the message's text, with
+    cass's time for it and the conversation's working directory.
+    """
+    if shape == RECORD_SHAPES[base]:
+        return [record]
+    text = content or ""
+    if base == "claude" and shape == "claude-tool":
+        body = {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": record.get("tool_use_id"), "content": text,
+             "is_error": bool(record.get("is_error"))}]}}
+    elif not text.strip():
+        return []
+    else:
+        who = speaker(role)
+        if who == "system" and base != "codex":
+            who = "user"   # the parsers for these agents read only user and assistant lines; cass searched these
+        if base == "claude":
+            if who == "tool":
+                body = {"type": "user", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "", "content": text}]}}
+            else:
+                body = {"type": who, "message": {"role": who, "content": [{"type": "text", "text": text}]}}
+        elif base == "codex":
+            if who == "tool":
+                payload = {"type": "function_call_output", "call_id": "", "output": text}
+            else:
+                said = "input_text" if who == "user" else "output_text"
+                named = (role or "").lower() if who == "system" else who
+                payload = {"type": "message", "role": named, "content": [{"type": said, "text": text}]}
+            body = {"type": "response_item", "payload": payload}
+        elif who == "tool" and base == "pi":
+            body = {"type": "message", "message": {"role": "toolResult", "content": [{"type": "text", "text": text}]}}
+        elif who == "tool":
+            body = {"type": "message", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "", "content": text}]}}
+        else:
+            body = {"type": "message", "message": {"role": who, "content": [{"type": "text", "text": text}]}}
+    line = {"type": body.pop("type")}
+    stamp = iso_time(created)
+    if stamp:
+        line["timestamp"] = stamp
+    if workdir:
+        line["cwd"] = workdir
+    line.update(body)
+    return [line]
+
+
+def family(agent: str) -> str:
+    """The agent an archive label holds files of: `claude` for `claude` and `claude-<anything>`."""
+    return agent if agent in RECORD_SHAPES else agent.split("-", 1)[0]
+
+
+def lane_label(agent: str) -> bool:
+    """Is this archive label one this lane writes (`<agent>-cassdb`, `claude-cassdb-<name>`)?"""
+    parts = agent.split("-")
+    return len(parts) >= 2 and parts[1] == LANE
+
+
+def header_line(base: str, created, workdir) -> dict | None:
+    """The first line of a rebuilt Codex, pi or Factory transcript: their message records carry no working
+    directory (the native file names it once, in a header cass does not keep), and session-search takes a
+    file's workspace from the first line that names one. None for Claude, whose records carry their own."""
+    if not workdir:
+        return None
+    if base == "codex":
+        line = {"type": "session_meta", "payload": {"cwd": workdir}}
+    elif base == "pi":
+        line = {"type": "session", "cwd": workdir}
+    elif base == "factory":
+        line = {"type": "session_start", "cwd": workdir}
+    else:
+        return None
+    when = iso_time(created)
+    return {**line, "timestamp": when} if when else line
+
+
+def session_id(base: str, key: str) -> str | None:
+    """The session a key's file belongs to, the way session-search groups files (its `session_of`)."""
+    parts = key.split("/")
+    found = UUID_TEXT.search(parts[-1] if base == "codex" else parts[0]) or UUID_TEXT.search(key)
+    return found.group(0) if found else None
+
+
+def unread_wal_frames(db: str) -> int | None:
+    """How many frames cass's write-ahead log holds past its last checkpoint: writes that a read of the database
+    file alone, as this lane makes, does not see. None when it cannot tell."""
+    try:
+        size = os.path.getsize(db + "-wal")
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        return None
+    if size <= 32:
+        return 0
+    try:
+        with open(db + "-shm", "rb") as fh:
+            index = fh.read(136)
+    except FileNotFoundError:
+        index = b""
+    except OSError:
+        return None
+    if len(index) == 136 and struct.unpack("=I", index[:4])[0] == WAL_VERSION:
+        frames, backfilled = struct.unpack("=I", index[16:20])[0], struct.unpack("=I", index[96:100])[0]
+        return max(0, frames - backfilled)
+    try:
+        with open(db + "-wal", "rb") as fh:
+            header = fh.read(32)
+    except OSError:
+        return None
+    page = struct.unpack(">I", header[8:12])[0] if len(header) == 32 else 0
+    return (size - 32) // (page + 24) if page else None
+
+
+class CassDbImporter(Importer):
+    """Conversations cass's own database holds and the archive lacks, rebuilt as transcript lines.
+
+    cass kept each message's text and, for most, the transcript line it came from. A conversation whose file is
+    gone, and that neither the raw mirror nor a recovery folder had, exists only there. Its lines are rebuilt
+    from those records and stored under `<agent>-cassdb`, a label no capture pass writes, under the key its
+    file would have had; only keys no other label of that agent holds are written.
+    """
+
+    LEDGER = CASSDB_LEDGER
+    NAME = "conversation"
+    COUNTED = ("conversations", "names_not_found", "settled_before", "stored", "extended", "new_version", "held",
+               "empty", "duplicate", "key_in_archive", "session_in_archive", "live_file_left_for_capture",
+               "key_in_archive_left_for_later", "placed_native", "placed_stage", "placed_invented", "placed_record",
+               "placed_made_up", "no_parser", "refused", "store_errors", "low_disk", "busy", "deferred",
+               "bytes_read", "bytes_added", "waited_for_capture", "capture_waits_timed_out", "key_new",
+               "key_new_keys", "repeated_records", "undecodable_records", "binary_values", "wal_frames_not_read")
+    ALWAYS = ("conversations", "refused")
+
+    def __init__(self, A, store: str, roots: list, db: str, home: str | None = None, **options):
+        options["new_keys_only"] = True
+        super().__init__(A, store, roots, os.path.dirname(os.path.abspath(db)), **options)
+        self.db_path = os.path.abspath(db)
+        self.con = None
+        self.entries: dict = {}
+        self.labels: dict = collections.defaultdict(set)    # agent -> archive labels of that agent this lane never writes
+        home = os.path.abspath(os.path.expanduser(home or "~"))
+        # Each root's folder as it sits below a home folder, `/.claude/projects/`, to find it in another
+        # machine's paths; and each root by agent, to place a path cass made up.
+        self.markers = [(root, "/" + root.path[len(home) + 1:] + "/") for root in roots
+                        if root.path.startswith(home + os.sep)]
+        self.root_of = {}
+        for root in roots:
+            self.root_of.setdefault(root.agent, root)
+
+    def open_db(self):
+        """cass's database, read as its file stands: `immutable` takes no lock and never writes cass's
+        `-shm` or `-wal` files, so a run cannot get in cass's way. Writes still in its write-ahead log are not
+        seen; `wal_frames_not_read` counts them."""
+        uri = "file:" + urllib.parse.quote(self.db_path) + "?immutable=1&mode=ro"
+        try:
+            con = sqlite3.connect(uri, uri=True)
+            con.text_factory = lambda raw: raw.decode("utf-8", "replace")
+            for table, columns in (("agents", {"id", "slug"}),
+                                   ("conversations", {"id", "agent_id", "workspace_id", "source_id", "external_id",
+                                                      "source_path"}),
+                                   ("messages", {"conversation_id", "idx", "role", "created_at", "content",
+                                                 "extra_bin"}),
+                                   ("workspaces", {"id", "path"})):
+                found = {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+                if not columns <= found:
+                    raise BadDatabase(f"{self.db_path}: table {table} lacks {', '.join(sorted(columns - found))}")
+        except sqlite3.Error as error:
+            raise BadDatabase(f"{self.db_path}: {error}") from error
+        return con
+
+    def close_db(self) -> None:
+        if self.con is not None:
+            self.con.close()
+            self.con = None
+
+    def held_snapshot(self) -> tuple:
+        """({agent: keys}, {agent: session ids}) the archive holds under labels this lane never writes."""
+        held, sessions = collections.defaultdict(set), collections.defaultdict(set)
+        archive = self.A.Archive(self.store, self.roots, readonly=True)
+        try:
+            for agent, key in archive.db.execute("SELECT DISTINCT agent, key FROM streams"):
+                if lane_label(agent):
+                    continue
+                base = family(agent)
+                held[base].add(key)
+                self.labels[base].add(agent)
+                found = session_id(base, key)
+                if found:
+                    sessions[base].add(found)
+        finally:
+            archive.close()
+        return held, sessions
+
+    def held_now(self, label: str, key: str, fresh: bool = False) -> bool:
+        """Does a label of this agent that this lane never writes hold the key now? `fresh` first reads which
+        labels the archive has now, for a label that appeared after the run began."""
+        base = family(label)
+        if fresh:
+            for (agent,) in self.archive.db.execute("SELECT DISTINCT agent FROM streams"):
+                if not lane_label(agent) and family(agent) == base:
+                    self.labels[base].add(agent)
+        return any(self.archive.db.execute("SELECT 1 FROM streams WHERE agent=? AND key=? LIMIT 1",
+                                           (agent, key)).fetchone()
+                   for agent in sorted(self.labels[base] | {base}))
+
+    def placed(self, base: str, path: str) -> tuple:
+        """(how, key, where the file would be) for the key a capture pass would give the conversation's file, or
+        (None, None, None). Its own path first; then a root's folder found once in it (another machine's home);
+        then a path cass made up, below the agent's root."""
+        if path.startswith("/") and "\0" not in path:
+            verdict, agent, key = identity(self.A, self.roots, os.path.normpath(path))
+            if verdict == "ok" and agent == base:
+                return "native", key, os.path.normpath(path)
+        padded = "/" + path.lstrip("/")
+        for root, marker in self.markers:
+            at = padded.find(marker)
+            if root.agent != base or at < 0 or padded.find(marker, at + 1) >= 0:
+                continue
+            where = os.path.normpath(root.path + "/" + padded[at + len(marker):])
+            verdict, agent, key = identity(self.A, self.roots, where)
+            if verdict == "ok" and agent == base:
+                return "stage", key, where
+        made_up = INVENTED.match(path)
+        root = self.root_of.get(base)
+        if made_up and root is not None:
+            where = os.path.normpath(root.path + "/" + path[made_up.end():].lstrip("/"))
+            verdict, agent, key = identity(self.A, self.roots, where)
+            if verdict == "ok" and agent == base:
+                return "invented", key, where
+        return None, None, None
+
+    def named_session(self, cid: int) -> tuple:
+        """(session id, subagent id or None) the conversation's first records name, or (None, None)."""
+        session, side, agent_id = None, False, None
+        for (blob,) in self.con.execute("SELECT extra_bin FROM messages WHERE conversation_id=? AND extra_bin IS "
+                                        "NOT NULL ORDER BY idx LIMIT ?", (cid, RECORD_SCAN)):
+            record, _problem = decode_record(blob)
+            if not isinstance(record, dict):
+                continue
+            payload = record.get("payload")
+            for holder in (record, payload if isinstance(payload, dict) else None):
+                if not isinstance(holder, dict):
+                    continue
+                names = ("sessionId", "session_id") + (("id",) if holder.get("type") in SESSION_RECORDS else ())
+                for name in names:
+                    value = holder.get(name)
+                    if session is None and isinstance(value, str) and UUID_TEXT.fullmatch(value):
+                        session = value
+                side = side or holder.get("isSidechain") is True
+                value = holder.get("agentId")
+                if agent_id is None and isinstance(value, str) and AGENT_ID.fullmatch(value):
+                    agent_id = value
+        return session, (agent_id if side else None)
+
+    def texts(self, cid: int, limit: int = -1) -> list:
+        return [row[0] or "" for row in self.con.execute(
+            "SELECT content FROM messages WHERE conversation_id=? ORDER BY idx LIMIT ?", (cid, limit))]
+
+    def openings(self, cid: int) -> list:
+        """Hashes of the conversation's first message, first two and first three (as many as it has)."""
+        found, digest = [], hashlib.blake2b(digest_size=16)
+        for text in self.texts(cid, OPENING):
+            digest.update(text[:OPENING_CHARS].encode() + b"\0")
+            found.append(digest.copy().digest())
+        return found
+
+    def sequence(self, cid: int, cache: dict) -> list:
+        if cid not in cache:
+            cache[cid] = [hashlib.blake2b(text.encode(), digest_size=16).digest() for text in self.texts(cid)]
+        return cache[cid]
+
+    def repeats(self, conversations: list, made_up: set) -> dict:
+        """{conversation: the one it repeats} for each conversation in `made_up` whose messages are, in order,
+        those of another conversation of its agent or the start of them. The other is kept: one with a real key,
+        or the longer, or at equal length the older."""
+        found = {}
+        by_agent = collections.defaultdict(list)
+        for cid, base in conversations:
+            by_agent[base].append(cid)
+        for base, cids in by_agent.items():
+            mine = [cid for cid in cids if cid in made_up]
+            if not mine:
+                continue
+            # A conversation that starts another starts with the same first message, two or three.
+            buckets = collections.defaultdict(list)
+            for cid in cids:
+                for depth, digest in enumerate(self.openings(cid), 1):
+                    buckets[(depth, digest)].append(cid)
+            cache: dict = {}
+            for cid in mine:
+                heads = self.openings(cid)
+                if not heads:
+                    continue
+                own = self.sequence(cid, cache)
+                for other in buckets[(len(heads), heads[-1])]:
+                    if other == cid:
+                        continue
+                    theirs = self.sequence(other, cache)
+                    if theirs[:len(own)] != own:
+                        continue
+                    if other not in made_up or len(theirs) > len(own) or other < cid:
+                        found[cid] = other
+                        break
+        return found
+
+    def listing(self, names: set | None) -> list:
+        """[((label, key), (messages, conversation), name)] of the conversations to settle: a key's copies
+        together, shortest first, so a copy that continues a shorter one extends it."""
+        self.con = self.open_db()
+        frames = unread_wal_frames(self.db_path)
+        if frames:
+            self.n["wal_frames_not_read"] = frames
+            log(f"cass's write-ahead log holds {frames} frame(s) written after its last checkpoint; this run "
+                "reads the database as of that checkpoint")
+        held, sessions = self.held_snapshot()
+        try:
+            rows = self.con.execute(
+                "SELECT c.id, a.slug, c.source_id, c.source_path, c.external_id, w.path FROM conversations c "
+                "JOIN agents a ON a.id = c.agent_id LEFT JOIN workspaces w ON w.id = c.workspace_id "
+                "ORDER BY c.id").fetchall()
+            wanted, conversations, made_up = [], [], set()
+            seen, identities = set(), collections.Counter()
+            for cid, slug, source, path, external, workdir in rows:
+                name = str(cid)
+                if names is not None and name not in names:
+                    take = False
+                else:
+                    take = True
+                    seen.add(name)
+                    self.n["conversations"] += 1
+                path = path or ""
+                base = CASS_AGENTS.get(slug)
+                # A made-up key comes from what names the conversation in cass, so a later run gives it the same
+                # key; conversations named alike are told apart by their order.
+                identity_text = "\n".join((slug or "", source or "", path, external or ""))
+                identities[identity_text] += 1
+                if identities[identity_text] > 1:
+                    identity_text += f"\n{identities[identity_text]}"
+                token = str(uuid.uuid5(TOKEN_SPACE, identity_text))
+                if base is None:
+                    if take:
+                        self.n["no_parser"] += 1
+                        self.n["placed_made_up"] += 1
+                        clean = slug if SLUG.fullmatch(slug or "") else "agent-" + token[:8]
+                        wanted.append({"cid": cid, "name": name, "base": "claude",
+                                       "label": f"claude-{LANE}-{clean}", "key": f"{LANE}-{token}.jsonl",
+                                       "how": "made_up", "path": path, "workdir": workdir, "records": False})
+                    continue
+                conversations.append((cid, base))
+                how, key, where = self.placed(base, path)
+                if how is None:
+                    session, side = self.named_session(cid)
+                    if session is not None:
+                        how = "record"
+                        key = f"{session}/subagents/agent-{side}.jsonl" if side and base == "claude" else \
+                            f"{session}.jsonl"
+                    else:
+                        how, key = "made_up", f"{LANE}-{token}.jsonl"
+                        made_up.add(cid)
+                if not take:
+                    continue
+                self.n["placed_" + how] += 1
+                if key in held[base]:
+                    self.n["key_in_archive"] += 1
+                    continue
+                if where is not None and os.path.lexists(where):
+                    self.n["live_file_left_for_capture"] += 1
+                    continue
+                if how == "record" and session_id(base, key) in sessions[base]:
+                    # Another file of this session is held: compare, as for a made-up key, before taking it.
+                    self.n["session_in_archive"] += 1
+                    made_up.add(cid)
+                wanted.append({"cid": cid, "name": name, "base": base, "label": f"{base}-{LANE}", "key": key,
+                               "how": how, "path": path, "workdir": workdir, "records": True})
+            repeats = self.repeats(conversations, {entry["cid"] for entry in wanted if entry["cid"] in made_up})
+            groups = collections.Counter((entry["label"], entry["key"]) for entry in wanted)
+            found = []
+            for entry in wanted:
+                entry["repeats"] = repeats.get(entry["cid"])
+                many = groups[(entry["label"], entry["key"])] > 1
+                size = self.con.execute("SELECT count(*) FROM messages WHERE conversation_id=?",
+                                        (entry["cid"],)).fetchone()[0] if many else 0
+                self.entries[entry["name"]] = entry
+                found.append(((entry["label"], entry["key"]), (size, entry["cid"]), entry["name"]))
+        except sqlite3.Error as error:
+            raise BadDatabase(f"{self.db_path}: {error}") from error
+        if names is not None:
+            self.n["names_not_found"] = len(names - seen)
+            if self.n["names_not_found"]:
+                log(f"{self.n['names_not_found']} named conversation(s) are not in cass's database")
+        found.sort()
+        return found
+
+    def rebuild(self, entry: dict):
+        """An open file holding the conversation's transcript lines. It has no name: it goes when it is closed."""
+        os.makedirs(self.scratch, mode=0o700, exist_ok=True)
+        out = tempfile.TemporaryFile(dir=self.scratch)  # noqa: SIM115 -- returned open; the caller closes it
+        try:
+            base, previous, headed = entry["base"], None, False
+            for role, created, content, blob in self.con.execute(
+                    "SELECT role, created_at, content, extra_bin FROM messages WHERE conversation_id=? ORDER BY idx",
+                    (entry["cid"],)):
+                record, problem = decode_record(blob) if entry["records"] else (None, None)
+                if problem:
+                    self.n["undecodable_records"] += 1
+                shape = shape_of(record) if record is not None else "none"
+                if shape == RECORD_SHAPES[base]:
+                    if blob == previous:
+                        # cass kept the line once for each message it made of it; the line goes once.
+                        self.n["repeated_records"] += 1
+                        continue
+                    previous = blob
+                else:
+                    previous = None
+                lines = message_lines(base, role, content, created, record, shape, entry["workdir"])
+                if lines and not headed:
+                    headed = True
+                    header = header_line(base, created, entry["workdir"])
+                    if header:
+                        out.write(dump_line(header))
+                for line in lines:
+                    out.write(dump_line(jsonable(line, self.n)))
+            out.flush()
+        except sqlite3.Error as error:
+            out.close()
+            raise Refused(f"cass's database could not be read for this conversation: {error}") from error
+        except BaseException:
+            out.close()
+            raise
+        return out
+
+    def prepare(self, name: str) -> tuple:
+        entry = self.entries[name]
+        row = {self.NAME: name, "agent": entry["label"], "key": entry["key"], "path": entry["path"],
+               "method": entry["how"]}
+        if entry["repeats"] is not None:
+            self.n["duplicate"] += 1
+            return dict(row, bytes=0, outcome="duplicate", repeats=str(entry["repeats"])), None
+        key = (entry["label"], entry["key"])
+        if key not in self.ours and (self.held_now(*key) or self.archive.listed(*key)):
+            self.n["key_in_archive_left_for_later"] += 1
+            return None, None
+        if not self.room(self.scratch, 0):
+            raise LowDisk()
+        content = self.rebuild(entry)
+        size = os.fstat(content.fileno()).st_size
+        if size == 0:
+            content.close()
+            self.n["empty"] += 1
+            return dict(row, bytes=0, outcome="empty"), None
+        if not self.room(self.scratch, 0):
+            content.close()
+            raise LowDisk()
+        return dict(row, bytes=size), content
+
+    def settle(self, row: dict, content) -> dict | None:
+        # Under the archive's lock: a capture pass may have stored the key under its own label since prepare.
+        if (row["agent"], row["key"]) not in self.ours and self.held_now(row["agent"], row["key"], fresh=True):
+            self.n["key_in_archive_left_for_later"] += 1
+            return None
+        return super().settle(row, content)
+
+    def run(self, names: set | None = None) -> dict:
+        try:
+            return super().run(names)
+        finally:
+            self.close_db()
+
+    def plan(self, names: set | None = None) -> dict:
+        """What a run would do, from cass's database and the archive's state. Rebuilds nothing; writes nothing."""
+        started = time.monotonic()
+        try:
+            found = self.listing(names)
+            done = self.read_ledger()
+            if self.recheck:
+                done = set()
+            new_keys = set()
+            for key, _order, name in found:
+                if name in done:
+                    self.n["settled_before"] += 1
+                elif self.entries[name]["repeats"] is not None:
+                    self.n["duplicate"] += 1
+                else:
+                    self.n["key_new"] += 1
+                    new_keys.add(key)
+            self.n["key_new_keys"] = len(new_keys)
+        finally:
+            self.close_db()
+        return self.summary(started)
+
+
 def run_options(parser, A) -> None:
     """The options both lanes take: what a run may do, how far it goes, and how it gives way."""
     parser.add_argument("--plan", action="store_true", help="print what a run would do and write nothing")
@@ -957,6 +1688,20 @@ def build_parser(A) -> argparse.ArgumentParser:
                           help="the home folder the roots are found below, to find them inside listed paths "
                           "(default: ~)")
     run_options(recovery, A)
+    cassdb = sub.add_parser("cassdb", help="rebuild and import the conversations only cass's database still "
+                            "holds, new keys only")
+    cassdb.add_argument("--db", default=None, metavar="FILE",
+                        help="cass's database (default: "
+                        "${XDG_DATA_HOME:-~/.local/share}/coding-agent-search/agent_search.db)")
+    cassdb.add_argument("--names", default=None, metavar="FILE",
+                        help="only the cass conversation ids listed in FILE, one per line")
+    cassdb.add_argument("--home", default=None, metavar="DIR",
+                        help="the home folder the roots are found below, to find them inside another "
+                        "machine's paths (default: ~)")
+    cassdb.add_argument("--scratch", default=None,
+                        help="folder for the rebuilt transcript while it is stored (default: the store's "
+                        "imports folder)")
+    run_options(cassdb, A)
     return parser
 
 
@@ -986,18 +1731,24 @@ def main(argv: list | None = None) -> int:
         if not importer.markers:
             log("no root folder is below the home folder, so no listed path can be placed; give --home")
             return 2
-    else:
+    if args.command in ("mirror", "cassdb") and args.names:
+        try:
+            with open(args.names, encoding="utf-8") as fh:
+                names = {line.strip() for line in fh if line.strip()}
+        except OSError as error:
+            log(f"cannot read {args.names}: {error.strerror or error}")
+            return 2
+    if args.command == "cassdb":
+        db = os.path.abspath(os.path.expanduser(args.db or default_cass_db()))
+        if not os.path.isfile(db):
+            log(f"no database file {db}")
+            return 2
+        importer = CassDbImporter(A, store, roots, db, home=args.home, scratch=args.scratch, **options)
+    elif args.command == "mirror":
         mirror = os.path.abspath(os.path.expanduser(args.mirror or default_mirror()))
         if not os.path.isdir(os.path.join(mirror, "manifests")):
             log(f"no manifests folder under {mirror}")
             return 2
-        if args.names:
-            try:
-                with open(args.names, encoding="utf-8") as fh:
-                    names = {line.strip() for line in fh if line.strip()}
-            except OSError as error:
-                log(f"cannot read {args.names}: {error.strerror or error}")
-                return 2
         importer = Importer(A, store, roots, mirror, scratch=args.scratch, new_keys_only=args.new_keys_only,
                             **options)
     try:
@@ -1005,6 +1756,9 @@ def main(argv: list | None = None) -> int:
     except A.StoreError as error:
         log(str(error))
         return 1
+    except BadDatabase as error:
+        log(f"cass's database cannot be read here, nothing imported: {error}")
+        return 2
     if args.json:
         print(json.dumps(report, sort_keys=True))
     else:

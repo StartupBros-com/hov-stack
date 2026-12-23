@@ -1,0 +1,15 @@
+# The omp (Oh My Pi, @oh-my-pi/pi-coding-agent) release hov-stack is tested against, and the
+# oldest release ./setup wires hov-stack into. scripts/omp-update.sh installs the pin; below the
+# minimum, setup prints that command and leaves omp alone.
+pin 19.5.1
+min 19.4.10
+
+# The pin's release binaries (github.com/can1357/oh-my-pi/releases/tag/v<pin>, asset omp-<platform>),
+# one sha256 per platform omp/lib/binary.sh knows. scripts/omp-update.sh refuses bytes that do not
+# match, and a platform with no line here. Bump these with the pin. For 19.5.1 (2026-12-12):
+# linux-x64 was computed from the downloaded bytes and matches the maker's SHA256SUMS.txt; the
+# other three are copied from that SHA256SUMS.txt, whose .p7s signature is not checked.
+sha256 linux-x64 c87d455208e2bb0787f5ede29384272aff0b1be833fe303cc53c0d494a893148
+sha256 linux-arm64 0ef2dd64f3e450be8bd8afaec574779296d7c38abff2cb43c393d434d6332dda
+sha256 darwin-arm64 1aed978fbff8fe8e735f0be59574be14ed9731037dfce09c16c9470ca974401f
+sha256 darwin-x64 8e1867dadaf86c2249ef1cf42455726f505d9208ca051396da17418013ac4298

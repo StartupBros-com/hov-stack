@@ -1,3 +1,7 @@
+> **Legacy (superseded).** This per-chore runbook predates the session model. The manual path
+> ([MANUAL.md](../MANUAL.md)) follows [session-run.md](session-run.md), and a bare `/token-eater`
+> follows [SKILL.md](../SKILL.md) with `scripts/eat.py`. Kept as history; don't follow it.
+
 # Review pipeline (optional)
 
 By default, token-eater opens a draft PR and leaves the review to you — run `/ce-code-review`, look it over yourself, or use whatever review flow you prefer. **Nothing in this pipeline replaces your final review, and token-eater never merges.**

@@ -1,3 +1,7 @@
+> **Legacy (superseded).** This per-chore runbook predates the session model. The manual path
+> ([MANUAL.md](../MANUAL.md)) follows [session-run.md](session-run.md), and a bare `/token-eater`
+> follows [SKILL.md](../SKILL.md) with `scripts/eat.py`. Kept as history; don't follow it.
+
 # Run loop
 
 The run loop is token-eater's end-to-end runbook. It spends the service(s) you chose on safe, gate-verifiable maintenance work, one chore at a time, until the backlog is empty or the credits run out.

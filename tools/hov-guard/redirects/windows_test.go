@@ -1,0 +1,98 @@
+package main
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
+)
+
+// What a Windows shell is handed reaches the disks Windows holds, and the one file this
+// WSL system lives in.
+func TestDecideWindows(t *testing.T) {
+	newLab(t).check(t, []decideCase{
+		{"a disk", "", `powershell.exe -NoProfile -Command "Clear-Disk -Number 1 -RemoveData"`, ruleWindows, "", "fixed"},
+		{"a volume, no -Command", "", `powershell.exe -NoProfile Format-Volume -DriveLetter E`, ruleWindows, "", "fixed"},
+		{"a volume from a pipe", "", `powershell.exe -c 'Get-Volume -DriveLetter E | Format-Volume -FileSystem NTFS'`, ruleWindows, "", "fixed"},
+		{"a partition", "", `pwsh.exe -ExecutionPolicy Bypass -Command 'Remove-Partition -DiskNumber 1 -PartitionNumber 2'`, ruleWindows, "", "fixed"},
+		{"a new table", "", `powershell.exe 'Initialize-Disk -Number 2'`, ruleWindows, "", "fixed"},
+		{"a disk, raised", "", `powershell.exe -c "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command \"Clear-Disk -Number 1\"'"`, ruleWindows, "", "fixed"},
+		{"format", "", `cmd.exe /c format E: /q /y`, ruleWindows, "", "fixed"},
+		{"diskpart, on a script", "", `diskpart.exe /s wipe.txt`, ruleWindows, "", "fixed"},
+		{"diskpart, by its path", "", `/mnt/c/Windows/System32/diskpart.exe /s wipe.txt`, ruleWindows, "", "fixed"},
+		{"diskpart, in a shell", "", `cmd.exe /c "echo clean | diskpart"`, ruleWindows, "", "fixed"},
+		{"the shadow copies", "", `cmd.exe /c vssadmin delete shadows /all /quiet`, ruleWindows, "", "fixed"},
+		{"the shadow copies, by wmic", "", `wmic.exe shadowcopy delete`, ruleWindows, "", "fixed"},
+		{"one shadow copy, by wmic in a shell", "", `powershell.exe -c 'wmic shadowcopy where "ID=1" delete'`, ruleWindows, "", "fixed"},
+		{"a disk, not tried out", "", `powershell.exe -c 'Clear-Disk -Number 1 -WhatIf:$false'`, ruleWindows, "", "fixed"},
+		{"a disk, tried out by name", "", `powershell.exe -c 'Clear-Disk -Number 1 -WhatIf:$true'`, "", "", ""},
+		{"a profile, options together", "", `cmd.exe /c 'rd /q/s C:\Users\me'`, ruleWindows, "", "fixed"},
+		{"a profile, options against the name", "", `cmd.exe /c 'rd/s/q C:\Users\me'`, ruleWindows, "", "fixed"},
+		{"a list, options together", "", `cmd.exe /c 'dir /s/b C:\Users\me'; wmic.exe shadowcopy list brief`, "", "", ""},
+		{"the backups", "", `wbadmin.exe delete catalog -quiet`, ruleWindows, "", "fixed"},
+		{"a profile", "", `powershell.exe -Command 'Remove-Item -Recurse -Force C:\Users\me'`, ruleWindows, "", "fixed"},
+		{"a profile, quoted twice", "", `powershell.exe -Command "Remove-Item -Path \"C:\\Users\\me\\\" -Recurse"`, ruleWindows, "", "fixed"},
+		{"a profile, its contents", "", `powershell.exe -c 'rm -r -fo C:/Users/me/*'`, ruleWindows, "", "fixed"},
+		{"a profile, by its variable", "", `powershell.exe -c 'cd C:\; ri $env:USERPROFILE -Recurse'`, ruleWindows, "", "fixed"},
+		{"a profile, by cmd", "", `cmd.exe /c 'rd /s /q %USERPROFILE%'`, ruleWindows, "", "fixed"},
+		{"a drive", "", `cmd.exe /c del /s /q 'D:\*'`, ruleWindows, "", "fixed"},
+		{"Windows itself", "", `cmd.exe /c 'rmdir /S /Q C:\Windows'`, ruleWindows, "", "fixed"},
+		{"a profile, by .NET", "", `powershell.exe -c "[System.IO.Directory]::Delete('C:\Users\me', \$true)"`, ruleWindows, "", "fixed"},
+		{"this home, from outside", "", `powershell.exe -c 'Remove-Item -Recurse \\wsl.localhost\Ubuntu\home\me'`, ruleWindows, "", "fixed"},
+		{"the disk of this system", "", `powershell.exe -c 'Remove-Item C:\Users\me\AppData\Local\wsl\{ab12}\ext4.vhdx'`, ruleWindows, "", "fixed"},
+
+		{"a profile, listed into it", "", `powershell.exe -c 'Get-ChildItem C:\Users\me -Force | Remove-Item -Recurse -Force'`, ruleWindows, "", "fixed"},
+		{"a physical disk", "", `powershell.exe -c 'Reset-PhysicalDisk -FriendlyName x'`, ruleWindows, "", "fixed"},
+		{"a disk, in capitals", "", `PowerShell.exe -c 'Clear-Disk -Number 1'`, ruleWindows, "", "fixed"},
+		{"a profile, in capitals", "", `CMD.EXE /c 'rd /s /q C:\Users\me'`, ruleWindows, "", "fixed"},
+		{"diskpart, in capitals", "", `Diskpart.exe /s wipe.txt`, ruleWindows, "", "fixed"},
+		{"a profile, in a block", "", `powershell.exe -c '& {Remove-Item C:\Users\me -Recurse}'`, ruleWindows, "", "fixed"},
+		{"a profile, a switch with a value", "", `powershell.exe -c 'Remove-Item -Recurse:$true C:\Users\me'`, ruleWindows, "", "fixed"},
+		{"a disk, the answer kept", "", `powershell.exe -c '$null = Clear-Disk -Number 1'`, ruleWindows, "", "fixed"},
+		{"format, options first", "", `cmd.exe /c 'format /q E:'`, ruleWindows, "", "fixed"},
+		{"a disk, second for another shell", "", `powershell.exe -c "Start-Process pwsh -ArgumentList '-NoProfile -Command \"cd x; Clear-Disk -Number 1\"'"`, ruleWindows, "", "fixed"},
+		{"looking for the words", "", `powershell.exe -c "Select-String -Path x.log -Pattern 'error|diskpart'"`, "", "", ""},
+		{"looking for the words in a pipe", "", `powershell.exe -c "Get-Content x.log | Select-String 'timeout|Clear-Disk'"`, "", "", ""},
+		{"a word kept", "", `powershell.exe -c '$name = "Clear-Disk"; Get-Command $name'`, "", "", ""},
+		{"a filtered list", "", `powershell.exe -c 'Get-ChildItem C:\Users\me -Filter *.tmp | Remove-Item -Recurse'`, "", "", ""},
+		{"a list narrowed on the way", "", `powershell.exe -c 'gci C:\Users\me | ? Name -like "tmp*" | ri -Recurse'`, "", "", ""},
+		{"a build folder", "", `powershell.exe -Command 'Remove-Item -Recurse -Force C:\Users\me\code\app\dist'`, "", "", ""},
+		{"a temporary folder", "", `cmd.exe /c 'rd /s /q %TEMP%\build'`, "", "", ""},
+		{"a profile, not recursive", "", `powershell.exe -c 'Remove-Item C:\Users\me\a.txt; Get-ChildItem C:\Users\me -Recurse'`, "", "", ""},
+		{"tried out", "", `powershell.exe -c 'Remove-Item -Recurse C:\Users\me -WhatIf'`, "", "", ""},
+		{"its help", "", `powershell.exe -c 'Get-Help Clear-Disk; Get-Command Format-Volume'`, "", "", ""},
+		{"formatting text", "", `powershell.exe -c 'Get-Process | Format-Table; "{0}" -f 1'`, "", "", ""},
+		{"copying a disk image", "", `powershell.exe -c 'Copy-Item ext4.vhdx E:\backup\'`, "", "", ""},
+		{"a script", "", `powershell.exe -File 'C:\Users\me\clean.ps1'`, "", "", ""},
+		{"looking at the shadow copies", "", `vssadmin.exe list shadows`, "", "", ""},
+	})
+}
+
+// A folder a Windows shell removes is judged where this system sees it, by the rule for rm.
+func TestDecideWindowsDrives(t *testing.T) {
+	l := newLab(t)
+	for _, c := range []struct {
+		cwd, command string
+		judged       []string
+	}{
+		{"", `powershell.exe -c 'Remove-Item -Recurse -Force Q:\Old\Documents'`, []string{"/mnt/q/Old/Documents"}},
+		{"", `cmd.exe /c 'rd /s /q "Q:\Users\me\Documents"'`, []string{"/mnt/q/Users/me/Documents"}},
+		{"", `powershell.exe -c 'gci Q:\Old\Documents | ri -Recurse'`, []string{"/mnt/q/Old/Documents"}},
+		{"", `powershell.exe -c 'Remove-Item -Recurse Q:\Old\*'`, []string{"/mnt/q/Old"}},
+		{"/mnt/q/Old", `powershell.exe -c 'Remove-Item -Recurse Documents'`, []string{"/mnt/q/Old/Documents"}},
+		{"/home/me", `powershell.exe -c 'Remove-Item -Recurse Documents'`, nil},
+		{"", `powershell.exe -c 'Copy-Item -Recurse Q:\Old\Documents E:\x; Remove-Item a.txt'`, nil},
+		{"", `powershell.exe -c 'Remove-Item -Recurse Q:\Old\Documents -WhatIf'`, nil},
+	} {
+		var judged []string
+		d := l.decider()
+		d.removal = func(_ string, operands []string, _ string) keep.Verdict {
+			judged = append(judged, operands...)
+			return keep.Verdict{Reason: keep.Outside, Path: operands[0]}
+		}
+		a := d.decide(request{Command: c.command, Cwd: c.cwd})
+		if !slices.Equal(judged, c.judged) || (a.Decision == "deny") != (c.judged != nil) {
+			t.Errorf("%s: judged %q and gave %s, want %q", c.command, judged, a.Decision, c.judged)
+		}
+	}
+}

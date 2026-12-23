@@ -56,18 +56,34 @@ fi
 [ "${TEST_JOURNAL_RC:-0}" -eq 0 ] || exit "$TEST_JOURNAL_RC"
 if [ -n "${TEST_JOURNAL_FILE:-}" ]; then
   entries=$(cat "$TEST_JOURNAL_FILE")
-  lines=20 format=cat
+  lines=20 format=cat fields="" since="" matches=()
   while [ "$#" -gt 0 ]; do
     case $1 in
       -n) lines=$2; shift ;;
       -o) format=$2; shift ;;
-      --output-fields=*) ;;
-      *=*) entries=$(printf '%s\n' "$entries" | jq -c --arg k "${1%%=*}" --arg v "${1#*=}" 'select(.[$k] == $v)') ;;
+      --since) since=${2#@}; shift ;;
+      --output-fields=*) fields=${1#--output-fields=} ;;
+      *=*) matches+=("$1") ;;
     esac
     shift
   done
+  # FIELD=VALUE matches as journalctl applies them: the same field given twice
+  # is an OR, different fields are an AND.
+  if [ "${#matches[@]}" -gt 0 ]; then
+    entries=$(printf '%s\n' "$entries" | jq -c --args '
+      (reduce ($ARGS.positional[] | capture("^(?<k>[^=]+)=(?<v>.*)$")) as $p ({}; .[$p.k] += [$p.v])) as $m
+      | select(. as $e | $m | to_entries | all(.key as $k | .value | any(. == $e[$k])))' "${matches[@]}")
+  fi
+  # --since @EPOCH keeps entries at or after it, by their microsecond timestamp.
+  if [ -n "$since" ]; then
+    entries=$(printf '%s\n' "$entries" | jq -c --argjson s "$since" \
+      'select(((.__REALTIME_TIMESTAMP // "0") | tonumber) >= $s * 1000000)')
+  fi
   if [ "$format" = json ]; then
     printf '%s\n' "$entries" | tail -n "$lines"
+  elif [ -n "$fields" ]; then
+    # -o cat --output-fields=F prints F's value per entry, as journalctl does.
+    printf '%s\n' "$entries" | tail -n "$lines" | jq -r --arg f "${fields%%,*}" '.[$f] // empty'
   else
     printf '%s\n' "$entries" | tail -n "$lines" | jq -r '.MESSAGE'
   fi
@@ -557,6 +573,142 @@ if [ "$(pages)" -eq 2 ] && grep -q 'backup refused: sensitive indicator found' "
 else
   bad "8q: JSM changes muted backup/security failure"
 fi
+
+# 11. One page per failure streak, plus a reminder (#1339).
+# Every case pages once for real (so the script writes its own stamp), then
+# backdates that stamp past the cooldown and plants the manager records the
+# streak rule reads: F = "Failed with result", S = a start job that finished
+# with JOB_RESULT=done. Offsets are seconds relative to now.
+now_s=$(date +%s)
+streak_journal() {
+  local spec kind t
+  : >"$TMP/streak.jsonl"
+  for spec in "$@"; do
+    kind=${spec%%:*} t=$((now_s + ${spec#*:}))
+    if [ "$kind" = S ]; then
+      printf '{"USER_UNIT":"backup-harness.service","MESSAGE_ID":"39f53479d3a045ac8e11786248231fbf","JOB_RESULT":"done","MESSAGE":"Finished","__REALTIME_TIMESTAMP":"%s000000"}\n' "$t"
+    else
+      printf '{"USER_UNIT":"backup-harness.service","MESSAGE_ID":"d9b373ed55a64feb8242e02dbe79a49c","MESSAGE":"Failed","__REALTIME_TIMESTAMP":"%s000000"}\n' "$t"
+    fi >>"$TMP/streak.jsonl"
+  done
+  # The failing run's own output, for the tail read (default invocation id).
+  printf '{"_SYSTEMD_INVOCATION_ID":"f9b7ae2557204e71900a7d4d69f7784d","MESSAGE":"memory push refused","__REALTIME_TIMESTAMP":"%s000000"}\n' "$now_s" >>"$TMP/streak.jsonl"
+}
+# streak_case <seconds since the last page> <records...>: pages once, backdates
+# the stamp, plants the records, runs the second failure; stderr in $TMP/serr.
+streak_case() {
+  local age=$1; shift
+  reset
+  run backup-harness.service >/dev/null 2>&1
+  plant_stamps "$((now_s - age))" || bad "11: no stamp was created to backdate"
+  streak_journal "$@"
+  ( export TEST_JOURNAL_FILE="$TMP/streak.jsonl"; run backup-harness.service >/dev/null 2>"$TMP/serr" ) || true
+}
+
+# 11a. still failing, nothing succeeded since the page 2 h ago: no second page.
+# The success 3 h ago is BEFORE the page, so it must not start a new streak.
+streak_case 7200 S:-10800 F:-60
+[ "$(pages)" -eq 1 ] && ok "11a: a failure inside its streak does not page again" \
+  || bad "11a: an unchanged failure streak paged again (pages: $(pages))"
+grep -q 'suppressed: backup-harness.service has failed 1 time(s) with no successful run' "$TMP/serr" \
+  && ok "11a: the suppression is logged with the failure count" \
+  || bad "11a: suppression not explained: $(cat "$TMP/serr")"
+
+# 11b. PLANTED NEGATIVE: a success since the page starts a new streak, which pages.
+streak_case 7200 S:-600 F:-60
+[ "$(pages)" -eq 2 ] && ok "11b: a failure after a success pages as a new streak" \
+  || bad "11b: a new failure streak was suppressed (pages: $(pages))"
+
+# 11c. past the reminder interval the streak pages again, and says so.
+streak_case 73000 F:-40000 F:-60
+[ "$(pages)" -eq 2 ] && ok "11c: a streak older than UNIT_ALERT_REPEAT pages a reminder" \
+  || bad "11c: no reminder after the repeat interval (pages: $(pages))"
+sed -n '/^ARGS:/{n;n;p}' "$TMP/calls" | tail -1 | grep -q '^Still failing: 2 failed run(s) and no successful run since the last alert at ' \
+  && ok "11c: the reminder's second line says it is still failing, with the count" \
+  || bad "11c: reminder body wrong: $(tail -n +2 "$TMP/calls" | head -20)"
+
+# 11d. PLANTED NEGATIVE: an unreadable journal never suppresses.
+reset
+run backup-harness.service >/dev/null 2>&1
+plant_stamps "$((now_s - 7200))" || bad "11d: no stamp"
+streak_journal F:-60
+( export TEST_JOURNAL_FILE="$TMP/streak.jsonl" TEST_JOURNAL_RC=1; run backup-harness.service >/dev/null 2>"$TMP/serr" ) || true
+[ "$(pages)" -eq 2 ] && ok "11d: a journal read failure pages" || bad "11d: a failed journal read suppressed the page"
+grep -q 'cannot tell from the journal' "$TMP/serr" && ok "11d: the unreadable journal is named" \
+  || bad "11d: no diagnostic for the unreadable journal: $(cat "$TMP/serr")"
+
+# 11e. PLANTED NEGATIVE: a journal that does not show THIS failure is not
+# trusted to prove "no success since" either (journald may be behind, or the
+# disk full): the only failure record predates the page, so it pages.
+: >"$TMP/jargs"
+( export TEST_JARGS="$TMP/jargs"; streak_case 7200 F:-9000 )
+[ "$(pages)" -eq 2 ] && ok "11e: a journal missing the current failure pages" \
+  || bad "11e: suppressed on a journal that could not see the failure (pages: $(pages))"
+# The streak reads are the ones with --since. A read that worked but did not
+# show the failure is retried once, never more (the 60 s unit budget).
+[ "$(grep -c -e '--since' "$TMP/jargs")" -eq 2 ] && ok "11e: a read without the failure is retried exactly once" \
+  || bad "11e: streak reads were not 2: $(grep -c -e '--since' "$TMP/jargs")"
+
+# 11f. a hung journal is bounded, pages, and is read only once: the unit's
+# TimeoutStartSec is 60 s, and three hung reads plus the tail read and the
+# send's 15 s would not fit in it.
+reset
+run backup-harness.service >/dev/null 2>&1
+plant_stamps "$((now_s - 7200))" || bad "11f: no stamp"
+: >"$TMP/jargs"
+( export TEST_JOURNAL_HANG=1 UNIT_ALERT_JOURNAL_TIMEOUT=1 UNIT_ALERT_JOURNAL_LINES=1 TEST_JARGS="$TMP/jargs"; run backup-harness.service >/dev/null 2>&1 ) || true
+[ "$(pages)" -eq 2 ] && ok "11f: a hung journal does not suppress the page" || bad "11f: a hung journal suppressed the page"
+[ "$(grep -c -e '--since' "$TMP/jargs")" -eq 1 ] && ok "11f: a hung streak read is not retried" \
+  || bad "11f: a hung journal was read $(grep -c -e '--since' "$TMP/jargs") times by the streak rule"
+
+# 11k. a read whose output is not the journal's JSON pages without a retry.
+reset
+run backup-harness.service >/dev/null 2>&1
+plant_stamps "$((now_s - 7200))" || bad "11k: no stamp"
+: >"$TMP/jargs"
+( export TEST_JARGS="$TMP/jargs"; run backup-harness.service >/dev/null 2>"$TMP/serr" ) || true
+[ "$(pages)" -eq 2 ] && grep -q 'cannot tell from the journal' "$TMP/serr" \
+  && ok "11k: unparseable journal output pages and says why" \
+  || bad "11k: unparseable journal output suppressed or went unexplained: $(cat "$TMP/serr")"
+[ "$(grep -c -e '--since' "$TMP/jargs")" -eq 1 ] && ok "11k: unparseable output is not retried" \
+  || bad "11k: unparseable output was read $(grep -c -e '--since' "$TMP/jargs") times"
+
+# 11g. UNIT_ALERT_REPEAT=0 turns the rule off: the cooldown alone decides.
+reset
+run backup-harness.service >/dev/null 2>&1
+plant_stamps "$((now_s - 7200))" || bad "11g: no stamp"
+streak_journal F:-60
+( export TEST_JOURNAL_FILE="$TMP/streak.jsonl" UNIT_ALERT_REPEAT=0; run backup-harness.service >/dev/null 2>&1 ) || true
+[ "$(pages)" -eq 2 ] && ok "11g: UNIT_ALERT_REPEAT=0 pages every failure past the cooldown" \
+  || bad "11g: UNIT_ALERT_REPEAT=0 still suppressed"
+
+# 11h. an unusable value is named and falls back to the default, so it suppresses.
+reset
+run backup-harness.service >/dev/null 2>&1
+plant_stamps "$((now_s - 7200))" || bad "11h: no stamp"
+streak_journal F:-60
+( export TEST_JOURNAL_FILE="$TMP/streak.jsonl" UNIT_ALERT_REPEAT=20h; run backup-harness.service >/dev/null 2>"$TMP/serr" ) || true
+grep -q "ignoring unusable UNIT_ALERT_REPEAT='20h'" "$TMP/serr" && ok "11h: unusable UNIT_ALERT_REPEAT is named on stderr" \
+  || bad "11h: bad UNIT_ALERT_REPEAT swallowed: $(cat "$TMP/serr")"
+[ "$(pages)" -eq 1 ] && ok "11h: the default interval applies instead" || bad "11h: fallback did not apply (pages: $(pages))"
+
+# 11i. the privacy policy keeps the streak rule out of the journal entirely.
+reset
+run backup-harness.service >/dev/null 2>&1
+plant_stamps "$((now_s - 7200))" || bad "11i: no stamp"
+: >"$TMP/jargs"
+( export UNIT_ALERT_JOURNAL_LINES=0 TEST_JARGS="$TMP/jargs"; run backup-harness.service >/dev/null 2>&1 ) || true
+[ ! -s "$TMP/jargs" ] && ok "11i: zero-line privacy policy makes no streak journal call" \
+  || bad "11i: privacy unit's streak check read the journal: $(cat "$TMP/jargs")"
+[ "$(pages)" -eq 2 ] && ok "11i: a privacy unit keeps the cooldown-only behaviour" || bad "11i: privacy unit was suppressed"
+
+# 11j. the cooldown still wins inside its window, before any journal read.
+reset
+run backup-harness.service >/dev/null 2>&1
+: >"$TMP/jargs"
+( export TEST_JARGS="$TMP/jargs"; run backup-harness.service >/dev/null 2>&1 ) || true
+[ "$(pages)" -eq 1 ] && [ ! -s "$TMP/jargs" ] && ok "11j: inside the cooldown nothing reads the journal" \
+  || bad "11j: cooldown path read the journal or paged (pages: $(pages)): $(cat "$TMP/jargs")"
 
 # ── 9. wiring: the units that must page, and the template that pages ─────────
 for u in backup-harness codex-auto-update dcg-auto-update docker-hygiene mcp-servers-update pkg-cache-prune reclaim-sweep session-archive session-search skills-update tools-auto-update wt-sweep; do
