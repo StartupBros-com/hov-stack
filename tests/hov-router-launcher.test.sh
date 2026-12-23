@@ -91,7 +91,7 @@ SH
 cat > "$STUB_BIN/curl" <<'SH'
 #!/usr/bin/env bash
 # Records its full invocation, then validates the production probe contract
-# before answering: key-gated /api/api-keys target and auth supplied via a -K
+# before answering: key-gated /v1/models?client_version= target and auth supplied via a -K
 # config file carrying an x-api-key header line. An argv-borne auth header
 # (Authorization or x-api-key) is recorded as a leak. Wrong endpoint or
 # missing auth answers 000 so a contract regression surfaces as failures.
@@ -101,13 +101,15 @@ url_ok=0 auth_ok=0 prev=
 for a in "$@"; do
   if [ "$prev" = "-K" ] && grep -q 'x-api-key' "$a" 2>/dev/null; then auth_ok=1; fi
   case "$a" in
-    *"/api/api-keys") url_ok=1 ;;
+    *"/v1/models?client_version="*) url_ok=1 ;;
     *Authorization*|*x-api-key*) echo "argv-auth-leak" >> "$CURL_STUB_RECORD" ;;
   esac
   prev=$a
 done
 if [ "$url_ok" = 1 ] && [ "$auth_ok" = 1 ]; then
+  # The real curl prints the status, then exits 63: --max-filesize refuses the body.
   printf '%s' "${HOV_ROUTER_TEST_HTTP_CODE:-200}"
+  exit 63
 else
   printf '000'
 fi
@@ -177,8 +179,13 @@ grep -q '^API_FORCE_IDLE_TIMEOUT=false$' "$RECORD" && ok || bad "200: missing ga
 no_login_token "200"
 [ "${CLAUDE_CODE_OAUTH_TOKEN-}" = "$FIXTURE_OAUTH" ] && ok || bad "200: env login token removed from the parent shell"
 grep -q 'settings' "$RECORD" && bad "200: proxied path passed a settings overlay" || ok
-grep -q '/api/api-keys' "$CURL_RECORD" && ok \
+grep -q 'client_version=hov-launcher' "$CURL_RECORD" && ok \
   || bad "200: probe did not target the key-gated endpoint: $(cat "$CURL_RECORD")"
+
+# ---- 1b. probe 404: key accepted, router has no catalog yet: still proxied ---
+run_claude 404 0 --continue
+grep -q "ANTHROPIC_BASE_URL=https://" "$RECORD" && [ "$(log_lines)" = 0 ] && ok \
+  || bad "404: a valid key on a freshly started router did not launch through it: $(cat "$TMP/stderr")"
 
 # ---- 2. probe 401: key-invalid fallback, neutralized both layers -----------
 run_claude 401 0
