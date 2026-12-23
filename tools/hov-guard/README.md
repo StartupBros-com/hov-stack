@@ -83,7 +83,7 @@ Among the calls that do reach it, these go through:
 - the account folders (`.ssh` and the rest) when the account has no passwd record and `HOME` points into scratch, since the home folder is then unknown;
 - a linked worktree whose only unsaved state is commits on a detached `HEAD`, which `git worktree remove` lets go too.
 
-**Refusal record.** Each refusal appends one line (time, reason, resolved path, whether the call named everything in it, working directory) to `${XDG_STATE_HOME:-~/.local/state}/hov-guard/rm-refusals.jsonl`. A refusal two scripts down is often printed where nobody reads it; this file is how the operator counts what the switch stopped before deciding whether to keep it on. A removal let through by `HOV_GUARD_REMOVE` adds a line too (`reason: "override"`, with the reason it cleared), because a check whose refusals are overridden as a matter of course is friction and not protection. `via` says which part wrote the line: `rm` for the stand-in, `hook` for the command check. Nothing reads it back, and deleting it loses only that count.
+**Refusal record.** Each refusal appends one line (time, reason, resolved path, whether the call named everything in it, working directory) to `${XDG_STATE_HOME:-~/.local/state}/hov-guard/rm-refusals.jsonl`. A refusal two scripts down is often printed where nobody reads it; this file is how the operator counts what the switch stopped before deciding whether to keep it on. A removal let through by `HOV_GUARD_REMOVE` adds a line too (`reason: "override"`, with the reason it cleared), because a check whose refusals are overridden as a matter of course is friction and not protection. `via` says which part wrote the line: `rm` and `git` for the stand-ins, `hook` for the command check. Nothing reads it back, and deleting it loses only that count.
 
 **Tests.** `go test ./...` in `tools/hov-guard/redirects`. `TestIncidentInAThrowawayRoot` builds an empty root with bubblewrap, makes an invented home with real checkouts and worktrees in it, and runs 26 destructive commands and 10 routine ones against the stand-in, once first on `PATH` and once behind another stand-in. Each destructive command is run twice: with the check on it must leave the files and print the refusal, and with `HOV_GUARD_RM=off` the same command must destroy them, so a case that would have been harmless anyway fails. The second run is left out for one case, the removal of `/`, which GNU `rm` refuses by itself. Without bubblewrap the test is skipped and says so; `HOV_GUARD_TEST_NEEDS_ROOT=1`, which CI sets, makes that a failure. The script it runs, `cmd/hov-rm/testdata/incident.sh`, deletes for real and refuses to start outside that root.
 
@@ -97,7 +97,7 @@ Before a command that can discard such changes, it runs `work-copies.py save --w
 work-copies: copied 3 changed files first. To get them back: <path>/work-copies.py restore <id> <new empty folder>
 ```
 
-Then git runs with the arguments it was given. The stand-in refuses nothing. When the copy fails, or takes more than 20 seconds, it says so and git runs all the same.
+Then git runs with the arguments it was given. When the copy fails, or takes more than 20 seconds, it says so and git runs all the same.
 
 It copies before:
 
@@ -106,11 +106,22 @@ It copies before:
 - `--abort` and `--skip` of a merge, rebase, cherry-pick, revert or `am`;
 - `worktree remove`, of the worktree it names.
 
+**It refuses what nothing brings back.** A few commands erase the places every other loss is recovered from, or files no copy holds. For those the stand-in first asks git what would go, and refuses the call only when that is not nothing:
+
+| The command | Refused when it would take | Runs |
+| --- | --- | --- |
+| `git prune`, and `git gc --prune=now` or with `gc.pruneExpire=now` | a commit, or a staged version of a file, that no branch, tag, reflog or index leads to: a dropped stash, an amended commit, a deleted branch | in a tidy repository, or with an age such as `2.weeks.ago` |
+| `git reflog expire --expire=now` or `--expire-unreachable=now`, and `git gc` with a `gc.reflogExpire` of now | a commit only the reflog leads to, which every stash but the newest is | when there is none |
+| `git push --mirror`, a push from a clone made with `--mirror`, and `git push --prune` | a branch or tag on the remote that this clone does not have; for a mirror also one that has moved on without it | when it only adds, or moves branches forward |
+| `git clean -x` and `-X` | an ignored folder that is not one a build makes again (`node_modules`, `.next`, `dist`, `.venv` and the like), an ignored file over 5 MB or past the first 1,000, or any ignored file when no copy could be made | when what it takes is rebuilt or was just copied, or when every path it is given is the plain name of an ignored one (`git clean -xdf node_modules .cache`; not a pattern, and not `.`) |
+
+`now`, `all` and `0` are the ages that spare nothing. The refusal says what would have gone, exits 1 and changes nothing, and there is no override in it: the operator can run the command in a terminal of their own. A push that git itself turns down ends in git's own words and exit code. When the check fails in another way (two minutes without a reply), the call is refused. Every other git command is passed on without waiting for any of this. A repository in a temporary folder is not checked, and neither is a push to one.
+
 An alias is read as what it stands for, and `-C`, `--git-dir` and `--work-tree` are followed. The copy holds modified, staged and untracked files. Ignored files are in it only for `clean -x`, `clean -X` and `worktree remove`, which take them too, and then not the ones inside an ignored folder such as `node_modules`. Such a file can hold a secret (`.env`); the store is readable by its owner only and drops a copy after seven days.
 
 **Install and switch on.** The installer above builds both stand-ins, and whatever puts the folder on `PATH` for `rm` puts `git` there too. `HOV_GUARD_GIT=off` in the environment turns this one off by itself. It needs a store that `work-copies.timer` or one `work-copies.py save` has made; without one it does nothing. `HOV_GUARD_SAVER` names another `work-copies.py`.
 
-**What it costs.** 2 to 4 ms on every `git` call (medians of 40 calls on one busy workstation: `rev-parse` 3.3 ms against 1.5 ms at one load, 6.0 ms against 2.2 ms at twice that), and 0.1 to 0.2 s more on a call that discards something. The first copy of a checkout with 978 changed files took 1.4 s.
+**What it costs.** 2 to 4 ms on every `git` call (medians of 40 calls on one busy workstation: `rev-parse` 3.3 ms against 1.5 ms at one load, 6.0 ms against 2.2 ms at twice that), and 0.1 to 0.2 s more on a call that discards something. A prune of every age waits for `git fsck`, which took 2 to 5 s in three repositories with 700 to 21,000 loose ends. The first copy of a checkout with 978 changed files took 1.4 s.
 
 **What it does not see.**
 
@@ -120,10 +131,11 @@ An alias is read as what it stands for, and `-C`, `--git-dir` and `--work-tree` 
 - An ignored file that a branch, a merge or a hard reset overwrites because the other side tracks it, or that `sparse-checkout` removes.
 - An edit that another agent saves in the last moment before git runs. The copier looks again until nothing has moved, up to four times, and git starts right after. Edits timed to land in that gap were lost over 10 to 20 ms with 3 changed files, and up to 0.1 s with 1,000 on a loaded machine; without the second look it was 80 ms and 0.4 s.
 - A checkout in a temporary folder, which it does not copy. A bare repository with a work tree of its own (dotfiles are often kept that way): the copy fails, says so, and git runs.
-- A stash that is dropped. Its commit stays in the repository until `git gc` removes it.
+- An ignored file or folder that another agent makes between the last check and `git clean`. The check runs again after the copy; what is left is 12 to 45 ms in a checkout of 4,100 files, and then the time git takes to delete.
+- Loose ends that go by another road: `git repack -a -d`, `gc --prune=1.minute.ago`, `git filter-repo`, or a plain `git gc` two weeks later. A repository inside the checkout that `git clean -ffd` deletes, unless git ignores its folder.
 - The loss of the disk. The store is on this machine.
 
-**Tests.** `go test ./cmd/hov-git` in `tools/hov-guard/redirects`. Script files write changes in a throwaway checkout and discard them with the built program first on `PATH` and the real git behind it; each test then runs the command that was printed and compares the files.
+**Tests.** `go test ./cmd/hov-git` in `tools/hov-guard/redirects`. Script files write changes in a throwaway checkout and discard them with the built program first on `PATH` and the real git behind it; each test then runs the command that was printed and compares the files. Each refused command runs twice: with the check on nothing may change, and with `HOV_GUARD_GIT=off` the same command must lose something.
 
 ## The command check (Linux, off by default)
 

@@ -8,7 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -149,6 +151,36 @@ type bench struct {
 	env        []string
 }
 
+var (
+	building sync.Mutex
+	built    = map[string]string{}
+	builtIn  string
+)
+
+func TestMain(m *testing.M) {
+	builtIn, _ = os.MkdirTemp("", "hov-git-test-")
+	code := m.Run()
+	os.RemoveAll(builtIn)
+	os.Exit(code)
+}
+
+// program builds this one with those linker flags, once.
+func program(t *testing.T, flags string) string {
+	t.Helper()
+	building.Lock()
+	defer building.Unlock()
+	if built[flags] == "" {
+		path := filepath.Join(builtIn, strconv.Itoa(len(built)))
+		compile := exec.Command("go", "build", "-ldflags", flags, "-o", path, ".")
+		compile.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := compile.CombinedOutput(); err != nil {
+			t.Fatalf("go build: %v\n%s", err, out)
+		}
+		built[flags] = path
+	}
+	return built[flags]
+}
+
 func setUp(t *testing.T, flags string) bench {
 	t.Helper()
 	for _, tool := range []string{"git", "python3"} {
@@ -170,10 +202,8 @@ func setUp(t *testing.T, flags string) bench {
 			t.Fatal(err)
 		}
 	}
-	compile := exec.Command("go", "build", "-ldflags", flags, "-o", root+"/bin/git", ".")
-	compile.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := compile.CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
+	if err := os.Link(program(t, flags), root+"/bin/git"); err != nil {
+		t.Fatal(err)
 	}
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")

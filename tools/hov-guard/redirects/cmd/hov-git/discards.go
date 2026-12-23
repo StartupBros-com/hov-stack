@@ -23,7 +23,7 @@ var valued = words("-C -c --git-dir --work-tree --namespace --config-env --super
 var own = words(`add am apply archive bisect blame branch cat-file check-ignore checkout checkout-index
 	cherry cherry-pick clean clone commit commit-tree config count-objects describe diff diff-files
 	diff-index diff-tree fetch for-each-ref format-patch fsck gc grep hash-object help init log
-	ls-files ls-remote ls-tree merge merge-base merge-tree mv name-rev notes pull push range-diff
+	ls-files ls-remote ls-tree merge merge-base merge-tree mv name-rev notes prune pull push range-diff
 	read-tree rebase reflog remote reset restore rev-list rev-parse revert rm shortlog show show-ref
 	sparse-checkout stash status submodule switch symbolic-ref tag update-index update-ref var
 	version worktree write-tree`)
@@ -66,8 +66,8 @@ func (c call) discards() (loses, ignored bool, tree string) {
 		staged := o.short['S'] || o.has("--staged")
 		return !staged || o.short['W'] || o.has("--worktree"), false, ""
 	case "clean":
-		o := options(c.rest, "e")
-		return !o.short['n'] && !o.has("--dry-run"), o.short['x'] || o.short['X'], ""
+		o := options(c.rest, "e", "--exclude")
+		return !o.dry, o.short['x'] || o.short['X'], ""
 	case "rm", "mv":
 		o := options(c.rest, "")
 		return (o.short['f'] || o.has("--force")) && !o.has("--cached") && !o.short['n'] && !o.has("--dry-run"), false, ""
@@ -150,11 +150,13 @@ type parsed struct {
 	short    map[byte]bool
 	operands []string
 	ended    bool // "--" with a word after it
+	dry      bool // -n or --dry-run, unless a later --no-dry-run takes it back
 }
 
 // options reads the words after a command. In a bundle such as -fq, a letter in taking
-// is given the rest of the bundle, or the next word, as its value.
-func options(args []string, taking string) parsed {
+// is given the rest of the bundle, or the next word, as its value; the next word is also
+// the value of a long option in valued that has none joined to it.
+func options(args []string, taking string, valued ...string) parsed {
 	o := parsed{short: map[byte]bool{}}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -164,11 +166,23 @@ func options(args []string, taking string) parsed {
 			o.ended = i+1 < len(args)
 			return o
 		case strings.HasPrefix(arg, "--"):
-			name, _, _ := strings.Cut(arg, "=")
+			name, _, joined := strings.Cut(arg, "=")
 			o.long = append(o.long, name)
+			if len(name) > 2 && strings.HasPrefix("--dry-run", name) {
+				o.dry = true
+			} else if len(name) > 5 && strings.HasPrefix("--no-dry-run", name) {
+				o.dry = false
+			}
+			for _, long := range valued {
+				if !joined && len(name) > 2 && strings.HasPrefix(long, name) {
+					i++
+					break
+				}
+			}
 		case len(arg) > 1 && arg[0] == '-':
 			for at := 1; at < len(arg); at++ {
 				o.short[arg[at]] = true
+				o.dry = o.dry || arg[at] == 'n'
 				if strings.IndexByte(taking, arg[at]) >= 0 {
 					if at == len(arg)-1 {
 						i++
