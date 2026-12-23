@@ -1,7 +1,7 @@
 ## Highlights
 
-- git-guard refuses a `git clean` that deletes ignored files, and the agent's own override does not clear it.
-- git-guard sees a git command that stands behind a bracket, a shell keyword, a wrapper such as `env` or `timeout`, or a path such as `/usr/bin/git`.
+- git-guard refuses a git clean that deletes ignored files, and the agent's own override does not clear it.
+- git-guard sees a git command that stands behind a bracket, a shell keyword, a wrapper such as env or timeout, or a full path.
 
 ## Upgrade
 
