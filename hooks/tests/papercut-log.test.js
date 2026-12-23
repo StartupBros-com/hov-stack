@@ -202,6 +202,27 @@ test('a credential name longer than the bound is still redacted', () => {
   assert.ok(out.includes('<redacted>'));
 });
 
+test('redaction: a token after an escaped newline or tab, and after an Authorization scheme', () => {
+  const fake = '0FAKE'.repeat(6);
+  const jwt = `${'ey' + 'J'}header.${fake}.${fake}`;
+  for (const escape of ['\\n', '\\t', '\\r']) {
+    for (const token of ['gh' + 'p_' + fake, 'sk' + '-' + fake, 'sk' + '_live_' + fake, 'AI' + 'za' + fake, jwt,
+      'Bear' + 'er ' + fake, 'Author' + 'ization: ' + fake]) {
+      const out = redact(`{"out": "line${escape}${token}"}`);
+      assert.ok(!out.includes(fake), `secret survived after ${escape}: ${out}`);
+    }
+  }
+  const name = 'Author' + 'ization';
+  for (const text of [`{"${name}": "Basic ZmFrZTpmYWtl"}`, `{'${name}': 'token ZmFrZTpmYWtl'}`,
+    `${name}: "Basic ZmFrZTpmYWtl"`, `{\\"${name}\\": \\"Basic ZmFrZTpmYWtl\\"}`,
+    `${name}: Bot ZmFrZTpmYWtl`, `${name}: Key ZmFrZTpmYWtl`]) {
+    assert.ok(!redact(text).includes('ZmFrZTpmYWtl'), redact(text));
+  }
+  for (const scheme of ['Basic', 'token', 'ApiKey', 'Bearer']) {
+    assert.strictEqual(redact('Author' + `ization: ${scheme} ZmFrZTpmYWtl`), `Authorization: ${scheme} <redacted>`);
+  }
+});
+
 test('signature folds out paths, digits and hashes so occurrences collapse', () => {
   const a = signature('fatal: pathspec /home/user/SITES/a/x.ts at 3f2a1b9 did not match', 'Bash');
   const b = signature('fatal: pathspec /home/user/SITES/b/y.ts at 9c4d2e1 did not match', 'Bash');

@@ -330,6 +330,29 @@ class FollowedFilesTests(Case):
         self.assertEqual(keys, [f"{sid}/.system_generated/logs/transcript_full.jsonl"])
 
 
+class NonUtf8NameTests(Case):
+    def test_a_name_that_is_not_utf8_costs_only_itself_and_is_reported(self):
+        bad = os.fsdecode(b"caf\xe9")
+        self.clock = time.time_ns()              # recent, so a light pass looks at them
+        self.put("proj-a/s1.jsonl", b"one\n")
+        for n, full_walks in enumerate((1, 0)):  # the first pass is full, the second light
+            self.put("proj-a/s1/tool-results/%s/out.txt" % bad, b"x")     # a folder
+            self.put("proj-a/s1/tool-results/%s.txt" % bad, b"x")         # a file
+            self.put("proj-a/%s.jsonl" % bad, b"x")
+            self.put("proj-a/%s/late.jsonl" % bad, b"x")
+            self.put("proj-a/new%d/tool-results/%s.txt" % (n, bad), b"x")  # in a folder new to the pass
+            self.put("proj-a/new%d/tool-results/ok.txt" % n, b"ok")
+            self.add("proj-a/s1.jsonl", b"two\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                summary = self.run_pass(full_every=3600)
+            self.assertEqual(summary["full_walks"], full_walks * len(self.roots))
+            self.assertEqual(self.stored("claude", "s1.jsonl"), b"one\n" + b"two\n" * (n + 1))
+            self.assertEqual(self.stored("claude", "new%d/tool-results/ok.txt" % n), b"ok")
+            self.assertEqual(summary["source_errors"], 5 + n)     # each one, again on every look
+            self.assertIn("not UTF-8", err.getvalue())
+
+
 class SecondFolderTests(Case):
     """One session's file under more than one project folder (a worktree move, a resume elsewhere)."""
 

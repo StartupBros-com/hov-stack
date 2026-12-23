@@ -66,9 +66,9 @@ Rules the code keeps:
   * status, verify, where and cat only read. They open the state read-only and
     repair, adopt and cut nothing: that is the capture pass's work, done under
     its lock. `cat` exits 1 when the store gives fewer bytes than were recorded.
-  * A folder that cannot be listed, or a file whose metadata cannot be read, is
-    counted as a source error and the pass goes on. One that went away is not
-    an error.
+  * A folder that cannot be listed, a file whose metadata cannot be read, or
+    either one with a name that is not UTF-8, is counted as a source error and
+    the pass goes on. One that went away is not an error.
   * Below the free-space floor a pass stores nothing more and exits 1, so the
     archive is never what fills the disk and a stalled archive is not silent.
 
@@ -105,6 +105,7 @@ import argparse
 import collections
 import ctypes
 import ctypes.util
+import errno
 import fcntl
 import hashlib
 import json
@@ -465,6 +466,14 @@ def followed(agent: str, parts: tuple) -> bool:
     return parent == "tool-results" or (parent == "workflows" and name.endswith(".json"))
 
 
+def storable(entry: os.DirEntry) -> None:
+    """The state keeps paths as UTF-8 text: any other name is one failed entry, not a failed pass."""
+    try:
+        entry.name.encode()
+    except UnicodeEncodeError:
+        raise OSError(errno.EILSEQ, "name is not UTF-8; not archived") from None
+
+
 def walk(root: Root, problem: Optional[Callable[[str, OSError], None]] = None, folders: Optional[list] = None,
          start: Optional[str] = None, below: tuple = ()) -> Iterator[tuple]:
     """Yield (key, path, stat) for each followed regular file. Metadata only; symlinks are not followed.
@@ -514,10 +523,12 @@ def walk(root: Root, problem: Optional[Callable[[str, OSError], None]] = None, f
                     break
                 try:
                     if entry.is_dir(follow_symlinks=False):
+                        storable(entry)
                         stack.append((entry.path, parts + (entry.name,)))
                     elif entry.is_file(follow_symlinks=False):
                         rel = parts + (entry.name,)
                         if len(rel) > root.depth and followed(root.agent, rel):
+                            storable(entry)
                             yield "/".join(rel[root.depth:]), entry.path, entry.stat(follow_symlinks=False)
                 except OSError as error:
                     whole = not report(entry.path, error) and whole
@@ -1516,11 +1527,13 @@ class Archive:
                         break
                     try:
                         if entry.is_dir(follow_symlinks=False):
+                            storable(entry)
                             if entry.path not in check and entry.path not in listed:
                                 dir_entries.append(entry)
                         elif entry.is_file(follow_symlinks=False):
                             rel = parts + (entry.name,)
                             if len(rel) > root.depth and followed(root.agent, rel) and entry.path not in looked:
+                                storable(entry)
                                 file_entries.append((entry, rel))
                     except OSError as error:
                         self.problem(entry.path, error)

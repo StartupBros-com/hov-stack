@@ -937,6 +937,28 @@ class TestRedaction(PapercutBase):
         plain = "/bin/bash: line 1: pytest: command not found"
         self.assertEqual(PC.redact(plain), plain)
 
+    def test_a_token_after_an_escaped_newline_or_tab_is_redacted(self):
+        fake = "0FAKE" * 6
+        for escape in ("\\n", "\\t", "\\r"):
+            for token in ("gh" + "p_" + fake, "sk" + "-" + fake, "sk" + "_live_" + fake,
+                          "AI" + "za" + fake, "ey" + "J" + "header." + fake + "." + fake,
+                          "Bear" + "er " + fake, "Author" + "ization: " + fake):
+                out = PC.redact('{"out": "line' + escape + token + '"}')
+                self.assertNotIn(fake, out, escape + token[:6])
+
+    def test_the_credential_after_an_authorization_scheme_is_redacted(self):
+        fake = "ZmFr" + "ZTpm" + "YWtl"
+        for scheme in ("Basic", "token", "ApiKey", "Bearer"):
+            out = PC.redact("Author" + "ization: " + scheme + " " + fake)
+            self.assertEqual(out, "Authorization: " + scheme + " <redacted>")
+
+    def test_a_quoted_or_bot_authorization_credential_is_redacted(self):
+        fake = "ZmFr" + "ZTpm" + "YWtl"
+        name = "Author" + "ization"
+        for text in ('{"%s": "Basic %s"}', "{'%s': 'token %s'}", '%s: "Basic %s"',
+                     '{\\"%s\\": \\"Basic %s\\"}', "%s: Bot %s", "%s: Key %s"):
+            self.assertNotIn(fake, PC.redact(text % (name, fake)), text)
+
     def test_redacting_a_long_word_character_body_stays_linear(self):
         r"""dotfiles#1069: unbounded greedy prefixes made this quadratic.
 
