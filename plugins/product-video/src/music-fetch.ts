@@ -264,7 +264,10 @@ export async function fetchOpenverseMusic(
         },
       };
       const licenceName = path.basename(licencePath);
-      await writeMusicLicenceFile(path.join(stage, licenceName), record);
+      // force renames instead of hard-linking, which some filesystems refuse.
+      await writeMusicLicenceFile(path.join(stage, licenceName), record, {
+        force: true,
+      });
       await rename(stagedPath, path.join(stage, audioName));
       return {
         files: [audioName, licenceName],

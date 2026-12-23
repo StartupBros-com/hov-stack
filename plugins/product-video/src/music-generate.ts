@@ -316,9 +316,12 @@ async function generateMusicLocked(
       composed.audio,
       { mode: 0o600 },
     );
+    // force renames instead of hard-linking, which some filesystems refuse. The
+    // stage is new and private, so there is nothing to overwrite.
     await writeMusicLicenceFile(
       path.join(stage, path.basename(licencePath)),
       record,
+      { force: true },
     );
     // Publish the cache marker after both of the files it describes.
     await writeFile(
