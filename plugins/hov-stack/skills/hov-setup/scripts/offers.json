@@ -191,7 +191,7 @@
       "kind": "plugin",
       "group": "code",
       "publisher": "hov-stack",
-      "what": "spends spare AI credits on code cleanup you review before it lands"
+      "what": "spends spare AI credits on small code upkeep jobs and opens pull requests for the ones that pass"
     },
     {
       "name": "harness-vet",

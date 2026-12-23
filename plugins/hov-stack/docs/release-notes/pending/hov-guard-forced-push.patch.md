@@ -1,6 +1,6 @@
 ## Highlights
 
-- A script's `git push --force` no longer overwrites commits you have never fetched, and a deleted remote branch can be put back
+- With hov-guard on, a script's forced push no longer overwrites commits you have never fetched, and a remote branch it deletes can be put back.
 
 ## Upgrade
 
