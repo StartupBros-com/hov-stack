@@ -1,7 +1,7 @@
 ## Highlights
 
 - A token written straight after a JSON-escaped newline or tab is now redacted.
-- `Authorization: Basic <credential>` now redacts the credential, not the word `Basic`, also in quoted and JSON forms.
+- An Authorization header with Basic sign-in now has its credential redacted, not the word Basic, also in quoted and JSON forms.
 
 ## Upgrade
 
