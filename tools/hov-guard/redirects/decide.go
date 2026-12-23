@@ -87,18 +87,18 @@ type decider struct {
 	removal func(cwd string, operands []string, onPurpose string) keep.Verdict
 	timeout <-chan time.Time // when to stop waiting; nil is patience from now
 
-	away      bool               // the script runs on another machine: judge its paths as text
-	sent      []*syntax.Redirect // over ssh, the redirections ssh itself was given
-	typed     string             // the whole command, as the agent wrote it
-	purpose   []string           // HOV_GUARD_REMOVE values written in the command
-	homeless  bool               // the script sets HOME itself, so ~ and $HOME are not known
-	cdpath    bool               // CDPATH is set, so a cd to a plain name may go somewhere else
-	unread    string             // the scripts nobody could read, "" when all were read
-	unseen    bool               // one of them runs where the stand-in is not on PATH
-	replanned bool               // the command makes a Terraform plan before it applies one
-	jobs      []job              // judgements that search the disk, put off until the command is read
-	cleared   []keep.Verdict     // refusals an override in the command let through
-	refusal   atomic.Pointer[answer]
+	away     bool               // the script runs on another machine: judge its paths as text
+	sent     []*syntax.Redirect // over ssh, the redirections ssh itself was given
+	typed    string             // the whole command, as the agent wrote it
+	purpose  []string           // HOV_GUARD_REMOVE values written in the command
+	homeless bool               // the script sets HOME itself, so ~ and $HOME are not known
+	cdpath   bool               // CDPATH is set, so a cd to a plain name may go somewhere else
+	unread   string             // the scripts nobody could read, "" when all were read
+	unseen   bool               // one of them runs where the stand-in is not on PATH
+	busy     bool               // the command has run something that could write a Terraform plan
+	jobs     []job              // judgements that search the disk, put off until the command is read
+	cleared  []keep.Verdict     // refusals an override in the command let through
+	refusal  atomic.Pointer[answer]
 	// open is true until everything the stand-in will not check again has been judged.
 	open atomic.Bool
 }
@@ -442,7 +442,10 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 		case *syntax.Stmt:
 			return x == st
 		case *syntax.CmdSubst:
+			// $(...) is mostly there for what it prints, such as a token to apply with.
+			was := d.busy
 			d.inside(sh, func(in *shell) { d.stmts(x.Stmts, in) })
+			d.busy = was || d.busy && planning.MatchString(sh.src[x.Pos().Offset():x.End().Offset()])
 			return false
 		case *syntax.ProcSubst:
 			d.inside(sh, func(in *shell) { d.stmts(x.Stmts, in) })
@@ -529,6 +532,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 	case *syntax.CoprocClause:
 		d.inside(sh, func(in *shell) { d.stmt(c.Stmt, in) })
 	}
+	d.busy = d.busy || slices.ContainsFunc(st.Redirs, fillsPlan)
 }
 
 // A word as far as it can be read without running anything.
@@ -1074,8 +1078,10 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		words[i] = d.read(w)
 	}
 	if !unwrap(words, c.Args, &run) {
+		d.busy = true
 		return
 	}
+	defer func() { d.busy = d.busy || writesPlan(run) }()
 	if d.away {
 		run.skip = "" // the stand-in is on this machine
 	}
@@ -2167,13 +2173,7 @@ func (d *decider) terraform(run running) {
 			askFirst)
 		return
 	}
-	switch sub {
-	case "plan":
-		// The plan an apply in the same command would read is not written yet.
-		d.replanned = d.replanned || slices.ContainsFunc(args, func(a word) bool {
-			return strings.HasPrefix(a.text, "-out") || strings.HasPrefix(a.text, "--out")
-		})
-	case "apply":
+	if sub == "apply" {
 		d.apply(run, args[1:])
 	}
 }

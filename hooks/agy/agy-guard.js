@@ -474,7 +474,8 @@ function bashGuardVerdict(command, cwd, sessionId) {
     setDenyContext(null);
     const mod = loadBashGuard(name);
     if (!mod || typeof mod.run !== 'function') continue;
-    // agy's commands get agy's own PATH, so hov-guard looks for its rm stand-in there.
+    // agy starts each command in a new shell with agy's own PATH, so hov-guard looks for its
+    // rm stand-in there.
     const out = name === 'hov-guard' ? mod.run(raw, { input, shell: 'inherit' }) : mod.run(raw);
     if (typeof out !== 'string' || out === raw) continue;
     let parsed;

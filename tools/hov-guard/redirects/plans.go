@@ -5,9 +5,13 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // The same `terraform apply tfplan` updates a server in place or deletes it and makes a new
@@ -22,7 +26,7 @@ var (
 	nothingBehind = regexp.MustCompile(`^(null_resource$|terraform_data$|random_|time_)`)
 	// Resources with data in them, told by how the type's name ends: hcloud_server,
 	// aws_db_instance, google_storage_bucket. hcloud_server_network is not one.
-	holdsData = regexp.MustCompile(`(^|_)(server|instance|droplet|machine|vm|qemu|lxc|volume|disk|drive|database|db|cluster|bucket|container|table|file_?system|share|snapshot|ami|backup|vault|project|repository|zone|account|namespace|resource_group|replication_group|search_domain)(_v[0-9]+)?$`)
+	holdsData = regexp.MustCompile(`(^|_)(server|instance|droplet|machine|vm|qemu|lxc|volume|disk|drive|database|db|cluster|bucket|container|table|dataset|file_?system|share|snapshot|ami|backup|vault|project|repository|zone|namespace|resource_group|replication_group|user_pool|[a-z]*search_domain|(kms|crypto)_key|(storage|cosmosdb|organizations|cloudflare)_account)(_v[0-9]+)?$`)
 	planIndex = regexp.MustCompile(`\[(?:"(?:[^"\\]|\\.)*"|[0-9]+)\]`)
 )
 
@@ -130,6 +134,44 @@ func kindOf(address string) string {
 	return parts[0]
 }
 
+// Programs an apply may follow in one command: they print, look, or set the shell up.
+var writesNothing = map[string]bool{
+	"cd": true, "pushd": true, "popd": true, "echo": true, "printf": true, "true": true, "false": true, ":": true,
+	"[": true, "test": true, "set": true, "shopt": true, "umask": true, "unset": true,
+	"sleep": true, "date": true, "pwd": true, "ls": true, "cat": true, "head": true, "tail": true, "wc": true,
+	"stat": true, "sha256sum": true, "grep": true, "rg": true, "jq": true, "which": true, "type": true, "yes": true,
+}
+
+// What a $(...) that makes a plan, and does not only print something, is written with.
+var planning = regexp.MustCompile(`(?i)plan|\b(make|just)\b|\.sh\b`)
+
+// writesPlan reports whether a program could have written the plan that an apply later in
+// the same command reads: what is on disk now is then not what will be applied.
+func writesPlan(run running) bool {
+	switch run.name {
+	case "terraform", "tofu":
+	case ".", "source": // settings, or a virtual environment
+		return len(run.args) == 0 || !strings.Contains(path.Base(run.args[0].text), "env") && path.Base(run.args[0].text) != "activate"
+	default:
+		return !writesNothing[run.name]
+	}
+	args := verb(run.args)
+	return len(args) == 0 || !args[0].known || args[0].text == "plan" && slices.ContainsFunc(args, func(a word) bool {
+		return !a.known || strings.HasPrefix(a.text, "-out") || strings.HasPrefix(a.text, "--out")
+	})
+}
+
+// fillsPlan reports whether a redirect could be what writes a plan: to a file that is not
+// named as text.
+func fillsPlan(r *syntax.Redirect) bool {
+	switch r.Op {
+	case syntax.RdrIn, syntax.DplIn, syntax.DplOut, syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
+		return false
+	}
+	name := r.Word.Lit()
+	return name != "/dev/null" && !slices.Contains([]string{".txt", ".log", ".json", ".md"}, path.Ext(name))
+}
+
 // apply judges `terraform apply`: args are its own words, after the subcommand.
 func (d *decider) apply(run running, args []word) {
 	if hasWord(args, "-refresh-only", "--refresh-only", "-refresh-only=true", "--refresh-only=true") {
@@ -153,8 +195,14 @@ func (d *decider) apply(run running, args []word) {
 	}
 	var gone []string
 	read := false
-	if named.known && named.text != "" && !d.replanned && !run.away && !d.away {
+	if named.known && named.text != "" && !d.busy && !run.away && !d.away {
 		gone, read = readPlan(path)
+	}
+	if !read && d.busy && named.text != "" {
+		d.refuse(answer{Rule: ruleCloud, Fixed: true}, refused,
+			"Something earlier in this command could write the plan again, so what the plan says now may not be what gets applied.",
+			fmt.Sprintf("Run `%s apply` on the saved plan as a command of its own.", run.name))
+		return
 	}
 	if !read {
 		d.refuse(answer{Rule: ruleCloud, Fixed: true}, refused,

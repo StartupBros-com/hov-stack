@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {
   runHook, spawnNode, decisionOf, reasonOf, assertPreToolUseDeny, assertQuietPassThrough, mkTmp, rmTmp,
+  HOOKS_DIR,
 } = require('./lib/harness');
 const hovGuard = require('../PreToolUse/hov-guard.js');
 
@@ -489,6 +490,12 @@ test('a removal is refused as unchecked only when no stand-in will check it', as
 
 test('a program that hands its own PATH to its commands is judged by that PATH', async (t) => {
   const w = world(t);
+  // As hooks/agy/agy-guard.js asks.
+  const asked = path.join(w.dir, 'asked.js');
+  fs.writeFileSync(asked, `const raw = require('node:fs').readFileSync(0, 'utf8');
+const out = require(${JSON.stringify(path.join(HOOKS_DIR, HOOK))}).run(raw, { input: JSON.parse(raw), shell: 'inherit' });
+process.stdout.write(out === raw ? '' : out);
+`);
   const unsure = path.join(w.dir, 'unsure');
   const answer = JSON.stringify({ decision: 'deny', rule: 'unchecked', message: REFUSAL });
   fs.writeFileSync(unsure, `#!/bin/sh\nif grep -q '"noStandIn":true'; then printf '%s\\n' '${answer}'; else echo '{"decision":"allow"}'; fi\n`, { mode: 0o755 });
@@ -526,18 +533,23 @@ test('a program that hands its own PATH to its commands is judged by that PATH',
     ['switched off', removal, [bin, system], { HOV_GUARD_RM: 'off' }, true],
     ['the command moves PATH', 'export PATH=/usr/bin; rm -rf "$DIR"', [bin, system], {}, true],
   ]) {
-    const env = { ...claude, ...over, HOV_GUARD_DECIDE: unsure, HOV_GUARD_SHELL: 'inherit', PATH: searched.join(':') };
-    const res = await runHook(HOOK, bash(command), { env });
+    const env = { ...claude, ...over, HOV_GUARD_DECIDE: unsure, PATH: searched.join(':') };
+    const res = await runHook(asked, bash(command), { env });
     if (refused) assertPreToolUseDeny(res, name);
     else assertQuietPassThrough(res, name);
   }
 
+  // Codex, which names the turn, cannot say what its shell finds.
+  const codex = { env: { ...claude, HOV_GUARD_DECIDE: unsure, PATH: [bin, system].join(':') } };
+  assertQuietPassThrough(await runHook(HOOK, bash(removal), codex));
+  assertPreToolUseDeny(await runHook(HOOK, { ...bash(removal), turn_id: 'turn-1' }, codex));
+
   // The same question decides what a missing checker leaves unchecked.
-  const missing = { ...claude, HOV_GUARD_DECIDE: path.join(w.dir, 'none'), HOV_GUARD_SHELL: 'inherit' };
-  const covered = await runHook(HOOK, bash(removal), { env: { ...missing, PATH: [bin, system].join(':') } });
+  const missing = { ...claude, HOV_GUARD_DECIDE: path.join(w.dir, 'none') };
+  const covered = await runHook(asked, bash(removal), { env: { ...missing, PATH: [bin, system].join(':') } });
   assert.strictEqual(covered.stdout, '');
   assert.match(covered.stderr, /not checked before it ran/);
-  assertPreToolUseDeny(await runHook(HOOK, bash(removal), { env: { ...missing, PATH: system } }));
+  assertPreToolUseDeny(await runHook(asked, bash(removal), { env: { ...missing, PATH: system } }));
 });
 
 test('joining quoted word parts still reaches the checker and preserves fallback refusals', async (t) => {

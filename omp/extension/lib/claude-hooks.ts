@@ -328,10 +328,6 @@ export function runRawHook(entry, payload, { cwd, env = process.env, timeoutOver
     return Promise.resolve({ missingCommand: true, timeoutS });
   }
   const childEnv = { ...env, CLAUDE_PROJECT_DIR: env.CLAUDE_PROJECT_DIR || cwd };
-  // omp's commands get omp's own PATH, so hov-guard may look for its rm stand-in there, but only
-  // while omp's builtin rm, which its shell finds before PATH, is off. bin/hov-omp turns it off.
-  if (/^(?!0$|false$)./i.test(env.PI_DISABLE_RM_BUILTIN || "")) childEnv.HOV_GUARD_SHELL = "inherit";
-  else delete childEnv.HOV_GUARD_SHELL;
   if (entry.pluginRoot) childEnv.CLAUDE_PLUGIN_ROOT = entry.pluginRoot;
   const { promise, resolve } = Promise.withResolvers();
   let stdout = "";

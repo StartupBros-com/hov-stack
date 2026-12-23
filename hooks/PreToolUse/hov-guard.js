@@ -21,11 +21,6 @@
  * The switch is read from this process's environment and, when it is not set there,
  * from the `env` file in the hov-stack overlay: a hook is not a tool shell, so the
  * overlay's exports never reach it on their own.
- *
- * HOV_GUARD_SHELL=inherit says the agent program that runs this hook gives its commands
- * its own PATH, as Codex, agy and omp do; this hook then looks for the stand-in there.
- * Unset is Claude Code. It is said outright because a program started from a Claude Code
- * command inherits all of Claude Code's variables.
  */
 
 'use strict';
@@ -38,7 +33,6 @@ const { deny, setDenyContext } = require('../lib/pretooluse-decision');
 const { writeHookOutput } = require('../lib/hook-output');
 
 const SWITCH = 'HOV_GUARD_COMMANDS';
-const SHELL = 'HOV_GUARD_SHELL';
 const DECIDE_TIMEOUT_MS = 5000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
@@ -259,13 +253,16 @@ function endsAtStandIn(searched, dir) {
  * load that file the way the tool shell will and look at the PATH it leaves. Claude
  * Code then puts a wrapper of its own in front, which runs the first rm behind the last
  * PATH entry that holds the wrapper: with one already in there, the stand-in would be
- * passed over. The other programs (`shell`, above) hand on the PATH this process has.
+ * passed over. agy starts a new shell for each command and hands it the PATH this
+ * process has ('inherit'). A program that cannot say what its shell finds is never
+ * covered ('unknown'), even when it was started from a Claude Code command and so has
+ * all of Claude Code's variables.
  *
  * This starts a shell, so it is asked only when the answer decides a refusal.
  */
 function standInComing(command, shell, env = process.env) {
   const dir = (env.HOV_GUARD_RM_DIR || path.join(homeOf(env), '.local', 'lib', 'hov-guard', 'bin')).replace(/\/$/, '');
-  if (!path.isAbsolute(dir) || MOVES_RM.test(joined(command)) || !runnable(path.join(dir, 'rm'))) return false;
+  if (shell === 'unknown' || !path.isAbsolute(dir) || MOVES_RM.test(joined(command)) || !runnable(path.join(dir, 'rm'))) return false;
   // The stand-in runs its check unless this says off.
   if (shell === 'inherit') return env.HOV_GUARD_RM !== 'off' && endsAtStandIn(env.PATH || '', dir);
   const file = env.CLAUDE_ENV_FILE;
@@ -314,7 +311,8 @@ function run(rawInput, ctx) {
       // The logger retains a command excerpt. SQL and redirected values can be private.
     });
 
-    const shell = (ctx && ctx.shell) || process.env[SHELL] || '';
+    // Only Codex names the turn. It may give a command a login shell, or a saved PATH.
+    const shell = (ctx && ctx.shell) || (input.turn_id ? 'unknown' : '');
     let answer = ask(command, input.cwd, true);
     if (answer.rule === 'unchecked' && standInComing(command, shell)) answer = ask(command, input.cwd, false);
     if (answer.failed) {

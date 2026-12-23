@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { ctxFor, scratchHome, test } from "./harness.ts";
-import { ConfigError, isProjectDirTrusted, loadEventHooks, loadHooks, runRawHook } from "../lib/claude-hooks.ts";
+import { ConfigError, isProjectDirTrusted, loadEventHooks, loadHooks } from "../lib/claude-hooks.ts";
 import { readStopVerdict } from "../lib/stop-verdict.ts";
 import {
   handleCompacting,
@@ -24,16 +24,6 @@ function makeScript(dir, name, code) {
   writeFileSync(file, `#!/usr/bin/env node\n${code}\n`, { mode: 0o755 });
   return file;
 }
-
-test("a hook is told that omp's commands use omp's PATH only while omp's builtin rm is off", async () => {
-  const { cwd, env } = scratchHome({ hooks: {} });
-  const told = async extra =>
-    (await runRawHook({ hook: { command: 'printf %s "$HOV_GUARD_SHELL"' } }, {}, { cwd, env: { ...env, ...extra } })).stdout;
-  assert.equal(await told({ PI_DISABLE_RM_BUILTIN: "1" }), "inherit");
-  for (const value of [undefined, "", "0", "false"]) {
-    assert.equal(await told({ PI_DISABLE_RM_BUILTIN: value, HOV_GUARD_SHELL: "inherit" }), "");
-  }
-});
 
 test("PostToolUse runs on successful Edit with Claude file_path and returns additionalContext", async () => {
   const { home, cwd, env } = scratchHome({ hooks: {} });

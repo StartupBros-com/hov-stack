@@ -85,7 +85,6 @@ const NEUTRALIZE = [
   'HOV_GUARD_DECIDE',
   'HOV_GUARD_RM',
   'HOV_GUARD_RM_DIR',
-  'HOV_GUARD_SHELL',
   // lib/permission-rule-overlap reads project settings from here; a runner
   // launched inside a Claude session would otherwise lend fixtures its rules.
   'CLAUDE_PROJECT_DIR',

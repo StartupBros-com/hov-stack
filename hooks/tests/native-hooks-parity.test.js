@@ -1972,6 +1972,9 @@ for (const [guard, env, cases] of [
     const bin = path.join(base, 'stand-in');
     fs.mkdirSync(bin);
     fs.writeFileSync(path.join(bin, 'rm'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    // As in a Codex started from a Claude Code command.
+    const file = path.join(base, 'env.sh');
+    fs.writeFileSync(file, `export PATH=${bin}:$PATH\n`);
     const decide = path.join(base, 'decide');
     fs.writeFileSync(decide, `#!/bin/sh
 read -r asked
@@ -1981,13 +1984,12 @@ case "$asked" in
 esac
 `, { mode: 0o755 });
     return {
-      HOV_GUARD_COMMANDS: 'on', HOV_GUARD_SHELL: 'inherit', HOV_GUARD_DECIDE: decide, HOV_GUARD_RM_DIR: bin, searched: bin,
+      HOV_GUARD_COMMANDS: 'on', HOV_GUARD_DECIDE: decide, HOV_GUARD_RM: 'on', HOV_GUARD_RM_DIR: bin, CLAUDE_ENV_FILE: file, searched: bin,
     };
   }, [
     ['allow', 'git status'],
-    ['allow-left-to-the-stand-in', 'rm -rf "$DIR"'],
+    ['deny-a-path-nobody-can-read', 'rm -rf "$DIR"'],
     ['deny-home', 'rm -rf /home/user'],
-    ['deny-moves-path', 'export PATH=/usr/bin; rm -rf "$DIR"'],
   ]],
 ]) test(`node-hook direct PreToolUse/${guard} (Codex path) hits its native route with 0 Node starts and exact parity`, {
   skip: !NATIVE_BIN ? 'set HOV_NATIVE_TEST_BIN to run compiled parity tests' : false,
@@ -2027,7 +2029,7 @@ esac
     });
 
     for (const [label, command] of cases) {
-      const payload = JSON.stringify({ tool_name: 'Bash', cwd: base, tool_input: { command } });
+      const payload = JSON.stringify({ tool_name: 'Bash', turn_id: 'turn-1', cwd: base, tool_input: { command } });
       try { fs.unlinkSync(nodeLog); } catch { /* absent */ }
       const rNat = spawnSync('/bin/sh', [LAUNCHER, guardJs], { env: envBase, input: payload, encoding: 'utf8' });
       assert.strictEqual(fs.existsSync(nodeLog), false, `${label}: native path must not start node`);
