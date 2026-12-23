@@ -6,7 +6,7 @@ import { assertCaptureWindow, prepareNarratedCapture } from '../narrated-media';
 const HELP = `Prepare a complete NarratedBrowserTour v1 capture with operator-supplied narration and SRT captions.
 
 Usage:
-  pnpm --filter @kit/product-video narrated:prepare \\
+  pnpm narrated:prepare \\
     --capture <public/generated/narrated/<run-id>/capture.v1.json> \\
     --audio <operator.wav|mp3|m4a> \\
     --captions <operator.srt> \\

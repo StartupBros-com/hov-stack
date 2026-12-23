@@ -23,6 +23,7 @@ import {
   assertNarratedPublicAsset,
   assertNarratedRunFile,
   assertSingleLinkRegularFile,
+  deliverVerifiedVideo,
   getNarratedRenderPaths,
   getNarratedRunPaths,
   prepareNarratedVerificationOutput,
@@ -49,12 +50,14 @@ import { assertTimelineMatches } from '../verification';
 const HELP = `Verify a rendered NarratedBrowserTour v1 MP4 and write local visual evidence.
 
 Usage:
-  pnpm --filter @kit/product-video narrated:verify \\
+  pnpm narrated:verify \\
     --manifest <public/generated/narrated/<run-id>/resolved.v1.json> \\
     --input <out/narrated/<run-id>/narrated-browser-tour.mp4> \\
     [--ocr auto|required|off] [--force]
 
 Outputs are fixed to the same run's out/narrated directory: VERIFY.md, labeled snapshots, and a contact sheet.
+A passing run also copies the MP4 to the folder pnpm was called from (never over an existing
+file) and prints it as deliveredPath.
 The verifier checks capture/telemetry/captions/marker provenance, H264/yuv420p, audio, duration, and bounded evidence samples.
 `;
 
@@ -315,9 +318,11 @@ async function main() {
   });
   await writeNarratedTextAtomically(renderPaths.reportPath, report);
 
+  const deliveredPath = await deliverVerifiedVideo(inputPath, manifest.runId);
   process.stdout.write(
     `${JSON.stringify({
       contactSheet: extracted.contactSheet,
+      deliveredPath,
       reportPath: renderPaths.reportPath,
       verified,
     })}\n`,

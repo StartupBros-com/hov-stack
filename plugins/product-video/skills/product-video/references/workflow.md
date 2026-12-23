@@ -31,7 +31,7 @@ Only after the operator verifies the approved fixture or intended recipient-visi
 
 ```bash
 pnpm narrated:prepare \
-  --capture tooling/product-video/public/generated/narrated/product-tour-v1/capture.v1.json \
+  --capture public/generated/narrated/product-tour-v1/capture.v1.json \
   --audio /safe/local/narration.wav \
   --captions /safe/local/captions.srt
 ```
@@ -48,16 +48,16 @@ Use one primary motion idea per scene. Reuse the product's visual language; do n
 
 ## 5. Build deterministically
 
-Use the `@kit/product-video` fixture as the reference composition. Parameterize content through a validated manifest. Use `useCurrentFrame()`, `useVideoConfig()`, `interpolate()`, and explicit easing. Clamp interpolation boundaries. Keep source assets local for the render.
+Use the plugin's `ProductTour` fixture as the reference composition. Parameterize content through a validated manifest. Use `useCurrentFrame()`, `useVideoConfig()`, `interpolate()`, and explicit easing. Clamp interpolation boundaries. Keep source assets local for the render.
 
 Preview the resolved narrated manifest separately from rendering:
 
 ```bash
 pnpm narrated:studio \
-  --manifest tooling/product-video/public/generated/narrated/product-tour-v1/resolved.v1.json
+  --manifest public/generated/narrated/product-tour-v1/resolved.v1.json
 
 pnpm narrated:render \
-  --manifest tooling/product-video/public/generated/narrated/product-tour-v1/resolved.v1.json
+  --manifest public/generated/narrated/product-tour-v1/resolved.v1.json
 ```
 
 Studio is an interactive local preview process only. Rendering writes only the run-owned H264/`yuv420p` MP4 path; it does not upload or publish.
@@ -70,7 +70,7 @@ For narrated runs, invoke `narrated:verify` with the same resolved manifest and 
 
 ## RecordedTour (existing recordings)
 
-Use this when the footage already exists. Nothing is captured and no browser is attached. Narration, when wanted, comes from `recorded:voice` (ElevenLabs only; see the Narration section of SKILL.md). All commands run from the plugin root (`plugins/product-video`).
+Use this when the footage already exists. Nothing is captured and no browser is attached. Narration, when wanted, comes from `recorded:voice` (ElevenLabs only; see the Narration section of SKILL.md).
 
 1. Author a plan JSON (`kind: recorded-plan`, `schemaVersion: 1`): a unique kebab-case `runId`, a `canvas` (even `width`/`height`, `fps` 24 to 60), a `theme` of seven hex colours (`background`, `surface`, `foreground`, `muted`, `accent`, `captionBackground`, `captionForeground`), `sources` (local `.mp4`, `.mov`, `.webm` or `.mkv`; a relative path resolves from the plan file's folder, an absolute one is used as is), optional `audio` tracks placed at `atMs`, `scenes`, and `captions`. A scene is either a `card` (title, optional eyebrow, lines, and for a closing card `statement`, `emphasis`, `note` and `align`; see SKILL.md) or a `clip` with a `layout` of `device`, `full` or `split`, a `primary` reference (`source`, `startMs`, integer `playbackRate` 1 to 8), a `secondary` reference only for `split`, and an optional heading. Every scene has a `durationMs`: at least 1000 for a card, 500 for a clip. A closing card's `statement` is a list of up to three lines. Total length is at most 10 minutes. `fixtures/recorded-plan.example.json` is a complete plan and `fixtures/recorded-narration.example.json` its script; start from them.
 2. Captions belong to clip scenes and use the primary source's clock, so a caption keeps its place when `startMs` or `playbackRate` changes. They must lie inside the scene's source window and must not overlap within a scene.

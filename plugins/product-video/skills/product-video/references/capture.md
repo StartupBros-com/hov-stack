@@ -6,7 +6,7 @@ Capture is a two-pass operation: reconnaissance, then one scripted hero take.
 
 - The operator has already authenticated the dedicated `wsl-cdp` browser profile.
 - The scenario uses committed fixtures or the intended walkthrough recipient's own read-only account through the supported impersonation flow. The viewport contains no credentials, unrelated customer data, private communications, internal-only values, or secrets.
-- The repository-pinned Playwright capture runtime has been separately vetted. This skill never installs or updates browser tooling at runtime, and it never loads the upstream CLI's bundled skill instructions.
+- The plugin's pinned Playwright capture runtime has been separately vetted. Beyond the plugin's frozen lockfile ([SKILL.md](../SKILL.md), Commands), this skill never installs or updates browser tooling at runtime, and it never loads the upstream CLI's bundled skill instructions.
 - The destination host is explicitly allowlisted in the scenario.
 - The CDP endpoint is a loopback origin only (`127.0.0.1`, `::1`, or `localhost`), with no path, query, or hash.
 
@@ -48,6 +48,6 @@ pnpm narrated:capture \
   --cdp http://127.0.0.1:9223
 ```
 
-The run directory is exclusive and local under `tooling/product-video/public/generated/narrated/<run-id>/`. A complete bundle binds `capture.webm`, `telemetry.v1.json`, and the capture alignment marker. An interrupted run writes a non-renderable aborted bundle.
+The run directory is exclusive and local under `public/generated/narrated/<run-id>/` in the plugin folder. A complete bundle binds `capture.webm`, `telemetry.v1.json`, and the capture alignment marker. An interrupted run writes a non-renderable aborted bundle.
 
 The raw recording is source material. Compose it in `NarratedBrowserTour` for branded framing, bounded camera motion, cursor/click overlays, output-space captions, timing, and transitions; do not treat raw browser recording as the final artifact unless the user asked for raw proof.

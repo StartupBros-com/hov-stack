@@ -9,7 +9,7 @@ import type { NarratedResolvedManifest } from '../narrated-resolved-contracts';
 const HELP = `Open Remotion Studio for a resolved NarratedBrowserTour v1 manifest without opening a browser window.
 
 Usage:
-  pnpm --filter @kit/product-video narrated:studio \\
+  pnpm narrated:studio \\
     --manifest <public/generated/narrated/<run-id>/resolved.v1.json>
 
 Studio previews the validated local composition only. It does not render, capture, upload, or publish.

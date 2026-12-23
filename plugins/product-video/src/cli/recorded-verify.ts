@@ -13,6 +13,7 @@ import {
 } from '../media-evidence';
 import {
   assertSingleLinkRegularFile,
+  deliverVerifiedVideo,
   writeNarratedTextAtomically,
 } from '../narrated-files';
 import {
@@ -70,7 +71,8 @@ Usage:
     [--ocr auto|required|off] [--force]
 
 Outputs are fixed to the same run's out/recorded directory: VERIFY.md, snapshots/, and a
-contact sheet. The verifier checks provenance, the normalized sources, H264/yuv420p, the
+contact sheet. A passing run also copies the MP4 to the folder pnpm was called from (never over
+an existing file) and prints it as deliveredPath. The verifier checks provenance, the normalized sources, H264/yuv420p, the
 48kHz audio stream, the decoded frame count and duration, the loudness of the whole mix when a
 track has role "narration" or "music" (-16 +/- 1.5 LUFS integrated, true peak at most -1.0 dBTP), and then compares the pixels of
 every clip against the exact source frame the plan says it shows (SSIM of the blurred gray
@@ -482,9 +484,14 @@ async function main() {
   });
   await writeNarratedTextAtomically(renderPaths.reportPath, report);
   const timing = summarizeSceneTiming(frameMatches);
+  const deliveredPath =
+    failures.length === 0
+      ? await deliverVerifiedVideo(inputPath, manifest.runId)
+      : undefined;
   process.stdout.write(
     `${JSON.stringify({
       contactSheet: extracted.contactSheet,
+      deliveredPath,
       frameMatchPoints: frameMatches.length,
       musicCredits: collectMusicCredits(manifest),
       ocr: ocr.status,

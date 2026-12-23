@@ -29,8 +29,8 @@ Use the fixed run-owned output path:
 
 ```bash
 pnpm narrated:verify \
-  --manifest tooling/product-video/public/generated/narrated/<run-id>/resolved.v1.json \
-  --input tooling/product-video/out/narrated/<run-id>/narrated-browser-tour.mp4 \
+  --manifest public/generated/narrated/<run-id>/resolved.v1.json \
+  --input out/narrated/<run-id>/narrated-browser-tour.mp4 \
   --ocr required
 ```
 
