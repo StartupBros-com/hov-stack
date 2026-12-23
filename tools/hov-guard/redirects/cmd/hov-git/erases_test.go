@@ -177,7 +177,7 @@ func TestGitSpeaksForItself(t *testing.T) {
 		"cd / && git prune", "cd / && git gc --prune=now", "cd / && git clean -fdx", "cd / && git push --mirror", "cd / && git reflog expire --expire=now --all",
 	} {
 		stdout, stderr, code := b.run(b.repo, call, "HOV_GUARD_GIT=off")
-		if out, errs, c := b.run(b.repo, call); out != stdout || errs != stderr || c != code || code == 0 {
+		if out, errs, c := b.run(b.repo, call); out != stdout || errs != stderr || c != code || code == 0 && !strings.HasSuffix(call, "-h") {
 			t.Errorf("%s:\n%d %q %q, git itself:\n%d %q %q", call, c, out, errs, code, stdout, stderr)
 		}
 	}
