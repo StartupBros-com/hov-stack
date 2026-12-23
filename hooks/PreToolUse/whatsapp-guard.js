@@ -1470,6 +1470,8 @@ const DISCORD_WRITE_RE = new RegExp(String.raw`\b(?:discord-cli|discord_cli\.py)
 // since the tier map that tells a read from a send lives in that classifier.
 // --where, --version, --help and a bare call stay quiet.
 const RESEND_COMMAND_RE = /\b(?:resend-cli|resend_cli(?:\.py)?)['"]?(?:\s+(?:--confirm-\S+|--json|-q|--quiet|--account(?:=\S*|\s+\S+)))*\s+["']?[^\s"'-]/;
+// Fallback when docker-run-guard.js cannot load.
+const DOCKER_RUN_RE = /\bdocker\b[^\n;|&]*\srun\b/;
 
 function run(rawInput, ctx) {
   try {
@@ -1514,7 +1516,18 @@ function run(rawInput, ctx) {
         }
       }
     }
-    const askDecision = discordDecision || resendDecision;
+    // And for a docker run that would hand a container the machine.
+    let dockerDecision = null;
+    if (hasTokenSpan(command, 'docker')) {
+      try {
+        dockerDecision = require('./docker-run-guard').evaluate(input, ctx);
+      } catch {
+        if (DOCKER_RUN_RE.test(command)) {
+          dockerDecision = ask('This command starts a container and the docker run classifier is unavailable. Human approval is required for the exact Bash command.');
+        }
+      }
+    }
+    const askDecision = discordDecision || resendDecision || dockerDecision;
 
     // Sound necessary condition: classifyCommand() can only return seen/unsafe
     // when the command mentions `wacli` OR uses `env -S` / `env --split-string`

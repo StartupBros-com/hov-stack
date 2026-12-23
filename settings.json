@@ -428,7 +428,6 @@
       "Bash(git filter-repo:*)",
       "Bash(terraform apply:*)",
       "Bash(terraform destroy:*)",
-      "Bash(docker run:*)",
       "Bash(killall:*)",
       "Bash(gh secret set:*)",
       "Bash(gh auth:*)",
