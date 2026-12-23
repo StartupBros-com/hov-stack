@@ -48,6 +48,12 @@ func (a *assessment) docker(tool string, args []string, input shellInputData) {
 	}
 }
 
+// Programs that take docker's own commands, with what docker calls the same one.
+var dockerLike = map[string]string{
+	"docker": "docker", "podman": "docker", "nerdctl": "docker",
+	"docker-compose": "docker-compose", "podman-compose": "docker-compose",
+}
+
 // dockerCommand gives the words from docker's own command on, past its global options.
 func dockerCommand(args []string) []string {
 	for len(args) > 0 {
@@ -76,6 +82,10 @@ func (a *assessment) dockerRemoval(tool string, args []string, input shellInputD
 		return a.compose(args[1:], input)
 	case "exec":
 		a.containerExec(args[1:], input, false)
+	case "container":
+		if args[1] == "exec" {
+			a.containerExec(args[2:], input, false)
+		}
 	case "volume":
 		if args[1] == "rm" || args[1] == "remove" {
 			return !slices.Contains(options(args[2:]), "--help")
@@ -185,5 +195,7 @@ func (a *assessment) containerExec(args []string, input shellInputData, compose 
 	tool := path.Base(args[1])
 	if isSQLClient(tool) {
 		a.sql(tool, args[2:], input)
+	} else {
+		a.inside, a.fed = args[1:], input
 	}
 }

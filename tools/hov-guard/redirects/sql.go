@@ -108,11 +108,17 @@ func (d *decider) database(run running, input shellInputData) {
 		}
 	}
 	a := assessment{strictSQL: true}
-	if run.name == "docker" || run.name == "docker-compose" {
-		a.docker(run.name, args, input)
+	if tool := dockerLike[run.name]; tool != "" {
+		a.docker(tool, args, input)
 	} else {
 		a.sql(run.name, args, input)
 	}
+	d.lost(a)
+	d.served(run, a.inside, a.fed, d.away)
+}
+
+// lost refuses what the reading of a database client found.
+func (d *decider) lost(a assessment) {
 	if slices.Contains(a.Loss, "sql") {
 		d.statement(sqlRemoval)
 	} else if slices.Contains(a.Loss, ruleRows) {

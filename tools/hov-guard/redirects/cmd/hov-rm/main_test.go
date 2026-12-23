@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 )
 
 func TestMessage(t *testing.T) {
@@ -388,8 +387,8 @@ func TestALoopEndsAtTheSystemRm(t *testing.T) {
 	if _, err := os.Stat(b.root + "/one-file"); err == nil {
 		t.Fatal("the file is still there")
 	}
-	if got := strings.Count(b.calls(), "again\n"); got != standin.MaxDepth {
-		t.Fatalf("the wrapper ran %d times, want %d", got, standin.MaxDepth)
+	if got := strings.Count(b.calls(), "again\n"); got != 2 {
+		t.Fatalf("the wrapper ran %d times, want 2", got)
 	}
 }
 

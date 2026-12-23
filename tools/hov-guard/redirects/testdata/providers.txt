@@ -1,0 +1,275 @@
+# Commands of cloud, hosting, storage and database tools, one a line. decide_test.go's
+# checker reads them through providers_test.go, and hooks/tests/hov-guard.test.js checks
+# that the hook hands every refused one to the checker. Nothing here is ever run.
+
+== refused
+kubectl --server https://127.0.0.1:6443 delete namespace shop
+kubectl --context prod-eks --server https://127.0.0.1:6443 delete namespace shop
+ssh prodbox kubectl --server https://127.0.0.1:6443 delete namespace shop
+ssh prodbox 'helm --kube-apiserver https://127.0.0.1:6443 uninstall db'
+gsutil rm 's3://prod/**'
+gsutil rm 'gs://prod/**.*'
+gsutil -m rm gs://prod-assets/**
+gsutil -m rm -a 'gs://prod-assets/logs/*'
+gcloud storage rm --all-versions gs://prod-assets/**
+az deployment group create -g prod -f main.bicep -m Complete
+kubectl --context kind-dev --server https://prod.example.com delete namespace shop
+kubectl exec --context prod-eks redis-0 -- redis-cli FLUSHDB
+kubectl exec -n x --context=prod-eks redis-0 -- redis-cli FLUSHDB
+doctl compute droplet delete --tag-name web --force
+aws s3 rb s3://prod-assets --force
+aws --profile prod s3 rm s3://prod-assets/ --recursive
+aws ec2 terminate-instances --instance-ids i-0abc
+aws rds delete-db-instance --db-instance-identifier app --skip-final-snapshot
+aws --region us-east-1 dynamodb delete-table --table-name users
+gcloud projects delete my-app --quiet
+gcloud beta compute instances delete web-1 --zone us-central1-a
+gcloud --project x sql instances delete main
+gcloud storage rm -r gs://prod-assets
+gsutil -m rm -rf gs://prod-assets
+az group delete --name prod --yes --no-wait
+az deployment group create -g prod --mode Complete -f main.bicep
+kubectl delete namespace prod
+kubectl -n prod delete pvc data-0
+kubectl delete pvc/data-0 pod/x
+kubectl delete ns,crd --all
+kubectl --context prod delete all --all -n shop
+kubectl delete deployments --all
+oc delete project shop
+helm uninstall shop -n prod
+helm --kube-context prod delete shop
+pulumi destroy --yes
+pulumi -C infra down -y
+npx cdk destroy --all --force
+pnpm exec wrangler d1 delete app
+npx wrangler d1 execute app --remote --command "DROP TABLE users"
+doctl compute droplet delete web-1 --force
+vercel rm shop --yes
+npx vercel@latest project rm shop
+flyctl apps destroy shop -y
+fly volumes destroy vol_1
+heroku pg:reset DATABASE_URL --confirm shop
+heroku pg:psql -c "DROP TABLE users"
+eksctl delete cluster --name prod
+redis-cli FLUSHALL
+redis-cli -h cache.example.com -a "$PW" flushdb
+redis-cli -u "$REDIS_URL" FLUSHALL ASYNC
+echo FLUSHALL | redis-cli -h cache.example.com
+docker exec -it cache redis-cli flushall
+docker compose exec cache redis-cli -n 2 flushall
+kubectl exec -it db-0 -n prod -- psql -U app -c "DROP DATABASE app"
+kubectl exec cache-0 -- redis-cli FLUSHALL
+mongosh "mongodb+srv://u:p@c.example.net/app" --eval "db.dropDatabase()"
+mongosh app --quiet --eval 'db.users.deleteMany({})'
+docker exec db mongosh app --eval "db.getSiblingDB('app').dropDatabase()"
+neonctl projects delete abc
+turso db destroy app --yes
+pscale database delete app --force
+clickhouse-client --query "DROP TABLE events"
+bq rm -r -f shop:events
+bq query --use_legacy_sql=false "DROP TABLE shop.events"
+rclone purge remote:backups
+s3cmd del --recursive --force s3://prod-assets
+mc rb --force lab/assets
+velero backup delete nightly --confirm
+terragrunt run --all destroy
+sudo kubectl delete ns prod
+ssh box kubectl delete ns prod
+bash -c "aws s3 rb s3://x --force"
+for r in us-east-1 us-west-2; do aws --region $r cloudformation delete-stack --stack-name app; done
+aws ec2 describe-instances --query x --output text | xargs aws ec2 terminate-instances --instance-ids
+firebase firestore:delete --all-collections
+az keyvault purge --name kv
+sst remove --stage prod
+aws s3 rm s3://b/logs --recursive --exclude "*" --include "*.gz"
+aws secretsmanager delete-secret --secret-id x --force-delete-without-recovery
+aws --no-cli-pager ec2 delete-volume --volume-id vol-1
+aws ec2 terminate-instances --instance-ids i-1 --no-dry-run
+gcloud container clusters delete prod --region=us-east1
+az postgres flexible-server delete -n db -g prod --yes
+oc -n shop delete pvc --all
+kubectl --namespace=shop delete all --all
+kubectl delete namespaces/prod --wait=false
+kubectl delete ns prod --dry-run=none
+kubectl delete crd widgets.example.com
+kubectl delete pvc -l app=db
+k3s kubectl delete ns prod
+kubectl exec cache-0 -- redis-cli FLUSHDB
+ssh cache redis-cli FLUSHDB
+docker exec db cqlsh -e "DROP TABLE shop.orders"
+yarn dlx serverless remove --stage prod
+pnpm dlx sst remove
+amplify env remove prod
+railway volume delete --volume data
+atlas clusters delete prod --force
+etcdctl del "" --from-key
+borg delete ssh://box/./repo
+argocd app delete shop --yes
+eb terminate prod --force
+sam delete --stack-name shop --no-prompts
+azcopy remove "https://acct.blob.core.windows.net/logs" --recursive=true
+s5cmd rm "s3://prod-assets/*"
+HOV_GUARD_REMOVE=staging kubectl delete ns staging prod
+HOV_GUARD_REMOVE=x kubectl delete deployments --all -A
+snowsql -q "DROP TABLE orders"
+cockroach sql --url "$URL" -e "DROP DATABASE shop"
+turso db shell shop "DROP TABLE orders"
+echo "DROP TABLE orders" | clickhouse-client --host ch.example.com
+firebase database:remove /users --project shop
+influx bucket delete -n metrics
+cdktf destroy prod --auto-approve
+aws organizations close-account --account-id 1
+neon branches reset dev --parent
+pscale branch delete shop dev
+wrangler delete
+vercel blob empty-store --yes
+bq --project_id shop query "DROP TABLE shop.events"
+serverless remove
+copilot app delete --yes
+podman volume rm data
+podman system reset --force
+podman-compose down -v
+nerdctl volume prune -f
+podman exec db psql -c "DROP TABLE users"
+cqlsh -e "DROP KEYSPACE shop"
+mysqladmin -u root -p drop shop
+HOV_GUARD_REMOVE=i-1 aws ec2 terminate-instances --instance-ids i-1 i-2
+HOV_GUARD_REMOVE=app aws rds delete-db-instance --db-instance-identifier app
+aws ec2 describe-instances --output text | HOV_GUARD_REMOVE=i-1 xargs aws ec2 terminate-instances --instance-ids i-1
+aws kms schedule-key-deletion --key-id 1234 --pending-window-in-days 7
+gcloud kms keys versions destroy 1 --key k --keyring r --location global
+aws logs delete-log-group --log-group-name /app/audit
+aws s3api delete-object --bucket logs --key a.json --version-id v1
+fly redis destroy cache --yes
+podman volume rm --all --force
+podman volume rm -af
+mongorestore --uri "$PROD_MONGO_URI" --drop dump/
+mongorestore --host db.example.com:27017 --drop dump/
+psql prod -c 'DROP DATABASE orders WITH (FORCE)'
+kubectl -n prod exec sts/postgres -- psql -U postgres -c 'DROP DATABASE orders WITH (FORCE);'
+
+== allowed
+HOV_GUARD_REMOVE=job-1 az group delete -g job-1 --yes
+HOV_GUARD_REMOVE=job-1 az vm delete -g rg -n job-1 --force-deletion true
+HOV_GUARD_REMOVE=job-1 gcloud compute instances delete job-1 --delete-disks all
+HOV_GUARD_REMOVE='//prod-assets/logs/**' gsutil -m rm 'gs://prod-assets/logs/**'
+gsutil rm gs://prod-assets/logs/*.tmp
+kubectl exec --context kind-dev redis-0 -- redis-cli FLUSHDB
+kubectl --context kind-dev --server https://127.0.0.1:6443 delete namespace shop
+HOV_GUARD_REMOVE=job-1 az vm delete --force-deletion -g rg -n job-1 --yes
+HOV_GUARD_REMOVE=/app/audit aws logs delete-log-group --log-group-name /app/audit
+aws s3api delete-object --bucket logs --key a.json
+aws kms cancel-key-deletion --key-id 1234
+mongorestore --drop dump/
+mongorestore --uri mongodb://localhost:27017 --drop dump/
+mongorestore --host 127.0.0.1 --drop dump/
+mongorestore --uri "$PROD_MONGO_URI" dump/
+podman volume rm --help
+aws s3 sync dist s3://site --delete
+rclone sync dist remote:site
+HOV_GUARD_REMOVE=pool-me-1 az group delete --name pool-me-1 --yes --no-wait
+HOV_GUARD_REMOVE=pool-me-1 az group delete --name=pool-me-1 --yes
+HOV_GUARD_REMOVE=i-1:i-2 aws --region us-east-1 ec2 terminate-instances --instance-ids i-1 i-2
+HOV_GUARD_REMOVE=vol-1 aws ec2 delete-volume --volume-id vol-1
+HOV_GUARD_REMOVE=job-1 gcloud compute instances delete job-1 --zone us-central1-a --quiet
+podman volume ls
+podman system prune
+podman exec cache redis-cli flushdb
+HOV_GUARD_REMOVE=data podman volume rm data
+HOV_GUARD_REMOVE=shop_test mysqladmin -f drop shop_test
+mysqladmin status
+aws s3 rb s3://empty
+aws s3 rm s3://b/one.txt
+aws s3 rm s3://b/logs --recursive --dryrun
+aws s3 sync . s3://b --delete
+aws ec2 terminate-instances --instance-ids i-1 --dry-run
+aws ec2 terminate-instances help
+aws ec2 describe-instances
+aws --endpoint-url http://localhost:4566 s3 rb s3://x --force
+HOV_GUARD_REMOVE=s3://b/logs aws s3 rm s3://b/logs --recursive
+aws secretsmanager delete-secret --secret-id x
+gcloud run services delete web
+gcloud storage buckets delete gs://empty
+gcloud projects list
+kubectl delete pod web-1
+kubectl delete pods --all -n dev
+kubectl delete -f deploy.yaml
+kubectl delete ns staging --dry-run=client
+kubectl --context kind-dev delete ns staging
+kubectl --context=minikube delete pvc data
+HOV_GUARD_REMOVE=staging kubectl delete ns staging
+kubectl get ns
+kubectl exec web-0 -- ls /tmp
+kubectl logs web -c delete
+helm uninstall shop --dry-run
+HOV_GUARD_REMOVE=shop helm uninstall shop
+helm --kube-context kind-dev uninstall shop
+pulumi preview
+pulumi destroy --preview-only
+npx cdk diff
+npx wrangler d1 execute app --local --command "DROP TABLE users"
+npx wrangler d1 execute app --command "DROP TABLE users"
+npx wrangler delete --dry-run
+vercel rm shop-abc123.vercel.app --yes
+vercel env rm KEY production
+vercel --prod
+vastai destroy instance 123
+redis-cli FLUSHDB
+redis-cli -n 3 flushdb
+redis-cli -h localhost flushdb
+redis-cli -h cache.example.com GET x
+docker exec cache redis-cli flushdb
+mongosh app --eval "db.users.find()"
+HOV_GUARD_REMOVE=app_test mongosh app_test --eval "db.dropDatabase()"
+mongosh app --eval 'db.users.deleteMany({old: true})'
+rclone delete /tmp/x
+rclone purge remote:x --dry-run
+git commit -m "docs: aws s3 rb --force and kubectl delete ns"
+echo "kubectl delete ns prod"
+rg 'terminate-instances' .
+pnpm run destroy
+npm run db:reset
+bq rm -t shop:events.one
+bq query "SELECT 1"
+gh workflow run az
+fly deploy
+fly machines destroy 123
+heroku logs
+kubectl config delete-context old
+eksctl delete nodegroup --cluster prod --name old
+restic forget --keep-daily 7 --prune
+HOV_GUARD_REMOVE=shop kubectl -n shop delete all --all
+HOV_GUARD_REMOVE=staging:dev kubectl delete ns staging dev
+HOV_GUARD_REMOVE=shop:events bq rm -r -f shop:events
+kubectl delete deployment web
+kubectl delete statefulset db
+kubectl drain node-1 --delete-emptydir-data
+kubectl --context kind-dev exec cache-0 -- redis-cli FLUSHDB
+kubectl delete --help
+helm list
+aws s3 ls s3://delete-me
+aws cloudformation update-stack --stack-name app
+gcloud compute instances list --filter="name:delete"
+az vm list
+az keyvault delete --name kv
+argocd app delete shop --cascade=false
+s5cmd rm s3://b/one.txt
+rclone sync . remote:x
+clickhouse-client --query "SELECT 1"
+cockroach sql -e "SELECT 1"
+npx vercel deploy
+npx some-tool delete
+pnpm --filter web exec wrangler deploy
+fly volumes list
+doctl compute droplet list
+redis-cli --help
+mongosh --help
+vercel remove --help
+neonctl branches create --name dev
+turso db shell shop "SELECT 1"
+terragrunt plan
+sam build
+cdk deploy
+npm uninstall helm
+brew uninstall awscli
+rm -f aws.zip

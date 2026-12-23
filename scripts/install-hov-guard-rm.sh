@@ -3,8 +3,8 @@
 # in tools/hov-guard/redirects) and install them under the names `rm` and `git` in a folder
 # of their own, and build the command check the bash-all hook asks (tools/hov-guard/redirects,
 # run as `decide --decide`) and install it next to that folder, never in it: the folder is a
-# PATH entry. For each of hcloud, terraform and tofu that this machine has, the folder also
-# gets a link of that name to the command check, which then judges a call from a script.
+# PATH entry. For each tool in CLOUD_TOOLS that this machine has, the folder also gets a
+# link of that name to the command check, which then judges a call from a script.
 #
 # The build is reproducible, so the freshly built file is the freshness check: when it
 # is byte-for-byte the installed one, nothing is replaced. Go's build cache makes that
@@ -16,6 +16,9 @@
 #   bash scripts/install-hov-guard-rm.sh [--if-stale|--check] [--best-effort]
 #                                        [--dir PATH] [--decide PATH] [--repo PATH] [--go PATH]
 set -euo pipefail
+
+# The same list as cloudTools in tools/hov-guard/redirects/cloud.go.
+CLOUD_TOOLS="hcloud terraform tofu pulumi aws gcloud gsutil az doctl kubectl helm eksctl fly flyctl heroku vercel"
 # cd is used below to turn relative paths into absolute ones; an exported CDPATH would
 # send it to another folder.
 unset CDPATH
@@ -235,7 +238,7 @@ fi
 check_destination "$DECIDE"
 if build "$WORK/decide" .; then
   if settle decide "$WORK/decide" "$DECIDE"; then
-    for name in hcloud terraform tofu; do link "$name" || rc=1; done
+    for name in $CLOUD_TOOLS; do link "$name" || rc=1; done
   else
     rc=1
   fi

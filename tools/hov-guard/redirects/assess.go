@@ -15,6 +15,9 @@ type assessment struct {
 	Loss       []string `json:"loss,omitempty"`
 	Review     []string `json:"review,omitempty"`
 	strictSQL  bool     // --decide requires a complete target list; --assess keeps the wider signal.
+
+	inside []string       // what docker exec runs, when it is not a SQL client
+	fed    shellInputData // and what that reads
 }
 
 func (a *assessment) loss(reason string) {
