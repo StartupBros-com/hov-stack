@@ -30,20 +30,60 @@ func wholeSystem(path string) bool {
 	return systemFolders[path] || parent == "/home" || parent == "/Users"
 }
 
+// farData reports a folder on another machine that is likely to be the only place its
+// contents are: anything on mounted storage, a place servers keep data, and a folder at
+// the top of one or of a home. What lies deeper there is mostly an old release or a
+// build.
+func farData(path string) bool {
+	switch path {
+	case "/mnt", "/media", "/Volumes", "/srv", "/data", "/var/lib", "/var/www":
+		return true
+	}
+	parts := strings.Split(path, "/")
+	if len(parts) < 3 || keep.Disposable(path) {
+		return false
+	}
+	switch parts[1] {
+	case "mnt", "media", "Volumes":
+		return true
+	case "srv", "data":
+		return len(parts) == 3
+	case "home", "Users":
+		return len(parts) == 4
+	case "var":
+		return len(parts) == 4 && (parts[2] == "lib" || parts[2] == "www")
+	}
+	return false
+}
+
 // farRemoval judges a removal on another machine by its path alone.
-func farRemoval(_ string, operands []string, _ string) keep.Verdict {
+func farRemoval(_ string, operands []string, onPurpose string) (v keep.Verdict) {
+	asked := filepath.SplitList(onPurpose)
 	for _, path := range operands {
-		if path = filepath.Clean(path); wholeSystem(path) {
-			return keep.Verdict{Reason: keep.System, Path: path, Fixed: true}
+		path = filepath.Clean(path)
+		switch data := (keep.Verdict{Reason: keep.Outside, Path: path}); {
+		case wholeSystem(path):
+			return keep.Verdict{Reason: keep.System, Path: path, Fixed: true, Cleared: v.Cleared}
+		case !farData(path):
+		case slices.ContainsFunc(asked, func(name string) bool { return filepath.Clean(name) == path }):
+			v.Cleared = append(v.Cleared, data)
+		case v.Reason == "":
+			v.Reason, v.Path = data.Reason, data.Path
 		}
 	}
-	return keep.Verdict{}
+	return v
 }
 
 var farDisk = regexp.MustCompile(`^/dev/(?:(?:sd|vd|xvd|hd)[a-z]+\d*|nvme\d+n\d+(?:p\d+)?|mmcblk\d+(?:p\d+)?|md\d+|dm-\d+|(?:mapper|disk|zvol)/.+)$`)
 
+// Folders of /dev that hold something else than the volumes of a volume group.
+var notGroups = map[string]bool{"shm": true, "fd": true, "pts": true, "net": true, "input": true, "bus": true, "char": true,
+	"block": true, "snd": true, "dri": true, "vfio": true, "cpu": true, "usb": true, "hugepages": true, "mqueue": true}
+
 func farDevice(path string) (block bool, busy string) {
-	return farDisk.MatchString(filepath.Clean(path)), ""
+	path = filepath.Clean(path)
+	parts := strings.Split(path, "/")
+	return farDisk.MatchString(path) || len(parts) == 4 && parts[1] == "dev" && !notGroups[parts[2]], ""
 }
 
 // remoteScript gives what ssh hands the other machine's shell: the words after the
@@ -80,7 +120,14 @@ func (d *decider) ssh(st *syntax.Stmt, run running, sh *shell) {
 	if strings.TrimSpace(script) == "" {
 		script = "sh" // the login shell, which reads what ssh is handed
 	}
-	far := &decider{away: true, homeVar: farHome, device: farDevice, removal: farRemoval, purpose: d.purpose, sent: d.redirs(st, sh), typed: d.typed}
+	purpose := slices.Clone(d.purpose)
+	if d.homeVar != "" && d.homeVar != farHome {
+		// ~ in a folder named on purpose was filled in with this machine's home.
+		for _, list := range d.purpose {
+			purpose = append(purpose, strings.ReplaceAll(list, d.homeVar, farHome))
+		}
+	}
+	far := &decider{away: true, homeVar: farHome, device: farDevice, removal: farRemoval, purpose: purpose, sent: d.redirs(st, sh), typed: d.typed}
 	far.script(script, &shell{cwd: farHome, depth: sh.depth + 1})
 	for _, j := range far.jobs {
 		j.run()
@@ -97,7 +144,13 @@ func (d *decider) ssh(st *syntax.Stmt, run running, sh *shell) {
 // redirs gives the redirections that say what a command reads: its own, or on another
 // machine the ones ssh was given here, when nothing there hands it something else.
 func (d *decider) redirs(st *syntax.Stmt, sh *shell) []*syntax.Redirect {
-	if d.sent == nil || (sh.pipe != nil && sh.pipe.Y == st) || slices.ContainsFunc(st.Redirs, func(r *syntax.Redirect) bool {
+	if sh.pipe != nil && sh.pipe.Y == st {
+		if r := producedBy(sh.pipe.X); r != nil {
+			return append([]*syntax.Redirect{r}, st.Redirs...)
+		}
+		return st.Redirs
+	}
+	if d.sent == nil || slices.ContainsFunc(st.Redirs, func(r *syntax.Redirect) bool {
 		switch r.Op {
 		case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc, syntax.RdrIn, syntax.DplIn, syntax.RdrInOut:
 			return true
@@ -107,6 +160,19 @@ func (d *decider) redirs(st *syntax.Stmt, sh *shell) []*syntax.Redirect {
 		return st.Redirs
 	}
 	return d.sent
+}
+
+// producedBy gives what a command writes down a pipe as the here-document it amounts to:
+// cat of one, or an echo or printf of text that is written out. Nil is anything else.
+func producedBy(st *syntax.Stmt) *syntax.Redirect {
+	if call, ok := st.Cmd.(*syntax.CallExpr); ok && len(call.Args) == 1 && call.Args[0].Lit() == "cat" {
+		return stdinDocument(st.Redirs)
+	}
+	text := shellInputData{pipe: st}.text()
+	if text == "" {
+		return nil
+	}
+	return &syntax.Redirect{Op: syntax.WordHdoc, Word: &syntax.Word{Parts: []syntax.WordPart{&syntax.SglQuoted{Value: text}}}}
 }
 
 // tree refuses moving the home folder or a system folder away, and overwriting the

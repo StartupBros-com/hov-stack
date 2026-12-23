@@ -10,7 +10,8 @@ import (
 )
 
 // Programs that write over every device they are given.
-var diskTools = map[string]bool{"mkfs": true, "mke2fs": true, "mkswap": true, "blkdiscard": true, "shred": true, "tee": true}
+var diskTools = map[string]bool{"mkfs": true, "mke2fs": true, "mkswap": true, "blkdiscard": true, "shred": true, "tee": true,
+	"nwipe": true, "scrub": true, "wipe": true, "mkdosfs": true, "mkntfs": true, "mkexfatfs": true}
 
 // Programs that write to a device only when told to.
 var diskEditors = map[string]func(args []word) bool{
@@ -20,6 +21,11 @@ var diskEditors = map[string]func(args []word) bool{
 	"gdisk":      writesTable("l", ""),
 	"parted":     func(args []word) bool { return says(args, "mklabel", "mktable", "rm", "resizepart") },
 	"cryptsetup": func(args []word) bool { return says(args, "luksFormat", "format", "luksErase", "erase") },
+	"nvme":       func(args []word) bool { return says(args, "format", "sanitize", "write-zeroes", "delete-ns") },
+	"mdadm":      starts("--create", "-C", "--zero-superblock"),
+	"sg_format":  starts("--format", "-F"),
+	"hdparm":     starts("--security-erase", "--security-erase-enhanced", "--trim-sector-ranges"),
+	"badblocks":  overwritesBlocks,
 }
 
 // disk refuses a command that would write over a disk or a partition that is on this
@@ -31,6 +37,9 @@ func (d *decider) disk(run running) {
 		if !editor(run.args) {
 			return
 		}
+		written = d.disksOf(run.args)
+	case run.name == "ddrescue":
+		written = rescuedTo(run.args)
 	case run.name == "dd":
 		written = nil
 		for _, a := range run.args {

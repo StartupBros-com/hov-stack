@@ -29,6 +29,7 @@ const (
 	Checkouts  = "checkouts"  // a folder that holds checkouts or linked worktrees
 	Unsearched = "unsearched" // a folder with too many folders in it to search for checkouts
 	Records    = "records"    // the only copy of unpushed work, or of what past sessions did and learned
+	Outside    = "outside"    // a folder that a backup of the home folder does not reach
 )
 
 // A Verdict with an empty Reason lets the removal go ahead.
@@ -266,7 +267,8 @@ func (c *call) removal(cwd string, operands []string) Verdict {
 		if v.Reason == "" || c.asked(v) {
 			return false
 		}
-		if v.Fixed || first.Reason == "" {
+		// Outside says the least about what is lost, so any other reason goes before it.
+		if v.Fixed || first.Reason == "" || first.Reason == Outside {
 			first = v
 		}
 		return v.Fixed
@@ -300,10 +302,13 @@ func (c *call) removal(cwd string, operands []string) Verdict {
 			return first
 		}
 	}
-	if first.Reason != "" {
+	if first.Reason != "" && first.Reason != Outside {
 		return first
 	}
-	return c.holding(search)
+	if v := c.holding(search); v.Reason != "" {
+		return v
+	}
+	return first
 }
 
 // tree applies every rule that needs no search below path, and reports whether such a
@@ -348,6 +353,8 @@ func (c *call) tree(path string) (Verdict, bool) {
 			return Verdict{}, false
 		}
 		return Verdict{Reason: Worktree, Path: path}, false
+	case up == "" && c.outside(path):
+		return Verdict{Reason: Outside, Path: path}, true
 	case up == "":
 		return Verdict{}, true
 	}
@@ -622,6 +629,32 @@ func windows(path string) (kept, fixed bool) {
 	}
 	users := strings.EqualFold(parts[3], "users")
 	return len(parts) == 4 || users, users && len(parts) < 6
+}
+
+// Folders a build or an install makes again.
+var rebuilt = set("build", "dist", "out", "output", "target", "node_modules", "venv", ".venv", "scratch")
+
+// Disposable reports a path in, or named as, a scratch folder or one that a build makes
+// again. It reads the name alone, for a folder this machine cannot look into.
+func Disposable(path string) bool {
+	for _, part := range strings.Split(path, "/") {
+		// Windows writes Temp and Cache with a capital.
+		if name := strings.ToLower(part); scratchNames[part] || scratchNames[name] || rebuilt[name] || strings.HasPrefix(name, "tmp.") {
+			return true
+		}
+	}
+	return false
+}
+
+// outside reports a folder further down a Windows drive, and the folder of backups in
+// the home folder or one directly in it: the backup of a home folder reaches neither,
+// the second because a copy of copies is mostly left out.
+func (c *call) outside(path string) bool {
+	if parts := strings.Split(path, "/"); len(parts) > 4 && parts[1] == "mnt" && len(parts[2]) == 1 {
+		return !Disposable(path)
+	}
+	backups := c.Home + "/backups"
+	return c.Home != "" && (path == backups || filepath.Dir(path) == backups)
 }
 
 // clean reports a linked worktree that Git says has no changed, staged or untracked

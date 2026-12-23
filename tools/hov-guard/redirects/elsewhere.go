@@ -5,6 +5,7 @@ import (
 	"net"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 // of unpushed work or home backup holds any of it.
 const (
 	ruleDatabase = "database"
+	ruleRows     = "rows" // overwriting a value in every row of a table
 	ruleVolume   = "volume"
 )
 
@@ -89,27 +91,30 @@ func onThisMachine(address string) bool {
 	return strings.EqualFold(host, "localhost") || net.ParseIP(strings.Trim(host, "[]")).IsLoopback()
 }
 
-// supabase refuses resetting a database that is not the local one, and deleting a
-// project. A reset with none of these options is the local database's, rebuilt from the
-// migrations in the repository.
-func (d *decider) supabase(run running) {
+// supabase reads what a Supabase command is aimed at. With none of these options a reset
+// is the local database's, and a push the hosted one's.
+func (d *decider) supabase(run running, input shellInputData) {
 	args, ok := startedBy(run.name, d.spelled(run), "supabase")
 	if !ok {
 		return
 	}
-	var words []string
-	remote := false
+	var t aim
 	for len(args) > 0 {
-		if value, rest, ok := valueOption(args, "--db-url"); ok {
-			remote = remote || !onThisMachine(value)
+		if address, rest, ok := valueOption(args, "--db-url"); ok {
+			if onThisMachine(address) {
+				t.here = true
+			} else {
+				t.remote = true
+			}
 			args = rest
 			continue
 		}
 		if _, rest, ok := valueOption(args, "--project-ref"); ok {
-			remote, args = true, rest
+			t.remote, args = true, rest
 			continue
 		}
-		if _, rest, ok := valueOption(args, "--workdir", "--profile", "--output", "-o", "--dns-resolver", "--network-id", "--version", "--last", "--sql-paths", "--password", "-p"); ok {
+		if _, rest, ok := valueOption(args, "--workdir", "--profile", "--output", "-o", "--output-format", "--log-level", "--agent", "--dns-resolver", "--network-id",
+			"--version", "--last", "--sql-paths", "--password", "-p", "--file", "-f"); ok {
 			args = rest
 			continue
 		}
@@ -117,25 +122,19 @@ func (d *decider) supabase(run running) {
 		case arg == "--help" || arg == "-h":
 			return
 		case arg == "--linked" || arg == "--linked=true" || arg == "--remote" || strings.HasPrefix(arg, "--remote="):
-			remote = true
+			t.remote = true
+		case arg == "--local" || arg == "--local=true":
+			t.here = true
+		case arg == "--dry-run" || arg == "--dry-run=true":
+			t.dry = true
+		case arg == "-r" || arg == "--recursive":
+			t.recursive = true
 		case !strings.HasPrefix(arg, "-"):
-			words = append(words, arg)
+			t.words = append(t.words, arg)
 		}
 		args = args[1:]
 	}
-	if len(words) < 2 {
-		return
-	}
-	switch words[0] + " " + words[1] {
-	case "db reset":
-		if remote {
-			d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused,
-				"`supabase db reset` on a hosted database drops everything in it and rebuilds only what the migrations hold. For the local database, leave out --linked, --remote, --project-ref and --db-url.", askFirst)
-		}
-	case "projects delete":
-		d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused,
-			"`supabase projects delete` deletes a hosted project with its database, files and logins.", askFirst)
-	}
+	d.hosted(run, t, input)
 }
 
 func (d *decider) dropdb(run running) {
@@ -236,26 +235,54 @@ func (d *decider) volumes(run running) {
 	}
 }
 
-// github refuses deleting a whole repository, with gh's own command or through the API.
-func (d *decider) github(run running) {
+const deletesRepository = "A DELETE on repos/<owner>/<name> deletes that repository on GitHub with its issues, pull requests and releases."
+
+// github refuses deleting a repository, a release, an issue or a gist, changing who can
+// see a repository, and handing over a file of credentials.
+func (d *decider) github(run running, input shellInputData) {
 	args := d.spelled(run)
+	// The repository may be named before the group, and between it and its verb.
+	for at := range 2 {
+		for at < len(args) {
+			_, rest, ok := valueOption(args[at:], "-R", "--repo")
+			if !ok {
+				break
+			}
+			args = append(args[:at:at], rest...)
+		}
+	}
 	if len(args) < 2 {
 		return
 	}
+	d.publishes(args, input)
 	switch args[0] {
+	case "issue", "gist", "release":
+		if args[1] == "delete" {
+			d.githubLoss(run, args[0], args[2:])
+		}
+		if args[1] == "delete-asset" && len(args) > 3 {
+			d.githubLoss(run, "release file", args[3:])
+		}
 	case "repo":
+		if args[1] == "edit" && slices.ContainsFunc(args, func(arg string) bool { return arg == "--visibility" || strings.HasPrefix(arg, "--visibility=") }) {
+			d.seen()
+		}
 		if args[1] == "delete" && !hasWord(run.args, "--help", "-h") {
 			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused,
 				"`gh repo delete` deletes a repository on GitHub with its issues, pull requests and releases.", askFirst)
 		}
 	case "api":
-		deletes, address := false, ""
+		method, address, shows := "", "", false
 		for args = args[1:]; len(args) > 0; {
-			if method, rest, ok := valueOption(args, "-X", "--method"); ok {
-				deletes, args = strings.EqualFold(method, "DELETE"), rest
+			if verb, rest, ok := valueOption(args, "-X", "--method"); ok {
+				method, args = strings.ToUpper(verb), rest
 				continue
 			}
-			if _, rest, ok := valueOption(args, "-H", "--header", "-f", "--raw-field", "-F", "--field", "-q", "--jq", "-t", "--template", "-p", "--preview", "--cache", "--hostname", "--input"); ok {
+			if field, rest, ok := valueOption(args, "-f", "--raw-field", "-F", "--field"); ok {
+				shows, args = shows || visibility.MatchString(field), rest
+				continue
+			}
+			if _, rest, ok := valueOption(args, "-H", "--header", "-q", "--jq", "-t", "--template", "-p", "--preview", "--cache", "--hostname", "--input"); ok {
 				args = rest
 				continue
 			}
@@ -264,12 +291,20 @@ func (d *decider) github(run running) {
 			}
 			args = args[1:]
 		}
-		if deletes && wholeRepository(address) {
+		if method == "PATCH" && shows && wholeRepository(address) {
+			d.seen()
+		}
+		if method == "DELETE" && wholeRepository(address) {
 			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused,
-				"A DELETE on repos/<owner>/<name> deletes that repository on GitHub with its issues, pull requests and releases.", askFirst)
+				deletesRepository, askFirst)
+		} else if m := oneOfARelease.FindStringSubmatch(address); method == "DELETE" && m != nil {
+			d.githubLoss(run, map[string]string{"gists/": "gist", "releases/": "release", "releases/assets/": "release file"}[m[1]], []string{m[2]})
 		}
 	}
 }
+
+// The API address of a release, a file of one, or a gist. A comment on a gist is not one.
+var oneOfARelease = regexp.MustCompile(`(?:^|/)(gists/|releases/|releases/assets/)([^/?]+)$`)
 
 // What the API can delete right under a repository's address without deleting it.
 var repositorySettings = map[string]bool{

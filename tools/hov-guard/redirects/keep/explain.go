@@ -25,6 +25,7 @@ var what = map[string]string{
 	History:    "is Git history: every commit and branch of a repository, pushed or not",
 	Checkouts:  "is a folder that holds Git checkouts or worktrees",
 	Records:    "holds the only copy of work not pushed yet, or of past sessions and the notes agents keep",
+	Outside:    "is where a backup of this home folder does not reach: on a Windows drive, on another machine, or in the folder backups are kept in",
 	Unsearched: "has too many folders in it to search for Git checkouts before removing it",
 }
 
