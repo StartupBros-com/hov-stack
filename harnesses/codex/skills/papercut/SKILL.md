@@ -74,7 +74,7 @@ covers the class no hook can see.
 | Use | For |
 |---|---|
 | `papercut` | small non-blocking friction; the repo needs sanding down |
-| memory note (`/memory-mine`) | a durable fact worth recalling later |
+| memory note | a durable fact worth recalling later |
 | `ce-compound` | a solved, verified, non-trivial problem worth a written learning |
 | gh issue | a real tracked bug or a piece of planned work |
 
