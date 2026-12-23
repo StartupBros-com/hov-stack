@@ -210,6 +210,8 @@ pub struct ShowResponse {
     pub last_active: String,
     pub redacted: bool,
     pub blocks: Vec<ShowBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Vec<ShowBlock>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1110,6 +1112,7 @@ impl SearchEngine {
         target: &str,
         context: usize,
         no_redact: bool,
+        include_reply: bool,
     ) -> Result<ShowResponse, String> {
         let (file_or_sess, line_opt) = parse_ref(target);
         let meta = self.resolve_stream(file_or_sess)?;
@@ -1130,29 +1133,34 @@ impl SearchEngine {
             first_line: cp.first_line,
             skip_partial: cp.skip_partial,
         };
-        let extracted = extract_jobs_inproc(&[job], LINE_CAP, Instant::now() + Duration::from_secs(10), 1);
-
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let extracted = extract_jobs_inproc(std::slice::from_ref(&job), LINE_CAP, deadline, 1);
         let mut blocks = Vec::new();
         for ln in lines {
             if let Some(Some(raw)) = extracted.get(&(0, ln as u32)) {
-                if let Some(parsed) = parse_record_blocks(&meta.parser_agent, raw) {
-                    for (bidx, blk) in parsed.into_iter().enumerate() {
-                        let text = if no_redact {
-                            blk.text
-                        } else {
-                            redact(&blk.text).into_owned()
-                        };
-                        blocks.push(ShowBlock {
-                            line: ln,
-                            block: bidx,
-                            role: blk.role,
-                            kind: blk.kind,
-                            text,
-                        });
-                    }
-                }
+                blocks.extend(show_blocks(&meta.parser_agent, ln, raw, no_redact));
             }
         }
+
+        let reply = include_reply.then(|| {
+            if meta.parser_agent != "claude" || line_opt != Some(center) {
+                return Vec::new();
+            }
+            // Bound the extra read independently of the requested context window.
+            let cp = self.db.seek_checkpoint(&meta.file, center);
+            let scan = ExtractJob {
+                wanted: (center..=total_lines.min(center.saturating_add(4095))).collect(),
+                limit: job.limit.min(cp.content_off.saturating_add(16 << 20)),
+                store_off: cp.store_off,
+                content_off: cp.content_off,
+                first_line: cp.first_line,
+                skip_partial: cp.skip_partial,
+                path: job.path,
+            };
+            let rows = extract_jobs_inproc(&[scan], LINE_CAP, deadline, 1);
+            let raw = (center..=total_lines).map(|n| rows.get(&(0, n as u32))?.as_deref());
+            claude_reply(center, raw, no_redact).unwrap_or_default()
+        });
 
         Ok(ShowResponse {
             file: meta.file,
@@ -1167,6 +1175,7 @@ impl SearchEngine {
             last_active: format_utc_ts(meta.last_ts),
             redacted: !no_redact,
             blocks,
+            reply,
         })
     }
 
@@ -1291,22 +1300,7 @@ impl SearchEngine {
         let mut blocks = Vec::new();
         for ln in lines {
             if let Some(Some(raw)) = extracted.get(&(0, ln as u32)) {
-                if let Some(parsed) = parse_record_blocks(&meta.parser_agent, raw) {
-                    for (bidx, blk) in parsed.into_iter().enumerate() {
-                        let text = if no_redact {
-                            blk.text
-                        } else {
-                            redact(&blk.text).into_owned()
-                        };
-                        blocks.push(ShowBlock {
-                            line: ln,
-                            block: bidx,
-                            role: blk.role,
-                            kind: blk.kind,
-                            text,
-                        });
-                    }
-                }
+                blocks.extend(show_blocks(&meta.parser_agent, ln, raw, no_redact));
             }
         }
         Ok(ShowResponse {
@@ -1322,6 +1316,7 @@ impl SearchEngine {
             last_active: format_utc_ts(meta.last_ts),
             redacted: !no_redact,
             blocks,
+            reply: None,
         })
     }
 
@@ -2299,9 +2294,145 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
+fn show_blocks(agent: &str, line: usize, raw: &[u8], no_redact: bool) -> impl Iterator<Item = ShowBlock> {
+    parse_record_blocks(agent, raw)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(move |(block, b)| ShowBlock {
+            line,
+            block,
+            role: b.role,
+            kind: b.kind,
+            text: if no_redact { b.text } else { redact(&b.text).into_owned() },
+        })
+}
+
+// Only a closed turn with a path back to the exact hit is evidence. A gap (including
+// the scan limit) is not EOF, and an unavailable last message must not revive a draft.
+fn claude_reply<'a>(
+    center: usize,
+    rows: impl Iterator<Item = Option<&'a [u8]>>,
+    no_redact: bool,
+) -> Option<Vec<ShowBlock>> {
+    let mut reachable = HashSet::new();
+    let mut message = String::new();
+    let mut reply = Vec::new();
+    let mut complete = false;
+    for (line, raw) in (center..).zip(rows) {
+        let raw = raw?;
+        let row: serde_json::Value = serde_json::from_slice(raw).ok()?;
+        let kind = row["type"].as_str()?;
+        let msg = &row["message"];
+        if line == center
+            && (!matches!(kind, "user" | "assistant")
+                || row["isMeta"] == true
+                || !show_blocks("claude", line, raw, true)
+                    .any(|b| matches!(b.kind.as_str(), "user_prompt" | "assistant_text")))
+        {
+            return None;
+        }
+        if row["isSidechain"] == true {
+            return None;
+        }
+        if row["isCompactSummary"] == true {
+            break; // Compaction resets ancestry; never follow the replacement transcript.
+        }
+        if line != center && !row["parentUuid"].as_str().is_some_and(|id| reachable.contains(id)) {
+            if kind == "assistant" || kind == "user" {
+                return None;
+            }
+            continue;
+        }
+        let id = row["uuid"].as_str()?;
+        if id.is_empty() || !reachable.insert(id.to_owned()) {
+            return None;
+        }
+        if line != center && kind == "user" {
+            let tools = msg["content"].as_array().is_some_and(|parts| {
+                !parts.is_empty() && parts.iter().all(|p| p["type"] == "tool_result")
+            });
+            // A rejected draft isn't final, even if the correction hasn't arrived.
+            if row["isMeta"] == true && msg["content"].as_str()
+                .is_some_and(|s| s.starts_with("Stop hook feedback:"))
+            {
+                complete = false;
+                reply.clear();
+            } else if !tools && (complete || row["isMeta"] != true) {
+                // Metadata can be injected during tool use, but after completion
+                // a notification can start a separate turn.
+                break;
+            }
+        }
+        if kind == "assistant" {
+            let current = msg["id"].as_str()?;
+            if current.is_empty() || msg["role"] != "assistant" {
+                return None;
+            }
+            if message != current {
+                message = current.to_owned();
+                reply.clear();
+            }
+            complete = msg["stop_reason"] == "end_turn";
+            if msg["stop_reason"] == "tool_use" {
+                reply.clear();
+                continue;
+            }
+            reply.extend(show_blocks("claude", line, raw, no_redact)
+                .filter(|b| b.kind == "assistant_text"));
+            if complete || !reply.is_empty() {
+                // More text must descend from this part, not a parallel retry.
+                reachable.retain(|key| key == id);
+            }
+        }
+    }
+    complete.then_some(reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_requires_an_attributable_completed_turn() {
+        let prompt = r#"{"type":"user","uuid":"q","message":{"role":"user","content":"Ship?"}}"#;
+        let draft = r#"{"type":"assistant","uuid":"a","parentUuid":"q","message":{"role":"assistant","id":"m1","stop_reason":"tool_use","content":"Yes"}}"#;
+        let tool = r#"{"type":"user","uuid":"t","parentUuid":"a","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}"#;
+        let answer = r#"{"type":"assistant","uuid":"b","parentUuid":"t","message":{"role":"assistant","id":"m2","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"no"},{"type":"text","text":"Withdrawn"}]}}"#;
+        let run = |rows: &[&str]| claude_reply(4, rows.iter().map(|r| Some(r.as_bytes())), false);
+        let next = r#"{"type":"user","uuid":"next","parentUuid":"b","message":{"role":"user","content":"Next question"}}"#;
+        let result = run(&[prompt, draft, tool, answer, next, draft]).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!((result[0].line, result[0].block, result[0].text.as_str()), (7, 1, "Withdrawn"));
+        let meta = r#"{"type":"user","isMeta":true,"uuid":"t","parentUuid":"a","message":{"role":"user","content":"Reminder"}}"#;
+        assert_eq!(run(&[prompt, draft, meta, answer]).unwrap()[0].text, "Withdrawn");
+        assert!(run(&[prompt, draft, prompt, answer]).is_none());
+        assert!(run(&[prompt, draft, tool]).is_none());
+        assert!(run(&[prompt, draft, tool, answer, "torn"]).is_none());
+        assert!(run(&[prompt, draft, tool, answer, draft]).is_none());
+        let unrelated = r#"{"type":"user","uuid":"u","parentUuid":"elsewhere","isSidechain":true,"message":{"role":"user","content":"Other question"}}"#;
+        let sibling = r#"{"type":"assistant","uuid":"s","parentUuid":"t","message":{"role":"assistant","id":"m2","content":"Wrong branch"}}"#;
+        assert!(run(&[prompt, draft, tool, answer, unrelated, answer]).is_none());
+        assert!(run(&[prompt, draft, tool, sibling, answer]).is_none());
+        assert!(run(&[prompt, answer]).is_none());
+        let gap = [Some(prompt.as_bytes()), Some(draft.as_bytes()), Some(tool.as_bytes()), Some(answer.as_bytes()), None];
+        assert!(claude_reply(4, gap.into_iter(), false).is_none());
+    }
+
+    #[test]
+    fn a_notification_after_completion_starts_a_new_turn() {
+        let answer = r#"{"type":"assistant","uuid":"a","message":{"role":"assistant","id":"m1","stop_reason":"end_turn","content":"Original"}}"#;
+        let notice = r#"{"type":"user","uuid":"t","parentUuid":"a","isMeta":true,"message":{"role":"user","content":"Notification"}}"#;
+        let later = r#"{"type":"assistant","uuid":"b","parentUuid":"t","message":{"role":"assistant","id":"m2","stop_reason":"end_turn","content":"Revised"}}"#;
+        let run = |rows: &[&str]| claude_reply(1, rows.iter().map(|r| Some(r.as_bytes())), false);
+        assert_eq!(run(&[answer, notice, later]).unwrap()[0].text, "Original");
+        let rejected = notice.replace("Notification", "Stop hook feedback: try again");
+        assert!(run(&[answer, &rejected]).is_none());
+        assert_eq!(run(&[answer, &rejected, later]).unwrap()[0].text, "Revised");
+        let summary = r#"{"type":"user","isCompactSummary":true,"uuid":"c"}"#;
+        assert_eq!(run(&[answer, summary]).unwrap()[0].text, "Original");
+        assert!(run(&[summary, answer]).is_none());
+    }
 
     #[test]
     fn vector_refill_only_counts_matching_current_streams() {

@@ -344,7 +344,8 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
                 .get("no_redact")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let resp = engine.show(target, context, no_redact)?;
+            let reply = args.get("reply").and_then(|v| v.as_bool()).unwrap_or(false);
+            let resp = engine.show(target, context, no_redact, reply)?;
             serde_json::to_value(resp).map_err(|e| e.to_string())
         }
         "sessions" => {
@@ -447,7 +448,8 @@ fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "ref": { "type": "string", "description": "Hit reference (<file>:<line>), archive file name, or session id" },
-                    "context": { "type": "integer", "default": 2, "description": "Number of JSONL lines before and after target line" }
+                    "context": { "type": "integer", "default": 2, "description": "Number of JSONL lines before and after target line" },
+                    "reply": { "type": "boolean", "default": false, "description": "Also return the completed same-turn Claude reply (main thread only), or an empty list if unresolved" }
                 },
                 "required": ["ref"]
             }

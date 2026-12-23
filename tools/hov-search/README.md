@@ -39,6 +39,13 @@ hov-search search --lexical "HOVVEC02"
 # Inspect context around a hit (O(1) seek via frame_offsets)
 hov-search show <file>:<line> -C 3
 
+# Add the completed reply to a main-thread Claude prompt or interim response.
+# Sidechains (subagent transcripts) are not supported.
+# No attributed reply (JSON: reply: []) on missing links, unsupported formats or an
+# incomplete scan (up to 4096 lines and 16 MiB from the seek checkpoint). Later turns
+# can still supersede this answer. The context window and search ranking do not change.
+hov-search show <file>:<line> --reply -C 0
+
 # Browse sessions, timeline, corpus stats, exports, health
 hov-search sessions --limit 15
 hov-search timeline --days 14
