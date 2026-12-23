@@ -41,7 +41,7 @@ const DECIDE_TIMEOUT_MS = 5000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
-const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|wrangler|redis-cli|mongosh|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
+const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|fly|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
 /**
  * Each line is a necessary condition for one family of refusals: a command that
@@ -68,7 +68,7 @@ function shapes(command, cwd) {
     || (/\b(terraform|tofu)\b/.test(command) && /destroy|apply/.test(command))
     || (/\bhcloud\b/.test(command) && /\b(delete|rebuild|disable-protection)\b/.test(command))
     || (/\b(aws|gcloud|gsutil|bq|az|kubectl|oc|k3s|microk8s|helm|pulumi|cdk|cdktf|serverless|sls|eksctl|doctl|vercel|vc|fly|flyctl|heroku|wrangler|netlify|ntl|firebase|railway|neon|neonctl|turso|pscale|atlas|influx|clickhouse|clickhouse-client|cqlsh|snowsql|cockroach|terragrunt|sam|eb|amplify|copilot|sst|rclone|s3cmd|s5cmd|mc|mcli|azcopy|borg|velero|argocd|etcdctl|runpodctl|mysqladmin|mariadb-admin|redis-cli|valkey-cli|keydb-cli|mongosh|mongo|mongorestore)\b/.test(command)
-      && /delet|destroy|remov|terminat|uninstall|purge|flush|drop|truncat|reset|empty|close-account|update|mode[= ]+complete|\b(sync|rm|rb|r|d|del|un|down|dn)\b/i.test(command))
+      && /delet|destroy|remov|terminat|uninstall|purge|flush|drop|truncat|reset|empty|close-account|update|complete|\b(sync|rm|rb|r|d|del|un|down|dn)\b/i.test(command))
     || (/\bgh\b/.test(command) && repoThenDelete(command))
     || (/\bgh\b/.test(command) && /\bapi\b/.test(command) && /delete/i.test(command))
     || (/\b(docker|podman|nerdctl)\b/.test(command) && volumesToo(command))

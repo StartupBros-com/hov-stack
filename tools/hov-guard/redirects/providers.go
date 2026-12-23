@@ -30,7 +30,8 @@ type removal struct {
 	with   string                    // it does so only with one of these options
 	unless string                    // and not with one of these
 	named  bool                      // it goes ahead when HOV_GUARD_REMOVE names everything it deletes
-	rented bool                      // so does this, and a script may do it: agents rent these for a job
+	rented bool                      // so does this, and a script may delete one: agents rent these for a job
+	target string                    // the options that hold the name, where they usually say something else
 	counts func(operand string) bool // it is about these operands only, nil when about any
 }
 
@@ -101,7 +102,7 @@ var providerTable = []provider{
 	},
 	{
 		names:  "gcloud",
-		valued: "--account --billing-project --configuration --flags-file --flatten --format --project --verbosity --access-token-file --impersonate-service-account --trace-token --zone --region --location --instance -z -i",
+		valued: "--account --billing-project --configuration --flags-file --flatten --format --project --verbosity --access-token-file --impersonate-service-account --trace-token --zone --region --location --instance -z -i --delete-disks --keep-disks",
 		front:  "alpha beta preview",
 		removals: []removal{
 			{words: "projects delete", does: aProject},
@@ -122,12 +123,16 @@ var providerTable = []provider{
 			{words: "kms keys versions destroy", does: aKey},
 			{words: "logging buckets|logs delete", does: "deletes a log with every record in it", named: true},
 			{words: "storage rm", does: aFolder, with: "-r -R --recursive", named: true},
+			{words: "storage rm", does: aFolder, counts: everyObject, named: true},
 		},
 	},
 	{
-		names:    "gsutil",
-		valued:   "-h -o -u -i --impersonate-service-account --trace-token --perf-trace-token",
-		removals: []removal{{words: "rm|del|delete|remove", does: aFolder, with: "-r -R", named: true}},
+		names:  "gsutil",
+		valued: "-h -o -u -i --impersonate-service-account --trace-token --perf-trace-token",
+		removals: []removal{
+			{words: "rm|del|delete|remove", does: aFolder, with: "-r -R", named: true},
+			{words: "rm|del|delete|remove", does: aFolder, counts: everyObject, named: true},
+		},
 	},
 	{
 		names:  "bq",
@@ -139,11 +144,11 @@ var providerTable = []provider{
 	},
 	{
 		names:  "az",
-		valued: "--output -o --query --subscription --resource-group -g --mode -m",
+		valued: "--output -o --query --subscription --resource-group -g --mode -m --force-deletion --force-deletion-types -f",
 		// `az deployment ... --what-if` only shows the changes.
 		rehearse: "--what-if -w",
 		removals: []removal{
-			{words: "group delete", does: "deletes a whole resource group and everything in it", rented: true},
+			{words: "group delete", does: "deletes a whole resource group and everything in it", rented: true, target: "-g --resource-group"},
 			{words: "vm delete", does: aServer, rented: true},
 			{words: "disk delete", does: aDisk, rented: true},
 			{words: "snapshot delete", does: aSnapshot},
@@ -599,10 +604,7 @@ func (d *decider) provider(run running, input shellInputData) {
 		if len(operands) > 0 && (operands[0] == "help" || r.counts != nil && !slices.ContainsFunc(operands, r.counts)) {
 			continue
 		}
-		if r.rented && d.scripted {
-			return
-		}
-		if p.cluster && d.localCluster(run, l.value("--kube-context", "--kubecontext"), l.value("--kubeconfig")) {
+		if p.cluster && d.localCluster(run, l.value("--kube-context", "--kubecontext"), l.value("--kubeconfig"), l.value("--kube-apiserver")) {
 			return
 		}
 		command := name + " " + strings.Join(l.words[:n], " ")
@@ -613,6 +615,12 @@ func (d *decider) provider(run running, input shellInputData) {
 						operands = append(operands, o.value)
 					}
 				}
+			}
+			if name := l.value(strings.Fields(r.target)...); name != "" && len(operands) == 0 {
+				operands = []string{name}
+			}
+			if r.rented && d.scripted && len(operands) == 1 && !l.has("--tag-name") {
+				return
 			}
 			d.byName(run, command, r.does, "what it deletes", operands)
 			return
@@ -656,6 +664,13 @@ func (d *decider) byName(run running, command, does, what string, operands []str
 		fmt.Sprintf("To do it on purpose, write out the name of %s in front of the command: %s=<name> %s ...", what, keep.Named, command))
 }
 
+// everyObject reports a name that ends in nothing but stars: gs://bucket/** is every
+// file in the bucket, with no -r written.
+func everyObject(operand string) bool {
+	last := operand[strings.LastIndex(operand, "/")+1:]
+	return strings.HasPrefix(operand, "gs://") && last != "" && strings.Trim(last, "*") == ""
+}
+
 // carries judges the SQL a tool hands to a database: an argument, an option's value, or
 // what it reads.
 func (d *decider) carries(l line, input shellInputData) {
@@ -674,11 +689,14 @@ var onLocalCluster = regexp.MustCompile(`^(?:kind|k3d|colima)-.|^(?:minikube|doc
 
 // localCluster reports that a command goes to a cluster on this machine: the context it
 // names is one, or it names none and the one in use is.
-func (d *decider) localCluster(run running, context, config string) bool {
+func (d *decider) localCluster(run running, context, config, server string) bool {
+	if server != "" { // it wins over the one the context names
+		return onThisMachine(server)
+	}
 	if context != "" {
 		return onLocalCluster.MatchString(context)
 	}
-	if config != "" || d.away || run.other || movesCluster.MatchString(d.typed) {
+	if config != "" || d.away || run.other || d.movesCluster() {
 		return false
 	}
 	files := filepath.SplitList(os.Getenv("KUBECONFIG"))
@@ -697,10 +715,23 @@ func (d *decider) localCluster(run running, context, config string) bool {
 	return false
 }
 
+func (d *decider) kubectlHere(run running, l line) bool {
+	return d.localCluster(run, l.value("--context"), l.value("--kubeconfig"), l.value("--server", "-s"))
+}
+
+// movesCluster reports that something in the whole command may change the cluster in use.
+func (d *decider) movesCluster() bool {
+	if d.moves == nil {
+		found := clusterMoves.MatchString(d.typed)
+		d.moves = &found
+	}
+	return *d.moves
+}
+
 var (
 	contextInUse = regexp.MustCompile(`(?m)^current-context:[ \t]*["']?([^\s"']+)`)
 	// What changes the cluster in use before the command that deletes runs.
-	movesCluster = regexp.MustCompile(`KUBECONFIG|HOME=|use-context|set-context|kubectx|kubeconfig|get-credentials`)
+	clusterMoves = regexp.MustCompile(`KUBECONFIG|HOME=|use-context|set-context|kubectx|kubeconfig|get-credentials`)
 )
 
 // What goes with each kind of Kubernetes object, for the kinds that hold something. The
@@ -735,7 +766,7 @@ func (d *decider) kubectl(run running, input shellInputData) {
 	valued := strings.Fields(kubectlValued)
 	if i := slices.Index(args, "exec"); i >= 0 && len(readLine(args[:i], valued).words) == 0 {
 		if k := slices.Index(args, "--"); k > i {
-			d.served(run, args[k+1:], input, !d.localCluster(run, readLine(args[:i], valued).value("--context"), readLine(args[:i], valued).value("--kubeconfig")))
+			d.served(run, args[k+1:], input, !d.kubectlHere(run, readLine(args[:k], valued)))
 		}
 		return
 	}
@@ -763,7 +794,7 @@ func (d *decider) kubectl(run running, input shellInputData) {
 			}
 		}
 	}
-	if holds == "" || d.localCluster(run, l.value("--context"), l.value("--kubeconfig")+l.value("--server", "-s")) {
+	if holds == "" || d.kubectlHere(run, l) {
 		return
 	}
 	what := "what it deletes"

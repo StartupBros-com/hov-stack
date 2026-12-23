@@ -11,7 +11,10 @@ import (
 // The program is built, linked under each tool's name, and put ahead of a pretend tool
 // that only writes down how it was called.
 func TestCloudToolsStartedByAScript(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir()) // a link on macOS, and refusals name the real place
+	if err != nil {
+		t.Fatal(err)
+	}
 	path := func(name string) string { return filepath.Join(root, name) }
 	put := func(name, text string) {
 		t.Helper()
@@ -52,6 +55,8 @@ func TestCloudToolsStartedByAScript(t *testing.T) {
 	for script, why := range map[string]string{
 		"hcloud server delete web":                                     "deletes a cloud server",
 		"NAME='a web'; hcloud --context prod server delete \"$NAME\"":  "deletes a cloud server",
+		"gcloud compute instances delete web-1 web-2 --quiet":          "deletes a server",
+		"doctl compute droplet delete --tag-name web --force":          "deletes a server",
 		"terraform destroy -auto-approve":                              "deletes every resource",
 		"kubectl delete namespace shop":                                "deletes a namespace",
 		"helm uninstall shop":                                          "deletes a release",
@@ -73,6 +78,7 @@ func TestCloudToolsStartedByAScript(t *testing.T) {
 		"HOV_GUARD_REMOVE=shop kubectl delete namespace shop":      "[delete][namespace][shop]",
 		"az group delete --name pool-1 --yes":                      "[group][delete][--name][pool-1][--yes]",
 		"aws ec2 terminate-instances --instance-ids i-1":           "[ec2][terminate-instances][--instance-ids][i-1]",
+		"gcloud compute instances delete job-1 --delete-disks all": "[compute][instances][delete][job-1][--delete-disks][all]",
 		"hcloud server create --name \"it's a web\" '' ":           "[server][create][--name][it's a web][]",
 		"terraform plan -out=grows":                                "[plan][-out=grows]",
 		"terraform apply grows":                                    "[apply][grows]",

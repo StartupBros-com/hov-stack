@@ -57,7 +57,11 @@ func TestEveryProviderRemoval(t *testing.T) {
 					words = append(words, first)
 				}
 				said := "`" + strings.Join(words, " ") + "`"
-				words = append(words, "remote:a*")
+				operand := "remote:a*"
+				if r.counts != nil && !r.counts(operand) {
+					operand = "gs://a/**"
+				}
+				words = append(words, operand)
 				if r.with != "" {
 					words = append(words, strings.Fields(r.with)[0])
 				}

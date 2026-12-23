@@ -3,6 +3,14 @@
 # that the hook hands every refused one to the checker. Nothing here is ever run.
 
 == refused
+gsutil -m rm gs://prod-assets/**
+gsutil -m rm -a 'gs://prod-assets/logs/*'
+gcloud storage rm --all-versions gs://prod-assets/**
+az deployment group create -g prod -f main.bicep -m Complete
+kubectl --context kind-dev --server https://prod.example.com delete namespace shop
+kubectl exec --context prod-eks redis-0 -- redis-cli FLUSHDB
+kubectl exec -n x --context=prod-eks redis-0 -- redis-cli FLUSHDB
+doctl compute droplet delete --tag-name web --force
 aws s3 rb s3://prod-assets --force
 aws --profile prod s3 rm s3://prod-assets/ --recursive
 aws ec2 terminate-instances --instance-ids i-0abc
@@ -135,6 +143,13 @@ psql prod -c 'DROP DATABASE orders WITH (FORCE)'
 kubectl -n prod exec sts/postgres -- psql -U postgres -c 'DROP DATABASE orders WITH (FORCE);'
 
 == allowed
+HOV_GUARD_REMOVE=job-1 az group delete -g job-1 --yes
+HOV_GUARD_REMOVE=job-1 az vm delete -g rg -n job-1 --force-deletion true
+HOV_GUARD_REMOVE=job-1 gcloud compute instances delete job-1 --delete-disks all
+HOV_GUARD_REMOVE='//prod-assets/logs/**' gsutil -m rm 'gs://prod-assets/logs/**'
+gsutil rm gs://prod-assets/logs/*.tmp
+kubectl exec --context kind-dev redis-0 -- redis-cli FLUSHDB
+kubectl --server https://127.0.0.1:6443 delete namespace shop
 HOV_GUARD_REMOVE=/app/audit aws logs delete-log-group --log-group-name /app/audit
 aws s3api delete-object --bucket logs --key a.json
 aws kms cancel-key-deletion --key-id 1234
