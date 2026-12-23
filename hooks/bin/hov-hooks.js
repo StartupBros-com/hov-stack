@@ -32,7 +32,6 @@ const { executedPieces } = require('../lib/heredoc-scan');
 // Always-loaded hot-path guards for `bash-all`.
 const gitGuard = require('../PreToolUse/git-guard.js');
 const hovGuard = require('../PreToolUse/hov-guard.js');
-const heavyJobAdmission = require('../PreToolUse/heavy-job-admission.js');
 const whatsappGuard = require('../PreToolUse/whatsapp-guard.js');
 
 /**
@@ -64,7 +63,6 @@ const getPapercutLog = lazy(() => require('../PostToolUseFailure/papercut-log.js
 const getSkillMentionResolver = lazy(() => require('../UserPromptSubmit/skill-mention-resolver.js'));
 const getGatewayModelsRefresh = lazy(() => require('../SessionStart/gateway-models-refresh.js'));
 const getCompactPreserve = lazy(() => require('../PreCompact/compact-preserve.js'));
-const getHeavyJobHeadroom = lazy(() => require('../lib/heavy-job-headroom.js'));
 const getAgyGuard = lazy(() => require('../agy/agy-guard.js'));
 const getAgyPapercutLog = lazy(() => require('../agy/agy-papercut-log.js'));
 const getAgyAutoFormat = lazy(() => require('../agy/agy-auto-format.js'));
@@ -81,7 +79,6 @@ const PGREP_RAW_HINT = /pgrep|pkill|pidwait|\\u00[67]/;
 const BASH_ALL_SCRIPTS = [
   'PreToolUse/git-guard.js',
   'PreToolUse/hov-guard.js',
-  'PreToolUse/heavy-job-admission.js',
   'PreToolUse/whatsapp-guard.js',
   'PreToolUse/runner-guard.js',
   'PreToolUse/pgrep-self-match-guard.js',
@@ -117,7 +114,7 @@ function classifyOutput(output, raw) {
 }
 
 /**
- * Run all 6 shell-command PreToolUse guards in deterministic order and return
+ * Run all 5 shell-command PreToolUse guards in deterministic order and return
  * the highest-precedence verdict (short-circuiting on deny / hardStop).
  *
  * Clears `pretooluse-decision`'s process-level `denyContext` between guards so
@@ -187,9 +184,6 @@ function runBashAll(raw) {
   considerCtx(hovGuard.run);
   if (best.rank >= 4) return best.output;
 
-  considerCtx(heavyJobAdmission.run);
-  if (best.rank >= 4) return best.output;
-
   considerCtx(whatsappGuard.run);
   if (best.rank >= 4) return best.output;
 
@@ -222,10 +216,6 @@ const ROUTES = {
   'git-guard-raw': {
     run: (raw) => gitGuard.run(raw),
     beat: 'git-guard',
-  },
-  'heavy-job-admission': {
-    run: (raw) => heavyJobAdmission.run(raw),
-    beat: 'heavy-job-admission',
   },
   'whatsapp-guard': {
     run: (raw) => whatsappGuard.run(raw),
@@ -315,9 +305,6 @@ const ROUTES = {
       }
     },
   },
-  'heavy-job-headroom': {
-    exec: () => getHeavyJobHeadroom().main(process.argv.slice(3)),
-  },
   'agy-guard': {
     exec: () => {
       const workerArgs = process.argv[0] === 'scriptc'
@@ -351,7 +338,7 @@ const SUBCOMMANDS = Object.keys(ROUTES);
 
 // Names a settings.json may still register. A PreToolUse hook that exits 2
 // blocks the call, so these read stdin, write nothing and exit 0.
-const RETIRED_SUBCOMMANDS = ['shape-rewrite', 'grep-cost-guard'];
+const RETIRED_SUBCOMMANDS = ['shape-rewrite', 'grep-cost-guard', 'heavy-job-admission'];
 
 function getRoute(subcmd) {
   return Object.prototype.hasOwnProperty.call(ROUTES, subcmd) ? ROUTES[subcmd] : null;

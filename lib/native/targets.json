@@ -50,13 +50,6 @@
           "testSuite": { "file": "git-guard.test.js" }
         },
         {
-          "subcommand": "heavy-job-admission",
-          "launcher": "node-hook",
-          "script": "PreToolUse/heavy-job-admission.js",
-          "needsNodeBin": true,
-          "testSuite": { "file": "heavy-job-admission.test.js" }
-        },
-        {
           "subcommand": "whatsapp-guard",
           "launcher": "node-hook",
           "script": "PreToolUse/whatsapp-guard.js",
@@ -181,11 +174,6 @@
           ]
         },
         {
-          "subcommand": "heavy-job-headroom",
-          "launcher": "supervisor",
-          "script": "lib/heavy-job-headroom.js"
-        },
-        {
           "subcommand": "agy-guard",
           "launcher": "agy",
           "script": "agy/agy-guard.js",
@@ -208,8 +196,7 @@
         {
           "subcommand": "bash-all",
           "launcher": "node-hook",
-          "entryArgs": ["bash-all"],
-          "needsNodeBin": true
+          "entryArgs": ["bash-all"]
         }
       ]
     },

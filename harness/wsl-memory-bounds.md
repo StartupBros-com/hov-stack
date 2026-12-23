@@ -146,7 +146,7 @@ swap device is added.
 ## Claude Code's own background-shell reap (opted out, #1442)
 
 "Background command X was stopped because the system is running low on
-memory" is not earlyoom, the watchdog, or the heavy-job scope: it is Claude
+memory" is not earlyoom, the watchdog, or a command's memory cap: it is Claude
 Code's `LocalShellTask` memory-pressure reap (decoded from 2.1.284 on
 2026-09-28). It kills the session's running background Bash task when Bun's
 PSI trigger fires (`some 150000 2000000` on `/proc/pressure/memory`, so 150 ms
@@ -157,8 +157,8 @@ notifications or subagent output, so every `--bg` job older than 30 minutes
 qualifies, and the reap lands exactly when the model is waiting on its heavy
 step. The notice tells the model not to restart the command, which is why
 reaped agents stop with "say resume". Twelve days to 2026-09-28: at least 105
-reaps across 36 sessions, while earlyoom, the watchdog and the heavy-job
-`MemoryMax` scope killed nothing.
+reaps across 36 sessions, while earlyoom, the watchdog and the build scope of
+that time killed nothing.
 
 `CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP=1` in the settings `env` block
 turns it off; `reconcile-runtime-env` carries it to the live file, and it
@@ -231,17 +231,22 @@ its cap before the OOM killer ends it with exit 137.
 `HOV_STACK_TOOL_SWAP_LIMIT` takes the same size syntax for a different bound,
 or `0`/`false`/`no`/`off`/`none` for none; in a pool an off word leaves the
 current bound alone. `HOV_STACK_TOOL_RESCOPE=off` skips the move and the
-notice below, and nothing else. A heavy command that `heavy-job-admission-run.sh`
-admits still moves into its own scope, now with the same swap bound. One that
-a Bash deny or ask rule in a settings file could match skips admission, so
-Claude Code can still apply the rule, and runs under the per-command bound
-above instead.
+notice below, and nothing else.
 
 This is a kill bound, unlike the throttling bounds above, and the reasons for
 leaving anon-heavy batch jobs unbounded do not carry over: those jobs' failure
 paths handle a kill badly, as described above. An agent sees exit 137 on
 the call that overran and can rerun it with a larger
 `CLAUDE_CODE_TOOL_MEMORY_LIMIT` or `HOV_STACK_TOOL_SWAP_LIMIT=off`.
+
+Nothing queues or refuses builds. From 2026-10-26 until late December 2026 a
+hook, `heavy-job-admission.js`, let one build run at a time on the whole
+host and turned the rest away. Now a build is a command like any other: in a
+moved shell it has its own RAM cap and swap bound, and several can run at
+once. In a native pool it shares the pool's cap with every other command
+there, so two large builds in one pool can push each other past it.
+Turborepo runs up to 10 tasks at once unless a repo or `TURBO_CONCURRENCY`
+sets fewer, and all of them count against that command's cap.
 
 The normal request uses `busctl --user`. If the session bus is missing or its transport
 fails, the shell checks its actual placement before trying the same unit name over
