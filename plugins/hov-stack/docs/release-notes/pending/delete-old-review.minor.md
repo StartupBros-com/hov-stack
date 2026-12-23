@@ -1,6 +1,6 @@
 ## Highlights
 
-- The `/review-adversarial-first` command is gone, with its workflow. Use `/ce-code-review`.
+- The /review-adversarial-first command is gone, with its workflow. Use /ce-code-review.
 
 ## Upgrade
 
