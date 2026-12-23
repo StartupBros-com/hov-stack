@@ -7,7 +7,8 @@
  * - Docker itself: its socket, or --use-api-socket;
  * - a system folder, a whole drive, or a whole home folder;
  * - a hidden file or folder of a home folder (logins, shell startup files,
- *   agent settings), except the caches in HOME_CACHE.
+ *   agent settings), except the caches in HOME_CACHE and the project folders
+ *   in HOME_WORK.
  * It replaced a `Bash(docker run:*)` ask rule that stopped every container.
  * Three ask rules in settings.json (--privileged, docker.sock, a mount of /)
  * stay as the net for a session whose hooks cannot run at all.
@@ -46,7 +47,12 @@ const SCRATCH = /^\/(?:dev\/(?:shm|null)|var\/tmp|(?:private\/)?var\/folders)(?:
 // Public files containers are routinely shown; safe only when read-only.
 const READABLE = /^\/(?:usr(?:\/|$)|etc\/(?:localtime|timezone|passwd|group|hosts|resolv\.conf|ssl\/certs|ca-certificates)(?:\/|$))/;
 const HOME = /^\/(?:home|Users|mnt\/[a-z]\/Users)\/[^/]+(?:\/(.+))?$/;
-const HOME_CACHE = /^\.(?:(?:cache|npm|nvm|pyenv|rustup)(?:\/|$)|(?:cargo\/(?:registry|git)|gradle\/caches|m2\/repository|local\/share\/(?:pnpm|uv))(?:\/|$)|claude\/jobs\/[^/]+\/.)/;
+const HOME_CACHE = /^\.(?:(?:cache|npm|nvm|pyenv|rustup)(?:\/|$)|(?:cargo\/(?:registry|git)|gradle\/caches|m2\/repository|local\/share\/(?:pnpm|uv\/python))(?:\/|$)|claude\/(?:jobs|deliverables)\/[^/]+\/.)/;
+// Projects keep their work inside ~/.local/state/<name>/, with the name written
+// out. These names hold a login, a guard's records or programs the host runs.
+// ~/.local/share stays out: services, shell completions and password stores live there.
+const HOME_WORK = /^\.local\/state\/([\w.-]+)\/./;
+const STATE_ASKS = new Set(['dcg', 'hov-guard', 'hov-router', 'mise', 'nix', 'syncthing', 'wacli']);
 // Commands that start the command named in their arguments, or after -c.
 const RUNNERS = new Set(['chrt', 'flock', 'ionice', 'runuser', 'script', 'setsid', 'sg', 'su', 'systemd-run', 'taskset', 'watch', 'xargs']);
 // For text the reader could not resolve, and when it throws.
@@ -74,7 +80,9 @@ function mountRisk(source, readOnly, home) {
   if (!other && !at.startsWith(`${home}/`)) return null;
   const inHome = at.startsWith(`${home}/`) ? at.slice(home.length + 1) : other[1];
   if (!inHome) return `a whole home folder (${at})`;
-  return /^(?:\.|AppData(?:\/|$))/.test(inHome) && !HOME_CACHE.test(inHome) ? `a folder of logins or settings (${at})` : null;
+  if (!/^(?:\.|AppData(?:\/|$))/.test(inHome) || HOME_CACHE.test(inHome)) return null;
+  const work = HOME_WORK.exec(inHome);
+  return work && !STATE_ASKS.has(work[1]) ? null : `a folder of logins or settings (${at})`;
 }
 
 /** The risk of one option, null when it has none, or undefined when it cannot be read. */
