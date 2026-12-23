@@ -1,12 +1,12 @@
 import { prepareFixtureAssets } from '../fixture';
 
-const HELP = `Prepare committed PRBot assets for the credential-free product-video fixture.
+const HELP = `Generate neutral local assets for the credential-free product-video fixture.
 
 Usage:
-  pnpm --filter @kit/product-video prepare:fixture
+  pnpm exec tsx src/cli/prepare-fixture.ts
 
 Effects:
-  Copies committed PRBot images into tooling/product-video/public/generated.
+  Writes four synthetic SVGs into public/generated/prbot.
   Does not access the network, authenticate, or publish anything.
 `;
 

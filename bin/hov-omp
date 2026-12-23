@@ -29,6 +29,8 @@
 #                         bun older than its engines.bun, and a stale ~/.bun/bin can come first.
 #                         With HOV_GUARD_RM=on (the overlay's env file can set it), hov-guard's
 #                         rm stand-in folder goes ahead of that, for omp and everything it starts.
+#   PI_DISABLE_RM_BUILTIN 1 with the stand-in on PATH: omp's shell has an rm of its own that it
+#                         finds before PATH, so an rm typed there would never reach the stand-in.
 #
 # A subcommand (omp models, omp config, omp skill ...) gets the environment only, no flags.
 # The overlay is $HOV_STACK_OVERLAY, else $XDG_CONFIG_HOME/hov-stack, else ~/.config/hov-stack.
@@ -96,6 +98,7 @@ if [ "${HOV_GUARD_RM-}" = on ]; then
     *:*) ;;
     /*)
       if [ -x "$guard_rm/rm" ]; then
+        export PI_DISABLE_RM_BUILTIN=1
         case $PATH in
           "$guard_rm" | "$guard_rm":*) ;;
           *)

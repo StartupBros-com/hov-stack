@@ -26,7 +26,7 @@ import {
 const HELP = `Verify a rendered product-tour MP4 and generate visual evidence.
 
 Usage:
-  pnpm --filter @kit/product-video verify \\
+  pnpm verify \\
     [--fixture | --manifest <manifest.json>] \\
     --input <video.mp4> \\
     [--report <VERIFY.md>] \\

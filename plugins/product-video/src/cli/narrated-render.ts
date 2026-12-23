@@ -22,11 +22,11 @@ import {
 const HELP = `Render a resolved NarratedBrowserTour v1 manifest to its owned local H264 output.
 
 Usage:
-  pnpm --filter @kit/product-video narrated:render \\
+  pnpm narrated:render \\
     --manifest <public/generated/narrated/<run-id>/resolved.v1.json> \\
     [--browser-executable <path>] [--force]
 
-Output is fixed to tooling/product-video/out/narrated/<run-id>/narrated-browser-tour.mp4.
+Output is fixed to out/narrated/<run-id>/narrated-browser-tour.mp4 under the plugin root.
 --force replaces only a prior output proven to be owned by this renderer.
 `;
 

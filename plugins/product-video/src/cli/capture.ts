@@ -23,7 +23,7 @@ import {
 const HELP = `Record a bounded product flow from an already-authenticated CDP browser.
 
 Usage:
-  pnpm --filter @kit/product-video capture \\
+  pnpm capture \\
     --scenario <scenario.json> \\
     --output <capture.webm> \\
     [--cdp http://127.0.0.1:9223] \\

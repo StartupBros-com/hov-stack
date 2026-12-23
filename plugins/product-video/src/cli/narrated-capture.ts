@@ -28,7 +28,7 @@ import {
 const HELP = `Record a bounded NarratedBrowserTour v1 capture from an already-authenticated browser.
 
 Usage:
-  pnpm --filter @kit/product-video narrated:capture \\
+  pnpm narrated:capture \\
     --scenario <narrated-scenario.json> \\
     --run-id <kebab-run-id> \\
     [--cdp http://127.0.0.1:9223] [--dry-run]

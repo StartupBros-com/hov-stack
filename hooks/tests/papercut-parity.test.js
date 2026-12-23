@@ -48,6 +48,8 @@ const SECRET_TEXTS = [
   'jwt rejected: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NX0.dBjftJeZ4CVPmB92K27uhbUJU1p1r', // gitleaks:allow
   'curl: (22) HTTP 401 for https://user:hunter2swordfish@api.example.net/v1', // gitleaks:allow
   `${KEY_BEGIN}\nb3BlbnNzaC1rZXktdjE\n${KEY_END}`,
+  '{"out": "line\\n' + 'gh' + 'p_0FAKE0FAKE0FAKE"}',
+  '{"Author' + 'ization": "Basic ZmFrZTpmYWtl"}',
 ];
 
 const PLAIN_TEXTS = [

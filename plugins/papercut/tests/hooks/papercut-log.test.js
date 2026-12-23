@@ -69,6 +69,27 @@ test('capture: a hard tool failure produces a record with the expected shape', a
 
 // --- 2. redaction ----------------------------------------------------------
 
+test('redaction: a token after an escaped newline or tab, and after an Authorization scheme', () => {
+  const fake = '0FAKE'.repeat(6);
+  const jwt = `${'ey' + 'J'}header.${fake}.${fake}`;
+  for (const escape of ['\\n', '\\t', '\\r']) {
+    for (const token of ['gh' + 'p_' + fake, 'sk' + '-' + fake, 'sk' + '_live_' + fake, 'AI' + 'za' + fake, jwt,
+      'Bear' + 'er ' + fake, 'Author' + 'ization: ' + fake]) {
+      const out = redact(`{"out": "line${escape}${token}"}`);
+      assert.ok(!out.includes(fake), `secret survived after ${escape}: ${out}`);
+    }
+  }
+  const name = 'Author' + 'ization';
+  for (const text of [`{"${name}": "Basic ZmFrZTpmYWtl"}`, `{'${name}': 'token ZmFrZTpmYWtl'}`,
+    `${name}: "Basic ZmFrZTpmYWtl"`, `{\\"${name}\\": \\"Basic ZmFrZTpmYWtl\\"}`,
+    `${name}: Bot ZmFrZTpmYWtl`, `${name}: Key ZmFrZTpmYWtl`]) {
+    assert.ok(!redact(text).includes('ZmFrZTpmYWtl'), redact(text));
+  }
+  for (const scheme of ['Basic', 'token', 'ApiKey', 'Bearer']) {
+    assert.strictEqual(redact('Author' + `ization: ${scheme} ZmFrZTpmYWtl`), `Authorization: ${scheme} <redacted>`);
+  }
+});
+
 test('redaction: redact() strips a Stripe live key and a bearer token', () => {
   const cases = [
     ['stripe error: using key sk_live_51H8xAbCdEfGhIjKlMnOp', 'sk_live_51H8xAbCdEfGhIjKlMnOp'],

@@ -1,8 +1,9 @@
 # HoV Router shell launch transport scope
 
 The `.bashrc` `claude()` function (the block marked `hov-router-launcher`; its fallback log lives under `${XDG_STATE_HOME:-$HOME/.local/state}/hov-router-launcher`) probes the configured gateway's key-gated
-`/api/api-keys` endpoint before launching a new CLI child. The timeout default
-applies only after a 200 response with the managed `x-api-key: btr-…` channel.
+`/v1/models?client_version=hov-launcher` before launching a new CLI child. The router
+answers it itself, and an api-only key passes, so a machine's key does not need to be
+admin. The timeout default applies only after a 200 or 404 response with the managed `x-api-key: btr-…` channel.
 It supplies `API_FORCE_IDLE_TIMEOUT=false` to that child when no explicit value
 is already present. It does not change `API_TIMEOUT_MS`, the gateway's finite
 limits, the parent shell, or SDKs in already-running agents.

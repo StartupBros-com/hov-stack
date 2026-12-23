@@ -208,6 +208,33 @@ class Case(unittest.TestCase):
         out = self.restore(ident) / "repo.git"
         self.assertEqual(self.git(out, "log", "--format=%H", "refs/restored/heads/main"), head)
 
+    def test_restore_works_when_clones_name_their_remote_something_else(self):
+        repo = self.repo()
+        head = self.commit(repo, "one.txt", "one")
+        self.run_tool("save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        (self.home / ".gitconfig").write_text("[clone]\n\tdefaultRemoteName = upstream\n")
+        out = self.restore(ident) / "repo.git"
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main"), head)
+        self.assertEqual(self.git(out, "remote"), "")
+
+    def test_a_sha256_repository_restores_from_the_store_alone(self):
+        repo = self.roots / "long"
+        self.git(self.tmp, "init", "-q", "-b", "main", "--object-format=sha256", str(repo))
+        head = self.commit(repo, "one.txt", "one")
+        self.run_tool("save")
+        ident = self.copies("commits", repo / ".git")[0][0]
+        shutil.rmtree(repo)
+        out = self.restore(ident) / "repo.git"
+        self.assertEqual(self.git(out, "rev-parse", "refs/restored/heads/main"), head)
+
+    def test_list_finds_a_worktree_named_with_a_trailing_slash(self):
+        repo = self.repo()
+        (repo / "tracked.txt").write_text("edited\n")
+        self.run_tool("save")
+        self.assertIn("\tfiles\t", self.run_tool("list", "--worktree", str(repo) + "/"))
+        self.assertIn("no copies", self.run_tool("list", "--worktree", str(repo)[:-1] + "/"))
+
     def test_restore_writes_only_into_a_new_folder_outside_checkouts(self):
         repo = self.repo()
         (repo / "tracked.txt").write_text("edited\n")
@@ -866,8 +893,53 @@ class Case(unittest.TestCase):
 
     def age(self, days):
         then = time.time() - days * 86400
+        for record in (self.store / "copies").rglob("*.json*"):
+            os.utime(record, (then, then))
+
+    def test_the_first_pass_after_a_long_gap_keeps_the_only_copy_of_lost_work(self):
+        repo = self.repo()
+        tree = self.tmp / "tree"
+        self.git(repo, "worktree", "add", "-q", "-b", "side", str(tree))
+        (repo / "tracked.txt").write_text("reset away\n")
+        (tree / "tracked.txt").write_text("removed with its worktree\n")
+        self.run_tool("save")
+        self.age(8)  # no pass ran for longer than the keep time
+        os.utime(self.store / "pruned", (1, 1))
+        self.git(repo, "checkout", "-q", "--", "tracked.txt")
+        shutil.rmtree(tree)
+        self.run_tool("save")
+        for path, text in ((repo, "reset away\n"), (tree, "removed with its worktree\n")):
+            ident = [i for i, what in self.copies("files", path) if what.startswith("1 files")]
+            self.assertEqual(len(ident), 1, path)
+            out = self.restore(ident[0], name="out-" + path.name)
+            self.assertEqual((out / "files" / "tracked.txt").read_text(), text)
+        self.age(6)
+        self.run_tool("prune")
+        self.assertEqual(len(self.copies("files", tree)), 1)
+        self.age(8)
+        self.run_tool("prune")
+        self.assertEqual(self.copies("files", tree), [])
+        self.assertEqual([what for _, what in self.copies("files", repo)],
+                         ["0 files, 0 deleted, 0 left out"])
+
+    def test_a_copy_that_was_current_again_gets_its_full_age_again(self):
+        repo = self.repo()
+        tree = self.tmp / "tree"
+        self.git(repo, "worktree", "add", "-q", "-b", "side", str(tree))
+        (tree / "tracked.txt").write_text("twice lost\n")
+        self.run_tool("save")
+        shutil.move(tree, self.tmp / "away")
+        self.run_tool("prune")
+        for note in (self.store / "copies").rglob("*.left"):
+            os.utime(note, (1, 1))
+        shutil.move(self.tmp / "away", tree)
+        self.run_tool("save")  # current again, then lost before another prune
+        then = time.time() - 8 * 86400
         for record in (self.store / "copies").rglob("*.json"):
             os.utime(record, (then, then))
+        shutil.rmtree(tree)
+        self.run_tool("prune")
+        self.assertEqual(len(self.copies("files", tree)), 1)
 
     def test_old_copies_go_and_current_ones_stay(self):
         repo = self.repo()

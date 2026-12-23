@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
 import {
   chmod,
+  copyFile,
   link,
   lstat,
   mkdir,
@@ -499,4 +501,41 @@ export async function markNarratedRenderOutput(
     compositionId: 'NarratedBrowserTour',
     runId,
   });
+}
+
+/**
+ * Copy a verified render into the folder the user ran pnpm from (INIT_CWD): the
+ * plugin folder that owns the render is replaced on every plugin update. An
+ * existing file is never overwritten; a different one gets the next number.
+ */
+export async function deliverVerifiedVideo(
+  videoPath: string,
+  runId: string,
+  callerDirectory = process.env.INIT_CWD,
+) {
+  if (
+    !callerDirectory ||
+    isPathWithin(await realpath(packageRoot), await realpath(callerDirectory))
+  ) {
+    return undefined;
+  }
+  const sha256 = await getNarratedFileSha256(videoPath);
+  for (let copy = 1; ; copy += 1) {
+    const target = path.join(
+      callerDirectory,
+      `${runIdOrThrow(runId)}${copy === 1 ? '' : `-${copy}`}.mp4`,
+    );
+    try {
+      await copyFile(videoPath, target, constants.COPYFILE_EXCL);
+      return target;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        throw error;
+      }
+    }
+    const existing = await getNarratedFileSha256(target).catch(() => undefined);
+    if (existing === sha256) {
+      return target;
+    }
+  }
 }

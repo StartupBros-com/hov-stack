@@ -50,6 +50,12 @@
           "testSuite": { "file": "git-guard.test.js" }
         },
         {
+          "subcommand": "hov-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/hov-guard.js",
+          "testSuite": { "file": "hov-guard.test.js" }
+        },
+        {
           "subcommand": "whatsapp-guard",
           "launcher": "node-hook",
           "script": "PreToolUse/whatsapp-guard.js",

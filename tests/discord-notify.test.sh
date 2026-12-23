@@ -98,6 +98,38 @@ env -u DISCORD_WEBHOOK_URL bash "$SCRIPT" -- "x" 2>/dev/null; RC=$?
 [ "$RC" = 3 ] && ok || bad "N5 exit $RC (want 3)"
 [ -s "$CURL_CALLS" ] && bad "N5 made a network call with no webhook" || ok
 
+echo "== N5b: a real Discord address is refused under a test suite, sent outside one =="
+# This suite is itself the runner. The addresses are made up and curl is the stub.
+for host in discord.com ptb.discord.com discordapp.com; do
+  : >"$CURL_CALLS"
+  DISCORD_WEBHOOK_URL="https://$host/api/webhooks/0/not-real" bash "$SCRIPT" -- "x" 2>"$TMP/n5b.err"; RC=$?
+  [ "$RC" = 4 ] && grep -q 'refused under a test suite' "$TMP/n5b.err" && ok || bad "N5b $host exit $RC (want 4): $(cat "$TMP/n5b.err")"
+  [ -s "$CURL_CALLS" ] && bad "N5b $host posted from a test suite" || ok
+done
+# ~/.local/bin/discord-notify is a symlink to the script, so the check must be found from there too.
+ln -s "$SCRIPT" "$TMP/linked-notify"; : >"$CURL_CALLS"
+DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/0/not-real" bash "$TMP/linked-notify" -- "x" 2>/dev/null; RC=$?
+[ "$RC" = 4 ] && [ ! -s "$CURL_CALLS" ] && ok || bad "N5b through a symlink: exit $RC (want 4, nothing posted)"
+# Outside a suite the same call must post, or a guard that always refuses would pass
+# the cases above. The wrapper waits until it has been reparented away from this suite.
+cat >"$TMP/away.sh" <<'AWAY'
+#!/usr/bin/env bash
+for _ in $(seq 1 100); do
+  ppid=""
+  while read -r key val; do [ "$key" = "PPid:" ] && { ppid=$val; break; }; done <"/proc/$$/status"
+  [ "$ppid" != "$1" ] && break
+  sleep 0.05
+done
+bash "$2" -- "from outside" 2>"$3.err"
+echo $? >"$3.rc"
+AWAY
+: >"$CURL_CALLS"; : >"$CURL_PAYLOAD"
+( DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/0/not-real" \
+    setsid bash "$TMP/away.sh" "$BASHPID" "$SCRIPT" "$TMP/away" </dev/null >/dev/null 2>&1 & )
+for _ in $(seq 1 100); do [ -s "$TMP/away.rc" ] && break; sleep 0.1; done
+[ "$(cat "$TMP/away.rc" 2>/dev/null)" = 0 ] && ok || bad "N5b outside a suite: exit $(cat "$TMP/away.rc" 2>/dev/null) :: $(cat "$TMP/away.err" 2>/dev/null)"
+grep -q 'discord.com/api/webhooks/0/not-real' "$CURL_CALLS" && ok || bad "N5b outside a suite: nothing was posted"
+
 echo "== N6: webhook resolved by sourcing ~/.secrets =="
 printf 'export DISCORD_WEBHOOK_URL="https://stub.invalid/from-secrets"\n' >"$HOME/.secrets"
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"

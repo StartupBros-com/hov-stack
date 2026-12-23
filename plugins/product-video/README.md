@@ -4,14 +4,13 @@ Credential-free tooling for deterministic PRBot product tours, including the add
 
 ## Existing ProductTour commands
 
-Run from the repository root:
+How to install and run these from an installed plugin is in `skills/product-video/SKILL.md`, under Commands. In a checkout, run them from this folder:
 
 ```bash
 pnpm capture --help
 pnpm render --help
 pnpm verify --help
 pnpm studio
-pnpm test:render
 ```
 
 `capture` attaches to an already-authenticated loopback CDP browser and refuses credential fields and off-host navigation. It never installs a browser tool or automates login. `render` consumes a validated local manifest and writes H264 MP4. `verify` probes the final artifact, extracts scene/cut samples, optionally runs OCR, and writes `VERIFY.md` plus a contact sheet. `studio` starts the long-running local Remotion editor without opening a browser automatically; stop it with Ctrl-C. Output commands refuse existing files unless `--force` is explicit, and even forced output cannot overwrite an input manifest, source asset, scenario, or video.
@@ -72,13 +71,13 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
      --cdp http://127.0.0.1:9223
    ```
 
-   The live command fails closed before creating a run when the repository-pinned Playwright runtime cannot prove the V1 APIs. Its proof connects directly to CDP without CLI session snapshots, creates a short private temporary screencast, exercises chapter/stop, verifies non-empty output, disconnects without closing the browser, and deletes the probe before capture. It records only cursor/click/element geometry/scroll/declared-route telemetry; it never persists runtime URLs, selectors, DOM text, accessible names, storage, requests, or account data.
+   The live command fails closed before creating a run when the plugin's pinned Playwright runtime cannot prove the V1 APIs. Its proof connects directly to CDP without CLI session snapshots, creates a short private temporary screencast, exercises chapter/stop, verifies non-empty output, disconnects without closing the browser, and deletes the probe before capture. It records only cursor/click/element geometry/scroll/declared-route telemetry; it never persists runtime URLs, selectors, DOM text, accessible names, storage, requests, or account data.
 
 5. Supply operator-recorded audio and plain-text SRT locally. Preparation normalizes narration to 48kHz PCM WAV, checks cue order and timing, and writes one resolved manifest:
 
    ```bash
    pnpm narrated:prepare \
-     --capture tooling/product-video/public/generated/narrated/product-tour-v1/capture.v1.json \
+     --capture public/generated/narrated/product-tour-v1/capture.v1.json \
      --audio /safe/local/narration.wav \
      --captions /safe/local/captions.srt
    ```
@@ -107,10 +106,10 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
 
    ```bash
    pnpm narrated:studio \
-     --manifest tooling/product-video/public/generated/narrated/product-tour-v1/resolved.v1.json
+     --manifest public/generated/narrated/product-tour-v1/resolved.v1.json
 
    pnpm narrated:render \
-     --manifest tooling/product-video/public/generated/narrated/product-tour-v1/resolved.v1.json
+     --manifest public/generated/narrated/product-tour-v1/resolved.v1.json
    ```
 
    Studio is a preview process, not a renderer. The render uses H264, `yuv420p` and BT.709 limited-range colour, tagged in the file; captions are output-space overlays so camera movement cannot crop them.
@@ -119,8 +118,8 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
 
    ```bash
    pnpm narrated:verify \
-     --manifest tooling/product-video/public/generated/narrated/product-tour-v1/resolved.v1.json \
-     --input tooling/product-video/out/narrated/product-tour-v1/narrated-browser-tour.mp4 \
+     --manifest public/generated/narrated/product-tour-v1/resolved.v1.json \
+     --input out/narrated/product-tour-v1/narrated-browser-tour.mp4 \
      --ocr required
    ```
 
@@ -130,7 +129,7 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
 
 `fixtures/prbot-product-tour.json` is the reference legacy manifest. Every tour has fixed dimensions, frame rate, brand data, and at least one scene with an explicit frame duration. Assets are paths beneath this package's `public/` directory.
 
-The fixture preparation command copies existing committed PRBot assets into the ignored `public/generated/` directory, so the repository does not carry duplicate image blobs.
+`pnpm render --fixture` generates neutral SVG stand-ins in the ignored `public/generated/prbot/` directory. No PRBot screenshots or network access are needed for fixture preparation. A custom `--manifest` still uses its own local assets.
 
 Narration can be operator-recorded or synthesized with ElevenLabs: `narrated:voice` for `NarratedBrowserTour` and `recorded:voice` for `RecordedTour`. Both need `ELEVENLABS_API_KEY` and write local files only; ElevenLabs is the only voice source, and nothing falls back to an operating-system voice. There is no publishing or upload path, and nothing clones a real person's voice.
 

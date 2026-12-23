@@ -217,6 +217,10 @@ const ROUTES = {
     run: (raw) => gitGuard.run(raw),
     beat: 'git-guard',
   },
+  'hov-guard': {
+    run: (raw) => hovGuard.run(raw),
+    beat: 'hov-guard',
+  },
   'whatsapp-guard': {
     run: (raw) => whatsappGuard.run(raw),
     beat: 'whatsapp-guard',

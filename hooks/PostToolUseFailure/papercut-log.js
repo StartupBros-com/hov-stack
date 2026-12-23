@@ -108,16 +108,18 @@ const BENIGN_GIT_QUERY = /\bgit\s+(?:diff|status)\b[^\n|;]*--(?:quiet|exit-code)
 const KEY_BLOCK = new RegExp(
   '(-----BEGIN [A-Z ]*PRIV' + 'ATE KEY-----)[\\s\\S]*?(-----END [A-Z ]*PRIV' + 'ATE KEY-----)', 'g');
 
+// The `(?:\b|(?<=\\[nrt]))` start: straight after a JSON-escaped newline or tab the
+// escape's letter leaves no word boundary in front of the credential.
 const REDACTIONS = [
   { re: KEY_BLOCK, rep: '$1<redacted>$2' },
-  { re: /\b(bearer\s+)[\w./+=-]{12,}/gi, rep: '$1<redacted>' },
-  { re: /\b(authorization\s*[:=]\s*)\S+/gi, rep: '$1<redacted>' },
-  { re: /\b(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}/g, rep: '$1<redacted>' },
+  { re: /(?:\b|(?<=\\[nrt]))(bearer\s+)[\w./+=-]{12,}/gi, rep: '$1<redacted>' },
+  { re: /(?:\b|(?<=\\[nrt]))(authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?)\S+/gi, rep: '$1<redacted>' },
+  { re: /(?:\b|(?<=\\[nrt]))(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}/g, rep: '$1<redacted>' },
   // Stripe uses an UNDERSCORE (sk_live_/sk_test_), so the hyphenated `sk-` rule
   // above never matched it. Measured gap: a live Stripe key passed through clean.
-  { re: /\b((?:sk|pk|rk)_(?:live|test)_)[\w]{8,}/g, rep: '$1<redacted>' },
-  { re: /\b(AIza)[\w-]{20,}/g, rep: '$1<redacted>' },                       // Google API key
-  { re: /\b(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b/g, rep: '$1.<redacted>' }, // bare JWT, no Bearer label
+  { re: /(?:\b|(?<=\\[nrt]))((?:sk|pk|rk)_(?:live|test)_)[\w]{8,}/g, rep: '$1<redacted>' },
+  { re: /(?:\b|(?<=\\[nrt]))(AIza)[\w-]{20,}/g, rep: '$1<redacted>' },                       // Google API key
+  { re: /(?:\b|(?<=\\[nrt]))(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b/g, rep: '$1.<redacted>' }, // bare JWT, no Bearer label
   // {1,64} rather than +: the leading run is a URI scheme, which is short, and
   // unbounded it is quadratic on long non-matching input (see MAX_INPUT_CHARS).
   { re: /([\w+.-]{1,64}):\/\/([^\s:@/]+):([^\s@/]+)@/g, rep: '$1://$2:<redacted>@' },

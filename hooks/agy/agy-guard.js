@@ -435,14 +435,16 @@ function isProtected(candidates, home) {
 
 // Claude Code's Bash guards, run on agy's run_command in this order. Each exports run(rawInput),
 // which takes a Claude-shaped PreToolUse payload and returns either that payload unchanged (no
-// opinion) or a hookSpecificOutput decision. whatsapp-guard also runs the Discord and Resend
-// write guards (the message sends); runner-guard stops CI-runner restarts and process-group kills.
-const BASH_GUARDS = ['git-guard', 'whatsapp-guard', 'runner-guard'];
+// opinion) or a hookSpecificOutput decision. hov-guard refuses what nothing can bring back, and is
+// off until HOV_GUARD_COMMANDS=on; whatsapp-guard also runs the Discord and Resend write guards
+// (the message sends); runner-guard stops CI-runner restarts and process-group kills.
+const BASH_GUARDS = ['git-guard', 'hov-guard', 'whatsapp-guard', 'runner-guard'];
 
 // Static lazy require map: stays lazy under Node (reads/writes never load Bash guards)
 // while remaining statically traceable by ScriptC and manifest closure checks.
 function loadBashGuard(name) {
   if (name === 'git-guard') return require('../PreToolUse/git-guard.js');
+  if (name === 'hov-guard') return require('../PreToolUse/hov-guard.js');
   if (name === 'whatsapp-guard') return require('../PreToolUse/whatsapp-guard.js');
   if (name === 'runner-guard') return require('../PreToolUse/runner-guard.js');
   return null;
@@ -460,18 +462,21 @@ function bashGuardVerdict(command, cwd, sessionId) {
     /* enforcement never depends on telemetry */
   }
   const { setDenyContext } = require('../lib/pretooluse-decision');
-  const raw = JSON.stringify({
+  const input = {
     hook_event_name: 'PreToolUse',
     tool_name: 'Bash',
     tool_input: { command },
     cwd,
     session_id: sessionId,
-  });
+  };
+  const raw = JSON.stringify(input);
   for (const name of BASH_GUARDS) {
     setDenyContext(null);
     const mod = loadBashGuard(name);
     if (!mod || typeof mod.run !== 'function') continue;
-    const out = mod.run(raw);
+    // agy starts each command in a new shell with agy's own PATH, so hov-guard looks for its
+    // rm stand-in there.
+    const out = name === 'hov-guard' ? mod.run(raw, { input, shell: 'inherit' }) : mod.run(raw);
     if (typeof out !== 'string' || out === raw) continue;
     let parsed;
     try { parsed = JSON.parse(out); } catch (_) { continue; }

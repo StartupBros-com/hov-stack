@@ -14,7 +14,8 @@ Follow one, not a blend; they disagree about music, camera speed and text on pur
 ## Rules that win over both
 
 - **The brief decides length, frame rate, size, sound and end card.** Their numbers are defaults.
-- **Pinned tools only.** "Any rendering stack" means one the repository already pins: Remotion, FFmpeg, the installed Chrome. If a shot needs anything else, name it and ask before installing it.
+- **Pinned tools only.** "Any rendering stack" means what the plugin pins (Remotion, Playwright) plus the installed Chrome and FFmpeg. If a shot needs anything else, name it and ask before installing it.
+- **Film code stays out of the plugin folder,** which an update throws away. Put it in a new folder in the user's project (or a scratch folder) and link the pinned packages in after the install in [SKILL.md](../SKILL.md): `ln -sfn <plugin>/node_modules <film>/node_modules` (run it again after an update; never run an install there). In a git repository, put `node_modules` with no trailing slash in `<film>/.gitignore`: `node_modules/` does not match a link. Run the `.mjs` scripts with `node` from that folder. Playwright: `import { chromium } from 'playwright-capture-runtime'`, then `chromium.launch({ channel: 'chrome' })`. Remotion: `@remotion/bundler` and `@remotion/renderer`, always with `browserExecutable` set to the installed Chrome, or it downloads its own.
 - **Rebuilt interface, real content.** Both rebuild the interface so it can move. Commands, output, labels and numbers on screen come from running the real product on made-up data, or from its docs. A film made for one named recipient uses that recipient's own read-only account instead, as [SKILL.md](../SKILL.md) requires. The report lists what was rebuilt or staged, and a rebuilt screen is never called a recording.
 - **Every claim has a source.** List each line of on-screen text with where it comes from. A claim that needs a footnote gets a narrower headline.
 - **Nothing private in frame.** The data boundaries in [SKILL.md](../SKILL.md) apply to a rebuilt screen too.
@@ -26,4 +27,4 @@ Follow one, not a blend; they disagree about music, camera speed and text on pur
 
 Write the shot list first: for each shot, its camera move and the one change the viewer watches. Redesign any shot that comes down to "a card, panel or list appears" under a headline. That is a slide deck, and it is what these films turn into without direction.
 
-Render a draft, tile each shot into a contact sheet, and look at it before spending a full render. The repository's `verify` commands check its built-in compositions, not a custom film, so check the file itself with FFprobe (codec, size, frame rate, duration, decoded frames) and say that sound was measured, not heard.
+Render a draft, tile each shot into a contact sheet, and look at it before spending a full render. The plugin's `verify` commands check its built-in compositions, not a custom film, so check the file itself with FFprobe (codec, size, frame rate, duration, decoded frames) and say that sound was measured, not heard.

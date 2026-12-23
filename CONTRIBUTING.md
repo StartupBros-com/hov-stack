@@ -8,7 +8,7 @@ You can open an in-scope issue or pull request without asking first. AI-assisted
 
 - Fixes to `setup`, `lib/settings-seed.js` and `tests/repo/setup.test.sh`, with the test that proves the fix.
 - Fixes to a guard under `hooks/` with its test under `hooks/tests/`.
-- Corrections to the README, `CLAUDE.md` or `HARNESS.md` where the text and the code disagree. `scripts/check-readme-counts.py` recomputes every count the README states from the tree and names the one that is wrong.
+- Corrections to the README, `CLAUDE.md` or `HARNESS.md` where the text and the code disagree. `scripts/check-readme-counts.py` names a path, hook or plugin the README gives that the tree does not have. The README states no counts, so nobody has to keep them true.
 - A permission entry that is wrong or dangerous, with the command that showed it.
 
 ## Pull requests I do not take

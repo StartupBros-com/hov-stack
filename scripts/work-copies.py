@@ -800,6 +800,30 @@ def keep_days():
     return 7
 
 
+def left_at(folder, mark, seen):
+    """When a prune first saw that a copy was no longer current; mark is that note.
+
+    seen is when the copy was last current: a note from before then is out of date.
+    """
+    try:
+        noted = os.stat(mark, dir_fd=folder, follow_symlinks=False).st_mtime
+        if noted >= seen:
+            return noted
+        os.unlink(mark, dir_fd=folder)
+    except FileNotFoundError:
+        pass
+    try:
+        os.close(os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder))
+    except OSError:
+        pass  # a full disk: keep the copy, and let the prune free what it can
+    return time.time()
+
+
+def forget(folder, mark):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(mark, dir_fd=folder)
+
+
 def prune(store):
     """Delete expired copies, then the data no copy names.
 
@@ -822,20 +846,27 @@ def prune(store):
             continue
         names = sorted(n for n in os.listdir(folder) if RECORD.match(n))
         for name in names:
-            expired = os.stat(name, dir_fd=folder).st_mtime < cutoff
+            seen = os.stat(name, dir_fd=folder).st_mtime
+            expired = seen < cutoff
             try:
                 record = store.load(key, name)
                 source = record["path"]
                 if record["kind"] == "files":
                     source = os.path.join(source, ".git")
-                if expired and not (name == names[-1] and os.path.lexists(source)):
+                if name == names[-1] and os.path.lexists(source):
+                    forget(folder, name + ".left")
+                # No pass may have run for longer than the keep time, so the age
+                # of what is no longer current also counts from when that was seen.
+                elif left_at(folder, name + ".left", seen) < cutoff and expired:
                     os.unlink(name, dir_fd=folder)
+                    forget(folder, name + ".left")
                     continue
                 used.update(e["h"] for e in record.get("entries", ()) if "h" in e)
                 used.update(record.get("packs", ()))
             except (OSError, ValueError, KeyError, TypeError):
                 if expired:  # past its age, readable or not
                     os.unlink(name, dir_fd=folder)
+                    forget(folder, name + ".left")
                 else:
                     unreadable += 1
         os.close(folder)
@@ -877,7 +908,7 @@ def show(store, match, limit):
             except (OSError, ValueError):  # a prune can take it at any moment
                 continue
             held = [record["path"], *record.get("trees", {}).values()]
-            if match and not any(match in path for path in held):
+            if match and not any(match in path + "/" for path in held):
                 continue
             if record["kind"] == "files":
                 entries = [e for e in record["entries"] if not e.get("staged")]
@@ -890,7 +921,8 @@ def show(store, match, limit):
     rows.sort(key=lambda r: r[0], reverse=True)
     try:
         with open(store.at("problems"), encoding="utf-8") as handle:
-            problems = [line for line in handle.read().splitlines() if not match or match in line]
+            problems = [line for line in handle.read().splitlines()
+                        if not match or match.rstrip("/") in line]
     except OSError:
         problems = []
     if not rows:
@@ -985,7 +1017,9 @@ def restore_commits(store, record, target, source):
     cloned = False
     if source or os.path.isdir(record["repo"]):
         try:
-            run(["git", "clone", "-q", "--mirror", "--no-hardlinks", "--",
+            # The user's clone.defaultRemoteName must not rename the remote removed below.
+            run(["git", "-c", "clone.defaultRemoteName=origin", "clone", "-q", "--mirror",
+                 "--no-hardlinks", "--",
                  source or record["repo"], repo], env, timeout=30 * GIT_TIMEOUT)
             cloned = True
         except Failed as error:
@@ -997,7 +1031,9 @@ def restore_commits(store, record, target, source):
         # A mirror's remote would overwrite the source on a push.
         run(["git", "-C", repo, "config", "--remove-section", "remote.origin"], env)
     else:
-        run(["git", "init", "-q", "--bare", "--", repo], env)
+        # A 64-digit ID is SHA-256, which the default repository cannot hold.
+        form = ["--object-format=sha256"] if len(next(iter(record["tips"].values()))) == 64 else []
+        run(["git", "init", "-q", "--bare", *form, "--", repo], env)
     damaged, restored = [], []
     for name in record["packs"]:
         if not store.pack_ok(name):
