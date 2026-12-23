@@ -154,13 +154,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/rent-check",
-        "sha": "f493769446754036bd13dfad0e50e4cf4e73068f"
+        "sha": "9b941724ac4262d48b11d37707ca062e1b6f46a1"
       },
       "description": "Every always-loaded line pays rent or gets cut. /rent-check audits CLAUDE.md, AGENTS.md, rules dirs and the always-loaded surface around them: load-class costing, enforcement-backing analysis (which rules are just words), reality drift against the live repo, and evidence-tiered verdicts with folklore labeled as folklore \u2014 report-first, verified draft diffs, never auto-applied.",
       "metadata": {
-        "version": "0.3.2",
-        "releaseId": 430072506,
-        "releaseTag": "rent-check--v0.3.2"
+        "version": "0.3.3",
+        "releaseId": 495181660,
+        "releaseTag": "rent-check--v0.3.3"
       },
       "card": {
         "rows": [
