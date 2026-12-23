@@ -2918,7 +2918,7 @@ build_settings_desired() (
 )
 
 apply_settings() (
-  local plan=0 quiet=0 rev='' role tmp base rc
+  local plan=0 quiet=0 rev='' role tmp base rc trial
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --plan) plan=1 ;;
@@ -2942,6 +2942,11 @@ apply_settings() (
     git -C "$HERE" rev-parse --verify "$rev^{commit}" >/dev/null 2>&1 || { echo "invalid seed revision" >&2; return 2; }
   fi
   if [ "$plan" = 0 ]; then
+    trial=$(node "$HERE/lib/settings-apply.js" --trial-overlay 2>/dev/null) || trial=
+    if [ -n "$trial" ]; then
+      echo "settings: skipped (the overlay in use is in the git worktree $trial, and every session shares settings.json)"
+      return 0
+    fi
     if [ -n "$rev" ] && [[ "$role" != workstation && "$role" != satellite ]]; then
       echo "settings: skipped (host role $role: --seed-base needs a workstation or satellite host)"; return 2
     fi

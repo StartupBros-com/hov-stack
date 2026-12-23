@@ -2049,11 +2049,16 @@ sync_rules() {
 
 # sync_main: 0 or 1, the exit status of the run.
 sync_main() {
-  local hooks_real lock_rc=0 moved=0 from= to= n pulled=0 text head mv_text=
+  local hooks_real trial lock_rc=0 moved=0 from= to= n pulled=0 text head mv_text=
   # 0. Identity.
   hooks_real=$(cd "$CFG/hooks" 2>/dev/null && pwd -P) || hooks_real=
   if [ "$hooks_real" != "$HOV_STACK/hooks" ]; then
     echo "sync: blocked: $CFG/hooks does not lead into this checkout ($HOV_STACK/hooks), so ./setup --sync from here would merge this tree's template into settings.json: run it from the checkout $CFG/hooks leads to"
+    return 1
+  fi
+  trial=$(node "$HOV_STACK/lib/settings-apply.js" --trial-overlay 2>/dev/null) || trial=
+  if [ -n "$trial" ]; then
+    echo "sync: blocked: the overlay in use is in the git worktree $trial, and every session shares $CFG/settings.json: unset HOV_STACK_OVERLAY (or XDG_CONFIG_HOME)"
     return 1
   fi
   # 1. Lock.
