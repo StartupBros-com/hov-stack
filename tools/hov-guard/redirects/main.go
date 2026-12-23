@@ -18,6 +18,9 @@ import (
 	"unicode/utf8"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/rm"
 )
 
 type output struct {
@@ -224,8 +227,13 @@ func stream(in io.Reader, out io.Writer, assessmentMode bool) error {
 }
 
 func main() {
-	if name := filepath.Base(os.Args[0]); cloudTools[name] {
+	switch name := filepath.Base(os.Args[0]); {
+	case cloudTools[name]:
 		cloud(name, os.Args[1:])
+	case name == "rm":
+		rm.Main(name, os.Args[1:])
+	case name == "git":
+		git.Main(os.Args[1:])
 	}
 	var err error
 	switch {
@@ -235,8 +243,18 @@ func main() {
 		err = stream(os.Stdin, os.Stdout, true)
 	case len(os.Args) == 2 && os.Args[1] == "--decide":
 		err = decisions(os.Stdin, os.Stdout)
+	case len(os.Args) == 2 && (os.Args[1] == "--hook" || os.Args[1] == "--session-start"):
+		answer := func() error { return hook(os.Stdin, os.Stdout) }
+		if os.Args[1] == "--session-start" {
+			answer = func() error { return startSession(os.Stdin) }
+		}
+		if err := answer(); err != nil {
+			fmt.Fprintln(os.Stderr, "hov-guard:", err)
+			os.Exit(1)
+		}
+		return
 	default:
-		fmt.Fprintln(os.Stderr, "usage: redirects [--assess | --decide]")
+		fmt.Fprintln(os.Stderr, "usage: redirects [--assess | --decide | --hook | --session-start]")
 		os.Exit(2)
 	}
 	if err != nil {

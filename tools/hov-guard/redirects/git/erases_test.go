@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package git
 
 import (
 	"bytes"
@@ -33,7 +33,7 @@ const (
 	remote  = "git init -q --bare ../remote.git; git push -q ../remote.git main main:theirs; git remote add origin ../remote.git\n"
 )
 
-var held = regexp.MustCompile(`(newest: |; )[0-9a-f]+ base[.;]`)
+var entry = regexp.MustCompile(`(newest: |; )[0-9a-f]+ base[.;]`)
 
 // Each case runs twice from the same start. With the check on, the call is refused and
 // what probe prints is unchanged. With it off, the same call changes it: a case that
@@ -46,6 +46,8 @@ func TestWhatNothingBringsBackIsKept(t *testing.T) {
 		files   = "find . -path ./.git -prune -o -type f -print | sort"
 	)
 	data := "mkdir -p var/db node_modules/x; echo row >var/db/rows; echo x >node_modules/x/x; echo var/ >>.git/info/exclude\n"
+	module := `git init -q ../lib; cd ../lib; echo lib >lib.txt; git add .; git commit -qm lib; cd ../app
+		git -c protocol.file.allow=always submodule --quiet add ../lib lib; git commit -qm lib` + "\n"
 	for _, c := range []struct{ name, start, call, probe, says string }{
 		{"gc", dropped, "git gc -q --prune=now", objects, "2 commits that nothing else holds"},
 		{"gc, all", dropped, "git gc -q --prune=all", objects, "2 commits "},
@@ -93,6 +95,19 @@ func TestWhatNothingBringsBackIsKept(t *testing.T) {
 		{"clean, more files than a copy takes", "echo '*.pyc' >>.git/info/exclude; mkdir a; i=0; while [ $i -lt 1000 ]; do i=$((i+1)); : >a/$i.pyc; done; echo KEY=1 >local.env; echo local.env >>.git/info/exclude\n",
 			"git clean -qfdx", files, "local.env"},
 		{"clean, other agents' worktrees", "echo .claude/ >>.git/info/exclude; git worktree add -q .claude/worktrees/one\n", "git clean -qffdx", files, ".claude/"},
+		{"clean, a repository inside", "git init -q new/clone; echo x >new/clone/x\n", "git clean -qffd", files, "new/clone: a repository"},
+		{"clean, a repository inside, from a subfolder", "git init -q new/clone; echo x >new/clone/x\n", "cd new && git clean -qdf --force", files, "new/clone: a repository"},
+		{"worktree, a repository inside", "git worktree add -q --detach side; git init -q side/clone; echo x >side/clone/x\n", "git worktree remove --force side", files, "clone/: a repository"},
+		{"worktree, other agents' worktrees", "echo .claude/ >>.git/info/exclude; git worktree add -q --detach side; git worktree add -q --detach side/.claude/worktrees/one\n",
+			"git worktree remove side", files, ".claude/worktrees/one/: a repository"},
+		{"worktree, work in a submodule", module + "git worktree add -q --detach side; cd side; git -c protocol.file.allow=always submodule --quiet update --init; echo mine >lib/lib.txt\n",
+			"git worktree remove --force side", files, "lib: a repository"},
+		{"reset, work in a submodule", module + "echo mine >lib/lib.txt\n", "git reset -q --hard --recurse-submodules", "cat lib/lib.txt", "lib: a repository"},
+		{"checkout, work in a submodule, by setting", module + "echo mine >lib/lib.txt; git config submodule.recurse true\n", "git checkout -q -f main", "cat lib/lib.txt", "lib: a repository"},
+		{"rm, a submodule", module + "echo mine >lib/new.txt\n", "git rm -q -f lib", "cat lib/new.txt", "lib: a repository"},
+		{"submodule update", module + "echo mine >lib/lib.txt\n", "git submodule --quiet update --force", "cat lib/lib.txt", "lib: a repository"},
+		{"submodule update, an option with a value", module + "echo mine >lib/lib.txt\n", "git submodule --quiet update --init --force --depth 1 -j 4", "cat lib/lib.txt", "lib: a repository"},
+		{"submodule deinit", module + "echo mine >lib/new.txt\n", "git submodule --quiet deinit -f lib", "cat lib/new.txt", "lib: a repository"},
 		{"clean, an odd name", "echo 'my \"d*' >>.git/info/exclude; mkdir 'my \"db é'; echo 1 >'my \"db é/1'\n", "git clean -qfdx", files, `my "db é/`},
 		{"clean, no-dry-run", data, "git clean -qfdx --no-dry-run", files, "var/"},
 
@@ -106,14 +121,14 @@ func TestWhatNothingBringsBackIsKept(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			b := setUp(t, "-X main.everywhere=yes")
+			b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 			b.sh(b.repo, c.start)
 			before, _, _ := b.run(b.repo, c.probe)
 			_, stderr, code := b.run(b.repo, c.call)
 			if code == 0 || !strings.Contains(stderr, refusal) || !strings.Contains(stderr, c.says) {
 				t.Errorf("exit %d, stderr %q, want a refusal that says %q", code, stderr, c.says)
 			}
-			if held.MatchString(stderr) {
+			if entry.MatchString(stderr) {
 				t.Errorf("names a commit that main holds: %q", stderr)
 			}
 			if after, _, _ := b.run(b.repo, c.probe); after != before {
@@ -154,11 +169,18 @@ func TestWhatLosesNothingRuns(t *testing.T) {
 		{"clean, a file the copy holds", "echo KEY=1 >.env\n", "git clean -qfdx && ! ls .env 2>/dev/null"},
 		{"clean, named", "mkdir .cache var; echo 1 >var/1; echo 1 >.cache/1; printf '.cache\nvar\n' >>.git/info/exclude\n", "git clean -qxdf .cache var node_modules && ! ls var 2>/dev/null"},
 		{"clean, named from a subfolder", "mkdir -p sub/var; echo 1 >sub/var/1; echo var >>.git/info/exclude\n", "cd sub && git clean -qxdf var/ \"$PWD/var\" && ! ls var 2>/dev/null"},
+		{"clean, a repository inside, by name", "git init -q new/clone; echo x >new/clone/x\n", "git clean -qffd new/clone && ! ls new/clone 2>/dev/null"},
+		{"clean, a repository inside that git leaves", "git init -q new/clone; echo x >new/clone/x; echo x >loose\n", "git clean -qfd && ls new/clone/x >/dev/null"},
+		{"clean, a repository elsewhere", "git init -q other/clone; mkdir sub; echo x >sub/x\n", "git clean -qffdx sub && ls other/clone >/dev/null"},
+		{"reset, work in a submodule that git leaves", "git init -q ../lib; (cd ../lib; echo lib >lib.txt; git add .; git commit -qm lib); git -c protocol.file.allow=always submodule --quiet add ../lib lib; git commit -qm lib; echo mine >lib/lib.txt\n",
+			"git reset -q --hard && grep -q mine lib/lib.txt"},
+		{"beside work in a submodule, by setting", "git init -q ../lib; (cd ../lib; echo lib >lib.txt; git add .; git commit -qm lib); git -c protocol.file.allow=always submodule --quiet add ../lib lib; git commit -qm lib; echo mine >lib/lib.txt; echo x >tracked.txt; git config submodule.recurse true\n",
+			"git reset -q; git checkout -q -- tracked.txt && git restore tracked.txt && git checkout -q -b other && git switch -q main && git rm -q -f tracked.txt && grep -q mine lib/lib.txt"},
 		{"clean, left alone", "mkdir var; echo 1 >var/1; echo var >>.git/info/exclude\n", "git clean -qfdx -e var && git clean -qfd && git clean -nfdx && ls var >/dev/null"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			b := setUp(t, "-X main.everywhere=yes")
+			b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 			b.sh(b.repo, c.start)
 			if _, stderr, code := b.run(b.repo, c.call); code != 0 || strings.Contains(stderr, "refused") {
 				t.Errorf("exit %d, stderr %q", code, stderr)
@@ -169,7 +191,7 @@ func TestWhatLosesNothingRuns(t *testing.T) {
 
 // A call git turns down, or only answers, ends in git's own words and exit code.
 func TestGitSpeaksForItself(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	b.sh(b.repo, dropped+remote+"git config remote.up.mirror true; git config remote.up.url ../remote.git")
 	for _, call := range []string{
 		"git prune -h", "git gc -h", "git push -h",
@@ -188,19 +210,17 @@ func TestGitSpeaksForItself(t *testing.T) {
 
 // An ignored file goes only once a copy of it was made.
 func TestACleanWithoutACopyIsRefused(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	b.sh(b.repo, "echo KEY=1 >.env")
-	for _, setting := range []string{"HOV_GUARD_SAVER=/nowhere/work-copies.py", "WORK_COPIES_DIR=" + b.root + "/none"} {
-		if _, stderr, code := b.run(b.repo, "git clean -qfdx", setting); code == 0 || !strings.Contains(stderr, "no work copy of them could be made") {
-			t.Errorf("%s: exit %d, stderr %q", setting, code, stderr)
-		}
-		b.holds(b.repo+"/.env", "KEY=1\n")
+	if _, stderr, code := b.run(b.repo, "git clean -qfdx", "WORK_COPIES_DIR="+b.root+"/none"); code == 0 || !strings.Contains(stderr, "no work copy of them could be made") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
 	}
+	b.holds(b.repo+"/.env", "KEY=1\n")
 }
 
 // The copy takes a while, and another agent can write in that time.
 func TestAFolderThatAppearsDuringTheCopyIsKept(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	saver := filepath.Join(b.root, "saver.py")
 	script := "import os, runpy, sys\nos.makedirs('var')\nopen('var/rows', 'w').write('row')\n" +
 		"sys.argv[0] = os.environ['REAL']\nrunpy.run_path(sys.argv[0], run_name='__main__')\n"

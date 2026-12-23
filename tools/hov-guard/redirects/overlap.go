@@ -1,6 +1,9 @@
 package main
 
 import (
+	"errors"
+	"io/fs"
+	"os"
 	"path"
 	"strings"
 
@@ -50,7 +53,7 @@ func comparableFile(w *syntax.Word) (fileWord, bool) {
 
 // Unlike the offline protected_write signal, this requires a file open
 // that truncates. Don't infer a destination from an arbitrary variable.
-func sensitiveTruncation(r *syntax.Redirect, cwd string) bool {
+func (d *decider) sensitiveTruncation(r *syntax.Redirect, cwd string) bool {
 	out, ok := fileOutput(r)
 	if !ok || (out.Mode != "truncate" && out.Mode != "clobber") {
 		return false
@@ -67,6 +70,9 @@ func sensitiveTruncation(r *syntax.Redirect, cwd string) bool {
 		name = path.Join(cwd, name)
 	} else {
 		name = path.Clean(name)
+	}
+	if _, err := os.Lstat(name); d.plugin && fixed && path.IsAbs(name) && errors.Is(err, fs.ErrNotExist) {
+		return false // nothing there to erase
 	}
 	// A linked worktree's .git is itself a file.
 	switch path.Base(name) {

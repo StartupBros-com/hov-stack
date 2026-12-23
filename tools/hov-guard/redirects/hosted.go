@@ -58,7 +58,7 @@ func (d *decider) hosted(run running, t aim, input shellInputData) {
 			refuse(refused, "`supabase migration down` on a hosted database drops what those migrations made, with the data in it.")
 		}
 	case "db push":
-		if !t.here {
+		if !t.here && !d.plugin {
 			refuse(unchanged, "`supabase db push` runs every pending migration of this checkout on the hosted database, merged or not. `--dry-run` shows which, and `--local` runs them here.",
 				"To apply merged migrations, use "+runbook+".")
 		}
@@ -126,7 +126,7 @@ func (d *decider) readFrom(input shellInputData) (files []string) {
 // on a hosted database with nothing in its migration history. In a loop over the
 // migrations, a file whose name is in a variable is one of them.
 func (d *decider) migration(run running, set []*syntax.Assign, input shellInputData, over bool) {
-	if run.name != "psql" {
+	if run.name != "psql" || d.plugin {
 		return
 	}
 	args := d.spelled(run)
