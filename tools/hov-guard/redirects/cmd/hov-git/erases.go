@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,7 +55,7 @@ func (c call) erases() (lost *loss, files bool) {
 		return c.cleaned()
 	case "prune":
 		when, given := value(c.rest, "--expire", true)
-		if !options(c.rest, "").dry() && (!given || now(when)) {
+		if !options(c.rest, "").dry && (!given || now(when)) {
 			return c.unreachable(), false
 		}
 	case "gc":
@@ -67,16 +66,15 @@ func (c call) erases() (lost *loss, files bool) {
 				return lost, false
 			}
 		}
-		if expiry.reflog() {
+		if expiry.reflog(nil) {
 			return c.unlogged(), false
 		}
 	case "reflog":
-		if len(c.rest) == 0 || c.rest[0] != "expire" || options(c.rest[1:], "").dry() {
+		if len(c.rest) == 0 || c.rest[0] != "expire" || options(c.rest[1:], "").dry {
 			break
 		}
-		// --expire is the start of --expire-unreachable, and either one will do. A setting
-		// still counts for the one that is not given.
-		if when, _ := value(c.rest[1:], "--expire-unreachable", true); now(when) || c.expiries().reflog() {
+		// --expire is the start of --expire-unreachable, and either one will do.
+		if when, _ := value(c.rest[1:], "--expire-unreachable", true); now(when) || c.expiries().reflog(c.rest[1:]) {
 			return c.unlogged(), false
 		}
 	case "push":
@@ -125,10 +123,20 @@ func (c call) expiries() expiries {
 	return found
 }
 
-// reflog reports a reflog age that spares nothing, for all refs or for some.
-func (e expiries) reflog() bool {
+// reflog reports a reflog age that spares nothing, for all refs or for some. args are the
+// words of a `git reflog expire`: an age given there is used instead of its setting.
+func (e expiries) reflog(args []string) bool {
+	given := map[string]bool{}
+	for _, arg := range args {
+		word, _, _ := strings.Cut(arg, "=")
+		if word == "--expire" {
+			given["reflogexpire"] = true
+		} else if len(word) > len("--expire") && strings.HasPrefix("--expire-unreachable", word) {
+			given["reflogexpireunreachable"] = true
+		}
+	}
 	for key, when := range e {
-		if now(when) && (strings.HasSuffix(key, ".reflogexpire") || strings.HasSuffix(key, ".reflogexpireunreachable")) {
+		if age := key[strings.LastIndex(key, ".")+1:]; now(when) && strings.HasPrefix(age, "reflogexpire") && !given[age] {
 			return true
 		}
 	}
@@ -209,20 +217,20 @@ func (c call) unlogged() *loss {
 // pushed is what a push that makes the remote match this clone takes from it.
 func (c call) pushed() *loss {
 	o := options(c.rest, "o", "--push-option", "--receive-pack", "--exec", "--repo", "--recurse-submodules")
-	if o.dry() || o.has("--delete") {
+	if o.dry || o.has("--delete") {
 		return nil
 	}
 	mirror := o.has("--mirror")
 	if !mirror { // a clone made with --mirror pushes as one without being told to
-		var remotes []string
+		mirrors := map[string]bool{} // the last value counts
 		out, _ := c.git("", "config", "--type=bool", "--get-regexp", `^remote\..*\.mirror$`)
 		for _, line := range strings.Split(out, "\n") {
-			if key, on, _ := strings.Cut(line, " "); on == "true" {
-				remotes = append(remotes, strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".mirror"))
+			if key, on, ok := strings.Cut(line, " "); ok {
+				mirrors[strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".mirror")] = on == "true"
 			}
 		}
-		if len(remotes) > 0 {
-			mirror = slices.Contains(remotes, c.remote(o))
+		if len(mirrors) > 0 {
+			mirror = mirrors[c.remote(o)]
 		}
 	}
 	if !mirror && !o.has("--prune") {
@@ -279,14 +287,11 @@ func (c call) remote(o parsed) string {
 	if name, given := value(c.rest, "--repo", true); given {
 		return name
 	}
-	branch, _ := c.git("", "symbolic-ref", "-q", "HEAD")
-	if branch != "" {
-		if name, _ := c.git("", "for-each-ref", "--format=%(push:remotename)", branch); name != "" {
+	branch, _ := c.git("", "symbolic-ref", "-q", "--short", "HEAD")
+	for _, key := range []string{"branch." + branch + ".pushRemote", "remote.pushDefault", "branch." + branch + ".remote"} {
+		if name, _ := c.git("", "config", "--get", key); name != "" {
 			return name
 		}
-	}
-	if name, _ := c.git("", "config", "--get", "remote.pushDefault"); name != "" {
-		return name
 	}
 	if names, _ := c.git("", "remote"); names != "" && !strings.Contains(names, "\n") {
 		return names
@@ -319,7 +324,7 @@ const (
 // no work copy holds. files reports ignored files that a copy does hold, once made.
 func (c call) cleaned() (lost *loss, files bool) {
 	o := options(c.rest, "e", "--exclude")
-	if !o.short['x'] && !o.short['X'] || o.dry() {
+	if !o.short['x'] && !o.short['X'] || o.dry {
 		return nil, false
 	}
 	at, err := c.git("", "rev-parse", "--show-toplevel", "--show-prefix")

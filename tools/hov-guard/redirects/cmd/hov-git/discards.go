@@ -67,7 +67,7 @@ func (c call) discards() (loses, ignored bool, tree string) {
 		return !staged || o.short['W'] || o.has("--worktree"), false, ""
 	case "clean":
 		o := options(c.rest, "e", "--exclude")
-		return !o.dry(), o.short['x'] || o.short['X'], ""
+		return !o.dry, o.short['x'] || o.short['X'], ""
 	case "rm", "mv":
 		o := options(c.rest, "")
 		return (o.short['f'] || o.has("--force")) && !o.has("--cached") && !o.short['n'] && !o.has("--dry-run"), false, ""
@@ -150,6 +150,7 @@ type parsed struct {
 	short    map[byte]bool
 	operands []string
 	ended    bool // "--" with a word after it
+	dry      bool // -n or --dry-run, unless a later --no-dry-run takes it back
 }
 
 // options reads the words after a command. In a bundle such as -fq, a letter in taking
@@ -167,6 +168,11 @@ func options(args []string, taking string, valued ...string) parsed {
 		case strings.HasPrefix(arg, "--"):
 			name, _, joined := strings.Cut(arg, "=")
 			o.long = append(o.long, name)
+			if len(name) > 2 && strings.HasPrefix("--dry-run", name) {
+				o.dry = true
+			} else if len(name) > 5 && strings.HasPrefix("--no-dry-run", name) {
+				o.dry = false
+			}
 			for _, long := range valued {
 				if !joined && len(name) > 2 && strings.HasPrefix(long, name) {
 					i++
@@ -176,6 +182,7 @@ func options(args []string, taking string, valued ...string) parsed {
 		case len(arg) > 1 && arg[0] == '-':
 			for at := 1; at < len(arg); at++ {
 				o.short[arg[at]] = true
+				o.dry = o.dry || arg[at] == 'n'
 				if strings.IndexByte(taking, arg[at]) >= 0 {
 					if at == len(arg)-1 {
 						i++
@@ -198,9 +205,4 @@ func (o parsed) has(name string) bool {
 		}
 	}
 	return false
-}
-
-// dry reports a call that only says what it would do.
-func (o parsed) dry() bool {
-	return (o.short['n'] || o.has("--dry-run")) && !o.has("--no-dry-run")
 }

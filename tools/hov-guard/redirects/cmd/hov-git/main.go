@@ -22,7 +22,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 )
@@ -99,7 +98,7 @@ func split(alias string) (words []string) {
 			}
 		case r == '\'' || r == '"':
 			inWord, quote = true, r
-		case unicode.IsSpace(r):
+		case strings.ContainsRune(" \t\r\n", r):
 			if inWord {
 				words = append(words, word.String())
 				word.Reset()
