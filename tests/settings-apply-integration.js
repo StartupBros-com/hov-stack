@@ -160,6 +160,28 @@ const target = (f) =>
   );
 (async () => {
 
+  await test("an overlay in a linked git worktree is not applied, and from its main checkout it is", (f) => {
+    const git = (...args) => {
+      const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf8" });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    const main = path.join(f.tmp, "private"), trial = path.join(f.tmp, "trial");
+    git("init", "-q", main);
+    fs.writeFileSync(path.join(main, "settings.json"), '{"env":{"HOV_FIXTURE_OVERLAY":"on"}}');
+    git("-C", main, "add", "settings.json");
+    git("-C", main, "commit", "-qm", "x");
+    git("-C", main, "worktree", "add", "-q", "--detach", trial);
+    f.apply();
+    const stamp = path.join(f.cfg, ".hov-stack/settings-apply.stamp");
+    const before = [fs.readFileSync(f.live, "utf8"), fs.readFileSync(stamp, "utf8")];
+    let r = f.run(["apply-settings", "--quiet"], { HOV_STACK_OVERLAY: trial });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^settings: skipped \(the overlay in use is in the git worktree .*trial, /);
+    assert.deepEqual([fs.readFileSync(f.live, "utf8"), fs.readFileSync(stamp, "utf8")], before);
+    r = f.run(["apply-settings", "--quiet"], { HOV_STACK_OVERLAY: main });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(f.read(f.live).env.HOV_FIXTURE_OVERLAY, "on");
+  });
   await test("template carries no model id (apply never writes the live-owned model key)", () => {
     const { LIVE_OWNED } = require(path.join(tree, "lib/settings-apply.js"));
     assert.ok(LIVE_OWNED.includes("model"), "model is expected to be live-owned");

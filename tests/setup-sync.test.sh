@@ -184,6 +184,26 @@ grep -q '^sync: blocked: .*does not lead into this checkout' <<<"$OUT" || { echo
 no_lock identity
 [ "$(settings_sum)" = "$sum" ] || fail "identity: settings.json changed"
 ok "identity: a run from a clone the config dir does not lead into is blocked (exit 1) and touches nothing"
+# An overlay in a linked git worktree is a change not merged yet: every session shares settings.json.
+git init -q "$S/private"
+mkdir "$S/private/hov-stack"
+printf '{"env":{"HOV_FIXTURE_OVERLAY":"on"}}\n' > "$S/private/hov-stack/settings.json"
+gitc -C "$S/private" add hov-stack
+gitc -C "$S/private" commit -q -m overlay
+git -C "$S/private" worktree add -q --detach "$S/trial"
+before=$(head_of)
+for var in HOV_STACK_OVERLAY="$S/trial/hov-stack" XDG_CONFIG_HOME="$S/trial"; do
+  sy "$var" --sync
+  [ "$RC" = 1 ] || { echo "$OUT"; fail "trial overlay: $var: exit $RC, wanted 1"; }
+  grep -Fq "sync: blocked: the overlay in use is in the git worktree $S/trial" <<<"$OUT" || { echo "$OUT"; fail "trial overlay: $var: wrong refusal"; }
+  [ "$(head_of)" = "$before" ] || fail "trial overlay: $var: HEAD moved"
+  [ "$(settings_sum)" = "$sum" ] || fail "trial overlay: $var: settings.json changed"
+  [ ! -e "$H/.claude/.hov-stack/sync-result" ] || fail "trial overlay: $var: a result file was written"
+done
+no_lock "trial overlay"
+sy HOV_STACK_OVERLAY="$S/private/hov-stack" --sync
+[ "$RC" = 0 ] && grep -q HOV_FIXTURE_OVERLAY "$H/.claude/settings.json" || { echo "$OUT"; fail "trial overlay: the same overlay in its main checkout did not merge"; }
+ok "trial overlay: --sync refuses one in a linked git worktree and merges it from the main checkout"
 
 # ---- 4. preflight: a settings.json the merge cannot plan leaves HEAD where it was -------------
 world preflight

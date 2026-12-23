@@ -132,12 +132,10 @@ try {
     };
     showResult();
 
-    // settings.json is shared: a change to its env reaches every running session within seconds.
-    // A session told to use an overlay inside a linked git worktree is trying out a change that
-    // is not merged, so it neither merges settings.json nor starts a sync. ./setup run by hand
-    // still takes any overlay.
-    const { linkedWorktree, gateHash } = require(path.join(root, "lib/settings-apply.js"));
-    const trial = linkedWorktree(process.env.HOV_STACK_OVERLAY);
+    // A session trying out an overlay that is not merged neither merges settings.json nor starts a
+    // sync (trialOverlay says why); ./setup --sync and sync.sh apply-settings refuse it too.
+    const { trialOverlay, gateHash } = require(path.join(root, "lib/settings-apply.js"));
+    const trial = trialOverlay({ home });
 
     const hash = gateHash({
       cfg,
@@ -152,7 +150,7 @@ try {
     } catch {}
     if (stamp !== hash && trial) {
       say(
-        `[settings-apply] settings.json left as it is: HOV_STACK_OVERLAY names a folder in the git worktree ${trial}, and every session shares this file`,
+        `[settings-apply] settings.json left as it is: this session's overlay is in the git worktree ${trial}, and every session shares this file`,
       );
     } else if (stamp !== hash) {
       const timeout = Number(process.env.HOV_SETTINGS_APPLY_TIMEOUT_MS) || 15000;
