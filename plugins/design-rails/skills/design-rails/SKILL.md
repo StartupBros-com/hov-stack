@@ -44,9 +44,11 @@ before it ships so its colours are attributed, not misread as drift;
 `primary` names the brand's identity token when its name says nothing a
 role matcher can read (`--color-hov`).
 
-1. **Posture first.** `node src/posture.mjs <root>` — five checks per app
-   (exists-at-scope / valid / wired / followed / enforced). The failing rows ARE
-   the work list. A monorepo-root DESIGN.md counts as missing: a blend is a
+1. **Posture first.** `node src/posture.mjs <root>` — four pass/fail checks per
+   app (exists-at-scope / valid / wired / enforced) and the `followed` drift
+   counts. The failing rows ARE the work list. In a workspace it checks `apps/*`,
+   or the root package when no app has UI and its source folders or `index.html` do, and names the
+   folders it did not look at; run it on one of those to check it. A monorepo-root DESIGN.md counts as missing: a blend is a
    system no app owns. With a brands registry, posture judges each brand,
    and fails an app whose top-level DESIGN.md crowns one brand's primary
    over the others.
@@ -69,9 +71,10 @@ role matcher can read (`--color-hov`).
    option is right, ADD the better one first). Human picks; record with
    `--record <slug>=<option> --rationale="…"`.
 4. **Wire where `wired` fails.** The app's agent instructions (AGENTS.md /
-   CLAUDE.md) must name `design/DESIGN.md` as the styling source of truth — an
-   unwired DESIGN.md is inert.
-5. **Migrate where `followed` fails — only on the human's order.** Follow
+   CLAUDE.md) must name `design/DESIGN.md` as the styling source of truth, in a
+   file Claude Code loads: beside a CLAUDE.md, an AGENTS.md needs an `@AGENTS.md`
+   line in it. An unwired DESIGN.md is inert.
+5. **Migrate where `followed` shows drift — only on the human's order.** Follow
    `references/migration.md`: the substitution differs per context class
    (`findings.color.sites[].ctx` in the scan), two classes are var-fatal, and
    done means the four-point proof checklist, not a green build.

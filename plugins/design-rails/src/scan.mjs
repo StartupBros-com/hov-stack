@@ -39,22 +39,9 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { extname, join, relative, resolve, sep } from "node:path";
+import { SKIP_DIRS, SOURCE_EXT } from "./file-types.mjs";
 
 const DETECTORS = ["color", "arbitrary", "palette", "scale", "nearcolor", "orphan"];
-
-const SOURCE_EXT = new Set([".tsx", ".ts", ".jsx", ".js", ".css", ".scss", ".astro", ".vue", ".svelte"]);
-const SKIP_DIRS = new Set([
-  "node_modules", ".next", ".git", "dist", "build", "out", "coverage",
-  ".turbo", ".vercel", "storybook-static", "__snapshots__",
-  // Git worktrees hold a full copy of the repo per branch. Descending into them
-  // is not merely slow, it is WRONG: findings from other branches get counted as
-  // if they were the current tree, and shared values are counted once per
-  // worktree, inflating every total. Measured on one monorepo: 2,094,521 files
-  // walked, of which 2,041,146 were worktree copies — a 40x amplification over
-  // the ~6k files that actually matter.
-  ".claude", ".worktrees", "worktrees",
-  ".cache", ".venv", "venv", "__pycache__", "vendor", "target",
-]);
 
 // Files that are ALLOWED to hold raw colour values — that is their job.
 const TOKEN_FILE = /(^|[\\/])(tokens?|theme|palette|colors?|globals|design-system)[.\-\w]*\.(css|scss|ts|js|json)$/i;
