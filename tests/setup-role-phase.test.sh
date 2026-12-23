@@ -625,6 +625,10 @@ for role in workstation satellite; do
   contains 'settings: plan 0 change(s)'
   rc=0; output=$(bash "$REPO/setup" --check 2>&1) || rc=$?
   grep -Eq '^  settings +ok ' <<<"$output" || { printf '%s\n' "$output"; fail "$role fresh check settings row is not ok"; }
+  # With the guard off, the row does not send this host to the seed file setup keeps elsewhere.
+  rc=0; output=$(HOOK_DISABLED=pre:git-guard bash "$REPO/setup" --check 2>&1) || rc=$?
+  grep -Eq '^  settings +missing .*take that out, or run claude plugin install git-guard' <<<"$output" || { printf '%s\n' "$output"; fail "$role check with the guard off does not say how to turn it on"; }
+  ! grep -q -F 'settings.hov-stack.json' <<<"$output" || { printf '%s\n' "$output"; fail "$role check names a seed file this host does not have"; }
   ok "$role fresh home: one setup makes the first merge and only sync.sh's record; enable + root reach the end state"
 done
 
