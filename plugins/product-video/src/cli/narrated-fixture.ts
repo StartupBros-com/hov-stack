@@ -9,7 +9,7 @@ import {
 const HELP = `Create a local-only synthetic NarratedBrowserTour fixture.
 
 Usage:
-  pnpm --filter @kit/product-video narrated:fixture [--run-id <kebab-run-id>]
+  pnpm narrated:fixture [--run-id <kebab-run-id>]
 
 The fixture uses a neutral generated viewport and 440Hz tone only. It writes ignored local media,
 never captures a browser, uses customer data, calls TTS, uploads, or publishes.

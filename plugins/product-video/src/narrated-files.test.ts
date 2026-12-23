@@ -4,6 +4,7 @@ import {
   link,
   lstat,
   mkdtemp,
+  readFile,
   rm,
   symlink,
   writeFile,
@@ -16,10 +17,12 @@ import {
   assertNarratedFileSha256,
   assertSafeNarratedRelativePath,
   assertSingleLinkRegularFile,
+  deliverVerifiedVideo,
   getNarratedFileSha256,
   secureNarratedGeneratedFile,
   writeNarratedJsonAtomically,
 } from './narrated-files';
+import { packageRoot } from './files';
 
 test('narrated public paths reject URL schemes and dot segments', () => {
   assert.doesNotThrow(() =>
@@ -108,6 +111,33 @@ test('narrated input guards reject symlink and hard-link aliases', async () => {
     await assert.rejects(
       () => assertSingleLinkRegularFile(hardlinkPath),
       /hard-link/i,
+    );
+  } finally {
+    await rm(directory, { force: true, recursive: true });
+  }
+});
+
+test('a verified video is copied to the caller folder without overwriting', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'narrated-deliver-'));
+  try {
+    const video = path.join(directory, 'render.mp4');
+    await writeFile(video, 'new render');
+    await writeFile(path.join(directory, 'demo.mp4'), 'someone else');
+
+    const delivered = await deliverVerifiedVideo(video, 'demo', directory);
+    assert.equal(delivered, path.join(directory, 'demo-2.mp4'));
+    assert.equal(await readFile(delivered, 'utf8'), 'new render');
+    assert.equal(
+      await readFile(path.join(directory, 'demo.mp4'), 'utf8'),
+      'someone else',
+    );
+    assert.equal(
+      await deliverVerifiedVideo(video, 'demo', directory),
+      delivered,
+    );
+    assert.equal(
+      await deliverVerifiedVideo(video, 'demo', packageRoot),
+      undefined,
     );
   } finally {
     await rm(directory, { force: true, recursive: true });

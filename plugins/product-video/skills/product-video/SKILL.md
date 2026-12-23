@@ -1,7 +1,7 @@
 ---
 name: product-video
 description: Build or edit deterministic product walkthroughs, SaaS demo videos, feature tours, launch films, cinematic teasers, narrated browser tours, and captioned screen recordings. Use whenever a user asks to record a product flow, turn app screens into a video, create a walkthrough/demo/promo, improve an existing product video, or mechanically verify a rendered MP4—even when they do not mention Remotion.
-compatibility: Requires Node 24, the repository pnpm toolchain, FFmpeg/FFprobe, and an installed Chrome-compatible browser. Required narrated OCR verification additionally needs Tesseract. Authenticated capture additionally requires the existing wsl-cdp profile and the repository-pinned Playwright capture runtime; the skill never installs browser tooling at runtime.
+compatibility: Requires Node 24, pnpm, FFmpeg/FFprobe, and an installed Chrome-compatible browser. Required narrated OCR verification additionally needs Tesseract. Authenticated capture additionally requires the existing wsl-cdp profile and the plugin's pinned Playwright capture runtime; the only install is the plugin's own frozen lockfile.
 ---
 
 # Product video
@@ -24,14 +24,20 @@ Produce product videos from source-traceable product material. A polished render
 - Use either committed fixtures or the intended walkthrough recipient's own read-only account through the product's supported impersonation flow. Never substitute demo data when the request is recipient-specific. Before recording, verify that the viewport contains only recipient-visible product state and no credentials, unrelated customer data, private communications, internal-only values, or secrets. V1 does not redact media or create a human-review/redaction receipt.
 - Never automate login, MFA, CAPTCHA, password entry, token entry, or account recovery. Attach only to the dedicated profile after the operator has authenticated it.
 - Narrated live capture is loopback-CDP only, fail-closed, and dry-run first. Persist only normalized cursor/click/element geometry/scroll/declared-route telemetry—never URLs, selectors, DOM text, storage, requests, or account data.
-- Never install or update third-party skills, CLIs, browser extensions, or providers at runtime. Use only dependencies pinned and reviewed in the repository, and follow [UPSTREAM.md](UPSTREAM.md) for provenance. Do not install the Playwright CLI's bundled skill instructions.
+- Never install or update third-party skills, CLIs, browser extensions, or providers at runtime. The one install allowed is the plugin's own reviewed lockfile (see [Commands](#commands)); use only what it pins, and follow [UPSTREAM.md](UPSTREAM.md) for provenance. Do not install the Playwright CLI's bundled skill instructions.
 - Drive animation from frames. Do not use CSS transitions, CSS keyframes, clocks, or unseeded randomness in rendered compositions.
 - Refuse zero-scene plans and zero-frame renders. A successful process exit without content is a failure.
 - Render locally by default. Sending or publishing the result requires explicit authorization for that destination.
 
 ## Commands
 
-Run commands from the repository root through the workspace package:
+The plugin folder (`<plugin>`) is two levels above the folder holding this file. An update replaces it with a new folder that has no `node_modules`. Once per folder, install its frozen lockfile:
+
+```bash
+pnpm --dir <plugin> install --frozen-lockfile
+```
+
+Run every command in these docs as `pnpm --dir <plugin> <command>`. It runs inside `<plugin>`: `fixtures/`, `public/` and `out/` paths are there, so give your own files and output folders as absolute paths. When `recorded:verify` or `narrated:verify` passes, the MP4 is also copied to the folder you called from, as `<run-id>.mp4` (`deliveredPath` in its output; a number is added rather than overwriting). Hand over that copy. For `render`, give `--output` an absolute path in the user's folder.
 
 ```bash
 pnpm capture --help
@@ -55,7 +61,7 @@ pnpm music:fetch --help
 pnpm music:supplied --help
 ```
 
-Scripts are black boxes: use `--help` before reading their source. The legacy fixture smoke path is `test:render`. The narrated local-only synthetic smoke path is:
+Scripts are black boxes: use `--help` before reading their source. The narrated local-only synthetic smoke path is:
 
 ```bash
 pnpm narrated:smoke
@@ -67,7 +73,7 @@ It creates ignored neutral media, renders it, and verifies captions with require
 
 A delivered narrated render includes:
 
-- the run ID, MP4 path, actual duration, and resolved V1 manifest path;
+- the run ID, delivered MP4 path, actual duration, and resolved V1 manifest path;
 - a finalized capture bundle whose source video and telemetry exactly bind the resolved manifest;
 - FFprobe evidence for H264, dimensions, `yuv420p`, BT.709 limited-range colour tags, duration, size, decoded frame count, audio stream, and 48kHz sample rate;
 - marker, semantic telemetry, and caption midpoint samples plus the contact sheet;
@@ -80,11 +86,11 @@ A delivered narrated render includes:
 
 ## RecordedTour completion contract
 
-`RecordedTour` V1 cuts local recordings into one MP4 with title and closing cards, three clip layouts (`device`, `full`, `split`), plain-text captions and optional audio tracks. Run `recorded:prepare --plan <plan.json>`, then `recorded:render --manifest <resolved.v1.json>`, then `recorded:verify --manifest ... --input ... --ocr required`, all from the plugin root (`plugins/product-video`). `recorded:smoke` runs the whole path on generated neutral media.
+`RecordedTour` V1 cuts local recordings into one MP4 with title and closing cards, three clip layouts (`device`, `full`, `split`), plain-text captions and optional audio tracks. Run `recorded:prepare --plan <plan.json>`, then `recorded:render --manifest <resolved.v1.json>`, then `recorded:verify --manifest ... --input ... --ocr required`. `recorded:smoke` runs the whole path on generated neutral media.
 
 A delivered recorded render includes:
 
-- the run ID, MP4 path, actual duration, and resolved manifest path;
+- the run ID, delivered MP4 path, actual duration, and resolved manifest path;
 - FFprobe evidence for H264, dimensions, `yuv420p`, BT.709 limited-range colour tags, decoded frame count, duration and a 48kHz audio stream (silent when the plan has no audio);
 - the frame-match table: for every clip, SSIM against the exact source frame the plan says is shown at 20, 50 and 80 percent, and whether timing is proven for that scene. Static footage is reported as "timing not proven", never as a pass;
 - required OCR status for every caption and card title, plus the contact sheet;

@@ -16,7 +16,7 @@ import { firstAvailableBrowser } from '../rendering';
 const HELP = `Run the local NarratedBrowserTour synthetic smoke path.
 
 Usage:
-  pnpm --filter @kit/product-video narrated:smoke [--run-id <kebab-run-id>]
+  pnpm narrated:smoke [--run-id <kebab-run-id>]
 
 The smoke creates ignored neutral media, prepares it, renders NarratedBrowserTour, and verifies it
 with required OCR. Missing FFmpeg, FFprobe, Tesseract, or a Chrome-compatible browser is a non-pass.

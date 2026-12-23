@@ -27,7 +27,7 @@ import {
 const HELP = `Render a validated product-tour manifest to a local H264 MP4.
 
 Usage:
-  pnpm --filter @kit/product-video render \\
+  pnpm render \\
     [--fixture | --manifest <manifest.json>] \\
     --output <video.mp4> \\
     [--browser-executable <path>] [--force]
