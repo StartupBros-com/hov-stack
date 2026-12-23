@@ -26,7 +26,6 @@ func TestDecideDataElsewhere(t *testing.T) {
 		{"the local database, its password in a variable", "", `supabase db reset --db-url "postgresql://postgres:$PW@localhost:54322/postgres"`, "", "", ""},
 		{"the local database with no user", "", "supabase db reset --db-url postgresql://localhost/postgres", "", "", ""},
 		{"the local database over IPv6", "", "supabase db reset --db-url 'postgresql://u:p@[::1]:54322/postgres'", "", "", ""},
-		{"a push", "", "supabase db push --linked", "", "", ""},
 		{"its help", "", "supabase db reset --linked --help", "", "", ""},
 		{"a script that only mentions it", "", "pnpm run reset -- supabase db reset --linked", "", "", ""},
 		{"dropdb", "", "dropdb app", ruleDatabase, "", "override"},
@@ -77,6 +76,7 @@ func TestDecideDataElsewhere(t *testing.T) {
 
 		{"a repository by its address", "", "gh api -X DELETE repos/example/site", ruleRepo, "", "fixed"},
 		{"the method after it", "", "gh api /repos/example/site --method=delete", ruleRepo, "", "fixed"},
+		{"nothing after the repository", "", "gh browse -R o/r; gh pr -R o/r; gh -R o/r; gh -R", "", "", ""},
 		{"the method attached, a full address", "", "gh api -XDELETE https://api.github.com/repos/example/site", ruleRepo, "", "fixed"},
 		{"this repository", "", "gh api -H 'Accept: x' --method DELETE repos/:owner/:repo", ruleRepo, "", "fixed"},
 		{"repositories in a loop", "", `for r in a b; do gh api -X DELETE "repos/example/$r"; done`, ruleRepo, "", "fixed"},

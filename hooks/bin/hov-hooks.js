@@ -117,7 +117,7 @@ function classifyOutput(output, raw) {
 }
 
 /**
- * Run all 6 Bash-only PreToolUse guards in deterministic order and return
+ * Run all 6 shell-command PreToolUse guards in deterministic order and return
  * the highest-precedence verdict (short-circuiting on deny / hardStop).
  *
  * Clears `pretooluse-decision`'s process-level `denyContext` between guards so

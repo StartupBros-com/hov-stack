@@ -128,7 +128,7 @@ TAIL_BYTES = 256 * 1024
 # separate settings-guard from the Bash guards: all are user-scope registrations in the one
 # settings.json. Beats are keyed by cwd, not by matcher, so the Edit beat never proved the
 # Edit matcher specifically either.
-BEAT_COVERED_TOOLS = frozenset({"Bash", "EnterWorktree"})
+BEAT_COVERED_TOOLS = frozenset({"Bash", "EnterWorktree", "Monitor"})
 
 # Unknowns are informational; enumerating dozens of scratch cwds would bury the
 # stale lines that matter.

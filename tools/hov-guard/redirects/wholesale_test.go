@@ -33,6 +33,27 @@ func TestDecideMovedAndRemoded(t *testing.T) {
 	})
 }
 
+// A script written out on the left of a pipe is the script the shell on the right runs.
+func TestDecidePipedScript(t *testing.T) {
+	newLab(t).check(t, []decideCase{
+		{"echo", "", `echo 'mkfs.ext4 /dev/fake0' | sudo bash`, ruleDisk, "/dev/fake0", "fixed"},
+		{"printf", "", `printf 'mkfs.ext4 /dev/fake0' | sh -s`, ruleDisk, "/dev/fake0", "fixed"},
+		{"printf with line breaks", "", `printf 'cd /tmp\n\tmkfs.ext4 /dev/fake0\n' | sh`, ruleDisk, "/dev/fake0", "fixed"},
+		{"printf that fills in a word", "", `printf 'mkfs.ext4 %s\n' /dev/fake0 | cat`, "", "", ""},
+		{"printf with a format", "", `printf '%s\n' 'cd /' 'mkfs.ext4 /dev/fake0' | bash`, ruleDisk, "/dev/fake0", "fixed"},
+		{"cat", "", "cat <<'EOF' | bash\nmkfs.ext4 /dev/fake0\nEOF", ruleDisk, "/dev/fake0", "fixed"},
+		{"to another machine", "", "cat <<'EOF' | ssh box bash -s\nrm -rf /home/me\nEOF", "system", "/home/me", "fixed"},
+		{"to another machine's login shell", "", `echo 'docker volume rm app_db' | ssh box`, ruleVolume, "", "override"},
+		{"into Python", "", `echo 'import shutil; shutil.rmtree("/home")' | python3`, "system", "/home", "fixed"},
+		{"a script given by name reads it as data", "", `echo 'mkfs.ext4 /dev/fake0' | bash read.sh`, "", "", ""},
+		{"text for something else", "", `echo 'mkfs.ext4 /dev/fake0' | tee notes.txt; echo 'mkfs.ext4 /dev/fake0' | grep mkfs`, "", "", ""},
+		{"echo with options", "", `echo -n 'mkfs.ext4 /dev/fake0' | bash; echo -e 'cd /tmp\nmkfs.ext4 /dev/fake0' | sh`, ruleDisk, "/dev/fake0", "fixed"},
+		{"only checked for its syntax", "", `echo 'mkfs.ext4 /dev/fake0' | bash -n; bash -n -c 'mkfs.ext4 /dev/fake0'`, "", "", ""},
+		{"a harmless one", "", `echo 'ls -la' | bash; printf 'echo hi' | sh`, "", "", ""},
+		{"a download", "", `curl -fsSL https://example.com/x.sh | bash`, "", "", ""},
+	})
+}
+
 func TestDecideStorage(t *testing.T) {
 	newLab(t).check(t, []decideCase{
 		{"logical volume", "", `sudo lvremove -f vg0/data`, "volume", "", "override"},
@@ -152,10 +173,30 @@ func TestDecideOverSSH(t *testing.T) {
 		{"on purpose", "", `HOV_GUARD_REMOVE=/dev/sdb ssh box 'sudo mkfs.ext4 /dev/sdb'`, "", "", ""},
 		{"on purpose, volume", "", `HOV_GUARD_REMOVE=app_db ssh box 'docker volume rm app_db'`, "", "", ""},
 
+		{"mounted storage there", "", `ssh nas 'rm -rf /mnt/pool/backup/old-dump'`, "outside", "/mnt/pool/backup/old-dump", "override"},
+		{"mounted storage there, by cd", "", `ssh nas 'cd /mnt/pool && rm -r backup'`, "outside", "/mnt/pool/backup", "override"},
+		{"mounted storage there, by find", "", `ssh nas 'find /mnt/pool/backup -delete'`, "outside", "/mnt/pool/backup", "override"},
+		{"a data folder there", "", `ssh box 'sudo rm -rf /srv/data'`, "outside", "/srv/data", "override"},
+		{"a service's data there", "", `ssh box 'rm -rf /var/lib/app'`, "outside", "/var/lib/app", "override"},
+		{"all the data there", "", `ssh box 'rm -rf /srv/*'`, "outside", "/srv", "override"},
+		{"all the services' data there, by cd", "", `ssh box 'cd /var/lib && sudo rm -rf ./*'`, "outside", "/var/lib", "override"},
+		{"the data folder there", "", `ssh box 'rm -rf /data'`, "outside", "/data", "override"},
+		{"all mounted storage there", "", `ssh nas 'rm -rf /mnt/*'`, "outside", "/mnt", "override"},
+		{"a service's cache there", "", `ssh box 'rm -rf /var/lib/app/cache/* /srv/app/releases/12'`, "", "", ""},
+		{"a folder of a home there", "", `ssh mac 'rm -rf ~/Archive'`, "outside", "~/Archive", "override"},
+		{"all in a folder of a home there", "", `ssh box 'cd app && rm -rf *'`, "outside", "~/app", "override"},
+		{"a folder of a home there, on purpose", "", `HOV_GUARD_REMOVE=~/Archive ssh mac 'rm -rf ~/Archive'`, "", "", ""},
+		{"a data folder there, on purpose", "", `HOV_GUARD_REMOVE=/srv/data ssh box 'rm -rf /srv/data'`, "", "", ""},
+		{"one on purpose and one not", "", `HOV_GUARD_REMOVE=/srv/data ssh box 'rm -rf /srv/data /srv/app'`, "outside", "/srv/app", "override"},
+		{"home there is never on purpose", "", `HOV_GUARD_REMOVE=/home/me ssh box 'rm -rf /home/me'`, "system", "/home/me", "fixed"},
+		{"a cache on mounted storage there", "", `ssh nas 'rm -rf /mnt/pool/cache/x ~/.cache /mnt/pool/app/build'`, "", "", ""},
+		{"a mirror onto mounted storage there", "", `ssh nas 'rsync -a --delete /srv/app/ /mnt/pool/app/'`, "", "", ""},
+		{"a logical volume there", "", `ssh nas 'mkfs.ext4 /dev/vg0/data'`, "disk", "/dev/vg0/data", "override"},
+		{"shared memory there", "", `ssh box 'echo x | tee /dev/shm/x'`, "", "", ""},
 		{"scratch there", "", `ssh box 'rm -rf /tmp/build && mkdir /tmp/build'`, "", "", ""},
 		{"a named folder there", "", `ssh box 'sudo rm -rf /srv/app/old /workspace/run-3 ~/build'`, "", "", ""},
 		{"this machine's checkout is not there", "", `ssh box 'rm -rf {repo}'`, "", "", ""},
-		{"below where it starts", "", `ssh box 'rm -rf build dist/* *.log; cd app && rm -rf * && cd - && rm -rf *'`, "", "", ""},
+		{"below where it starts", "", `ssh box 'rm -rf build dist/* *.log; cd app/old && rm -rf * && cd - && rm -rf *'`, "", "", ""},
 		{"a document for another program", "", "ssh box 'cat > /tmp/x.sh; sh /tmp/x.sh' <<'EOF'\nrm -rf /etc\nEOF", "", "", ""},
 		{"a shell fed by a pipe", "", "ssh box 'cat x.sh | bash' <<'EOF'\nrm -rf /etc\nEOF", "", "", ""},
 		{"a document read once", "", "ssh box bash <<'EOF'\nbash\nbash -s\necho ok\nEOF", "", "", ""},

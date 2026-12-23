@@ -261,7 +261,8 @@ func (d *decider) rsync(run running) {
 	d.jobs = append(d.jobs, job{unchecked: true, run: func() {
 		v := d.removal(run.cwd, emptied, strings.Join(d.purpose, string(filepath.ListSeparator)))
 		d.cleared = append(d.cleared, v.Cleared...)
-		if v.Reason == "" || v.All || v.Reason == keep.Unsearched {
+		// A mirror is mostly there to put a copy where the backup does not reach.
+		if v.Reason == "" || v.All || v.Reason == keep.Unsearched || v.Reason == keep.Outside {
 			return
 		}
 		lines := []string{refused, "`rsync --delete` removes everything in its destination that the source does not hold."}

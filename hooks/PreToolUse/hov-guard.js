@@ -37,7 +37,7 @@ const DECIDE_TIMEOUT_MS = 5000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
-const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
+const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
 /**
  * Each line is a necessary condition for one family of refusals: a command that
@@ -58,17 +58,26 @@ function shapes(command, cwd) {
     || (/\brsync\b/.test(command) && command.includes('--del'))
     || /\brimraf\b/.test(command)
     || (/\bdd\b/.test(command) && /\bof=/.test(command))
-    || /\b(mkfs|mke2fs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup)\b/.test(command)
+    || /\b(mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup)\b/.test(command)
     || (/\b(tee|cp)\b|>/.test(command) && nearDevice(command, cwd))
     || (/\bwsl(\.exe)?\b/.test(command) && /--unregister\b/.test(command))
     || (/\b(terraform|tofu)\b/.test(command) && /destroy/.test(command))
     || (/\bhcloud\b/.test(command) && /\b(delete|rebuild|disable-protection)\b/.test(command))
     || (/\bgh\b/.test(command) && repoThenDelete(command))
-    || (/\bgh\b/.test(command) && command.includes('repos/') && /\bapi\b/.test(command) && /delete/i.test(command))
+    || (/\bgh\b/.test(command) && /\bapi\b/.test(command) && /delete/i.test(command))
     || (/\bdocker\b/.test(command) && volumesToo(command))
-    || (/\bsupabase\b/.test(command) && /\b(reset|delete)\b/.test(command))
+    || (/\bsupabase\b/.test(command) && /\b(reset|delete|push|down|query|unset|rm)\b/.test(command))
+    || (/\bgh\b/.test(command) && /\b(issue|gist|release)\b/.test(command) && /\bdelete\b/.test(command))
+    || (/\bgh\b/.test(command) && /visibility|\bprivate=/i.test(command))
+    || (/\bgh\b/.test(command) && /\.env\b|\.netrc|\.pgpass|\.git-credentials|credentials\.json|\.npmrc|\.pypirc|\.ssh\/|\.aws\/|\/shadow\b/.test(command))
+    || (/\bcurl\b/.test(command) && /DELETE/i.test(command) && /\bgithub\b/i.test(command))
     || /\bdropdb\b/.test(command)
-    || /\b(lvremove|vgremove|pvremove)\b/.test(command)
+    || /\b(lvremove|vgremove|pvremove|lvreduce|lvresize)\b/.test(command)
+    || /\b(btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil)\b/.test(command)
+    || (/\b(scrub|wipe)\b/.test(command) && nearDevice(command, cwd))
+    || /\b(diskpart|vssadmin|wbadmin|format\.com)\b/i.test(command)
+    || (/\bwmic\b/i.test(command) && /delete/i.test(command))
+    || (/\b(powershell|pwsh|cmd\.exe)\b/i.test(command) && /disk|format|partition|delete|vhd|\b(rm|ri|rd|rmdir|del|erase|remove-item)\b/i.test(command))
     || (/\b(zpool|zfs|qm|pct)\b/.test(command) && /\bdestroy\b/.test(command))
     || (/\b(mv|chmod|chown|chgrp)\b/.test(command) && wholeFolder(command, cwd))
     || (/\bfind\b/.test(command) && /\bxargs\b/.test(command) && /\brm\b/.test(command))
@@ -112,12 +121,19 @@ function joined(command) {
   return command.replace(/\\\n|[\\'"]/g, '');
 }
 
+// The line breaks in printf 'cd x\nmake\n' | sh, as the space between two words they are.
+function broken(command) {
+  return command.replace(/\\[nt]/g, ' ');
+}
+
 function shaped(command, cwd) {
-  return shapes(command, cwd) || (/[\\'"]/.test(command) && shapes(joined(command), cwd));
+  return shapes(command, cwd)
+    || (/[\\'"]/.test(command) && shapes(joined(command), cwd))
+    || (/\\[nt]/.test(command) && shapes(broken(command), cwd));
 }
 
 function uncovered(command) {
-  return UNCOVERED.test(command) || UNCOVERED.test(joined(command));
+  return UNCOVERED.test(command) || UNCOVERED.test(joined(command)) || UNCOVERED.test(broken(command));
 }
 
 function homeOf(env) {
@@ -249,7 +265,7 @@ function unanswered(command, why) {
 function run(rawInput, ctx) {
   try {
     const input = ctx ? ctx.input : JSON.parse(rawInput);
-    if (!input || input.tool_name !== 'Bash') return rawInput;
+    if (!input || (input.tool_name !== 'Bash' && input.tool_name !== 'Monitor')) return rawInput;
     const command = input.tool_input && input.tool_input.command;
     if (typeof command !== 'string' || !shaped(command, input.cwd) || !switchedOn()) return rawInput;
 

@@ -316,6 +316,41 @@ func TestWindows(t *testing.T) {
 	}
 }
 
+func TestWhatNoBackupReaches(t *testing.T) {
+	w, _ := machine(t)
+	home := w.Home
+	for path, want := range map[string]bool{
+		"/mnt/q/Old/Documents": true, "/mnt/q/Old/Documents/2019": true, "/mnt/q/Users/name/AppData/Local/Packages/app": true,
+		"/mnt/q/Users/name/AppData/Local/Temp/run": false, "/mnt/q/Work/app/node_modules": false, "/mnt/q/Work/app/build": false,
+		"/mnt/pool/a/b": false, "/srv/q/a/b": false,
+	} {
+		if got := (&call{Where: w}).outside(path); got != want {
+			t.Errorf("outside(%q) = %v, want %v", path, got, want)
+		}
+	}
+	mkdir(t, home+"/backups/db/2026")
+	mkdir(t, home+"/plain/backups")
+	for path, want := range map[string]string{
+		home + "/backups": Outside, home + "/backups/db": Outside, home + "/backups/db/2026": "", home + "/plain/backups": "",
+	} {
+		if v := w.Removal("/", []string{path}, ""); v.Reason != want || v.Fixed {
+			t.Errorf("%s: %+v, want %q", path, v, want)
+		}
+		if v := w.Removal("/", []string{path}, path); v.Reason != "" {
+			t.Errorf("%s on purpose: %+v", path, v)
+		}
+	}
+	// A checkout in there is the better answer, and a checkout there keeps its insides free.
+	newCheckout(t, home+"/backups/repo")
+	mkdir(t, home+"/backups/repo/src")
+	if v := w.Removal("/", []string{home + "/backups"}, ""); v.Reason != Checkouts {
+		t.Errorf("a folder of backups with a checkout in it: %+v", v)
+	}
+	if v := w.Removal("/", []string{home + "/backups/repo/src"}, ""); v.Reason != "" {
+		t.Errorf("inside a checkout: %+v", v)
+	}
+}
+
 // With nobody to say a linked worktree is clean, each one is kept.
 func TestAWorktreeNobodyCanVouchForIsKept(t *testing.T) {
 	w, _ := machine(t)

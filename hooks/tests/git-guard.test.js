@@ -147,6 +147,10 @@ test('allows a documented recovery command (git checkout --) mid-rebase via the 
 test('blocks other destructive commands (clean -f, branch -D, stash drop)', async () => {
   assert.strictEqual(decisionOf(await runHook(HOOK, cmd('git clean -f'))), 'block');
   assert.strictEqual(decisionOf(await runHook(HOOK, cmd('git branch -D feature/x'))), 'block');
+  for (const spelled of ['-d -f', '-df', '--delete --force', '-f -d']) {
+    assert.strictEqual(decisionOf(await runHook(HOOK, cmd(`git branch ${spelled} feature/x`))), 'block', spelled);
+  }
+  assert.notStrictEqual(decisionOf(await runHook(HOOK, cmd('git branch -f feature/x HEAD~1'))), 'block');
   assert.strictEqual(decisionOf(await runHook(HOOK, cmd('git stash drop'))), 'block');
 });
 

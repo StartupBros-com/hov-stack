@@ -413,7 +413,10 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git branch -D',
-    danger: (c) => reGit(String.raw`branch\b`).test(c) && /(?:^|\s)-D\b/.test(c),
+    // -d with -f, together or apart, is -D by another spelling.
+    danger: (c) => reGit(String.raw`branch\b`).test(c)
+      && (/(?:^|\s)-D\b/.test(c)
+        || (/(?:^|\s)(?:-[a-z]*d[a-z]*|--delete)(?=\s|$)/.test(c) && /(?:^|\s)(?:-[a-z]*f[a-z]*|--force)(?=\s|$)/.test(c))),
     why: 'force-deletes a branch even if it is unmerged',
     // Was `git branch -d (refuses unless merged)`, which sent the agent straight
     // into a second block: dcg denies -d as well (core.git:branch-force-delete,

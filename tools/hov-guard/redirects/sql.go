@@ -1,6 +1,7 @@
 package main
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 
@@ -13,6 +14,11 @@ type shellInputData struct {
 	redirs []*syntax.Redirect
 	pipe   *syntax.Stmt
 }
+
+var (
+	echoOption   = regexp.MustCompile(`^-[neE]+$`)
+	printfBreaks = strings.NewReplacer(`\n`, "\n", `\t`, "\t")
+)
 
 func (in shellInputData) text() string {
 	var doc *syntax.Redirect
@@ -57,15 +63,26 @@ func (in shellInputData) text() string {
 	}
 	switch words[0] {
 	case "echo":
-		if !strings.HasPrefix(words[1], "-") {
-			return strings.Join(words[1:], " ")
+		words = words[1:]
+		escapes := false
+		for len(words) > 0 && echoOption.MatchString(words[0]) {
+			escapes = strings.Contains(words[0], "e")
+			words = words[1:]
 		}
+		text := strings.Join(words, " ")
+		if escapes {
+			text = strings.ReplaceAll(text, `\n`, "\n")
+		}
+		return text
 	case "printf":
 		switch words[1] {
 		case "%s":
 			return strings.Join(words[2:], "")
 		case `%s\n`, "%s\n":
 			return strings.Join(words[2:], "\n")
+		}
+		if text := printfBreaks.Replace(words[1]); len(words) == 2 && !strings.ContainsAny(text, `%\`) {
+			return text
 		}
 	}
 	return ""
@@ -74,6 +91,8 @@ func (in shellInputData) text() string {
 func isSQLClient(name string) bool {
 	return slices.Contains([]string{"psql", "mysql", "mariadb", "sqlite3"}, name)
 }
+
+const removesData = "The database client was given a DROP, TRUNCATE or unfiltered DELETE. Check the target and its backup before removing data."
 
 // Ask only the SQL consumer about this invocation. In particular, neither
 // an unknown input nor an unrelated Docker loss is grounds for refusal.
@@ -95,9 +114,33 @@ func (d *decider) database(run running, input shellInputData) {
 		a.sql(run.name, args, input)
 	}
 	if slices.Contains(a.Loss, "sql") {
-		d.refuse(answer{Rule: "sql", Fixed: true}, unwritten,
-			"The database client was given a DROP, TRUNCATE or unfiltered DELETE. Check the target and its backup before removing data.", askFirst)
+		d.statement(sqlRemoval)
+	} else if slices.Contains(a.Loss, ruleRows) {
+		d.statement(sqlEveryRow)
 	}
+}
+
+// statement refuses SQL for what it does to the data that is there.
+func (d *decider) statement(does loss) {
+	switch does {
+	case sqlRemoval:
+		d.refuse(answer{Rule: "sql", Fixed: true}, unwritten, removesData, askFirst)
+	case sqlEveryRow:
+		d.refuse(answer{Rule: ruleRows}, unwritten,
+			"The database client was given an UPDATE with no WHERE, which overwrites that column in every row, and nothing keeps the old values.",
+			"If every row is meant, say so in the statement: UPDATE ... WHERE true.")
+	}
+}
+
+// Long options of the clients that take no value. One that is not listed ends the
+// reading, since the word after it may be its value and not a statement.
+var sqlSwitches = map[string][]string{
+	"psql": {"--csv", "--echo-all", "--echo-errors", "--echo-hidden", "--echo-queries", "--expanded", "--html",
+		"--no-align", "--no-password", "--no-psqlrc", "--no-readline", "--password", "--quiet", "--single-line",
+		"--single-transaction", "--tuples-only"},
+	"mysql": {"--batch", "--column-names", "--compress", "--force", "--html", "--no-auto-rehash", "--quick", "--raw",
+		"--silent", "--skip-auto-rehash", "--skip-column-names", "--skip-ssl", "--ssl", "--table", "--unbuffered",
+		"--verbose", "--vertical", "--xml"},
 }
 
 // Only inspect SQL-bearing positions. A database name, a variable, and
@@ -113,6 +156,11 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 		if arg == "--" && tool != "sqlite3" {
 			// Further operands are not query options. Keep previous actions.
 			break
+		}
+		if arg == dynamic && a.strictSQL && tool != "sqlite3" {
+			// The address of the database, mostly. Options in a variable are not read.
+			args = args[1:]
+			continue
 		}
 		if arg == dynamic {
 			a.review("sql")
@@ -134,7 +182,7 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 		}
 		switch tool {
 		case "psql":
-			if a.strictSQL && arg == "--no-psqlrc" { // long form of -X
+			if a.strictSQL && slices.Contains(sqlSwitches["psql"], arg) {
 				args = args[1:]
 				continue
 			}
@@ -170,6 +218,17 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 				continue
 			}
 		case "mysql", "mariadb":
+			if a.strictSQL {
+				// Clustered short options, e.g. -Ne, as above.
+				rest := strings.TrimLeft(arg[1:], "ABCEGHLNWXfinqrstvw")
+				if rest == "" || slices.Contains(sqlSwitches["mysql"], arg) {
+					args = args[1:]
+					continue
+				}
+				if len(rest) < len(arg)-1 {
+					args[0] = "-" + rest
+				}
+			}
 			if query, rest, ok := valueOption(args, "-e", "--execute"); ok {
 				queries, args, stdin = append(queries, query), rest, false
 				continue
@@ -192,6 +251,10 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 				continue
 			}
 		}
+		if a.strictSQL && strings.HasPrefix(arg, "--") && strings.Contains(arg, "=") {
+			args = args[1:] // any other option with its value attached
+			continue
+		}
 		a.review("sql")
 		return
 	}
@@ -206,9 +269,12 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 		return
 	}
 	for _, query := range queries {
-		if sqlRemoval(query, tool, a.strictSQL) {
+		switch sqlLoss(query, tool, a.strictSQL) {
+		case sqlRemoval:
 			a.loss("sql")
-		} else {
+		case sqlEveryRow:
+			a.loss(ruleRows)
+		default:
 			a.review("sql")
 		}
 	}

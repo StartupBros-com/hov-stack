@@ -50,14 +50,17 @@ type answer struct {
 
 // Rules a command is refused under, besides the reasons of the keep package.
 const (
-	ruleUnchecked = "unchecked"      // a removal nothing checks, of a folder that is not written out
-	ruleDisk      = "disk"           // writing over a disk or a partition of this machine
-	ruleWSL       = "distribution"   // deleting a whole WSL distribution
-	ruleCloud     = "infrastructure" // destroying cloud servers and their disks
-	ruleRepo      = "repository"     // deleting a repository on GitHub
-	ruleSlow      = "slow"           // the check ran out of time
-	ruleFault     = "fault"          // the check itself failed
-	ruleUnread    = "unread"         // the parser could not read the command
+	ruleUnchecked  = "unchecked"      // a removal nothing checks, of a folder that is not written out
+	ruleDisk       = "disk"           // writing over a disk or a partition of this machine
+	ruleWSL        = "distribution"   // deleting a whole WSL distribution
+	ruleCloud      = "infrastructure" // destroying cloud servers and their disks
+	ruleRepo       = "repository"     // deleting a repository, a release, an issue or a gist on GitHub
+	ruleVisibility = "visibility"     // changing who can see a repository
+	ruleSecret     = "secret"         // handing a file of credentials to GitHub
+	ruleWindows    = "windows"        // erasing a disk or a user's folder on the Windows side
+	ruleSlow       = "slow"           // the check ran out of time
+	ruleFault      = "fault"          // the check itself failed
+	ruleUnread     = "unread"         // the parser could not read the command
 )
 
 const (
@@ -123,6 +126,7 @@ type shell struct {
 	prefix string // temporary environment of an enclosing eval, not a change to the caller
 	depth  int
 	src    string            // the script being read
+	over   bool              // in a loop over the files of supabase/migrations/
 	pipe   *syntax.BinaryCmd // only its immediate right operand receives the left's stdout
 }
 
@@ -138,7 +142,7 @@ func (sh *shell) lost() { sh.cwd, sh.named = "", "" }
 
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
-var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
 // Match the hook's fallback for words joined across quotes or escapes.
 var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
@@ -500,7 +504,10 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 			d.stmts(c.Do, in)
 		})
 	case *syntax.ForClause:
-		d.loop(sh, func(in *shell) { d.stmts(c.Do, in) })
+		d.loop(sh, func(in *shell) {
+			in.over = in.over || in.overMigrations(c)
+			d.stmts(c.Do, in)
+		})
 	case *syntax.CaseClause:
 		for _, item := range c.Items {
 			d.branch(sh, func(in *shell) { d.stmts(item.Stmts, in) })
@@ -1066,6 +1073,9 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	if d.away {
 		run.skip = "" // the stand-in is on this machine
 	}
+	if name := strings.ToLower(run.name); winShells[name] || winTools[name] || name == "wsl.exe" {
+		run.name = name // Windows finds a program in any case
+	}
 	for _, w := range run.named {
 		if list, ok := d.path(w.Parts); ok {
 			d.purpose = append(d.purpose, list)
@@ -1084,12 +1094,18 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.nested(st, run, sh, run.piped)
 	case run.name == "su":
 		d.su(st, run, sh)
+	case run.name == "diskutil":
+		d.diskutil(run)
+	case run.name == "btrfs":
+		d.btrfs(run)
+	case run.name == "lvreduce" || run.name == "lvresize":
+		d.shrink(run)
+	case run.name == "curl":
+		d.curl(run)
 	case isSQLClient(run.name) || run.name == "docker" || run.name == "docker-compose":
-		input := shellInputData{redirs: d.redirs(st, sh)}
-		if sh.pipe != nil && sh.pipe.Op == syntax.Pipe && sh.pipe.Y == st {
-			input.pipe = sh.pipe.X
-		}
+		input := d.input(st, sh)
 		d.database(run, input)
+		d.migration(run, c.Assigns, input, sh.over)
 		if !isSQLClient(run.name) {
 			d.volumes(run)
 		}
@@ -1098,7 +1114,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.listed(st, run, sh)
 	case run.name == "find":
 		d.find(run, sh)
-	case run.name == "dd" || run.name == "cp" || diskTools[run.name] || diskEditors[run.name] != nil || strings.HasPrefix(run.name, "mkfs."):
+	case run.name == "dd" || run.name == "cp" || run.name == "ddrescue" || diskTools[run.name] || diskEditors[run.name] != nil || strings.HasPrefix(run.name, "mkfs."):
 		d.disk(run)
 	case run.name == "rsync":
 		if !d.away {
@@ -1109,9 +1125,14 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	case run.name == "mv" || run.name == "chmod" || run.name == "chown" || run.name == "chgrp":
 		d.tree(run)
 	case run.name == "lvm":
-		if len(run.args) > 0 && run.args[0].known && hasStorage(run.args[0].text) {
+		if len(run.args) > 0 && run.args[0].known {
 			run.name, run.args, run.raw = run.args[0].text, run.args[1:], run.raw[1:]
-			d.storage(run)
+			switch {
+			case hasStorage(run.name):
+				d.storage(run)
+			case run.name == "lvreduce" || run.name == "lvresize":
+				d.shrink(run)
+			}
 		}
 	case hasStorage(run.name):
 		d.storage(run)
@@ -1137,19 +1158,32 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		if unregisters {
 			d.refuse(answer{Rule: ruleWSL, Fixed: true}, refused,
 				"`wsl --unregister` deletes a whole WSL distribution and every file in it.", askFirst)
+		} else if winShells[run.name] {
+			d.windows(run)
 		}
+	case winTools[run.name]:
+		d.windows(run)
 	case run.name == "terraform" || run.name == "tofu":
 		d.terraform(run)
 	case run.name == "hcloud":
 		d.hcloud(run)
 	case run.name == "gh":
-		d.github(run)
+		d.github(run, d.input(st, sh))
 	case run.name == "supabase" || run.name == "rimraf" || runners[run.name]:
-		d.supabase(run)
+		d.supabase(run, d.input(st, sh))
 		d.rimraf(run)
 	case run.name == "dropdb":
 		d.dropdb(run)
 	}
+}
+
+// input is what a statement reads: its redirections, and what is piped into it.
+func (d *decider) input(st *syntax.Stmt, sh *shell) shellInputData {
+	input := shellInputData{redirs: d.redirs(st, sh)}
+	if sh.pipe != nil && sh.pipe.Op == syntax.Pipe && sh.pipe.Y == st {
+		input.pipe = sh.pipe.X
+	}
+	return input
 }
 
 // su hands the text after -c to a shell of the other user. Without one, that shell reads
@@ -1480,6 +1514,9 @@ func (d *decider) nested(st *syntax.Stmt, run running, sh *shell, fillsNames boo
 		default:
 			if strings.Contains(a.text, "c") && a.text[0] == '-' {
 				command = true
+			}
+			if strings.Contains(a.text, "n") && a.text[0] == '-' {
+				return // reads the script and runs none of it
 			}
 			if strings.Contains(a.text, "s") {
 				stdin = true
@@ -1860,7 +1897,9 @@ func (e *findExpr) primary(live bool) bool {
 		return false
 	case picks[a.text] || strings.HasPrefix(a.text, "-newer"):
 		e.i++
-		return false
+		w := e.args[min(e.i, len(e.args))-1]
+		// Every file has a name that matches *, but only a link has a target that does.
+		return w.known && w.text == "*" && a.text != "-lname" && a.text != "-ilname"
 	}
 	e.i += findValued[a.text]
 	return true
