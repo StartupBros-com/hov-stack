@@ -258,6 +258,29 @@ class OpenAndSync(RecordCase):
         self.assertIn("no `public:` line", out)
         self.assertIn("no `held:` line", out)
 
+    def test_a_hold_rests_on_words_against_filing_or_on_the_operators_own_call(self):
+        record = load_module()
+        said = '8.1, "%s" operator, 2026-01-04'
+        for words in ("do not file", "don't file", "don\u2019t send anything else until I've looked", "not yet",
+                      "keep it to ourselves for now", "keep that one back", "leave it off the board", "hold it",
+                      "sit on that for the last week", "hang on to that one", "save it for the final day",
+                      "nah skip that submission", "never post that one", "wait for me", "yes, but not before Friday"):
+            self.assertTrue(record.held_for_a_reason(said % words), words)
+        for words in ("go ahead, no problem", "yes submit it before the deadline", "ok, file it, why not",
+                      "file it after you check it", "don't wait, file it now", "stop asking and just submit",
+                      "yes, send one last submission", "keep going and file each one"):
+            self.assertFalse(record.held_for_a_reason(said % words), words)
+        for why in ("needs a paid entry", "$25 entry fees", "needs new accounts", "staking required",
+                    "must join a team", "possible discovery"):
+            self.assertTrue(record.held_for_a_reason("8.1, %s, asked the operator 2026-01-04" % why), why)
+            self.assertFalse(record.held_for_a_reason("8.1, %s, told the operator 2026-01-04" % why), why)
+        self.assertFalse(record.held_for_a_reason("8.1, no new account needed, asked the operator 2026-01-04"))
+
+    def test_a_hold_that_waits_on_the_hosts_is_told_to_look_for_the_answer(self):
+        self.open_a()
+        out = self.sync_board("public: none\nheld: 8.1, may we use the new scans? asked the host 2026-01-04\n")
+        self.assertIn("look for their answer now", out)
+
     def test_list_names_the_campaigns_on_the_remote(self):
         self.assertIn("no campaigns", self.record("list", self.repo).stdout)
         self.open_a()

@@ -1344,8 +1344,15 @@ def board_entries(board: str, name: str) -> list[str]:
     return [entry for entry in entries if entry]
 
 
-# Words an operator uses to keep a result back. A quote with none of them is a yes to something else.
-STOP_WORDS = re.compile(r"\b(not|never|no|don.?t|cannot|can.?t|won.?t|hold|wait|stop|pause|until|before|after|unless|private)\b", re.I)
+# An operator's words that keep a result back: "don't send that one", "sit on it", "not yet". A quote
+# with none of them approved something else, and "go ahead, no problem" holds nothing.
+KEEP_BACK = re.compile(
+    r"\b(?:not|never|no|nothing|don.?t|cannot|can.?t|won.?t|nah)\b[^.;,!?]{0,30}\b(?:fil|submi|send|post|publish|upload|ent(?:er|r)|shar)"
+    r"|\bnot (?:yet|now|until|before)\b|\bstop (?:fil|submitt|send|post)ing\b"
+    r"|(?<!don't )(?<!don\u2019t )(?<!dont )(?<!not )\b(?:hold|wait|pause|skip|sit on|hang on|leave (?:it|that|this|them)|"
+    r"keep (?:it|that|this|them|the|our)|save (?:it|that|this|them)|private)\b", re.I)
+# What only the operator can answer, so asking them does keep a result back while they decide.
+OPERATORS_CALL = re.compile(r"(?<!\bno )(?<!\bno new )\b(?:fees?|stak(?:e|es|ing)|paid entry|accounts?|team up|(?:join|merge)\w* a team|discovery)\b", re.I)
 
 
 def held_for_a_reason(hold: str) -> bool:
@@ -1353,7 +1360,7 @@ def held_for_a_reason(hold: str) -> bool:
 
     Telling the operator about a hold does not settle it: a campaign once kept its best result off
     the board that way for a day of new bests. Neither does the operator's yes to an earlier entry,
-    so their words count only when they say to wait or not to file.
+    so their words count only when they say to keep it back.
     """
     if re.match(r"(none|nothing)(\s+(is|held|yet|now|today))*\s*($|[^\w\s]|as of\b|since\b)", hold, re.I):
         return True
@@ -1361,13 +1368,13 @@ def held_for_a_reason(hold: str) -> bool:
         return True
     if re.search(r"\bown choice\b", hold, re.I):
         return False
-    if re.search(r"\basked the operator \d{4}-\d\d-\d\d", hold, re.I) and re.search(r"\b(fee|stake|new account)\b", hold, re.I):
+    if re.search(r"\basked the operator \d{4}-\d\d-\d\d", hold, re.I) and OPERATORS_CALL.search(hold):
         return True
-    quotes = [q for pair in re.findall(r'"([^"]*)"|\u201c([^\u201d]*)\u201d', hold) for q in pair if len(q) >= 12]
-    if re.search(r"https?://", hold):
-        return bool(quotes)
+    quotes = [q for pair in re.findall(r'"([^"]*)"|\u201c([^\u201d]*)\u201d', hold) for q in pair]
+    if re.search(r"https?://", hold) and any(len(q) >= 12 for q in quotes):
+        return True
     if re.search(r"\boperator[\s,:(]+(?:on\s+)?\d{4}-\d\d-\d\d", hold, re.I):
-        return any(STOP_WORDS.search(q) for q in quotes)
+        return any(KEEP_BACK.search(q) for q in quotes)
     return False
 
 
@@ -1397,10 +1404,11 @@ def board_reminders(root) -> list[str]:
             continue
         lines.append("  held back with no quoted rule and link: %s"
                      % (hold if len(hold) <= 240 else hold[:240].rstrip() + "..."))
-        lines.append("    file it now. Only a quoted rule with its link, or the operator's dated words against filing "
-                     "it, keeps a better result back; a yes to an earlier entry does not, and neither does having told "
-                     "the operator. A fee, a stake or a new account waits for one answer: `asked the operator "
-                     "<YYYY-MM-DD>`")
+        lines.append("    see what really keeps it back. It waits for a rule, quoted with its link; the operator's "
+                     "words against filing it, quoted with `operator, <YYYY-MM-DD>`; a fee, a stake, an account, a team "
+                     "or a possible discovery they are deciding on (`asked the operator <YYYY-MM-DD>`); or a question "
+                     "the hosts have not answered, so look for their answer now. With none of these, file it now: a yes "
+                     "to an earlier entry is no limit on this one, and neither is having told the operator")
     return lines
 
 
