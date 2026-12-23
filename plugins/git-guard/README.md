@@ -58,6 +58,7 @@ To also refuse `Co-Authored-By: Claude` lines in commits and pull requests, set 
 ## What it does not do
 
 - It reads the command an agent is about to run. A script that calls git from inside a file, or a command built to hide what it does, gets past it. It prevents accidents; it is not a sandbox. Keep branch protection on for a repository that matters.
+- It is not a replacement for GitHub's branch protection, which is the stronger lock where you have it. The guard covers what that cannot: a commit on your local `main`, which GitHub never sees, and private repositories on a free personal plan, where GitHub does not offer branch rules.
 - It checks the Bash and Monitor tools, not the PowerShell tool.
 - It covers git. It does not stop `rm -rf` or a dropped database.
 
