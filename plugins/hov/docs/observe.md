@@ -53,7 +53,7 @@ Each `run` and `verify` then also posts one OTLP/HTTP JSON span, `hov.run` or `h
 
 With `HOV_OBSERVE_OTLP_ENDPOINT` set, the hov plugin also reads the tests and linters that an agent runs in Claude Code's Bash tool, with nothing to wrap or remember. A hook runs after each Bash call, in the background, and sends one `hov.check` span for each known check in the command.
 
-A command's own status often hides a failed check: `pytest | tail -5` succeeds when the tests fail. So the hook takes the result from the check's own exit status where the command shows it, and otherwise from the line the runner prints at the end.
+A command's own status often hides a failed check: `pytest | tail -5` succeeds when the tests fail. So the hook takes the result from the check's own exit status where the command shows it, and otherwise from the line the runner prints at the end. `tsc`, `eslint`, `shellcheck`, `actionlint` and `go vet` print nothing when they pass, so silence counts as a pass if the check surely ran and nothing cut or hid its output.
 
 | Attribute | Value |
 | --- | --- |
@@ -61,11 +61,11 @@ A command's own status often hides a failed check: `pytest | tail -5` succeeds w
 | `hov.result` | `passed`, `failed` (OTel status ERROR), or `unclear` when neither the status nor the output shows it |
 | `tool_use_id`, `session.id`, `agent_id` | The call that ran it. Claude Code's own tool spans carry the same `tool_use_id`: join on that, because the parent span is the turn, not the call |
 
-Nothing is copied out of the command or its output. Without `TRACEPARENT`, which Claude Code sets when it propagates trace context, nothing is sent.
+Nothing is copied out of the command or its output. Without `TRACEPARENT`, which Claude Code sets when it propagates trace context, nothing is sent. `hov observe listen` does not accept these spans.
 
-- It is an observation, not a proof. On 321 past commands from sessions that no rule was written from, labelled without seeing its answers, 127 of its 132 `failed` results were right, 1 of its 212 `passed` results was really a failure, and it caught 127 of 137 failures. Those commands came from one person's machines, so yours may read differently. Never gate anything on it: use `hov observe verify` for a result you have to trust.
+- It is an observation, not a proof. On 321 past commands from sessions that no rule was written from, labelled without seeing its answers, 127 of its 132 `failed` results were right, 1 of its 210 `passed` results was really a failure, and it caught 127 of 137 failures. Those commands came from one person's machines, so yours may read differently. Never gate anything on it: use `hov observe verify` for a result you have to trust.
 - A failed check is not always a mistake. Agents also run tests they expect to fail.
-- It does not see checks that run in the background, over ssh or inside a script that doesn't look like a test. A command that was cut short sends nothing, and a session that exits at once can drop its last result.
+- It does not see checks that run over ssh, inside a script that doesn't look like a test, or in a command Claude Code moved to the background. A command that was cut short sends nothing, and a session that exits at once can drop its last result.
 - Several runs of one check in one command make one result: `failed` if any failed.
 
 ## Add model calls and gateway attempts

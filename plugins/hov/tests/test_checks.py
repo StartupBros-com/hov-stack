@@ -34,6 +34,36 @@ class Reading(unittest.TestCase):
         self.reads('pytest -q > run.log 2>&1; wc -l run.log', '12 run.log', {'pytest': 'unclear'})
         self.reads('shellcheck a.sh > found.txt; wc -c found.txt', '0 found.txt', {'shellcheck': 'unclear'})
 
+    def test_a_report_with_lines_cut_off_is_read_by_what_is_left(self):
+        self.reads('npx eslint . | head -5', '\n/a/b.js\n  1:7  error  x is never used  no-unused-vars', {'eslint': 'failed'})
+        self.reads('tsc --noEmit --pretty | tail -4', 'Errors  Files\n     2  src/a.ts:3', {'tsc': 'failed'})
+        self.reads('actionlint | tail -3', '  |\n9 |     runs-on: ubuntu\n  |              ^~~~~~', {'actionlint': 'unclear'})
+        self.reads('npx eslint . | tail -1', '', {'eslint': 'unclear'})
+        self.reads('go test ./... | tail -3', 'ok  \ta/b\t0.1s', {'go-test': 'passed'})
+        self.reads('go test ./... | head -2', 'ok  \ta/b\t0.1s\nok  \ta/c\t0.1s', {'go-test': 'unclear'})
+        self.reads('go test ./... | grep ok', 'ok  \ta/b\t0.1s', {'go-test': 'unclear'})
+        self.reads('cargo test | grep "test result"', 'test result: ok. 3 passed; 0 failed', {'cargo-test': 'passed'})
+
+    def test_a_passing_line_does_not_hide_a_later_failure(self):
+        self.reads('pytest -q --cov | tail -3', 'FAIL Required test coverage of 90% not reached.\n3 passed in 0.31s', {'pytest': 'failed'})
+        self.reads('vitest run | tail -6', '      Tests  3 passed (3)\n     Errors  1 error', {'vitest': 'failed'})
+        self.reads('node --test | tail -3', '# fail 0\n# cancelled 1', {'node-test': 'failed'})
+        self.reads('make check | tail', 'All checks passed!\nmake: *** [Makefile:3: check] Error 1', {'check': 'failed'})
+        self.reads('npm run lint | tail', 'All checks passed!\nFound 1 error in 1 file (checked 2 source files)', {'lint': 'failed'})
+        # Two scripts, and the line does not say which one stopped.
+        self.reads('pnpm lint | tail; pnpm test | tail', 'All checks passed!\n ELIFECYCLE  Command failed with exit code 1.',
+                   {'lint': 'unclear', 'test': 'unclear'})
+        self.reads('make lint | tail; make typecheck | tail', 'All checks passed!\na.ts(1,2): error TS2322: no',
+                   {'lint': 'passed', 'typecheck': 'failed'})
+
+    def test_a_status_that_is_turned_round_or_not_there_yet_is_not_read(self):
+        self.reads('! pytest -q', '....', {'pytest': 'unclear'})
+        self.reads('! pytest -q', '3 passed in 0.1s', {'pytest': 'passed'}, status=1)
+        self.reads('npx tsc --noEmit & echo "rc=$?"', 'rc=0', {'tsc': 'unclear'})
+
+    def test_colour_does_not_hide_the_summary(self):
+        self.reads('pytest -q | tail -1', '\x1b[31m\x1b[1m1 failed\x1b[0m, \x1b[32m2 passed\x1b[0m\x1b[31m in 0.31s\x1b[0m', {'pytest': 'failed'})
+
     def test_naming_a_runner_is_not_running_it(self):
         for command in ('grep pytest notes.md', 'echo "2 failed"', 'command -v shellcheck', 'pytest --version', 'cat tests/test_a.py',
                         "git commit -m 'run pytest -q'", 'cat > n.md <<EOF\npytest -q\nEOF', 'bash -n tests/a.test.sh', 'ruff format .'):
@@ -85,7 +115,17 @@ class Reading(unittest.TestCase):
 
     def test_a_linter_that_prints_nothing_passed(self):
         self.reads('shellcheck a.sh | head -20; git status --short', ' M a.sh', {'shellcheck': 'passed'})
-        self.reads('shellcheck a.sh | head -20; true', 'In a.sh line 3:\n^-- SC2086 (info): x', {'shellcheck': 'failed'})
+        self.reads('cd app && npx tsc --noEmit; git status --short', ' M a.ts', {'tsc': 'passed'})
+        self.reads('shellcheck a.sh | tail -3', '   ^-- SC2086 (info): x', {'shellcheck': 'failed'})
+
+    def test_a_linter_that_may_not_have_run_did_not_pass(self):
+        self.reads('test -f tsconfig.json && npx tsc --noEmit; git status --short', ' M a.ts', {'tsc': 'unclear'})
+        self.reads('git diff --quiet || npx eslint .', '', {'eslint': 'unclear'})
+        self.reads('if [ -f tsconfig.json ]; then npx tsc --noEmit; else echo skipped; fi', 'skipped', {'tsc': 'unclear'})
+        self.reads('npx tsc --noEmit & sleep 1; echo started', 'started', {'tsc': 'unclear'})
+        self.reads('shellcheck a.sh; true', 'shellcheck: command not found', {'shellcheck': 'unclear'})
+        self.reads('shellcheck -s nope a.sh; true', 'Unknown shell: nope', {'shellcheck': 'unclear'})
+        self.reads('npx eslint src; echo done', 'Oops! Something went wrong! :(\ndone', {'eslint': 'unclear'})
 
     def test_project_scripts_keep_only_a_fixed_label(self):
         self.reads(f'pnpm test:{SECRET} | tail -5', ' Tests  1 failed | 4 passed (5)', {'test': 'failed'})
@@ -129,7 +169,7 @@ class Sending(unittest.TestCase):
         self.assertEqual((group['matcher'], group['hooks'][0]['async']), ('Bash', True))
         call = {'hook_event_name': event, 'session_id': 's-1', 'tool_use_id': 'toolu_01', 'duration_ms': 1500,
                 'tool_input': {'command': command}, **fields}
-        ran = subprocess.run(['/bin/sh', '-c', group['hooks'][0]['command']], input=json.dumps(call), text=True, capture_output=True,
+        ran = subprocess.run(['/bin/sh', '-c', group['hooks'][0]['command']], input=json.dumps(call), text=True, capture_output=True, check=False,
                              env={**self.env, 'CLAUDE_PLUGIN_ROOT': str(ROOT), 'PATH': f'{Path(sys.executable).parent}:{os.environ["PATH"]}'},
                              timeout=20)
         self.assertEqual((ran.returncode, ran.stdout), (0, ''), ran.stderr)  # nothing for the chat, whatever happens
@@ -150,9 +190,19 @@ class Sending(unittest.TestCase):
 
     def test_a_failed_call_is_read_too(self):
         self.hook('PostToolUseFailure', 'pytest -q && ruff check .', error='Exit code 1\n' + FAILED, is_interrupt=False)
-        self.hook('PostToolUseFailure', 'pytest -q', error='Command was stopped', is_interrupt=True)
+        self.hook('PostToolUseFailure', 'pytest -q', error='Exit code 130\n' + FAILED, is_interrupt=True)
         self.assertEqual([[a['value']['stringValue'] for a in s['attributes'] if a['key'].startswith('hov.')] for s in self.spans()],
                          [['pytest', 'failed']])
+
+    def test_an_id_that_is_text_is_left_out(self):
+        self.hook(session_id=f'{SECRET} and more', agent_id=f'{SECRET}\n', tool_response={'stdout': FAILED, 'stderr': ''})
+        self.assertEqual(len(self.spans()), 1)
+        self.assertNotIn(SECRET, ''.join(self.got))
+
+    def test_a_command_or_output_that_is_slow_to_read_is_given_up(self):
+        self.hook(command='bash tests/a.test.sh | tail', tool_response={'stdout': '1/1 ' * 25_000, 'stderr': ''})
+        self.hook(command='echo $((1<<a))\n' * 1_000 + 'pytest', tool_response={'stdout': PASSED, 'stderr': ''})
+        self.assertEqual(self.got, [])
 
     def test_nothing_is_sent_without_a_check_an_endpoint_or_a_finished_run(self):
         done = {'stdout': PASSED, 'stderr': ''}

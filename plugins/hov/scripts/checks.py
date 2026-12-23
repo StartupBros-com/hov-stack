@@ -9,34 +9,38 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import sys
 import time
 
 ENDPOINT = 'HOV_OBSERVE_OTLP_ENDPOINT'
 MAX_TEXT = 400_000
+MAX_CPU = 2  # seconds; a read takes about 0.05
 
-PYTEST = (r'^(?:=+ )?(?:\d+ \w+, )*[1-9]\d* (?:failed|errors?)\b.* in [\d.]+s|^(?:FAILED|ERROR) \S+(?:::| - )',
+PYTEST = ((r'^(?:=+ )?(?:\d+ \w+, )*[1-9]\d* (?:failed|errors?)\b.* in [\d.]+s|^(?:FAILED|ERROR) \S+(?:::| - )'
+          r'|^FAIL Required test coverage|^(?:ERROR: )?Coverage failure: '),
           r'^(?:=+ )?(?:\d+ \w+, )*\d+ passed\b.* in [\d.]+s')
 UNITTEST = (r'^FAILED \((?:failures|errors|unexpected)|^(?:FAIL|ERROR): \w+ \(|^ImportError: Start directory is not importable',
             r'^OK(?: \(.*\))?$')
-NODE = (r'(?:^# |^ℹ | ℹ )fail [1-9]|^ *✖ ', r'(?:^# |^ℹ | ℹ )fail 0\b')
+NODE = (r'(?:^# |^ℹ | ℹ )(?:fail|cancelled) [1-9]|^ *✖ ', r'(?:^# |^ℹ | ℹ )fail 0\b')
 BUN = (r'^ *[1-9]\d* fail$|^\(fail\) ', r'^ *0 fail$')
-VITEST = (r'^ *(?:Test Files|Test Suites:|Tests:?) .*\b[1-9]\d* failed', r'^ *(?:Test Files|Test Suites:|Tests:?) .*\b\d+ passed')
+VITEST = (r'^ *(?:Test Files|Test Suites:|Tests:?) .*\b[1-9]\d* failed|^ *Errors  [1-9]\d* errors?$',
+          r'^ *(?:Test Files|Test Suites:|Tests:?) .*\b\d+ passed')
 PLAYWRIGHT = (r'^ +[1-9]\d* failed$', r'^ +\d+ passed \(')
 GO = (r'^(?:--- )?FAIL\b|^panic: ', r'^ok  ?\t?\S+\s')
 CARGO = (r'^test result: FAILED|^error(?:\[E\d+\])?: ', r'^test result: ok')
-SCRIPT = (r'(?<![\d/.])\b[1-9]\d* (?:of \d+ )?(?:(?:test|check|case|assertion|suite)s? )?(?:failed|failures?|FAILED)\b'
-          r'|\b(?:failed|failures?|FAIL)[=:] ?[1-9]|^ *(?:FAIL(?:ED|URE)?|not ok|SOME FAILED)\b|^(?:ModuleNotFound|Import)Error: ',
-          r'\b0 (?:\w+ )?(?:failed|failures?|FAILED)\b|\b(?:failed|failures?|fail|FAIL)[=:] ?0\b'
-          r'|(?i:\ball (?:\d+ )?(?:\w+ ){0,3}pass(?:ed)?\b)|\b(\d+)/\1 .*(?i:pass|ok)|^(?:[\w.-]+: )?\d+ (?:[\w-]+ ){0,2}passed\.?$')
+SCRIPT = ((r'(?<![\d/.])\b[1-9]\d* (?:of \d+ )?(?:(?:test|check|case|assertion|suite)s? )?(?:failed|failures?|FAILED)\b'
+          r'|\b(?:failed|failures?|FAIL)[=:] ?[1-9]|^ *(?:FAIL(?:ED|URE)?|not ok|SOME FAILED)\b|^(?:ModuleNotFound|Import)Error: '),
+          (r'\b0 (?:\w+ )?(?:failed|failures?|FAILED)\b|\b(?:failed|failures?|fail|FAIL)[=:] ?0\b'
+          r'|(?i:\ball (?:\d+ )?(?:\w+ ){0,3}pass(?:ed)?\b)|\b(\d+)/\1 .*(?i:pass|ok)|^(?:[\w.-]+: )?\d+ (?:[\w-]+ ){0,2}passed\.?$'))
 RUFF = (r'^Found [1-9]\d* errors?(?:\.|$| \(\d+ fixed, [1-9]\d* remaining\))|^[A-Z]{1,5}\d{3,4} .+\n +--> |^\S+\.py:\d+:\d+: [A-Z]{1,5}\d{3,4} ',
         r'^All checks passed!|^Found \d+ errors? \(\d+ fixed, 0 remaining\)')
 FORMAT = (r'^Would reformat|^unformatted: File would be reformatted|^\d+ files? would be reformatted', r'^\d+ files? already formatted')
 MYPY = (r'^Found [1-9]\d* errors? in \d+ file|^\S+\.pyi?:\d+: error: ', r'^Success: no issues found')
 PYRIGHT = (r'^[1-9]\d* errors?, ', r'^0 errors, ')
 TY = (r'^Found [1-9]\d* diagnostics?|^error\[[\w-]+\]', r'^All checks passed!')
-TSC = (r'\berror TS\d+: ', r'^Found 0 errors')
-ESLINT = (r'^✖ \d+ problems? \([1-9]\d* errors?', r'^✖ \d+ problems? \(0 errors')
+TSC = (r'\berror TS\d+: |^Found [1-9]\d* errors? in |^Errors  Files$', r'^Found 0 errors')
+ESLINT = (r'^✖ \d+ problems? \([1-9]\d* errors?|^ +\d+:\d+ +error  ', r'^✖ \d+ problems? \(0 errors')
 BIOME = (r'^Found [1-9]\d* errors?\.', r'^Checked \d+ files? in')
 PRETTIER = (r'^\[warn\] ', r'^All matched files use Prettier')
 SHELLCHECK = (r'^In .+ line \d+:$|^ *\^-*\^? SC\d{4}|shellcheck\.net/wiki/SC|: (?:error|warning|note|info|style): .*\[SC\d{4}\]$', None)
@@ -69,14 +73,18 @@ TESTS = either(PYTEST, UNITTEST, NODE, BUN, VITEST, PLAYWRIGHT, GO, (r'^test res
 LINTS = either(RUFF, FORMAT, ESLINT, BIOME, PRETTIER)
 TYPES = either(MYPY, PYRIGHT, TY, TSC)
 KINDS = {'test': TESTS, 'lint': LINTS, 'typecheck': TYPES, 'check': either(TESTS, LINTS, TYPES)}
+# What make, npm and the like print when a script failed. It does not say which script.
+STOPPED = re.compile(r'^make(?:\[\d+\])?: \*\*\* |ELIFECYCLE|^npm (?:ERR!|error) |^error: (?:script "|[Rr]ecipe )|^error Command failed with exit code', re.MULTILINE)
 TEST_FILE = either(PYTEST, UNITTEST, NODE, SCRIPT)
 
-# These print nothing when they pass, so a clean output that nothing cut or hid is a pass.
+# These print nothing when they pass. Silence is a pass only if the check surely ran and nothing cut, hid or replaced its output.
 SILENT = {'tsc', 'eslint', 'shellcheck', 'actionlint', 'go-vet'}
-SHOWS = {'head', 'tail', 'cut', 'cat', 'tee'}
+# These print a line for each package, so a passing line says nothing about the ones that were cut.
+PACKAGES = {'go-test', 'cargo-test'}
 QUIET = {'cd', 'set', 'export', 'echo', 'mkdir', 'source', '.', 'ulimit'}  # steps that are not why a chain failed
-NOT_STARTED = re.compile(r'not found|No such file|[Cc]annot find|Permission denied|deferred')
-NOT_INSTALLED = re.compile(r'No solution found when resolving|: No module named (?:pytest|mypy|ruff)$', re.M)
+BLOCKS = {'if': 1, 'for': 1, 'while': 1, 'until': 1, 'case': 1, 'fi': -1, 'done': -1, 'esac': -1}
+TROUBLE = re.compile(r'not found|no such file|cannot find|permission denied|deferred|usage:|unknown|unrecogni[sz]ed|invalid|oops|(?<!\b0 )\berror', re.IGNORECASE)
+NOT_INSTALLED = re.compile(r'No solution found when resolving|: No module named (?:pytest|mypy|ruff)$', re.MULTILINE)
 # Claude Code reports a last command of these that exits 1 as a success: it found nothing, or a difference.
 FORGIVEN = {'grep', 'rg', 'egrep', 'fgrep', 'find', 'diff', 'test', '['}
 
@@ -91,18 +99,36 @@ VALUED = {'-n', '-c', '-k', '-s', '-u', '-p', '-C', '-w', '-i', '-o', '-e', '--w
 NOT_A_RUN = {'--version', '-V', '--help', '--collect-only', '--co', '--list', '--listTests', '-list', '--no-run', '--init', '--showConfig'}
 TEST_NAME = re.compile(r'(?:^tests?[._-].*|^(?:.*[._-])?test|^run[._-](?:.*[._-])?tests)\.(?:sh|bash|py|js|mjs|cjs|ts|mts)$')
 
-HEREDOC = re.compile(r'''<<-?[ \t]*(['"]?)(\w+)\1(.*?)\n.*?^[ \t]*\2[ \t]*$''', re.S | re.M)
+HEREDOC = re.compile(r'''<<-?[ \t]*(['"]?)(\w+)\1(.*?)\n.*?^[ \t]*\2[ \t]*$''', re.DOTALL | re.MULTILINE)
 TOKEN = re.compile(r'''
     (?P<skip>[ \t\r]+ | \\\n | (?<![^\s;&|()])\#[^\n]*)
   | (?P<redirect>\d*(?:&>>?|>>?&?|<<<|<&?)[ \t]*(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|()<>'"\\])*)
   | (?P<op>\|\||&&|\|&|;;|[;&|()\n])
   | (?P<word>(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|()<>'"\\])+)
-  | (?P<other>.)''', re.X | re.S)
-QUOTED = re.compile(r'''\\(.)|'([^']*)'|"((?:\\.|[^"\\])*)"''', re.S)
+  | (?P<other>.)''', re.VERBOSE | re.DOTALL)
+QUOTED = re.compile(r'''\\(.)|'([^']*)'|"((?:\\.|[^"\\])*)"''', re.DOTALL)
 LINE = r'^(?:\d+[:-])*'  # `rg -n` numbers the lines it keeps
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 ASSIGN = re.compile(r'[A-Za-z_]\w*\+?=')
-STATUS = re.compile(r'\$\?|\$\{PIPESTATUS\[0\]\}')
+
+
+def lines(pattern: str) -> str:
+    return re.sub(r'(?<![\\\[])\^', lambda _: LINE, pattern)
+
+
+def whole(words: list) -> bool:
+    """Whether this stage of a pipe keeps what a short report says: `tail -20` does, `tail -1` does not."""
+    if words[0] in ('head', 'tail'):
+        count = re.search(r' (?:-n ?|--lines[ =]|-)(\d+)\b', ' ' + ' '.join(words[1:]))
+        return int(count.group(1)) >= 10 if count else not any(word.startswith(('-', '+')) for word in words[1:])
+    return words[0] in ('cat', 'tee') or words[0] == 'cut' and bool(re.search(r'-c ?1?-\d{3}', ' '.join(words)))
+
+
+def filtered(words: list) -> bool:
+    """Whether this stage of a pipe can drop the line of a package that failed."""
+    if words[0] in ('grep', 'rg', 'egrep'):
+        return '-m' in ' '.join(words) or not re.search('fail|result', ' '.join(words), re.IGNORECASE)
+    return words[0] == 'head'
 
 
 def unquote(word: str) -> str:
@@ -226,7 +252,7 @@ def printed(steps: list, after: int, piped: bool, output: str) -> int | None:
         words = steps[at][0] if at < len(steps) else []
         text = ' '.join(words[1:])
         return words[:1] == ['echo'] and '$' not in text and len(text) > 1 and bool(
-            re.search('^' + re.escape(text) + '$', output, re.M))
+            re.search('^' + re.escape(text) + '$', output, re.MULTILINE))
 
     if not piped and steps[after - 1][1] in ('&&', '||') and said(after):
         return 0 if steps[after - 1][1] == '&&' else 1
@@ -249,11 +275,12 @@ def printed(steps: list, after: int, piped: bool, output: str) -> int | None:
     at = next((n for n in range(after, len(steps) if saved else after + 1) if echoes[n] is not None), None)
     if at is None:
         return None
-    pattern = re.escape(echoes[at]) if echoes[at].strip() else '^' + re.escape(echoes[at])
-    seen = re.findall(pattern + r'(\d{1,3})\b', output, re.M)
-    if any(words[:1] in (['for'], ['while'], ['until']) for words, *_ in steps[:after]) and echoes.count(echoes[at]) == 1:
+    text = echoes[at] or ''
+    pattern = re.escape(text) if text.strip() else '^' + re.escape(text)
+    seen = re.findall(pattern + r'(\d{1,3})\b', output, re.MULTILINE)
+    if any(words[:1] in (['for'], ['while'], ['until']) for words, *_ in steps[:after]) and echoes.count(text) == 1:
         return next((int(code) for code in seen if int(code)), 0 if seen else None)  # one line for each round
-    nth = sum(1 for text in echoes[:at] if text == echoes[at])
+    nth = echoes[:at].count(text)
     return int(seen[nth]) if nth < len(seen) else None
 
 
@@ -264,8 +291,13 @@ def read(command: str, output: str, status: int) -> dict[str, str]:
     options = [words for words, *_ in steps if words[:1] == ['set']]
     pipefail = any('pipefail' in words for words in options)
     forgiven = bool(steps) and bare(steps[-1][0])[:1] and bare(steps[-1][0])[0] in FORGIVEN
+    named = [found[0] for found in (check(words) for words, *_ in steps) if found]
+    scripts = [label for label in named if label in KINDS]
+    stopped = bool(scripts) and bool(STOPPED.search(output))
     runs: list[dict] = []
+    inside = 0
     for at, (words, *_) in enumerate(steps):
+        inside += BLOCKS.get(next((word for word in words if word not in ('then', 'else', 'do', '{', '!')), ''), 0)
         found = check(words)
         if not found:
             continue
@@ -278,24 +310,37 @@ def read(command: str, output: str, status: int) -> dict[str, str]:
         if any(run['at'] >= first and run['next'] == '&&' and run['result'] == 'failed' for run in runs):
             continue  # an earlier check in this chain failed, so this one never started
         piped = end > at
-        own = not piped or pipefail
-        code = printed(steps, end + 1, piped, output) if own or piped else None
+        either_way = first > 0 and steps[first - 1][1] == '||'  # `a || check`: it may not have run
+        sure = not either_way and all(words[0] in QUIET or not bare(words) or op == '|' or steps[n - 1][1] == '|'
+                                      or any(run['at'] == n and run['result'] == 'passed' for run in runs)
+                                      for n, (words, op, _) in enumerate(steps[first:at], first))
+        # `! check` turns its status round, and `check &` has none yet
+        own = (not piped or pipefail) and steps[end][1] != '&' and '!' not in words[:len(words) - len(bare(words))]
+        code = printed(steps, end + 1, piped, output) if own or piped and steps[end][1] != '&' else None
+        if code == 0 and either_way:
+            code = None
         if code is None and own:
             joined = all(op == '&&' for _, op, _ in steps[end:-1])  # not `set -e`: Claude Code's shell ignores it
-            if status == 0 and joined and not forgiven and steps[-1][1] in ('', ';', ')'):
+            if status == 0 and joined and not forgiven and not either_way and steps[-1][1] in ('', ';', ')'):
                 code = 0
             elif status and end == len(steps) - 1 and all(words[0] in QUIET for words, *_ in steps[first:at]):
                 code = status  # with other steps in the chain, any of them may have set it
         label, patterns = found
-        failed, passed = (bool(pattern and re.search(pattern.replace('^', LINE), output, re.M)) for pattern in patterns)
+        failed, passed = (bool(pattern and re.search(lines(pattern), output, re.MULTILINE)) for pattern in patterns)
+        if label in KINDS and stopped:
+            failed, passed = failed or len(scripts) == 1, False
+        if named == ['lint']:  # it may run a type checker too
+            failed = failed or bool(re.search(lines(TYPES[0]), output, re.MULTILINE))
         if code is not None:
             result = verdict(code)
             if result == 'failed' and NOT_INSTALLED.search(output):
                 result = 'unclear'
         else:
+            after = [words for words, *_ in steps[at + 1:end + 1]]
+            passed = passed and not (label in PACKAGES and any(map(filtered, after)))
             result = 'failed' if failed else 'passed' if passed else 'unclear'
-            shown = not any(hidden for *_, hidden in steps[at:end + 1]) and all(words[0] in SHOWS for words, *_ in steps[at + 1:end + 1])
-            if result == 'unclear' and label in SILENT and shown and not NOT_STARTED.search(output):
+            silent = label in SILENT and sure and not inside and steps[end][1] != '&' and all(map(whole, after))
+            if result == 'unclear' and silent and not any(hidden for *_, hidden in steps[at:end + 1]) and not TROUBLE.search(output):
                 result, code = 'passed', 0
         runs.append({'at': at, 'end': end, 'next': steps[end][1] if own else '', 'label': label, 'result': result,
                      'read': code is None and result != 'unclear', 'both': failed and passed,
@@ -310,7 +355,7 @@ def settle(runs: list, output: str) -> None:
     texts = [run for run in runs if run['read']]
     for run in texts:
         same = [other for other in texts if other['pattern'] == run['pattern'] and other['result'] == 'passed']
-        if run['result'] == 'passed' and 1 < len(same) and len(re.findall(run['pattern'].replace('^', LINE), output, re.M)) < len(same):
+        if run['result'] == 'passed' and 1 < len(same) and len(re.findall(lines(run['pattern']), output, re.MULTILINE)) < len(same):
             run['doubt'] = True  # fewer passing summaries than runs
         if run['result'] == 'failed' and run['both'] and any(
                 other['label'] != run['label'] and other['result'] == 'failed' and other['both'] for other in texts):
@@ -318,7 +363,8 @@ def settle(runs: list, output: str) -> None:
     for run in texts:
         if run.get('doubt'):
             run['result'] = 'unclear'
-    for run, after in reversed(list(zip(runs, runs[1:]))):
+    for n in range(len(runs) - 2, -1, -1):
+        run, after = runs[n:n + 2]
         if run['result'] == 'unclear' and run['next'] == '&&' and after['at'] == run['end'] + 1 and after['result'] != 'unclear':
             run['result'] = 'passed'  # `check && next`: the next one ran
 
@@ -335,10 +381,16 @@ def finished(payload: dict) -> tuple | None:
     return f"{response.get('stdout') or ''}\n{response.get('stderr') or ''}", 0
 
 
+def give_up(*_: object) -> None:
+    raise TimeoutError
+
+
 def main() -> int:
     url = os.environ.get(ENDPOINT)
     if not url:
         return 0
+    signal.signal(signal.SIGVTALRM, give_up)
+    signal.setitimer(signal.ITIMER_VIRTUAL, MAX_CPU)
     payload = json.load(sys.stdin)
     command = (payload.get('tool_input') or {}).get('command')
     ended = finished(payload)

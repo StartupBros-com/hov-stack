@@ -1,7 +1,7 @@
 ## Highlights
 
 - Test and lint runs in Claude Code now show up in your trace viewer as passed or failed with nothing to wrap. It is off until you set a trace address.
-- A failed test run that a pipe hid, such as one cut short with tail, now shows as an error on the call that ran it.
+- A failed test run that a pipe hid, such as one cut short with tail, now shows as an error, with the id of the call that ran it.
 
 ## Details
 
