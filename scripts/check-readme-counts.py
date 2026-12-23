@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""Check that the counts the README states are the tree's.
+"""Check that the names the README gives are the tree's.
 
-The README states counts of what this tree holds (permission entries, hooks,
-skills, detail docs, suites) and lists the plugins the hov marketplace serves.
-Each drifts with the next commit, and a stale count on the front page is a false
-claim; the README this replaced said 40 detail docs and 16 pre-tool guards when
-the tree held 35 and 12 (restructure plan U19, #69). Python suite discovery runs
-this through tests/test_readme.py, so CI checks every push.
+The README names paths, hooks and repositories, and lists the plugins the hov
+marketplace serves. A name that is gone from the tree sends a reader nowhere.
+The README states no counts: each one went stale with the next commit that added
+a file, and failed CI on work that had nothing wrong with it. Python suite
+discovery runs this through tests/test_readme.py, so CI checks every push.
 
 Legs, each reported by name:
 
-- counts: every phrase in phrases(), rendered from the tree, appears in the README.
-- unchecked numbers: no number is left in "What's here" or "What's not here" that
-  a phrase did not account for, so a count is either recomputed here or gone.
+- setup plugins: the install steps name lib/default-plugins.txt and offers.json's
+  guided plugins, in order.
 - paths: every backticked repository path in those two sections exists, and so does
   every backticked file name (a dotfile, or a name with an extension) at the top level
   or under the directory its bullet names. The overlay file names OVERLAY_FILES lists
@@ -31,7 +29,7 @@ Legs, each reported by name:
   not run, never as passed.
 
 This reads files. It does not run setup, resolve a URL, or show that an install
-works. Retire it if the README stops stating tree counts.
+works.
 """
 from __future__ import annotations
 
@@ -40,7 +38,6 @@ import glob
 import json
 import re
 import shlex
-import string
 import sys
 from pathlib import Path
 
@@ -56,7 +53,7 @@ RELATED = ("StartupBros-com/hov-router", "StartupBros-com/pro-gate", "StartupBro
 # The public owner and the private one; the docs may name only OWNER/REPO_NAME under either.
 OWNERS = r"(?i)\b(startupbros(?:-com)?)/([A-Za-z0-9._-]+)"
 PACK = "hov-stack"
-COUNTED_SECTIONS = ("What's here", "What's not here")
+NAMED_SECTIONS = ("What's here", "What's not here")
 PLUGINS_SECTION = "The plugins"
 SETUP_GROUP = "Installed by `./setup`"
 GUIDED_GROUP = "Set up through `/hov-setup`"
@@ -83,22 +80,6 @@ OVERLAY_FILES = {
 }
 # A backticked name with no slash that reads as a file: a dotfile or a name with an extension.
 FILE_NAME = re.compile(r"\.[A-Za-z][\w.-]*|[\w.-]+\.(?:sh|md|json|js|mjs|py|txt|toml|ya?ml)")
-# Numbers in the counted sections that are not counts of anything in the tree.
-NOT_COUNTS = {
-    "exits 1": "an exit status",
-}
-NUMBER_WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
-                "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
-                "sixteen", "seventeen", "eighteen", "nineteen", "twenty")
-# "one" reads as a pronoun far more often than as a count, so the scan skips it.
-SCANNED_WORDS = NUMBER_WORDS[2:] + ("thirty", "forty", "fifty", "sixty", "seventy", "eighty",
-                                    "ninety", "hundred", "thousand", "dozen")
-
-
-def words(n: int) -> str:
-    return NUMBER_WORDS[n] if 0 <= n < len(NUMBER_WORDS) else str(n)
-
-
 def ticked(names: list[str], last: str = ", ") -> str:
     """`a`, `b` and `c` (last=" and ") or `a`, `b`, `c` (last=", ")."""
     quoted = [f"`{name}`" for name in names]
@@ -108,7 +89,7 @@ def ticked(names: list[str], last: str = ", ") -> str:
 
 
 def bash_all_scripts(root: Path) -> list[str]:
-    """Read BASH_ALL_SCRIPTS from hooks/bin/hov-hooks.js so counts never drift."""
+    """Read BASH_ALL_SCRIPTS from hooks/bin/hov-hooks.js so the two never drift."""
     src = (root / "hooks" / "bin" / "hov-hooks.js").read_text(encoding="utf-8")
     match = re.search(r"const\s+BASH_ALL_SCRIPTS\s*=\s*\[([^\]]*)\]", src, flags=re.S)
     if not match:
@@ -116,48 +97,31 @@ def bash_all_scripts(root: Path) -> list[str]:
     return re.findall(r"['\"]([^'\"]+)['\"]", match.group(1))
 
 
-def hook_scripts(settings: dict, root: Path) -> dict[str, set[str]]:
-    """Map each hook event to the in-tree scripts settings.json registers for it.
+def pre_tool_scripts(settings: dict, root: Path) -> set[str]:
+    """The in-tree scripts settings.json runs before a tool call.
 
     A command names its script directly (node "$HOME/.claude/hooks/Event/x.js"),
     through run-with-flags.js (whose second argument is the script under hooks/),
     or through bin/hov-hooks.js bash-all (which multiplexes BASH_ALL_SCRIPTS).
-    Commands that run nothing under hooks/, like dcg, are not counted here.
+    Commands that run nothing under hooks/, like dcg, are left out.
     """
-    events: dict[str, set[str]] = {}
-    for event, groups in settings.get("hooks", {}).items():
-        scripts = events.setdefault(event, set())
-        for group in groups:
-            for hook in group.get("hooks", []):
-                words_ = shlex.split(hook.get("command", ""))
-                for i, word in enumerate(words_):
-                    if word.endswith("/hooks/run-with-flags.js"):
-                        if i + 2 < len(words_):
-                            scripts.add(words_[i + 2])
-                        break
-                    if word.endswith("/hooks/bin/hov-hooks.js") and i + 1 < len(words_) and words_[i + 1] == "bash-all":
-                        scripts.update(bash_all_scripts(root))
-                        break
-                    _, found, rel = word.partition("/.claude/hooks/")
-                    if found and rel.endswith(".js"):
-                        scripts.add(rel)
-                        break
-        events[event] = {rel for rel in scripts if (root / "hooks" / rel).is_file()}
-    return events
-
-
-def slash_only(skill_md: Path) -> bool:
-    """True when the SKILL.md frontmatter, not its body, sets disable-model-invocation."""
-    lines = skill_md.read_text(encoding="utf-8").splitlines()
-    if not lines or lines[0].strip() != "---":
-        return False
-    for line in lines[1:]:
-        if line.strip() == "---":
-            return False
-        key, _, value = line.partition(":")
-        if key.strip() == "disable-model-invocation" and value.strip() == "true":
-            return True
-    return False
+    scripts: set[str] = set()
+    for group in settings.get("hooks", {}).get("PreToolUse", ()):
+        for hook in group.get("hooks", []):
+            words = shlex.split(hook.get("command", ""))
+            for i, word in enumerate(words):
+                if word.endswith("/hooks/run-with-flags.js"):
+                    if i + 2 < len(words):
+                        scripts.add(words[i + 2])
+                    break
+                if word.endswith("/hooks/bin/hov-hooks.js") and i + 1 < len(words) and words[i + 1] == "bash-all":
+                    scripts.update(bash_all_scripts(root))
+                    break
+                _, found, rel = word.partition("/.claude/hooks/")
+                if found and rel.endswith(".js"):
+                    scripts.add(rel)
+                    break
+    return {rel for rel in scripts if (root / "hooks" / rel).is_file()}
 
 
 def listed(path: Path) -> list[str]:
@@ -187,72 +151,11 @@ def offer_facts(offers: Path) -> dict:
 
 def tree_facts(root: Path) -> dict:
     settings = json.loads((root / "settings.json").read_text(encoding="utf-8"))
-    hooks = hook_scripts(settings, root)
-    skills = sorted((root / "plugins/hov-stack/skills").glob("*/SKILL.md"))
-    skips = [line.split("\t")[0] for line in listed(root / "tests/claude-tests.skips")]
     return {
-        "allow": len(settings["permissions"]["allow"]),
-        "ask": len(settings["permissions"]["ask"]),
-        "deny": len(settings["permissions"]["deny"]),
-        "hook_events": len(hooks),
-        "hook_scripts": len(set().union(*hooks.values())),
-        "pre_tool": len(hooks.get("PreToolUse", ())),
-        "pre_tool_names": sorted(Path(rel).stem for rel in hooks.get("PreToolUse", ())),
-        "hook_tests": len(list((root / "hooks/tests").glob("*.test.js"))),
-        "harness_docs": len(list((root / "harness").glob("*.md"))),
-        "claude_kb": round((root / "CLAUDE.md").stat().st_size / 1024),
-        "skills": len(skills),
-        "slash_only": sum(slash_only(path) for path in skills),
-        "patches": len([p for p in (root / "skills-patches").iterdir() if p.is_dir()]),
-        "stack_skills": len(list((root / "skills-stack").glob("*/SKILL.md"))),
-        "repo_suites": len(list((root / "tests/repo").glob("*.test.sh"))),
-        "skips": len(skips),
-        "xfail": skips.count("xfail"),
-        "skip": skips.count("skip"),
+        "pre_tool_names": sorted(Path(rel).stem for rel in pre_tool_scripts(settings, root)),
         "default_plugins": listed(root / "lib/default-plugins.txt"),
         **offer_facts(root / OFFERS),
     }
-
-
-def phrases(f: dict) -> list[tuple[str, str, dict]]:
-    """(what is counted, template, values). Each template ends in literal text."""
-    perms = {"allow": f["allow"], "ask": f["ask"], "deny": f["deny"]}
-    return [
-        ("settings.json permission entries", "{allow} allow, {ask} ask and {deny} deny entries", perms),
-        ("settings.json permission entries", "({allow} / {ask} / {deny} entries)", perms),
-        ("PreToolUse hook scripts", "plus {n} hooks that run before a tool call lands", {"n": f["pre_tool"]}),
-        ("hook scripts settings.json registers", "{n} hook scripts that `settings.json` registers",
-         {"n": f["hook_scripts"]}),
-        ("hook events", "across {n} hook events", {"n": f["hook_events"]}),
-        ("PreToolUse hook scripts", "; {n} of them run before a tool call", {"n": f["pre_tool"]}),
-        ("hook test files", "{n} test files in `hooks/tests/`", {"n": f["hook_tests"]}),
-        ("CLAUDE.md size", "loads ({n} KB)", {"n": f["claude_kb"]}),
-        ("detail docs in harness/", "{n} detail docs in `harness/`", {"n": f["harness_docs"]}),
-        ("skills in plugins/hov-stack/skills", "{n} skills, ", {"n": f["skills"]}),
-        ("slash-command-only skills", "{n} of them slash-command only", {"n": f["slash_only"]}),
-        ("patched third-party skills", "patches to {n} third-party skills", {"n": f["patches"]}),
-        ("skills-stack skills", "`skills-stack/`: {n} more slash-command skills", {"n": f["stack_skills"]}),
-        ("tests/repo suites", "the {n} repository suites", {"n": words(f["repo_suites"])}),
-        ("skipped suites", "names the {n} suites that cannot pass", {"n": f["skips"]}),
-        ("xfail suites", ": {n} read the author's", {"n": f["xfail"]}),
-        ("skip suites", ", {n} needs real Docker", {"n": f["skip"]}),
-        ("xfail suites", "still runs the first {n}, ", {"n": f["xfail"]}),
-        ("lib/default-plugins.txt", "installs the default plugins ({names}).",
-         {"names": ticked(f["default_plugins"])}),
-        ("/hov-setup plugins", "{n} plugins need what a script cannot do",
-         {"n": words(len(f["guided_plugins"])).capitalize()}),
-        ("/hov-setup plugins", "They are {names}.", {"names": ticked(f["guided_plugins"], " and ")}),
-    ]
-
-
-def what_readme_says(template: str, readme: str) -> list[str]:
-    """The README's own values where the template's literal text matches."""
-    pattern = ""
-    for literal, field, _, _ in string.Formatter().parse(template):
-        pattern += re.escape(literal)
-        if field is not None:
-            pattern += r"([^\n]+?)" if field == "names" else r"(\S+)"
-    return [" / ".join(m) if isinstance(m, tuple) else m for m in re.findall(pattern, readme)]
 
 
 def without_comments(text: str) -> str:
@@ -278,47 +181,18 @@ def sections(markdown: str, level: str = "##") -> dict[str, str]:
     return out
 
 
-def check_counts(readme: str, facts: dict) -> list[str]:
-    problems = []
-    for what, template, values in phrases(facts):
-        rendered = template.format(**values)
-        if rendered in readme:
-            continue
-        found = what_readme_says(template, readme)
-        says = f"the README says {', '.join(repr(v) for v in found)}" if found else "the README does not state it"
-        problems.append(f"counts: {what}: the tree gives {rendered!r}; {says}")
-    return problems
-
-
-def check_unchecked_numbers(readme: str, facts: dict) -> list[str]:
-    problems = []
-    body = sections(readme)
-    for title in COUNTED_SECTIONS:
-        if title not in body:
-            problems.append(f"unchecked numbers: no {title!r} section")
-            continue
-        text = body[title]
-        for _, template, values in phrases(facts):
-            text = text.replace(template.format(**values), " ")
-        for phrase in NOT_COUNTS:
-            text = text.replace(phrase, " ")
-        # A code span is a name unless it opens with a digit (`30 hooks` is a count).
-        text = re.sub(r"`([^`\n]*)`", lambda span: span[1] if span[1][:1].isdigit() else " ", text)
-        # A digit after a letter (WSL2) is part of a name; one before a hyphen or a
-        # letter (12-15, 3x, 46-file) is still a count.
-        number = r"(?<![A-Za-z_.])\d+(?:[.,]\d+)*"
-        for match in re.finditer(number + r"|\b(?:%s)\b" % "|".join(SCANNED_WORDS), text, flags=re.I):
-            start = max(0, match.start() - 30)
-            context = " ".join(text[start:match.end() + 30].split())
-            problems.append(f"unchecked numbers: {title!r} states {match.group()!r} that no count "
-                            f"recomputes ({context!r}); add it to phrases() or drop it")
-    return problems
+def check_setup_plugins(readme: str, facts: dict) -> list[str]:
+    return [f"setup plugins: the README does not say {phrase!r}, which {source} gives"
+            for phrase, source in (
+                (f"installs the default plugins ({ticked(facts['default_plugins'])}).", "lib/default-plugins.txt"),
+                (f"They are {ticked(facts['guided_plugins'], ' and ')}.", "offers.json"),
+            ) if phrase not in readme]
 
 
 def check_paths(readme: str, root: Path) -> list[str]:
     problems = []
     body = sections(readme)
-    for title in COUNTED_SECTIONS:
+    for title in NAMED_SECTIONS:
         base = None  # the directory the current top-level bullet opens with, if any
         for line in body.get(title, "").splitlines():
             if line.startswith("- "):
@@ -431,7 +305,7 @@ def check(docs: dict[str, str], root: Path, manifest: dict | None) -> tuple[list
     """Return (problems, legs not run). docs maps each file name in DOCS to its text."""
     readme = without_comments(docs["README.md"])
     facts = tree_facts(root)
-    problems = (check_counts(readme, facts) + check_unchecked_numbers(readme, facts)
+    problems = (check_setup_plugins(readme, facts)
                 + check_paths(readme, root) + check_hooks(readme, facts)
                 + check_repositories(docs) + check_plugin_groups(readme, facts)
                 + check_more_offers(readme, facts))
@@ -445,7 +319,7 @@ def check(docs: dict[str, str], root: Path, manifest: dict | None) -> tuple[list
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--root", type=Path, default=REPO_ROOT, help="the tree to count (default: this checkout)")
+    parser.add_argument("--root", type=Path, default=REPO_ROOT, help="the tree to read (default: this checkout)")
     parser.add_argument("--manifest", type=Path,
                         help=f"the marketplace manifest (default: <root>/{MANIFEST}, if present)")
     args = parser.parse_args()
@@ -465,7 +339,7 @@ def main() -> int:
         print(problem, file=sys.stderr)
     if problems:
         return 1
-    print("README counts, paths, hooks, repositories, plugin groups and more offers match the tree")
+    print("README setup plugins, paths, hooks, repositories, plugin groups and more offers match the tree")
     return 0
 
 
