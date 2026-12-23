@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""The README's install line and counts, held to the tree (restructure plan U19, #69).
+"""The README's install line and the names it gives, held to the tree (restructure plan U19, #69).
 
 WHY: the README is the public repository's front page. Its install line is the
-command the clean-machine run executes as written, and its counts (permission
-entries, hooks, skills, suites) and plugin list drift with every commit; the README
-this replaced said 40 detail docs and 16 pre-tool guards when the tree held 35 and
-12. scripts/check-readme-clone.py and scripts/check-readme-counts.py hold the text
+command the clean-machine run executes as written, and the paths, hooks and plugins
+it names can leave the tree. scripts/check-readme-clone.py and scripts/check-readme-counts.py hold the text
 to the tree. This module runs both on the real README and plants a failure for
 each leg, so a check that stops catching its defect fails here.
 
@@ -61,7 +59,7 @@ class RealReadme(unittest.TestCase):
     def test_install_line_is_the_one_the_clean_machine_run_executes(self):
         self.assertIn("install line matches", self.run_check("check-readme-clone"))
 
-    def test_counts_match_and_the_manifest_leg_is_named_when_not_run(self):
+    def test_names_match_and_the_manifest_leg_is_named_when_not_run(self):
         out = self.run_check("check-readme-counts")
         if not MANIFEST.exists():
             self.assertIn("plugin list: not run", out)
@@ -71,16 +69,13 @@ class RealReadme(unittest.TestCase):
             self.skipTest(f"{MANIFEST.relative_to(CLAUDE)} is absent; this tree gains it at the public flip")
         self.assertEqual(problems(served=json.loads(MANIFEST.read_text(encoding="utf-8"))), [])
 
-    def test_a_hook_registered_through_run_with_flags_is_counted(self):
-        # auto-format is registered only through run-with-flags.js; git-guard and the other
-        # 5 Bash-only guards are registered through bin/hov-hooks.js bash-all; dcg runs nothing under hooks/.
+    def test_a_hook_registered_through_bash_all_is_read(self):
+        # The Bash-only guards are registered through bin/hov-hooks.js bash-all; dcg runs nothing under hooks/.
         self.assertIn("git-guard", FACTS["pre_tool_names"])
         self.assertIn("hov-guard", FACTS["pre_tool_names"])
         self.assertIn("runner-guard", FACTS["pre_tool_names"])
         self.assertIn("pgrep-self-match-guard", FACTS["pre_tool_names"])
         self.assertNotIn("dcg", FACTS["pre_tool_names"])
-        self.assertEqual(FACTS["pre_tool"], 10)
-        self.assertEqual(FACTS["hook_scripts"], 17)
 
 
 class PlantedFailures(unittest.TestCase):
@@ -92,13 +87,11 @@ class PlantedFailures(unittest.TestCase):
         self.assertTrue(any(all(part in line for part in parts) for line in found),
                         f"no problem names {parts}: {found}")
 
-    def test_a_count_off_by_one_fails_naming_the_count(self):
-        n = FACTS["harness_docs"]
-        found = problems({"README.md": self.changed(f"{n} detail docs", f"{n + 1} detail docs")})
-        self.assertNamed(found, "counts: detail docs in harness/", repr(str(n + 1)))
-        allow = FACTS["allow"]
-        found = problems({"README.md": self.changed(f"{allow} allow,", f"{allow + 1} allow,")})
-        self.assertNamed(found, "counts: settings.json permission entries")
+    def test_a_plugin_missing_from_the_install_steps_fails(self):
+        for key, named in (("default_plugins", "lib/default-plugins.txt"), ("guided_plugins", "offers.json")):
+            with self.subTest(key=key):
+                facts = {**FACTS, key: [*FACTS[key], "brand-new"]}
+                self.assertNamed(counts.check_setup_plugins(README, facts), "setup plugins", "`brand-new`", named)
 
     def test_an_install_line_cloning_into_dotfiles_fails(self):
         readme = self.changed("~/hov-stack && cd ~/hov-stack", "~/dotfiles && cd ~/dotfiles")
@@ -185,13 +178,6 @@ class PlantedFailures(unittest.TestCase):
     def test_a_hook_that_does_not_run_before_a_tool_call_fails(self):
         readme = self.changed("`loop-guard`", "`skill-mention-resolver`")
         self.assertNamed(problems({"README.md": readme}), "hooks", "skill-mention-resolver")
-
-    def test_a_number_no_count_recomputes_fails(self):
-        for added, named in (("in five places", "'five'"), ("in 12-15 places", "'12'"), ("3x faster", "'3'"),
-                             ("in twenty places", "'twenty'"), ("in `30` places", "'30'")):
-            with self.subTest(added=added):
-                readme = self.changed("each with a note of its upstream", f"each with a note of its upstream {added}")
-                self.assertNamed(problems({"README.md": readme}), "unchecked numbers", named)
 
 
 OFFERS_JSON = {
