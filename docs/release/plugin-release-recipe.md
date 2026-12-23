@@ -377,6 +377,8 @@ three are done, `auto-release.yml` fails at the token mint with a 404.
 A new plugin is a directory: `plugins/<name>/VERSION`,
 `plugins/<name>/.claude-plugin/plugin.json` with the same name and version,
 `plugins/<name>/skills/<name>/SKILL.md`, and `plugins/<name>/docs/release-notes/`.
+A plugin that ships hooks and no skill is named in `is_hook_plugin()`
+(`release/scripts/plugin-tag.sh`).
 The commit that adds the VERSION file creates no tag; the first bump after it
 does. The reconciler repins only cards that exist, so write the first card by
 hand as a `git-subdir` entry (`source.url` the shared repository's clone URL

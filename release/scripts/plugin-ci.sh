@@ -25,6 +25,9 @@ else failed=1; fi
 if is_skill_pack "$name"; then
   if compgen -G "$dir/skills/*/SKILL.md" >/dev/null; then ok "$name ships at least one skill"; else problem "missing $dir/skills/<skill>/SKILL.md"; fi
 elif [ -f "$dir/skills/$name/SKILL.md" ]; then ok "$name SKILL.md exists"
+elif is_hook_plugin "$name"; then
+  if [ -f "$dir/hooks/hooks.json" ] && registers_hook <"$dir/hooks/hooks.json"; then ok "$name registers a hook"
+  else problem "$dir/hooks/hooks.json registers no hook"; fi
 else problem "missing $dir/skills/$name/SKILL.md"; fi
 
 base="${BASE_SHA:-}"

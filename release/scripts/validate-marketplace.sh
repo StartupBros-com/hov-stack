@@ -105,7 +105,7 @@ expected_source_url() {
 # list is the only place a name is admitted.
 approved_subdir_plugin_name() {
   case "$1" in
-    hov-stack | hov) return 0 ;;
+    hov-stack | hov | git-guard) return 0 ;;
     *) expected_source_url "$1" >/dev/null ;;
   esac
 }
@@ -442,6 +442,8 @@ validate_remote_subdir_plugin() {
   [[ "$manifest_version" == "$metadata_version" ]] || fail "plugin $name marketplace and pinned manifest versions differ"
   if is_skill_pack "$name"; then
     pin_has_pack_skill "$repo" "$sha" "$path" || fail "plugin $name pin has no skill at $path/skills/<skill>/SKILL.md"
+  elif is_hook_plugin "$name"; then
+    git -C "$repo" show "$sha:$path/hooks/hooks.json" 2>/dev/null | registers_hook || fail "plugin $name pin registers no hook in $path/hooks/hooks.json"
   else
     git -C "$repo" cat-file -e "$sha:$path/skills/$name/SKILL.md" 2>/dev/null || fail "plugin $name pin is missing $path/skills/$name/SKILL.md"
   fi
