@@ -165,6 +165,9 @@ class CleaningAndRedactionTests(unittest.TestCase):
         redacted = MH.redact_secrets(sample)
         for secret in (api_key, gh_tok, slack_tok, aws_key, jwt, "s3cr3tp4ss", "supersecretvalue999", "MIIEpAIBAAKCAQEA"):
             self.assertNotIn(secret, redacted)
+        for sep in ("\\n", "\\u000a", "%0A", "\x1b[32m", "\\u001b[1;31m"):
+            for secret in (api_key, gh_tok, slack_tok, aws_key, jwt):
+                self.assertNotIn(secret, MH.redact_secrets(f"line{sep}{secret}"), sep)
         self.assertIn("[REDACTED_API_KEY]", redacted)
         self.assertIn("[REDACTED_GH_TOKEN]", redacted)
         self.assertIn("[REDACTED_SLACK_TOKEN]", redacted)

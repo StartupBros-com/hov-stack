@@ -959,6 +959,19 @@ class TestRedaction(PapercutBase):
                      '{\\"%s\\": \\"Basic %s\\"}', "%s: Bot %s", "%s: Key %s"):
             self.assertNotIn(fake, PC.redact(text % (name, fake)), text)
 
+    def test_show_redacts_a_record_stored_before_a_rule_existed(self):
+        token = "gh" + "p_" + "0FAKE" * 6
+        self.write("-p", [self.rec(sig="s", days_ago=1, cmd="echo x%0A" + token, err=f"{i} failed\\n" + token)
+                          for i in range(5)]
+                   + [self.rec(sig="t", days_ago=1, target="/x?k=%0A" + token, err="e")])
+        for sig in ("s", "t"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                PC.cmd_show(argparse.Namespace(sig=sig, days=7, limit=10))
+            out = buf.getvalue()
+            self.assertIn("<redacted>", out)
+            self.assertNotIn(token, out)
+
     def test_redacting_a_long_word_character_body_stays_linear(self):
         r"""dotfiles#1069: unbounded greedy prefixes made this quadratic.
 

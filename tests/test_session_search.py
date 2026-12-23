@@ -4535,6 +4535,7 @@ class RedactionTests(unittest.TestCase):
             "how do we rotate the heron signing key",
             "max_tokens: 1000 and tokens = []",
             "the asian market",
+            "C:\\repo\\disk-usage-report task-management-dashboard highs_and_lows_total",
             "skip the sk-learn step",
             "pwd",
             "see https://example.test/a:b@c",
@@ -4547,8 +4548,12 @@ class RedactionTests(unittest.TestCase):
                    ("gh" + "p_" + fake, "sk" + "-" + fake, "AI" + "za" + fake,
                     "ey" + "J" + "header." + fake + "." + fake)]
         quoted = ['{"Author' + 'ization": "Basic ' + fake + '"}']
+        escaped += ["line" + sep + token for sep in ("\\u000a", "%0A", "\x1b[32m", "\\u001b[1;31m")
+                    for token in ("gh" + "p_" + fake, "AS" + "IA" + "0FAKE" * 3 + "0", "sk" + "-" + "0FAKE")]
+        escaped += ["Author" + "ization: Bearer " + "a" * 20 + "\\nX-Api-Key: " + fake,
+                    "password: a\\napi_key: " + fake]
         for text in escaped + quoted:
-            self.assertNotIn(fake, S.redact(text))
+            self.assertNotIn("0FAKE", S.redact(text))
         for text in [t for t, _v in credential_texts()] + escaped + quoted + benign:
             with self.subTest(text=text[:60]):
                 self.assertEqual(S.redact(text), S.apply_redactions(text))

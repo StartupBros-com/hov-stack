@@ -239,17 +239,23 @@ STATUS_PROXY_MARKERS = (
 )
 
 # Defense-in-depth secret redaction before any text reaches model context.
+# Where a token can start: a word boundary, or straight after an encoded separator (a
+# literal \n, \u000a, %0A, a colour code), whose last character hides the boundary.
+_START = (
+    r"(?:\b|(?<=\\[bfnrtv0])|(?<=\\u[0-9a-fA-F]{4})|(?<=\\x[0-9a-fA-F]{2})|(?<=%[0-7][0-9a-fA-F])"
+    r"|(?<=\[[0-9;]m)|(?<=[0-9;][0-9]m))"
+)
 SECRET_PATTERNS = (
     (
         re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.DOTALL),
         "[REDACTED_PRIVATE_KEY]",
     ),
-    (re.compile(r"\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,})\b"), "[REDACTED_API_KEY]"),
-    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_GH_TOKEN]"),
-    (re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,})\b"), "[REDACTED_SLACK_TOKEN]"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"), "[REDACTED_GOOGLE_KEY]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
+    (re.compile(_START + r"(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,})\b"), "[REDACTED_API_KEY]"),
+    (re.compile(_START + r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_GH_TOKEN]"),
+    (re.compile(_START + r"(?:xox[baprs]-[A-Za-z0-9-]{10,})\b"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(_START + r"AKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(_START + r"AIza[0-9A-Za-z_-]{30,}\b"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(_START + r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
     (re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}"), r"\1[REDACTED_TOKEN]"),
     (re.compile(r"(?i)([a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
     (

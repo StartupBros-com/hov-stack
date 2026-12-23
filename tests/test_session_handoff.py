@@ -527,6 +527,14 @@ class SessionHandoffTests(unittest.TestCase):
         self.assertIn("ANCHOR_ORIGINAL_GOAL_TOKEN", data["markdown"])
         self.assertIn("FINAL_PENDING_STEP_TOKEN", data["markdown"])
 
+    def test_the_fallback_rules_catch_a_token_after_an_encoded_separator(self):
+        token = "gh" + "p_" + "0FAKE" * 6
+        for sep in ("\\n", "\\u000a", "%0A", "\x1b[32m", "\\u001b[1;31m"):
+            text = f"line{sep}{token}"
+            for pattern, replacement in H._FALLBACK_REDACTIONS:
+                text = pattern.sub(replacement, text)
+            self.assertNotIn(token, text, sep)
+
     def test_redacts_secrets_by_default_and_allows_raw(self):
         sid = "88888888-8888-4888-8888-888888888888"
         fake_gh = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"

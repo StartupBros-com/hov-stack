@@ -108,18 +108,29 @@ const BENIGN_GIT_QUERY = /\bgit\s+(?:diff|status)\b[^\n|;]*--(?:quiet|exit-code)
 const KEY_BLOCK = new RegExp(
   '(-----BEGIN [A-Z ]*PRIV' + 'ATE KEY-----)[\\s\\S]*?(-----END [A-Z ]*PRIV' + 'ATE KEY-----)', 'g');
 
-// The `(?:\b|(?<=\\[nrt]))` start: straight after a JSON-escaped newline or tab the
-// escape's letter leaves no word boundary in front of the credential.
+// Where a credential can start: a word boundary, or straight after an encoded
+// separator (a literal \n, \u000a, %0A, a colour code), which ends in a word character
+// and so hides the boundary. Each rule captures it, so the text keeps it.
+const EDGE = String.raw`(?:\b|\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]`
+  + String.raw`|(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))\[[0-9;]*[A-Za-z])`;
+const rule = (keep, secret, flags) => new RegExp(`(${EDGE}(?:${keep.source}))${secret.source}`, flags);
+
+// An escaped line break inside a value. A literal \n can be part of a password or the end of
+// the line, so a value runs on through it, and takes the value of a name that follows too:
+// taking only the name would leave that line's secret with nothing to match.
+const NEXT = String.raw`(?:\\+(?:[nr]|u000[ad]|x0[ad])|%0[ad]){1,4}[\w-]{1,64}(?:\\*["'])?\s*[:=]\s*`
+  + String.raw`(?:\\*["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?`;
 const REDACTIONS = [
   { re: KEY_BLOCK, rep: '$1<redacted>$2' },
-  { re: /(?:\b|(?<=\\[nrt]))(bearer\s+)[\w./+=-]{12,}/gi, rep: '$1<redacted>' },
-  { re: /(?:\b|(?<=\\[nrt]))(authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?)\S+/gi, rep: '$1<redacted>' },
-  { re: /(?:\b|(?<=\\[nrt]))(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}/g, rep: '$1<redacted>' },
+  { re: rule(/bearer\s+/, /[\w./+=-]{12,}/, 'gi'), rep: '$1<redacted>' },
+  { re: rule(/authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?/,
+    { source: String.raw`(?:${NEXT}|[^\s\\]|\\+)+` }, 'gi'), rep: '$1<redacted>' },
+  { re: rule(/sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-/, /[\w-]{8,}/, 'g'), rep: '$1<redacted>' },
   // Stripe uses an UNDERSCORE (sk_live_/sk_test_), so the hyphenated `sk-` rule
   // above never matched it. Measured gap: a live Stripe key passed through clean.
-  { re: /(?:\b|(?<=\\[nrt]))((?:sk|pk|rk)_(?:live|test)_)[\w]{8,}/g, rep: '$1<redacted>' },
-  { re: /(?:\b|(?<=\\[nrt]))(AIza)[\w-]{20,}/g, rep: '$1<redacted>' },                       // Google API key
-  { re: /(?:\b|(?<=\\[nrt]))(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b/g, rep: '$1.<redacted>' }, // bare JWT, no Bearer label
+  { re: rule(/(?:sk|pk|rk)_(?:live|test)_/, /\w{8,}/, 'g'), rep: '$1<redacted>' },
+  { re: rule(/AIza/, /[\w-]{20,}/, 'g'), rep: '$1<redacted>' }, // Google API key
+  { re: rule(/eyJ[\w-]{6,}/, /\.[\w-]{6,}\.[\w-]{6,}\b/, 'g'), rep: '$1.<redacted>' }, // bare JWT, no Bearer label
   // {1,64} rather than +: the leading run is a URI scheme, which is short, and
   // unbounded it is quadratic on long non-matching input (see MAX_INPUT_CHARS).
   { re: /([\w+.-]{1,64}):\/\/([^\s:@/]+):([^\s@/]+)@/g, rep: '$1://$2:<redacted>@' },
@@ -133,7 +144,8 @@ const REDACTIONS = [
   // (dotfiles#1069). Bounding cannot lose a match: every start position is
   // still attempted, so a longer name matches later in itself and only the
   // captured group is shorter. Truncation stays as the second line of defence.
-  { re: /([\w-]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key))(["']?\s*[:=]\s*["']?)[^\s"',;&)]{4,}/gi,
+  { re: new RegExp(String.raw`([\w-]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key))`
+      + String.raw`((?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)(?:(?:${NEXT}|[^\s"'\\,;&)]|\\+[^\s"'\\,;&)]){4,}|[^\s"',;&)]{4,})`, 'gi'),
     rep: '$1$2<redacted>' },
 ];
 

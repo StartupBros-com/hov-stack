@@ -228,11 +228,13 @@ class MemoryAuditTests(unittest.TestCase):
             (live / "MEMORY.md").write_text("[N](note.md)\napi_key=indexleakhighsignalvalue1234567890\n", encoding="utf-8", newline="\n")
             (live / "note.md").write_text(note(), encoding="utf-8", newline="\n")
             (live / "attachment.txt").write_text("ghp_" + "a" * 20 + "\n", encoding="utf-8", newline="\n")
+            (live / "pasted.json").write_text('{"log": "one\\nghp_' + "a" * 20 + '"}\n', encoding="utf-8", newline="\n")
             result = self.run_audit(fixture)
             findings = json.loads(result.stdout)["findings"]
             flagged = {f["path"] for f in findings if f["kind"] == "sensitive_content_indicator"}
             self.assertIn("MEMORY.md", flagged)
             self.assertIn("attachment.txt", flagged)
+            self.assertIn("pasted.json", flagged)
             self.assertNotIn("indexleakhighsignalvalue", result.stdout)
             sensitive_exit = self.run_audit(fixture, "--sensitive-exit")
             self.assertEqual(sensitive_exit.returncode, 1)

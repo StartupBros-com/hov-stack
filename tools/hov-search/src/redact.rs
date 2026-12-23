@@ -8,20 +8,51 @@ use std::sync::OnceLock;
 use regex::bytes::RegexSet as ByteRegexSet;
 use regex::{Captures, Regex};
 
+/// papercut's `_EDGE`: where a token may begin. `\b` alone misses one that follows an
+/// encoded separator, such as the literal `\n` of JSON text, whose `n` is a word character.
+macro_rules! edge {
+    () => {
+        concat!(
+            r"(?-u:\b|\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]",
+            r"|(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))\[[0-9;]*[A-Za-z])"
+        )
+    };
+}
+
+/// papercut's `_NEXT`: an escaped line break inside a value, and the name on the next line.
+macro_rules! next {
+    () => {
+        concat!(
+            r"(?-u:(?:\\+(?:[nr]|u000[ad]|x0[ad])|%0[ad]){1,4}[\w-]{1,64}(?:\\*[\x22'])?\s*[:=]\s*",
+            r"(?:\\*[\x22'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?)"
+        )
+    };
+}
+
 const KB_TAIL: &str = concat!("PRIV", "ATE KEY-----");
 const PREFIXES: &str =
     r"sk-|gh[pousr]_|github_pat_|xox[abprs]-|AKIA|ASIA|glpat-|[spr]k_(?:live|test)_|AIza";
 const NAME_PAT: &str =
     r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)";
 
-const BEARER_PAT: &str = r"(?i-u)\b(bearer\s+)[\w./+=-]{12,}";
-const AUTH_PAT: &str = r"(?i)(?-u:\b)(authorization(?-u:\s)*[:=](?-u:\s)*)\S+";
-const TOK_PAT: &str =
-    r"(?-u)\b(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}";
-const STRIPE_PAT: &str = r"(?-u)\b((?:sk|pk|rk)_(?:live|test)_)\w{8,}";
-const GOOGLE_PAT: &str = r"(?-u)\b(AIza)[\w-]{20,}";
-const AWS_PAT: &str = r"(?-u)\b(ASIA)[0-9A-Z]{16}\b";
-const JWT_PAT: &str = r"(?-u)\b(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b";
+const BEARER_PAT: &str = concat!(r"(?i-u)(", edge!(), r"bearer\s+)[\w./+=-]{12,}");
+const AUTH_PAT: &str = concat!(
+    r"(?i)(",
+    edge!(),
+    r"authorization(?:\\?[\x22'])?(?-u:\s)*[:=](?-u:\s)*(?:\\?[\x22'])?",
+    r"(?:(?:basic|bearer|token|apikey|bot|key)(?-u:\s)+)?)(?:",
+    next!(),
+    r"|[^\s\\]|\\+)+"
+);
+const TOK_PAT: &str = concat!(
+    r"(?-u)(",
+    edge!(),
+    r"(?:sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-))[\w-]{8,}"
+);
+const STRIPE_PAT: &str = concat!(r"(?-u)(", edge!(), r"(?:sk|pk|rk)_(?:live|test)_)\w{8,}");
+const GOOGLE_PAT: &str = concat!(r"(?-u)(", edge!(), r"AIza)[\w-]{20,}");
+const AWS_PAT: &str = concat!(r"(?-u)(", edge!(), r"ASIA)[0-9A-Z]{16}\b");
+const JWT_PAT: &str = concat!(r"(?-u)(", edge!(), r"eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b");
 const URL_PAT: &str = r"((?-u:[\w+.-]))://([^\s:@/]+):([^\s@/]+)@";
 const URL_TAIL_PAT: &str = r"(://[^\s:@/]+:)([^\s@/]+)\z";
 const WEBHOOK_PAT: &str = r"(?-u)(discord(?:app)?\.com/api/webhooks/\d+/)[\w-]{20,}";
@@ -30,13 +61,16 @@ fn kb_full_pat() -> String {
     format!(r"(?s)(-----BEGIN [A-Z ]*{KB_TAIL}).*?(-----END [A-Z ]*{KB_TAIL})")
 }
 fn kb_open_pat() -> String {
-    format!(r"(?s)(-----BEGIN [A-Z ]*{KB_TAIL})([\s\S]+)\z")
+    format!(r"-----BEGIN [A-Z ]*{KB_TAIL}")
 }
 fn pref_tail_pat() -> String {
-    format!(r"(?-u)\b({PREFIXES})[\w-]{{1,7}}\z")
+    format!(r"(?-u)({edge}(?:{PREFIXES}))[\w-]{{1,7}}\z", edge = edge!())
 }
 fn named_pat() -> String {
-    format!(r"(?i)({NAME_PAT})([\x22']?(?-u:\s)*[:=](?-u:\s)*[\x22']?)[^\s\x22',;&)]{{4,}}")
+    format!(
+        r"(?i)({NAME_PAT})((?:\\*[\x22'])?(?-u:\s)*[:=](?-u:\s)*(?:\\*[\x22'])?)(?:(?:{next}|[^\s\x22'\\,;&)]|\\+[^\s\x22'\\,;&)]){{4,}}|[^\s\x22',;&)]{{4,}})",
+        next = next!()
+    )
 }
 fn named_esc_pat() -> String {
     format!(
@@ -47,8 +81,9 @@ fn named_esc_pat() -> String {
 fn trigger_re() -> &'static regex::bytes::Regex {
     static TRIGGER: OnceLock<regex::bytes::Regex> = OnceLock::new();
     TRIGGER.get_or_init(|| {
+        // No edge before the prefixes: the rules decide where a token may begin.
         let trigger_pat = format!(
-            r"(?-u){KB_TAIL}|://[^\s:@/]+:[^\s@/]+(?:@|\z)|webhooks/[0-9]|\b(?:{PREFIXES}|eyJ)|(?i:bearer\s|authorization\s*[:=]|{NAME_PAT}\\?[\x22']?\s*[:=])"
+            r"(?-u){KB_TAIL}|://[^\s:@/]+:[^\s@/]+(?:@|\z)|webhooks/[0-9]|{PREFIXES}|eyJ|(?i:bearer\s|authorization(?:\\?[\x22'])?\s*[:=]|{NAME_PAT}(?:\\*[\x22'])?\s*[:=])"
         );
         regex::bytes::Regex::new(&trigger_pat).expect("valid trigger regex")
     })
@@ -60,14 +95,20 @@ fn rule_set() -> &'static ByteRegexSet {
         let kb_full = format!(r"(?s-u)-----BEGIN [A-Z ]*{KB_TAIL}.*?-----END [A-Z ]*{KB_TAIL}");
         let kb_open = format!(r"(?s-u)-----BEGIN [A-Z ]*{KB_TAIL}[\s\S]+\z");
         let pref_tail = pref_tail_pat();
-        let named = format!(r"(?i-u){NAME_PAT}[\x22']?\s*[:=]\s*[\x22']?[^\s\x22',;&)]{{4,}}");
+        let named = format!(
+            r"(?i-u){NAME_PAT}(?:\\*[\x22'])?\s*[:=]\s*(?:\\*[\x22'])?[^\s\x22',;&)]{{4,}}"
+        );
         let named_esc = format!(
             r"(?i-u){NAME_PAT}(?:\\[\x22']\s*[:=]\s*(?:\\[\x22'])?|\s*[:=]\s*\\[\x22'])[^\s\x22'\\,;&)]{{4,}}"
         );
         ByteRegexSet::new([
             kb_full.as_str(),
             BEARER_PAT,
-            r"(?i-u)\bauthorization\s*[:=]\s*\S+",
+            concat!(
+                r"(?i-u)",
+                edge!(),
+                r"authorization(?:\\?[\x22'])?\s*[:=]\s*\S+"
+            ),
             TOK_PAT,
             STRIPE_PAT,
             GOOGLE_PAT,
@@ -197,18 +238,14 @@ fn apply_redactions_cow(text: &str) -> Cow<'_, str> {
     }
     // EXTRA_REDACTIONS (preview truncations, AWS STS, Discord webhooks, JSON-escaped secrets)
     if hits.matched(9) {
-        s = Cow::Owned(
-            re_kb_open()
-                .replace_all(&s, |caps: &Captures| {
-                    let rest = &caps[2];
-                    if rest.starts_with("<redacted>") {
-                        caps[0].to_string()
-                    } else {
-                        format!("{}<redacted>", &caps[1])
-                    }
-                })
-                .into_owned(),
-        );
+        // The first block left open: a complete one before it already reads `<redacted>`.
+        let open = re_kb_open()
+            .find_iter(&s)
+            .map(|m| m.end())
+            .find(|&end| end < s.len() && !s[end..].starts_with("<redacted>"));
+        if let Some(end) = open {
+            s = Cow::Owned(format!("{}<redacted>", &s[..end]));
+        }
     }
     if hits.matched(10) {
         s = Cow::Owned(re_pref_tail().replace_all(&s, "${1}<redacted>").into_owned());
@@ -306,6 +343,52 @@ mod tests {
             redact(&format!("sts {fake_sts}")),
             "sts ASIA<redacted>"
         );
+        // A token after an encoded separator, whose last character is a word character.
+        for sep in ["\\n", "\\u000a", "\\x0a", "%0A", "\x1b[31m", "\\u001b[1;31m"] {
+            for (secret, shown) in [
+                (fake_sk.as_str(), "sk-<redacted>"),
+                (fake_stripe.as_str(), "sk_live_<redacted>"),
+                (fake_sts.as_str(), "ASIA<redacted>"),
+                (&fake_sk[..6], "sk-<redacted>"),
+            ] {
+                assert_eq!(
+                    redact(&format!("line one{sep}{secret}")),
+                    format!("line one{sep}{shown}")
+                );
+            }
+        }
+        // A value runs on through an escaped newline, and takes the next name's value with it.
+        for (text, shown) in [
+            (
+                format!(r"Authorization: Bearer {fake_pass}\r\nx-api-key: {fake_pass}"),
+                "Authorization: Bearer <redacted>",
+            ),
+            (
+                format!(r#"{{\"Authorization\": \"Basic {fake_pass}\"}}"#),
+                r#"{\"Authorization\": \"Basic <redacted>"#,
+            ),
+            (
+                format!(r"password: a\napi_key: {fake_pass} left"),
+                "password: <redacted> left",
+            ),
+            (
+                format!(r"password=a\n{fake_pass} left"),
+                "password=<redacted> left",
+            ),
+        ] {
+            assert_eq!(redact(&text), shown);
+        }
+        // A cut-off key block after a complete one.
+        let (open, close) = (
+            ["-----BEGIN PRIV", "ATE KEY-----"].join(""),
+            ["-----END PRIV", "ATE KEY-----"].join(""),
+        );
+        assert_eq!(
+            redact(&format!("{open}aa{close} {open}{fake_pass}")),
+            format!("{open}<redacted>{close} {open}<redacted>")
+        );
+        let words = r"C:\repo\disk-usage-report task-management-dashboard highs_and_lows_total";
+        assert_eq!(redact(words), words);
         // Trigger false positive (< 4-char value after `token =`) stays borrowed with 0 allocations.
         assert!(matches!(redact("token = abc"), Cow::Borrowed("token = abc")));
     }

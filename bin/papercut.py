@@ -151,20 +151,35 @@ def die(msg: str) -> None:
 _KEY_BLOCK = (r"(-----BEGIN [A-Z ]*PRIV" + r"ATE KEY-----)[\s\S]*?"
               r"(-----END [A-Z ]*PRIV" + r"ATE KEY-----)")
 
-# Where a credential can start: a word boundary, or straight after the two
-# characters of a JSON-escaped newline or tab, whose letter would hide one.
-_START = r"(?:\b|(?<=\\[nrt]))"
+# Where a credential can start: a word boundary, or straight after an encoded
+# separator (a literal \n, \u000a, %0A, a colour code), which ends in a word character
+# and so hides the boundary. Each rule captures it, so the text keeps it.
+_EDGE = (r"(?:\b|\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]"
+         r"|(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))\[[0-9;]*[A-Za-z])")
+
+
+def _rule(keep: str, secret: str, flags: int = 0) -> re.Pattern[str]:
+    return re.compile(rf"({_EDGE}(?:{keep})){secret}", flags)
+
+
+# An escaped line break inside a value. A literal \n can be part of a password or the end of
+# the line, so a value runs on through it, and takes the value of a name that follows too:
+# taking only the name would leave that line's secret with nothing to match.
+_NEXT = (r"""(?:\\+(?:[nr]|u000[ad]|x0[ad])|%0[ad]){1,4}[\w-]{1,64}(?:\\*["'])?\s*[:=]\s*"""
+         r"""(?:\\*["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?""")
+
 REDACTIONS = [
     (re.compile(_KEY_BLOCK), r"\1<redacted>\2"),
-    (re.compile(_START + r"(bearer\s+)[\w./+=-]{12,}", re.I), r"\1<redacted>"),
-    (re.compile(_START + r"""(authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?)\S+""", re.I), r"\1<redacted>"),
-    (re.compile(_START + r"(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}"),
+    (_rule(r"bearer\s+", r"[\w./+=-]{12,}", re.I), r"\1<redacted>"),
+    (_rule(r"""authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?""",
+           rf"(?:{_NEXT}|[^\s\\]|\\+)+", re.I), r"\1<redacted>"),
+    (_rule(r"sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-", r"[\w-]{8,}"),
      r"\1<redacted>"),
     # Stripe uses an UNDERSCORE (sk_live_/sk_test_), so the hyphenated `sk-` rule
     # above never matched it. Measured gap: a live Stripe key passed through clean.
-    (re.compile(_START + r"((?:sk|pk|rk)_(?:live|test)_)\w{8,}"), r"\1<redacted>"),
-    (re.compile(_START + r"(AIza)[\w-]{20,}"), r"\1<redacted>"),                        # Google API key
-    (re.compile(_START + r"(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b"), r"\1.<redacted>"),  # bare JWT
+    (_rule(r"(?:sk|pk|rk)_(?:live|test)_", r"\w{8,}"), r"\1<redacted>"),
+    (_rule(r"AIza", r"[\w-]{20,}"), r"\1<redacted>"),                        # Google API key
+    (_rule(r"eyJ[\w-]{6,}", r"\.[\w-]{6,}\.[\w-]{6,}\b"), r"\1.<redacted>"),  # bare JWT
     # Single scheme character before :// — earlier prefixes stay untouched in
     # the surrounding text, avoiding backtracking across long word runs while
     # matching the exact same userinfo URLs byte-for-byte.
@@ -174,7 +189,8 @@ REDACTIONS = [
     # text rather than captured and echoed back, which avoids O(64*N) backtracking
     # on long blocks while staying byte-identical across all inputs.
     (re.compile(r"((?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key"
-                r"|private[_-]?key))([\"']?\s*[:=]\s*[\"']?)[^\s\"',;&)]{4,}", re.I),
+                r"|private[_-]?key))((?:\\*[\"'])?\s*[:=]\s*(?:\\*[\"'])?)"
+                rf"(?:(?:{_NEXT}|[^\s\"'\\,;&)]|\\+[^\s\"'\\,;&)]){{4,}}|[^\s\"',;&)]{{4,}})", re.I),
      r"\1\2<redacted>"),
 ]
 
@@ -2157,22 +2173,24 @@ def cmd_show(args: argparse.Namespace) -> None:
     # gets fixed.
     if len(hits) > 3:
         rules = collections.Counter(
-            signal_line(r.get("err") or r.get("msg") or "")[:70] for r in hits
+            redact(signal_line(r.get("err") or r.get("msg") or ""))[:70] for r in hits
         )
         if len(rules) > 1:
             print("  by rule:")
             for text, n in rules.most_common(8):
                 print(f"    {n:>4}x  {text}")
             print()
+    # Redacted again on the way out, as rollup does: a record written before a rule
+    # existed still holds what that rule scrubs.
     for r in hits[: args.limit]:
-        body = signal_line(r.get("err") or r.get("msg") or "")[:200]
+        body = redact(signal_line(r.get("err") or r.get("msg") or ""))[:200]
         print(f"  {r['ts'][:19]}  {r.get('_project','?')}  [{r.get('source','auto')}]")
         if r.get("cmd"):
-            print(f"      $ {r['cmd'][:160]}")
+            print(f"      $ {redact(r['cmd'])[:160]}")
         elif r.get("target"):
             # Non-Bash tools record a target rather than a command; without this
             # branch a Read failure printed its error with no hint which file.
-            print(f"      -> {r['target'][:160]}")
+            print(f"      -> {redact(r['target'])[:160]}")
         print(f"      {body}")
     if quarantine_note:
         print(f"\n{quarantine_note}")

@@ -559,6 +559,15 @@ def resolve_base(cwd, base, head="HEAD"):
     return best[1] if best else found
 
 
+# Options for every patch parse_diff reads, so these settings in the reader's git config change nothing here.
+# diff_path knows a file only by its b/ prefix, which diff.noprefix, diff.mnemonicPrefix and diff.dstPrefix
+# change; diff.relative drops the files outside a subdirectory the check is run from; diff.renames=false reads a
+# moved file as all new; diff.submodule=diff adds the submodule's own files. diff.algorithm still applies, since
+# git/config.shared sets it, and can change which lines count as added.
+PATCH = ("--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/",
+         "--no-relative", "--find-renames", "--submodule=short", "--inter-hunk-context=0")
+
+
 def diff_git(cwd, *args):
     """git for a diff read: a byte that is not valid text is replaced, so a branch that adds a file in another
     encoding is still checked rather than let through unchecked by the decode error."""
@@ -566,7 +575,7 @@ def diff_git(cwd, *args):
 
 
 def branch_units(cwd, base, head="HEAD"):
-    p = diff_git(cwd, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", f"{base}...{head}")
+    p = diff_git(cwd, "diff", *PATCH, f"{base}...{head}")
     if p.returncode != 0:
         raise RuntimeError(f"git diff {base}...{head} failed: {p.stderr.strip()[:300]}")
     return units_from_diff(p.stdout)
@@ -752,7 +761,7 @@ def push_diff(top, mb, before):
         args = (mb,)
     else:
         args = ("--cached", mb)
-    p = diff_git(top, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=3", *args)
+    p = diff_git(top, "diff", *PATCH, *args)
     if p.returncode != 0:
         return None
     parts = [p.stdout]
@@ -762,7 +771,7 @@ def push_diff(top, mb, before):
             path = os.path.join(top, name)
             if not os.path.isfile(path) or os.path.getsize(path) > 1_000_000:
                 continue
-            q = diff_git(top, "diff", "--no-color", "--no-index", "--unified=3", "--", "/dev/null", name)
+            q = diff_git(top, "diff", *PATCH, "--no-index", "--", "/dev/null", name)
             if q.returncode in (0, 1):
                 parts.append(q.stdout)
     return "".join(parts)

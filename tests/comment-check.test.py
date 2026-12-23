@@ -281,7 +281,7 @@ class Extract(Base):
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertIn(f"{len(supported)} of the {len(supported)}", p.stdout)
         # Git's unquoted header uses a tab terminator; it is not part of a space-containing path.
-        diff = git(self.repo, "diff", "main...HEAD").stdout
+        diff = git(self.repo, "diff", *cc.PATCH, "main...HEAD").stdout
         self.assertIn("+++ b/space name.py\t\n", diff)
         with self.subTest(route="headers"):
             self.assertEqual({u["file"] for u in cc.units_from_diff(diff)}, supported)
@@ -292,6 +292,39 @@ class Extract(Base):
         records = list((self.state / "stops").glob("*.json"))
         self.assertEqual({f["file"] for f in json.loads(records[0].read_text())["flagged"]},
                          supported | {"untracked café name.py"})
+
+    def test_the_readers_git_config_does_not_change_what_is_found(self):
+        # With diff.noprefix set, every path was unreadable and the check said the branch added no comments.
+        lib = self.tmp / "lib"
+        lib.mkdir()
+        git(lib, "init", "-q", "-b", "main")
+        (lib / "l.py").write_text("# in the submodule\n")
+        git(lib, "add", "-A")
+        git(lib, "commit", "-q", "-m", "lib")
+        git(self.repo, "checkout", "-q", "-b", "config", "main")
+        (self.repo / "old.py").write_text("".join(f"# note {i}\nv{i} = {i}\n" for i in range(9)))
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "on main")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        (self.repo / "sub").mkdir()
+        git(self.repo, "mv", "old.py", "sub/moved.py")
+        (self.repo / "sub" / "in.py").write_text("# inside\nx = 1\n")
+        (self.repo / "out.ts").write_text("// outside\nlet a = 1;\n")
+        git(self.repo, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(lib), "vend")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "config fixtures")
+        for setting in ("pull.rebase=true", "diff.noprefix=true", "diff.mnemonicPrefix=true",
+                        "diff.dstPrefix=new/", "diff.relative=true", "diff.renames=false", "diff.submodule=diff",
+                        "diff.external=true", "diff.colorMoved=zebra", "color.ui=always"):
+            name, value = setting.split("=")
+            git(self.repo, "config", name, value)
+            for folder in (".", "sub"):
+                with self.subTest(setting=setting, folder=folder):
+                    p = self.cli("--extract-only", "-C", folder)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual({(u["file"], u["line"]) for u in json.loads(p.stdout)["units_list"]},
+                                     {("out.ts", 1), ("sub/in.py", 1)})
+            git(self.repo, "config", "--unset", name)
 
     def test_units_skip_paths_and_filter(self):
         p = self.cli("--extract-only", "-C", ".", "--base", "origin/main")
@@ -1336,6 +1369,24 @@ class PrePush(Base):
         shutil.rmtree(self.state)
         reason = self.held(self.pre("git add -A && git commit -qm z && git push -u origin wip"))
         self.assertIn("- new.py:1 banner or separator: # ===== y =====", reason)
+
+    def test_the_readers_git_config_does_not_hide_a_banner_from_the_hold(self):
+        git(self.repo, "checkout", "-q", "-b", "config", "main")
+        (self.repo / "sub").mkdir()
+        (self.repo / "c.py").write_text("# ===== committed =====\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "c")
+        (self.repo / "sub" / "new.py").write_text("# ===== untracked =====\n")
+        for setting in ("diff.noprefix=true", "diff.mnemonicPrefix=true", "diff.relative=true", "diff.external=true"):
+            name, value = setting.split("=")
+            git(self.repo, "config", name, value)
+            with self.subTest(setting=setting):
+                reason = self.held(self.pre("git add -A && git commit -qm z && git push -u origin config",
+                                            cwd=self.repo / "sub"))
+                self.assertIn("- c.py:1 banner or separator: # ===== committed =====", reason)
+                self.assertIn("- sub/new.py:1 banner or separator: # ===== untracked =====", reason)
+            git(self.repo, "config", "--unset", name)
+            shutil.rmtree(self.state, ignore_errors=True)
 
     def test_push_folder_comes_from_the_command_or_its_script(self):
         elsewhere = self.tmp / "elsewhere"
