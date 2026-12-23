@@ -25,7 +25,7 @@ Seven verbs, one loop:
 
 | Verb | What it does |
 | --- | --- |
-| `posture` | Five pass/fail checks per app: does a real, agent-wired, CI-enforced design system exist at the right scope? Workspace-aware; a monorepo-root blend counts as missing. |
+| `posture` | Four pass/fail checks and one informational count (`followed`) per app: does a real, agent-wired, CI-enforced design system exist at the right scope? Workspace-aware: it checks `apps/*` (or the root package when the UI is only in its own source folders or `index.html`), names the folders it did not look at, and fails when it examined nothing, unless every `apps/*` app has no UI. A monorepo-root blend counts as missing. |
 | `scan` | Measures drift — raw color literals, one-off Tailwind values, raw palette utilities, missing scales, near-duplicate colors, unresolved tokens — and reads what your theme files *declare* (content-detected theme files, `oklch()`, dark-mode systems, alias resolution). Per-detector CI budgets: `--fail-on=color=2354,palette=3116`. |
 | `propose` | Authors a [Google-spec DESIGN.md](https://github.com/google-labs-code/design.md) + DTCG tokens **from your own code** — declared tokens win by name, residual literals fill gaps weighted by shipped use. Refuses to blend a multi-app workspace into one system nobody owns. |
 | `decide` | Renders open taste decisions (is that purple your brand or a chart library's default?) as visual HTML pages — options side by side on your real canvas — and records your choice. |
@@ -90,6 +90,7 @@ design-rails decide apps/web --record charts-palette=violet-ramp --rationale="�
 
 # 4. Wire your agents (one section in the app's AGENTS.md / CLAUDE.md):
 #    "design/DESIGN.md is the styling source of truth — read it before any UI work."
+#    In AGENTS.md beside a CLAUDE.md, it loads only if that CLAUDE.md has an @AGENTS.md line.
 
 # 5. Enforce, and only ever tighten:
 design-rails scan . --fail-on=color=2354,palette=3116,arbitrary=1201,orphan=24

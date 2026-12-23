@@ -78,6 +78,12 @@
           "testSuite": { "file": "resend-write-guard.test.js" }
         },
         {
+          "subcommand": "docker-run-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/docker-run-guard.js",
+          "testSuite": { "file": "docker-run-guard.test.js" }
+        },
+        {
           "subcommand": "runner-guard",
           "launcher": "node-hook",
           "script": "PreToolUse/runner-guard.js",
