@@ -95,6 +95,7 @@ type decider struct {
 	typed    string             // the whole command, as the agent wrote it
 	moves    *bool              // whether it may change the Kubernetes cluster in use, once asked
 	scripted bool               // the call comes from a script, not from what the agent typed
+	plugin   bool               // the plugin asks: rules that lead to this repository's own tools do not hold
 	rules    []houseRule        // the house rules that hold for the agent asking
 	purpose  []string           // HOV_GUARD_REMOVE values written in the command
 	homeless bool               // the script sets HOME itself, so ~ and $HOME are not known
@@ -2257,17 +2258,21 @@ func decisions(in io.Reader, out io.Writer) error {
 func answered(req request, via string) answer {
 	d := newDecider()
 	a := d.decide(req)
+	d.note(a, req.Cwd, via)
+	return a
+}
+
+func (d *decider) note(a answer, cwd, via string) {
 	switch {
 	case a.Decision == "deny":
-		keep.Record(map[string]any{"via": via, "reason": a.Rule, "path": a.Target, "fixed": a.Fixed, "cwd": req.Cwd})
+		keep.Record(map[string]any{"via": via, "reason": a.Rule, "path": a.Target, "fixed": a.Fixed, "cwd": cwd})
 	case a.Rule == ruleSlow || a.Rule == ruleFault:
 		// The check did not finish and the command went ahead. While the search may
 		// still be running, what it cleared is not read.
-		keep.Record(map[string]any{"via": via, "reason": "unfinished", "why": a.Rule, "cwd": req.Cwd})
+		keep.Record(map[string]any{"via": via, "reason": "unfinished", "why": a.Rule, "cwd": cwd})
 	default:
 		for _, v := range d.cleared {
-			keep.Record(map[string]any{"via": via, "reason": "override", "cleared": v.Reason, "path": v.Path, "cwd": req.Cwd})
+			keep.Record(map[string]any{"via": via, "reason": "override", "cleared": v.Reason, "path": v.Path, "cwd": cwd})
 		}
 	}
-	return a
 }

@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package git
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ type loss struct {
 	path   string // the checkout or repository it is about, "" for a remote
 	what   string // one sentence
 	safe   string // what to do instead
+	way    string // how to go ahead all the same, "" for a call that has no override
 
 	// A call git turns down by itself loses nothing: these are its own words and exit code.
 	words []byte
@@ -217,7 +219,7 @@ func (c call) unlogged() *loss {
 // pushed is what a push that makes the remote match this clone takes from it.
 func (c call) pushed() *loss {
 	o := options(c.rest, "o", "--push-option", "--receive-pack", "--exec", "--repo", "--recurse-submodules")
-	if o.dry || o.has("--delete") {
+	if o.dry {
 		return nil
 	}
 	mirror := o.has("--mirror")
@@ -233,7 +235,10 @@ func (c call) pushed() *loss {
 			mirror = mirrors[c.remote(o)]
 		}
 	}
-	if !mirror && !o.has("--prune") {
+	forced := o.short['f'] || o.has("--force") || o.short['d'] || o.has("--delete") || len(o.operands) > 1 &&
+		slices.ContainsFunc(o.operands[1:], func(ref string) bool { return ref[:min(1, len(ref))] == "+" || len(ref) > 1 && ref[0] == ':' })
+	whole := mirror || o.has("--prune")
+	if !whole && !forced {
 		return nil
 	}
 	out, err := c.git("", "push", dry(c.rest, "--porcelain", "--no-verify")...)
@@ -253,7 +258,7 @@ func (c call) pushed() *loss {
 		switch {
 		case fields[0] == "-":
 			gone = append(gone, ref)
-		case fields[0] == "+" && mirror:
+		case fields[0] == "+" && (mirror || !whole):
 			over = append(over, ref)
 		}
 	}
@@ -267,6 +272,9 @@ func (c call) pushed() *loss {
 	if len(gone)+len(over) == 0 {
 		return nil
 	}
+	if !whole {
+		return c.replaced(c.remote(o), gone, over)
+	}
 	var parts []string
 	if len(gone) > 0 {
 		parts = append(parts, fmt.Sprintf("delete %d branches or tags there that this clone does not have (%s)", len(gone), sample(gone)))
@@ -277,6 +285,49 @@ func (c call) pushed() *loss {
 	return &loss{reason: "push",
 		what: "It would make the remote match this clone: " + strings.Join(parts, ", and ") + ". Other people's and other agents' work can be among them.",
 		safe: "Use `git push <remote> <branch>` for the branch you mean."}
+}
+
+// replaced is what a forced push takes from the branches or tags of a remote that it deletes
+// (gone) or writes over: nothing that cannot be put back, where this clone holds the commits
+// they are at. For one that is deleted, it gets them. Writing over a branch that has work
+// this clone never saw is a mistake even so.
+func (c call) replaced(remote string, gone, over []string) *loss {
+	refs := append(gone, over...)
+	from := remote
+	if url, _ := c.git("", "remote", "get-url", "--push", remote); url != "" {
+		from = url
+	}
+	out, err := c.git("", "ls-remote", append([]string{from}, refs...)...)
+	if err != nil {
+		return unknown(err)
+	}
+	var back, unheld []string
+	for _, line := range strings.Split(out, "\n") {
+		commit, ref, ok := strings.Cut(line, "\t")
+		if !ok || !slices.Contains(refs, ref) {
+			continue
+		}
+		short := strings.TrimPrefix(strings.TrimPrefix(ref, "refs/heads/"), "refs/tags/")
+		_, err := c.git("", "cat-file", "-e", commit)
+		if err != nil && slices.Contains(gone, ref) {
+			_, err = c.git("", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", from, ref)
+		}
+		if err != nil {
+			unheld = append(unheld, short)
+		} else {
+			back = append(back, fmt.Sprintf("%s was at %.12s; to put it back: git push --force %s %.12s:%s", short, commit, remote, commit, ref))
+		}
+	}
+	if len(unheld) > 0 {
+		return &loss{reason: "push",
+			what: fmt.Sprintf("On %s, %s has commits that this clone does not hold, so nothing here could put them back. They can be another person's or another agent's work.", remote, sample(unheld)),
+			safe: fmt.Sprintf("Run `git fetch %s %s` and look at `git log HEAD..FETCH_HEAD` first.", remote, unheld[0]),
+			way:  "Once this clone holds them, the same push goes through."}
+	}
+	if len(back) > 0 {
+		fmt.Fprintf(os.Stderr, "hov-guard: on %s, %s\n", remote, strings.Join(back, "\nhov-guard: "))
+	}
+	return nil
 }
 
 // remote is the name of the remote a push goes to.
@@ -458,7 +509,7 @@ func (c call) git(input, command string, args ...string) (string, error) {
 	ctx, stop := context.WithTimeout(context.Background(), checking)
 	defer stop()
 	run := exec.CommandContext(ctx, program, append(append(append([]string{}, c.global...), command), args...)...)
-	run.Env = append(os.Environ(), "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
+	run.Env = append(append(os.Environ(), "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0"), c.env...)
 	run.Stdin = strings.NewReader(input)
 	run.WaitDelay = time.Second
 	out, err := run.Output()
@@ -474,13 +525,16 @@ func said(err error) bool {
 	return errors.As(err, &exit) && exit.Exited()
 }
 
-func unknown(err error) *loss {
-	why := err.Error()
+func why(err error) string {
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && len(bytes.TrimSpace(exit.Stderr)) > 0 {
-		why = string(bytes.TrimSpace(exit.Stderr))
+		return string(bytes.TrimSpace(exit.Stderr))
 	}
-	return &loss{reason: "fault", what: "It can erase what nothing brings back, and the check of what would go failed: " + why,
+	return err.Error()
+}
+
+func unknown(err error) *loss {
+	return &loss{reason: "fault", what: "It can erase what nothing brings back, and the check of what would go failed: " + why(err),
 		safe: "Fix that first and run it again."}
 }
 
@@ -505,9 +559,12 @@ func refuse(l *loss) {
 		os.Exit(l.code)
 	}
 	// Printed first: nothing that goes wrong with the record may hold it back.
-	fmt.Fprintf(os.Stderr, "git: hov-guard refused this command. Nothing was changed.\ngit: %s\ngit: %s\n"+
-		"git: This one has no override. If it really is meant, stop and ask the person you work for: they can run it in a terminal of their own. Do not reach for another git.\n",
-		strings.ReplaceAll(l.what, "\n", "\ngit: "), l.safe)
+	way := l.way
+	if way == "" {
+		way = "This one has no override. If it really is meant, stop and ask the person you work for: they can run it in a terminal of their own. Do not reach for another git."
+	}
+	fmt.Fprintf(os.Stderr, "git: hov-guard refused this command. Nothing was changed.\ngit: %s\ngit: %s\ngit: %s\n",
+		strings.ReplaceAll(l.what, "\n", "\ngit: "), l.safe, way)
 	cwd, _ := os.Getwd()
 	keep.Record(map[string]any{"via": "git", "reason": l.reason, "path": l.path, "cwd": cwd})
 	os.Exit(1)

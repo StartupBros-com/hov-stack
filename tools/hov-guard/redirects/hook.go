@@ -1,0 +1,249 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// The hov-guard plugin (plugins/hov-guard) runs this program as its hook, so an install
+// needs neither Node nor Go. The harness has hooks/PreToolUse/hov-guard.js for the same
+// job, which also reads the harness's own switches and house rules.
+
+// event is what Claude Code hands a hook, as far as it is used here.
+type event struct {
+	Session string `json:"session_id"`
+	Tool    string `json:"tool_name"`
+	Cwd     string `json:"cwd"`
+	Input   struct {
+		Command string `json:"command"`
+	} `json:"tool_input"`
+}
+
+func readEvent(in io.Reader) (ev event, err error) {
+	err = json.NewDecoder(io.LimitReader(in, 16<<20)).Decode(&ev)
+	return ev, err
+}
+
+// hook answers a PreToolUse event: nothing for a command that may run, a denial for one
+// that may not.
+func hook(in io.Reader, out io.Writer) error {
+	ev, err := readEvent(in)
+	if err != nil {
+		return err
+	}
+	if ev.Tool != "Bash" && ev.Tool != "Monitor" || ev.Input.Command == "" {
+		return nil
+	}
+	req := request{Command: ev.Input.Command, Cwd: ev.Cwd, NoStandIn: true}
+	judge := func() (*decider, answer) {
+		d := newDecider()
+		d.plugin = true
+		return d, d.decide(req)
+	}
+	d, a := judge()
+	if a.Rule == ruleUnchecked && standInComing(ev.Session, req.Command) {
+		req.NoStandIn = false
+		d, a = judge()
+	}
+	d.note(a, req.Cwd, "hook")
+	if a.Decision != "deny" {
+		return nil
+	}
+	type denial struct {
+		Event    string `json:"hookEventName"`
+		Decision string `json:"permissionDecision"`
+		Reason   string `json:"permissionDecisionReason"`
+	}
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(map[string]denial{"hookSpecificOutput": {"PreToolUse", "deny", a.Message}})
+}
+
+// Each session has a folder of links under the names of the programs this one stands in
+// for. Its shells get that folder first on PATH, so that a script which calls rm or
+// kubectl reaches the check too. The folder also holds the name of the file that puts it
+// there, which is how the hook tells that a session has it.
+const (
+	links   = "bin"
+	envNote = "env-file"
+)
+
+var plainName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+// sessionFolder is "" when there is none to be had.
+func sessionFolder(session string) string {
+	data := os.Getenv("CLAUDE_PLUGIN_DATA")
+	if !filepath.IsAbs(data) || strings.Contains(data, ":") || !plainName.MatchString(session) {
+		return ""
+	}
+	return filepath.Join(data, "sessions", session)
+}
+
+func pathLine(folder string) string {
+	return "export PATH=" + quoted(filepath.Join(folder, links)) + `:"$PATH"` + "\n"
+}
+
+// startSession sets the folder up for the session that is starting, resuming or was just
+// compacted.
+func startSession(in io.Reader) error {
+	ev, err := readEvent(in)
+	if err != nil {
+		return err
+	}
+	folder, envFile := sessionFolder(ev.Session), os.Getenv("CLAUDE_ENV_FILE")
+	if folder == "" || envFile == "" {
+		return errors.New("Claude Code named no session, or no file for its shells to load")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	tidy(filepath.Dir(folder), self)
+	bin := filepath.Join(folder, links)
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		return err
+	}
+	names := append(slices.Collect(maps.Keys(cloudTools)), "git", "rm")
+	for _, name := range names {
+		if !onThisHost(name) { // or `command -v` would say it is
+			os.Remove(filepath.Join(bin, name))
+		} else if err := link(self, filepath.Join(bin, name)); err != nil {
+			return err
+		}
+	}
+	text, err := os.ReadFile(envFile)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if line := pathLine(folder); !strings.Contains(string(text), line) {
+		f, err := os.OpenFile(envFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		if len(text) > 0 && !strings.HasSuffix(string(text), "\n") {
+			line = "\n" + line
+		}
+		if _, err := f.WriteString(line); err != nil {
+			f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(folder, envNote), []byte(envFile), 0o600)
+}
+
+// link points a name at this program, in one step: a shell of the same session may be
+// looking the name up.
+func link(self, name string) error {
+	if to, err := os.Readlink(name); err == nil && to == self {
+		return nil
+	}
+	staged := fmt.Sprintf("%s.%d", name, os.Getpid())
+	if err := os.Symlink(self, staged); err != nil {
+		return err
+	}
+	return os.Rename(staged, name)
+}
+
+// onThisHost looks where the session's shells may find a tool. A hook can have a shorter
+// PATH than they do.
+func onThisHost(name string) bool {
+	home, _ := os.UserHomeDir()
+	for _, dir := range append(filepath.SplitList(os.Getenv("PATH")),
+		filepath.Join(home, ".local/bin"), filepath.Join(home, "bin"), filepath.Join(home, ".local/share/mise/shims"),
+		"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/snap/bin") {
+		path := filepath.Join(dir, name)
+		if real, err := filepath.EvalSymlinks(path); err != nil || isThisProgram(real) {
+			continue
+		}
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isThisProgram(path string) bool {
+	self, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	a, errA := os.Stat(self)
+	b, errB := os.Stat(path)
+	return errA == nil && errB == nil && os.SameFile(a, b)
+}
+
+// tidy removes the folders of sessions that have not started, resumed or been compacted
+// for a month, and the programs of earlier versions that no session links to any more. A
+// session older than that only loses the check when a script runs: its commands are
+// still read.
+func tidy(sessions, self string) {
+	used := map[string]bool{filepath.Dir(self): true}
+	entries, _ := os.ReadDir(sessions)
+	for _, entry := range entries {
+		folder := filepath.Join(sessions, entry.Name())
+		info, err := os.Stat(filepath.Join(folder, envNote))
+		if err == nil && time.Since(info.ModTime()) > 30*24*time.Hour {
+			os.RemoveAll(folder)
+		} else if to, err := os.Readlink(filepath.Join(folder, links, "rm")); err == nil {
+			used[filepath.Dir(to)] = true
+		}
+	}
+	programs, _ := filepath.Glob(filepath.Join(filepath.Dir(sessions), "*", filepath.Base(self)))
+	for _, program := range programs {
+		if !used[filepath.Dir(program)] {
+			os.Remove(program)
+			os.Remove(filepath.Dir(program))
+		}
+	}
+}
+
+// Ways a command can stop finding the stand-in under the name rm: changing PATH, or
+// giving the name another meaning. Any mention counts.
+var movesRm = regexp.MustCompile(`\bPATH\b|\b(hash|alias|enable)\b|\brm\s*\(|\bfunction\s+rm\b`)
+
+// standInComing says whether an rm that this command runs will reach the stand-in: the
+// session's shells still find it first, and the command does not change that.
+func standInComing(session, command string) bool {
+	folder := sessionFolder(session)
+	if folder == "" || os.Getenv("HOV_GUARD_RM") == "off" || movesRm.MatchString(joinParts.Replace(command)) {
+		return false
+	}
+	standIn := filepath.Join(folder, links, "rm")
+	if real, err := filepath.EvalSymlinks(standIn); err != nil || !isThisProgram(real) {
+		return false
+	}
+	note, err := os.ReadFile(filepath.Join(folder, envNote))
+	if err != nil {
+		return false
+	}
+	// Claude Code keeps a file for each hook that sets variables, and every shell of the
+	// session loads them all. Another one may put a folder ahead of this one, so ours is
+	// loaded first here, whatever the real order is.
+	ours := string(note)
+	args := []string{"--noprofile", "--norc", "-c", `for f; do . "$f"; done >/dev/null 2>&1; type -P rm`, "bash", ours}
+	others, _ := filepath.Glob(filepath.Join(filepath.Dir(ours), "*.sh"))
+	for _, other := range others {
+		if other != ours {
+			args = append(args, other)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	found, err := exec.CommandContext(ctx, "bash", args...).Output()
+	return err == nil && strings.TrimSpace(string(found)) == standIn
+}

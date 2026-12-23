@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package git
 
 import (
 	"bytes"
@@ -124,7 +124,6 @@ func TestACopyThatHangsIsGivenUp(t *testing.T) {
 	if err := os.WriteFile(saver, []byte("import time\ntime.sleep(60)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOV_GUARD_SAVER", saver)
 	defer func(d time.Duration, f *os.File) { patience, os.Stderr = d, f }(patience, os.Stderr)
 	patience = 300 * time.Millisecond
 	said, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
@@ -133,7 +132,7 @@ func TestACopyThatHangsIsGivenUp(t *testing.T) {
 	}
 	os.Stderr = said
 	start := time.Now()
-	copyFirst("/home/user/app", false)
+	copyFirst(saver, "/home/user/app", false)
 	if took := time.Since(start); took > 5*time.Second {
 		t.Fatalf("waited %v", took)
 	}
@@ -171,7 +170,7 @@ func program(t *testing.T, flags string) string {
 	defer building.Unlock()
 	if built[flags] == "" {
 		path := filepath.Join(builtIn, strconv.Itoa(len(built)))
-		compile := exec.Command("go", "build", "-ldflags", flags, "-o", path, ".")
+		compile := exec.Command("go", "build", "-ldflags", flags, "-o", path, "../cmd/hov-git")
 		compile.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if out, err := compile.CombinedOutput(); err != nil {
 			t.Fatalf("go build: %v\n%s", err, out)
@@ -192,7 +191,7 @@ func setUp(t *testing.T, flags string) bench {
 	if err != nil {
 		t.Fatal(err)
 	}
-	saver, err := filepath.Abs("../../../../../scripts/work-copies.py")
+	saver, err := filepath.Abs("../../../../scripts/work-copies.py")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +255,7 @@ func (b bench) holds(path, want string) {
 // Each script writes files and loses them straight away, the way a script file does
 // that no check of the typed command can read.
 func TestWhatAScriptDiscardsComesBack(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	const edit = "echo edited >tracked.txt; mkdir -p new; echo new >new/a.txt; echo KEY=1 >.env\n"
 	want := map[string]string{"tracked.txt": "edited\n", "new/a.txt": "new\n", ".env": "KEY=1\n"}
 	for _, c := range []struct {
@@ -295,7 +294,7 @@ func TestWhatAScriptDiscardsComesBack(t *testing.T) {
 }
 
 func TestARemovedWorktreeComesBackWithItsIgnoredFile(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	_, stderr := b.sh(b.repo, `git worktree add -q ../side && cd ../side && echo KEY=2 >.env && mkdir node_modules && echo x >node_modules/x &&
 		cd ../app && git worktree remove ../side`)
 	if _, err := os.Stat(b.root + "/roots/side"); err == nil {
@@ -315,7 +314,7 @@ func TestARemovedWorktreeComesBackWithItsIgnoredFile(t *testing.T) {
 // Output, exit codes and odd arguments are git's own, and nothing extra is said where
 // no change is at stake.
 func TestEverydayGitIsUnchanged(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	for _, c := range [][2]string{
 		{"git reset -q --hard; git checkout -q -- tracked.txt; git checkout -q main; git clean -fd", ""},
 		{"git rev-parse --is-inside-work-tree; git rev-parse --verify -q nothing || echo $?", "true\n1\n"},
@@ -330,10 +329,9 @@ func TestEverydayGitIsUnchanged(t *testing.T) {
 }
 
 func TestGitRunsWhateverHappensToTheCopy(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	for _, setting := range []string{
 		"HOV_GUARD_GIT=off",
-		"HOV_GUARD_SAVER=/nowhere/work-copies.py",
 		"WORK_COPIES_DIR=" + b.root + "/none",
 	} {
 		_, stderr := b.sh(b.repo, "echo x >tracked.txt; "+setting+" git reset -q --hard")
@@ -355,7 +353,7 @@ func TestGitRunsWhateverHappensToTheCopy(t *testing.T) {
 
 // Whoever read standard error may be gone, as with `| head -1`.
 func TestGitRunsWhenNobodyReadsTheWayBack(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	b.sh(b.repo, "echo x >tracked.txt; { echo start; sleep 0.3; git checkout -q -- tracked.txt; } 2>&1 | head -1")
 	for range 100 { // the shell need not wait for the first half
 		if got, _ := os.ReadFile(b.repo + "/tracked.txt"); string(got) == "old\n" {

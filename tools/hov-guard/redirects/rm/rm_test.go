@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package rm
 
 import (
 	"bytes"
@@ -178,7 +178,7 @@ func build(t *testing.T) bench {
 	}
 	// Built the way the installer builds it: no C library, so the account's home folder
 	// is read by Go's own code.
-	compile := exec.Command("go", "build", "-o", b.standy+"/rm", ".")
+	compile := exec.Command("go", "build", "-o", b.standy+"/rm", "../cmd/hov-rm")
 	compile.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := compile.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v\n%s", err, out)

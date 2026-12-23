@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package git
 
 import (
 	"os"
@@ -13,6 +13,7 @@ type call struct {
 	global  []string
 	command string
 	rest    []string
+	env     []string // set for the questions put to git, not for the call itself
 }
 
 // Options before the command whose value is the next word.

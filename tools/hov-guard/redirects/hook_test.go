@@ -1,0 +1,233 @@
+//go:build unix
+
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// installed is the program as the plugin has it: fetched into the plugin's data folder,
+// started by Claude Code's hooks, on a machine that has kubectl and no other cloud tool.
+type installed struct {
+	t                  *testing.T
+	data, program, env string
+	path               string
+}
+
+func (p installed) run(mode string, ev map[string]any) (string, error) {
+	p.t.Helper()
+	in, err := json.Marshal(ev)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	cmd := exec.Command(p.program, mode)
+	cmd.Stdin = strings.NewReader(string(in))
+	cmd.Env = append(os.Environ(), "CLAUDE_PLUGIN_DATA="+p.data, "PATH="+p.path, "HOME="+p.data, "HOV_GUARD_RM=", "XDG_STATE_HOME="+p.data+"/state")
+	if mode == "--session-start" {
+		cmd.Env = append(cmd.Env, "CLAUDE_ENV_FILE="+p.env)
+	}
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+// refusal is what the hook tells the agent, "" when the command may run.
+func (p installed) refusal(command string) string {
+	p.t.Helper()
+	out, err := p.run("--hook", map[string]any{"session_id": "s-1", "tool_name": "Bash", "cwd": "/home/user/work", "tool_input": map[string]any{"command": command}})
+	if err != nil {
+		p.t.Fatalf("%q: %v", command, err)
+	}
+	if out == "" {
+		return ""
+	}
+	var answer struct {
+		Hook struct {
+			Event    string `json:"hookEventName"`
+			Decision string `json:"permissionDecision"`
+			Reason   string `json:"permissionDecisionReason"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(out), &answer); err != nil || answer.Hook.Event != "PreToolUse" || answer.Hook.Decision != "deny" || answer.Hook.Reason == "" {
+		p.t.Fatalf("%q: not a refusal Claude Code reads: %s", command, out)
+	}
+	return answer.Hook.Reason
+}
+
+func install(t *testing.T) installed {
+	t.Helper()
+	data := t.TempDir()
+	p := installed{t: t, data: data, program: data + "/1.0.0/hov-guard", env: data + "/env/sessionstart-hook-1.sh", path: data + "/tools:/usr/bin:/bin"}
+	for _, dir := range []string{"tools", "env"} {
+		if err := os.Mkdir(filepath.Join(data, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(data+"/tools/kubectl", []byte("#!/bin/sh\necho reached\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", p.program, ".").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	return p
+}
+
+func TestHook(t *testing.T) {
+	p := install(t)
+	const later = `rm -rf "$(cat target)"` // what it removes is known only when it runs
+	for command, refused := range map[string]bool{
+		"ls -la && make test":           false,
+		"rm -rf /home/user/work/build":  false,
+		"rm -rf /":                      true,
+		"kubectl delete namespace shop": true,
+		"terraform destroy":             true,
+		later:                           true, // the session has no stand-in yet
+		// Only this repository has another way to do these.
+		"supabase db push": false,
+		"psql \"$DATABASE_URL\" -f supabase/migrations/20260101000000_init.sql": false,
+	} {
+		if got := p.refusal(command); (got != "") != refused {
+			t.Errorf("%s: %q", command, got)
+		}
+	}
+	for _, ev := range []map[string]any{
+		{"tool_name": "Read", "tool_input": map[string]any{"command": "rm -rf /"}},
+		{"tool_name": "Bash", "tool_input": map[string]any{}},
+	} {
+		if out, err := p.run("--hook", ev); out != "" || err != nil {
+			t.Errorf("%v: %q %v", ev, out, err)
+		}
+	}
+	bad := exec.Command(p.program, "--hook")
+	bad.Stdin = strings.NewReader("{")
+	if bad.Run() == nil {
+		t.Error("an event that cannot be read passed for one that was checked")
+	}
+
+	if out, err := p.run("--session-start", map[string]any{"session_id": "s-1"}); err != nil {
+		t.Fatalf("%s %v", out, err)
+	}
+	if got := p.refusal(later); got != "" {
+		t.Errorf("refused, though the stand-in checks it: %s", got)
+	}
+	if p.refusal("PATH=/usr/bin:$PATH; "+later) == "" {
+		t.Error("let through a command that moves the stand-in")
+	}
+	if p.refusal("rm -rf /") == "" {
+		t.Error("let rm -rf / through")
+	}
+	// Another plugin's variables, loaded by the same shells.
+	other := filepath.Join(filepath.Dir(p.env), "sessionstart-hook-2.sh")
+	for text, refused := range map[string]bool{
+		"export PATH=\"$PATH:/usr/bin\"\n": false,
+		"export PATH=\"/usr/bin:$PATH\"\n": true,
+	} {
+		if err := os.WriteFile(other, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.refusal(later); (got != "") != refused {
+			t.Errorf("with %q: %q", text, got)
+		}
+	}
+	os.Remove(other)
+	if err := os.WriteFile(p.env, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p.refusal(later) == "" {
+		t.Error("counted on a stand-in the session no longer has")
+	}
+}
+
+func TestSessionStart(t *testing.T) {
+	p := install(t)
+	if err := os.WriteFile(p.env, []byte("export KEPT=yes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := func(session string) error {
+		_, err := p.run("--session-start", map[string]any{"session_id": session})
+		return err
+	}
+	for range 2 { // started, then resumed
+		if err := start("s-1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text, _ := os.ReadFile(p.env)
+	if strings.Count(string(text), "export PATH=") != 1 || !strings.HasPrefix(string(text), "export KEPT=yes\n") {
+		t.Errorf("env file: %q", text)
+	}
+	links, _ := filepath.Glob(p.data + "/sessions/s-1/bin/*")
+	for i, link := range links {
+		links[i] = filepath.Base(link)
+	}
+	if strings.Join(links, " ") != "git kubectl rm" {
+		t.Errorf("links: %v", links)
+	}
+
+	// A script the agent runs reaches the check by plain name.
+	shell := func(line string) (string, error) {
+		cmd := exec.Command("bash", "--noprofile", "--norc", "-c", `. "$1"; eval "$2"`, "bash", p.env, line)
+		cmd.Env = []string{"PATH=" + p.path, "HOME=" + p.data, "XDG_STATE_HOME=" + p.data + "/state"}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := shell("sh -c 'kubectl delete namespace shop'"); err == nil || strings.Contains(out, "reached") || !strings.Contains(out, "hov-guard") {
+		t.Errorf("a script deleted a namespace: %q %v", out, err)
+	}
+	if out, err := shell("sh -c 'kubectl get pods'"); err != nil || out != "reached\n" {
+		t.Errorf("kubectl get pods: %q %v", out, err)
+	}
+	if out, err := shell("mkdir -p " + p.data + "/junk/a && rm -r " + p.data + "/junk && echo gone"); err != nil || out != "gone\n" {
+		t.Errorf("rm: %q %v", out, err)
+	}
+
+	if out, err := shell("git version"); err != nil || !strings.HasPrefix(out, "git version ") {
+		t.Errorf("git version: %q %v", out, err)
+	}
+
+	for _, session := range []string{"", "../s", "a/b", ".."} {
+		if start(session) == nil {
+			t.Errorf("took %q for a session", session)
+		}
+	}
+
+	// A month on: the session's folder goes, and with it the version only it used.
+	old := p.data + "/0.9.0/hov-guard"
+	if err := os.Mkdir(filepath.Dir(old), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := p.data + "/sessions/s-1/bin/rm"
+	os.Remove(link)
+	if err := os.Symlink(old, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := start("s-2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("removed a version a session still uses: %v", err)
+	}
+	before := time.Now().Add(-31 * 24 * time.Hour)
+	if err := os.Chtimes(p.data+"/sessions/s-1/env-file", before, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := start("s-2"); err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{p.data + "/sessions/s-1", p.data + "/0.9.0"} {
+		if _, err := os.Stat(gone); err == nil {
+			t.Errorf("%s is still there", gone)
+		}
+	}
+	if _, err := os.Stat(p.program); err != nil {
+		t.Errorf("removed the version in use: %v", err)
+	}
+}

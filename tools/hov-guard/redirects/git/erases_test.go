@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package git
 
 import (
 	"bytes"
@@ -106,7 +106,7 @@ func TestWhatNothingBringsBackIsKept(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			b := setUp(t, "-X main.everywhere=yes")
+			b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 			b.sh(b.repo, c.start)
 			before, _, _ := b.run(b.repo, c.probe)
 			_, stderr, code := b.run(b.repo, c.call)
@@ -158,7 +158,7 @@ func TestWhatLosesNothingRuns(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
-			b := setUp(t, "-X main.everywhere=yes")
+			b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 			b.sh(b.repo, c.start)
 			if _, stderr, code := b.run(b.repo, c.call); code != 0 || strings.Contains(stderr, "refused") {
 				t.Errorf("exit %d, stderr %q", code, stderr)
@@ -169,7 +169,7 @@ func TestWhatLosesNothingRuns(t *testing.T) {
 
 // A call git turns down, or only answers, ends in git's own words and exit code.
 func TestGitSpeaksForItself(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	b.sh(b.repo, dropped+remote+"git config remote.up.mirror true; git config remote.up.url ../remote.git")
 	for _, call := range []string{
 		"git prune -h", "git gc -h", "git push -h",
@@ -188,19 +188,17 @@ func TestGitSpeaksForItself(t *testing.T) {
 
 // An ignored file goes only once a copy of it was made.
 func TestACleanWithoutACopyIsRefused(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	b.sh(b.repo, "echo KEY=1 >.env")
-	for _, setting := range []string{"HOV_GUARD_SAVER=/nowhere/work-copies.py", "WORK_COPIES_DIR=" + b.root + "/none"} {
-		if _, stderr, code := b.run(b.repo, "git clean -qfdx", setting); code == 0 || !strings.Contains(stderr, "no work copy of them could be made") {
-			t.Errorf("%s: exit %d, stderr %q", setting, code, stderr)
-		}
-		b.holds(b.repo+"/.env", "KEY=1\n")
+	if _, stderr, code := b.run(b.repo, "git clean -qfdx", "WORK_COPIES_DIR="+b.root+"/none"); code == 0 || !strings.Contains(stderr, "no work copy of them could be made") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
 	}
+	b.holds(b.repo+"/.env", "KEY=1\n")
 }
 
 // The copy takes a while, and another agent can write in that time.
 func TestAFolderThatAppearsDuringTheCopyIsKept(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
+	b := setUp(t, "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes")
 	saver := filepath.Join(b.root, "saver.py")
 	script := "import os, runpy, sys\nos.makedirs('var')\nopen('var/rows', 'w').write('row')\n" +
 		"sys.argv[0] = os.environ['REAL']\nrunpy.run_path(sys.argv[0], run_name='__main__')\n"
