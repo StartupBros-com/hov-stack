@@ -225,7 +225,7 @@ class OpenAndSync(RecordCase):
             "        two of our names on one board, since 2026-01-04\n"
             "gates: none\n"
             "- held: 9, the public merge, " + rule + "\n"
-            "held: 8.7, waiting on a yes, told the operator 2026-01-05\n")
+            "held: 8.7, needs a new account, asked the operator 2026-01-05\n")
         self.assertIn("link: 8.5, file seven, 0.2 ahead of the leader two of our names on one board", out)
         self.assertEqual(out.count("held back with no quoted rule"), 1)
         self.assertNotIn("public merge", out)
@@ -240,13 +240,16 @@ class OpenAndSync(RecordCase):
                    "none of our three better files is filed", "nothing blocks 8.2 but we are waiting",
                    "8.3, our own choice, unlike 9 where " + rule,
                    '8.4, "two of our names on one board", not yet put to the operator, since 2026-01-04',
-                   "8.5 bullet, waiting", "8.6 bullet, waiting", "8.7 bullet, waiting"]
+                   "8.5 bullet, waiting", "8.6 bullet, waiting", "8.7 bullet, waiting",
+                   "8.8 bullet, the last yes covered one entry; no new entry; told the operator 2026-01-04",
+                   '8.9 bullet, "yes, send one last submission" operator, 2026-01-04',
+                   "8.91 bullet, asked the operator 2026-01-04 whether to file"]
         kept = ["none", "Nothing.", "none (read 2026-01-04)", "none as of 2026-01-04", "9.1, " + rule,
                 '9.2, "do not submit before Friday" operator, 2026-01-04', "9.3 bullet, " + rule, "9.4, no truthful wording for what it shows"]
         out = self.sync_board(
             "\ufeffpublic: none\n" + "".join("held: %s\n" % hold for hold in printed[:5] + kept[:6] + kept[7:])
             + "## held:\n  - %s\n  - %s\n\n" % (kept[6], printed[5])
-            + "held:\n- %s\n- %s\n" % tuple(printed[6:]) + "held:\n  none\n")
+            + "held:\n" + "".join("- %s\n" % hold for hold in printed[6:]) + "held:\n  none\n")
         for hold in printed:
             self.assertIn("link: " + hold, out)
         self.assertEqual(out.count("held back with no quoted rule"), len(printed), out)
