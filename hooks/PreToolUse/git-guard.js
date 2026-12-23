@@ -160,6 +160,26 @@ function pushArgTokens(command) {
     .filter((t) => !t.startsWith('-'));
 }
 
+// The branches a push writes, when the command names every one of them: HEAD stands for
+// the current branch. null when git picks (no refspec), a pattern does, or an option
+// that can take the next word as its value makes the argument list unsure.
+const REDIRECT_RE = /\s(?:\d*>{1,2}(?:&\d|\s*[^\s&]+)|&>{1,2}\s*\S+)/g;
+const PUSH_FLAG_RE =
+  /^(?:-[quvnfd]+|--(?:quiet|verbose|progress|no-progress|porcelain|dry-run|set-upstream|force|force-with-lease|force-if-includes|delete|no-verify|atomic|follow-tags|tags)(?:=\S+)?)$/;
+const PLAIN_REF = /^[A-Za-z0-9][\w./-]*$/;
+const pushDest = (spec) =>
+  spec
+    .slice(spec.lastIndexOf(':') + 1)
+    .replace(/^\+/, '')
+    .replace(/^(?:refs\/)?heads\//, '');
+function namedPushDests(command, expand) {
+  const plain = command.replace(REDIRECT_RE, ' ');
+  const options = plain.split(/\s+push(?:\s|$)/).slice(1).join(' ').match(/(?:^|\s)-\S*/g) || [];
+  if (!options.every((o) => PUSH_FLAG_RE.test(o.trim()))) return null;
+  const dests = (pushArgTokens(plain) || []).slice(1).map((t) => pushDest(expand(t)).replace(/^@$/, 'HEAD'));
+  return dests.length && dests.every((d) => PLAIN_REF.test(d)) ? dests : null;
+}
+
 // A short-option word that carries `f` (force): `-f`, `-qf`. A letter that takes
 // the rest of the word as its value ends the scan, so `-bfix` (a new branch
 // named `fix`) is not a force.
@@ -695,6 +715,24 @@ function scrubTextSpans(command) {
   return scanSpans(command, (span) => span[0] + span[0]);
 }
 
+// `git switch -c new && git add a && git commit` commits on `new`. These say which branch
+// the rest of an `&&` chain is on, and which commands leave it there. `git checkout x` can
+// restore a file named x, so of those only a protected name counts.
+const NEW_BRANCH_RE =
+  /^git\s+(?:switch|checkout)\s+(?:-q\s+)?(?:-[cCbB]|--create|--force-create)\s+([^\s-]\S*)(?:\s+[^\s-]\S*)?$/;
+const GO_BRANCH_RE = /^git\s+(switch|checkout)\s+(?:-q\s+)?([^\s-]\S*)$/;
+const SAME_BRANCH_RE = /^git\s+(?:add|commit|push|status|diff|log|show|fetch|merge|pull|cherry-pick|rm|mv|restore|tag)(?:\s|$)/;
+function branchAfter(command, before, expand) {
+  if (SAME_BRANCH_RE.test(command)) return before;
+  const plain = command.replace(REDIRECT_RE, '');
+  const made = NEW_BRANCH_RE.exec(plain);
+  const go = made || GO_BRANCH_RE.exec(plain);
+  if (!go) return '';
+  const name = expand(unquote(made ? go[1] : go[2]));
+  if (!PLAIN_REF.test(name)) return '';
+  return made || go[1] === 'switch' || PROTECTED_BRANCHES.has(name) ? name : '';
+}
+
 // Segment boundaries as gitCommands() sees them: start of string, the shell
 // operators, and a bare newline (multi-line Bash-tool scripts are the common
 // shape). Shared by the escape parser and the gh-body gate so both agree with
@@ -884,10 +922,16 @@ function gitCommands(command, baseCwd = process.cwd()) {
     const from = began.pop() || '';
     if (last !== 'group') cwd = from;
   };
+  // The branch an `&&` chain has put itself on, '' when it has not said. It is a string
+  // for the same reason the folder is.
+  let branch = '';
   // Even entries are segments, odd ones what separates them.
   const parts = scrub.split(/\s*(&&|\|\||;|\||\n)\s*/);
   for (let i = 0; i < parts.length; i += 2) {
     const segment = parts[i].trim();
+    // Past a `;` or a new line a failed switch goes unnoticed. That can put a commit on
+    // main by accident, so only a switch to main is still believed there.
+    if (i > 0 && parts[i - 1] !== '&&' && !(PROTECTED_BRANCHES.has(branch) && /^[;\n]$/.test(parts[i - 1]))) branch = '';
     if (/^(?:fi|done)\b/.test(segment)) close('then');
     if (/^esac\b/.test(segment)) close('case');
     if (segment.startsWith('}')) close('{');
@@ -923,14 +967,20 @@ function gitCommands(command, baseCwd = process.cwd()) {
         // name. Mark unknown rather than mis-attributing the session cwd.
         cwd = '';
       }
-    } else if (/^git\s/.test(bare)) hits.push({ command: bare, cwd, expand });
+    } else if (/^git\s/.test(bare)) {
+      const here = led === segment && SAME_BRANCH_RE.test(bare) ? branch : '';
+      hits.push({ command: bare, cwd, branch: here, expand });
+    }
+    // After `a || git switch x` the switch may not have run.
+    const ran = led === segment && !blocks.length && parts[i - 1] !== '||' && parts[i - 1] !== '|';
+    branch = ran ? branchAfter(bare, branch, expand) : '';
     for (; depth < 0; depth++) close('(');
   }
   // The first command of a `case` arm or a function body. Where a `cd` stands anywhere
   // in the command its folder is not known here, which leaves the branch rules quiet.
   const moves = /\bcd\s/.test(scrub);
   for (const m of scrub.matchAll(BODY_GIT_RE)) {
-    hits.push({ command: m[1].replace(/[\s)}]+$/, ''), cwd: moves ? '' : baseCwd || process.cwd(), expand });
+    hits.push({ command: m[1].replace(/[\s)}]+$/, ''), cwd: moves ? '' : baseCwd || process.cwd(), branch: '', expand });
   }
   return hits;
 }
@@ -1054,7 +1104,7 @@ function run(rawInput, ctx) {
     // or of `ALLOW_MAIN_COMMIT=1 git push origin main && git prune` is still refused.
     let allowed = '';
 
-    for (const { command: gitCommand, cwd: segmentCwd, expand } of hits) {
+    for (const { command: gitCommand, cwd: segmentCwd, branch: chainBranch, expand } of hits) {
       // 1. Block: git add . / git add -A / git add --all (-C-aware). The deny
       // names the actual changed files (capped) so the very next command can be
       // the fix, and points at `git add -u`, which stages tracked modifications
@@ -1139,11 +1189,7 @@ function run(rawInput, ctx) {
         // pushTokens[0] is the remote; everything after it is a refspec.
         const pushTokens = pushArgTokens(gitCommand) || [];
         for (const spec of pushTokens.slice(1)) {
-          const dest = spec
-            .slice(spec.lastIndexOf(':') + 1)
-            .replace(/^\+/, '')
-            .replace(/^refs\/heads\//, '');
-
+          const dest = pushDest(expand(spec));
           if (PROTECTED_BRANCHES.has(dest)) {
             const escapedRefspec = escapeLeads(command, 'ALLOW_MAIN_COMMIT');
             if (escapedRefspec) {
@@ -1151,7 +1197,7 @@ function run(rawInput, ctx) {
               break;
             }
             return deny(
-              'Blocked: git push targeting ' + dest + ' via refspec `' + spec + '`. ' +
+              'Blocked: git push targeting ' + dest + ' via refspec `' + expand(spec) + '`. ' +
                 'Doctrine: never push directly to main/master — work in a worktree/branch ' +
                 'and ship via PR. If this is genuinely intended, prefix the command ' +
                 'with ALLOW_MAIN_COMMIT=1.'
@@ -1160,6 +1206,11 @@ function run(rawInput, ctx) {
         }
       }
 
+      // A push that names its branches writes those and not the current one; 3a has
+      // judged each. A bare push goes where git's settings send it.
+      const dests = gitMutation[1] === 'push' ? namedPushDests(gitCommand, expand) : ['HEAD'];
+      if (dests && !dests.includes('HEAD')) continue;
+
       try {
         const cwd = extractCwd(gitCommand, segmentCwd, expand);
         // Repo unknowable (unexpandable $VAR in cd/-C): cannot attribute a
@@ -1167,14 +1218,16 @@ function run(rawInput, ctx) {
         // Never guess the session cwd here: that exact guess produced both
         // false "commit on main" denies and false allows (2026-08-07).
         if (!cwd) continue;
-        const branch = execFileSync('git', ['branch', '--show-current'], {
-          encoding: 'utf8',
-          timeout: 3000,
-          stdio: ['pipe', 'pipe', 'pipe'],
-          cwd,
-        }).trim();
+        const branch =
+          ((dests || PROTECTED_BRANCHES.has(chainBranch)) && chainBranch) ||
+          execFileSync('git', ['branch', '--show-current'], {
+            encoding: 'utf8',
+            timeout: 3000,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            cwd,
+          }).trim();
 
-        if (PROTECTED_BRANCHES.has(branch)) {
+        if (PROTECTED_BRANCHES.has(branch.toLowerCase())) {
           const escaped = escapeLeads(command, 'ALLOW_MAIN_COMMIT');
           if (escaped) {
             allowed =

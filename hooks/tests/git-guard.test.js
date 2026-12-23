@@ -861,6 +861,42 @@ test('what is inside a case arm or a function body does not hide the command aft
   }
 });
 
+test('a chain is judged by the branch it has put itself on', async () => {
+  const main = tmpRepoOnBranch('main');
+  const branch = tmpRepoOnBranch();
+  const commit = 'git commit -m x';
+  try {
+    for (const c of [
+      `git switch -c new && ${commit}`, `git checkout -b new origin/main && git add a && ${commit} && git push -u origin new 2>&1 | tail -1`,
+      `git switch -q -c "new" 2>&1 && ${commit} && git push -u origin HEAD`, `b=new; git switch -c "$b" && ${commit}`, `git switch other && ${commit}`,
+      'git push origin other', 'git push -u origin other 2>&1 | tail -3', 'git push origin main:other', 'git push origin tag v1',
+    ]) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: main }));
+    }
+    for (const c of [
+      `git switch -c new; ${commit}`, `git switch -c new\n${commit}`, `git switch -c new || ${commit}`, `true || git switch -c new && ${commit}`,
+      `git switch -c new | cat && ${commit}`, `(git switch -c new) && ${commit}`, `git switch -c new && cd . && ${commit}`, `git switch -c new && make && ${commit}`,
+      `git switch -c "$unknown" && ${commit}`, `git switch -c main && ${commit}`, `git checkout notes.md && ${commit}`, `git switch -c new && git -C ${main} commit -m x`,
+      `git -C ${branch} switch -c new && ${commit}`, 'git switch -c new origin/main && git push', 'git switch -c new && git push origin',
+      'git push origin HEAD', 'git push origin @', 'git push -o ci.skip origin', 'git push origin "$unknown"', 'git push origin :', "git push origin 'refs/heads/*'", 'git push --all origin',
+    ]) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: main })), 'block', c);
+    }
+    for (const c of [
+      `git switch main && ${commit}`, `git checkout main && git pull && git push`, `git checkout main\ngit pull\n${commit}`, 'git push "origin" "HEAD:main"', "git push origin 'main'",
+      'b=main; git push origin HEAD:$b', 'git push origin HEAD:heads/main',
+    ]) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: branch })), 'block', c);
+    }
+    for (const c of [`git checkout main && git pull && git switch -c new && ${commit}`, `git checkout main && git checkout - && ${commit}`, 'b=main; git push origin "fix/$b"']) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: branch }));
+    }
+  } finally {
+    rmTmp(main);
+    rmTmp(branch);
+  }
+});
+
 test('a quote that never ends does not slow the guard down', async () => {
   const repo = tmpRepoOnBranch();
   try {
