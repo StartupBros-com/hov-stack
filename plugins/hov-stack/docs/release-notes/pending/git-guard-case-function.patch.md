@@ -1,6 +1,6 @@
 ## Highlights
 
-- git-guard sees a git command inside a `case` arm or a function body written on one line.
+- git-guard sees a git command inside a case arm or a function body written on one line.
 
 ## Upgrade
 
