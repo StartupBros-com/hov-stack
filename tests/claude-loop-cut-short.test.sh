@@ -8,28 +8,25 @@
 # the SDK terminated the run with "Background tasks still running after 600s;
 # terminating", claude exited 0, zero commits existed on the branch, and the
 # wrapper printed "done. Review the work" over an empty PR with a clean
-# `ended` ledger row. Nothing anywhere said the run was cut off. There is no
+# run record. Nothing anywhere said the run was cut off. There is no
 # structured signal for this kill the wrapper can reach (neither observed
 # kill left ANY transcript record), so the tee'd log string is the seam.
 #
 # Stub layout mirrors claude-loop-budget-stop.test.sh: PATH-stubbed curl
-# (health probe + Discord posts) and claude; stubbed cost/live-sessions
-# seams; dispatcher-ledger.sh is REAL, hermetic purely via
-# DISPATCHER_LEDGER_FILE, so stopped:"background-tasks" and empty:true land
-# through the actual append path, never a hand-rolled guess at it.
+# (health probe + Discord posts) and claude; C4 alone lets the run open its
+# draft PR, against a stubbed gh.
 #
 # Planted negatives (contract-required, issue #583 — both false-pass against
 # the pre-#583 wrapper; run issue-279-1787912111 did exactly this):
 #   C1 — a stubbed run whose output contains the ceiling line and which makes
 #        no commits must NOT print "done. Review the work" and must NOT exit 0.
 #   C2 — a stubbed CLEAN run that simply commits nothing must trip the
-#        empty-delivery check ("no commits produced" on every surface,
-#        empty:true on the ledger row) while still exiting 0.
+#        empty-delivery check ("no commits produced" on every surface) while
+#        still exiting 0.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)  # repo root
 LOOP="$HERE/bin/claude-loop.sh"
-LEDGER="$HERE/scripts/dispatcher-ledger.sh"
 TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 export HOME="$TMP/home"; mkdir -p "$HOME"
@@ -39,7 +36,6 @@ ok()  { pass=$((pass+1)); }
 bad() { fail=$((fail+1)); echo "FAIL: $*" >&2; }
 
 bash -n "$LOOP" || { echo "FAIL: $LOOP does not parse" >&2; exit 1; }
-bash -n "$LEDGER" || { echo "FAIL: $LEDGER does not parse" >&2; exit 1; }
 
 mkdir -p "$TMP/bin"
 cat >"$TMP/bin/curl" <<'STUB'
@@ -97,21 +93,12 @@ exit "${CLAUDE_STUB_RC:-0}"
 STUB
 chmod +x "$TMP/bin/claude"
 
-# Deterministic cost + live-sessions seams (real ones would probe the runner's
-# router DB / process table — variance this suite does not want).
-cat >"$TMP/bin/cost-stub.py" <<'STUB'
-print('{"window_cost_usd": 1.25, "tokens": 10}')
-STUB
-cat >"$TMP/bin/live-sessions-stub.js" <<'STUB'
-console.log("[]");
-STUB
+printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/gh"
+chmod +x "$TMP/bin/gh"
 
 export PATH="$TMP/bin:$PATH"
 export CURL_CALLS="$TMP/curl-calls.log" CURL_PAYLOAD="$TMP/payload.json"
 export CLAUDE_CALLS="$TMP/claude-calls.log"
-export DISPATCHER_COST_BIN="$TMP/bin/cost-stub.py"
-export LIVE_SESSIONS_BIN="$TMP/bin/live-sessions-stub.js"
-export DISPATCHER_LEDGER_BIN="$LEDGER"
 # Health probe: the curl stub exits 0 for every call, so `curl -sf .../health`
 # passes and the run proceeds. Host string deliberately not "stub.invalid" so
 # webhook-call greps can never count the health probe.
@@ -127,21 +114,15 @@ mk_repo_with_origin() { # name -> prints "repo_path bare_path"
   git_q "$r" push -q origin main
   printf '%s %s\n' "$r" "$bare"
 }
-mk_worktree() { # repo branch -> prints worktree_path
-  local r="$1"
-  local br="$2"
-  local wt="$TMP/wt-$br"
-  git -C "$r" worktree add -q -b "$br" "$wt"
-  echo "$wt"
-}
+# Where claude-loop puts the worktree for a branch it is given.
+wt_of() { printf '%s/.claude/worktrees/%s\n' "$1" "$2"; }
 
 echo "== C1 (PLANTED NEGATIVE): bg-ceiling kill + no commits must NOT look like success on ANY surface =="
-export DISPATCHER_LEDGER_FILE="$TMP/c1.jsonl"
 read -r R1 _BARE1 <<<"$(mk_repo_with_origin cs-c1)"
-WT1=$(mk_worktree "$R1" cut-c1)
+WT1=$(wt_of "$R1" cut-c1)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
 OUTPUT=$(CLAUDE_STUB_BG_KILL=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R1" "test prompt" --use-worktree "$WT1" --run-id run-c1 2>&1); RC=$?
+  bash "$LOOP" "$R1" "test prompt" cut-c1 --no-pr 2>&1); RC=$?
 [ "$RC" != 0 ] && ok || bad "C1 bg-ceiling-killed run exited 0 (the issue-279 lie)"
 [ "$RC" = 96 ] && ok || bad "C1 exit $RC (want the distinct cut-short code 96)"
 case "$OUTPUT" in
@@ -161,17 +142,13 @@ grep -qF "CUT-SHORT (background-tasks)" <<<"$CONTENT" && ok || bad "C1 Discord p
 grep -q "NOT done" <<<"$CONTENT" && ok || bad "C1 Discord payload does not say stopped-not-done: $CONTENT"
 grep -q "no commits produced" <<<"$CONTENT" && ok || bad "C1 Discord payload lacks no-commits-produced: $CONTENT"
 grep -q "finished OK" <<<"$CONTENT" && bad "C1 Discord payload claims finished OK: $CONTENT" || ok
-ROW=$(jq -R -c 'fromjson? | select(.event=="ended" and .run_id=="run-c1")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-printf '%s' "$ROW" | jq -e '.stopped == "background-tasks" and .empty == true and .exit == 96' >/dev/null 2>&1 && ok \
-  || bad "C1 ended row lacks stopped:background-tasks / empty:true / exit 96: $ROW"
 
 echo "== C2 (PLANTED NEGATIVE): a clean run that commits nothing trips the empty-delivery backstop; exit stays 0 =="
-export DISPATCHER_LEDGER_FILE="$TMP/c2.jsonl"
 read -r R2 _BARE2 <<<"$(mk_repo_with_origin cs-c2)"
-WT2=$(mk_worktree "$R2" cut-c2)
+WT2=$(wt_of "$R2" cut-c2)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
 OUTPUT=$(DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R2" "test prompt" --use-worktree "$WT2" --run-id run-c2 2>&1); RC=$?
+  bash "$LOOP" "$R2" "test prompt" cut-c2 --no-pr 2>&1); RC=$?
 [ "$RC" = 0 ] && ok || bad "C2 empty clean run exit $RC (want 0 — visibility, not failure)"
 case "$OUTPUT" in
   *"==> done. Review the work, then merge or discard:"*) bad "C2 PLANTED NEGATIVE: empty run printed the clean done text:
@@ -186,17 +163,13 @@ LOG2=$(printf '%s\n' "$OUTPUT" | sed -n 's/^==> log:[[:space:]]*//p')
 CONTENT=$(jq -r .content "$CURL_PAYLOAD" 2>/dev/null)
 grep -q "finished OK" <<<"$CONTENT" && ok || bad "C2 Discord payload lacks finished OK (empty is visibility, not failure): $CONTENT"
 grep -q "no commits produced" <<<"$CONTENT" && ok || bad "C2 Discord payload lacks no-commits-produced: $CONTENT"
-ROW=$(jq -R -c 'fromjson? | select(.event=="ended" and .run_id=="run-c2")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-printf '%s' "$ROW" | jq -e '.empty == true and (has("stopped") | not) and .exit == 0' >/dev/null 2>&1 && ok \
-  || bad "C2 ended row lacks empty:true (or grew stopped / nonzero exit): $ROW"
 
 echo "== C3 (control): a committing clean run's surfaces stay byte-identical; the raised bg ceiling reaches claude's env =="
-export DISPATCHER_LEDGER_FILE="$TMP/c3.jsonl"
 read -r R3 _BARE3 <<<"$(mk_repo_with_origin cs-c3)"
-WT3=$(mk_worktree "$R3" cut-c3)
+WT3=$(wt_of "$R3" cut-c3)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
 OUTPUT=$(CLAUDE_STUB_COMMIT=1 CEILING_CHECK_FILE="$TMP/ceiling-c3" DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R3" "test prompt" --use-worktree "$WT3" --run-id run-c3 2>&1); RC=$?
+  bash "$LOOP" "$R3" "test prompt" cut-c3 --no-pr 2>&1); RC=$?
 [ "$RC" = 0 ] && ok || bad "C3 clean committing run exit $RC (want 0)"
 case "$OUTPUT" in
   *"==> done. Review the work, then merge or discard:"*) ok ;;
@@ -209,9 +182,6 @@ CONTENT=$(jq -r .content "$CURL_PAYLOAD" 2>/dev/null)
 LOG3=$(printf '%s\n' "$OUTPUT" | sed -n 's/^==> log:[[:space:]]*//p')
 grep -q "finished OK" "$LOG3" && ok || bad "C3 routine completion must remain logged"
 grep -q "no commits produced" <<<"$CONTENT" && bad "C3 Discord payload wrongly claims no commits: $CONTENT" || ok
-ROW=$(jq -R -c 'fromjson? | select(.event=="ended" and .run_id=="run-c3")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-printf '%s' "$ROW" | jq -e '(has("stopped") | not) and (has("empty") | not) and .exit == 0' >/dev/null 2>&1 && ok \
-  || bad "C3 clean committing ended row grew stopped/empty keys: $ROW"
 # Scope item 5: with nothing pre-set, the wrapper aligns the SDK's bg-wait
 # ceiling with the wall-clock fence default, not the stock 600s. The default
 # is three hours since dotfiles#968 (was one hour); the pin follows the fence.
@@ -219,18 +189,15 @@ printf '%s' "$ROW" | jq -e '(has("stopped") | not) and (has("empty") | not) and 
   || bad "C3 claude env CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=$(cat "$TMP/ceiling-c3" 2>/dev/null) (want 10800000)"
 
 echo "== C4: a bg-ceiling kill AFTER commits landed is cut-short (not empty), and the commits still reach the PR =="
-export DISPATCHER_LEDGER_FILE="$TMP/c4.jsonl"
 read -r R4 BARE4 <<<"$(mk_repo_with_origin cs-c4)"
-WT4=$(mk_worktree "$R4" cut-c4)
+WT4=$(wt_of "$R4" cut-c4)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
-OUTPUT=$(CLAUDE_STUB_BG_KILL=1 CLAUDE_STUB_COMMIT=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R4" "test prompt" --use-worktree "$WT4" --run-id run-c4 2>&1); RC=$?
+OUTPUT=$(GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t \
+  CLAUDE_STUB_BG_KILL=1 CLAUDE_STUB_COMMIT=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
+  bash "$LOOP" "$R4" "test prompt" cut-c4 2>&1); RC=$?
 [ "$RC" = 96 ] && ok || bad "C4 exit $RC (want 96)"
 case "$OUTPUT" in *"CUT-SHORT (background-tasks)"*) ok ;; *) bad "C4 output lacks CUT-SHORT: $OUTPUT" ;; esac
 case "$OUTPUT" in *"no commits produced"*) bad "C4 committing run wrongly claimed no commits produced: $OUTPUT" ;; *) ok ;; esac
-ROW=$(jq -R -c 'fromjson? | select(.event=="ended" and .run_id=="run-c4")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-printf '%s' "$ROW" | jq -e '.stopped == "background-tasks" and (has("empty") | not)' >/dev/null 2>&1 && ok \
-  || bad "C4 ended row wrong (want stopped:background-tasks, no empty key): $ROW"
 # The kill must not strand the delivered commits: the post-run push still ran.
 WANT_SHA=$(git -C "$WT4" rev-parse HEAD)
 GOT_SHA=$(git -C "$BARE4" rev-parse cut-c4 2>/dev/null)
@@ -238,76 +205,53 @@ GOT_SHA=$(git -C "$BARE4" rev-parse cut-c4 2>/dev/null)
   || bad "C4 commits did not reach the origin branch (want $WANT_SHA got $GOT_SHA)"
 
 echo "== C5: a pre-set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS wins over the aligned default =="
-export DISPATCHER_LEDGER_FILE="$TMP/c5.jsonl"
 read -r R5 _BARE5 <<<"$(mk_repo_with_origin cs-c5)"
-WT5=$(mk_worktree "$R5" cut-c5)
+WT5=$(wt_of "$R5" cut-c5)
 : >"$CLAUDE_CALLS"
 CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=1234 CLAUDE_STUB_COMMIT=1 CEILING_CHECK_FILE="$TMP/ceiling-c5" \
   DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R5" "test prompt" --use-worktree "$WT5" --run-id run-c5 >/dev/null 2>&1; RC=$?
+  bash "$LOOP" "$R5" "test prompt" cut-c5 --no-pr >/dev/null 2>&1; RC=$?
 [ "$RC" = 0 ] && ok || bad "C5 exit $RC"
 [ "$(cat "$TMP/ceiling-c5" 2>/dev/null)" = "1234" ] && ok \
   || bad "C5 pre-set ceiling did not win: $(cat "$TMP/ceiling-c5" 2>/dev/null)"
 
 echo "== C5b (inward vet): a pre-set ceiling of 0 (wait forever) is overridden to the wall-clock value =="
-export DISPATCHER_LEDGER_FILE="$TMP/c5b.jsonl"
 read -r R5B _BARE5B <<<"$(mk_repo_with_origin cs-c5b)"
-WT5B=$(mk_worktree "$R5B" cut-c5b)
+WT5B=$(wt_of "$R5B" cut-c5b)
 : >"$CLAUDE_CALLS"
 CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 CLAUDE_STUB_COMMIT=1 CEILING_CHECK_FILE="$TMP/ceiling-c5b" \
   DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R5B" "test prompt" --use-worktree "$WT5B" --run-id run-c5b >/dev/null 2>&1; RC=$?
+  bash "$LOOP" "$R5B" "test prompt" cut-c5b --no-pr >/dev/null 2>&1; RC=$?
 [ "$RC" = 0 ] && ok || bad "C5b exit $RC"
 [ "$(cat "$TMP/ceiling-c5b" 2>/dev/null)" = "10800000" ] && ok \
   || bad "C5b ceiling=0 (unfenced idle wait) was not overridden: $(cat "$TMP/ceiling-c5b" 2>/dev/null) (want 10800000)"
 
 echo "== C6: a run that merely mentions the ceiling string is NOT read as killed (mid-line AND bare column-0 prefix) =="
-export DISPATCHER_LEDGER_FILE="$TMP/c6.jsonl"
 read -r R6 _BARE6 <<<"$(mk_repo_with_origin cs-c6)"
-WT6=$(mk_worktree "$R6" cut-c6)
+WT6=$(wt_of "$R6" cut-c6)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
 OUTPUT=$(CLAUDE_STUB_MENTION=1 CLAUDE_STUB_COMMIT=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R6" "test prompt" --use-worktree "$WT6" --run-id run-c6 2>&1); RC=$?
+  bash "$LOOP" "$R6" "test prompt" cut-c6 --no-pr 2>&1); RC=$?
 [ "$RC" = 0 ] && ok || bad "C6 exit $RC (a mid-line mention must not read as a kill)"
 case "$OUTPUT" in *"CUT-SHORT"*) bad "C6 mid-line mention tripped the cut-short detector: $OUTPUT" ;; *) ok ;; esac
-ROW=$(jq -R -c 'fromjson? | select(.event=="ended" and .run_id=="run-c6")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-printf '%s' "$ROW" | jq -e 'has("stopped") | not' >/dev/null 2>&1 && ok || bad "C6 row grew a stopped key: $ROW"
-
-echo "== C7 (move 7): an empty-delivery run still pushes (a bare ref move), the log says no PR was opened, and nothing is recorded as a PR =="
-export DISPATCHER_LEDGER_FILE="$TMP/c7.jsonl"
-read -r R7 _BARE7 <<<"$(mk_repo_with_origin cs-c7)"
-WT7=$(mk_worktree "$R7" cut-c7)
-: >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
-OUTPUT=$(DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R7" "test prompt" --use-worktree "$WT7" --run-id run-c7 2>&1); RC=$?
-[ "$RC" = 0 ] && ok || bad "C7 empty clean run exit $RC (want 0 -- visibility, not failure)"
-case "$OUTPUT" in *"no commits produced"*) ok ;; *) bad "C7 output lacks no-commits-produced: $OUTPUT" ;; esac
-ROW=$(jq -R -c 'fromjson? | select(.event=="ended" and .run_id=="run-c7")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-printf '%s' "$ROW" | jq -e '.empty == true and (has("stopped") | not) and .exit == 0' >/dev/null 2>&1 && ok \
-  || bad "C7 ended row lacks empty:true (or grew stopped / nonzero exit): $ROW"
-PR_OPENED_ROW=$(jq -R -c 'fromjson? | select(.run_id=="run-c7" and .event=="pr-opened")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-[ -z "$PR_OPENED_ROW" ] && ok || bad "C7 no pr-opened row should exist: nothing opens a PR after a --use-worktree push: $PR_OPENED_ROW"
-LOG7=$(printf '%s\n' "$OUTPUT" | sed -n 's/^==> log:[[:space:]]*//p')
-{ [ -n "$LOG7" ] && grep -q -F "==> pushed cut-c7; no PR opened (open one with: gh pr create --head cut-c7)" "$LOG7" 2>/dev/null; } && ok || bad "C7 run log must say the push opened no PR: log=$LOG7"
-{ [ -n "$LOG7" ] && grep -q -F "tracking PR" "$LOG7" 2>/dev/null; } && bad "C7 run log claims a tracking PR over a no-content outcome: log=$LOG7" || ok
 
 echo
 echo '== A1728-unhandled-stop: committing worker terminated mid-task must still notify =='
 read -r RA _BAREA <<<"$(mk_repo_with_origin cs-a1728)"
-WTA=$(mk_worktree "$RA" cut-a1728)
+WTA=$(wt_of "$RA" cut-a1728)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"
 OUTPUT=$(CLAUDE_STUB_COMMIT=1 CLAUDE_STUB_BG_KILL=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$RA" "test prompt" --use-worktree "$WTA" --run-id run-a1728 2>&1); RC=$?
+  bash "$LOOP" "$RA" "test prompt" cut-a1728 --no-pr 2>&1); RC=$?
 [ "$RC" = 96 ] && ok || bad "A1728 unhandled stop exit $RC"
 CONTENT=$(jq -r .content "$CURL_PAYLOAD" 2>/dev/null)
 grep -q 'NOT done' <<<"$CONTENT" && ok || bad 'A1728 unhandled stop must remain visible even after commits'
 
 echo '== C8: a worktree whose state cannot be read is never reported clean or done =='
 read -r R8 _BARE8 <<<"$(mk_repo_with_origin cs-c8)"
-WT8=$(mk_worktree "$R8" cut-c8)
+WT8=$(wt_of "$R8" cut-c8)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"
 OUTPUT=$(CLAUDE_STUB_COMMIT=1 CLAUDE_STUB_BREAK_INDEX=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R8" "test prompt" --use-worktree "$WT8" --run-id run-c8 2>&1); RC=$?
+  bash "$LOOP" "$R8" "test prompt" cut-c8 --no-pr 2>&1); RC=$?
 [ "$RC" = 0 ] && ok || bad "C8 exit $RC (want the worker's own 0)"
 case "$OUTPUT" in *"worktree state unknown"*) ok ;; *) bad "C8 output lacks the unknown state: $OUTPUT" ;; esac
 case "$OUTPUT" in *"done. Review the work"*) bad "C8 reported a bare done: $OUTPUT" ;; *) ok ;; esac

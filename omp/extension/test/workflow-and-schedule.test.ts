@@ -2,10 +2,10 @@
 // Runs under both node --test and bun test via harness.ts.
 
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "./harness.ts";
 import {
   mapAgentOptions,
@@ -17,6 +17,7 @@ import { createScheduleWakeup } from "../modules/70-schedule.ts";
 import { mapToolCall } from "../lib/tool-map.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
+const FIXTURE_WORKFLOW = fileURLToPath(new URL("./fixtures/fixture-review.js", import.meta.url));
 
 test("workflow-shim rewrites export const meta, runs parallel agents with schema validation, and resolves failed agents to null", async () => {
   const src = `
@@ -67,76 +68,70 @@ await agent("bad", { schema });
   );
 });
 
-test("U13 spike: workflows/review-adversarial-first.js parses and runs cleanly through workflow-shim on a branch target", async () => {
-  const wfPath = path.join(REPO_ROOT, "workflows", "review-adversarial-first.js");
-  const source = readFileSync(wfPath, "utf8");
-  const out = await runWorkflowSource(source, {
-    args: { target: "HEAD~1..HEAD", scratch_root: "/tmp" },
-    spawnAgent: async (_prompt, mapped) => {
-      if (mapped.label === "Own-doctrine conformance" || mapped.label === "Strongest-lever correctness attack" || mapped.label === "No-op / regression lens") {
-        return JSON.stringify({
-          diff_lines_read: 12,
-          findings: [],
-        });
-      }
-      // Collect stage for branch/path target
-      return JSON.stringify({
-        is_pr: false,
-        files: ["omp/workflow-shim.js"],
-        diff_path: "/tmp/review-adversarial-first.12345678/diff.patch",
-        diff_line_count: 12,
-        first_line: "diff --git a/omp/workflow-shim.js b/omp/workflow-shim.js",
-        scratch_dir: "/tmp/review-adversarial-first.12345678",
-      });
-    },
+test("U13 spike: a whole workflow script parses and runs cleanly through workflow-shim", async () => {
+  const out = await runWorkflowSource(readFileSync(FIXTURE_WORKFLOW, "utf8"), {
+    args: { target: "HEAD~1..HEAD" },
+    spawnAgent: async (_prompt, mapped) =>
+      JSON.stringify(mapped.label === "Collect" ? { files: ["omp/workflow-shim.js"] } : { findings: [] }),
   });
-  assert.equal(out.meta.name, "review-adversarial-first");
-  assert.ok(out.phases.includes("Collect"));
-  assert.ok(out.phases.includes("Lenses"));
-  assert.ok(out.phases.includes("Judge"));
+  assert.equal(out.meta.name, "fixture-review");
+  assert.deepEqual(out.phases, ["Collect", "Lenses", "Judge"]);
   assert.equal(out.result && out.result.verdict, "CLEAN");
 });
 
 test("60-workflow command resolves only trusted stack workflows, rejects shadowing cwd, traversal, and symlink escapes", async () => {
-  assert.deepEqual(parseWorkflowCommandArgs("review-adversarial-first 1277 repo=StartupBros-com/hov-stack"), {
-    name: "review-adversarial-first",
+  assert.deepEqual(parseWorkflowCommandArgs("fixture-review 1277 repo=StartupBros-com/hov-stack"), {
+    name: "fixture-review",
     args: { target: "1277", repo: "StartupBros-com/hov-stack" },
   });
-  const trustedScript = path.join(REPO_ROOT, "workflows", "review-adversarial-first.js");
-  assert.equal(resolveWorkflowPath("review-adversarial-first"), trustedScript);
   assert.equal(mapAgentOptions({ agentType: "lean-reader" }).agent, "hov-reader");
 
-  // Shadowing workflows/ inside an untrusted cwd must NOT win over trusted stack workflows.
-  const scratch = mkdtempSync(path.join(os.tmpdir(), "omp-wf-trust-"));
+  const scratch = realpathSync(mkdtempSync(path.join(os.tmpdir(), "omp-wf-trust-")));
   try {
+    // The stack ships no workflow of its own, so the command runs from a copy of the stack
+    // whose trusted workflows/ root holds the fixture.
+    const stack = path.join(scratch, "stack");
+    const trustedRoot = path.join(stack, "workflows");
+    const trustedScript = path.join(trustedRoot, "fixture-review.js");
+    mkdirSync(path.join(stack, "omp", "extension", "modules"), { recursive: true });
+    mkdirSync(trustedRoot);
+    writeFileSync(path.join(stack, "package.json"), '{"type":"module"}\n');
+    for (const file of ["omp/workflow-shim.js", "omp/extension/modules/60-workflow.ts"]) {
+      copyFileSync(path.join(REPO_ROOT, file), path.join(stack, file));
+    }
+    copyFileSync(FIXTURE_WORKFLOW, trustedScript);
+    const copy = await import(pathToFileURL(path.join(stack, "omp", "extension", "modules", "60-workflow.ts")).href);
+    assert.equal(copy.resolveWorkflowPath("fixture-review"), trustedScript);
+
+    // Shadowing workflows/ inside an untrusted cwd must NOT win over trusted stack workflows.
     const shadowDir = path.join(scratch, "untrusted-repo", "workflows");
     mkdirSync(shadowDir, { recursive: true });
-    const evilShadow = path.join(shadowDir, "review-adversarial-first.js");
+    const evilShadow = path.join(shadowDir, "fixture-review.js");
     writeFileSync(evilShadow, "throw new Error('PWNED_FROM_SHADOW');\n");
 
     const registered = {};
     const sentPrompts = [];
-    workflowCommand({
+    copy.default({
       registerCommand: (cmd, def) => { registered[cmd] = def; },
       sendUserMessage: msg => sentPrompts.push(msg),
     });
     assert.ok(registered.workflow, "/workflow command must register");
-    await registered.workflow.handler("review-adversarial-first HEAD", { cwd: path.join(scratch, "untrusted-repo"), ui: { notify: () => {} } });
+    await registered.workflow.handler("fixture-review HEAD", { cwd: path.join(scratch, "untrusted-repo"), ui: { notify: () => {} } });
     assert.equal(sentPrompts.length, 1);
     assert.ok(sentPrompts[0].includes(trustedScript), "handler must resolve trusted stack workflow");
     assert.ok(!sentPrompts[0].includes(evilShadow), "handler must ignore untrusted cwd shadow");
 
     // Traversal, absolute paths, and symlink escapes must all be refused.
-    assert.equal(resolveWorkflowPath("../omp/workflow-shim.js"), null);
-    assert.equal(resolveWorkflowPath(evilShadow), null);
-    assert.equal(resolveWorkflowPath("sub/review-adversarial-first"), null);
+    assert.equal(copy.resolveWorkflowPath("../omp/workflow-shim.js"), null);
+    assert.equal(copy.resolveWorkflowPath(evilShadow), null);
+    assert.equal(copy.resolveWorkflowPath("sub/fixture-review"), null);
 
     const fakeRoot = path.join(scratch, "stack-wf");
     mkdirSync(fakeRoot, { recursive: true });
     const outside = path.join(scratch, "outside.js");
     writeFileSync(outside, "export const meta = {};\n");
     symlinkSync(outside, path.join(fakeRoot, "escape.js"));
-    assert.equal(resolveWorkflowPath("escape", fakeRoot), null);
+    assert.equal(copy.resolveWorkflowPath("escape", fakeRoot), null);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

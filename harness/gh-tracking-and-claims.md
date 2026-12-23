@@ -389,10 +389,8 @@ for the operator. Since the owner fleet and dispatcher retired on 2026-10-17
 (dotfiles#1873) nothing finishes them unattended: a session finishes one
 in-session under merge-and-end (`CLAUDE.md`), merging after CI,
 or closes it.
-Pick one up only after its run has ended: the branch is
-`loop/<run_id>`, and the ledger (`~/.claude/logs/dispatcher-ledger.jsonl`
-unless `DISPATCHER_LEDGER_FILE` is set) holds an `"event":"ended"` row for
-that `run_id`. A named product choice stays the operator's: leave the PR open
+Pick one up only when no run is still pushing to its `loop/<run_id>` branch.
+A named product choice stays the operator's: leave the PR open
 with the choice named on it.
 
 ## Known limits

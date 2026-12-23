@@ -5,17 +5,14 @@
 # writes at $CLAUDE_LOOP_STOP_MARKER. This suite pins the wrapper's side of
 # that seam — it exports the per-run path, the (stubbed) run writes it there,
 # and the wrapper must read it back — plus every surface the issue's AC names:
-# distinct nonzero exit, `stopped:"budget"` on the ledger's ended row, a
+# distinct nonzero exit, a
 # stopped-not-done Discord message naming the worktree and its uncommitted
 # state, and a wrapper log line naming uncommitted work. The hook's side
 # (hardStop writes the marker; a soft deny does not) is pinned in
 # hooks/tests/loop-guard.test.js.
 #
 # Stub layout mirrors discord-notify.test.sh: PATH-stubbed curl (health probe
-# + Discord posts) and claude; stubbed cost/live-sessions seams for
-# determinism; dispatcher-ledger.sh is REAL, hermetic purely via
-# DISPATCHER_LEDGER_FILE, so the --stopped row lands through the actual
-# append path, never a hand-rolled guess at it.
+# + Discord posts) and claude.
 #
 # Planted negative (contract-required, issue #562): B1 — a stubbed run that
 # simulates the budget hard-stop with a dirty tree must NOT print the clean
@@ -26,7 +23,6 @@ set -uo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)  # repo root
 LOOP="$HERE/bin/claude-loop.sh"
-LEDGER="$HERE/scripts/dispatcher-ledger.sh"
 TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 export HOME="$TMP/home"; mkdir -p "$HOME"
@@ -36,7 +32,6 @@ ok()  { pass=$((pass+1)); }
 bad() { fail=$((fail+1)); echo "FAIL: $*" >&2; }
 
 bash -n "$LOOP" || { echo "FAIL: $LOOP does not parse" >&2; exit 1; }
-bash -n "$LEDGER" || { echo "FAIL: $LEDGER does not parse" >&2; exit 1; }
 
 mkdir -p "$TMP/bin"
 cat >"$TMP/bin/curl" <<'STUB'
@@ -98,21 +93,9 @@ exit "${CLAUDE_STUB_RC:-0}"
 STUB
 chmod +x "$TMP/bin/claude"
 
-# Deterministic cost + live-sessions seams (real ones would probe the runner's
-# router DB / process table — variance this suite does not want).
-cat >"$TMP/bin/cost-stub.py" <<'STUB'
-print('{"window_cost_usd": 1.25, "tokens": 10}')
-STUB
-cat >"$TMP/bin/live-sessions-stub.js" <<'STUB'
-console.log("[]");
-STUB
-
 export PATH="$TMP/bin:$PATH"
 export CURL_CALLS="$TMP/curl-calls.log" CURL_PAYLOAD="$TMP/payload.json"
 export CLAUDE_CALLS="$TMP/claude-calls.log"
-export DISPATCHER_COST_BIN="$TMP/bin/cost-stub.py"
-export LIVE_SESSIONS_BIN="$TMP/bin/live-sessions-stub.js"
-export DISPATCHER_LEDGER_BIN="$LEDGER"
 # Health probe: the curl stub exits 0 for every call, so `curl -sf .../health`
 # passes and the run proceeds. Host string deliberately not "stub.invalid" so
 # webhook-call greps can never count the health probe.
@@ -128,21 +111,15 @@ mk_repo_with_origin() { # name -> prints "repo_path bare_path"
   git_q "$r" push -q origin main
   printf '%s %s\n' "$r" "$bare"
 }
-mk_worktree() { # repo branch -> prints worktree_path
-  local r="$1"
-  local br="$2"
-  local wt="$TMP/wt-$br"
-  git -C "$r" worktree add -q -b "$br" "$wt"
-  echo "$wt"
-}
+# Where claude-loop puts the worktree for a branch it is given.
+wt_of() { printf '%s/.claude/worktrees/%s\n' "$1" "$2"; }
 
 echo "== B1 (PLANTED NEGATIVE): budget hard-stop + dirty tree must NOT look like success on ANY surface =="
-export DISPATCHER_LEDGER_FILE="$TMP/b1.jsonl"
 read -r R1 _BARE1 <<<"$(mk_repo_with_origin bs-b1)"
-WT1=$(mk_worktree "$R1" budget-b1)
+WT1=$(wt_of "$R1" budget-b1)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
 OUTPUT=$(CLAUDE_STUB_BUDGET_STOP=1 CLAUDE_STUB_DIRTY=2 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R1" "test prompt" --use-worktree "$WT1" --run-id run-b1 2>&1); RC=$?
+  bash "$LOOP" "$R1" "test prompt" budget-b1 --no-pr 2>&1); RC=$?
 # Exit: nonzero, and specifically the wrapper's distinct budget-stop code —
 # claude itself exited 0, so a pass here proves the wrapper substituted it.
 [ "$RC" != 0 ] && ok || bad "B1 budget-stopped run exited 0 (the #558 lie)"
@@ -170,20 +147,15 @@ grep -q "NOT done" <<<"$CONTENT" && ok || bad "B1 Discord payload does not say s
 grep -qF "$WT1" <<<"$CONTENT" && ok || bad "B1 Discord payload does not name the worktree: $CONTENT"
 grep -q "2 files modified but uncommitted" <<<"$CONTENT" && ok || bad "B1 Discord payload lacks the uncommitted state: $CONTENT"
 grep -q "finished OK" <<<"$CONTENT" && bad "B1 Discord payload claims finished OK: $CONTENT" || ok
-# Ledger: the ended row carries the budget-stop marker and the substituted exit.
-ROW=$(jq -R -c 'fromjson? | select(.event=="ended" and .run_id=="run-b1")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-printf '%s' "$ROW" | jq -e '.stopped == "budget" and .exit == 97' >/dev/null 2>&1 && ok \
-  || bad "B1 ended row lacks stopped:budget / exit 97: $ROW"
 
 echo "== B2 (control): a genuinely clean, committing run's surfaces are byte-identical to before =="
-export DISPATCHER_LEDGER_FILE="$TMP/b2.jsonl"
 read -r R2 _BARE2 <<<"$(mk_repo_with_origin bs-b2)"
-WT2=$(mk_worktree "$R2" budget-b2)
+WT2=$(wt_of "$R2" budget-b2)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
 OUTPUT=$(CLAUDE_STUB_COMMIT=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
   ANTHROPIC_BASE_URL=http://127.0.0.1:8788 ANTHROPIC_MODEL= ANTHROPIC_CUSTOM_HEADERS= \
   ANTHROPIC_DEFAULT_FABLE_MODEL= \
-  bash "$LOOP" "$R2" "test prompt" --use-worktree "$WT2" --run-id run-b2 2>&1); RC=$?
+  bash "$LOOP" "$R2" "test prompt" budget-b2 --no-pr 2>&1); RC=$?
 [ "$RC" = 0 ] && ok || bad "B2 clean run exit $RC (want 0)"
 # The exact pre-#562 done line, unchanged.
 case "$OUTPUT" in
@@ -197,14 +169,6 @@ CONTENT=$(jq -r .content "$CURL_PAYLOAD" 2>/dev/null)
 [ ! -s "$CURL_PAYLOAD" ] && ok || bad "A1728-routine-start-finishedOK must be silent: $CONTENT"
 LOG2=$(printf '%s\n' "$OUTPUT" | sed -n 's/^==> log:[[:space:]]*//p')
 grep -q "finished OK" "$LOG2" && ok || bad "A1728 routine completion must remain logged"
-# A clean ended row must NOT grow a stopped key (shape unchanged).
-ROW=$(jq -R -c 'fromjson? | select(.event=="ended" and .run_id=="run-b2")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-printf '%s' "$ROW" | jq -e '(has("stopped") | not) and .exit == 0' >/dev/null 2>&1 && ok \
-  || bad "B2 clean ended row wrong (stopped key present, or exit != 0): $ROW"
-# Issue #583: a committing run's row and surfaces are untouched by the
-# empty-delivery backstop.
-printf '%s' "$ROW" | jq -e 'has("empty") | not' >/dev/null 2>&1 && ok \
-  || bad "B2 clean committing ended row grew an empty key: $ROW"
 case "$OUTPUT" in *"no commits produced"*) bad "B2 clean committing run claimed no commits produced: $OUTPUT" ;; *) ok ;; esac
 # The wrapper passes its compiled-in $60 default to claude when no env is set.
 grep -q -- "--max-budget-usd 60" "$CLAUDE_CALLS" && ok \
@@ -234,12 +198,11 @@ grep -q -F -- "env:CLAUDE_LOOP_MAX=1000 env:CLAUDE_LOOP_MAX_MS=10800000" "$CLAUD
   || bad "B2 child env lacks the default loop-guard fences 1000 calls / 10800000 ms (dotfiles#968): $(grep 'env:CLAUDE_LOOP' "$CLAUDE_CALLS")"
 
 echo "== B3: a clean-exit run with a dirty tree never reports a bare done =="
-export DISPATCHER_LEDGER_FILE="$TMP/b3.jsonl"
 read -r R3 _BARE3 <<<"$(mk_repo_with_origin bs-b3)"
-WT3=$(mk_worktree "$R3" budget-b3)
+WT3=$(wt_of "$R3" budget-b3)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
 OUTPUT=$(CLAUDE_STUB_DIRTY=2 CLAUDE_LOOP_MAX_USD=33.5 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R3" "test prompt" --use-worktree "$WT3" --run-id run-b3 2>&1); RC=$?
+  bash "$LOOP" "$R3" "test prompt" budget-b3 --no-pr 2>&1); RC=$?
 [ "$RC" = 0 ] && ok || bad "B3 exit $RC (dirty-but-clean run is still exit 0 — visibility, not failure)"
 case "$OUTPUT" in
   *"done — but 2 files modified but uncommitted"*) ok ;;
@@ -252,9 +215,6 @@ CONTENT=$(jq -r .content "$CURL_PAYLOAD" 2>/dev/null)
 grep -q "finished OK" <<<"$CONTENT" && ok || bad "B3 Discord payload lacks finished OK: $CONTENT"
 grep -q "2 files modified but uncommitted" <<<"$CONTENT" && ok \
   || bad "B3 Discord payload does not warn about the uncommitted work: $CONTENT"
-ROW=$(jq -R -c 'fromjson? | select(.event=="ended" and .run_id=="run-b3")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-printf '%s' "$ROW" | jq -e 'has("stopped") | not' >/dev/null 2>&1 && ok \
-  || bad "B3 dirty-but-clean ended row must not carry a stopped key: $ROW"
 # The per-run env override still reaches claude's argv (decimals allowed).
 grep -q -- "--max-budget-usd 33.5" "$CLAUDE_CALLS" && ok \
   || bad "B3 claude argv lacks the CLAUDE_LOOP_MAX_USD=33.5 override: $(cat "$CLAUDE_CALLS")"
@@ -263,21 +223,17 @@ echo "== B4 (issue #562 follow-up): a failed PRIMARY marker write must not resur
 # The refute-lens EISDIR probe: hard stop fired, primary marker never landed,
 # wrapper printed the clean done text with exit 0. The guard now also writes a
 # state-dir fallback; the wrapper must detect the stop from that path alone.
-export DISPATCHER_LEDGER_FILE="$TMP/b4.jsonl"
 read -r R4 _BARE4 <<<"$(mk_repo_with_origin bs-b4)"
-WT4=$(mk_worktree "$R4" budget-b4)
+WT4=$(wt_of "$R4" budget-b4)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
 OUTPUT=$(CLAUDE_STUB_BUDGET_STOP_FALLBACK_ONLY=1 CLAUDE_STUB_DIRTY=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R4" "test prompt" --use-worktree "$WT4" --run-id run-b4 2>&1); RC=$?
+  bash "$LOOP" "$R4" "test prompt" budget-b4 --no-pr 2>&1); RC=$?
 [ "$RC" = 97 ] && ok || bad "B4 fallback-only stop exited $RC (want 97 — primary-write failure must not read as success)"
 case "$OUTPUT" in
   *"done. Review the work"*) bad "B4 fallback-only stop printed the clean done text (the EISDIR false-success)" ;;
   *) ok ;;
 esac
 case "$OUTPUT" in *"BUDGET-STOPPED"*) ok ;; *) bad "B4 output lacks BUDGET-STOPPED: $OUTPUT" ;; esac
-ROW=$(jq -R -c 'fromjson? | select(.event=="ended" and .run_id=="run-b4")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null)
-printf '%s' "$ROW" | jq -e '.stopped == "budget"' >/dev/null 2>&1 && ok \
-  || bad "B4 ended row lacks stopped:budget: $ROW"
 # Consumed on read: the fallback dir must not accumulate this run's marker.
 FB4="$HOME/.claude/.loop-state/stop-markers"
 if ls "$FB4" 2>/dev/null | grep -q "budget-b4"; then
@@ -288,10 +244,9 @@ fi
 
 echo "== B5 (issue #562 follow-up): same-second launches can no longer share a marker path =="
 # The refute-lens collision probe: LOG was repo+branch+seconds, so run B's
-# pre-clear erased run A's marker and A reported clean. LOG now embeds run id
-# + pid; two same-second runs with identical repo basename AND branch name
+# pre-clear erased run A's marker and A reported clean. LOG now embeds the
+# pid; two same-second runs with identical repo basename AND branch name
 # must produce distinct logs and BOTH report their stops.
-export DISPATCHER_LEDGER_FILE="$TMP/b5.jsonl"
 mkdir -p "$TMP/x" "$TMP/y"
 git init -q --bare "$TMP/x/bs-b5.git"; git init -q --bare "$TMP/y/bs-b5.git"
 mkdir -p "$TMP/x/bs-b5" "$TMP/y/bs-b5"
@@ -301,15 +256,13 @@ for d in "$TMP/x/bs-b5" "$TMP/y/bs-b5"; do
   git -C "$d" remote add origin "$d.git"
   git -C "$d" push -q origin main
 done
-WT5A=$(cd "$TMP/x/bs-b5" && git worktree add -q -b budget-b5 "$TMP/x/wt-b5" >/dev/null 2>&1; echo "$TMP/x/wt-b5")
-WT5B=$(cd "$TMP/y/bs-b5" && git worktree add -q -b budget-b5 "$TMP/y/wt-b5" >/dev/null 2>&1; echo "$TMP/y/wt-b5")
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
 OUT_A_FILE="$TMP/b5-a.out"; OUT_B_FILE="$TMP/b5-b.out"
 CLAUDE_STUB_BUDGET_STOP=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$TMP/x/bs-b5" "test prompt" --use-worktree "$WT5A" --run-id run-b5a >"$OUT_A_FILE" 2>&1 &
+  bash "$LOOP" "$TMP/x/bs-b5" "test prompt" budget-b5 --no-pr >"$OUT_A_FILE" 2>&1 &
 PID_A=$!
 CLAUDE_STUB_BUDGET_STOP=1 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$TMP/y/bs-b5" "test prompt" --use-worktree "$WT5B" --run-id run-b5b >"$OUT_B_FILE" 2>&1 &
+  bash "$LOOP" "$TMP/y/bs-b5" "test prompt" budget-b5 --no-pr >"$OUT_B_FILE" 2>&1 &
 PID_B=$!
 RC_A=0; RC_B=0
 wait "$PID_A" || RC_A=$?
@@ -319,8 +272,8 @@ wait "$PID_B" || RC_B=$?
 LOG_A=$(sed -n 's/^==> log:[[:space:]]*//p' "$OUT_A_FILE"); LOG_B=$(sed -n 's/^==> log:[[:space:]]*//p' "$OUT_B_FILE")
 { [ -n "$LOG_A" ] && [ -n "$LOG_B" ] && [ "$LOG_A" != "$LOG_B" ]; } && ok \
   || bad "B5 log paths must be distinct for same-second same-name launches: A=$LOG_A B=$LOG_B"
-ROWS=$(jq -R -c 'fromjson? | select(.event=="ended" and .stopped=="budget")' "$DISPATCHER_LEDGER_FILE" 2>/dev/null | wc -l | tr -d '[:space:]')
-[ "$ROWS" = 2 ] && ok || bad "B5 want 2 budget-stopped ended rows, got $ROWS"
+grep -q "BUDGET-STOPPED" "$OUT_A_FILE" && grep -q "BUDGET-STOPPED" "$OUT_B_FILE" && ok \
+  || bad "B5 both runs must report their own budget stop"
 
 echo
 echo "claude-loop-budget-stop: $pass passed, $fail failed"
