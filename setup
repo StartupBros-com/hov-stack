@@ -546,7 +546,8 @@ dcg_hook_fix() {  # dcg_hook_fix <dcg_hooked status>
 # The git guard runs only when a hook or a plugin starts it. guard_hooked <settings file>:
 # 0 when a PreToolUse hook for Bash there runs it, 1 when none does, 2 when the file cannot be
 # read or parsed, 3 when disableAllHooks stops every hook, 4 when the entry is there and
-# HOOK_DISABLED or HOOK_PROFILE in the file's env turns the guard off. A command counts only
+# HOOK_DISABLED or HOOK_PROFILE in the file's env turns the guard off, 5 when a Bash hook names
+# the guard in a form this cannot judge, such as one behind timeout. A command counts only
 # as one program, node or node-hook, running a script under this config dir's or checkout's
 # hooks/. It is read, never run.
 guard_hooked() {
@@ -612,10 +613,12 @@ guard_hooked() {
       if (!g || !forBash(g.matcher) || !Array.isArray(g.hooks)) continue;
       for (const h of g.hooks) {
         if (!h || h.type !== "command" || typeof h.command !== "string" || h.async || h.if) continue;
-        found.push(guard(Array.isArray(h.args) ? [h.command, ...h.args].map((w) => expand(String(w))) : split(h.command)));
+        const words = Array.isArray(h.args) ? [h.command, ...h.args].map((w) => expand(String(w))) : split(h.command);
+        const named = /git-guard|hov-hooks\.js\W+bash-all/.test((words || [h.command]).join(" "));
+        found.push(guard(words) || (named ? "unclear" : null));
       }
     }
-    process.exit(found.includes("on") ? 0 : found.includes("off") ? 4 : 1);
+    process.exit(found.includes("on") ? 0 : found.includes("off") ? 4 : found.includes("unclear") ? 5 : 1);
   ' "$1" "$CFG" "$HOV_STACK" "$HOME"
 }
 
@@ -779,13 +782,18 @@ guard_facts() {
       guard_state=unknown guard_why="could not tell whether hov-stack's git guard is running: $why, and 'claude plugin list --json' could not be read"
       return 0
     fi
-    if disabled_of git-guard "$have"; then
+    if [ -n "$(version_of git-guard "$have")" ] && ! disabled_of git-guard "$have"; then guard_by=plugin; return 0; fi
+    if [ "$rc" != 5 ] && disabled_of git-guard "$have"; then
       guard_state=disabled
       guard_why="hov-stack's git guard is not running: $why, and the git-guard@$MARKETPLACE plugin is turned off. To turn it on, run: claude plugin enable git-guard@$MARKETPLACE"
       return 0
     fi
-    if [ -n "$(version_of git-guard "$have")" ]; then guard_by=plugin; return 0; fi
     plugin="the git-guard@$MARKETPLACE plugin is not installed"
+  fi
+  if [ "$rc" = 5 ]; then
+    guard_state=unknown
+    guard_why="could not tell whether hov-stack's git guard is running: a PreToolUse hook for Bash in $CFG/settings.json names it, but not as the plain command setup can check. To be sure, run: $enable, or $copy"
+    return 0
   fi
   # Set up once with the guard, by setup's own record, and without it now: the owner's doing.
   if [ "$rc" = 1 ] && settings_mergeable && guard_hooked "$SEED_BASE"; then

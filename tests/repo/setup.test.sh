@@ -1050,8 +1050,12 @@ for form in "$G" 'node ~/.claude/hooks/PreToolUse/git-guard.js' \
   guard_check form 0 'settings +ok '
 done
 off='settings +(missing|disabled) .*git guard is not running'
-for form in "echo $G" "$G || true" 'node /elsewhere/.claude/hooks/PreToolUse/git-guard.js' \
-  'node "$HOME/.claude/hooks/bin/hov-hooks.js" "whatsapp-guard"' "touch $WORK/ran-user-hook"; do
+for form in "echo $G" "timeout 10 $G" "$G || true" 'node /elsewhere/.claude/hooks/PreToolUse/git-guard.js' \
+  'timeout 10 node "$HOME/.claude/hooks/bin/hov-hooks.js" "bash-all"'; do
+  guard_file Bash "$form"
+  guard_check unclear 1 'settings +unknown .*could not tell whether .*git guard is running'
+done
+for form in 'node "$HOME/.claude/hooks/bin/hov-hooks.js" "whatsapp-guard"' "touch $WORK/ran-user-hook"; do
   guard_file Bash "$form"
   guard_check lookalike 1 "$off"
 done
@@ -1064,7 +1068,7 @@ guard_file Bash "$G" '{"env":{"HOOK_DISABLED":"pre:git-guard"}}'
 guard_check envoff 1 'settings +missing .*HOOK_DISABLED'
 printf '{ "hooks":\n' > "$SG"
 guard_check unparsable 1 'settings +unknown .*could not read'
-ok "only a hook that runs the guard for Bash counts: look-alike commands, another matcher and switched-off hooks do not, unparsable is unknown, and nothing is run"
+ok "only a hook that runs the guard for Bash counts: other commands, another matcher and switched-off hooks do not, a wrapped guard or an unparsable file is unknown, and nothing is run"
 
 printf '{}\n' > "$SG"
 printf 'git-guard@hov 0.1.0 user\n' >> "$FG1/plugins"
@@ -1072,6 +1076,9 @@ guard_check plugin 0 'settings +ok '
 fake_setup "$FG1" "$HG1" "$WORK/guard-plugin-run.log" --no-dcg || fail "setup with the git-guard plugin exited non-zero"
 grep -q -x -F '  - The git guard, from the git-guard@hov plugin.' "$WORK/guard-plugin-run.log" \
   || { tail -n 15 "$WORK/guard-plugin-run.log"; fail "the ending does not name the plugin as the guard"; }
+guard_file Bash "timeout 10 $G"
+guard_check plugin-and-unclear 0 'settings +ok '
+rm "$SG"; printf '{"theme":"dark"}\n' > "$SG"
 echo 'git-guard@hov' > "$FG1/disabled"
 guard_check plugin-off 1 'settings +disabled .*turned off\. .*claude plugin enable git-guard@hov'
 touch "$FG1/list-garbage"
