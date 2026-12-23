@@ -492,6 +492,29 @@ expect_fail_reason "a non-pack git-subdir pin without skills/<name>/SKILL.md rej
 git -C "$MONOREPO" revert --no-edit HEAD >/dev/null
 publish_monorepo
 
+# The hook plugin ships no skill; its pin has to register a hook instead.
+GUARD_DIR="$MONOREPO/plugins/git-guard"
+mkdir -p "$GUARD_DIR/.claude-plugin" "$GUARD_DIR/hooks"
+printf '{"name":"git-guard","version":"0.1.0"}\n' >"$GUARD_DIR/.claude-plugin/plugin.json"
+printf '0.1.0\n' >"$GUARD_DIR/VERSION"
+printf '{"hooks":{}}\n' >"$GUARD_DIR/hooks/hooks.json"
+git -C "$MONOREPO" add plugins/git-guard
+git -C "$MONOREPO" commit -qm 'git-guard without a hook'
+NO_HOOK_SHA="$(git -C "$MONOREPO" rev-parse HEAD)"
+printf '{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}}\n' >"$GUARD_DIR/hooks/hooks.json"
+git -C "$MONOREPO" commit -qam 'git-guard 0.1.0'
+git -C "$MONOREPO" tag git-guard--v0.1.0
+publish_monorepo
+GUARD_SHA="$(git -C "$MONOREPO" rev-parse HEAD)"
+write_guard_manifest() {
+  write_mixed_manifest
+  mutate_manifest --arg url "$MONOREPO_URL" --arg sha "$1" '.plugins += [{name: "git-guard", source: {source: "git-subdir", url: $url, path: "plugins/git-guard", sha: $sha}, description: "Guard.", metadata: {version: "0.1.0", releaseId: 41, releaseTag: "git-guard--v0.1.0"}}]'
+}
+write_guard_manifest "$NO_HOOK_SHA"
+expect_fail_reason "a hook plugin pin that registers no hook rejected" "plugin git-guard pin registers no hook in plugins/git-guard/hooks/hooks.json" validate full
+write_guard_manifest "$GUARD_SHA"
+expect_pass "a hook plugin pin with a registered hook and no skill" validate full
+
 # Negative: a prefixed tag on a commit that is not on main is reachable at
 # the remote but is not a main sha. The second git-subdir entry carries the
 # bad pin: the first entry's fetch must be reused for the traced count to

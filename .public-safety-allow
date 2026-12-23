@@ -32,7 +32,9 @@
 # itself is not read as an address.
 ^docs/vets/2026-09-20-retro-harness-vet\.md$	^noreply@[a]nthropic\.com$	the vet quotes a commit's vendor AI-trailer author address on purpose, as evidence of who authored a PR	email
 ^hooks/PreToolUse/git-guard\.js$	^hi@[a]nthropic\.com$	a comment names the vendor address the AI-trailer rule catches; the hook's behaviour is unchanged	email
+^plugins/git-guard/hooks/git-guard\.js$	^hi@[a]nthropic\.com$	the plugin carries an exact copy of the hook above; tests/git-guard-plugin.test.sh keeps them equal	email
 ^hooks/tests/git-guard\.test\.js$	^noreply@[a]nthropic\.com$	the git-guard test keeps the vendor AI-trailer address to prove the trailer rule denies it	email
+^plugins/git-guard/tests/plugin\.test\.js$	^noreply@[a]nthropic\.com$	the plugin's own test that the trailer rule is off by default and on when asked	email
 ^hooks/tests/git-guard\.test\.js$	^hi@[a]nthropic\.com$	the git-guard test's vendor-domain trailer case	email
 ^hooks/tests/git-guard\.test\.js$	^codex@[o]penai\.com$	the git-guard test's assistant-vendor trailer case	email
 ^tests/test_account_standins\.py$	^svc@[p]roj\.iam\.gserviceaccount\.com$	the gcloud stand-in test's made-up service account: the stand-in puts service accounts first by their gserviceaccount.com domain, which no documentation domain can stand in for	email

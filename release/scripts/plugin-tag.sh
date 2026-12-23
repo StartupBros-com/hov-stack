@@ -30,6 +30,10 @@ release_semver_gt() {
 # after itself; every other plugin's entry skill is skills/<name>/SKILL.md.
 is_skill_pack() { [ "$1" = hov-stack ]; }
 
+# Ships hooks and no skill. Its hooks.json, on stdin, has to register one.
+is_hook_plugin() { [ "$1" = git-guard ]; }
+registers_hook() { jq -e '[.hooks[][].hooks[].command] | length > 0' >/dev/null 2>&1; }
+
 plugin_manifest_name() {
   local file="$1/.claude-plugin/plugin.json"
   jq -er '.name | select(type == "string" and length > 0)' "$file" \

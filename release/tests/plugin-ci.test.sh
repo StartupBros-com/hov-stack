@@ -95,6 +95,18 @@ plugin b; rm plugins/b/skills/b/SKILL.md
 mkdir -p plugins/b/skills/other; printf 'fixture skill\n' >plugins/b/skills/other/SKILL.md
 reject 'missing plugins/b/skills/b/SKILL.md' bash "$SCRIPT" plugins/b
 pass 'only the skill pack is exempt from the self-named skill'
+hook='{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"true"}]}]}}'
+rm -r plugins/b/skills; mkdir plugins/b/hooks; printf '%s\n' "$hook" >plugins/b/hooks/hooks.json
+reject 'missing plugins/b/skills/b/SKILL.md' bash "$SCRIPT" plugins/b
+pass 'a plugin that lost its skill is not let off for having hooks'
+plugin git-guard 0.1.0; rm -r plugins/git-guard/skills; mkdir plugins/git-guard/hooks
+for broken in '' 'not json' '{"hooks":{}}'; do
+  printf '%s\n' "$broken" >plugins/git-guard/hooks/hooks.json
+  reject 'plugins/git-guard/hooks/hooks.json registers no hook' bash "$SCRIPT" plugins/git-guard
+done
+printf '%s\n' "$hook" >plugins/git-guard/hooks/hooks.json
+bash "$SCRIPT" plugins/git-guard >"$TMP/out" 2>"$TMP/err" || { cat "$TMP/err"; die 'hook plugin'; }
+pass 'the hook plugin needs a registered hook in place of a skill'
 
 # A bump while the previous version has not reached members (#702): the marketplace at
 # the base still lists 1.0.0 while VERSION says 1.1.0, so the 1.2.0 notes must carry
