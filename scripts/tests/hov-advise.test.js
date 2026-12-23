@@ -887,7 +887,8 @@ test('readGitDiff keeps a skipped path out of the diff whatever the git settings
       }
     };
     check('plain diff from a subfolder', { mode: 'ref', ref: 'HEAD~' });
-    assert.notEqual(spawnSync('git', ['-C', nested, 'merge', '-q', 'other']).status, 0, 'the merge conflicts');
+    spawnSync('git', ['-C', nested, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'merge', '-q', 'other']);
+    assert.match(spawnSync('git', ['-C', nested, 'ls-files', '-u'], { encoding: 'utf8' }).stdout, /public\.md/, 'the merge conflicts');
     check('conflict', { mode: 'auto' });
     commitAll('merged');
     check('merge commit', { mode: 'ref', ref: 'HEAD^!' });
