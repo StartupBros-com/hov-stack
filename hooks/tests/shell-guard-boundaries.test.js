@@ -88,6 +88,15 @@ test('loop recognizes find executable actions without losing shell phases', () =
     assert.equal(classify.loop(command), true, command);
 });
 
+test('loop keeps the argv slot of a word that is only a substitution', () => {
+  for (const command of [
+    'find . -name $(printf x) -exec gh pr merge \\;',
+    'find . -fprintf $(printf /tmp/log) $(printf x) -exec gh pr merge \\;',
+  ])
+    assert.equal(classify.loop(command), true, command);
+  assert.equal(classify.loop("find . -name $(printf x) -exec printf '%s' 'gh pr merge' \\;"), false);
+});
+
 test('loop keeps find predicates and non-executable action operands inert', () => {
   for (const command of [
     `find . -name 'gh pr merge'`,

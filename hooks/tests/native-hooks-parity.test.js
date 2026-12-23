@@ -255,6 +255,12 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > pass) an
     assert.strictEqual(hovHooks.classifyOutput(psgDeny, '').rank, 4, `expected pgrep-self-match-guard deny, got ${psgDeny}`);
     assert.match(psgDeny, /matches the command that runs it/);
 
+    // A later, stronger verdict replaces an earlier one: runner-guard allows, then this guard denies.
+    const laterDeny = hovHooks.runBashAll(
+      mkPayload('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.r1.service; until ! pgrep -f zzqq-bashall; do sleep 5; done'),
+    );
+    assert.strictEqual(hovHooks.classifyOutput(laterDeny, '').rank, 4, `expected a later deny > an earlier allow, got ${laterDeny}`);
+
     const psgEscDeny = hovHooks.runBashAll('{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"/tmp","session_id":"bash-all-esc","tool_input":{"command":"until ! \\u0070grep -f zzqq-bashall; do sleep 5; done"}}');
     assert.strictEqual(hovHooks.classifyOutput(psgEscDeny, '').rank, 4, `expected escaped pgrep deny, got ${psgEscDeny}`);
   }
