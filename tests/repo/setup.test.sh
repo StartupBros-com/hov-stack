@@ -1066,6 +1066,8 @@ guard_file Bash "$G" '{"disableAllHooks":true}'
 guard_check allhooks 1 'settings +disabled .*disableAllHooks'
 guard_file Bash "$G" '{"env":{"HOOK_DISABLED":"pre:git-guard"}}'
 guard_check envoff 1 'settings +missing .*HOOK_DISABLED'
+guard_file Bash "$G"
+HOOK_DISABLED=pre:git-guard guard_check shelloff 1 'settings +missing .*HOOK_DISABLED'
 printf '{ "hooks":\n' > "$SG"
 guard_check unparsable 1 'settings +unknown .*could not read'
 ok "only a hook that runs the guard for Bash counts: other commands, another matcher and switched-off hooks do not, a wrapped guard or an unparsable file is unknown, and nothing is run"
@@ -1084,7 +1086,11 @@ guard_check plugin-off 1 'settings +disabled .*turned off\. .*claude plugin enab
 touch "$FG1/list-garbage"
 guard_check garbage 1 'settings +unknown .*could not be read'
 grep -q -E '^  plugins +unknown ' "$WORK/guard-garbage.log" || fail "an unreadable plugin list is not unknown"
-rm "$FG1/list-garbage" "$FG1/disabled"
+rm "$FG1/list-garbage"
+# What claude answers in a project that turns the plugin on for itself.
+mkdir -p "$WORK/guard-project"; echo "$WORK/guard-project" > "$FG1/project-enables"
+( cd "$WORK/guard-project" && guard_check project-on 1 'settings +disabled .*turned off' ) || exit 1
+rm "$FG1/project-enables" "$FG1/disabled"
 ok "the guard from the enabled git-guard plugin counts; turned off it is named with the enable command, and an unreadable plugin list is unknown"
 
 echo 'skill-tuner@hov' > "$FG1/disabled"
@@ -1107,7 +1113,10 @@ ln -s "$HG2/.local/lib/dcg/v99.0.0/dcg" "$HG2/.local/bin/dcg"
 HOME=$HG2 bash "$ROOT/setup" > "$WORK/guard-dcg.log" 2>&1 || { cat "$WORK/guard-dcg.log"; fail "setup with a promoted dcg exited non-zero"; }
 grep -q -E '^  dcg +ok ' "$WORK/guard-dcg.log" || { cat "$WORK/guard-dcg.log"; fail "dcg is not ok, so this case tests nothing"; }
 ! grep -q -F 'dcg, which stops' "$WORK/guard-dcg.log" || fail "the ending says dcg stops commands with no hook running it"
-ok "the ending does not promise dcg when no hook in settings.json runs it"
+printf '{"disableAllHooks":true,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"dcg"}]}]}}\n' > "$HG2/.claude/settings.json"
+HOME=$HG2 bash "$ROOT/setup" > "$WORK/guard-dcg.log" 2>&1 || { cat "$WORK/guard-dcg.log"; fail "setup with every hook turned off exited non-zero"; }
+! grep -q -F 'dcg, which stops' "$WORK/guard-dcg.log" || fail "the ending says dcg stops commands with disableAllHooks set"
+ok "the ending does not promise dcg when no hook in settings.json runs it, or every hook is off"
 # --check after a partial run: the --no-dcg run without claude, minus one link.
 rm "$WORK/home-plain/.claude/hooks"
 rc=0; HOME=$WORK/home-plain bash "$copy/setup" --check > "$WORK/check-partial.log" 2>&1 || rc=$?

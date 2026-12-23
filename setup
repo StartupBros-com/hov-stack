@@ -546,7 +546,7 @@ dcg_hook_fix() {  # dcg_hook_fix <dcg_hooked status>
 # The git guard runs only when a hook or a plugin starts it. guard_hooked <settings file>:
 # 0 when a PreToolUse hook for Bash there runs it, 1 when none does, 2 when the file cannot be
 # read or parsed, 3 when disableAllHooks stops every hook, 4 when the entry is there and
-# HOOK_DISABLED or HOOK_PROFILE in the file's env turns the guard off, 5 when a Bash hook names
+# HOOK_DISABLED or HOOK_PROFILE (that env, or this shell) turns the guard off, 5 when a Bash hook names
 # the guard in a form this cannot judge, such as one behind timeout. A command counts only
 # as one program, node or node-hook, running a script under this config dir's or checkout's
 # hooks/. It is read, never run.
@@ -558,7 +558,7 @@ guard_hooked() {
     try { s = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { process.exit(e.code === "ENOENT" ? 1 : 2); }
     if (!s || typeof s !== "object" || Array.isArray(s)) process.exit(2);
     if (s.disableAllHooks === true) process.exit(3);
-    const env = s.env || {};
+    const env = { ...process.env, ...s.env };
     const list = (v) => String(v || "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
     const known = (v) => ["minimal", "standard", "strict"].includes(v);
     const profile = String(env.HOOK_PROFILE || "").trim().toLowerCase();
@@ -753,9 +753,9 @@ marketplace_listed() {
   json=$(claude plugin marketplace list --json) || return 1
   printf '%s' "$json" | node -e "$JS_MARKETPLACE" "$MARKETPLACE" || return $?
 }
-installed_plugins() {
+installed_plugins() {  # from /: a project's own settings can turn a plugin on or off in its folder
   local json
-  json=$(claude plugin list --json) || return 1
+  json=$(cd / && claude plugin list --json) || return 1
   printf '%s' "$json" | node -e "$JS_PLUGINS" "$MARKETPLACE" || return $?
 }
 version_of() { printf '%s\n' "$2" | awk -v p="$1" '$1 == p { print $2; exit }'; }  # <plugin> <list>
@@ -764,8 +764,12 @@ disabled_of() { printf '%s\n' "$2" | awk -v p="$1" '$1 == p && $3 == "disabled" 
 # Whether the git guard runs, for the settings row and the closing text. guard_by is settings
 # or plugin when it does; else empty, with guard_state and guard_why for the row.
 guard_facts() {
-  local rc=0 have p_rc=0 why plugin="the git-guard@$MARKETPLACE plugin cannot be checked without Claude Code $CLAUDE_FLOOR or later" enable="claude plugin install git-guard@$MARKETPLACE (the same guard, no clone needed)"
-  local copy="copy the PreToolUse entry that runs hov-hooks.js bash-all from $CFG/settings.hov-stack.json, which ./setup writes, into settings.json"
+  local rc=0 have p_rc=0 why plugin="the git-guard@$MARKETPLACE plugin cannot be checked without Claude Code $CLAUDE_FLOOR or later"
+  local fix="run claude plugin install git-guard@$MARKETPLACE (the same guard, no clone needed)"
+  case $sync_route in  # where sync.sh keeps settings.json, setup writes no seed beside it
+    owner*) ;;
+    *) fix="$fix, or copy the PreToolUse entry that runs hov-hooks.js bash-all from $CFG/settings.hov-stack.json, which ./setup writes, into settings.json" ;;
+  esac
   guard_by=
   guard_state=missing
   guard_hooked "$CFG/settings.json" || rc=$?
@@ -775,7 +779,7 @@ guard_facts() {
     3) guard_state=disabled guard_why="hov-stack's git guard is not running: disableAllHooks in $CFG/settings.json stops every hook, plugins' too; take it out to turn the guard on"; return 0 ;;
   esac
   why="no PreToolUse hook in $CFG/settings.json runs it for Bash"
-  [ "$rc" != 4 ] || why="HOOK_DISABLED or HOOK_PROFILE in $CFG/settings.json's env turns its hook off"
+  [ "$rc" != 4 ] || why="HOOK_DISABLED or HOOK_PROFILE, set in $CFG/settings.json's env or in this shell, turns its hook off"
   if claude_usable; then
     have=$(installed_plugins 2>/dev/null) || p_rc=$?
     if [ "$p_rc" != 0 ]; then
@@ -792,15 +796,15 @@ guard_facts() {
   fi
   if [ "$rc" = 5 ]; then
     guard_state=unknown
-    guard_why="could not tell whether hov-stack's git guard is running: a PreToolUse hook for Bash in $CFG/settings.json names it, but not as the plain command setup can check. To be sure, run: $enable, or $copy"
+    guard_why="could not tell whether hov-stack's git guard is running: a PreToolUse hook for Bash in $CFG/settings.json names it, but not as the plain command setup can check. To be sure, $fix"
     return 0
   fi
   # Set up once with the guard, by setup's own record, and without it now: the owner's doing.
   if [ "$rc" = 1 ] && settings_mergeable && guard_hooked "$SEED_BASE"; then
     guard_state=removed
-    guard_why="hov-stack's git guard is off: its entry in $CFG/settings.json was taken out or changed, and ./setup keeps your choice. To turn it on again, run: $enable, or $copy"
+    guard_why="hov-stack's git guard is off: its entry in $CFG/settings.json was taken out or changed, and ./setup keeps your choice. To turn it on again, $fix"
   else
-    guard_why="hov-stack's git guard is not running: $why, and $plugin. Your settings.json stays yours: run $enable, or $copy"
+    guard_why="hov-stack's git guard is not running: $why, and $plugin. Your settings.json stays yours: $fix"
   fi
 }
 # The default plugins the user turned off, and how to turn each on; setup never does.
@@ -2839,7 +2843,9 @@ if [ "$st_commands" = ok ]; then
   echo "    stripe-api and the rest), run by name. Each needs that service's own key first."
   have_any=1
 fi
-if [ "$st_dcg" = ok ] && dcg_hooked "$CFG/settings.json"; then
+hooks_rc=0
+guard_hooked "$CFG/settings.json" || hooks_rc=$?
+if [ "$st_dcg" = ok ] && [ "$hooks_rc" != 3 ] && dcg_hooked "$CFG/settings.json"; then  # 3: disableAllHooks
   echo "  - dcg, which stops a command that would wipe files or git history before it runs."
   have_any=1
 fi
