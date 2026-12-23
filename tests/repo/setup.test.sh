@@ -50,6 +50,9 @@
 #     sync.sh's record, or no record, leaves the file alone; an unparseable file, a race, a
 #     refused overlay and an unfinished write are failures that say what state the file is
 #     in; dcg's hook follows dcg's install both ways; no run leaves a temporary file
+#   - the git guard (#1278): settings is ok only when a PreToolUse hook for Bash or the enabled
+#     git-guard plugin runs it; the run, its ending and --check say when it does not, and a
+#     default plugin turned off is named and never enabled
 #   - the private overlay (U16, #65): settings.json merges into the seed (its keys win, lists
 #     add without repeats across spellings, a null removes, its dcg hooks follow the template's
 #     rule, another kind of value is refused with no seed); CLAUDE.md is imported from rules/
@@ -810,8 +813,9 @@ ok "an edited settings.json is left alone: the hook goes to settings.hov-stack.j
 probe_hook() {  # probe_hook <command>: --check's settings row for a settings.json with that one PreToolUse hook
   node -e '
     const hook = { type: "command", command: process.argv[2] };
-    require("fs").writeFileSync(process.argv[1], JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [hook] }] } }) + "\n");
-  ' "$SE" "$1"
+    const guard = { type: "command", command: `node "${process.argv[3]}/hooks/PreToolUse/git-guard.js"` };
+    require("fs").writeFileSync(process.argv[1], JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [hook, guard] }] } }) + "\n");
+  ' "$SE" "$1" "$HE/.claude"
   HOME=$HE PATH=$WORK/dcg-bin:$PATH bash "$ROOT/setup" --check > "$WORK/probe.log" 2>&1 || true
   grep -E '^  settings ' "$WORK/probe.log" | awk '{ print $2 }'
 }
@@ -995,6 +999,124 @@ fake_setup "$FK" "$HF" "$WORK/run-removed.log" --no-dcg || { cat "$WORK/run-remo
 [ "$(grep -c '^plugin install ' "$FK/calls")" = "$((n_installs + 1))" ] || { cat "$FK/calls"; fail "the rerun installed more than skill-tuner"; }
 fake_setup "$FK" "$HF" "$WORK/check-removed2.log" --check --no-dcg || { cat "$WORK/check-removed2.log"; fail "--check after the reinstall is not green"; }
 ok "--check names a removed default plugin (skill-tuner); a rerun installs only it and --check is green again"
+
+# The git guard (#1278): settings reads ok only when a hook or the git-guard plugin runs it.
+FG1=$WORK/fake-guard
+new_fake "$FG1" 2.1.310
+HG1=$WORK/home-guard
+SG=$HG1/.claude/settings.json
+mkdir -p "$HG1/.claude"
+printf '{\n  "theme": "dark"\n}\n' > "$SG"
+guard_check() {  # guard_check <name> <exit status> <row regex>: --check's status and one row, nothing changed
+  local rc=0 before
+  before=$(tree_state "$HG1")$(sha256sum < "$SG")
+  fake_setup "$FG1" "$HG1" "$WORK/guard-$1.log" --check --no-dcg || rc=$?
+  [ "$rc" = "$2" ] || { cat "$WORK/guard-$1.log"; fail "guard $1: --check exited $rc, not $2"; }
+  grep -q -E "^  $3" "$WORK/guard-$1.log" || { cat "$WORK/guard-$1.log"; fail "guard $1: no row '$3'"; }
+  [ "$(tree_state "$HG1")$(sha256sum < "$SG")" = "$before" ] || fail "guard $1: --check changed bytes"
+  if [ "$2" != 0 ]; then ! grep -q -F 'every step is in place' "$WORK/guard-$1.log" || fail "guard $1: says every step is in place"; fi
+}
+fake_setup "$FG1" "$HG1" "$WORK/guard-run.log" --no-dcg || { cat "$WORK/guard-run.log"; fail "setup over a settings.json with no hooks exited non-zero"; }
+! grep -q -F 'safety checks every new' "$WORK/guard-run.log" || fail "the ending promises safety checks no hook runs"
+grep -q -x -F '    The git guard is not running; ./setup --check says how to turn it on.' "$WORK/guard-run.log" \
+  || { tail -n 15 "$WORK/guard-run.log"; fail "the ending does not say the git guard is not running"; }
+grep -q -E '^  settings +missing .*git guard is not running' "$WORK/guard-run.log" || { cat "$WORK/guard-run.log"; fail "the run's settings row does not say the guard is off"; }
+guard_check none 1 'settings +missing .*git guard is not running: .*claude plugin install git-guard@hov .*settings\.hov-stack\.json'
+ok "a settings.json of the user's own with no guard: the run, its ending and --check say the guard is not running (--no-dcg), and --check changes nothing"
+
+# The same file with the seed's PreToolUse entries copied in by hand, among the user's own keys.
+node -e '
+  const fs = require("fs"), [live, seed] = process.argv.slice(1);
+  const s = JSON.parse(fs.readFileSync(live, "utf8"));
+  s.hooks = { PreToolUse: JSON.parse(fs.readFileSync(seed, "utf8")).hooks.PreToolUse };
+  fs.writeFileSync(live, JSON.stringify(s, null, 2) + "\n");
+' "$SG" "$HG1/.claude/settings.hov-stack.json"
+guard_check hand 0 'settings +ok '
+ok "a settings.json of the user's own with the guard copied in by hand is ok"
+
+guard_file() {  # guard_file <matcher> <command> [extra top-level JSON]
+  local extra=${3:-}
+  [ -n "$extra" ] || extra='{}'
+  node -e '
+    const [file, matcher, command, extra] = process.argv.slice(1);
+    const s = { hooks: { PreToolUse: [{ matcher, hooks: [{ type: "command", command }] }] }, ...JSON.parse(extra) };
+    require("fs").writeFileSync(file, JSON.stringify(s) + "\n");
+  ' "$SG" "$1" "$2" "$extra"
+}
+G='"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/bin/hov-hooks.js" "bash-all"'
+for form in "$G" 'node ~/.claude/hooks/PreToolUse/git-guard.js' \
+  '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/run-with-flags.js" "pre:git-guard" "PreToolUse/git-guard.js" "standard,strict"'; do
+  guard_file 'Bash|Monitor' "$form"
+  guard_check form 0 'settings +ok '
+done
+off='settings +(missing|disabled) .*git guard is not running'
+for form in "echo $G" "timeout 10 $G" "$G || true" 'node /elsewhere/.claude/hooks/PreToolUse/git-guard.js' \
+  'timeout 10 node "$HOME/.claude/hooks/bin/hov-hooks.js" "bash-all"'; do
+  guard_file Bash "$form"
+  guard_check unclear 1 'settings +unknown .*could not tell whether .*git guard is running'
+done
+for form in 'node "$HOME/.claude/hooks/bin/hov-hooks.js" "whatsapp-guard"' "touch $WORK/ran-user-hook"; do
+  guard_file Bash "$form"
+  guard_check lookalike 1 "$off"
+done
+[ ! -e "$WORK/ran-user-hook" ] || fail "--check ran a command from the user's settings"
+guard_file 'Edit|Write' "$G"
+guard_check matcher 1 "$off"
+guard_file Bash "$G" '{"disableAllHooks":true}'
+guard_check allhooks 1 'settings +disabled .*disableAllHooks'
+guard_file Bash "$G" '{"env":{"HOOK_DISABLED":"pre:git-guard"}}'
+guard_check envoff 1 'settings +missing .*HOOK_DISABLED'
+guard_file Bash "$G"
+HOOK_DISABLED=pre:git-guard guard_check shelloff 1 'settings +missing .*HOOK_DISABLED'
+printf '{ "hooks":\n' > "$SG"
+guard_check unparsable 1 'settings +unknown .*could not read'
+ok "only a hook that runs the guard for Bash counts: other commands, another matcher and switched-off hooks do not, a wrapped guard or an unparsable file is unknown, and nothing is run"
+
+printf '{}\n' > "$SG"
+printf 'git-guard@hov 0.1.0 user\n' >> "$FG1/plugins"
+guard_check plugin 0 'settings +ok '
+fake_setup "$FG1" "$HG1" "$WORK/guard-plugin-run.log" --no-dcg || fail "setup with the git-guard plugin exited non-zero"
+grep -q -x -F '  - The git guard, from the git-guard@hov plugin.' "$WORK/guard-plugin-run.log" \
+  || { tail -n 15 "$WORK/guard-plugin-run.log"; fail "the ending does not name the plugin as the guard"; }
+guard_file Bash "timeout 10 $G"
+guard_check plugin-and-unclear 0 'settings +ok '
+rm "$SG"; printf '{"theme":"dark"}\n' > "$SG"
+echo 'git-guard@hov' > "$FG1/disabled"
+guard_check plugin-off 1 'settings +disabled .*turned off\. .*claude plugin enable git-guard@hov'
+touch "$FG1/list-garbage"
+guard_check garbage 1 'settings +unknown .*could not be read'
+grep -q -E '^  plugins +unknown ' "$WORK/guard-garbage.log" || fail "an unreadable plugin list is not unknown"
+rm "$FG1/list-garbage"
+# What claude answers in a project that turns the plugin on for itself.
+mkdir -p "$WORK/guard-project"; echo "$WORK/guard-project" > "$FG1/project-enables"
+( cd "$WORK/guard-project" && guard_check project-on 1 'settings +disabled .*turned off' ) || exit 1
+rm "$FG1/project-enables" "$FG1/disabled"
+ok "the guard from the enabled git-guard plugin counts; turned off it is named with the enable command, and an unreadable plugin list is unknown"
+
+echo 'skill-tuner@hov' > "$FG1/disabled"
+guard_check default-off 1 'plugins +disabled +turned off: skill-tuner \(your choice; to turn on again: claude plugin enable skill-tuner@hov\)$'
+n_installs=$(grep -c '^plugin install ' "$FG1/calls")
+fake_setup "$FG1" "$HG1" "$WORK/guard-off-run.log" --no-dcg || fail "setup with a default turned off exited non-zero"
+grep -q -E '^  plugins +disabled +turned off: skill-tuner ' "$WORK/guard-off-run.log" || { cat "$WORK/guard-off-run.log"; fail "the run does not name the disabled default"; }
+! grep -q -F 'The plugins setup installs for everyone' "$WORK/guard-off-run.log" || fail "the ending claims every default plugin with one turned off"
+[ "$(grep -c '^plugin install ' "$FG1/calls")" = "$n_installs" ] && ! grep -q '^plugin enable' "$FG1/calls" || fail "setup installed or enabled a plugin the user turned off"
+rm "$FG1/disabled"
+ok "a default plugin turned off is told apart from a missing one, named with its enable command, and never enabled"
+# dcg installed (a promoted version, which dcg/install.sh keeps without a download) but with no
+# hook for it in the user's own file: the ending does not say it stops anything.
+HG2=$WORK/home-guard-dcg
+mkdir -p "$HG2/.claude" "$HG2/.local/lib/dcg/v99.0.0" "$HG2/.local/bin"
+printf '{}\n' > "$HG2/.claude/settings.json"
+printf '#!/bin/sh\nexit 0\n' > "$HG2/.local/lib/dcg/v99.0.0/dcg"
+chmod +x "$HG2/.local/lib/dcg/v99.0.0/dcg"
+ln -s "$HG2/.local/lib/dcg/v99.0.0/dcg" "$HG2/.local/bin/dcg"
+HOME=$HG2 bash "$ROOT/setup" > "$WORK/guard-dcg.log" 2>&1 || { cat "$WORK/guard-dcg.log"; fail "setup with a promoted dcg exited non-zero"; }
+grep -q -E '^  dcg +ok ' "$WORK/guard-dcg.log" || { cat "$WORK/guard-dcg.log"; fail "dcg is not ok, so this case tests nothing"; }
+! grep -q -F 'dcg, which stops' "$WORK/guard-dcg.log" || fail "the ending says dcg stops commands with no hook running it"
+printf '{"disableAllHooks":true,"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"dcg"}]}]}}\n' > "$HG2/.claude/settings.json"
+HOME=$HG2 bash "$ROOT/setup" > "$WORK/guard-dcg.log" 2>&1 || { cat "$WORK/guard-dcg.log"; fail "setup with every hook turned off exited non-zero"; }
+! grep -q -F 'dcg, which stops' "$WORK/guard-dcg.log" || fail "the ending says dcg stops commands with disableAllHooks set"
+ok "the ending does not promise dcg when no hook in settings.json runs it, or every hook is off"
 # --check after a partial run: the --no-dcg run without claude, minus one link.
 rm "$WORK/home-plain/.claude/hooks"
 rc=0; HOME=$WORK/home-plain bash "$copy/setup" --check > "$WORK/check-partial.log" 2>&1 || rc=$?
@@ -2743,6 +2865,25 @@ grep -q -F '  settings.json already exists and was left alone' "$WORK/adopt-arra
 ! grep -q -F './setup --adopt' "$WORK/adopt-array-run.log" || fail "a run on a settings.json that is not an object pointed at --adopt, which refuses it"
 [ -z "$(ls -A "$WORK/merge-tmp")" ] || fail "--adopt left temporary files behind: $(ls -A "$WORK/merge-tmp")"
 ok "a run that leaves a settings.json with no record alone points at --adopt, not beside sync.sh's record, from a copy with no history, or for a file that is not an object; --adopt left no temporary files"
+
+# A settings.json setup created, with the guard's entry taken out since: the merge keeps it out,
+# and the run and --check say the guard is off and that it was the owner's doing.
+HGR=$WORK/home-guard-removed
+HOME=$HGR bash "$ROOT/setup" --no-dcg > "$WORK/guard-rm1.log" 2>&1 || { cat "$WORK/guard-rm1.log"; fail "setup for the removed-guard case exited non-zero"; }
+node -e '
+  const fs = require("fs"), s = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  for (const g of s.hooks.PreToolUse) g.hooks = g.hooks.filter((h) => !h.command.includes("bash-all"));
+  fs.writeFileSync(process.argv[1], JSON.stringify(s, null, 2) + "\n");
+' "$HGR/.claude/settings.json"
+removed=$(sha256sum < "$HGR/.claude/settings.json")
+rc=0; HOME=$HGR bash "$ROOT/setup" --check --no-dcg > "$WORK/guard-rm2.log" 2>&1 || rc=$?
+[ "$rc" = 1 ] && grep -q -E '^  settings +removed .*guard is off: .*keeps your choice' "$WORK/guard-rm2.log" \
+  || { cat "$WORK/guard-rm2.log"; fail "--check did not say the guard was taken out by choice (exit $rc)"; }
+HOME=$HGR bash "$ROOT/setup" --no-dcg > "$WORK/guard-rm3.log" 2>&1 || { cat "$WORK/guard-rm3.log"; fail "the rerun over a removed guard exited non-zero"; }
+[ "$(sha256sum < "$HGR/.claude/settings.json")" = "$removed" ] || fail "the rerun changed the settings.json the guard was taken out of"
+grep -q -E '^  settings +removed ' "$WORK/guard-rm3.log" || { cat "$WORK/guard-rm3.log"; fail "the rerun's settings row does not say removed"; }
+grep -q -F 'bash-all' "$HGR/.claude/settings.hov-stack.json" || fail "the rerun left no entry to copy the guard back from"
+ok "a guard taken out of setup's own settings.json stays out, and the run and --check say it is off"
 
 export CLAUDE_CONFIG_DIR=$WORK/cfg
 bash "$ROOT/setup" > "$WORK/run3.log" 2>&1 || { cat "$WORK/run3.log"; fail "setup with CLAUDE_CONFIG_DIR exited non-zero"; }
