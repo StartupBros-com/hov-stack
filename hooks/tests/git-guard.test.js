@@ -764,6 +764,13 @@ test('what nothing brings back stays refused with ALLOW_DESTRUCTIVE_GIT=1, and s
       assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
       assertQuietPassThrough(await runHook(HOOK, cmd('ALLOW_DESTRUCTIVE_GIT=1 ' + c), { cwd: repo }));
     }
+    // What follows -e is a pattern, never an option.
+    for (const c of ['git clean -fdx -enode', 'git clean -fdx -e -n', 'git clean -e -- -fdx', 'git clean -fdx --exclude -n', 'git clean "-fdx"']) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd('ALLOW_DESTRUCTIVE_GIT=1 ' + c), { cwd: repo })), 'block', c);
+    }
+    for (const c of ['git clean -fd -ex', 'git clean -fd -e -x']) {
+      assertQuietPassThrough(await runHook(HOOK, cmd('ALLOW_DESTRUCTIVE_GIT=1 ' + c), { cwd: repo }));
+    }
     for (const c of ['git clean -ndx', 'git clean -fdxn', 'git clean --dry-run -fdX']) {
       assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
     }
@@ -771,6 +778,47 @@ test('what nothing brings back stays refused with ALLOW_DESTRUCTIVE_GIT=1, and s
     assert.match(other.stdout + other.stderr, /put ALLOW_DESTRUCTIVE_GIT=1 in front of the command/);
   } finally {
     rmTmp(repo);
+  }
+});
+
+test('a git command is seen behind a bracket, a shell keyword, a wrapper program, a path or a line break', async () => {
+  const repo = mkTmp('gg-lead-');
+  try {
+    const reset = 'git reset --hard';
+    const led = [
+      `(${reset})`, `true || { ${reset}; }`, `if true; then ${reset}; fi`, `for d in a b; do ${reset}; done`, `! ${reset}`,
+      `env A=1 ${reset}`, `timeout 60 ${reset}`, `nice -n 10 ${reset}`, `sudo -u me ${reset}`, `/usr/bin/${reset}`,
+      `git fetch & ${reset}`, `${reset}&`, 'git -P reset --hard', 'git reset \\\n  --hard', 'git reset "--hard"',
+    ];
+    for (const c of led) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
+    }
+    // The override is read in the same places.
+    for (const c of [`(ALLOW_DESTRUCTIVE_GIT=1 ${reset})`, `if true; then ALLOW_DESTRUCTIVE_GIT=1 ${reset}; fi`, `env ALLOW_DESTRUCTIVE_GIT=1 ${reset}`]) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
+    }
+    for (const c of [`echo "(${reset})"`, `# then ${reset}`, `# note \\\ngit status`, `git log --grep "(${reset})"`, 'git fetch >log 2>&1 && git status &>log', 'if git diff --quiet; then echo same; fi']) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
+    }
+  } finally {
+    rmTmp(repo);
+  }
+});
+
+test('the folder of a commit is followed through `then cd` and `{ cd`', async () => {
+  const main = tmpRepoOnBranch('main');
+  const branch = tmpRepoOnBranch();
+  try {
+    for (const [from, to, want] of [[main, branch, 'pass'], [branch, main, 'block']]) {
+      for (const c of [`{ cd ${to}; git commit -m x; }`, `if true; then cd ${to}; git commit -m x; fi`]) {
+        const r = await runHook(HOOK, cmd(c), { cwd: from });
+        if (want === 'block') assert.strictEqual(decisionOf(r), 'block', c);
+        else assertQuietPassThrough(r);
+      }
+    }
+  } finally {
+    rmTmp(main);
+    rmTmp(branch);
   }
 });
 

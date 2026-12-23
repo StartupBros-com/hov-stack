@@ -65,7 +65,7 @@ const PROTECTED_BRANCHES = new Set(['main', 'master']);
 // let `git -c commit.gpgsign=false commit` and `git --no-pager commit` walk past
 // every subcommand rule, the commit-on-main rule included (2026-09-01 inward
 // vet of #832). Only `-C` carries a cwd for the branch checks (extractCwd).
-const GIT_OPT = String.raw`(?:-[Cc]\s+(?:"[^"]+"|'[^']+'|\S+)|-c\S+|--(?:git-dir|work-tree|namespace|exec-path|config-env|super-prefix)(?:=\S+|\s+(?:"[^"]+"|'[^']+'|\S+))|--(?:no-pager|paginate|no-optional-locks|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-replace-objects|no-lazy-fetch|bare)|-p)`;
+const GIT_OPT = String.raw`(?:-[Cc]\s+(?:"[^"]+"|'[^']+'|\S+)|-c\S+|--(?:git-dir|work-tree|namespace|exec-path|config-env|super-prefix)(?:=\S+|\s+(?:"[^"]+"|'[^']+'|\S+))|--(?:no-pager|paginate|no-optional-locks|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-replace-objects|no-lazy-fetch|no-advice|bare)|-[pP])`;
 const GIT = String.raw`git\s+(?:` + GIT_OPT + String.raw`\s+)*`;
 const RE_GIT_CACHE = new Map();
 const reGit = (body) => {
@@ -226,9 +226,22 @@ const optionWords = (words) => {
 // A short-option word that carries the letter: `-n`, `-rn`.
 const hasShortFlag = (word, letter) => /^-[A-Za-z]+$/.test(word) && word.includes(letter);
 const dryRun = (opts) => opts.some((w) => hasShortFlag(w, 'n') || abbreviates(w, '--dry-run', 4));
-// The options of a `git clean` that deletes, or null.
-const forcedClean = (c) => {
-  const opts = optionWords(subWords(c, 'clean') || []);
+// The options of a `git clean` that deletes, or null. `-e` takes a value, the rest
+// of its word or the next word, which is never read as an option.
+const forcedClean = (c, expand) => {
+  const words = subWords(c, 'clean') || [];
+  const opts = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = expand(words[i]).replace(/["'\\]/g, '');
+    if (w === '--') break;
+    if (w === '--exclude') {
+      i++;
+      continue;
+    }
+    const e = /^-[A-Za-z]/.test(w) ? w.indexOf('e') : -1;
+    if (e === w.length - 1) i++;
+    opts.push(e === -1 ? w : w.slice(0, e));
+  }
   return opts.some((w) => hasShortFlag(w, 'f') || abbreviates(w, '--force', 3)) && !dryRun(opts) ? opts : null;
 };
 // An expiry age that spares nothing. git reads `0` as this moment, so it acts
@@ -435,17 +448,17 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git clean -x / -X',
-    danger: (c) => {
-      const opts = forcedClean(c);
+    danger: (c, expand) => {
+      const opts = forcedClean(c, expand);
       return !!opts && opts.some((w) => hasShortFlag(w, 'x') || hasShortFlag(w, 'X'));
     },
     permanent: true,
-    why: 'deletes every ignored file and folder as well: local databases, .env files and saved results that no commit holds',
+    why: 'deletes ignored files too, which no commit holds: local databases, .env files, saved results',
     safe: '`git clean -ndx` lists what would go; then remove the build folders you mean by name, such as `rm -r node_modules`',
   },
   {
     label: 'git clean -f',
-    danger: (c) => !!forcedClean(c),
+    danger: (c, expand) => !!forcedClean(c, expand),
     why: 'permanently deletes untracked files',
     safe: 'git clean -fdn (preview first)',
   },
@@ -629,7 +642,15 @@ function scrubTextSpans(command) {
 // operators, and a bare newline (multi-line Bash-tool scripts are the common
 // shape). Shared by the escape parser and the gh-body gate so both agree with
 // the segment split.
-const SEG_START = String.raw`(?:^|&&|\|\||;|\||\n)\s*`;
+const SEG_START = String.raw`(?:^|&&|\|\||;|\||&|\n)\s*`;
+
+// What can stand in front of a command inside its segment: an opening `(` or `{`,
+// a shell keyword, an env assignment, or a program that runs the rest of the line
+// (`env`, `timeout 60`, `nice -n 10`). An option's value is skipped with it.
+const LEAD =
+  String.raw`(?:[({!]\s*|(?:if|then|elif|else|while|until|do)\s+|[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+` +
+  String.raw`|(?:env|sudo|time|command|exec|builtin|nohup|setsid|nice|ionice|stdbuf|timeout)\s+(?:-\S+\s+(?:(?!-|\S*git\s|[A-Za-z_]\w*=)\S+\s+)?)*(?:[0-9][0-9.]*[smhd]?\s+)?)`;
+const LEADS_RE = new RegExp('^' + LEAD + '+');
 
 // An ALLOW_* escape counts only as a real environment variable or as an env
 // assignment leading a segment (the shape stripEnv() removes) — or `export`ed
@@ -646,7 +667,7 @@ function escapeLeads(command, name, scrubbedTrimmed) {
   let re = ESCAPE_RE_CACHE.get(name);
   if (!re) {
     re = new RegExp(
-      SEG_START + String.raw`(?:export\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*` + name + String.raw`=1(?:\s|$)`
+      SEG_START + String.raw`(?:export\s+)?` + LEAD + '*' + name + String.raw`=1(?:\s|$)`
     );
     ESCAPE_RE_CACHE.set(name, re);
   }
@@ -714,6 +735,8 @@ function unquote(value) {
   return value.replace(/^['"]|['"]$/g, '');
 }
 
+const QUOTED_OPTION_RE = /^--?[A-Za-z][A-Za-z-]*$/;
+
 // Return actual git command segments, not arbitrary prose containing "git".
 // Bash tool calls commonly chain `cd repo && git ...`; guards inspect each real
 // command boundary and carry a preceding `cd` into branch/rebase checks.
@@ -723,7 +746,8 @@ function unquote(value) {
 // mis-read as a command to block. This deliberately also blinds the guard to
 // `sh -c "git ..."` obfuscation: distinguishing quoted-code from quoted-data
 // needs a real shell parser, and this is an accident-prevention guardrail, not
-// a laundering boundary (see HARNESS.md "guardrail, not a jail").
+// a laundering boundary (see HARNESS.md "guardrail, not a jail"). A git command
+// inside `$( )`, or one that `xargs` or `find -exec` starts, is not seen either.
 //
 // Quoted spans collapse to INDEXED placeholders rather than empty quotes, and
 // each hit carries an `expand` function that (a) restores quoted content and
@@ -748,17 +772,25 @@ function gitCommands(command, baseCwd = process.cwd()) {
     .replace(/<<-?\s*(['"]?)([A-Za-z_]\w*)\1[\s\S]*?\n[ \t]*\2\b/g, ' ')
     // collapse quoted spans to indexed placeholders (keeps token shape, drops
     // content from command-shape matching; \x01 never appears in real input)
+    // A quoted option (`"--hard"`) is the option: it stays readable.
     .replace(/'([^']*)'/g, (_, s) => {
+      if (QUOTED_OPTION_RE.test(s)) return s;
       quoted.push(s);
       return "'\x01" + (quoted.length - 1) + "'";
     })
     .replace(/"([^"]*)"/g, (_, s) => {
+      if (QUOTED_OPTION_RE.test(s)) return s;
       quoted.push(s);
       return '"\x01' + (quoted.length - 1) + '"';
     })
     // `>|` is a redirect (write even under noclobber), not a pipe: left as it
     // is, the split below cuts the command there and loses the redirect target.
-    .replace(/>\|/g, '>');
+    .replace(/>\|/g, '>')
+    // A backslash at the end of a line carries the command on, except in a comment.
+    .replace(/((?:^|\n)[ \t]*#[^\n]*)\\(?=\n)/g, '$1')
+    .replace(/\\\n/g, ' ')
+    // A single `&` ends a command as `;` does. `2>&1` and `&>log` are redirects.
+    .replace(/([^<>&])&(?![&>])/g, '$1;');
 
   const restoreQuoted = (s) =>
     s.replace(/\x01(\d+)/g, (_, i) => (quoted[+i] !== undefined ? quoted[+i] : ''));
@@ -780,7 +812,10 @@ function gitCommands(command, baseCwd = process.cwd()) {
   let cwd = typeof baseCwd === 'string' && baseCwd ? baseCwd : process.cwd();
   for (let segment of scrub.split(/\s*(?:&&|\|\||;|\||\n)\s*/)) {
     segment = segment.trim();
-    const cd = /^cd\s+("[^"]*"|'[^']*'|\S+)$/.exec(segment);
+    const lead = LEADS_RE.exec(segment);
+    const led = lead ? segment.slice(lead[0].length) : segment;
+    // A `cd` in a subshell does not move the commands after the `)`, so it is not followed.
+    const cd = /^cd\s+("[^"]*"|'[^']*'|\S+)$/.exec(lead && lead[0].includes('(') ? segment : led);
     if (cd) {
       const target = expand(unquote(cd[1]));
       if (target && !target.includes('$')) {
@@ -792,7 +827,9 @@ function gitCommands(command, baseCwd = process.cwd()) {
       }
       continue;
     }
-    const bare = stripEnv(segment);
+    // `/usr/bin/git` is git, and a `)` that closes a subshell is not part of its last word.
+    let bare = led.replace(/^\S*\/git(?=\s)/, 'git');
+    while (bare.endsWith(')') && bare.split(')').length > bare.split('(').length) bare = bare.slice(0, -1).trim();
     if (/^git\s/.test(bare)) hits.push({ command: bare, cwd, expand });
   }
   return hits;
