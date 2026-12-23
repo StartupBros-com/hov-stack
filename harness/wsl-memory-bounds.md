@@ -242,14 +242,24 @@ the call that overran and can rerun it with a larger
 Nothing queues or refuses builds. A hook, `heavy-job-admission.js`, did from
 2026-08-27 (dotfiles#454), after memory lockups, until late December 2026:
 one build at a time on the whole host, the rest turned away. The per-command
-cap came ten weeks after it, on 2026-11-09 (#524), and is what bounds a
-build now. The four freezes on 2026-11-21 described below came with the hook
-on and the cap silently not applying. In a moved shell a build has its own
-RAM cap and swap bound, and several can run at once. In a native pool it
-shares the pool's cap with every other command there, so two large builds in
-one pool can push each other past it. Turborepo runs up to 10 tasks at once
-unless a repo or `TURBO_CONCURRENCY` sets fewer, and all of them count
-against that command's cap.
+cap came ten weeks after it, on 2026-11-09 (#524). The four freezes on
+2026-11-21 described below came with the hook on and the cap silently not
+applying.
+
+What bounds a build now is what bounds any other command. In a moved shell it
+has its own RAM cap and swap bound, and several can run at once. In a native
+pool it shares the pool's cap with every other command there, so two large
+builds in one pool can push each other past it. A shell anywhere else, such as
+an ordinary systemd login or a service with no pool, gets no cap from
+`claude-env.sh`; the hook used to put a build there in its own capped scope.
+
+Turborepo runs up to 10 tasks at once unless a repo or `TURBO_CONCURRENCY`
+sets fewer, and all of them count against that command's cap. Measured
+2026-12-23, one run each, on a 71-task type check with a cold cache under
+4 GiB of RAM and 4 GiB of swap: 10 at once finished in 94 s with no kill, and
+one at a time, which the hook forced, had done 69 when a 270 s limit stopped
+it. With swap disabled, 10, 3 and 2 at once were all killed, so the swap
+allowance matters.
 
 The normal request uses `busctl --user`. If the session bus is missing or its transport
 fails, the shell checks its actual placement before trying the same unit name over
