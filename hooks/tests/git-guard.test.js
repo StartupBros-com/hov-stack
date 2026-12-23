@@ -765,7 +765,7 @@ test('what nothing brings back stays refused with ALLOW_DESTRUCTIVE_GIT=1, and s
       assertQuietPassThrough(await runHook(HOOK, cmd('ALLOW_DESTRUCTIVE_GIT=1 ' + c), { cwd: repo }));
     }
     // What follows -e is a pattern, never an option.
-    for (const c of ['git clean -fdx -enode', 'git clean -fdx -e -n', 'git clean -e -- -fdx', 'git clean -fdx --exclude -n', 'git clean "-fdx"']) {
+    for (const c of ['git clean -fdx -enode', 'git clean -fdx -e -n', 'git clean -e -- -fdx', 'git clean -fdx --exclude -n', 'git clean "-fdx"', 'git clean "" -fdx', 'git clean>log -fdx']) {
       assert.strictEqual(decisionOf(await runHook(HOOK, cmd('ALLOW_DESTRUCTIVE_GIT=1 ' + c), { cwd: repo })), 'block', c);
     }
     for (const c of ['git clean -fd -ex', 'git clean -fd -e -x']) {
@@ -788,7 +788,7 @@ test('a git command is seen behind a bracket, a shell keyword, a wrapper program
     const led = [
       `(${reset})`, `true || { ${reset}; }`, `if true; then ${reset}; fi`, `for d in a b; do ${reset}; done`, `! ${reset}`,
       `env A=1 ${reset}`, `timeout 60 ${reset}`, `nice -n 10 ${reset}`, `sudo -u me ${reset}`, `/usr/bin/${reset}`,
-      `git fetch & ${reset}`, `${reset}&`, 'git -P reset --hard', 'git reset \\\n  --hard', 'git reset "--hard"',
+      `git fetch & ${reset}`, `${reset}&`, `# don't\n${reset}\necho 'x'`, `echo "it's"; ${reset}; echo "it's"`, `cat <<EOF > f && ${reset}\nx\nEOF`, `ls # see \\\n${reset}`, 'git -P reset --hard', 'git reset \\\n  --hard', 'git reset "--hard"',
     ];
     for (const c of led) {
       assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
@@ -797,7 +797,7 @@ test('a git command is seen behind a bracket, a shell keyword, a wrapper program
     for (const c of [`(ALLOW_DESTRUCTIVE_GIT=1 ${reset})`, `if true; then ALLOW_DESTRUCTIVE_GIT=1 ${reset}; fi`, `env ALLOW_DESTRUCTIVE_GIT=1 ${reset}`]) {
       assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
     }
-    for (const c of [`echo "(${reset})"`, `# then ${reset}`, `# note \\\ngit status`, `git log --grep "(${reset})"`, 'git fetch >log 2>&1 && git status &>log', 'if git diff --quiet; then echo same; fi']) {
+    for (const c of [`echo "(${reset})"`, `# then ${reset}`, `# run tests; then ${reset}`, `git status # (x) & ${reset}`, `git commit -F - <<\\EOF\n(${reset}) is refused\nEOF`, `git log --grep "(${reset})"`, 'git fetch >log 2>&1 && git status &>log', 'if git diff --quiet; then echo same; fi']) {
       assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
     }
   } finally {
@@ -805,15 +805,22 @@ test('a git command is seen behind a bracket, a shell keyword, a wrapper program
   }
 });
 
-test('the folder of a commit is followed through `then cd` and `{ cd`', async () => {
+test('a cd is followed to the end of its block and no further', async () => {
   const main = tmpRepoOnBranch('main');
   const branch = tmpRepoOnBranch();
+  const commit = 'git commit -m x';
   try {
-    for (const [from, to, want] of [[main, branch, 'pass'], [branch, main, 'block']]) {
-      for (const c of [`{ cd ${to}; git commit -m x; }`, `if true; then cd ${to}; git commit -m x; fi`]) {
-        const r = await runHook(HOOK, cmd(c), { cwd: from });
-        if (want === 'block') assert.strictEqual(decisionOf(r), 'block', c);
-        else assertQuietPassThrough(r);
+    for (const [from, to, inside, after] of [[main, branch, 'pass', 'block'], [branch, main, 'block', 'pass']]) {
+      const cases = [
+        [inside, [`cd ${to}; ${commit}`, `{ cd ${to}; ${commit}; }`, `if true; then cd ${to}; ${commit}; fi`, `(cd ${to} && ${commit})`, `(cd ${to} && x=$(git rev-parse HEAD) && if true; then env A=1 ${commit}; fi)`]],
+        [after, [`if [ -d x ]; then cd ${to}; fi; ${commit}`, `[ -d x ] || { cd ${to}; exit 1; }; ${commit}`, `(cd ${to} && ls); ${commit}`, `(cd ${to}); ${commit}`, `x=$(cd ${to} && pwd); ${commit}`, `if a; then cd ${to}; else ${commit}; fi`]],
+      ];
+      for (const [want, commands] of cases) {
+        for (const c of commands) {
+          const r = await runHook(HOOK, cmd(c), { cwd: from });
+          if (want === 'block') assert.strictEqual(decisionOf(r), 'block', c);
+          else assertQuietPassThrough(r);
+        }
       }
     }
   } finally {

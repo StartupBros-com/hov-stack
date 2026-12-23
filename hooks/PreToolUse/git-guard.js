@@ -212,7 +212,7 @@ const checkoutLoss = (c) => {
 // null when the segment runs another subcommand. A `)` that closes a subshell
 // or a command substitution is not part of the last word.
 const subWords = (c, sub) => {
-  const m = reGit(sub + String.raw`(?:\s|\)|$)`).exec(c);
+  const m = reGit(sub + String.raw`(?=[\s)<>]|$)`).exec(c);
   if (!m) return null;
   return argWords(c.slice(m[0].length))
     .map((w) => w.replace(/\)+$/, ''))
@@ -239,8 +239,12 @@ const forcedClean = (c, expand) => {
       continue;
     }
     const e = /^-[A-Za-z]/.test(w) ? w.indexOf('e') : -1;
+    if (e === -1) {
+      opts.push(w);
+      continue;
+    }
     if (e === w.length - 1) i++;
-    opts.push(e === -1 ? w : w.slice(0, e));
+    opts.push(w.slice(0, e));
   }
   return opts.some((w) => hasShortFlag(w, 'f') || abbreviates(w, '--force', 3)) && !dryRun(opts) ? opts : null;
 };
@@ -628,14 +632,26 @@ function aiAttributionTrailer(cmd) {
   return m[0].split('<')[0].trim().slice(0, 80);
 }
 
-// Text spans an agent controls but a guard must not read as command shape:
-// heredoc bodies and the contents of quoted strings. gitCommands() does the same
-// scrub with index-restore; this lighter form is for yes/no checks only.
-function scrubTextSpans(command) {
+// Text an agent controls but a guard must not read as command shape: heredoc bodies,
+// comments and quoted strings. One pass from left to right, as the shell reads: an
+// apostrophe in a comment or in "it's" opens no quote, and a `#` in a quote no comment.
+// `quote` says what stands for a quoted span. What follows `<<EOF` on its own line is
+// still command text.
+const HEREDOC_RE = /<<-?\s*\\?(['"]?)([A-Za-z_]\w*)\1([^\n]*)(?:\n[\s\S]*?)?\n[ \t]*\2\b/g;
+const SPAN_RE = /\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?:^|[\s;&|()])#[^\n]*/g;
+function scanSpans(command, quote) {
   return command
-    .replace(/<<-?\s*(['"]?)([A-Za-z_]\w*)\1[\s\S]*?\n[ \t]*\2\b/g, ' ')
-    .replace(/'[^']*'/g, "''")
-    .replace(/"[^"]*"/g, '""');
+    .replace(HEREDOC_RE, (_, q, name, rest) => ' ' + rest)
+    .replace(SPAN_RE, (span) => {
+      const first = span[0];
+      if (first === '\\') return span === '\\\n' ? ' ' : span;
+      if (first === "'" || first === '"') return quote(span);
+      return first === '#' ? '' : first;
+    });
+}
+// The lighter form of gitCommands()'s scrub, for yes/no checks only.
+function scrubTextSpans(command) {
+  return scanSpans(command, (span) => span[0] + span[0]);
 }
 
 // Segment boundaries as gitCommands() sees them: start of string, the shell
@@ -647,9 +663,10 @@ const SEG_START = String.raw`(?:^|&&|\|\||;|\||&|\n)\s*`;
 // What can stand in front of a command inside its segment: an opening `(` or `{`,
 // a shell keyword, an env assignment, or a program that runs the rest of the line
 // (`env`, `timeout 60`, `nice -n 10`). An option's value is skipped with it.
+const RUNNER = String.raw`(?:env|sudo|time|command|exec|builtin|nohup|setsid|nice|ionice|stdbuf|timeout)\s`;
 const LEAD =
-  String.raw`(?:[({!]\s*|(?:if|then|elif|else|while|until|do)\s+|[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+` +
-  String.raw`|(?:env|sudo|time|command|exec|builtin|nohup|setsid|nice|ionice|stdbuf|timeout)\s+(?:-\S+\s+(?:(?!-|\S*git\s|[A-Za-z_]\w*=)\S+\s+)?)*(?:[0-9][0-9.]*[smhd]?\s+)?)`;
+  String.raw`(?:[({!]\s*|(?:if|then|elif|else|while|until|do)\s+|[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s"'])*\s+|` +
+  RUNNER + String.raw`\s*(?:-\S+\s+(?:(?!-|\S*git\s|[A-Za-z_]\w*=|` + RUNNER + String.raw`)\S+\s+)?)*(?:[0-9][0-9.]*[smhd]?\s+)?)`;
 const LEADS_RE = new RegExp('^' + LEAD + '+');
 
 // An ALLOW_* escape counts only as a real environment variable or as an env
@@ -767,28 +784,18 @@ const QUOTED_OPTION_RE = /^--?[A-Za-z][A-Za-z-]*$/;
 // `cd "$DIR" && git reset --hard` passed the compiled hook.
 function gitCommands(command, baseCwd = process.cwd()) {
   const quoted = [];
-  const scrub = command
-    // <<DELIM ... \nDELIM  (quoted or bare delimiter)
-    .replace(/<<-?\s*(['"]?)([A-Za-z_]\w*)\1[\s\S]*?\n[ \t]*\2\b/g, ' ')
-    // collapse quoted spans to indexed placeholders (keeps token shape, drops
-    // content from command-shape matching; \x01 never appears in real input)
+  const scrub = scanSpans(command, (span) => {
+    const text = span.slice(1, -1);
     // A quoted option (`"--hard"`) is the option: it stays readable.
-    .replace(/'([^']*)'/g, (_, s) => {
-      if (QUOTED_OPTION_RE.test(s)) return s;
-      quoted.push(s);
-      return "'\x01" + (quoted.length - 1) + "'";
-    })
-    .replace(/"([^"]*)"/g, (_, s) => {
-      if (QUOTED_OPTION_RE.test(s)) return s;
-      quoted.push(s);
-      return '"\x01' + (quoted.length - 1) + '"';
-    })
+    if (QUOTED_OPTION_RE.test(text)) return text;
+    // Collapsed to an indexed placeholder: it keeps the token shape and drops the
+    // content from command-shape matching; \x01 never appears in real input.
+    quoted.push(text);
+    return span[0] + '\x01' + (quoted.length - 1) + span[0];
+  })
     // `>|` is a redirect (write even under noclobber), not a pipe: left as it
     // is, the split below cuts the command there and loses the redirect target.
     .replace(/>\|/g, '>')
-    // A backslash at the end of a line carries the command on, except in a comment.
-    .replace(/((?:^|\n)[ \t]*#[^\n]*)\\(?=\n)/g, '$1')
-    .replace(/\\\n/g, ' ')
     // A single `&` ends a command as `;` does. `2>&1` and `&>log` are redirects.
     .replace(/([^<>&])&(?![&>])/g, '$1;');
 
@@ -810,12 +817,45 @@ function gitCommands(command, baseCwd = process.cwd()) {
 
   const hits = [];
   let cwd = typeof baseCwd === 'string' && baseCwd ? baseCwd : process.cwd();
+  // The blocks open at this point and the folder each began in. A `cd` in a block is
+  // followed to its end and no further: a subshell never moves the shell around it,
+  // and a branch may not have run.
+  const blocks = [];
+  const began = [];
+  const open = (kind) => {
+    blocks.push(kind);
+    began.push(cwd);
+  };
+  const close = (kind) => {
+    if (!blocks.length || blocks[blocks.length - 1] !== kind) return;
+    blocks.pop();
+    cwd = began.pop() || '';
+  };
   for (let segment of scrub.split(/\s*(?:&&|\|\||;|\||\n)\s*/)) {
     segment = segment.trim();
+    if (/^(?:fi|done)\b/.test(segment)) close('then');
+    if (segment.startsWith('}')) close('{');
     const lead = LEADS_RE.exec(segment);
-    const led = lead ? segment.slice(lead[0].length) : segment;
-    // A `cd` in a subshell does not move the commands after the `)`, so it is not followed.
-    const cd = /^cd\s+("[^"]*"|'[^']*'|\S+)$/.exec(lead && lead[0].includes('(') ? segment : led);
+    let led = lead ? segment.slice(lead[0].length) : segment;
+    // Parentheses this segment leaves open (below zero: closes).
+    let depth = segment.split('(').length - segment.split(')').length;
+    for (const word of lead ? lead[0].match(/\S+=\S*|[({]|[a-z]+/g) || [] : []) {
+      if (word === 'else' || word === 'elif') close('then');
+      if (word === 'then' || word === 'do' || word === 'else') open('then');
+      if (word === '{') open('{');
+      if (word === '(') {
+        open('(');
+        depth--;
+      }
+    }
+    for (; depth > 0; depth--) open('(');
+    // A `)` that closes a subshell is not part of its last word.
+    let end = led.length;
+    for (let n = depth; n < 0 && end > 0 && /[\s)]/.test(led[end - 1]); end--) if (led[end - 1] === ')') n++;
+    led = led.slice(0, end).trim();
+    const cd = /^cd\s+("[^"]*"|'[^']*'|\S+)$/.exec(led);
+    // `/usr/bin/git` is git.
+    const bare = led.replace(/^\S*\/git(?=\s)/, 'git');
     if (cd) {
       const target = expand(unquote(cd[1]));
       if (target && !target.includes('$')) {
@@ -825,12 +865,8 @@ function gitCommands(command, baseCwd = process.cwd()) {
         // name. Mark unknown rather than mis-attributing the session cwd.
         cwd = '';
       }
-      continue;
-    }
-    // `/usr/bin/git` is git, and a `)` that closes a subshell is not part of its last word.
-    let bare = led.replace(/^\S*\/git(?=\s)/, 'git');
-    while (bare.endsWith(')') && bare.split(')').length > bare.split('(').length) bare = bare.slice(0, -1).trim();
-    if (/^git\s/.test(bare)) hits.push({ command: bare, cwd, expand });
+    } else if (/^git\s/.test(bare)) hits.push({ command: bare, cwd, expand });
+    for (; depth < 0; depth++) close('(');
   }
   return hits;
 }
