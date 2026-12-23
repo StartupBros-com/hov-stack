@@ -6,11 +6,10 @@
 # "moves" the shell by rewriting the fake proc file. They prove what the prelude decides and
 # what it asks systemd for, not that systemd honours it. The live cases do that, and each one
 # prints a skip line naming what this host lacks:
-#   - re-scope: a real move out of /init.scope or /non-systemd, a real OOM kill under the cap,
-#     and the heavy wrapper's own scope started from inside the moved shell. It needs an
-#     uncapped shell in one of those and a user bus, so it runs from a WSL session's Bash tool
-#     only until this prelude is live there (after that the session's shells are already in a
-#     scope).
+#   - re-scope: a real move out of /init.scope or /non-systemd, and a real OOM kill under the
+#     cap. It needs an uncapped shell in one of those and a user bus, so it runs from a WSL
+#     session's Bash tool only until this prelude is live there (after that the session's shells
+#     are already in a scope).
 #   - pool: a delegated cgroup named claude-code-bash, entered the way Claude Code's MCP spawn
 #     path enters its pool. The swap bound turns a RAM-cap overflow into a kill, and an
 #     off-word control survives the same allocation. It needs a user manager that delegates
@@ -21,8 +20,6 @@ set -uo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ENVFILE=$REPO/claude-env.sh
-HEADROOM=$REPO/scripts/heavy-job-headroom.js
-HEAVY_RUN=$REPO/hooks/lib/heavy-job-admission-run.sh
 TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 pass=0 fail=0 skipped=0
@@ -344,89 +341,76 @@ else
   skip "pool: the read-only case needs a non-root user"
 fi
 
-# -- size grammar: the prelude reads every value the JS normalizer reads, the same way ------
-# The heavy wrapper normalizes HOV_STACK_TOOL_SWAP_LIMIT with heavy-job-headroom.js; the pool
-# write shows what the prelude made of the same value.
-if command -v node >/dev/null 2>&1; then
-  while IFS= read -r v; do
-    v=${v//\\t/$'\t'}
-    js=$(node "$HEADROOM" --normalize-swap-limit "$v" 4294967296 2>/dev/null)
-    js_rc=$?
-    pool 4294967296 max
-    src bash : : "HOV_STACK_TOOL_SWAP_LIMIT=$v"
-    if [ "$js_rc" -ne 0 ]; then
-      want="4294967296:warn" # malformed: warn and keep the default
-    elif [ -z "$js" ]; then
-      want="max:" # an off word: no bound written
-    else
-      want="$js:"
-    fi
-    got="$(swapmax):"
-    [ -s "$ERR" ] && got="${got}warn"
-    is_eq "$got" "$want" "parity with heavy-job-headroom.js for '$v'"
-  done <<'EOF'
-
-
-4G
-4g
-4GB
-4gib
-4GiB
-4 G
-4 GB
- 2g
-\t1G\t
-512M
-512MiB
-1.5G
-1.05G
-1.08G
-2.009M
-0.09k
-0.5k
-1k
-1K
-1024
-1
-4b
-4ib
-4 kib
-08G
-1.000001T
-999999T
-0
-off
-OFF
-None
-false
-No
-00
-0.0001
-lots
-4X
--1
-4.G
-.5G
-1..2G
-4i
-4gi
-4bb
-4 k ib
-b
-1e3
-0x10
+# -- size grammar: what HOV_STACK_TOOL_SWAP_LIMIT accepts ------------------------------------
+# Each row is value|the swap bound the pool ends with, plus ":warn" for a malformed value, which
+# is reported and keeps the default (the 4 GiB RAM cap). An off word writes no bound.
+while IFS='|' read -r v want; do
+  v=${v//\\t/$'\t'}
+  pool 4294967296 max
+  src bash : : "HOV_STACK_TOOL_SWAP_LIMIT=$v"
+  got="$(swapmax):"
+  [ -s "$ERR" ] && got="${got}warn"
+  is_eq "$got" "$want" "size grammar: '$v'"
+done <<'EOF'
+|4294967296:
+|4294967296:
+4G|4294967296:
+4g|4294967296:
+4GB|4294967296:
+4gib|4294967296:
+4GiB|4294967296:
+4 G|4294967296:
+4 GB|4294967296:
+ 2g|2147483648:
+\t1G\t|1073741824:
+512M|536870912:
+512MiB|536870912:
+1.5G|1610612736:
+1.05G|1127428915:
+1.08G|1159641169:
+2.009M|2106589:
+0.09k|92:
+0.5k|512:
+1k|1024:
+1K|1024:
+1024|1024:
+1|1:
+4b|4:
+4ib|4:
+4 kib|4096:
+08G|8589934592:
+1.000001T|1099512727287:
+999999T|1099510528264372224:
+0|max:
+off|max:
+OFF|max:
+None|max:
+false|max:
+No|max:
+00|4294967296:warn
+0.0001|4294967296:warn
+lots|4294967296:warn
+4X|4294967296:warn
+-1|4294967296:warn
+4.G|4294967296:warn
+.5G|4294967296:warn
+1..2G|4294967296:warn
+4i|4294967296:warn
+4gi|4294967296:warn
+4bb|4294967296:warn
+4 k ib|4294967296:warn
+b|4294967296:warn
+1e3|4294967296:warn
+0x10|4294967296:warn
 EOF
-  # Two documented limits of shell arithmetic, where the prelude refuses what the JS reads:
-  # more than six decimals, and a value past 2^63 bytes. Both warn and keep the default.
-  for v in 1.1234567G 99999999T; do
-    pool 4294967296 max
-    src bash : : "HOV_STACK_TOOL_SWAP_LIMIT=$v"
-    is_eq "$(swapmax)" 4294967296 "documented limit: '$v' keeps the default"
-    has "$(err)" "not a size" "documented limit: '$v' is reported"
-  done
-else
-  skip "size parity: node is not installed"
-fi
+# Two documented limits of shell arithmetic: more than six decimals, and a value past 2^63
+# bytes. Both warn and keep the default.
+for v in 1.1234567G 99999999T; do
+  pool 4294967296 max
+  src bash : : "HOV_STACK_TOOL_SWAP_LIMIT=$v"
+  is_eq "$(swapmax)" 4294967296 "documented limit: '$v' keeps the default"
+  has "$(err)" "not a size" "documented limit: '$v' is reported"
+done
 
 # -- live: a real move out of /init.scope ---------------------------------------------------
 LIVE_RT=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
@@ -455,29 +439,6 @@ else
     *) bad "live re-scope: the shell moved into a 64M scope with swap bounded at 64M (got '$got')" ;;
   esac
   is_eq "$(err)" "" "live re-scope: silent"
-  # The heavy wrapper, started from inside a moved shell, puts its command in its own scope
-  # with the same cap and swap bound. It runs before the allocations below, whose swapping
-  # would otherwise raise memory PSI enough for admission to defer it.
-  if command -v node >/dev/null 2>&1; then
-    got=$(live_env 'read -r o </proc/self/cgroup; echo "outer ${o##*/}"; bash "$HV_RUN" "$HV_NODE" "$HV_HEADROOM" "$HV_CMD"; echo "rc=$?"' \
-      CLAUDE_CODE_TOOL_MEMORY_LIMIT=64M HV_RUN="$HEAVY_RUN" HV_NODE="$(command -v node)" \
-      HV_HEADROOM="$HEADROOM" HV_CMD="$report" 2>"$ERR")
-    if grep -qF 'admission deferred' "$ERR"; then
-      skip "live nested heavy scope: admission deferred on host pressure ($(head -n 1 "$ERR"))"
-    else
-      outer=$(printf '%s\n' "$got" | sed -n 's/^outer //p')
-      inner=$(printf '%s\n' "$got" | sed -n '2p')
-      case $outer in hov-tool-*.scope) ok ;; *) bad "live nested heavy scope: the wrapper starts in a moved shell (got '$outer')" ;; esac
-      case $inner in
-        hov-tool-*) bad "live nested heavy scope: the heavy command has its own scope (got '$inner')" ;;
-        *".scope 67108864 67108864 "*) ok ;;
-        *) bad "live nested heavy scope: the heavy command runs in a 64M scope with swap bounded at 64M (got '$inner'; stderr '$(err)')" ;;
-      esac
-      has "$got" "rc=0" "live nested heavy scope: the wrapper exits 0"
-    fi
-  else
-    skip "live nested heavy scope: node is not installed"
-  fi
   got=$(live_env "$ALLOC; echo \"rc=\$?\"; read -r cg </proc/self/cgroup; grep -F oom_kill \"/sys/fs/cgroup\${cg#0::}/memory.events\"" \
     CLAUDE_CODE_TOOL_MEMORY_LIMIT=64M 2>/dev/null)
   has "$got" "rc=137" "live re-scope: 200M under a 64M cap and 64M of swap is killed"

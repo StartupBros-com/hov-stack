@@ -17,7 +17,7 @@ const cases = [...fuzz.generate()];
 // and suffix forms. Assignments cannot be argv to command/env. Compact E) is
 // Bash-only and can warn; it is not a portable or stderr-equivalence promise.
 test('bounded shell grammar stays deterministic and within size/depth limits', () => {
-  assert.equal(cases.length, 2784);
+  assert.equal(cases.length, 1392);
   assert.deepEqual([...fuzz.generate()], cases);
   for (const c of cases) {
     assert(c.wrappers.length <= fuzz.LIMITS.wrappers);
@@ -25,7 +25,7 @@ test('bounded shell grammar stays deterministic and within size/depth limits', (
   }
 });
 
-for (const target of ['loop', 'heavy']) {
+for (const target of Object.keys(fuzz.TARGETS)) {
   for (const family of ['argv', 'substitution', 'data', 'heredoc-prefix']) {
     test(`${target}: bounded ${family} combinations preserve the established decision`, () => {
       const failures = [];
@@ -43,27 +43,22 @@ for (const target of ['loop', 'heavy']) {
 
 for (const [i, fixture] of regressions.entries()) {
   test(`minimized ${fixture.target} regression: ${fixture.rule}`, async () => {
-    let actual;
-    if (fixture.target === 'loop') {
-      // The permanent cases exercise the real hook entry, not just the private
-      // in-process classifier used to keep the campaign above 1,000 cases/s.
-      const result = await runHook('PreToolUse/loop-guard.js', {
-        session_id: `shell-fuzz-regression-${i}`, tool_name: 'Bash',
-        tool_input: { command: fixture.command },
-      }, { env: { CLAUDE_LOOP_GUARD: '1' } });
-      assert.equal(result.code, 0, result.stderr);
-      assert.equal(result.stderr, '');
-      actual = decisionOf(result) === 'block';
-    } else {
-      actual = classifiers.heavy(fixture.command);
-    }
+    // The permanent cases exercise the real hook entry, not just the private
+    // in-process classifier used to keep the campaign above 1,000 cases/s.
+    const result = await runHook('PreToolUse/loop-guard.js', {
+      session_id: `shell-fuzz-regression-${i}`, tool_name: 'Bash',
+      tool_input: { command: fixture.command },
+    }, { env: { CLAUDE_LOOP_GUARD: '1' } });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    const actual = decisionOf(result) === 'block';
     assert.equal(actual, fixture.expected, fixture.command);
   });
 }
 
 // Verify the grammar's semantics separately from guard correctness. These run
-// ONLY harmless printf counterparts, never gh/pnpm payloads. A passing grammar
-// check is not evidence that either guard enforces the intended classification.
+// ONLY harmless printf counterparts, never gh payloads. A passing grammar
+// check is not evidence that the guard enforces the intended classification.
 test('generated harmless counterparts execute exactly the promised marks', () => {
   const commands = new Map();
   for (const c of cases) {
@@ -74,7 +69,7 @@ test('generated harmless counterparts execute exactly the promised marks', () =>
     }
   }
   for (const [command, expected] of commands) {
-    assert(!command.includes('gh pr merge') && !command.includes('pnpm build'));
+    assert(!command.includes('gh pr merge'));
     const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', command], {
       input: '', encoding: 'utf8', timeout: 5000, maxBuffer: 32768,
       env: { PATH: '/usr/bin:/bin', HOME: process.env.HOME, LC_ALL: 'C' },
@@ -90,8 +85,8 @@ test('generated harmless counterparts execute exactly the promised marks', () =>
 });
 
 test('shrinker removes irrelevant structure under an injected classification defect', () => {
-  // Unit-test the search even after the real guards have no failing cases.
-  // This deliberately incomplete predicate is not evidence about either guard.
+  // Unit-test the search even after the real guard has no failing cases.
+  // This deliberately incomplete predicate is not evidence about the guard.
   const injected = command => command === 'gh pr merge';
   const input = { target: 'loop', family: 'data', quote: 'single', wordIndex: -1,
     wrappers: ['env', 'single-shell'], delimiter: 'END_A', body: 'irrelevant text',
