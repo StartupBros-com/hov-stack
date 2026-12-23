@@ -93,7 +93,7 @@ On an install whose `settings.json` setup has a record of creating, hov-stack ke
 - `bin/accounts/` makes `gws`, `gcloud` and `aws` in Claude Code tool shells name the other signed-in accounts when the default one finds nothing or is refused, and adds `gws --account` and `gws auth list`. See [the account stand-ins](harness/multi-account-standins.md).
 - `bin/procps/` corrects local `pgrep -f`, `pkill -f`, and `pidwait -f` self-matches in Claude Code tool shells. Run `:` once to activate in a new session. See [activation and supported forms](harness/pgrep-standins.md).
 - `plugins/hov-stack/skills/` (also reachable as `skills/`): the skills, most of them slash-command only so they never cost tokens until called, plus patches to third-party skills in `skills-patches/` (papers, de-slopify's fact-check scripts, and security-audit-for-saas's lockfile-history, worm-sweep and EOL-check scripts), each with a note of its upstream
-- `skills-stack/`: more slash-command skills (big-picture, memory-mine, pickup) that run this repo's scripts, so `./setup` links them and the plugin does not include them
+- `skills-stack/`: more slash-command skills (big-picture, pickup) that run this repo's scripts, so `./setup` links them and the plugin does not include them
 - `harnesses/codex/skills/`: Codex-only skills, installed by `scripts/skills-localize.sh`.
 - `windows/`: the Windows side of a WSL2 machine (the WezTerm config, the Windows Terminal config in `windows-terminal.json`, and the vast.ai hops for native Windows shells)
 - `sync.sh` deploys role-specific systemd units and the managed deny floor; `./setup` runs it during its role phase. Standalone systemd units are documented, with copy-and-enable commands, in `systemd/README.md`.
