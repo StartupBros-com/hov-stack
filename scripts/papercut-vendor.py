@@ -164,17 +164,15 @@ EXACT: list[tuple[str, str]] = [
     # edit.
     ("hooks/PostToolUseFailure/papercut-log.js", "hooks/papercut-log.js"),
     # ---- SKILL.md customer-facing passages ----
-    # The private harness runs the report-only rollup on demand (its Monday
-    # timer and toast were retired with dotfiles#1893); the plugin ships
-    # neither the script nor a schedule. Translating the script name (as the
-    # general LITERALS rule below would) would leave a paragraph about a
+    # The private harness runs no scheduled rollup (its Monday timer and toast
+    # were retired with dotfiles#1893), and the plugin ships no schedule. The
+    # general LITERALS rules below would leave a paragraph about a
     # retired timer in a package that never had one, so the claim is
     # rewritten here rather than left to the literal layer.
     (
-        "`harness-weekly.sh` runs the report-only rollup on demand; its Monday timer and\n"
-        "the Windows toast it nagged through were retired with dotfiles#1893\n"
-        "(2026-10-17), so nothing now stops the log quietly becoming write-only. Run\n"
-        "`papercut rollup --days 7` when the log is due a look. `--apply` stays a\n"
+        "Nothing runs the rollup on a schedule: the Monday timer and the Windows toast it\n"
+        "nagged through were retired with dotfiles#1893 (2026-10-17), so nothing now stops\n"
+        "the log quietly becoming write-only. Run `papercut rollup --days 7` when the log is due a look. `--apply` stays a\n"
         "deliberate legacy operator step for unassigned raw signatures; once a family\n"
         "exists, use the clinic below.",
         "Nothing here schedules itself. `rollup --days 7` stays report-only until\n"

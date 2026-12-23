@@ -1143,8 +1143,8 @@ Rules that bite on the first call:
   Codex on Windows) get `vastai` and `vast-ssh` as hops into this wrapper, not
   a second install: `windows/bin/{vastai,vast-ssh}` (sh, for Git Bash) and
   their `.cmd` twins, deployed by `install_windows_copies` as real copies into
-  `%USERPROFILE%\.local\bin` (`DOTFILES_COPIES` in `lib/manifest.sh`;
-  `manifest_check` reports drift). Each runs
+  `%USERPROFILE%\.local\bin` (`DOTFILES_COPIES` in `lib/manifest.sh`).
+  Each runs
   `wsl.exe -e sh -c 'exec "$HOME/.local/bin/<name>" "$@"'`, so `$HOME`
   resolves inside WSL and no user name is spelled; the venv, the credential
   chain and every guard stay in WSL. The WSL shim puts `~/.local/bin` back on PATH because a
