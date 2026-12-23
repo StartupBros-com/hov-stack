@@ -753,17 +753,93 @@ test('blocks bare `+refspec` force-push on non-protected branches; ALLOW_DESTRUC
 test('what nothing brings back stays refused with ALLOW_DESTRUCTIVE_GIT=1, and says who can run it', async () => {
   const repo = mkTmp('gg-permanent-');
   try {
-    for (const c of ['git gc --prune=now', 'git prune', 'git reflog expire --expire=now --all']) {
+    for (const c of ['git gc --prune=now', 'git prune', 'git reflog expire --expire=now --all', 'git clean -fdx', 'git clean -fdX', 'git clean --force -d -x']) {
       for (const [text, env] of [[c, {}], ['ALLOW_DESTRUCTIVE_GIT=1 ' + c, {}], [c, { ALLOW_DESTRUCTIVE_GIT: '1' }]]) {
         const r = await runHook(HOOK, cmd(text), { cwd: repo, env });
         assert.strictEqual(decisionOf(r), 'block', text);
-        assert.match(r.stdout + r.stderr, /does not clear it: ask the operator to run it/, text);
+        assert.match(r.stdout + r.stderr, /does not clear this one.*ask the operator to run it/, text);
       }
+    }
+    for (const c of ['git clean -fd', 'git clean --force -d', 'git clean -fd -e notes']) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
+      assertQuietPassThrough(await runHook(HOOK, cmd('ALLOW_DESTRUCTIVE_GIT=1 ' + c), { cwd: repo }));
+    }
+    // What follows -e is a pattern, never an option.
+    for (const c of ['git clean -fdx -enode', 'git clean -fdx -e -n', 'git clean -e -- -fdx', 'git clean -fdx --exclude -n', 'git clean "-fdx"', 'git clean "" -fdx', 'git clean>log -fdx']) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd('ALLOW_DESTRUCTIVE_GIT=1 ' + c), { cwd: repo })), 'block', c);
+    }
+    for (const c of ['git clean -fd -ex', 'git clean -fd -e -x']) {
+      assertQuietPassThrough(await runHook(HOOK, cmd('ALLOW_DESTRUCTIVE_GIT=1 ' + c), { cwd: repo }));
+    }
+    for (const c of ['git clean -ndx', 'git clean -fdxn', 'git clean --dry-run -fdX']) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
     }
     const other = await runHook(HOOK, cmd('git reset --hard'), { cwd: repo });
     assert.match(other.stdout + other.stderr, /put ALLOW_DESTRUCTIVE_GIT=1 in front of the command/);
   } finally {
     rmTmp(repo);
+  }
+});
+
+test('a git command is seen behind a bracket, a shell keyword, a wrapper program, a path or a line break', async () => {
+  const repo = mkTmp('gg-lead-');
+  try {
+    const reset = 'git reset --hard';
+    const led = [
+      `(${reset})`, `true || { ${reset}; }`, `if true; then ${reset}; fi`, `for d in a b; do ${reset}; done`, `! ${reset}`,
+      `env A=1 ${reset}`, `timeout 60 ${reset}`, `nice -n 10 ${reset}`, `sudo -u me ${reset}`, `/usr/bin/${reset}`,
+      `git fetch & ${reset}`, `${reset}&`, `# don't\n${reset}\necho 'x'`, `echo "it's"; ${reset}; echo "it's"`, `cat <<EOF > f && ${reset}\nx\nEOF`, `ls # see \\\n${reset}`,
+      `x="$(git log -1 --grep="fix #12")"; ${reset}`, `git commit -m "$(echo "fix (#12)")" && ${reset}`, `echo "$(a "$(b "x #1")")"; ${reset}`, `echo "$(a" ; ${reset}`, `[[ $l =~ ^(#|x) ]] && ${reset}`, 'git -P reset --hard', 'git reset \\\n  --hard', 'git reset "--hard"',
+    ];
+    for (const c of led) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
+    }
+    // The override is read in the same places.
+    for (const c of [`(ALLOW_DESTRUCTIVE_GIT=1 ${reset})`, `if true; then ALLOW_DESTRUCTIVE_GIT=1 ${reset}; fi`, `env ALLOW_DESTRUCTIVE_GIT=1 ${reset}`]) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
+    }
+    for (const c of [`echo "(${reset})"`, `# then ${reset}`, `# run tests; then ${reset}`, `git status # (x) & ${reset}`, `git commit -F - <<\\EOF\n(${reset}) is refused\nEOF`, `git log --grep "(${reset})"`, 'git fetch >log 2>&1 && git status &>log', 'if git diff --quiet; then echo same; fi']) {
+      assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
+    }
+  } finally {
+    rmTmp(repo);
+  }
+});
+
+test('a quote that never ends does not slow the guard down', async () => {
+  const repo = tmpRepoOnBranch();
+  try {
+    for (const c of ['"' + '$()'.repeat(5000), '"$('.repeat(5000), `"$('`.repeat(5000), '"$(a) '.repeat(5000)]) {
+      const started = Date.now();
+      await runHook(HOOK, cmd(`${c}; git status`), { cwd: repo });
+      assert.ok(Date.now() - started < 5000, c.slice(0, 12));
+    }
+  } finally {
+    rmTmp(repo);
+  }
+});
+
+test('a cd is followed to the end of its block and no further', async () => {
+  const main = tmpRepoOnBranch('main');
+  const branch = tmpRepoOnBranch();
+  const commit = 'git commit -m x';
+  try {
+    for (const [from, to, inside, after] of [[main, branch, 'pass', 'block'], [branch, main, 'block', 'pass']]) {
+      const cases = [
+        [inside, [`cd ${to}; ${commit}`, `{ cd ${to}; ${commit}; }`, `if true; then cd ${to}; ${commit}; fi`, `{\ncd ${to}\n}\n${commit}`, `(\ncd ${to}\ncase $x in\n a) ls ;;\nesac\n${commit}\n)`, `(cd ${to} && ${commit})`, `(cd ${to} && x=$(git rev-parse HEAD) && if true; then env A=1 ${commit}; fi)`]],
+        [after, [`if [ -d x ]; then cd ${to}; fi; ${commit}`, `if [ -d x ]; then\ncd ${to}\nfi\n${commit}`, `for d in a; do\ncd ${to}\ndone\n${commit}`, `case $x in\n a)\ncd ${to}\n;;\nesac\n${commit}`, `[ -d x ] || { cd ${to}; exit 1; }; ${commit}`, `(cd ${to} && ls); ${commit}`, `(cd ${to}); ${commit}`, `x=$(cd ${to} && pwd); ${commit}`, `if a; then cd ${to}; else ${commit}; fi`]],
+      ];
+      for (const [want, commands] of cases) {
+        for (const c of commands) {
+          const r = await runHook(HOOK, cmd(c), { cwd: from });
+          if (want === 'block') assert.strictEqual(decisionOf(r), 'block', c);
+          else assertQuietPassThrough(r);
+        }
+      }
+    }
+  } finally {
+    rmTmp(main);
+    rmTmp(branch);
   }
 });
 
