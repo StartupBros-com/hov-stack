@@ -85,6 +85,7 @@ type decider struct {
 	homeVar string // what ~ and $HOME stand for in the command's shell, "" when unknown
 	device  func(path string) (block bool, busy string)
 	removal func(cwd string, operands []string, onPurpose string) keep.Verdict
+	timeout <-chan time.Time // when to stop waiting; nil is patience from now
 
 	away     bool               // the script runs on another machine: judge its paths as text
 	sent     []*syntax.Redirect // over ssh, the redirections ssh itself was given
@@ -218,10 +219,14 @@ func (d *decider) decide(req request) answer {
 		}
 		d.open.Store(false)
 	}()
+	timeout := d.timeout
+	if timeout == nil {
+		timeout = time.After(patience)
+	}
 	late := false
 	select {
 	case <-done:
-	case <-time.After(patience):
+	case <-timeout:
 		late = true
 	}
 	if r := d.refusal.Load(); r != nil {

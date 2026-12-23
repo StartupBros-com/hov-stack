@@ -971,11 +971,16 @@ func TestDecideUnreadCommands(t *testing.T) {
 // stand-in will check it again when it runs.
 func TestDecideUnfinishedChecks(t *testing.T) {
 	l := newLab(t)
-	defer func(was time.Duration) { patience = was }(patience)
-	patience = 50 * time.Millisecond
 	release := make(chan struct{})
 	defer close(release)
-	slow := func(string, []string, string) keep.Verdict { <-release; return keep.Verdict{} }
+	// Time runs out when the slow check starts, however busy the machine is.
+	var timeout chan time.Time
+	stall := func(timeout chan<- time.Time) keep.Verdict {
+		timeout <- time.Time{}
+		<-release
+		return keep.Verdict{}
+	}
+	slow := func(string, []string, string) keep.Verdict { return stall(timeout) }
 	broken := func(string, []string, string) keep.Verdict { panic("a fault in the check") }
 	for _, c := range []struct {
 		name     string
@@ -994,6 +999,8 @@ func TestDecideUnfinishedChecks(t *testing.T) {
 	} {
 		d := l.decider()
 		d.removal = c.removal
+		timeout = make(chan time.Time, 1)
+		d.timeout = timeout
 		a := d.decide(request{Command: l.fill(c.command), Cwd: l.root})
 		if a.Decision != c.decision || a.Rule != c.rule {
 			t.Errorf("%s: gave %s %q, want %s %q", c.name, a.Decision, a.Rule, c.decision, c.rule)
@@ -1005,10 +1012,11 @@ func TestDecideUnfinishedChecks(t *testing.T) {
 	// The unchecked removals are judged first, so a slow search for a plain rm cannot
 	// hide a refusal about one of them.
 	d := l.decider()
+	timeout = make(chan time.Time, 1)
+	d.timeout = timeout
 	d.removal = func(cwd string, operands []string, onPurpose string) keep.Verdict {
 		if len(operands) == 1 && operands[0] == l.repo+"/src" {
-			<-release
-			return keep.Verdict{}
+			return stall(timeout)
 		}
 		return l.where.Removal(cwd, operands, onPurpose)
 	}

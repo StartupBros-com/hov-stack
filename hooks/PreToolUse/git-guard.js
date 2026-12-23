@@ -225,6 +225,7 @@ const optionWords = (words) => {
 };
 // A short-option word that carries the letter: `-n`, `-rn`.
 const hasShortFlag = (word, letter) => /^-[A-Za-z]+$/.test(word) && word.includes(letter);
+const dryRun = (opts) => opts.some((w) => hasShortFlag(w, 'n') || abbreviates(w, '--dry-run', 4));
 // An expiry age that spares nothing. git reads `0` as this moment, so it acts
 // as `now` does.
 const expiresEverything = (age) => /^(?:now|all|0)$/.test(age.replace(/["']/g, ''));
@@ -329,6 +330,8 @@ const showOverwritesSource = (c, expand = (s) => s, cwd = '') => {
 // `recoverable: true` marks the documented mid-rebase recovery path
 // (the path forms of checkout, restore), which is allowed while a rebase is in
 // progress.
+// `permanent` marks the commands that erase what git would recover other losses from, or
+// everyone's branches on the remote. ALLOW_DESTRUCTIVE_GIT=1 does not clear those.
 const DESTRUCTIVE_GIT = [
   {
     label: 'git reset --hard',
@@ -402,6 +405,29 @@ const DESTRUCTIVE_GIT = [
     safe: 'on a branch with an open PR, `gh pr update-branch` or merge `origin/<default>` and push normally; otherwise `git push --force-with-lease` (fails if the remote moved), or drop the `+` prefix',
   },
   {
+    label: 'git push --mirror',
+    danger: (c) => {
+      const opts = optionWords(subWords(c, 'push') || []);
+      // No other option of `git push` starts with an m.
+      return !dryRun(opts) && opts.some((w) => abbreviates(w, '--mirror', 3));
+    },
+    permanent: true,
+    why: "makes the remote a copy of this clone: every branch and tag without a local one is deleted there, other agents' and other machines' included, and the rest are overwritten",
+    safe: '`git push <remote> <branch>` for the branch you mean; to fill a new, empty repository, `git push --all <remote>` and then `git push --tags <remote>`; with --dry-run, a mirror only lists what it would do',
+  },
+  {
+    label: 'git push --prune',
+    danger: (c, expand) => {
+      const opts = optionWords(subWords(c, 'push') || []);
+      if (dryRun(opts) || !opts.some((w) => abbreviates(w, '--prune', 5))) return false;
+      // A branch named in full is only pushed; a pattern, or no refspec, takes in the others.
+      const refspecs = (pushArgTokens(c) || []).slice(1);
+      return !refspecs.length || refspecs.some((t) => expand(t).includes('*'));
+    },
+    why: "deletes the branches or tags on the remote that have no local one of the same name, other agents' and other machines' included",
+    safe: '`git push <remote> <branch>` for the branch you mean; the same command with --dry-run lists what would go',
+  },
+  {
     label: 'git clean -f',
     danger: (c) =>
       reGit(String.raw`clean\b`).test(c) &&
@@ -418,11 +444,7 @@ const DESTRUCTIVE_GIT = [
       && (/(?:^|\s)-D\b/.test(c)
         || (/(?:^|\s)(?:-[a-z]*d[a-z]*|--delete)(?=\s|$)/.test(c) && /(?:^|\s)(?:-[a-z]*f[a-z]*|--force)(?=\s|$)/.test(c))),
     why: 'force-deletes a branch even if it is unmerged',
-    // Was `git branch -d (refuses unless merged)`, which sent the agent straight
-    // into a second block: dcg denies -d as well (core.git:branch-force-delete,
-    // deliberate — upstream #209), so the old advice had no working path behind
-    // it. Verified 2026-08-06 that all three suggestions below pass dcg.
-    safe: 'gh pr merge --delete-branch, or wt-sweep.sh (dcg blocks git branch -d too)',
+    safe: 'gh pr merge --delete-branch, wt-sweep.sh, or `git branch -d`, which refuses an unmerged branch (where dcg runs, it blocks -d too)',
   },
   {
     label: 'git stash drop/clear',
@@ -503,6 +525,7 @@ const DESTRUCTIVE_GIT = [
       }
       return false;
     },
+    permanent: true,
     why: 'erases the reflog entries that make dropped commits, hard resets and stashes recoverable',
     safe: 'leave the reflog alone: git expires old entries on its own schedule',
   },
@@ -518,6 +541,7 @@ const DESTRUCTIVE_GIT = [
         return eq !== -1 && abbreviates(w.slice(0, eq), '--prune', 3) && expiresEverything(expand(w.slice(eq + 1)));
       });
     },
+    permanent: true,
     why: 'deletes unreachable objects at once: the last copy of anything dropped, reset away, or staged and never committed',
     safe: '`git gc` (keeps the two-week grace period)',
   },
@@ -536,6 +560,7 @@ const DESTRUCTIVE_GIT = [
       }
       return true; // no --expire: every unreachable object goes
     },
+    permanent: true,
     why: 'deletes every unreachable object at once: the last copy of anything dropped, reset away, or staged and never committed',
     safe: '`git prune -n` lists what would go; `git gc` keeps the two-week grace period',
   },
@@ -874,10 +899,11 @@ function run(rawInput, ctx) {
     }
 
 
-    // A recovery command allowed mid-rebase (2, below). The answer waits until
-    // every later segment has been checked, so the second half of
-    // `git checkout -- a.txt && git reset --hard` is still refused.
-    let recovery = '';
+    // Why a segment was allowed: a recovery command mid-rebase (2, below), or
+    // ALLOW_MAIN_COMMIT=1 (3). The answer waits until every later segment has
+    // been checked, so the second half of `git checkout -- a.txt && git reset --hard`
+    // or of `ALLOW_MAIN_COMMIT=1 git push origin main && git prune` is still refused.
+    let allowed = '';
 
     for (const { command: gitCommand, cwd: segmentCwd, expand } of hits) {
       // 1. Block: git add . / git add -A / git add --all (-C-aware). The deny
@@ -928,31 +954,25 @@ function run(rawInput, ctx) {
 
       // 2. Block: destructive git commands that lose work/history.
       const escapedDestructive = escapeLeads(command, 'ALLOW_DESTRUCTIVE_GIT');
-      if (!escapedDestructive) {
-        for (const rule of DESTRUCTIVE_GIT) {
-          if (rule.danger(gitCommand, expand, segmentCwd)) {
-            if (rule.recoverable && rebaseInProgress(extractCwd(gitCommand, segmentCwd, expand))) {
-              recovery =
-                recovery ||
-                'Rebase in progress — allowing `' + rule.label +
-                  '` as the documented recovery path.';
-              break;
-            }
-            // ALLOW_DESTRUCTIVE_GIT=1 clears THIS guard and nothing else. dcg is
-            // registered on the same PreToolUse/Bash matcher, never sees this env
-            // var, and independently denies 6 of these 7 commands (measured
-            // 2026-08-06: reset --hard, checkout --, restore --worktree,
-            // push --force, clean -fd, branch -D; only stash drop gets through,
-            // which dcg merely warns on). Promising the escape works sends the
-            // agent into a second block it cannot clear either — so say what is
-            // actually true and route to the operator instead.
-            return deny(
-              'Blocked: `' + rule.label + '` — ' + rule.why + '. Safer: ' +
-                rule.safe + '. ALLOW_DESTRUCTIVE_GIT=1 clears this guard, but dcg ' +
-                'blocks most of these independently and does not honour it — ask ' +
-                'the operator rather than chaining bypasses.'
-            );
+      for (const rule of DESTRUCTIVE_GIT) {
+        if (escapedDestructive && !rule.permanent) continue;
+        if (rule.danger(gitCommand, expand, segmentCwd)) {
+          if (rule.recoverable && rebaseInProgress(extractCwd(gitCommand, segmentCwd, expand))) {
+            allowed =
+              allowed ||
+              'Rebase in progress — allowing `' + rule.label +
+                '` as the documented recovery path.';
+            break;
           }
+          // Some hosts run dcg on the same calls and some do not. It never honours this
+          // override, so the text has to be true on both.
+          return deny(
+            'Blocked: `' + rule.label + '` — ' + rule.why + '. Safer: ' + rule.safe + '. ' +
+              (rule.permanent
+                ? 'Nothing brings this back, so ALLOW_DESTRUCTIVE_GIT=1 does not clear it: ask the operator to run it.'
+                : 'If the loss is meant and the work is your own, put ALLOW_DESTRUCTIVE_GIT=1 in front of the command; ' +
+                  "for anyone else's work, or if dcg then refuses it, ask the operator.")
+          );
         }
       }
 
@@ -978,9 +998,8 @@ function run(rawInput, ctx) {
           if (PROTECTED_BRANCHES.has(dest)) {
             const escapedRefspec = escapeLeads(command, 'ALLOW_MAIN_COMMIT');
             if (escapedRefspec) {
-              return allow(
-                'ALLOW_MAIN_COMMIT=1 set — proceeding with push to ' + dest + '.'
-              );
+              allowed = allowed || 'ALLOW_MAIN_COMMIT=1 set — proceeding with push to ' + dest + '.';
+              break;
             }
             return deny(
               'Blocked: git push targeting ' + dest + ' via refspec `' + spec + '`. ' +
@@ -1009,9 +1028,9 @@ function run(rawInput, ctx) {
         if (PROTECTED_BRANCHES.has(branch)) {
           const escaped = escapeLeads(command, 'ALLOW_MAIN_COMMIT');
           if (escaped) {
-            return allow(
-              'ALLOW_MAIN_COMMIT=1 set — proceeding with git ' + gitMutation[1] + ' on ' + branch + '.'
-            );
+            allowed =
+              allowed || 'ALLOW_MAIN_COMMIT=1 set — proceeding with git ' + gitMutation[1] + ' on ' + branch + '.';
+            continue;
           }
           return deny(
             'Blocked: git ' + gitMutation[1] + ' on ' + branch + '. Doctrine: never commit or push ' +
@@ -1024,7 +1043,7 @@ function run(rawInput, ctx) {
       }
     }
 
-    if (recovery) return allow(recovery);
+    if (allowed) return allow(allowed);
   } catch {
     // Invalid JSON -- pass through
   }
