@@ -12,7 +12,7 @@
   "brand": {
     "name": "PRBot.ai",
     "tagline": "Fast, relevant PR opportunities",
-    "logo": "generated/prbot/prbot-stacked-padded.png"
+    "logo": "generated/prbot/fixture-logo.svg"
   },
   "scenes": [
     {
@@ -20,7 +20,7 @@
       "eyebrow": "One workspace",
       "title": "Open the right brand",
       "body": "Switch to the site you manage without sharing a login.",
-      "image": "generated/prbot/dashboard.webp",
+      "image": "generated/prbot/dashboard.svg",
       "durationInFrames": 120
     },
     {
@@ -28,7 +28,7 @@
       "eyebrow": "One live profile",
       "title": "Review the expert",
       "body": "Keep the source profile accurate before pitching starts.",
-      "image": "generated/prbot/dashboard-header.webp",
+      "image": "generated/prbot/dashboard-header.svg",
       "durationInFrames": 120
     },
     {
@@ -36,7 +36,7 @@
       "eyebrow": "Add sites when ready",
       "title": "Scale without changing the workflow",
       "body": "Each additional site gets its own profile and controls.",
-      "image": "generated/prbot/billing.webp",
+      "image": "generated/prbot/billing.svg",
       "durationInFrames": 120
     }
   ]

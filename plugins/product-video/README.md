@@ -130,7 +130,7 @@ Both commands write only ignored local artifacts. They do not attach to CDP, cap
 
 `fixtures/prbot-product-tour.json` is the reference legacy manifest. Every tour has fixed dimensions, frame rate, brand data, and at least one scene with an explicit frame duration. Assets are paths beneath this package's `public/` directory.
 
-The fixture preparation command copies existing committed PRBot assets into the ignored `public/generated/` directory, so the repository does not carry duplicate image blobs.
+`pnpm render --fixture` generates neutral SVG stand-ins in the ignored `public/generated/prbot/` directory. No PRBot screenshots or network access are needed for fixture preparation. A custom `--manifest` still uses its own local assets.
 
 Narration can be operator-recorded or synthesized with ElevenLabs: `narrated:voice` for `NarratedBrowserTour` and `recorded:voice` for `RecordedTour`. Both need `ELEVENLABS_API_KEY` and write local files only; ElevenLabs is the only voice source, and nothing falls back to an operating-system voice. There is no publishing or upload path, and nothing clones a real person's voice.
 
