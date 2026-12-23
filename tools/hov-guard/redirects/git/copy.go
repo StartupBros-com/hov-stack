@@ -40,6 +40,7 @@ type hold struct {
 	head   string // the commit the checkout is at
 	branch string
 	common string // the repository
+	linked bool   // the checkout is a worktree of it
 	files  []held
 	merge  []string // the files in which git keeps a merge that is not finished
 	seen   map[string]bool
@@ -77,7 +78,7 @@ func setAside(c call, at []string, top string, ignored bool) (h *hold, err error
 		return nil, err
 	}
 	global := []string{"-C", top, "--git-dir=" + dir, "--work-tree=" + top}
-	h = &hold{call: c, top: top, common: common, seen: map[string]bool{},
+	h = &hold{call: c, top: top, common: common, linked: dir != common, seen: map[string]bool{},
 		aside: call{global: append(global, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"), env: []string{"GIT_INDEX_FILE=" + own}}}
 	h.head, _ = h.aside.git("", "rev-parse", "-q", "--verify", "HEAD^{commit}")
 	h.branch, _ = h.aside.git("", "symbolic-ref", "-q", "--short", "HEAD")
@@ -352,13 +353,12 @@ set -e
 kept=%s
 export top=%s instead="../replaced-$$"
 `, h.call.command, time.Now().Format("2 January 2006 at 15:04"), quoted(h.dir), quoted(h.top))
-	if h.call.command == "worktree" {
-		add := "git -C " + quoted(h.common) + " worktree add"
+	if h.linked && h.head != "" { // the worktree may be gone by then, by this call or a later one
+		fmt.Fprintf(&s, "if [ ! -e \"$top\" ]; then\n  git -C %s worktree add -f --detach \"$top\" %s\n", quoted(h.common), h.head)
 		if h.branch != "" {
-			fmt.Fprintf(&s, "[ -e \"$top\" ] || %s \"$top\" %s || %s --detach \"$top\" %s\n", add, quoted(h.branch), add, h.head)
-		} else {
-			fmt.Fprintf(&s, "[ -e \"$top\" ] || %s --detach \"$top\" %s\n", add, h.head)
+			fmt.Fprintf(&s, "  git -C \"$top\" checkout -q %s -- || true # it can be in use elsewhere by now\n", quoted(h.branch))
 		}
+		s.WriteString("fi\n")
 	}
 	if len(h.files) > 0 {
 		s.WriteString(`cd "$kept/files"

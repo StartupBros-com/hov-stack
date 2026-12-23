@@ -44,6 +44,13 @@ func Explain(v Verdict) []string {
 		lines = append(lines, fmt.Sprintf("%s %s.", v.Path, is))
 	}
 	lines = append(lines, "If a variable was empty or a path came out wrong, print the path and name the folder you meant.")
+	if v.Reason == Checkout {
+		// The git stand-in puts what a git command threw away in there, where git status
+		// does not show it (git/copy.go).
+		if kept, _ := filepath.Glob(filepath.Join(v.Path, ".git/hov-guard/*/restore")); len(kept) > 0 {
+			lines = append(lines, fmt.Sprintf("It also holds the only copy of work that a git command took from it, though `git status` looks clean. To get the latest back: sh '%s'", kept[len(kept)-1]))
+		}
+	}
 	switch {
 	case v.Fixed:
 		lines = append(lines, "This one has no override. If it really is meant, stop and ask the person you work for; do not reach for another rm or another tool.")

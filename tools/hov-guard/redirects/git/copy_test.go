@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
 const elsewhereFlag = "-X github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git.everywhere=yes"
@@ -160,6 +162,23 @@ func TestGitItselfKeepsARemovedWorktree(t *testing.T) {
 	}
 	if out, _ := b.sh(side, "git show :tracked.txt; git branch --show-current"); out != "staged\nside\n" {
 		t.Errorf("staged, branch: %q", out)
+	}
+}
+
+// A worktree that looks clean after a reset can be deleted by anyone. What the reset took is
+// with the repository, and comes back with the worktree.
+func TestAWorktreeDeletedAfterwards(t *testing.T) {
+	b := alone(t)
+	_, stderr := b.sh(b.repo, `git worktree add -q ../side && cd ../side && echo staged >tracked.txt && git add tracked.txt && echo mine >tracked.txt && git reset -q --hard; cd ..; rm -rf side`)
+	b.sh("/", kept.FindStringSubmatch(stderr)[1])
+	b.holds(b.root+"/roots/side/tracked.txt", "mine\n")
+	if out, _ := b.sh(b.root+"/roots/side", "git show :tracked.txt; git branch --show-current"); out != "staged\nside\n" {
+		t.Errorf("staged, branch: %q", out)
+	}
+	// In a clone it goes with the clone, so whoever deletes that is told.
+	_, stderr = b.sh(b.repo, "echo mine >tracked.txt; git reset -q --hard")
+	if said := strings.Join(keep.Explain(keep.Verdict{Reason: keep.Checkout, Path: b.repo}), "\n"); !strings.Contains(said, kept.FindStringSubmatch(stderr)[1]) {
+		t.Errorf("the refusal says %q", said)
 	}
 }
 
