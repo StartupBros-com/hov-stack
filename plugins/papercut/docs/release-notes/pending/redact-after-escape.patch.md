@@ -1,8 +1,8 @@
 ## Highlights
 
 - Tokens that follow an escaped newline, a percent escape or a colour code are now redacted, both when a failure is captured and when it is listed.
-- A password or `Authorization` value followed by an escaped newline and another header now hides that header's value too. Before, it could stay readable.
-- `papercut show` redacts stored text again before printing it, so a token saved by an earlier version no longer appears.
+- A password or Authorization value followed by an escaped newline and another header now hides that header's value too. Before, it could stay readable.
+- The show command redacts stored text again before printing it, so a token saved by an earlier version no longer appears.
 
 ## Upgrade
 
