@@ -49,6 +49,7 @@ function lazy(loader) {
 
 const getDiscordWriteGuard = lazy(() => require('../PreToolUse/discord-write-guard.js'));
 const getResendWriteGuard = lazy(() => require('../PreToolUse/resend-write-guard.js'));
+const getDockerRunGuard = lazy(() => require('../PreToolUse/docker-run-guard.js'));
 const getRunnerGuard = lazy(() => require('../PreToolUse/runner-guard.js'));
 const getPgrepSelfMatchGuard = lazy(() => require('../PreToolUse/pgrep-self-match-guard.js'));
 const getReadCeilingChunk = lazy(() => require('../PreToolUse/read-ceiling-chunk.js'));
@@ -232,6 +233,10 @@ const ROUTES = {
   'resend-write-guard': {
     run: (raw) => getResendWriteGuard().run(raw),
     beat: 'resend-write-guard',
+  },
+  'docker-run-guard': {
+    run: (raw) => getDockerRunGuard().run(raw),
+    beat: 'docker-run-guard',
   },
   'runner-guard': {
     run: (raw) => getRunnerGuard().run(raw),

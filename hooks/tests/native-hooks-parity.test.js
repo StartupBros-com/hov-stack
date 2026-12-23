@@ -853,6 +853,13 @@ test('compiled native binary: byte-identical differential matrix across the guar
     { name: 'resend: allow read', sub: 'resend-write-guard', nodeArgs: ['PreToolUse/resend-write-guard.js'], stdin: bash('resend-cli domains list') },
     { name: 'resend: ask send', sub: 'resend-write-guard', nodeArgs: ['PreToolUse/resend-write-guard.js'], stdin: bash('resend-cli emails send --from sender@example.invalid --to recipient@example.invalid --subject s --text t') },
 
+    // --- docker-run-guard, alone and through whatsapp-guard ---
+    { name: 'docker: allow a project folder', sub: 'docker-run-guard', nodeArgs: ['PreToolUse/docker-run-guard.js'], stdin: bash('docker run --rm -v "$(pwd)":/w -p $((8000+1)):80 alpine ls') },
+    { name: 'docker: ask a system folder after arithmetic', sub: 'docker-run-guard', nodeArgs: ['PreToolUse/docker-run-guard.js'], stdin: bash('docker run -p $((8000+1)):80 -v /etc:/e alpine') },
+    { name: 'docker: ask inside a group', sub: 'docker-run-guard', nodeArgs: ['PreToolUse/docker-run-guard.js'], stdin: bash('(cd /; docker run -v .:/h alpine) | tee log') },
+    { name: 'wa: delegate docker run (ask)', sub: 'whatsapp-guard', nodeArgs: ['PreToolUse/whatsapp-guard.js'], stdin: bash('docker run --privileged alpine') },
+    { name: 'docker: malformed json', sub: 'docker-run-guard', nodeArgs: ['PreToolUse/docker-run-guard.js'], stdin: '{bad' },
+
     // --- runner-guard ---
     { name: 'runner: allow ls', sub: 'runner-guard', nodeArgs: ['PreToolUse/runner-guard.js'], stdin: bash('ls -la') },
     { name: 'runner: deny process-group kill', sub: 'runner-guard', nodeArgs: ['PreToolUse/runner-guard.js'], stdin: bash('kill -9 -1226368') },

@@ -122,12 +122,12 @@ function apiWrites(args) {
 function noAskChannels() {
   const overlay = process.env.HOV_STACK_OVERLAY
     || path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'hov-stack');
-  if (!path.isAbsolute(overlay)) return new Set();
+  if (!path.isAbsolute(overlay)) return [];
   try {
     const lines = fs.readFileSync(path.join(overlay, 'discord-no-ask-channels'), 'utf8').split('\n');
-    return new Set(lines.map((line) => line.replace(/#.*/, '').trim()).filter((id) => /^\d+$/.test(id)));
+    return lines.map((line) => line.replace(/#.*/, '').trim()).filter((id) => /^\d+$/.test(id));
   } catch {
-    return new Set();
+    return [];
   }
 }
 
@@ -148,7 +148,7 @@ function verbAsks(verb, args) {
       if (index === -1) return true;
       continue;
     }
-    return !noAskChannels().has(value);
+    return !noAskChannels().includes(value);
   }
   return true;
 }
