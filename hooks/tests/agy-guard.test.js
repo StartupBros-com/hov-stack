@@ -89,6 +89,35 @@ test('commands git-guard blocks come back deny through the translation', async (
   }
 });
 
+test('hov-guard judges agy commands, and looks for its rm stand-in on the PATH agy hands on', async () => {
+  const dir = fs.mkdtempSync(path.join(root, 'hov-guard-'));
+  const bin = path.join(dir, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'rm'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  // Refuses the folder it is told about, and any removal it is told nothing else checks.
+  const decide1 = path.join(dir, 'decide');
+  const refusal = (rule) => JSON.stringify({ decision: 'deny', rule, message: `refused as ${rule}` });
+  fs.writeFileSync(decide1, `#!/bin/sh
+read -r asked
+case "$asked" in
+  */home/user*) echo '${refusal('home')}' ;;
+  *'"noStandIn":true'*) echo '${refusal('unchecked')}' ;;
+  *) echo '{"decision":"allow"}' ;;
+esac
+`, { mode: 0o755 });
+  const on = { HOV_GUARD_COMMANDS: 'on', HOV_GUARD_DECIDE: decide1, HOV_GUARD_RM_DIR: bin };
+  const withStandIn = { PATH: `${bin}:${process.env.PATH}` };
+  for (const lane of [BASE, ADAPTER]) {
+    const home = await decide(cmd('rm -rf /home/user'), { ...lane, ...on, ...withStandIn });
+    assert.strictEqual(home.decision, 'deny');
+    assert.match(home.reason, /refused as home/);
+    assert.strictEqual((await decide(cmd('rm -rf "$DIR"'), { ...lane, ...on, ...withStandIn })).decision, 'allow');
+    assert.match((await decide(cmd('rm -rf "$DIR"'), { ...lane, ...on })).reason, /refused as unchecked/);
+    // Off until it is switched on.
+    assert.strictEqual((await decide(cmd('rm -rf /home/user'), { ...lane, ...on, HOV_GUARD_COMMANDS: '' })).decision, 'allow');
+  }
+});
+
 test('a harmless command is allowed', async () => {
   assert.strictEqual((await decide(cmd('ls -la'))).decision, 'allow');
   assert.strictEqual((await decide(cmd('ls -la'), ADAPTER)).decision, 'allow');

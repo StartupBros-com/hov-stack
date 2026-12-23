@@ -855,8 +855,6 @@ func TestDecideInfrastructure(t *testing.T) {
 		{"tofu", "", "tofu destroy", ruleCloud, "", "fixed"},
 		{"after a cd", "", "cd infra && terraform destroy -target=hcloud_server.web", ruleCloud, "", "fixed"},
 		{"a plan of a destroy", "", "terraform plan -destroy -out=plan.out", "", "", ""},
-		{"applying a saved plan", "", "terraform apply plan.out", "", "", ""},
-		{"an ordinary apply", "", "terraform apply -auto-approve", "", "", ""},
 		{"its help", "", "terraform destroy -help", "", "", ""},
 		{"a server delete", "", "hcloud server delete web1", ruleCloud, "", "fixed"},
 		{"a rebuild in a named context", "", "hcloud --context prod server rebuild web1 --image debian-12", ruleCloud, "", "fixed"},
