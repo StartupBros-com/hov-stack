@@ -239,14 +239,17 @@ paths handle a kill badly, as described above. An agent sees exit 137 on
 the call that overran and can rerun it with a larger
 `CLAUDE_CODE_TOOL_MEMORY_LIMIT` or `HOV_STACK_TOOL_SWAP_LIMIT=off`.
 
-Nothing queues or refuses builds. From 2026-10-26 until late December 2026 a
-hook, `heavy-job-admission.js`, let one build run at a time on the whole
-host and turned the rest away. Now a build is a command like any other: in a
-moved shell it has its own RAM cap and swap bound, and several can run at
-once. In a native pool it shares the pool's cap with every other command
-there, so two large builds in one pool can push each other past it.
-Turborepo runs up to 10 tasks at once unless a repo or `TURBO_CONCURRENCY`
-sets fewer, and all of them count against that command's cap.
+Nothing queues or refuses builds. A hook, `heavy-job-admission.js`, did from
+2026-08-27 (dotfiles#454), after memory lockups, until late December 2026:
+one build at a time on the whole host, the rest turned away. The per-command
+cap came ten weeks after it, on 2026-11-09 (#524), and is what bounds a
+build now. The four freezes on 2026-11-21 described below came with the hook
+on and the cap silently not applying. In a moved shell a build has its own
+RAM cap and swap bound, and several can run at once. In a native pool it
+shares the pool's cap with every other command there, so two large builds in
+one pool can push each other past it. Turborepo runs up to 10 tasks at once
+unless a repo or `TURBO_CONCURRENCY` sets fewer, and all of them count
+against that command's cap.
 
 The normal request uses `busctl --user`. If the session bus is missing or its transport
 fails, the shell checks its actual placement before trying the same unit name over
