@@ -2332,8 +2332,11 @@ fn claude_reply<'a>(
         {
             return None;
         }
-        if row["isSidechain"] == true || row["isCompactSummary"] == true {
+        if row["isSidechain"] == true {
             return None;
+        }
+        if row["isCompactSummary"] == true {
+            break; // Compaction resets ancestry; never follow the replacement transcript.
         }
         if line != center && !row["parentUuid"].as_str().is_some_and(|id| reachable.contains(id)) {
             if kind == "assistant" || kind == "user" {
@@ -2345,14 +2348,21 @@ fn claude_reply<'a>(
         if id.is_empty() || !reachable.insert(id.to_owned()) {
             return None;
         }
-        // Only a linked user prompt can close this branch. Tool results and
-        // injected metadata are stored as user records too.
-        if line != center && kind == "user" && row["isMeta"] != true
-            && !msg["content"].as_array().is_some_and(|parts| {
+        if line != center && kind == "user" {
+            let tools = msg["content"].as_array().is_some_and(|parts| {
                 !parts.is_empty() && parts.iter().all(|p| p["type"] == "tool_result")
-            })
-        {
-            break;
+            });
+            // A rejected draft isn't final, even if the correction hasn't arrived.
+            if row["isMeta"] == true && msg["content"].as_str()
+                .is_some_and(|s| s.starts_with("Stop hook feedback:"))
+            {
+                complete = false;
+                reply.clear();
+            } else if !tools && (complete || row["isMeta"] != true) {
+                // Metadata can be injected during tool use, but after completion
+                // a notification can start a separate turn.
+                break;
+            }
         }
         if kind == "assistant" {
             let current = msg["id"].as_str()?;
@@ -2407,6 +2417,21 @@ mod tests {
         assert!(run(&[prompt, answer]).is_none());
         let gap = [Some(prompt.as_bytes()), Some(draft.as_bytes()), Some(tool.as_bytes()), Some(answer.as_bytes()), None];
         assert!(claude_reply(4, gap.into_iter(), false).is_none());
+    }
+
+    #[test]
+    fn a_notification_after_completion_starts_a_new_turn() {
+        let answer = r#"{"type":"assistant","uuid":"a","message":{"role":"assistant","id":"m1","stop_reason":"end_turn","content":"Original"}}"#;
+        let notice = r#"{"type":"user","uuid":"t","parentUuid":"a","isMeta":true,"message":{"role":"user","content":"Notification"}}"#;
+        let later = r#"{"type":"assistant","uuid":"b","parentUuid":"t","message":{"role":"assistant","id":"m2","stop_reason":"end_turn","content":"Revised"}}"#;
+        let run = |rows: &[&str]| claude_reply(1, rows.iter().map(|r| Some(r.as_bytes())), false);
+        assert_eq!(run(&[answer, notice, later]).unwrap()[0].text, "Original");
+        let rejected = notice.replace("Notification", "Stop hook feedback: try again");
+        assert!(run(&[answer, &rejected]).is_none());
+        assert_eq!(run(&[answer, &rejected, later]).unwrap()[0].text, "Revised");
+        let summary = r#"{"type":"user","isCompactSummary":true,"uuid":"c"}"#;
+        assert_eq!(run(&[answer, summary]).unwrap()[0].text, "Original");
+        assert!(run(&[summary, answer]).is_none());
     }
 
     #[test]

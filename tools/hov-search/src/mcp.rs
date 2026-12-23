@@ -449,7 +449,7 @@ fn mcp_tool_definitions() -> Value {
                 "properties": {
                     "ref": { "type": "string", "description": "Hit reference (<file>:<line>), archive file name, or session id" },
                     "context": { "type": "integer", "default": 2, "description": "Number of JSONL lines before and after target line" },
-                    "reply": { "type": "boolean", "default": false, "description": "Also return the completed same-turn Claude reply, or an empty list if unresolved" }
+                    "reply": { "type": "boolean", "default": false, "description": "Also return the completed same-turn Claude reply (main thread only), or an empty list if unresolved" }
                 },
                 "required": ["ref"]
             }
