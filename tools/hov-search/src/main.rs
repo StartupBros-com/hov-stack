@@ -174,6 +174,10 @@ enum Commands {
         #[arg(short = 'C', long, default_value_t = 2)]
         context: usize,
 
+        /// Also find the completed Claude reply to this prompt or interim response
+        #[arg(long)]
+        reply: bool,
+
         #[arg(long)]
         no_redact: bool,
 
@@ -505,6 +509,17 @@ fn print_show_human(resp: &ShowResponse) {
         println!("{}", blk.text);
         println!();
     }
+    if let Some(reply) = &resp.reply {
+        if reply.is_empty() {
+            println!("No completed same-turn reply could be attributed.");
+        }
+        for blk in reply {
+            println!("  [same-turn reply, line {}:{}]", blk.line, blk.block);
+            if !(resp.from_line..=resp.to_line).contains(&blk.line) {
+                println!("{}", blk.text);
+            }
+        }
+    }
 }
 
 fn print_export_markdown(resp: &ShowResponse) {
@@ -691,11 +706,12 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
         Commands::Show {
             target,
             context,
+            reply,
             no_redact,
             json,
         } => {
             let engine = SearchEngine::open(index_dir, archive_dir)?;
-            let resp = engine.show(&target, context, no_redact)?;
+            let resp = engine.show(&target, context, no_redact, reply)?;
             if json {
                 println!(
                     "{}",
