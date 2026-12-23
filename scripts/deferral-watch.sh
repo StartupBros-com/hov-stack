@@ -6,8 +6,7 @@
 #
 # Data: harness/deferral-watchlist.tsv. Override precedence: --file
 # PATH beats $DEFERRAL_WATCHLIST_FILE beats the default. The env seam exists
-# for harness-doctor-vacuity.test.sh, which pins the doctor's section-27
-# consumer path against fixtures instead of the operator's live box.
+# so tests can run it against fixtures instead of the operator's live box.
 #
 # trigger_check exit-code contract:
 #   0     -> fired  (the revisit condition is TRUE; surface it)
@@ -24,7 +23,7 @@
 # Output: one "<id>\t<outcome>\t<source>" line per non-resolved entry,
 # outcome one of fired | quiet | broken | manual; source is the row's own
 # source column, so consumers can name each deferral's provenance (issue
-# #432 AC2). harness-doctor section 27 parses these lines.
+# #432 AC2).
 # Exit: 2 if any broken, else 1 if any fired, else 0 (broken dominates fired
 # so a check that cannot verify never hides behind a fired sibling in callers
 # that only read the exit code). 64 = usage / watchlist missing.

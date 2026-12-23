@@ -163,7 +163,7 @@ class OmpReadsTheOverlays(unittest.TestCase):
     def test_a_private_list_replaces_the_public_one(self):
         # omp combines overlay lists only for settings that declare a merge rule, and
         # disabledProviders declares none. This is why the private overlay repeats
-        # antigravity-cli and agents, and why harness-doctor 10e3 checks the merged list.
+        # antigravity-cli and agents.
         self.assertEqual(self.get("disabledProviders", "disabledProviders: [anthropic]\n"), ["anthropic"])
         merged = self.get("disabledProviders", "disabledProviders: [antigravity-cli, agents, anthropic]\n")
         self.assertEqual(sorted(merged), ["agents", "anthropic", "antigravity-cli"])

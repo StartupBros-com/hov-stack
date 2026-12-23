@@ -23,7 +23,7 @@
 #     collision check guards the staged tree before the flip, not the merged tree
 #   - the fixture header pins the marketplace commit it was taken from
 #   - every tracked root entry is accounted for in lib/manifest.sh (manifest_check's
-#     completeness scan, the one harness-doctor §10c runs), every one outside
+#     completeness scan), every one outside
 #     DOTFILES_HARNESS is named in docs/layout.md, and every entry the manifest declares
 #     that this copy lacks is marked "absent from this copy" there
 #   - planted trees: both modes name the old prefix; only staged mode names the

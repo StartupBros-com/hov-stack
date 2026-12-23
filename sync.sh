@@ -17,8 +17,8 @@
 #   MANAGED LOCK   (/etc/claude-code/managed-settings.json — the root-owned deny
 #       floor that holds even in bypassPermissions/YOLO mode) is deployed FROM
 #       this repo by `./setup --root` (needs sudo) and captured by `push`. It cannot be
-#       symlinked: Claude Code reads it as root-level policy. Verified by
-#       harness-doctor check 12 (existence + root ownership + content match).
+#       symlinked: Claude Code reads it as root-level policy. `check` reports
+#       a copy that differs.
 #   SYSTEM UNITS   (systemd-system/ -> /etc/systemd/system, root-owned; a literal
 #       $HOME/ in a template is rendered for this account by `./setup --root` and reversed by push) — for
 #       units whose resource (swap) is kernel-global, boot-scoped state that
@@ -62,7 +62,6 @@
 #   sync.sh push      Refresh volatile copies + managed lock into the repo
 #                     (run before commit).
 #   sync.sh check     Exit 1 + DRIFT lines if live harness differs from repo
-#                     (consumed by harness-doctor check 10).
 #   sync.sh memory-preview  Show copies and mirror-only files without mutation.
 #   sync.sh memory-push     Preview, then copy live memory into the mirror without deletion.
 #   sync.sh memory-check    Exit 1 when memory differs. Mirror-only paths are
@@ -110,8 +109,7 @@ MEMORY_MIRROR_ROOT=${CLAUDE_MEMORY_MIRROR_ROOT:-$HERE/memory}
 # The mirror is opt-in (#346): push and check touch it only when it is named or
 # an explicit `sync.sh memory-push` has created the default one. Otherwise push
 # would copy private notes into this checkout, a public repository, and check
-# would report drift on every host that keeps no mirror. harness-doctor gates
-# its memory audit the same way.
+# would report drift on every host that keeps no mirror.
 memory_mirror_opted_in() {
   [ -n "${CLAUDE_MEMORY_MIRROR_ROOT:-}" ] || [ -d "$MEMORY_MIRROR_ROOT" ]
 }
@@ -300,8 +298,8 @@ UNITS="harness-unit-failure-alert@.service backup-harness.service backup-harness
 #                      failure mode inverted.
 UNITS_FOREIGN="check-fleet-drift voxtype"
 # A host's own units come from <overlay>/foreign-units, never from the line above, which
-# scripts/unit-health.sh and scripts/harness-doctor.sh read as written; the helper that
-# all three share says how.
+# scripts/unit-health.sh reads as written; the helper that
+# both share says how.
 # shellcheck source=lib/foreign-units.sh
 . "$HERE/lib/foreign-units.sh"
 # UNITS_FOREIGN_OWNED leaves out the units the overlay's units file lists: a unit it no
@@ -825,7 +823,7 @@ reconcile_hook_group() {
   # Two registrations of UNRELATED hooks can share a basename (two index.js).
   # Retiring the missing one is still correct — it could only fail on every
   # event — but note this fires solely while reconciling that hook, so a stale
-  # entry for a hook install does not manage is left for harness-doctor 8a.
+  # entry for a hook install does not manage is left alone.
   # $6 lets a hook-specific reconciler name registrations it KNOWS are superseded
   # (dcg's previous version, kept on disk as a rollback, is the case: present, so
   # the missing-target rule below cannot retire it). Merged, never replacing.
@@ -1017,7 +1015,6 @@ reconcile_dcg_hook() {
 }
 
 # The papercut plugin owns its three hooks; the seed carries none.
-# harness-doctor section 19 reports missing or duplicate registrations.
 PAPERCUT_PLUGIN_ID=papercut@hov
 papercut_plugin_active() {
   local registry=${CLAUDE_INSTALLED_PLUGINS:-$H/plugins/installed_plugins.json}
@@ -1034,8 +1031,7 @@ papercut_plugin_active() {
 # The owner phase ensures papercut@hov is installed, including when called
 # without the default plugin installer. The seed carries none of its hooks:
 # without the plugin, a fresh host captures no failures. Left alone: an explicit
-# enabledPlugins["papercut@hov"] = false (a choice; harness-doctor section 19 still
-# reports the dead capture), a host with no claude CLI, and adding the hov marketplace
+# enabledPlugins["papercut@hov"] = false (a choice), a host with no claude CLI, and adding the hov marketplace
 # (./setup's job; adding a marketplace trusts a new source). While the CLI lists no hov
 # marketplace, the install is left to setup's marketplace and plugins steps, which run
 # after these owner steps in the same ./setup and add hov, then papercut (#754).
@@ -3269,7 +3265,7 @@ check() {
   #
   # The previous form compared only when BOTH files existed, so a unit added to
   # UNITS and then never actually installed was invisible here — and therefore
-  # invisible to harness-doctor, which consumes only these DRIFT: lines. That is
+  # invisible to anything that reads only these DRIFT: lines. That is
   # the gap that would have let the #476 OnFailure= handler sit undeployed with
   # nothing ever reporting it, and it contradicts this file's own claim above
   # that a unit added to UNITS "gets copied and drift-checked".

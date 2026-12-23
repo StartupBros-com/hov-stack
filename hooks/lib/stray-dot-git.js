@@ -37,7 +37,7 @@
  * Every finding fences paths for the session that sees it, so each one is an
  * advisory line and a papercut record per session; repetition is the point
  * (it ranks the fix, and a stray that keeps coming back points at its unknown
- * creator). harness-doctor check 34 reports the same list weekly.
+ * creator). `--check` prints the same list on demand.
  *
  * Limit: Claude Code caches each resolved root for the life of the process (a
  * 50-entry LRU in 2.1.289; a positive hit is never revalidated), so this
@@ -49,7 +49,7 @@
  * Deletion condition: Claude Code validates `.git` the way git does, or stops
  * anchoring background sessions on a spare directory under /tmp.
  *
- * Library for launchpad-advisory.js (heal) and harness-doctor.sh (--check).
+ * Library for launchpad-advisory.js (heal); --check and --heal run it by hand.
  * Never throws out of scan(): a broken check must not break session start.
  */
 'use strict';
@@ -372,7 +372,7 @@ function sessionStartHeal(input = {}) {
 module.exports = { anchors, probeGit, looksLikeRepo, scan, describe, advisory, recordFindings, sessionStartHeal };
 
 if (require.main === module) {
-  // --check: report only (harness-doctor). --heal: what SessionStart does, by hand.
+  // --check: report only. --heal: what SessionStart does, by hand.
   const heal = process.argv.includes('--heal');
   if (!heal && !process.argv.includes('--check')) {
     process.stderr.write('usage: stray-dot-git.js --check | --heal\n');

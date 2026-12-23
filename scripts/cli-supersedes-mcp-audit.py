@@ -2,9 +2,8 @@
 """cli-supersedes-mcp-audit.py: a retired MCP server leaves nothing behind once its CLI exists.
 
 Ceremony Test (harness/evidence-regime.md §1):
-  consumer     harness-doctor.sh check 31 (Monday harness-weekly), and
-               tests/cli-supersedes-mcp-audit.test.sh on every PR.
-  gate         a finding turns the doctor red; inputs it cannot read exit 2
+  consumer     a run by hand, and tests/cli-supersedes-mcp-audit.test.sh on every PR.
+  gate         a finding exits 1; inputs it cannot read exit 2
                and are reported as "did NOT run", never as clean.
   defect       OBSERVED, twice. seo-mcp -> dfs (#187) and mcp-gsc -> gsc each
                landed the CLI with no check in place. On 2026-09-04 the live
@@ -50,9 +49,8 @@ survivor is one WARN line:
              scanned docs. --doc-dir scans that directory's top-level *.md
              only, on purpose: harness/vet-fixtures/ holds third-party
              skill fixtures under review, not harness reference docs.
-             --doc-tree scans recursively; the doctor passes the memory
-             mirror when one is named or exists (opt-in, as in its memory
-             audit), whose notes are loaded into sessions and can steer an
+             --doc-tree scans recursively; pass the memory
+             mirror when one exists, since its notes are loaded into sessions and can steer an
              agent at a retired tool as surely as a doc.
 
 Optional --repo-settings-json scans project permission and approval lists.
@@ -71,7 +69,7 @@ EXIT CODES
   0  every row checked, dormant, or excepted; no finding
   1  at least one WARN line
   2  did NOT run: no rows, or a settings / config / doc input could not be
-     read or parsed. The doctor reports this as a warning, not a clean.
+     read or parsed. Not a clean result.
 
 Read-only. No network, no subprocesses, no credential is opened: the global
 config is parsed for its mcpServers KEYS only and no value is printed.

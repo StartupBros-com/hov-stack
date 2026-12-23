@@ -438,7 +438,7 @@ A copy of live agent memory that the memory tools compare against, byte for byte
 
 A thin, hand-rolled command-line wrapper over one external data API (`gsc`, `dfs`, `exa-cli`, `firecrawl-cli`), or over a vendor's own CLI when that CLI's surface is unsafe to expose directly (`vastai`, which refuses the vendor's key-printing and key-redirecting invocations before any exec and keeps the vendor's own output flag), that agents call through Bash instead of an MCP server: `--help` is the authority for its surface, `--json` is accepted after the subcommand where the wrapper defines the output, and where the wrapper owns a credential it resolves env, then Bitwarden Secrets Manager, then `~/.secrets`, unless it holds an Exact-record binding, which resolves that one record and nothing else, with `--where` naming the source that resolved without calling the provider wherever the source can vary (`firecrawl-cli` leaves credentials to the vendor's own configuration and has no `--where`, except its API-only `search --categories developer` path, which reads `FIRECRAWL_API_KEY` from the environment and sends it itself).
 
-It exists because a command on PATH reaches every lane — sessions, subagents, Codex, cron — while an MCP server reaches only the client that registered it. Each one is named in `lib/manifest.sh`'s `DATA_CLIS`, which `./setup` links into `~/.local/bin`, probes offline in `tool-smoke.sh`, and, where an MCP server preceded it, either retires that server or records the pairing as a documented coexistence in the CLI-supersedes-MCP doctor check; a retirement's surviving allow entries are the drift that check exists to catch.
+It exists because a command on PATH reaches every lane — sessions, subagents, Codex, cron — while an MCP server reaches only the client that registered it. Each one is named in `lib/manifest.sh`'s `DATA_CLIS`, which `./setup` links into `~/.local/bin`, probes offline in `tool-smoke.sh`, and, where an MCP server preceded it, either retires that server or records the pairing as a documented coexistence in the CLI-supersedes-MCP scan; a retirement's surviving allow entries are the drift that check exists to catch.
 
 ### Exact-record binding
 
@@ -535,17 +535,11 @@ A new tracked hook needs no reconciler. A hook dropped from the tracked file is 
 
 The vocabulary for the harness's own scheduled units and how their outcomes reach the operator.
 
-### Weekly toast
-
-> **Timer retired 2026-10-17 (dotfiles#1893).** The harness report runs on demand now, not every Monday; the toast and its line-counting rule are unchanged.
-
-The operator notification the Monday harness report raises when it found something needing attention. The report decides by counting its own warning lines, and only a warning printed at the start of a line counts, so a script that feeds the report and indents its warnings never reaches the operator. It is the weekly push channel: a unit that wants a condition seen writes it as a countable warning line and exits clean, and the report carries it.
-
 ### Unit failure alert
 
-The immediate page a harness unit raises when it fails (a non-zero exit, a timeout, or a kill), wired through systemd's on-failure hook rather than the report. It is the crash channel, distinct from the Weekly toast: a harness unit's contract is that a warning is a clean exit carried to the next report, and only a failure pages now, so a run that cannot proceed because of a transient (the network never came up, nothing was ruled) warns and exits clean rather than paging.
+The immediate page a harness unit raises when it fails (a non-zero exit, a timeout, or a kill), wired through systemd's on-failure hook. It is the crash channel: a harness unit's contract is that a warning is a clean exit and only a failure pages, so a run that cannot proceed because of a transient (the network never came up, nothing was ruled) warns and exits clean rather than paging.
 
-A unit whose own environment cannot resolve a dependency it needs (see House PATH) is misconfigured rather than unlucky: it records the miss as an error, and a unit set to treat recorded errors as failures exits non-zero and pages with the cause, because carrying it to the next report would hide it.
+A unit whose own environment cannot resolve a dependency it needs (see House PATH) is misconfigured rather than unlucky: it records the miss as an error, and a unit set to treat recorded errors as failures exits non-zero and pages with the cause, because a clean exit would hide it.
 
 ### Network readiness probe
 
@@ -578,7 +572,6 @@ The release train posts it with no human step once the release publishes. For a 
 
 ## Flagged ambiguities
 
-- A *Weekly toast* (the Monday report's notification, raised from counted warning lines) and a *Unit failure alert* (the immediate page when a harness unit fails) are different channels with different triggers: a warning is a clean exit that reaches the first, a failure reaches the second. "Alert" had been used for both.
 - "Mirror" names both the committed in-repo copy of memory and any directory handed to the memory tools' freshness check, such as a checkout of the pushed backup branch. Only a pushed copy is a recovery copy; a passing freshness check proves a byte match, not recoverability.
 - A *Network readiness probe* (a wait the unit itself runs before its script) and a *Unit environment probe* (a test of the environment a unit file declares) share only the word.
 - A *Claim boundary* (the stored scope on a papercut family signature) and a *No-Claim Boundary* (what a green result does not prove) share only the word. (The issue *Claim* it was once confused with is retired.)

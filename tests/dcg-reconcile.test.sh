@@ -108,7 +108,7 @@ jq -e --arg cmd "$RESOLVED" --arg sym "$SYMLINK" '
   fail "live must carry the resolved dcg command in the canonical block beside the user's own symlink entry"
 # PLANTED NEGATIVE: the live file never carries the template spelling; a seed
 # that copied the tracked file verbatim would register a command the hook
-# runner has to expand, and the doctor's 11b would not recognise it.
+# runner has to expand,.
 jq -e '[.. | objects | (.command? // "") | select(startswith("$HOME/"))] | length == 0' \
   "$HOME/.claude/settings.json" >/dev/null ||
   fail "live settings.json carries an unrendered \$HOME/ dcg command"

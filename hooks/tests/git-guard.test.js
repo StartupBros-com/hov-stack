@@ -709,7 +709,7 @@ test('`git add .` deny names a modified tracked file with its first letter', asy
 // pass through and both tests fail. That is the guard behaving correctly (main
 // deliberately needs BOTH escapes — the test below this pair asserts exactly
 // that); the bug was the tests inheriting an ambient branch.
-// Latent until 2026-08-11, when harness-doctor began running these suites and
+// Latent until 2026-08-11, when the retired health report began running these suites and
 // immediately failed on a main launch pad — the first time they had ever run
 // anywhere but a feature branch. An unborn branch reports fine, so no commit
 // is needed.

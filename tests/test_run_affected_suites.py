@@ -1214,16 +1214,25 @@ exit 17
     def test_helper_cache_is_neither_copied_nor_required(self) -> None:
         self.require_namespaces()
         self.repo.keep_steps()
-        self.repo.append_steps("- run: bash tests/harness-doctor-attribution.test.sh\n")
+        self.repo.append_steps("- run: bash tests/floor-assert.test.sh\n")
         root = self.repo.root
-        for directory in ("scripts/lib", "lib", "hooks/lib", "hooks/PostToolUse"):
+        for directory in ("scripts/lib", "lib"):
             write(root / directory / "helper", "fixture\n")
-        write(root / "scripts/harness-doctor.sh", "# fixture\n")
+        for name in (
+            "sync.sh",
+            "scripts/dcg-update.sh",
+            "scripts/escalation-exceptions.json",
+            "scripts/memory-audit.py",
+            "scripts/migration-apply.sh",
+            "scripts/needs-human.sh",
+            "scripts/wt-new.sh",
+        ):
+            write(root / name, "# fixture\n")
         write(
-            root / "tests/harness-doctor-attribution.test.sh",
+            root / "tests/floor-assert.test.sh",
             """set -eu
 [[ -f scripts/lib/helper && ! -e scripts/lib/__pycache__ ]]
-echo 'harness-doctor-attribution: 1 passed, 0 failed'
+echo 'floor-assert: 1 passed, 0 failed'
 """,
         )
         self.repo.init_git()
@@ -1360,14 +1369,15 @@ echo 'harness-doctor-attribution: 1 passed, 0 failed'
         self.require_namespaces()
         self.select_storage_fixture()
         self.repo.append_steps(
-            "- run: bash tests/doctor-sites-symlink-dedupe.test.sh\n"
+            "- run: bash tests/merge-freeze.test.sh\n"
         )
-        write(self.repo.root / "scripts/harness-doctor.sh", "1 0\n", 0o755)
+        write(self.repo.root / "scripts/merge-freeze.sh", "1 0\n", 0o755)
+        write(self.repo.root / "scripts/lib/gh-repo-helpers.sh", "# fixture\n")
         for suite, dependency in [
             (self.suite, self.source.name),
             (
-                self.suite.with_name("doctor-sites-symlink-dedupe.test.sh"),
-                "harness-doctor.sh",
+                self.suite.with_name("merge-freeze.test.sh"),
+                "merge-freeze.sh",
             ),
         ]:
             write(

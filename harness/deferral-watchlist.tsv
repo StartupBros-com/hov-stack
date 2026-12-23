@@ -4,7 +4,7 @@
 # founding incidents were two triggers that FIRED silently (the gh >= 2.94.0
 # dependency-edge gate sat satisfied and unnoticed for ~3 weeks; the open-loop
 # ledger's crontab-rot trigger sat fired for 37 days). deferral-watch.sh runs
-# every active row's trigger_check; harness-doctor section 27 surfaces fired
+# every active row's trigger_check; scripts/deferral-watch.sh surfaces fired
 # and broken entries as WARNs every week.
 #
 # Columns (TAB-separated; NO literal tabs inside a field; prose LAST so a

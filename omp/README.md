@@ -11,8 +11,8 @@ this checkout. Nothing is copied into `~/.omp`. The plan behind it is
    package or a mise tool that `omarchy update` updates; hov-stack uses that omp and does not
    pin it. `omp/OMP_VERSION` names the release hov-stack was tested on (`pin`) and the oldest it
    wires into (`min`). If omp breaks under a new release, it breaks closed: the guard refuses a
-   tool it has no decision for, an extension that fails to load stops `hov-omp`, and the doctor
-   reports both. hov-stack then moves the pin.
+   tool it has no decision for, an extension that fails to load stops `hov-omp`, and a failed
+   extension load says why. hov-stack then moves the pin.
 
    **Optional, for a machine with no such updater:** `bash scripts/omp-update.sh` installs the
    pinned release itself. It downloads the maker's binary for this platform, checks it against
@@ -38,12 +38,6 @@ this checkout. Nothing is copied into `~/.omp`. The plan behind it is
    Omarchy it is not, by design: the session puts its agent dispatchers and mise shims ahead of
    everything (`default/uwsm/env.d/10-omarchy`), so Omarchy's agents panel, which runs
    `omp --auto-approve`, starts bare omp. There, start omp with `hov-omp`.
-3. `scripts/harness-doctor.sh` checks the result (check 10e3): the omp release and where it comes
-   from; with the optional install, whether that binary is intact and whether `omp` on this
-   shell's PATH and on the desktop session's PATH (`systemctl --user show-environment`) is the
-   wrapper; the links; that omp can read its settings; that the extension imports under bun; and
-   that every Claude Code deny rule in effect is in a form the omp guard checks.
-
 hov-stack runs omp's tools on the newest bun the host has (the first on PATH, mise's, or
 `$BUN_INSTALL/bin`, else `~/.bun/bin`). A pnpm install of omp runs on that bun too (19.5.1 needs
 1.4.4, as 19.4.11 did); the release binary carries its own runtime.
@@ -111,8 +105,8 @@ omp runs on exactly two lanes.
      with both lanes dry omp refuses to start rather than pick another provider.
 
    Two omp rules shape that file. A list in it replaces `hov-omp.yml`'s list instead of adding to
-   it, so `disabledProviders` repeats `antigravity-cli` and `agents`; harness-doctor warns when the
-   merged list drops either. And `models.offline` is left off: besides keeping side requests on
+   it, so `disabledProviders` repeats `antigravity-cli` and `agents`; a merged list that drops either
+   lets omp load them. And `models.offline` is left off: besides keeping side requests on
    the session's provider, it stops the fallback chain from leaving the pool.
 
    `enabledModels` limits only the session's model and its fallbacks. omp offers every provider
@@ -139,5 +133,4 @@ Private business and client repos stay on Claude Code, Codex or a router lane
 
 - `bash tests/omp-extension.test.sh`: the guard shim against the real hooks and dcg, the tool map
   against omp's tool list, and the eval extractor.
-- `bash tests/omp-setup.test.sh`, `bash tests/omp-launcher.test.sh`,
-  `bash tests/harness-doctor-omp.test.sh`: setup's omp links, the launcher, and the doctor rows.
+- `bash tests/omp-setup.test.sh`, `bash tests/omp-launcher.test.sh`: setup's omp links and the launcher.

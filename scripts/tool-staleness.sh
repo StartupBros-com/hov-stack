@@ -2,7 +2,7 @@
 # tool-staleness.sh — report-only staleness for the hand-installed upstream binaries.
 #
 # Ceremony Test (HARNESS.md § Doctrine):
-#   consumer    — harness-weekly.sh, one call, weekly. Also runnable by hand.
+#   consumer    — run by hand.
 #   gate        — none. Report-only, by design (see "why not auto-promote" below).
 #   defect      — OBSERVED (2026-08-07 audit): nothing in the harness ever checked
 #                 these binaries. xf sat 99 days behind a release that fixed a bug
@@ -166,5 +166,5 @@ check_tool csctf Dicklesworthstone/chat_shared_conversation_to_file \
 echo "## gh (updates unattended; WARN means a release older than $GH_STALE_DAYS days has not arrived)"
 check_gh
 
-# The counter harness-weekly's toast gate reads. Always emitted, even at zero.
+# The trailing counter. Always emitted, even at zero.
 echo "toolstale-flagged:$FLAGGED"

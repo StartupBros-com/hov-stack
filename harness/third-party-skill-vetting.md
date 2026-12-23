@@ -23,7 +23,7 @@ jsm skill, a plugin-marketplace skill, or one lifted from a public repo
 - Verify the skill name isn't typosquatting one you already trust, and
   that it does not match a built-in slash command: a user skill of the
   same name shadows the command (measured 2026-09-20: Warp's `skill-doctor`
-  took over `/skill-doctor`; harness-doctor section 7 now warns).
+  took over `/skill-doctor`).
 - Run it once in a sandboxed or throwaway environment before trusting it
   against real repos or credentials.
 - Clone a repository under vetting outside `~/SITES` (e.g.

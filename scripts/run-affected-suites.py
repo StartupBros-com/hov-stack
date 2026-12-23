@@ -203,7 +203,6 @@ def lint_commands(bare: list[Step]) -> list[tuple[str, str, Step]]:
 # Do not discover by running the checkout's shard script on the host.
 PROTECTED_INPUTS: dict[str, tuple[str, ...]] = {
     "tests/vastai.test.sh": ("bin/vastai", "bin/vast-ssh", "bin/vastai_wrap.py"),
-    "tests/doctor-sites-symlink-dedupe.test.sh": ("scripts/harness-doctor.sh",),
     "tests/marketplace-repin-merge.test.sh": ("scripts/marketplace-repin-merge.sh",),
     "tests/merge-freeze.test.sh": (
         "scripts/merge-freeze.sh",
@@ -238,28 +237,6 @@ GROUPED_INPUTS: dict[str, tuple[str, ...]] = {
             "tests/units-declared.test.sh",
         ),
         ("sync.sh", "lib/manifest.sh", "systemd/", "systemd-system/"),
-    ),
-    **dict.fromkeys(
-        (
-            "tests/doctor-instruction-scope.test.sh",
-            "tests/doctor-orphan-hook-retired-stub.test.sh",
-            "tests/doctor-papercut-coverage-and-stray-git.test.sh",
-            "tests/doctor-repo-skill-copies.test.sh",
-            "tests/harness-doctor-attribution.test.sh",
-            "tests/harness-doctor-dcg-path.test.sh",
-            "tests/harness-doctor-parked-checkout.test.sh",
-            "tests/harness-doctor-plan-mode-deny.test.sh",
-            "tests/harness-doctor-skill-collision.test.sh",
-            "tests/harness-doctor-skill-overrides.test.sh",
-            "tests/failed-unit-sweep.test.sh",
-        ),
-        (
-            "scripts/harness-doctor.sh",
-            "lib/",
-            "scripts/lib/",
-            "hooks/lib/",
-            "hooks/PostToolUse/",
-        ),
     ),
     **dict.fromkeys(
         (
@@ -423,7 +400,6 @@ def positive_summary(log: Path, suite: str) -> bool:
         "vastai": "vastai.test.sh",
         "needs-human": "needs-human.sh",
         "memory-plan-exclude-parity": "memory plan/push exclude parity",
-        "doctor-papercut-coverage-and-stray-git": "doctor papercut coverage + stray .git",
     }
     if title.lower().replace(" ", "-") != aliases.get(name, name).replace(" ", "-"):
         return False

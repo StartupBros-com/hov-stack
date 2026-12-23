@@ -469,7 +469,7 @@ OUT=$(bash "$HK/run.sh" 2>&1); RC=$?
 set -e
 [ "$RC" -ne 0 ] || { printf '%s\n' "$OUT"; fail "Phase 1 failure exited 0"; }
 last_fail=$(printf '%s' "$OUT" | grep -oE 'fail [0-9]+' | tail -1)
-[ "$last_fail" = 'fail 1' ] || { printf '%s\n' "$OUT"; fail "harness-doctor tail fail count was '$last_fail', want 'fail 1'"; }
+[ "$last_fail" = 'fail 1' ] || { printf '%s\n' "$OUT"; fail "tail fail count was '$last_fail', want 'fail 1'"; }
 # Planted negative: failure in Phase 2 (serial) must fail the run and report fail 1 at the tail.
 printf "import test from 'node:test';\ntest('p1-a', () => {});\n" >"$HK/alpha.test.js"
 printf "import test from 'node:test';\nimport assert from 'node:assert';\ntest('p2-fail', () => { assert.fail('boom2'); });\n" >"$HK/agy-guard.test.js"

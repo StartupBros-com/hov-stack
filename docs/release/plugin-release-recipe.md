@@ -120,7 +120,7 @@ files, 1 for differences, 2 for unknown. `--json` includes full commit IDs.
 - A matching version and plugin manifest at a bump indicate a pending pin,
   **not** successful CI. Check the release run if the pin stalls. The report
   compares again from that bump so a later fix doesn't disappear behind it.
-- The on-demand weekly report groups unprepared `feat`, `fix` and `perf`
+- `scripts/plugin-delivery-report.py`, run by hand, groups unprepared `feat`, `fix` and `perf`
   changes on files still different into one patch suggestion per plugin when
   the oldest qualifying commit is at least 24 hours old. `--age-hours 0`
   shows immediate suggestions. Age tracks a file until it matches the pin or

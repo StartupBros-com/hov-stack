@@ -203,7 +203,7 @@ class ReaperDetectionTests(unittest.TestCase):
 
 class ExitContractTests(unittest.TestCase):
     def test_skip_rate_run_returns_an_int_exit_code(self):
-        """harness-doctor consumes the exit code; it must never raise."""
+        """The exit code is the contract; it must never raise."""
         # Swallow the report: this suite runs inside `unittest discover`, and a
         # findings dump on stdout buries the test summary it shares a stream with.
         with contextlib.redirect_stdout(io.StringIO()):

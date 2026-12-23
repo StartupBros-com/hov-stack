@@ -223,7 +223,7 @@ covered=" "
 for f in "${DOTFILES_ROOT_FILES[@]}"; do covered="$covered$f "; done
 for pair in "${DOTFILES_LINKS[@]}"; do s=${pair%%|*}; covered="$covered${s%%/*} "; done
 for t in "${DOTFILES_HARNESS[@]}" "${DOTFILES_TOPICS[@]}" "${DOTFILES_UNLINKED[@]}"; do covered="$covered$t "; done
-# Enumerated from git, matching harness-doctor §10c exactly — the canonical checkout also
+# Enumerated from git, because the canonical checkout also
 # carries untracked scratch (.claude/worktrees, .pytest_cache) that is not repo content.
 while IFS= read -r entry; do
   [ -n "$entry" ] || continue

@@ -243,7 +243,7 @@ exit dictionary; it makes no vendor request.
   publishes no release for it, so there is no checksummed download and
   `/hov-setup` does not offer it. `--version` proves 0.1.1, not the commit; a
   binary reporting another version is skipped with a note on every call, and
-  `harness-doctor` check 32 warns. `firecrawl-cli capabilities --json` reports
+  `scripts/firecrawl-cli-drift-audit.py` reports it. `firecrawl-cli capabilities --json` reports
   the tier under `local`. Out of scope: `map` (Firecrawl Local's `map` has no
   `--public-only`), `crawl`, `serve`, `mcp`, `init`, `login`. Before moving
   the pin, run `FIRECRAWL_LOCAL_LIVE_TEST=1 bash
@@ -334,7 +334,7 @@ exit dictionary; it makes no vendor request.
   `bin/firecrawl-cli-verbmap.json`, a record, not a pin). Nothing in this repo
   installs it; reinstall with `pnpm add -g firecrawl-cli@latest`, with pnpm's
   global bin directory (`pnpm bin -g`) on PATH. Install order on a fresh host:
-  vendor first, wrapper second. Harness-doctor check 32 WARNs when `firecrawl-cli` is on PATH and
+  vendor first, wrapper second. `scripts/firecrawl-cli-drift-audit.py`, run by hand, warns when `firecrawl-cli` is on PATH and
   `firecrawl` is not, and stays dormant when neither is; with both, it compares
   the verb map to the vendor's live help. The 2026-10-28 wipe removed it without a trace (dotfiles #2105).
   With no `FIRECRAWL_API_KEY` and no stored vendor login, the vendor prints its
@@ -355,7 +355,7 @@ exit dictionary; it makes no vendor request.
   `firecrawl update --rollback` restores the previous release and also turns
   updates off. `firecrawl-cli raw` refuses `update`, so an agent cannot roll
   back or stop updates unseen; the operator runs it directly. When a release
-  changes the help the verb map covers, check 32 reports the drift until the map
+  changes the help the verb map covers, the drift audit reports the drift until the map
   is updated.
 - **Interaction:** never rely on an implicit last session. Both
   `firecrawl-cli interact "<prompt>" --scrape-id <id> --json` and
@@ -517,15 +517,13 @@ token stays an environment reference:
 {"mcpServers":{"discord":{"command":"/home/user/SITES/discord-mcp/.venv/bin/python","args":["-m","src.server"],"env":{"PYTHONPATH":"/home/user/SITES/discord-mcp","DISCORD_GUILD_ID":"000000000000000000","DISCORD_BOT_TOKEN":"${DISCORD_BOT_TOKEN}"}}}}
 ```
 
-Doctor check 31 then warns on that registration until `discord` is added to
-`CLI_SUPERSEDES_EXCEPTIONS` in `scripts/harness-doctor.sh` with a dated
-reason; add it in the same change as the opt-in. Its maintenance timer and
+`scripts/cli-supersedes-mcp-audit.py`, run by hand, reports that registration
+unless the run names `discord` as an exception. Its maintenance timer and
 `discord-notify.sh` webhook alerts are separate and remain intact.
 
 The server has no write confirmation of its own. If the opt-in should prompt
 before writes, put `mcp__discord__discord_execute` in that repository's
-`permissions.ask` in the same change (the exception keeps check 31 quiet about
-it). `mcp-retirement.py` leaves that repository's approvals, local
+`permissions.ask` in the same change. `mcp-retirement.py` leaves that repository's approvals, local
 registrations and permission entries alone while its `.mcp.json` registers the
 server, but still prunes the global `mcp__discord__` grants in
 `~/.claude/settings.json`.
@@ -536,7 +534,7 @@ startup. Use the ordinary shadcn CLI when a UI task requires it.
 ### Retirement and activation
 
 The owning repository changes `.mcp.json`; dotfiles supplies CLI links, routing,
-grants and the doctor regression check. Activate the dotfiles CLI release before
+grants and the retirement scan. Activate the dotfiles CLI release before
 merging the dependent members app registration PR. Existing sessions keep their
 startup-time tool connections; these source changes do not reclaim their RAM.
 Do not stop attached servers to accelerate reclamation while agents are working.
@@ -566,7 +564,7 @@ unreadable `.mcp.json` keeps every retired server for that project. That covers
 repositories whose local agents or workflows still use the retired servers,
 including the members app until its registration change merges. Re-run the plan after a repository drops its
 registration to prune what it kept. A `<repo>/.mcp.json` passed as `--file` is
-the registration itself and is pruned regardless. Shielding inherits check 31's
+the registration itself and is pruned regardless. Shielding inherits the retirement scan's
 key matching, so any `discord-*` or `google-analytics-*` key in a project's
 `.mcp.json` shields that server there.
 
@@ -590,7 +588,7 @@ PATCH are granted, and they carry archive custom methods, access-binding
 creation and batch changes. The agent's own confirm-before-destructive rule
 covers those.
 
-Doctor check 31 checks suffixed registrations/grants, project settings and global
+`cli-supersedes-mcp-audit.py` checks suffixed registrations/grants, project settings and global
 project approval arrays. GA/Discord retirement becomes active when its CLI is on
 PATH; shadcn is checked unconditionally. A deliberate advanced Discord MCP
 coexistence is an explicit audit exception, not justification to re-enable it by
@@ -1145,8 +1143,8 @@ Rules that bite on the first call:
   Codex on Windows) get `vastai` and `vast-ssh` as hops into this wrapper, not
   a second install: `windows/bin/{vastai,vast-ssh}` (sh, for Git Bash) and
   their `.cmd` twins, deployed by `install_windows_copies` as real copies into
-  `%USERPROFILE%\.local\bin` (`DOTFILES_COPIES` in `lib/manifest.sh`;
-  `manifest_check` reports drift). Each runs
+  `%USERPROFILE%\.local\bin` (`DOTFILES_COPIES` in `lib/manifest.sh`).
+  Each runs
   `wsl.exe -e sh -c 'exec "$HOME/.local/bin/<name>" "$@"'`, so `$HOME`
   resolves inside WSL and no user name is spelled; the venv, the credential
   chain and every guard stay in WSL. The WSL shim puts `~/.local/bin` back on PATH because a
@@ -1582,6 +1580,6 @@ in the vast.ai console, since the agent key cannot delete keys.
 
 To roll back `firecrawl-cli`, drop it from `DATA_CLIS` and delete
 `~/.local/bin/firecrawl-cli`. Rollback is complete when
-`firecrawl-cli --version` reports command-not-found and harness-doctor checks
-31 and 32 read dormant for it. Orphaned ledger reservations expire by their
+`firecrawl-cli --version` reports command-not-found and both audit scripts read
+dormant for it. Orphaned ledger reservations expire by their
 lifetime and need no cleanup.

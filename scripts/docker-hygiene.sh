@@ -25,7 +25,7 @@
 #   CACHE=0          1 = also drop the build cache.
 #   JSON=0           1 = emit a machine-readable summary object after the report.
 #   STRICT=0         1 = exit nonzero for inspection or attempted-action errors.
-#   RECLAIM_WARN_MB=20480  WARN (and trip the weekly toast) above this.
+#   RECLAIM_WARN_MB=20480  WARN above this.
 #   SCAN_DEPTH=6     depth for the config scan used for stack AGE (not liveness).
 #
 # Policy (safety-ordered; every destructive step names its target explicitly):

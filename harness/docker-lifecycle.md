@@ -51,15 +51,13 @@ are recorded under Current status.
 | `desired config present; adopted` | The owned key and private adoption state agree. | That dockerd loaded it or that any container has init as PID 1. |
 | `runtime not verified` | The helper intentionally stopped at configuration inspection. | Nothing about effective PID 1. |
 | Helper/read/privilege failure | Inspection could not establish policy health. | It must never be converted into a healthy state. |
-| Strict-service wiring warning | The tracked scheduled service lost a required strict/apply directive or enabled `STOP_IDLE=1`. | Timer state; the doctor never enables or changes it. |
+| Strict-service wiring warning | The tracked scheduled service lost a required strict/apply directive or enabled `STOP_IDLE=1`. | Timer state; nothing enables or changes it. |
 
-`harness-doctor.sh` invokes only `docker-daemon-config.py check`. It retries an
-exit-4 read with the same command under noninteractive privilege because adopted
-state is root-owned. It does not invoke `reconcile`, `adopt`, `rollback`,
+To inspect it, run `docker-daemon-config.py check`. An exit-4 read needs
+privilege because adopted state is root-owned. That command does not invoke `reconcile`, `adopt`, `rollback`,
 `docker-hygiene.sh`, Docker, or systemd. `sync.sh check` continues to own
 installed-file drift, `unit-health.sh` continues to own failed/hot-looping user
-unit health, and the existing weekly report continues to own timer/result
-health.
+unit health.
 
 An already-produced Docker hygiene JSON report may be used as a bounded
 observation. Its `init_detected`, `init_not_detected`, `init_unknown`, and
@@ -79,7 +77,6 @@ Read-only status is available through:
 
 ```bash
 bash sync.sh check
-bash scripts/harness-doctor.sh
 ```
 
 A pending result is expected before the approved window. A stored
@@ -334,8 +331,7 @@ observation, and action errors, init detected in 41 of 86 (the other 45 were
 never restarted to retrofit it and are not represented as init-verified). That
 satisfied the last condition on
 [Issue #1138](https://github.com/StartupBros-com/hov-stack/issues/1138), which is
-closed. One clean run does not establish weeks of reliability; the weekly run
-keeps reporting. No additional activation approval is pending for the completed
+closed. One clean run does not establish weeks of reliability. No additional activation approval is pending for the completed
 maintenance; future maintenance still requires separate approval.
 
 The same run WARNed on 24 orphan stacks it could only report; that class became

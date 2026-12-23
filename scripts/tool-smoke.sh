@@ -2,7 +2,7 @@
 # tool-smoke.sh — proof-of-life for the tools the harness tells agents to reach for.
 #
 # Ceremony Test (HARNESS.md § Doctrine):
-#   consumer    — harness-weekly.sh, one call, weekly. Also runnable by hand.
+#   consumer    — run by hand.
 #   gate        — none. Report-only, same posture as tool-staleness.sh.
 #   defect      — OBSERVED (2026-08-07): @ast-grep/cli's pnpm copy was a 261-byte shim
 #                 that printed a decoy message and exited 1, from 2026-05-21 until it was
@@ -273,5 +273,5 @@ smoke_cmd agent-browser '^agent-browser [0-9]' - - --version
 #     and the probe kept firing on a package nothing could import. Any future version should
 #     resolve through `require.resolve` from a real consumer instead of globbing the store.
 
-# The counter harness-weekly's toast gate reads. Always emitted, even at zero.
+# The trailing counter. Always emitted, even at zero.
 echo "toolsmoke-flagged:$FLAGGED"

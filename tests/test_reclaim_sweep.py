@@ -651,7 +651,7 @@ class DryRunContractTests(unittest.TestCase):
                 R.RULES = original
             self.assertTrue(os.path.exists(p), "DRY RUN must not delete")
 
-    def test_emits_the_harness_weekly_counter(self):
+    def test_emits_the_flagged_counter(self):
         with contextlib.redirect_stdout(io.StringIO()) as buf:
             R.main([])
         self.assertIn("reclaim-flagged:", buf.getvalue())
@@ -2741,8 +2741,7 @@ class MainScratchTests(_FixtureTree):
         self.assertIn("reclaim-flagged:1", out)
 
     def test_the_text_report_lists_the_largest_and_sums_the_rest(self):
-        """The first host plan found 276,128 items, and harness-weekly pastes
-        this report whole: list the largest, name what is not listed."""
+        """The first host plan found 276,128 items, so list the largest, name what is not listed."""
         for name in ("small-a", "small-b"):
             os.makedirs(os.path.join(self.root, name))
         with _patched(SHOW_SCRATCH_ITEMS=1):

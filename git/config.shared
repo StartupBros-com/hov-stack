@@ -17,8 +17,8 @@
 #                       exec-on-next-git-op vector; adopting would carve our own
 #                       guard. Do not re-raise without a 10x-bigger repo.
 #   maintenance.*     — CLOSED by operator 2026-08-07: skip; revisit only if a
-#                       repo grows ~10x, and then via a commit-graph task in
-#                       harness-weekly, never `git maintenance start` (adds a
+#                       repo grows ~10x, and then via a commit-graph task run
+#                       by hand, never `git maintenance start` (adds a
 #                       persistent timer + a background writer on object stores
 #                       ~20 concurrent sessions contend on). Fetch freshness is
 #                       already owned by ru + launchpad-freshen; housekeeping by
@@ -72,8 +72,7 @@
 	# `pull --ff-only` ONLY `--no-autostash` — since git 2.36, under
 	# pull.rebase=true, pull passes an explicit --autostash to its merge, so
 	# the -c form is a no-op there (measured 2026-09-03 on 2.43.0).
-	# harness-doctor check 30 and tests/test_ff_only_autostash_audit.py
-	# enforce it on every site.
+	# tests/test_ff_only_autostash_audit.py enforces it on every site.
 	autoStash = true
 
 [rerere]

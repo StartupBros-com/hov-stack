@@ -114,10 +114,9 @@ papercut staleness                 # is capture still alive?
 `resolve` is not permanent silence: if a resolved signature happens again after
 the fix, that is a regression and it comes straight back. Use it freely.
 
-`harness-weekly.sh` runs the report-only rollup on demand; its Monday timer and
-the Windows toast it nagged through were retired with dotfiles#1893
-(2026-10-17), so nothing now stops the log quietly becoming write-only. Run
-`papercut rollup --days 7` when the log is due a look. `--apply` stays a
+Nothing runs the rollup on a schedule: the Monday timer and the Windows toast it
+nagged through were retired with dotfiles#1893 (2026-10-17), so nothing now stops
+the log quietly becoming write-only. Run `papercut rollup --days 7` when the log is due a look. `--apply` stays a
 deliberate legacy operator step for unassigned raw signatures; once a family
 exists, use the clinic below.
 

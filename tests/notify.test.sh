@@ -234,7 +234,7 @@ orphan() {
 }
 
 # 10. Every runner form, found two levels up, suppresses: exit 0, the notice
-#     naming that form, and no launch. notify.test.sh is harness-doctor.sh's
+#     naming that form, and no launch. notify.test.sh is the
 #     bare-basename launch; unittest and test_*.py are its Python launch.
 n=0
 for form in "$HERE/tests/notify.test.sh" notify.test.sh tests/notify.test.sh tests \

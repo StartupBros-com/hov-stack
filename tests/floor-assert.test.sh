@@ -16,7 +16,7 @@
 # the fixture itself.
 #
 # COVERAGE NOTE, stated plainly: cases (a)-(d) exercise the CONTRACT_ONLY path
-# end-to-end, which is the path harness-weekly runs. The promote path shares
+# end-to-end, the report-only path. The promote path shares
 # the identical floor() call but reaching it requires a real download+extract,
 # so case (e) asserts structurally that its guard precedes the symlink swap.
 # That one assertion is source-order, not behavioral, and is marked as such.

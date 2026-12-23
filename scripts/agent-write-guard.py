@@ -26,7 +26,7 @@ CHECKS
   write-rate  per-process block-layer writes sampled over a window
 
 Report-only: reads /proc and opens SQLite read-only. Kills nothing, deletes nothing.
-Exit 0 = clean, 1 = findings (same contract as harness-doctor.sh).
+Exit 0 = clean, 1 = findings.
 
 Usage:
   agent-write-guard.py                 # full pass, 30s rate sample

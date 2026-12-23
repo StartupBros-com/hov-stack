@@ -230,8 +230,7 @@ absolute path whose binary had moved (`!/home/user/.local/bin/gh`), so every
 independent of git's credential.helper), THEN hit the broken push — printed a
 bare WARN and exited 0, reporting a half-completed flow as success. The probe
 exercises the same credential path `git push` needs, as a read, before the
-first GitHub write. `harness-doctor.sh` check 22 is the standing version of
-the same check, so drift shows up between runs of `wt-new.sh` too.
+first GitHub write.
 
 `wt-new.sh` itself no longer pushes anything (dotfiles#1428), so the probe
 is purely preventive: it catches a broken credential path before the

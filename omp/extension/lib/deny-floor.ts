@@ -48,7 +48,7 @@ function mcpRuleMatches(rule, toolName) {
 
 /**
  * Whether the shim checks rule `r` (a loadDenyFloor() rule) in its own form. A rule it cannot
- * check refuses every call to its tool; scripts/harness-doctor.sh lists such rules.
+ * check refuses every call to its tool.
  */
 export function denyRuleChecked(r) {
   if (r.tool === "Bash") return r.pattern !== null && r.pattern !== undefined;

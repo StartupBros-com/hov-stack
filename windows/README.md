@@ -25,7 +25,7 @@ tests/                           # The bridge's test
 `bin/vastai` and `bin/vast-ssh` (sh, for Git Bash and Claude Code's Bash tool)
 plus their `.cmd` twins (cmd, PowerShell, Codex) are deployed by the owner’s checkout as
 real copies into `%USERPROFILE%\.local\bin` (`DOTFILES_COPIES` in
-`lib/manifest.sh`; `manifest_check` reports drift). Each runs
+`lib/manifest.sh`). Each runs
 `wsl.exe -e sh -c 'exec "$HOME/.local/bin/<name>" "$@"' <name> …`, so the WSL
 account's own home resolves inside WSL and the shim spells no user name: the
 tool, its venv and its credential chain stay in WSL, and nothing vast.ai is

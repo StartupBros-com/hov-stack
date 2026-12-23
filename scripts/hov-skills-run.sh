@@ -3,7 +3,7 @@
 #
 # Resolves the hov-stack repository root (--repo), the host or default
 # skills-manifest.toml, and both public + host tooling-map.toml files so every
-# caller (skills-localize.sh, update-skills.sh, harness-doctor.sh,
+# caller (skills-localize.sh, update-skills.sh,
 # jsm-policy-wrap.sh) shares one flag assembly path.
 set -euo pipefail
 
