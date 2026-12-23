@@ -50,6 +50,12 @@
           "testSuite": { "file": "git-guard.test.js" }
         },
         {
+          "subcommand": "hov-guard",
+          "launcher": "node-hook",
+          "script": "PreToolUse/hov-guard.js",
+          "testSuite": { "file": "hov-guard.test.js" }
+        },
+        {
           "subcommand": "heavy-job-admission",
           "launcher": "node-hook",
           "script": "PreToolUse/heavy-job-admission.js",

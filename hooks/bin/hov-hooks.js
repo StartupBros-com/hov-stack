@@ -223,6 +223,10 @@ const ROUTES = {
     run: (raw) => gitGuard.run(raw),
     beat: 'git-guard',
   },
+  'hov-guard': {
+    run: (raw) => hovGuard.run(raw),
+    beat: 'hov-guard',
+  },
   'heavy-job-admission': {
     run: (raw) => heavyJobAdmission.run(raw),
     beat: 'heavy-job-admission',

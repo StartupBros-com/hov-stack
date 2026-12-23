@@ -1961,7 +1961,35 @@ test('compiled papercut-hooks: byte-for-byte parity across Read ceiling, Structu
   }
 });
 
-test('node-hook direct PreToolUse/git-guard.js (Codex path) hits native git-guard-raw with 0 Node starts and exact parity', {
+// Codex runs each guard as its own hook, by script path.
+for (const [guard, env, cases] of [
+  ['git-guard.js', () => ({}), [
+    ['allow', 'git status'],
+    ['deny-add-all', 'git add -A'],
+    ['deny-force-push', 'git push --force origin feat'],
+  ]],
+  ['hov-guard.js', (base) => {
+    const bin = path.join(base, 'stand-in');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'rm'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const decide = path.join(base, 'decide');
+    fs.writeFileSync(decide, `#!/bin/sh
+read -r asked
+case "$asked" in
+  *'"noStandIn":true'*|*/home/user*) echo '{"decision":"deny","rule":"unchecked","message":"refused"}' ;;
+  *) echo '{"decision":"allow"}' ;;
+esac
+`, { mode: 0o755 });
+    return {
+      HOV_GUARD_COMMANDS: 'on', HOV_GUARD_SHELL: 'inherit', HOV_GUARD_DECIDE: decide, HOV_GUARD_RM_DIR: bin, searched: bin,
+    };
+  }, [
+    ['allow', 'git status'],
+    ['allow-left-to-the-stand-in', 'rm -rf "$DIR"'],
+    ['deny-home', 'rm -rf /home/user'],
+    ['deny-moves-path', 'export PATH=/usr/bin; rm -rf "$DIR"'],
+  ]],
+]) test(`node-hook direct PreToolUse/${guard} (Codex path) hits its native route with 0 Node starts and exact parity`, {
   skip: !NATIVE_BIN ? 'set HOV_NATIVE_TEST_BIN to run compiled parity tests' : false,
 }, () => {
   const base = mkTmp('node-hook-direct-git-guard-');
@@ -1988,26 +2016,23 @@ test('node-hook direct PreToolUse/git-guard.js (Codex path) hits native git-guar
       { mode: 0o755 },
     );
 
-    const gitGuardJs = path.join(HOOKS_DIR, 'PreToolUse', 'git-guard.js');
+    const guardJs = path.join(HOOKS_DIR, 'PreToolUse', guard);
+    const { searched, ...over } = env(base);
     const envBase = buildEnv({
       HOME: base,
       HOV_NATIVE_BIN_DIR: binDir,
-      PATH: `${wrapNodeDir}:/usr/bin:/bin`,
+      PATH: `${wrapNodeDir}:${searched ? `${searched}:` : ''}/usr/bin:/bin`,
       SCRIPTC_DEFERRED_REPORT: 'all',
+      ...over,
     });
 
-    const cases = [
-      ['allow', JSON.stringify({ tool_name: 'Bash', cwd: base, tool_input: { command: 'git status' } })],
-      ['deny-add-all', JSON.stringify({ tool_name: 'Bash', cwd: base, tool_input: { command: 'git add -A' } })],
-      ['deny-force-push', JSON.stringify({ tool_name: 'Bash', cwd: base, tool_input: { command: 'git push --force origin feat' } })],
-    ];
-
-    for (const [label, payload] of cases) {
+    for (const [label, command] of cases) {
+      const payload = JSON.stringify({ tool_name: 'Bash', cwd: base, tool_input: { command } });
       try { fs.unlinkSync(nodeLog); } catch { /* absent */ }
-      const rNat = spawnSync('/bin/sh', [LAUNCHER, gitGuardJs], { env: envBase, input: payload, encoding: 'utf8' });
+      const rNat = spawnSync('/bin/sh', [LAUNCHER, guardJs], { env: envBase, input: payload, encoding: 'utf8' });
       assert.strictEqual(fs.existsSync(nodeLog), false, `${label}: native path must not start node`);
 
-      const rNode = spawnSync('/bin/sh', [LAUNCHER, gitGuardJs], {
+      const rNode = spawnSync('/bin/sh', [LAUNCHER, guardJs], {
         env: { ...envBase, HOV_NATIVE_HOOKS: '0' },
         input: payload,
         encoding: 'utf8',
@@ -2018,11 +2043,13 @@ test('node-hook direct PreToolUse/git-guard.js (Codex path) hits native git-guar
       assert.strictEqual(rNat.stderr, rNode.stderr, `${label}: stderr mismatch`);
       if (label.startsWith('deny')) {
         assert.match(rNat.stdout, /"permissionDecision":"deny"/, `${label}: expected deny decision`);
+      } else {
+        assert.strictEqual(rNat.stdout, '', `${label}: expected no opinion`);
       }
     }
 
     // Closed fd 0 must fail open cleanly.
-    const rClosed = runClosedFd0(['/bin/sh', LAUNCHER, gitGuardJs], envBase);
+    const rClosed = runClosedFd0(['/bin/sh', LAUNCHER, guardJs], envBase);
     assert.strictEqual(rClosed.status, 0, rClosed.stderr);
     assert.strictEqual(rClosed.stdout, '');
   } finally {

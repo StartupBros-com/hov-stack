@@ -87,17 +87,18 @@ type decider struct {
 	removal func(cwd string, operands []string, onPurpose string) keep.Verdict
 	timeout <-chan time.Time // when to stop waiting; nil is patience from now
 
-	away     bool               // the script runs on another machine: judge its paths as text
-	sent     []*syntax.Redirect // over ssh, the redirections ssh itself was given
-	typed    string             // the whole command, as the agent wrote it
-	purpose  []string           // HOV_GUARD_REMOVE values written in the command
-	homeless bool               // the script sets HOME itself, so ~ and $HOME are not known
-	cdpath   bool               // CDPATH is set, so a cd to a plain name may go somewhere else
-	unread   string             // the scripts nobody could read, "" when all were read
-	unseen   bool               // one of them runs where the stand-in is not on PATH
-	jobs     []job              // judgements that search the disk, put off until the command is read
-	cleared  []keep.Verdict     // refusals an override in the command let through
-	refusal  atomic.Pointer[answer]
+	away      bool               // the script runs on another machine: judge its paths as text
+	sent      []*syntax.Redirect // over ssh, the redirections ssh itself was given
+	typed     string             // the whole command, as the agent wrote it
+	purpose   []string           // HOV_GUARD_REMOVE values written in the command
+	homeless  bool               // the script sets HOME itself, so ~ and $HOME are not known
+	cdpath    bool               // CDPATH is set, so a cd to a plain name may go somewhere else
+	unread    string             // the scripts nobody could read, "" when all were read
+	unseen    bool               // one of them runs where the stand-in is not on PATH
+	replanned bool               // the command makes a Terraform plan before it applies one
+	jobs      []job              // judgements that search the disk, put off until the command is read
+	cleared   []keep.Verdict     // refusals an override in the command let through
+	refusal   atomic.Pointer[answer]
 	// open is true until everything the stand-in will not check again has been judged.
 	open atomic.Bool
 }
@@ -143,7 +144,7 @@ func (sh *shell) lost() { sh.cwd, sh.named = "", "" }
 
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
-var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
 // Match the hook's fallback for words joined across quotes or escapes.
 var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
@@ -2164,7 +2165,26 @@ func (d *decider) terraform(run running) {
 		d.refuse(answer{Rule: ruleCloud, Fixed: true}, refused,
 			fmt.Sprintf("`%s %s` deletes every resource this configuration manages: servers, their disks and the data on them. Nothing brings them back.", run.name, sub),
 			askFirst)
+		return
 	}
+	switch sub {
+	case "plan":
+		// The plan an apply in the same command would read is not written yet.
+		d.replanned = d.replanned || slices.ContainsFunc(args, func(a word) bool {
+			return strings.HasPrefix(a.text, "-out") || strings.HasPrefix(a.text, "--out")
+		})
+	case "apply":
+		d.apply(run, args[1:])
+	}
+}
+
+// What deleting or rebuilding each kind of Hetzner resource loses. The kinds are named as
+// its API names them.
+var destroysCloud = map[string]string{
+	"servers delete":  "deletes a cloud server and the disk in it; nothing brings it back",
+	"servers rebuild": "wipes a cloud server's disk and installs it again; nothing brings the old disk back",
+	"volumes delete":  "deletes a cloud volume and the data on it; nothing brings it back",
+	"images delete":   "deletes a snapshot or a backup of a cloud server; nothing brings it back",
 }
 
 func (d *decider) hcloud(run running) {
@@ -2174,19 +2194,11 @@ func (d *decider) hcloud(run running) {
 		return
 	}
 	resource, action := args[0].text, args[1].text
-	does := ""
-	switch {
-	case action == "disable-protection":
+	does := destroysCloud[resource+"s "+action]
+	if action == "disable-protection" {
 		does = "switches off the protection that stops a delete or a rebuild"
-	case resource == "server" && action == "delete":
-		does = "deletes a cloud server and the disk in it; nothing brings it back"
-	case resource == "server" && action == "rebuild":
-		does = "wipes a cloud server's disk and installs it again; nothing brings the old disk back"
-	case resource == "volume" && action == "delete":
-		does = "deletes a cloud volume and the data on it; nothing brings it back"
-	case resource == "image" && action == "delete":
-		does = "deletes a snapshot or a backup of a cloud server; nothing brings it back"
-	default:
+	}
+	if does == "" {
 		return
 	}
 	d.refuse(answer{Rule: ruleCloud, Fixed: true}, refused,
