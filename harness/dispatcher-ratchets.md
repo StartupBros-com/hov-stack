@@ -111,8 +111,7 @@ disabled; you run ticks by hand:
   a missing ledger warns at rung >= 1).
 
 **Calibration owned at this rung:** `YIELD_MAX`, `YIELD_ALLOWLIST`, and
-`MAX_USD` in `dispatcher.env`. Known headless automation (e.g. the weekly
-memory-mine session) counts as load and over-yields the dispatcher — the safe
+`MAX_USD` in `dispatcher.env`. Known headless automation counts as load and over-yields the dispatcher — the safe
 error direction. When a scheduled headless job is added to the box, add its
 exclusion here; this doc owns keeping that list current.
 

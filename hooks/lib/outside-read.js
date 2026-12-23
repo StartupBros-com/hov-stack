@@ -119,8 +119,8 @@ const MAIL = /[\w.+-]+@[\w-]+\.[\w.]+/g;
 const QUIET_TOOLS = new Set(['Read', 'Grep', 'Glob', 'ToolSearch', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet']);
 
 // Only these names reach the reader, plus every ANTHROPIC_* name (the route's
-// auth and model selection). An allowlist, as scripts/lib/headless_child.py
-// argues: a denylist has to predict every credential variable that might exist.
+// auth and model selection). An allowlist, because a denylist has to predict
+// every credential variable that might exist.
 const ENV_ALLOW = [
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM', 'TMPDIR',
   'XDG_RUNTIME_DIR', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',

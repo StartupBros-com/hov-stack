@@ -60,7 +60,7 @@ copies of the plugin coexist, and where the plugin documents the rest.
    demand since its timer retired 2026-10-17) ends with this line and toasts when it
    is nonzero, so a run says when a pass is worth running. It stays on `memory-audit.py` (not the plugin CLI) because
    `CLAUDE_PLUGIN_ROOT` exists only inside a live session and cron has no stable plugin
-   path; memory-mine, memory-faceoff, memory-recall-eval, harness-doctor and sync.sh
+   path; memory-faceoff, memory-recall-eval, harness-doctor and sync.sh
    import the same module.
 
 2. **Fix** (`memory-audit.py fix`, `--apply` to write) does the mechanical,

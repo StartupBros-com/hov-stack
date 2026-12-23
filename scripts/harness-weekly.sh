@@ -528,11 +528,6 @@ else:
   # swallowed traceback (set -o pipefail has no -e here, so a bare failure is lost).
   python3 "$SCRIPTS/memory-audit.py" triage || echo "WARN memory triage crashed (see traceback above)"
   echo
-  echo "## memory capture freshness (unmined recent sessions; run /memory-mine)"
-  _stale=$(python3 "$SCRIPTS/memory-mine.py" staleness 2>/dev/null) || _stale="WARN capture staleness check crashed"
-  echo "$_stale"
-  case "$_stale" in *STALE:*) echo "WARN memory capture stale (see STALE lines above)";; esac
-  echo
   echo "## weekly run memory (this unit's own cgroup against its MemoryHigh; #1394)"
   # MemoryHigh throttles and never kills. A weekly run that outgrew its bound
   # would simply get slower, nothing watches this unit, and it has no start

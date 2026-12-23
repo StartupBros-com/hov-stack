@@ -122,8 +122,9 @@ MEMORY_AUDIT=$HERE/scripts/memory-audit.py
 CRON_OWNERSHIP_HELPER=$HERE/scripts/cron-ownership.py
 CRITICAL_SILENCE_TIMERS="mcp-servers-update.timer skills-update.timer"
 CUTOVER_LOCK=${CLAUDE_SYNC_CUTOVER_LOCK:-$HOME/.local/state/claude/critical-silence-cutover.lock}
-# memory-mine.py runtime state: a lock, an idempotency ledger, and pre-apply
-# MEMORY.md snapshots. Live-store-local, never part of the backup. One list,
+# Runtime state the removed memory miner (memory-mine) left in memory folders: a
+# lock, an idempotency ledger, and pre-apply MEMORY.md snapshots. Installed hosts
+# can still hold these. Live-store-local, never part of the backup. One list,
 # consumed by BOTH memory_plan (which skips these) and memory_push (which turns
 # them into rsync --exclude args) -- when only the copy side knew about them the
 # preview reported 11 files as COPY on every single run and the push then
