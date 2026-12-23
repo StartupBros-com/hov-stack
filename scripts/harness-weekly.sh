@@ -21,8 +21,6 @@ HW_ROOT=$(cd "$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd -P)
 umask 077
 
 SCRIPTS=$HOME/.claude/scripts
-# shellcheck source=lib/dispatcher-common.sh
-. "$SCRIPTS/lib/dispatcher-common.sh"
 LOGDIR=$HOME/.claude/logs
 mkdir -p "$LOGDIR"
 REPORT=$LOGDIR/harness-weekly-$(date +%Y%m%d-%H%M).log
@@ -94,8 +92,7 @@ chmod 600 "$REPORT"
   echo
   echo "## spend visibility (report-only — plan-equivalent trend + model mix from the router ledger; no budgets, no caps)"
   # The one recurring read of the only durable spend record on this box
-  # (the router's requests.cost_usd; the dispatcher ledger's window_cost_usd sums it
-  # over a run's window). Before this section, every historical dollar
+  # (the router's requests.cost_usd). Before this section, every historical dollar
   # figure ever produced was a one-off manual SQL query (2026-07-02 audit;
   # omnigent/Databricks eval 2026-08-08). Dollars are plan-equivalent, never
   # billed, so the flags are trend jumps and ledger growth — deliberately not
@@ -104,19 +101,6 @@ chmod 600 "$REPORT"
   # HARNESS.md behind the denial-digest trigger; this section is its data feed.
   python3 "$SCRIPTS/spend-report.py" 2>&1 \
     || echo "WARN spend report crashed or spend-report.py missing"
-  echo
-  echo "## dispatcher keep-rate (report-only — kept/waste/broken counts + keep-rate from the always-on work dispatcher's ledger, issue #444)"
-  # Honor DISPATCHER_LEDGER_FILE so tests can point this at fixtures, default
-  # to the operator's real ledger otherwise. A missing ledger is an ordinary
-  # state (zero runs yet), never a crash; this section only reports.
-  DISPATCHER_LEDGER_CHECK="$(dispatcher_ledger_file)"
-  if [ ! -f "$DISPATCHER_LEDGER_CHECK" ]; then
-    echo "no dispatcher ledger yet (rung 0)"
-    echo "dispatcher-flagged:0"
-  else
-    "$SCRIPTS/dispatcher-ledger.sh" summary 2>&1 \
-      || echo "WARN dispatcher ledger summary crashed or dispatcher-ledger.sh missing"
-  fi
   echo
   echo "## sessions registry hygiene (prunes dead-pid ~/.claude/sessions/*.json older than 7d; live sessions never touched)"
   # Claude Code writes a per-pid status file for every session and never cleans
@@ -647,20 +631,14 @@ TOOLSMOKE=$(grep -oE 'toolsmoke-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f
 # timer with a non-success last result, or silent past 8 days). "Not enabled"
 # is the expected pre-activation state for these four and does not count here.
 HYG=$(grep -oE 'hyg-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
-# dispatcher-ledger summary prints a trailing dispatcher-flagged:N (issue #444):
-# broken runs plus stale (>24h) undispositioned claims. Same crash-tolerant
-# capture as every other named counter here -- a missing or failed read is
-# not this section's failure, so an absent counter reads as 0 via the
-# ${DISPATCH:-0} default below, never a script crash.
-DISPATCH=$(grep -oE 'dispatcher-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
 ROUTE=$(grep -oE 'repo-route-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
 # stash pile-up prints a trailing stash-flagged:N. Its WARN already trips WARNS,
 # but the named counter is what puts "stash" in the toast instead of an anonymous
 # drift warning -- and anonymity is precisely how this one survived: the pile was
 # spotted twice in passing and never became work, because nothing ever said its name.
 STASH=$(grep -oE 'stash-flagged:[0-9]+' "$REPORT" | head -1 | cut -d: -f2)
-if [ "${WARNS:-0}" -gt 0 ] || [ "${SWEEPABLE:-0}" -gt 0 ] || [ "${FLAGGED:-0}" -gt 0 ] || [ "${CUTS:-0}" -gt 0 ] || [ "${DOCK:-0}" -gt 0 ] || [ "${AWG:-0}" -gt 0 ] || [ "${DENIALS:-0}" -gt 0 ] || [ "${SEAM:-0}" -gt 0 ] || [ "${SEAM_UNVERIFIED:-0}" -gt 0 ] || [ "${RECLAIM:-0}" -gt 0 ] || [ "${TOOLS:-0}" -gt 0 ] || [ "${TOOLSMOKE:-0}" -gt 0 ] || [ "${SPEND:-0}" -gt 0 ] || [ "${HYG:-0}" -gt 0 ] || [ "${DISPATCH:-0}" -gt 0 ] || [ "${ROUTE:-0}" -gt 0 ] || [ "${STASH:-0}" -gt 0 ]; then
-  "$SCRIPTS/notify.sh" "harness-weekly: ${WARNS:-0} drift warning(s), ${SWEEPABLE:-0} sweepable worktree(s), ${FLAGGED:-0} memory note(s) flagged, ${CUTS:-0} actionable papercut signature(s) over threshold, ${DOCK:-0} docker item(s) needing attention, ${AWG:-0} agent write-amplification finding(s), ${DENIALS:-0} actionable denial cluster(s), ${SEAM:-0} session(s) with an unenforced hook seam, ${SEAM_UNVERIFIED:-0} hook-seam scan(s) unverified, ${RECLAIM:-0} reclaimable item(s), ${TOOLS:-0} upstream tool(s) behind, ${TOOLSMOKE:-0} installed tool(s) that do not run, ${SPEND:-0} spend trend flag(s), ${HYG:-0} hygiene timer(s) unhealthy, ${DISPATCH:-0} dispatcher item(s) flagged, ${ROUTE:-0} repository route group(s) needing attention, ${STASH:-0} unreaped stash(es); see ~/.claude/logs/harness-weekly-latest.log" default || true
+if [ "${WARNS:-0}" -gt 0 ] || [ "${SWEEPABLE:-0}" -gt 0 ] || [ "${FLAGGED:-0}" -gt 0 ] || [ "${CUTS:-0}" -gt 0 ] || [ "${DOCK:-0}" -gt 0 ] || [ "${AWG:-0}" -gt 0 ] || [ "${DENIALS:-0}" -gt 0 ] || [ "${SEAM:-0}" -gt 0 ] || [ "${SEAM_UNVERIFIED:-0}" -gt 0 ] || [ "${RECLAIM:-0}" -gt 0 ] || [ "${TOOLS:-0}" -gt 0 ] || [ "${TOOLSMOKE:-0}" -gt 0 ] || [ "${SPEND:-0}" -gt 0 ] || [ "${HYG:-0}" -gt 0 ] || [ "${ROUTE:-0}" -gt 0 ] || [ "${STASH:-0}" -gt 0 ]; then
+  "$SCRIPTS/notify.sh" "harness-weekly: ${WARNS:-0} drift warning(s), ${SWEEPABLE:-0} sweepable worktree(s), ${FLAGGED:-0} memory note(s) flagged, ${CUTS:-0} actionable papercut signature(s) over threshold, ${DOCK:-0} docker item(s) needing attention, ${AWG:-0} agent write-amplification finding(s), ${DENIALS:-0} actionable denial cluster(s), ${SEAM:-0} session(s) with an unenforced hook seam, ${SEAM_UNVERIFIED:-0} hook-seam scan(s) unverified, ${RECLAIM:-0} reclaimable item(s), ${TOOLS:-0} upstream tool(s) behind, ${TOOLSMOKE:-0} installed tool(s) that do not run, ${SPEND:-0} spend trend flag(s), ${HYG:-0} hygiene timer(s) unhealthy, ${ROUTE:-0} repository route group(s) needing attention, ${STASH:-0} unreaped stash(es); see ~/.claude/logs/harness-weekly-latest.log" default || true
 fi
 
 # Only these two weekly safety signals page off-machine. Everything else keeps

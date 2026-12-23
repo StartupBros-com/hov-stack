@@ -2399,8 +2399,7 @@ fi
 
 # Section 28 (dispatcher ledger integrity) was retired 2026-11-19 with the dispatcher
 # itself (retired 2026-10-17, HARNESS.md): its 40-odd WARNs were transition rows
-# from canary and dry runs no dispatcher would ever claim. dispatcher-ledger.sh stays;
-# bin/claude-loop.sh still appends to it.
+# from canary and dry runs no dispatcher would ever claim.
 
 echo "== 29. Live failed --user units (sweep, not an allowlist) =="
 w0=$WARNS

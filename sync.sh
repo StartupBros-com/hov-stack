@@ -3276,7 +3276,7 @@ check() {
   #
   # Measured when this check was added: FOUR pre-existing units were already
   # missing live — two retired-then-removed families, .service + .timer
-  # each — although README.md and harness/dispatcher-ratchets.md both
+  # each — although the docs both
   # state they are "copied on install, NOT auto-enabled". The copy loop above is
   # unconditional, so their absence was never a deliberate opt-out; it was
   # simply unreported since they landed (2026-08-22 and 2026-08-25). Not enabled

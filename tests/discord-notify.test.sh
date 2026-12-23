@@ -201,14 +201,14 @@ cat >"$TMP/bin/claude" <<'STUB'
 if [ -n "${CLAUDE_ENV_CHECK_FILE:-}" ]; then
   if [ -n "${ANTHROPIC_API_KEY+x}" ]; then printf 'SET\n' >"$CLAUDE_ENV_CHECK_FILE"; else printf 'UNSET\n' >"$CLAUDE_ENV_CHECK_FILE"; fi
 fi
-# U4e2: record one gateway request stamped now, which falls inside claude-loop's run window.
-if [ -n "${CLAUDE_STUB_HOV_ROUTER_DB:-}" ]; then
-  python3 -c 'import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); c.execute("INSERT INTO requests (timestamp, cost_usd, total_tokens) VALUES (?, ?, ?)", (int(time.time() * 1000), 1.25, 4200)); c.commit()' "$CLAUDE_STUB_HOV_ROUTER_DB"
-fi
 if [ "${CLAUDE_STUB_COMMIT:-0}" = 1 ]; then
   printf 'completed\n' > completed
   git add completed
   git -c user.email=t@t -c user.name=t commit -qm completed
+fi
+# Break the push target only after the run's own start-of-run push has landed.
+if [ -n "${CLAUDE_STUB_BREAK_ORIGIN:-}" ]; then
+  git remote set-url origin "$CLAUDE_STUB_BREAK_ORIGIN"
 fi
 echo "stub claude ran"
 # NOTE: this MUST NOT be named CLAUDE_RC. claude-loop.sh uses CLAUDE_RC as its
@@ -222,7 +222,7 @@ STUB
 chmod +x "$TMP/bin/claude"
 export CLAUDE_CALLS="$TMP/claude-calls.log"; : >"$CLAUDE_CALLS"
 
-# gh + dispatcher-ledger.sh stubs for the U4 (--use-worktree) cases below.
+# gh stub for the cases below that open the run's draft PR.
 cat >"$TMP/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${GH_CALLS:?}"
@@ -237,18 +237,6 @@ STUB
 chmod +x "$TMP/bin/gh"
 export GH_CALLS="$TMP/gh-calls.log"; : >"$GH_CALLS"
 
-cat >"$TMP/bin/dispatcher-ledger-stub.sh" <<'STUB'
-#!/usr/bin/env bash
-for a in "$@"; do
-  if [ -z "$a" ]; then printf '<EMPTY>\n'; else printf '%s\n' "$a"; fi
-done >> "${LEDGER_CALLS:?}"
-printf -- '---\n' >> "${LEDGER_CALLS:?}"
-exit "${LEDGER_RC:-0}"
-STUB
-chmod +x "$TMP/bin/dispatcher-ledger-stub.sh"
-export LEDGER_CALLS="$TMP/ledger-calls.log"; : >"$LEDGER_CALLS"
-export DISPATCHER_LEDGER_BIN="$TMP/bin/dispatcher-ledger-stub.sh"
-
 git_q() { git -c user.email=t@t -c user.name=t -C "$1" "${@:2}"; }
 mk_repo() {
   local r=$TMP/$1; mkdir -p "$r"; git -C "$r" init -q -b main
@@ -262,16 +250,6 @@ mk_repo_with_origin() { # name -> prints "repo_path bare_path"
   git_q "$r" remote add origin "$bare"
   git_q "$r" push -q origin main
   printf '%s %s\n' "$r" "$bare"
-}
-mk_worktree() { # repo branch -> prints worktree_path
-  # NOTE: `local a=$1 b=$2 c=$a-ish` expands ALL words before any assignment
-  # takes effect under `set -u` -- referencing an earlier local in the same
-  # `local` line's RHS reads as unbound. Split into separate statements.
-  local r="$1"
-  local br="$2"
-  local wt="$TMP/wt-$br"
-  git -C "$r" worktree add -q -b "$br" "$wt"
-  echo "$wt"
 }
 R=$(mk_repo loop-ok)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"
@@ -288,51 +266,13 @@ CLAUDE_STUB_RC=3 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" bash "$LOOP" "$R2
 [ "$RC" != 0 ] && ok || bad "N9 loop exited 0 despite failed claude"
 jq -r .content "$CURL_PAYLOAD" | grep -q "FAILED (exit 3)" && ok || bad "N9 final payload lacks FAILED: $(cat "$CURL_PAYLOAD")"
 
-echo "== U4a: --use-worktree happy path — dispatcher already claimed, script must not re-claim =="
-# The dispatcher tick claims via wt-new.sh (worktree + empty start commit +
-# push + draft PR) BEFORE calling claude-loop.sh; --use-worktree must skip
-# all of that and just cd into what's already there, then push the run's
-# commits onto the SAME branch so they land on the already-open PR.
-read -r R4A BARE4A <<<"$(mk_repo_with_origin loop-u4a)"
-WT4A=$(mk_worktree "$R4A" dispatch-u4a)
-WTCOUNT_BEFORE=$(git -C "$R4A" worktree list | wc -l)
-: >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"; : >"$GH_CALLS"; : >"$LEDGER_CALLS"
-DISCORD_WEBHOOK_URL="https://stub.invalid/wh" bash "$LOOP" "$R4A" "test prompt" --use-worktree "$WT4A" --run-id run-u4a >/dev/null 2>&1; RC=$?
-[ "$RC" = 0 ] && ok || bad "U4a loop exit $RC"
-WTCOUNT_AFTER=$(git -C "$R4A" worktree list | wc -l)
-[ "$WTCOUNT_AFTER" = "$WTCOUNT_BEFORE" ] && ok || bad "U4a worktree count changed ($WTCOUNT_BEFORE -> $WTCOUNT_AFTER); --use-worktree must not create a new one"
-[ ! -s "$GH_CALLS" ] && ok || bad "U4a made a gh call (draft PR create) under --use-worktree: $(cat "$GH_CALLS")"
-git -C "$BARE4A" rev-parse --verify dispatch-u4a >/dev/null 2>&1 && ok || bad "U4a final push did not land on the origin bare repo"
-grep -A1 -- '^--run-id$' "$LEDGER_CALLS" | grep -q "^run-u4a$" && ok || bad "U4a ledger append missing --run-id run-u4a: $(cat "$LEDGER_CALLS")"
-grep -A1 -- '^--event$' "$LEDGER_CALLS" | grep -q "^ended$" && ok || bad "U4a ledger append missing --event ended: $(cat "$LEDGER_CALLS")"
-grep -A1 -- '^--exit$' "$LEDGER_CALLS" | grep -q "^0$" && ok || bad "U4a ledger append missing --exit 0: $(cat "$LEDGER_CALLS")"
-grep -A1 -- '^--overlap$' "$LEDGER_CALLS" | grep -q "^false$" && ok || bad "U4a ledger append missing --overlap false: $(cat "$LEDGER_CALLS")"
-
-echo "== U4b: --use-worktree FAILURE path — claude exit 3 still notifies FAILED and records exit 3 =="
-read -r R4B BARE4B <<<"$(mk_repo_with_origin loop-u4b)"
-WT4B=$(mk_worktree "$R4B" dispatch-u4b)
-: >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$LEDGER_CALLS"
-CLAUDE_STUB_RC=3 DISCORD_WEBHOOK_URL="https://stub.invalid/wh" bash "$LOOP" "$R4B" "test prompt" --use-worktree "$WT4B" --run-id run-u4b >/dev/null 2>&1; RC=$?
-[ "$RC" = 3 ] && ok || bad "U4b loop exit $RC (want 3)"
-jq -r .content "$CURL_PAYLOAD" | grep -q "FAILED (exit 3)" && ok || bad "U4b final payload lacks FAILED (exit 3): $(cat "$CURL_PAYLOAD")"
-grep -A1 -- '^--run-id$' "$LEDGER_CALLS" | grep -q "^run-u4b$" && ok || bad "U4b ledger append missing --run-id run-u4b: $(cat "$LEDGER_CALLS")"
-grep -A1 -- '^--exit$' "$LEDGER_CALLS" | grep -q "^3$" && ok || bad "U4b ledger append missing --exit 3: $(cat "$LEDGER_CALLS")"
-
-echo "== U4c: R8 spend pre-flight negative — proxy unreachable blocks claude in BOTH modes =="
+echo "== U4c: R8 spend pre-flight negative — proxy unreachable blocks claude =="
 R4C=$(mk_repo loop-u4c)
 : >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
 CURL_FAIL_MATCH="/health" DISCORD_WEBHOOK_URL="https://stub.invalid/wh" bash "$LOOP" "$R4C" "test prompt" loop-u4c-branch --no-pr >/dev/null 2>&1; RC=$?
-[ "$RC" = 1 ] && ok || bad "U4c (legacy) loop exit $RC (want 1)"
-[ ! -s "$CLAUDE_CALLS" ] && ok || bad "U4c (legacy) claude was invoked despite unreachable proxy: $(cat "$CLAUDE_CALLS")"
-grep -q "spend pre-flight" "$CURL_CALLS" && ok || bad "U4c (legacy) no spend-pre-flight notification observed: $(cat "$CURL_CALLS")"
-
-read -r R4C2 BARE4C2 <<<"$(mk_repo_with_origin loop-u4c2)"
-WT4C2=$(mk_worktree "$R4C2" dispatch-u4c)
-: >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$CLAUDE_CALLS"
-CURL_FAIL_MATCH="/health" DISCORD_WEBHOOK_URL="https://stub.invalid/wh" bash "$LOOP" "$R4C2" "test prompt" --use-worktree "$WT4C2" --run-id run-u4c >/dev/null 2>&1; RC=$?
-[ "$RC" = 1 ] && ok || bad "U4c (--use-worktree) loop exit $RC (want 1)"
-[ ! -s "$CLAUDE_CALLS" ] && ok || bad "U4c (--use-worktree) claude was invoked despite unreachable proxy: $(cat "$CLAUDE_CALLS")"
-grep -q "spend pre-flight" "$CURL_CALLS" && ok || bad "U4c (--use-worktree) no spend-pre-flight notification observed: $(cat "$CURL_CALLS")"
+[ "$RC" = 1 ] && ok || bad "U4c loop exit $RC (want 1)"
+[ ! -s "$CLAUDE_CALLS" ] && ok || bad "U4c claude was invoked despite unreachable proxy: $(cat "$CLAUDE_CALLS")"
+grep -q "spend pre-flight" "$CURL_CALLS" && ok || bad "U4c no spend-pre-flight notification observed: $(cat "$CURL_CALLS")"
 [ "$(grep -c 'stub.invalid' "$CURL_CALLS")" -eq 1 ] && ok || bad 'A1728-preflight-exit-duplicate must send exactly one failure alert'
 jq -r .content "$CURL_PAYLOAD" | grep -q 'Service impact unknown' && ok || bad 'A1728 preflight must not claim a service outage'
 jq -r .content "$CURL_PAYLOAD" | grep -q 'Next:' && ok || bad 'A1728 failure must name next human action'
@@ -346,85 +286,31 @@ ANTHROPIC_API_KEY="sk-ant-fake-should-never-reach-claude" CLAUDE_ENV_CHECK_FILE=
 [ "$RC" = 0 ] && ok || bad "U4d loop exit $RC"
 [ "$(cat "$TMP/env-check-u4d" 2>/dev/null)" = "UNSET" ] && ok || bad "U4d ANTHROPIC_API_KEY reached claude's env: $(cat "$TMP/env-check-u4d" 2>/dev/null)"
 
-echo "== U4e: dispatcher-cost reports null cost/tokens when the router DB is missing (real script, scratch HOME) =="
-read -r R4E BARE4E <<<"$(mk_repo_with_origin loop-u4e)"
-WT4E=$(mk_worktree "$R4E" dispatch-u4e)
-: >"$LEDGER_CALLS"
-OUTPUT=$(DISCORD_WEBHOOK_URL="https://stub.invalid/wh" bash "$LOOP" "$R4E" "test prompt" --use-worktree "$WT4E" --run-id run-u4e 2>&1); RC=$?
-[ "$RC" = 0 ] && ok || bad "U4e loop exit $RC"
-LOG4E=$(printf '%s\n' "$OUTPUT" | sed -n 's/^==> log:[[:space:]]*//p')
-[ -n "$LOG4E" ] && [ -f "$LOG4E" ] && ok || bad "U4e could not locate the run log from stdout"
-grep -q "WARN" "$LOG4E" 2>/dev/null && ok || bad "U4e missing router DB should WARN into the log: $(cat "$LOG4E" 2>/dev/null)"
-grep -A1 -- '^--cost$' "$LEDGER_CALLS" | grep -q "^<EMPTY>$" && ok || bad "U4e ledger --cost should be null/empty on a missing DB: $(cat "$LEDGER_CALLS")"
-
-echo "== U4e2: dispatcher-cost success path: the real script's window_cost_usd reaches the ledger's --cost and --tokens (writer and reader agree on the key) =="
-HOV_ROUTER_DB="$HOME/.config/hov-router/hov-router.db"
-mkdir -p "$HOME/.config/hov-router"
-python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE requests (timestamp INTEGER, cost_usd REAL, total_tokens INTEGER)"); c.execute("INSERT INTO requests VALUES (1, 100.0, 999999)"); c.commit()' "$HOV_ROUTER_DB"
-read -r R4E2 _ <<<"$(mk_repo_with_origin loop-u4e2)"
-WT4E2=$(mk_worktree "$R4E2" dispatch-u4e2)
-: >"$LEDGER_CALLS"
-CLAUDE_STUB_HOV_ROUTER_DB="$HOV_ROUTER_DB" DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R4E2" "test prompt" --use-worktree "$WT4E2" --run-id run-u4e2 >/dev/null 2>&1; RC=$?
-OUT4E2=$(python3 "$HERE/scripts/dispatcher-cost.py" 0 9999999999999 2>/dev/null)
-rm -f "$HOV_ROUTER_DB"   # the later cases keep U4e's no-gateway-DB state
-[ "$RC" = 0 ] && ok || bad "U4e2 loop exit $RC"
-grep -A1 -- '^--cost$' "$LEDGER_CALLS" | grep -qx '1.25' && ok || bad "U4e2 ledger --cost should be the in-window row's 1.25, not the timestamp-1 row outside the window: $(cat "$LEDGER_CALLS")"
-grep -A1 -- '^--tokens$' "$LEDGER_CALLS" | grep -qx '4200' && ok || bad "U4e2 ledger --tokens should be the in-window row's 4200: $(cat "$LEDGER_CALLS")"
-[ "$(printf '%s' "$OUT4E2" | jq -r '.window_cost_usd')" = "101.25" ] && printf '%s' "$OUT4E2" | jq -e 'has("cost_usd") | not' >/dev/null \
-  && ok || bad "U4e2 the cost script must print the window's cost under window_cost_usd only; the pre-rename cost_usd alias was retired on 2026-10-19 (dotfiles#1429): $OUT4E2"
-
-echo "== U4e3: claude-loop still reads a cost helper that prints only the pre-rename cost_usd key (a rollback) =="
-cat >"$TMP/bin/cost-old-key.py" <<'STUB'
-print('{"cost_usd": 2.5, "tokens": 7}')
-STUB
-read -r R4E3 _ <<<"$(mk_repo_with_origin loop-u4e3)"
-WT4E3=$(mk_worktree "$R4E3" dispatch-u4e3)
-: >"$LEDGER_CALLS"
-DISPATCHER_COST_BIN="$TMP/bin/cost-old-key.py" DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R4E3" "test prompt" --use-worktree "$WT4E3" --run-id run-u4e3 >/dev/null 2>&1; RC=$?
-[ "$RC" = 0 ] && ok || bad "U4e3 loop exit $RC"
-grep -A1 -- '^--cost$' "$LEDGER_CALLS" | grep -qx '2.5' && ok || bad "U4e3 ledger --cost should read the pre-rename key's 2.5: $(cat "$LEDGER_CALLS")"
-
-echo "== U4f: overlap detection — a live session flips --overlap to true (over-flagging is the safe direction) =="
-read -r R4F BARE4F <<<"$(mk_repo_with_origin loop-u4f)"
-WT4F=$(mk_worktree "$R4F" dispatch-u4f)
-cat >"$TMP/bin/live-sessions-stub.js" <<'STUB'
-console.log(JSON.stringify([{ pid: 999999, sessionId: "fake-live-session" }]));
-STUB
-: >"$LEDGER_CALLS"
-LIVE_SESSIONS_BIN="$TMP/bin/live-sessions-stub.js" DISCORD_WEBHOOK_URL="https://stub.invalid/wh" \
-  bash "$LOOP" "$R4F" "test prompt" --use-worktree "$WT4F" --run-id run-u4f >/dev/null 2>&1; RC=$?
-[ "$RC" = 0 ] && ok || bad "U4f loop exit $RC"
-grep -A1 -- '^--overlap$' "$LEDGER_CALLS" | grep -q "^true$" && ok || bad "U4f ledger --overlap should be true: $(cat "$LEDGER_CALLS")"
-
-echo "== U4g: --use-worktree push FAILURE — commits never reach the PR, run notifies WARN but still exits CLAUDE_RC and closes the ledger =="
-# "no silent fallback": a swallowed push failure would let a kept run reconcile
-# as waste. Break the origin URL so the post-run push fails; claude itself
-# succeeds (exit 0), so the run must (a) still exit 0 — publish success is
-# orthogonal to the agent's exit code — (b) emit "finished OK" WITH a push-failed
-# WARN, and (c) still write the `ended` ledger row despite the push failure.
+echo "== U4g: push FAILURE after the run — commits never reach the PR, run notifies WARN but still exits CLAUDE_RC =="
+# "no silent fallback". The stub breaks the origin URL during the run, so the
+# start-of-run push lands and only the post-run push fails; claude itself
+# succeeds (exit 0), so the run must still exit 0 — publish success is
+# orthogonal to the agent's exit code — and say "finished OK" WITH a
+# push-failed WARN.
 read -r R4G BARE4G <<<"$(mk_repo_with_origin loop-u4g)"
-WT4G=$(mk_worktree "$R4G" dispatch-u4g)
-git_q "$R4G" remote set-url origin "$TMP/loop-u4g-missing.git"   # push target now nonexistent -> push fails fast
-: >"$CURL_CALLS"; : >"$CURL_PAYLOAD"; : >"$LEDGER_CALLS"
-OUTPUT=$(DISCORD_WEBHOOK_URL="https://stub.invalid/wh" bash "$LOOP" "$R4G" "test prompt" --use-worktree "$WT4G" --run-id run-u4g 2>&1); RC=$?
+: >"$CURL_CALLS"; : >"$CURL_PAYLOAD"
+OUTPUT=$(GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t \
+  CLAUDE_STUB_BREAK_ORIGIN="$TMP/loop-u4g-missing.git" \
+  DISCORD_WEBHOOK_URL="https://stub.invalid/wh" bash "$LOOP" "$R4G" "test prompt" loop-u4g-branch 2>&1); RC=$?
 [ "$RC" = 0 ] && ok || bad "U4g loop exit $RC (want 0 — push failure must not override CLAUDE_RC)"
+git -C "$BARE4G" rev-parse --verify loop-u4g-branch >/dev/null 2>&1 && ok || bad "U4g the start-of-run push did not land"
 CONTENT=$(jq -r .content "$CURL_PAYLOAD")
 grep -q "finished OK" <<<"$CONTENT" && ok || bad "U4g payload lacks finished-OK: $CONTENT"
 grep -q "push failed" <<<"$CONTENT" && ok || bad "U4g payload lacks push-failed WARN: $CONTENT"
-grep -A1 -- '^--event$' "$LEDGER_CALLS" | grep -q "^ended$" && ok || bad "U4g ledger append missing --event ended after push failure: $(cat "$LEDGER_CALLS")"
-grep -A1 -- '^--exit$' "$LEDGER_CALLS" | grep -q "^0$" && ok || bad "U4g ledger append missing --exit 0: $(cat "$LEDGER_CALLS")"
 LOG4G=$(printf '%s\n' "$OUTPUT" | sed -n 's/^==> log:[[:space:]]*//p')
 { [ -n "$LOG4G" ] && grep -q "WARN: git push" "$LOG4G" 2>/dev/null; } && ok || bad "U4g push failure should WARN into the run log (diagnosable, not /dev/null): log=$LOG4G"
 
 # ---- L: claude-loop.sh's own tracking-PR body ------------------------------
-# The block under test is skipped by every case above: --no-pr short-circuits it
-# and --use-worktree bypasses it entirely (the dispatcher's wt-new.sh already
-# opened the unit). These two cases are the only ones that execute it, so
-# without them claude-loop.sh's copy of the closing-keyword logic is untested.
+# Among the cases above only U4g runs the block under test, and it checks the
+# push alone. These two cases check the body, so without them claude-loop.sh's
+# copy of the closing-keyword logic is untested.
 
-echo "== L1: legacy-mode PR body defaults to CLOSING, with an ACTIONABLE advisory =="
+echo "== L1: PR body defaults to CLOSING, with an ACTIONABLE advisory =="
 read -r RL1 _ < <(mk_repo_with_origin loop-l1)
 : >"$GH_CALLS"
 export GH_STUB_PR_URL="https://github.com/fake/fake/pull/141"

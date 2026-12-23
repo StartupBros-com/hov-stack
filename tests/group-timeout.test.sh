@@ -33,7 +33,7 @@ t0=$(now_ms); group_timeout 0.3 sleep 5; rc=$?; t1=$(now_ms)
 check 'an elapsed deadline returns 124' 124 "$rc"
 within 'an elapsed deadline returns promptly' 3000 $((t1 - t0))
 
-# A TERM handler's exit status does not replace 124; red-first relies on that.
+# A TERM handler's exit status does not replace 124.
 group_timeout 0.3 bash -c 'trap "exit 1" TERM; sleep 5 & wait'
 check 'a TERM handler status does not replace 124' 124 $?
 
