@@ -348,9 +348,11 @@ class HookCommandsWithoutPython(unittest.TestCase):
         self.tmp = Path(tmp.name)
         hooks = json.loads((self.ROOT / "hooks" / "hooks.json").read_text())["hooks"]
         self.commands = {ev: hooks[ev][0]["hooks"][0]["command"] for ev in self.EVENTS}
+        self.commands["checks"] = hooks["PostToolUseFailure"][0]["hooks"][0]["command"]
 
     def run_hook(self, event: str, path: Path, stdin: str = "") -> subprocess.CompletedProcess:
-        env = {"PATH": str(path), "CLAUDE_PLUGIN_ROOT": str(self.ROOT), "HOV_BIN_LINK": ""}  # SessionStart runs follow_install
+        env = {"PATH": str(path), "CLAUDE_PLUGIN_ROOT": str(self.ROOT), "HOV_BIN_LINK": "",  # SessionStart runs follow_install
+               "HOV_OBSERVE_OTLP_ENDPOINT": "http://127.0.0.1:9/v1/traces"}
         return subprocess.run(["/bin/sh", "-c", self.commands[event]], input=stdin, capture_output=True, text=True,
                               env=env, timeout=10)
 
@@ -364,7 +366,7 @@ class HookCommandsWithoutPython(unittest.TestCase):
         self.assertTrue(lines[0].startswith("hov needs Python 3.9 or newer"), res.stderr)
         self.assertIn("python3", lines[0])
         self.assertIn("PATH", lines[0])
-        for event in ("UserPromptSubmit", "PostToolUse"):
+        for event in ("UserPromptSubmit", "PostToolUse", "checks"):
             with self.subTest(event=event):
                 res = self.run_hook(event, empty)
                 self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))

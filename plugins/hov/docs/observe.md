@@ -1,6 +1,6 @@
 # Record whether work succeeded
 
-`hov observe` is opt-in. It records a command's exit status, not its arguments, input or output. A separate command can check the result. No account, hosted viewer, mail link or running service is required for those two steps. Results stay in a local store unless you [name a trace endpoint](#send-results-to-your-trace-viewer).
+`hov observe` is opt-in. It records a command's exit status, not its arguments, input or output. A separate command can check the result. No account, hosted viewer, mail link or running service is required for those two steps. Results stay in a local store unless you [name a trace endpoint](#send-results-to-your-trace-viewer). With an endpoint, [ordinary test runs](#results-of-ordinary-test-runs) are sent as well.
 
 ```sh
 hov observe run -- python3 -m unittest discover
@@ -48,6 +48,25 @@ Each `run` and `verify` then also posts one OTLP/HTTP JSON span, `hov.run` or `h
 - Sending waits at most two seconds and never changes the exit status. A result that did not arrive prints `observe: result not sent to HOV_OBSERVE_OTLP_ENDPOINT:` and the reason. It is not retried; the local store still has it.
 - A collector that filters spans must let these names through. `hov observe listen` refuses them, because a verdict that arrives over the network proves nothing about the check.
 - Anything that can post to the endpoint can post a false verdict. Use these spans to find failed work, not as a gate.
+
+## Results of ordinary test runs
+
+With `HOV_OBSERVE_OTLP_ENDPOINT` set, the hov plugin also reads the tests and linters that an agent runs in Claude Code's Bash tool, with nothing to wrap or remember. A hook runs after each Bash call, in the background, and sends one `hov.check` span for each known check in the command.
+
+A command's own status often hides a failed check: `pytest | tail -5` succeeds when the tests fail. So the hook takes the result from the check's own exit status where the command shows it, and otherwise from the line the runner prints at the end. `tsc`, `eslint`, `shellcheck`, `actionlint` and `go vet` print nothing when they pass, so silence counts as a pass if the check surely ran and nothing cut or hid its output.
+
+| Attribute | Value |
+| --- | --- |
+| `hov.check` | Which check, from a fixed list: `pytest`, `unittest`, `node-test`, `bun-test`, `vitest`, `jest`, `playwright`, `go-test`, `cargo-test`, `ruff`, `ruff-format`, `mypy`, `pyright`, `ty`, `tsc`, `eslint`, `biome`, `prettier`, `shellcheck`, `actionlint`, `clippy`, `cargo-check`, `go-vet`; `test`, `lint`, `typecheck` or `check` for a project's own script; `test-file` for a test file run directly |
+| `hov.result` | `passed`, `failed` (OTel status ERROR), or `unclear` when neither the status nor the output shows it |
+| `tool_use_id`, `session.id`, `agent_id` | The call that ran it. Claude Code's own tool spans carry the same `tool_use_id`: join on that, because the parent span is the turn, not the call |
+
+Nothing is copied out of the command or its output. Without `TRACEPARENT`, which Claude Code sets when it propagates trace context, nothing is sent. `hov observe listen` does not accept these spans.
+
+- It is an observation, not a proof. On 321 past commands from sessions that no rule was written from, labelled without seeing its answers, 127 of its 132 `failed` results were right, 1 of its 210 `passed` results was really a failure, and it caught 127 of 137 failures. Those commands came from one person's machines, so yours may read differently. Never gate anything on it: use `hov observe verify` for a result you have to trust.
+- A failed check is not always a mistake. Agents also run tests they expect to fail.
+- It does not see checks that run over ssh, inside a script that doesn't look like a test, or in a command Claude Code moved to the background. A command that was cut short sends nothing, and a session that exits at once can drop its last result.
+- Several runs of one check in one command make one result: `failed` if any failed.
 
 ## Add model calls and gateway attempts
 
