@@ -12,9 +12,9 @@ Got AI credit that expires unused? token-eater puts it to work on maintenance yo
 2. **It freezes the check before any work starts.** Your session writes each job's check as scripts, and `eat.py check` runs them on the unchanged code: the repo's own tests, type checks and lint must pass there. For a refactor, a script prints the behaviour to keep, and a deliberate one-line break must change what it prints. For a bug fix, a script must fail because of the bug. Once frozen, the check cannot change.
 3. **A cheap worker session does the job** in its own throwaway copy of the repo, at the commit the check ran on.
 4. **The frozen check judges the result.** `eat.py judge` re-runs it on the worker's copy and fails any change outside the job's files and their tests. Your session then reads the change itself. The worker's own report never counts as evidence.
-5. **What passes lands as a pull request.** `eat.py land` applies the change to your main branch as it is now and runs the check again there, so a change that main has since overtaken is never pushed. The description lists every check and its result. After that your repo's usual rules apply. Where they let a session merge its own green pull request, it merges once CI passes. Otherwise you merge it.
+5. **What passes lands as a pull request.** `eat.py land` applies the change to your main branch as it is now and runs the check again there, so a change that main has since overtaken is never pushed. The description lists every check and its result. If your instructions or the repo's say a session merges its own pull requests, it merges once CI passes. If they don't, the pull request stays open for you to merge.
 
-`/token-eater preview` stops after step 2 and shows what it would do. `/token-eater resume <run>` carries a stopped run on from where it was. `/token-eater owner/repo` limits the run to the repos you name.
+`/token-eater preview` stops after step 2 and shows what it would do. By then the scouts have already spent credit. `/token-eater resume <run>` carries a stopped run on from where it was. `/token-eater owner/repo` limits the run to the repos you name.
 
 ## What it needs
 
