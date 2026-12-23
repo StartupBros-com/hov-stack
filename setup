@@ -5,7 +5,9 @@
 #   ./setup            run every step below
 #   ./setup --no-dcg   the same, without downloading or installing dcg
 #   ./setup --check    change nothing: print each step's state, exit 1 if any is not in place
-#                      (add --no-dcg to leave dcg out of the check)
+#                      (add --no-dcg to leave dcg out of the check). A git guard that is not
+#                      running, or a default plugin turned off, is not in place, also when
+#                      that was your choice.
 #   ./setup --enable-units  install user units, remove the overlay units its units file no
 #                      longer lists (systemd/README.md, "Deleting a row"), and reconcile this
 #                      host role's timers
@@ -541,6 +543,82 @@ dcg_hook_fix() {  # dcg_hook_fix <dcg_hooked status>
   fi
 }
 
+# The git guard runs only when a hook or a plugin starts it. guard_hooked <settings file>:
+# 0 when a PreToolUse hook for Bash there runs it, 1 when none does, 2 when the file cannot be
+# read or parsed, 3 when disableAllHooks stops every hook, 4 when the entry is there and
+# HOOK_DISABLED or HOOK_PROFILE in the file's env turns the guard off. A command counts only
+# as one program, node or node-hook, running a script under this config dir's or checkout's
+# hooks/. It is read, never run.
+guard_hooked() {
+  node -e '
+    const fs = require("fs"), path = require("path");
+    const [file, cfg, stack, home] = process.argv.slice(1);
+    let s;
+    try { s = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { process.exit(e.code === "ENOENT" ? 1 : 2); }
+    if (!s || typeof s !== "object" || Array.isArray(s)) process.exit(2);
+    if (s.disableAllHooks === true) process.exit(3);
+    const env = s.env || {};
+    const list = (v) => String(v || "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+    const known = (v) => ["minimal", "standard", "strict"].includes(v);
+    const profile = String(env.HOOK_PROFILE || "").trim().toLowerCase();
+    const switchedOn = (id, profiles) => {
+      const allowed = list(profiles).filter(known);
+      return !list(env.HOOK_DISABLED).includes(id.trim().toLowerCase())
+        && (allowed.length ? allowed : ["standard", "strict"]).includes(known(profile) ? profile : "standard");
+    };
+    const expand = (w) => w.replace(/\$\{HOME\}|\$HOME(?!\w)/g, () => home);
+    const split = (command) => {
+      const text = command.trim();
+      if (/[\r\n]/.test(text)) return null;
+      const re = /(\s+)|"([^"\\`]*)"|\x27([^\x27]*)\x27|([^\s"\x27\\`;&|<>()]+)/y;
+      const words = [];
+      let word = null;
+      while (re.lastIndex < text.length) {
+        const m = re.exec(text);
+        if (!m) return null;
+        if (m[1]) { words.push(word); word = null; continue; }
+        let part = m[3];
+        if (m[2] !== undefined) part = expand(m[2]);
+        if (m[4] !== undefined) part = expand(word === null ? m[4].replace(/^~(?=\/)/, () => home) : m[4]);
+        word = (word || "") + part;
+      }
+      if (word !== null) words.push(word);
+      return words;
+    };
+    const real = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
+    const ours = (p, rel) => path.isAbsolute(p) && real(p) !== null
+      && (path.resolve(p) === path.join(cfg, "hooks", rel) || real(p) === real(path.join(stack, "hooks", rel)));
+    const guard = (words) => {  // "on", "off" (switched off in env), or null (not the guard)
+      if (!words || words.length < 2) return null;
+      const [launcher, script, ...args] = words;
+      if (path.basename(launcher) !== "node" && !ours(launcher, "bin/node-hook")) return null;
+      const gated = (id, profiles) => (switchedOn(id, profiles) ? "on" : "off");
+      if (ours(script, "bin/hov-hooks.js") && args.length === 1) {
+        if (args[0] === "bash-all" || args[0] === "git-guard") return gated("pre:git-guard", "standard,strict");
+        return args[0] === "git-guard-raw" ? "on" : null;
+      }
+      if (ours(script, "run-with-flags.js") && args[1] === "PreToolUse/git-guard.js") return gated(args[0], args[2]);
+      return ours(script, "PreToolUse/git-guard.js") && !args.length ? "on" : null;
+    };
+    const forBash = (m) => {
+      if (m === undefined || m === "" || m === "*") return true;
+      if (typeof m !== "string") return false;
+      if (/^[\w\s,|-]+$/.test(m)) return m.split(/[|,]/).some((x) => x.trim() === "Bash");
+      try { return new RegExp(m).test("Bash"); } catch { return false; }
+    };
+    const groups = (s.hooks && s.hooks.PreToolUse) || [];
+    const found = [];
+    for (const g of Array.isArray(groups) ? groups : []) {
+      if (!g || !forBash(g.matcher) || !Array.isArray(g.hooks)) continue;
+      for (const h of g.hooks) {
+        if (!h || h.type !== "command" || typeof h.command !== "string" || h.async || h.if) continue;
+        found.push(guard(Array.isArray(h.args) ? [h.command, ...h.args].map((w) => expand(String(w))) : split(h.command)));
+      }
+    }
+    process.exit(found.includes("on") ? 0 : found.includes("off") ? 4 : 1);
+  ' "$1" "$CFG" "$HOV_STACK" "$HOME"
+}
+
 # What Claude Code itself writes into settings.json when setup's plugin step adds the hov
 # marketplace and installs the default plugins. It also rewrites the file in its own key
 # order. OBSERVED 2026-11-03 on a clean Mac (#371): that was the only difference between the
@@ -656,7 +734,7 @@ claude_usable() { [ "$claude_state" = ok ] || [ "$claude_state" = unknown ]; }
 
 # The claude plugin commands' JSON, read with node (setup already requires it).
 # marketplace_listed returns 3 when hov is not added; installed_plugins prints
-# "<plugin> <version>" for each user-scope plugin from hov (a project-scope install
+# "<plugin> <version>", then "disabled" when turned off, for each user-scope plugin from hov (a project-scope install
 # elsewhere does not count). Any other non-zero return: unreadable.
 JS_MARKETPLACE='
 const rows = JSON.parse(require("fs").readFileSync(0, "utf8"));
@@ -665,7 +743,8 @@ JS_PLUGINS='
 const rows = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const suffix = "@" + process.argv[1];
 for (const r of rows)
-  if (r.scope === "user" && r.id.endsWith(suffix)) console.log(r.id.slice(0, -suffix.length), r.version || "unknown");'
+  if (r.scope === "user" && r.id.endsWith(suffix))
+    console.log(r.id.slice(0, -suffix.length), r.version || "unknown", r.enabled === false ? "disabled" : "");'
 marketplace_listed() {
   local json
   json=$(claude plugin marketplace list --json) || return 1
@@ -677,6 +756,63 @@ installed_plugins() {
   printf '%s' "$json" | node -e "$JS_PLUGINS" "$MARKETPLACE" || return $?
 }
 version_of() { printf '%s\n' "$2" | awk -v p="$1" '$1 == p { print $2; exit }'; }  # <plugin> <list>
+disabled_of() { printf '%s\n' "$2" | awk -v p="$1" '$1 == p && $3 == "disabled" { f = 1 } END { exit !f }'; }
+
+# Whether the git guard runs, for the settings row and the closing text. guard_by is settings
+# or plugin when it does; else empty, with guard_state and guard_why for the row.
+guard_facts() {
+  local rc=0 have p_rc=0 why plugin="the git-guard@$MARKETPLACE plugin cannot be checked without Claude Code $CLAUDE_FLOOR or later" enable="claude plugin install git-guard@$MARKETPLACE (the same guard, no clone needed)"
+  local copy="copy the PreToolUse entry that runs hov-hooks.js bash-all from $CFG/settings.hov-stack.json, which ./setup writes, into settings.json"
+  guard_by=
+  guard_state=missing
+  guard_hooked "$CFG/settings.json" || rc=$?
+  case $rc in
+    0) guard_by=settings; return 0 ;;
+    2) guard_state=unknown guard_why="could not read $CFG/settings.json as JSON, so whether hov-stack's git guard runs is unknown"; return 0 ;;
+    3) guard_state=disabled guard_why="hov-stack's git guard is not running: disableAllHooks in $CFG/settings.json stops every hook, plugins' too; take it out to turn the guard on"; return 0 ;;
+  esac
+  why="no PreToolUse hook in $CFG/settings.json runs it for Bash"
+  [ "$rc" != 4 ] || why="HOOK_DISABLED or HOOK_PROFILE in $CFG/settings.json's env turns its hook off"
+  if claude_usable; then
+    have=$(installed_plugins 2>/dev/null) || p_rc=$?
+    if [ "$p_rc" != 0 ]; then
+      guard_state=unknown guard_why="could not tell whether hov-stack's git guard is running: $why, and 'claude plugin list --json' could not be read"
+      return 0
+    fi
+    if disabled_of git-guard "$have"; then
+      guard_state=disabled
+      guard_why="hov-stack's git guard is not running: $why, and the git-guard@$MARKETPLACE plugin is turned off. To turn it on, run: claude plugin enable git-guard@$MARKETPLACE"
+      return 0
+    fi
+    if [ -n "$(version_of git-guard "$have")" ]; then guard_by=plugin; return 0; fi
+    plugin="the git-guard@$MARKETPLACE plugin is not installed"
+  fi
+  # Set up once with the guard, by setup's own record, and without it now: the owner's doing.
+  if [ "$rc" = 1 ] && settings_mergeable && guard_hooked "$SEED_BASE"; then
+    guard_state=removed
+    guard_why="hov-stack's git guard is off: its entry in $CFG/settings.json was taken out or changed, and ./setup keeps your choice. To turn it on again, run: $enable, or $copy"
+  else
+    guard_why="hov-stack's git guard is not running: $why, and $plugin. Your settings.json stays yours: run $enable, or $copy"
+  fi
+}
+# The default plugins the user turned off, and how to turn each on; setup never does.
+disabled_defaults() {  # disabled_defaults <installed_plugins list>
+  local p names="" cmds=""
+  for p in "${defaults[@]}"; do
+    disabled_of "$p" "$1" || continue
+    names="$names $p"
+    cmds="$cmds${cmds:+; }claude plugin enable $p@$MARKETPLACE"
+  done
+  [ -z "$names" ] || echo "turned off:$names (your choice; to turn on again: $cmds)"
+}
+# Every settings row that could read ok goes through here: ok needs the guard running too.
+settings_row() {  # settings_row <state> <detail>
+  guard_facts
+  if [ -n "$guard_by" ]; then row settings "$1" "$2"
+  elif [ "$1" = ok ]; then row settings "$guard_state" "$2; $guard_why"
+  else row settings "$1" "$2; $guard_why"
+  fi
+}
 
 # --update, after the steps below. What to refresh and update, from the same two commands
 # the steps read (`claude plugin marketplace list --json`, `claude plugin list --json`) and
@@ -2245,14 +2381,14 @@ if [ "$check" = 1 ]; then
       echo "  settings.json: ./setup would merge $merge_n change(s) from this checkout's template into $(_lf_display "$CFG/settings.json"):"
       merge_show
       row settings behind "$CFG/settings.json is $merge_n change(s) behind this checkout's template: run ./setup, which merges them in and keeps a copy of the old file"
-    elif [ "$hooked" != 0 ]; then row settings missing "$(dcg_hook_fix "$hooked")"
+    elif [ "$hooked" != 0 ]; then settings_row missing "$(dcg_hook_fix "$hooked")"
     elif [ "$merge_conflicts" -gt 0 ]; then
-      row settings ok "$CFG/settings.json, up to date with the template apart from $merge_conflicts setting(s) you changed, which ./setup keeps"
-    else row settings ok "$CFG/settings.json, up to date with the template"
+      settings_row ok "$CFG/settings.json, up to date with the template apart from $merge_conflicts setting(s) you changed, which ./setup keeps"
+    else settings_row ok "$CFG/settings.json, up to date with the template"
     fi
     merge_done
-  elif [ "$hooked" != 0 ]; then row settings missing "$(dcg_hook_fix "$hooked")"
-  else row settings ok "$CFG/settings.json"
+  elif [ "$hooked" != 0 ]; then settings_row missing "$(dcg_hook_fix "$hooked")"
+  else settings_row ok "$CFG/settings.json"
   fi
   overlay_row check
   skill_plugins_row check
@@ -2273,7 +2409,9 @@ if [ "$check" = 1 ]; then
       for p in "${defaults[@]}"; do
         [ -n "$(version_of "$p" "$have")" ] || absent="$absent $p"
       done
-      if [ -n "$absent" ]; then row plugins missing "not installed:$absent; run ./setup"
+      off=$(disabled_defaults "$have")
+      if [ -n "$absent" ]; then row plugins missing "not installed:$absent; run ./setup${off:+. $off}"
+      elif [ -n "$off" ]; then row plugins disabled "$off"
       else row plugins ok "${defaults[*]}"; fi
     fi
   else
@@ -2346,9 +2484,9 @@ owner_settings_run() {
     if [ "$sync_merge_failed" = 0 ]; then
       merge_state=synced
       if [ "$owner_rc" = 3 ]; then
-        row settings warning "$sync_merge_text; $role_text${sync_merge_warn:+; $sync_merge_warn}"
+        settings_row warning "$sync_merge_text; $role_text${sync_merge_warn:+; $sync_merge_warn}"
       else
-        row settings ok "$sync_merge_text${sync_merge_warn:+; $sync_merge_warn}"
+        settings_row ok "$sync_merge_text${sync_merge_warn:+; $sync_merge_warn}"
       fi
     else
       merge_state=failed
@@ -2395,16 +2533,20 @@ elif settings_mergeable; then
       fi
       hooked=0
       if [ -n "$dcg_path" ] && [ "$no_dcg" = 0 ]; then dcg_hooked "$CFG/settings.json" || hooked=$?; fi
-      if [ "$hooked" != 0 ]; then
+      guard_facts
+      # The rows below name this file as where to copy a missing hook from.
+      if [ "$hooked" != 0 ] || [ -z "$guard_by" ]; then
         seed_target=$CFG/settings.hov-stack.json
-        if cp "$merge_tmp/seed.json" "$seed_target"; then echo "  the hov-stack seed, with dcg's hook, is at $seed_target"; fi
-        row settings missing "$(dcg_hook_fix "$hooked")"
+        if cp "$merge_tmp/seed.json" "$seed_target"; then echo "  the hov-stack seed is at $seed_target"; fi
+      fi
+      if [ "$hooked" != 0 ]; then
+        settings_row missing "$(dcg_hook_fix "$hooked")"
       elif [ "$merge_n" -gt 0 ]; then
-        row settings ok "merged $merge_n change(s) from the template into $CFG/settings.json; the file from before is at $merge_backup"
+        settings_row ok "merged $merge_n change(s) from the template into $CFG/settings.json; the file from before is at $merge_backup"
       elif [ "$merge_conflicts" -gt 0 ]; then
-        row settings ok "$CFG/settings.json, up to date with the template apart from $merge_conflicts setting(s) you changed, which ./setup keeps"
+        settings_row ok "$CFG/settings.json, up to date with the template apart from $merge_conflicts setting(s) you changed, which ./setup keeps"
       else
-        row settings ok "$CFG/settings.json, up to date with the template"
+        settings_row ok "$CFG/settings.json, up to date with the template"
       fi
       ;;
     2)
@@ -2472,8 +2614,8 @@ else
       owner_settings_run
     else
       if [ -n "$dcg_path" ] && [ "$no_dcg" = 0 ]; then dcg_hooked "$CFG/settings.json" || hooked=$?; fi
-      if [ "$hooked" != 0 ]; then row settings missing "$(dcg_hook_fix "$hooked")"
-      else row settings ok "seed written to $seed_target"
+      if [ "$hooked" != 0 ]; then settings_row missing "$(dcg_hook_fix "$hooked")"
+      else settings_row ok "seed written to $seed_target"
       fi
     fi
   else
@@ -2552,10 +2694,14 @@ else
       done
       if [ -n "$added" ]; then have=$(installed_plugins) || p_rc=$?; fi
     fi
+    off=
+    [ "$p_rc" -ne 0 ] || off=$(disabled_defaults "$have")
     if [ "$p_rc" -ne 0 ]; then
       row plugins skipped "could not read 'claude plugin list --json': re-run ./setup"
     elif [ -n "$not_added" ]; then
-      row plugins skipped "not installed:$not_added (offline?): run 'claude plugin install <name>@$MARKETPLACE' for each when online, then re-run ./setup"
+      row plugins skipped "not installed:$not_added (offline?): run 'claude plugin install <name>@$MARKETPLACE' for each when online, then re-run ./setup${off:+. $off}"
+    elif [ -n "$off" ]; then
+      row plugins disabled "${added:+installed:$added. }$off"
     elif [ -n "$added" ]; then
       row plugins ok "installed:$added"
     else
@@ -2668,7 +2814,16 @@ echo
 echo "What you have now:"
 have_any=0
 if [ "$st_links" = ok ]; then
-  echo "  - The rules and safety checks every new Claude Code session loads, linked from this folder."
+  guard_facts
+  if [ "$guard_by" = settings ]; then
+    echo "  - The rules and safety checks every new Claude Code session loads, linked from this folder."
+  else
+    echo "  - The rules every new Claude Code session loads, linked from this folder."
+    if [ "$guard_by" = plugin ]; then echo "  - The git guard, from the git-guard@$MARKETPLACE plugin."
+    elif [ "$guard_state" = unknown ]; then echo "    Whether the git guard runs could not be checked; ./setup --check says why."
+    else echo "    The git guard is not running; ./setup --check says how to turn it on."
+    fi
+  fi
   have_any=1
 fi
 if [ "$st_commands" = ok ]; then
@@ -2676,7 +2831,7 @@ if [ "$st_commands" = ok ]; then
   echo "    stripe-api and the rest), run by name. Each needs that service's own key first."
   have_any=1
 fi
-if [ "$st_dcg" = ok ]; then
+if [ "$st_dcg" = ok ] && dcg_hooked "$CFG/settings.json"; then
   echo "  - dcg, which stops a command that would wipe files or git history before it runs."
   have_any=1
 fi

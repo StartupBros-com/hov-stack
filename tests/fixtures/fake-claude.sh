@@ -53,10 +53,14 @@ case "$*" in
       fs.writeFileSync(kp, JSON.stringify(k, null, 2) + "\n");
     ' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" "$4" ;;
   'plugin list --json')
+    # $F/list-garbage: output that is not JSON. $F/disabled: the ids turned off, one a line.
+    if [ -f "$F/list-garbage" ]; then echo 'not json'; exit 0; fi
     sep=
     printf '['
     while read -r id v scope; do
-      printf '%s{"id":"%s","version":"%s","scope":"%s","enabled":true}' "$sep" "$id" "$v" "$scope"
+      on=true
+      if [ -f "$F/disabled" ] && grep -q -x -F "$id" "$F/disabled"; then on=false; fi
+      printf '%s{"id":"%s","version":"%s","scope":"%s","enabled":%s}' "$sep" "$id" "$v" "$scope" "$on"
       sep=,
     done < "$F/plugins"
     if [ -f "$F/skills-dir" ]; then
