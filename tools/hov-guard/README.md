@@ -1,6 +1,6 @@
 # hov-guard: offline decisions and experiments
 
-Nothing here grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories. Three parts can act on a live command, and only after they are installed and switched on: [the rm stand-in](#the-rm-stand-in-linux-off-by-default), which judges a removal while it runs, [the git stand-in](#the-git-stand-in-linux-off-by-default), which copies uncommitted work before a command discards it, and [the command check](#the-command-check-linux-off-by-default), which the `bash-all` hook asks before a command runs.
+Nothing here grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories. Four parts can act on a live command, and only after they are installed and switched on: [the rm stand-in](#the-rm-stand-in-linux-off-by-default), which judges a removal while it runs, [the git stand-in](#the-git-stand-in-linux-off-by-default), which copies uncommitted work before a command discards it, [the cloud stand-in](#the-cloud-stand-in-linux-off-by-default), which reads a Terraform or Hetzner call a script makes, and [the command check](#the-command-check-linux-off-by-default), which the `bash-all` hook asks before a command runs.
 
 ## The rm stand-in (Linux, off by default)
 
@@ -137,6 +137,12 @@ An alias is read as what it stands for, and `-C`, `--git-dir` and `--work-tree` 
 
 **Tests.** `go test ./cmd/hov-git` in `tools/hov-guard/redirects`. Script files write changes in a throwaway checkout and discard them with the built program first on `PATH` and the real git behind it; each test then runs the command that was printed and compares the files. Each refused command runs twice: with the check on nothing may change, and with `HOV_GUARD_GIT=off` the same command must lose something.
 
+## The cloud stand-in (Linux, off by default)
+
+`make deploy` names no server, so nothing that reads the typed command can refuse it. The installer therefore also puts links called `hcloud`, `terraform` and `tofu` in the stand-ins' folder, one for each of the three the machine has, and all of them lead to [the command check's](#the-command-check-linux-off-by-default) own program. Started under one of those names it judges its own arguments by the same rows as a typed command, a saved plan included. It then becomes the real program, or prints the refusal and exits 1. `HOV_GUARD_REMOVE` in its environment counts as it does in a command: `HOV_GUARD_REMOVE=/path/to/the/plan make deploy`.
+
+It is on wherever the `rm` stand-in's folder is on `PATH`, and adds about 5 ms to a call. It does not see a tool started by its full path or through something that puts its own folder first (`mise exec`), a `curl` in a script, or a program that calls the provider's API itself. A tool installed later gets its link the next time the installer runs.
+
 ## The command check (Linux, off by default)
 
 `hooks/PreToolUse/hov-guard.js` is a guard inside the `bash-all` hook. Before a Bash command runs, it hands the command and the folder it would run in to `redirects --decide`, which answers allow or deny. That program runs nothing and removes nothing. It reads the command with the same shell parser as the experiments below, places the folders that are written out in it, and asks the stand-in's policy about them as they are on disk at that moment.
@@ -188,6 +194,22 @@ The stand-in sees `rm` when it runs through `PATH`. Only a confirmed stand-in ca
 | `psql`, `mysql`, `mariadb`, `sqlite3` | supported literal SQL drops a table, a column, a schema or a database, truncates a table, or deletes from a table without a filter | no |
 | The same clients, `sqlite3` aside | an `UPDATE` has no `WHERE` of its own (in MySQL, no `LIMIT` either) | write `WHERE true` |
 
+**Rules of your own.** Some commands destroy nothing and still need your go: a production deploy, a purchase, a credential printed into a transcript. Put rules for them in `guard-rules.json` in the overlay; [`guard-rules.example.json`](guard-rules.example.json) is a working file to copy. They hold wherever this check is on, and changing the file needs no restart.
+
+| Field | What it does |
+| --- | --- |
+| `name`, `reason` | required. The refusal gives the reason and tells the agent to stop and ask you; there is no override |
+| `programs` | required. The programs the rule is about, by file name: `release.sh` covers `bash ./scripts/release.sh` |
+| `agents` | whose commands it holds for: `claude` (omp too), `codex`, `agy`. Everyone's when left out |
+| `words` | pieces of text the command must hold, all of them, for the rule to be looked at. They save starting the checker for every call of a common program |
+| `match` | patterns that must all match the one command the rule is about |
+| `unless` | a pattern that lets that command through |
+| `text` | a pattern the whole typed command must match too, for what arrives in a here-document or a pipe |
+
+A pattern is a [Go regular expression](https://pkg.go.dev/regexp/syntax) (no lookahead: use `unless`). It is matched against the program's bare name and its words, one space between them, after quotes and escapes are gone. Spaces inside a word do not match a space, so `gh pr create --body 'then gh pr merge'` is not a merge. `{flags}` stands for any options with or without values, and `define` names pieces of your own to use as `{name}` in patterns and reasons. The check finds the program behind `sudo`, `env`, `timeout`, `xargs`, `npx`, `flock`, `find -exec`, `ssh` and the like, and inside `bash -c`, `eval` and here-documents. It does not find one inside a script file, or in text piped into a shell. A command whose last word is `--help` or `-h` is let through.
+
+A rules file with a mistake in it refuses the commands it could be about and says what is wrong. So does a missing checker.
+
 **Redirects.** The check compares literal paths and repeated quoted parameters with fixed suffixes. It recognizes `<` and [selected filter operands](#offline-bash-assessment). It also checks literal and home-relative destinations named `.git`, files under `.git/` or `.ssh/`, and files named `.env`, `.netrc`, `.git-credentials`, `.pgpass` or `authorized_keys`. These names are protected even if a file does not exist yet. Appends, descriptor copies, unrelated variable paths and quoted examples are not evidence of truncation. The checker does not resolve aliases, hard links or symlinks for this comparison.
 
 **SQL.** A variable where the database's address or password goes does not stop the reading, and neither do the clients' common options. `ALTER TABLE ... DROP x` drops a column with or without the word `COLUMN`. The checker reads query arguments and literal input from a here-document, a here-string or a direct `echo` or `printf` pipe. It recognizes selected `docker exec` and Compose `exec` forms too. A file name, a SQL string literal, an ordinary comment or a filtered `DELETE` is not a destructive statement. The check skips the bodies of SQLite triggers and PostgreSQL `BEGIN ATOMIC` routines, and stops reading a query at an executable MySQL or MariaDB comment. SQLite temporary and in-memory databases are left alone unless the input suggests an attachment. This is a syntax check, not a database connection: it cannot prove a statement runs, commits or affects existing rows. It does not read query files, arbitrary scripts or computed SQL. Neither rule promotes the offline analyzer's general `review` verdict to a refusal.
@@ -230,10 +252,10 @@ A removal whose path nobody can read from the command (`rm -rf "$DIR"`) is refus
 agy starts a new shell for each command and gives it the `PATH` agy has, which the hook has too, so for agy the hook looks there: the stand-in counts when `HOV_GUARD_RM` is not `off` and it is the first `rm`, or the one Claude Code's own stand-in goes on to in an agy started from a Claude Code command. In Codex and omp it never counts, so a removal whose path cannot be read is always refused there. Codex may give a command a login shell or a saved `PATH`, and omp runs every command in one shell, where an earlier one may have changed `PATH` or switched the stand-in off. A month of recorded commands from both (14,547 and 84) held no such removal. To run the hook in Codex, name it in Codex's hook file:
 
 ```json
-{ "type": "command", "timeout": 10, "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PreToolUse/hov-guard.js\"" }
+{ "type": "command", "timeout": 30, "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PreToolUse/hov-guard.js\"" }
 ```
 
-Codex runs a new hook only after its user has approved it with `/hooks`, and until then skips it without a word.
+Codex runs a new hook only after its user has approved it with `/hooks`, and until then skips it without a word. Keep the 30 seconds: when a hook runs out of time, Codex, Claude Code and agy run the command, and the check can take about 12 before it refuses by itself.
 
 If the checker is missing, broken or slower than five seconds, the hook refuses the commands it would have checked, with repair instructions. Only a plain removal covered by the stand-in can still run with a warning.
 

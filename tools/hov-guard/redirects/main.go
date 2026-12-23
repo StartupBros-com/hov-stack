@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -223,6 +224,9 @@ func stream(in io.Reader, out io.Writer, assessmentMode bool) error {
 }
 
 func main() {
+	if name := filepath.Base(os.Args[0]); cloudTools[name] {
+		cloud(name, os.Args[1:])
+	}
 	var err error
 	switch {
 	case len(os.Args) == 1:

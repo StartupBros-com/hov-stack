@@ -1,0 +1,38 @@
+{
+  "about": "Copy this to guard-rules.json in your overlay (~/.config/hov-stack) and write your own rules.",
+  "define": {
+    "deploys": "(?:deploy|promote)"
+  },
+  "rules": [
+    {
+      "name": "print-token",
+      "programs": ["gh"],
+      "words": ["auth", "token"],
+      "match": ["^gh {flags}auth {flags}token(?: |$)"],
+      "reason": "This prints a live credential into the transcript. gh signs in by itself: use the gh command you need."
+    },
+    {
+      "name": "production-deploy",
+      "agents": ["codex", "agy"],
+      "programs": ["acme"],
+      "words": ["--prod"],
+      "match": ["^acme {flags}{deploys} ", " --prod(?:[ =]|$)"],
+      "unless": " --dry-run(?: |$)",
+      "reason": "A production deploy goes out only when I say so."
+    },
+    {
+      "name": "public-setting",
+      "programs": ["acme"],
+      "words": ["settings", "public"],
+      "match": ["^acme settings put(?: |$)"],
+      "text": "\"public\"\\s*:\\s*true",
+      "reason": "This makes the project public."
+    },
+    {
+      "name": "release-script",
+      "agents": ["codex"],
+      "programs": ["release.sh"],
+      "reason": "Releases are not Codex's step."
+    }
+  ]
+}

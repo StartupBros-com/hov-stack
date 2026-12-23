@@ -36,6 +36,8 @@ type request struct {
 	Command   string `json:"command"`
 	Cwd       string `json:"cwd"`
 	NoStandIn bool   `json:"noStandIn"` // the calling hook cannot confirm runtime coverage
+	Rules     string `json:"rules"`     // the file of house rules this command could meet, "" for none
+	Agent     string `json:"agent"`     // which agent asks: a rule can hold for some of them only
 }
 
 // answer is what the guard is told. Only a refusal carries more than Decision, except
@@ -90,6 +92,7 @@ type decider struct {
 	away     bool               // the script runs on another machine: judge its paths as text
 	sent     []*syntax.Redirect // over ssh, the redirections ssh itself was given
 	typed    string             // the whole command, as the agent wrote it
+	rules    []houseRule        // the house rules that hold for the agent asking
 	purpose  []string           // HOV_GUARD_REMOVE values written in the command
 	homeless bool               // the script sets HOME itself, so ~ and $HOME are not known
 	cdpath   bool               // CDPATH is set, so a cd to a plain name may go somewhere else
@@ -170,6 +173,16 @@ func (d *decider) decide(req request) answer {
 	// check, so a CDPATH set here is set there.
 	d.cdpath = d.cdpath || os.Getenv("CDPATH") != ""
 	d.typed = req.Command
+	if req.Rules != "" {
+		rules, err := readRules(req.Rules, req.Agent)
+		if err != nil {
+			return answer{Decision: "deny", Rule: ruleHouse, Fixed: true, Message: strings.Join([]string{
+				"hov-guard refused this command before it ran. Nothing was run.",
+				"A rule of the person you work for may cover it, and the rules could not be read: " + err.Error() + ".",
+				"Repair " + req.Rules + ", then run the command again."}, "\n")}
+		}
+		d.rules = rules
+	}
 	d.open.Store(true)
 	done := make(chan struct{})
 	var fault atomic.Bool
@@ -193,6 +206,7 @@ func (d *decider) decide(req request) answer {
 			}
 		}
 		d.script(req.Command, sh)
+		d.ruledText(d.unread)
 		if d.unread != "" && (d.unseen || uncoveredIn(d.unread)) {
 			d.refuse(answer{Rule: ruleUnread}, refused,
 				"hov-guard could not read part of this command as shell and cannot confirm that a runtime check covers it.",
@@ -1088,6 +1102,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	if name := strings.ToLower(run.name); winShells[name] || winTools[name] || name == "wsl.exe" {
 		run.name = name // Windows finds a program in any case
 	}
+	d.house(run, sh)
 	for _, w := range run.named {
 		if list, ok := d.path(w.Parts); ok {
 			d.purpose = append(d.purpose, list)
@@ -2217,23 +2232,28 @@ func decisions(in io.Reader, out io.Writer) error {
 		if err := json.Unmarshal(scan.Bytes(), &req); err != nil {
 			return fmt.Errorf("expected one JSON object per line")
 		}
-		d := newDecider()
-		a := d.decide(req)
-		switch {
-		case a.Decision == "deny":
-			keep.Record(map[string]any{"via": "hook", "reason": a.Rule, "path": a.Target, "fixed": a.Fixed, "cwd": req.Cwd})
-		case a.Rule == ruleSlow || a.Rule == ruleFault:
-			// The check did not finish and the command went ahead. While the search may
-			// still be running, what it cleared is not read.
-			keep.Record(map[string]any{"via": "hook", "reason": "unfinished", "why": a.Rule, "cwd": req.Cwd})
-		default:
-			for _, v := range d.cleared {
-				keep.Record(map[string]any{"via": "hook", "reason": "override", "cleared": v.Reason, "path": v.Path, "cwd": req.Cwd})
-			}
-		}
-		if err := enc.Encode(a); err != nil {
+		if err := enc.Encode(answered(req, "hook")); err != nil {
 			return err
 		}
 	}
 	return scan.Err()
+}
+
+// answered judges one command and notes in the record who asked.
+func answered(req request, via string) answer {
+	d := newDecider()
+	a := d.decide(req)
+	switch {
+	case a.Decision == "deny":
+		keep.Record(map[string]any{"via": via, "reason": a.Rule, "path": a.Target, "fixed": a.Fixed, "cwd": req.Cwd})
+	case a.Rule == ruleSlow || a.Rule == ruleFault:
+		// The check did not finish and the command went ahead. While the search may
+		// still be running, what it cleared is not read.
+		keep.Record(map[string]any{"via": via, "reason": "unfinished", "why": a.Rule, "cwd": req.Cwd})
+	default:
+		for _, v := range d.cleared {
+			keep.Record(map[string]any{"via": via, "reason": "override", "cleared": v.Reason, "path": v.Path, "cwd": req.Cwd})
+		}
+	}
+	return a
 }

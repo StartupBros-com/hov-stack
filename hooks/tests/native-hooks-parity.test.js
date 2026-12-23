@@ -796,6 +796,14 @@ test('compiled native binary: byte-identical differential matrix across the guar
   fs.mkdirSync(hgOverlay, { recursive: true });
   fs.writeFileSync(path.join(hgOverlay, 'env'), "export HOV_GUARD_RM=on\nexport HOV_GUARD_COMMANDS='on'  # the command layer\n");
   const hgOn = { HOV_GUARD_COMMANDS: 'on' };
+  // The checker that refuses only when it was handed the overlay's rules.
+  const hgRules = path.join(fxBase, 'hov-guard-rules');
+  fs.writeFileSync(hgRules, `#!/bin/sh\ncase $(cat) in *'"rules":"'*'"agent":"claude"'*) printf '%s\\n' '{"decision":"deny","rule":"house","message":"held"}' ;; *) printf '%s\\n' '{"decision":"allow"}' ;; esac\n`, { mode: 0o755 });
+  const hgBadRules = path.join(fxBase, 'hov-guard-bad-rules');
+  fs.mkdirSync(hgBadRules, { recursive: true });
+  const hgExample = fs.readFileSync(path.join(HOOKS_DIR, '..', 'tools', 'hov-guard', 'guard-rules.example.json'), 'utf8');
+  fs.writeFileSync(path.join(hgOverlay, 'guard-rules.json'), hgExample);
+  fs.writeFileSync(path.join(hgBadRules, 'guard-rules.json'), hgExample.slice(0, -4));
   const hgStandIn = path.join(fxBase, 'stand-in');
   fs.mkdirSync(hgStandIn);
   fs.writeFileSync(path.join(hgStandIn, 'rm'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
@@ -886,6 +894,10 @@ test('compiled native binary: byte-identical differential matrix across the guar
     { name: 'hov-guard: only discarded output', ...viaAll, stdin: bash('cat report >/dev/null 2>&1'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: SQL reaches checker', ...viaAll, stdin: bash("psql -c 'DROP TABLE sample'"), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: switch read from the overlay env file', ...viaAll, stdin: bash('sudo find / -delete'), env: { HOV_STACK_OVERLAY: hgOverlay, HOV_GUARD_DECIDE: hgRefuses } },
+    { name: 'hov-guard: a rule of the overlay', ...viaAll, stdin: bash('gh auth token'), env: { HOV_STACK_OVERLAY: hgOverlay, HOV_GUARD_DECIDE: hgRules }, refused: true },
+    { name: 'hov-guard: a rule for another agent', ...viaAll, stdin: bash('acme deploy --prod'), env: { HOV_STACK_OVERLAY: hgOverlay, HOV_GUARD_DECIDE: hgRules }, refused: false },
+    { name: 'hov-guard: a rule and no checker', ...viaAll, stdin: bash('gh auth token'), env: { ...hgActive, HOV_STACK_OVERLAY: hgOverlay, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' }, refused: true },
+    { name: 'hov-guard: rules that are not JSON', ...viaAll, stdin: bash('gh pr list'), env: { ...hgOn, HOV_STACK_OVERLAY: hgBadRules, HOV_GUARD_DECIDE: hgRules }, refused: true },
     { name: 'hov-guard: allow from the checker', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgOn, HOV_GUARD_DECIDE: hgAllows } },
     { name: 'hov-guard: unshaped command never asks', ...viaAll, stdin: bash('ls -la'), env: { ...hgOn, HOV_GUARD_DECIDE: hgRefuses } },
     { name: 'hov-guard: missing checker and no active stand-in', ...viaAll, stdin: bash('rm -rf ./build'), env: { ...hgOn, HOV_GUARD_DECIDE: '/nonexistent/hov-guard/decide' } },

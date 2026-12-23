@@ -59,6 +59,8 @@ chmod +x "$FAKE_GO"
 DEST="$TMP/lib/bin"
 DECIDE="$TMP/lib/decide"
 run() { bash "$SCRIPT" --repo "$FAKE_REPO" --go "$FAKE_GO" "$@" 2>&1; }
+# What is in a stand-in folder, the links to cloud tools of this machine's own aside.
+listed() { ls -A "$1" | grep -vxE 'hcloud|terraform|tofu'; }
 
 rc=0; out=$(run --check --dir "$DEST") || rc=$?
 chk 'check before install exits 1' 1 "$rc"
@@ -81,7 +83,7 @@ chk 'the git stand-in holds its own build' 'g1' "$(cat "$DEST/git")"
 has 'built without the C library' "$(cat "$CALLS")" 'cgo=0'
 has 'built from the module folder' "$(cat "$CALLS")" "cwd=$FAKE_REPO/tools/hov-guard/redirects build"
 # The folder is a PATH entry: the command check goes next to it, never in it.
-chk 'the folder holds the two stand-ins and nothing else' $'git\nrm' "$(ls -A "$DEST")"
+chk 'the folder holds the two stand-ins and nothing else' $'git\nrm' "$(listed "$DEST")"
 chk 'the folder next to it holds the command check and no staging file' 'bin decide' "$(ls -A "$TMP/lib" | tr '\n' ' ' | sed 's/ $//')"
 
 before=$(stat -c '%i %Y' "$DEST/rm")
@@ -94,6 +96,32 @@ chk 'second run leaves the file alone' "$before" "$(stat -c '%i %Y' "$DEST/rm")"
 chk 'second run leaves the command check alone' "$before_decide" "$(stat -c '%i %Y' "$DECIDE")"
 rc=0; out=$(run --check --dir "$DEST") || rc=$?
 chk 'check after install exits 0' 0 "$rc"
+
+# A cloud tool this machine has gets a link to the command check, so a script that calls it
+# is judged. One it does not have gets none, or `command -v` would say it is there.
+mkdir -p "$TMP/tools" "$TMP/later"
+printf '#!/bin/sh\n' >"$TMP/tools/terraform"
+chmod +x "$TMP/tools/terraform"
+CLOUD="$TMP/cloud/bin"
+with_tools() { HOME="$TMP/nobody" PATH="$TMP/tools:$TMP/later:/usr/bin:/bin" run --dir "$CLOUD" "$@"; }
+rc=0; out=$(with_tools) || rc=$?
+chk 'an install with a cloud tool exits 0' 0 "$rc"
+has 'the cloud tool is reported' "$out" "hov-guard terraform: installed ($CLOUD/terraform)"
+chk 'its link leads to the command check' "$TMP/cloud/decide" "$(readlink "$CLOUD/terraform")"
+chk 'a tool that is not here gets no link' $'git\nrm\nterraform' "$(ls -A "$CLOUD")"
+rc=0; out=$(with_tools --check) || rc=$?
+chk 'a check with every link in place exits 0' 0 "$rc"
+cp "$TMP/tools/terraform" "$TMP/later/hcloud"
+rc=0; out=$(with_tools --check) || rc=$?
+chk 'a check with a new tool exits 1' 1 "$rc"
+has 'the new tool is reported missing' "$out" "hov-guard hcloud: MISSING ($CLOUD/hcloud)"
+[ ! -e "$CLOUD/hcloud" ] && ok || bad 'a check made a link'
+rc=0; out=$(with_tools) || rc=$?
+chk 'the next install links it' "$TMP/cloud/decide" "$(readlink "$CLOUD/hcloud")"
+mkdir -p "$TMP/cloud-folder/bin/terraform"
+rc=0; out=$(HOME="$TMP/nobody" PATH="$TMP/tools:/usr/bin:/bin" run --dir "$TMP/cloud-folder/bin") || rc=$?
+chk 'a folder in the place of a link exits 1' 1 "$rc"
+has 'and is named' "$out" "could not link $TMP/cloud-folder/bin/terraform"
 
 # A change to the command check alone is stale on its own line, and installs alone.
 echo 'd2' >"$FAKE_REPO/tools/hov-guard/redirects/main.go"
@@ -180,7 +208,7 @@ chk 'nothing goes inside it' '' "$(ls -A "$TMP/git-folder/bin/git")"
 rc=0; out=$(run --dir "$DEST") || rc=$?
 has 'a changed source is installed' "$out" "hov-guard rm: installed ($DEST/rm)"
 chk 'installed file holds the new build' 'v2' "$(cat "$DEST/rm")"
-chk 'no staging file is left behind' $'git\nrm' "$(ls -A "$DEST")"
+chk 'no staging file is left behind' $'git\nrm' "$(listed "$DEST")"
 
 rc=0; out=$(HOV_GUARD_RM_DIR="$TMP/from-env" run) || rc=$?
 has 'HOV_GUARD_RM_DIR names the folder' "$out" "hov-guard rm: installed ($TMP/from-env/rm)"

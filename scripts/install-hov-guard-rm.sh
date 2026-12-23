@@ -3,7 +3,8 @@
 # in tools/hov-guard/redirects) and install them under the names `rm` and `git` in a folder
 # of their own, and build the command check the bash-all hook asks (tools/hov-guard/redirects,
 # run as `decide --decide`) and install it next to that folder, never in it: the folder is a
-# PATH entry.
+# PATH entry. For each of hcloud, terraform and tofu that this machine has, the folder also
+# gets a link of that name to the command check, which then judges a call from a script.
 #
 # The build is reproducible, so the freshly built file is the freshness check: when it
 # is byte-for-byte the installed one, nothing is replaced. Go's build cache makes that
@@ -187,6 +188,27 @@ settle() {
   echo "hov-guard $name: installed ($installed)"
 }
 
+# link NAME: put the command check in front of a cloud tool. Only where the tool is
+# installed: a link on its own would tell a script that the machine has it.
+link() {
+  local entry entries installed="$DEST/$1"
+  [ ! "$installed" -ef "$DECIDE" ] || return 0
+  IFS=: read -ra entries <<<"$PATH:$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin"
+  for entry in "${entries[@]}"; do
+    [[ -f $entry/$1 && -x $entry/$1 && ! $entry -ef $DEST ]] || continue
+    if [ "$MODE" = check ]; then
+      echo "hov-guard $1: MISSING ($installed)"
+      return 1
+    fi
+    if [ -d "$installed" ] || ! ln -sfn "$DECIDE" "$installed"; then
+      echo "install-hov-guard-rm: could not link $installed" >&2
+      return 1
+    fi
+    echo "hov-guard $1: installed ($installed)"
+    return 0
+  done
+}
+
 # The rm stand-in is settled before anything else is built: it is live on its own, and
 # another part that does not build must not hold its update back.
 rc=0
@@ -202,7 +224,11 @@ else
 fi
 check_destination "$DECIDE"
 if build "$WORK/decide" .; then
-  settle decide "$WORK/decide" "$DECIDE" || rc=1
+  if settle decide "$WORK/decide" "$DECIDE"; then
+    for name in hcloud terraform tofu; do link "$name" || rc=1; done
+  else
+    rc=1
+  fi
 else
   echo "install-hov-guard-rm: the command check did not build; $DECIDE is unchanged" >&2
   rc=1

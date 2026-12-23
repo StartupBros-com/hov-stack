@@ -127,7 +127,7 @@ func (d *decider) ssh(st *syntax.Stmt, run running, sh *shell) {
 			purpose = append(purpose, strings.ReplaceAll(list, d.homeVar, farHome))
 		}
 	}
-	far := &decider{away: true, homeVar: farHome, device: farDevice, removal: farRemoval, purpose: purpose, sent: d.redirs(st, sh), typed: d.typed}
+	far := &decider{away: true, homeVar: farHome, device: farDevice, removal: farRemoval, purpose: purpose, sent: d.redirs(st, sh), typed: d.typed, rules: d.rules}
 	far.script(script, &shell{cwd: farHome, depth: sh.depth + 1})
 	for _, j := range far.jobs {
 		j.run()

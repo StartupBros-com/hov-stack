@@ -18,6 +18,10 @@
  * when a removal runs. What it covers and what it leaves out:
  * tools/hov-guard/README.md.
  *
+ * The overlay can add rules of its own in guard-rules.json: commands that destroy
+ * nothing here and still need the person's go. The checker applies those too; this file
+ * only sees whether a command could meet one.
+ *
  * The switch is read from this process's environment and, when it is not set there,
  * from the `env` file in the hov-stack overlay: a hook is not a tool shell, so the
  * overlay's exports never reach it on their own.
@@ -183,14 +187,49 @@ function decideProgram(env = process.env) {
   return env.HOV_GUARD_DECIDE || path.join(homeOf(env), '.local', 'lib', 'hov-guard', 'decide');
 }
 
+// Whether a program's name is in a text as a word of its own, or as the end of a path.
+function names(text, program) {
+  for (let at = text.indexOf(program); at >= 0; at = text.indexOf(program, at + 1)) {
+    if (!/[\w-]/.test(text.charAt(at - 1)) && !/[\w-]/.test(text.charAt(at + program.length))) return true;
+  }
+  return false;
+}
+
+/**
+ * The overlay's rules file, when this command could meet one of its rules: it has one of
+ * the rule's programs and all of its words. Otherwise ''. A file that is not JSON goes to
+ * the checker for the programs it still names, and the checker says what is wrong with it.
+ */
+function rulesFor(command, agent, env = process.env) {
+  const file = path.join(overlayDir(env), 'guard-rules.json');
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') process.stderr.write(`[hov-guard] the rules in ${file} could not be read: ${err.code || err.message}\n`);
+    return '';
+  }
+  const plain = joined(command);
+  const has = (program) => names(command, program) || names(plain, program);
+  try {
+    const met = JSON.parse(text).rules.some((rule) => (!rule.agents || rule.agents.length === 0 || rule.agents.includes(agent))
+      && rule.programs.some(has)
+      && (rule.words || []).every((word) => command.includes(word) || plain.includes(word)));
+    return met ? file : '';
+  } catch {
+    const named = (text.match(/"programs"\s*:\s*\[[^\]]*/g) || []).join(' ').match(/"[^"]+"/g) || [];
+    return named.some((name) => has(name.slice(1, -1))) ? file : '';
+  }
+}
+
 /**
  * Ask the checker about one command. Returns its answer, or `{ failed: <why> }` when
  * it could not be asked or did not answer.
  */
-function ask(command, cwd, noStandIn, env = process.env) {
+function ask(command, cwd, noStandIn, rules, agent, env = process.env) {
   const program = decideProgram(env);
   const res = spawnSync(program, ['--decide'], {
-    input: `${JSON.stringify({ command, cwd: typeof cwd === 'string' ? cwd : '', noStandIn })}\n`,
+    input: `${JSON.stringify({ command, cwd: typeof cwd === 'string' ? cwd : '', noStandIn, ...(rules === '' ? {} : { rules, agent }) })}\n`,
     encoding: 'utf8',
     timeout: DECIDE_TIMEOUT_MS,
     killSignal: 'SIGKILL',
@@ -282,9 +321,9 @@ function standInComing(command, shell, env = process.env) {
   return entries[0] === dir && !entries.some(isRmWrapper);
 }
 
-function unanswered(command, why, shell) {
+function unanswered(command, why, shell, rules) {
   const repair = 'Repair it with `scripts/install-hov-guard-rm.sh` from the hov-stack checkout, or tell the person you work for.';
-  if (!uncovered(command) && standInComing(command, shell)) {
+  if (rules === '' && !uncovered(command) && standInComing(command, shell)) {
     process.stderr.write(`[hov-guard] the command was not checked before it ran: ${why}. ${repair}\n`);
     return null;
   }
@@ -300,7 +339,11 @@ function run(rawInput, ctx) {
     const input = ctx ? ctx.input : JSON.parse(rawInput);
     if (!input || (input.tool_name !== 'Bash' && input.tool_name !== 'Monitor')) return rawInput;
     const command = input.tool_input && input.tool_input.command;
-    if (typeof command !== 'string' || !shaped(command, input.cwd) || !switchedOn()) return rawInput;
+    if (typeof command !== 'string') return rawInput;
+    // Only Codex names the turn, and only agy's adapter says its shells inherit.
+    const agent = input.turn_id ? 'codex' : ctx && ctx.shell === 'inherit' ? 'agy' : 'claude';
+    const rules = rulesFor(command, agent);
+    if ((rules === '' && !shaped(command, input.cwd)) || !switchedOn()) return rawInput;
 
     setDenyContext({
       guard: 'hov-guard',
@@ -311,12 +354,12 @@ function run(rawInput, ctx) {
       // The logger retains a command excerpt. SQL and redirected values can be private.
     });
 
-    // Only Codex names the turn. It may give a command a login shell, or a saved PATH.
-    const shell = (ctx && ctx.shell) || (input.turn_id ? 'unknown' : '');
-    let answer = ask(command, input.cwd, true);
-    if (answer.rule === 'unchecked' && standInComing(command, shell)) answer = ask(command, input.cwd, false);
+    // Codex may give a command a login shell, or a saved PATH.
+    const shell = (ctx && ctx.shell) || (agent === 'codex' ? 'unknown' : '');
+    let answer = ask(command, input.cwd, true, rules, agent);
+    if (answer.rule === 'unchecked' && standInComing(command, shell)) answer = ask(command, input.cwd, false, rules, agent);
     if (answer.failed) {
-      const refusal = unanswered(command, answer.failed, shell);
+      const refusal = unanswered(command, answer.failed, shell, rules);
       return refusal === null ? rawInput : deny(refusal);
     }
     if (answer.decision !== 'deny') return rawInput;
