@@ -177,13 +177,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/papercut",
-        "sha": "576c366e26f45def7ab6f30fd57b30cfbd882e31"
+        "sha": "af0c36b65594fd484768666e1cbfc6427d502b79"
       },
       "description": "Friction your agents route around silently, captured automatically and mined into ranked, verified fixes. A PostToolUseFailure hook logs every hard tool failure; a stdlib-only CLI ranks by distinct sessions hit, folds duplicates into causal families, and refuses to call a fix verified on silence alone.",
       "metadata": {
-        "version": "0.1.26",
-        "releaseId": 492751233,
-        "releaseTag": "papercut--v0.1.26"
+        "version": "0.1.27",
+        "releaseId": 494389083,
+        "releaseTag": "papercut--v0.1.27"
       },
       "card": {
         "rows": [
@@ -200,13 +200,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/product-video",
-        "sha": "1cb923501a7fe17efa7c5e1de57bd1a88e3f0678"
+        "sha": "ef8be29d95b25a7bcfe2bea23d8c546d1e60fc39"
       },
       "description": "Agent-native product walkthrough videos. Capture a real authenticated browser tour over CDP at a forced 16:9 geometry so a tall operator window cannot letterbox the recording, overlay a real cursor driven by telemetry that carries no URLs, DOM text, or account data, compose in Remotion, and render a digest-bound H.264 you can verify frame by frame.",
       "metadata": {
-        "version": "0.5.0",
-        "releaseId": 494030669,
-        "releaseTag": "product-video--v0.5.0"
+        "version": "0.5.1",
+        "releaseId": 494379223,
+        "releaseTag": "product-video--v0.5.1"
       },
       "card": {
         "rows": [
@@ -294,13 +294,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "8844a13546f8a8d2413ed1cc99895b7c635b7442"
+        "sha": "d1bb7a9dcc5e169bd64295451e53700b2cfa2a98"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.15.3",
-        "releaseId": 494230033,
-        "releaseTag": "hov-stack--v0.15.3"
+        "version": "0.15.4",
+        "releaseId": 494400045,
+        "releaseTag": "hov-stack--v0.15.4"
       },
       "card": {
         "rows": [
