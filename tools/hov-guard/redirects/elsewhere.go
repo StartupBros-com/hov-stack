@@ -54,8 +54,15 @@ func startedBy(name string, args []string, tool string) ([]string, bool) {
 	if name == tool {
 		return args, true
 	}
+	program, rest := startedIn(name, args)
+	return rest, program == tool
+}
+
+// startedIn gives the program a package runner starts, "" when it starts none, and what
+// that program is handed.
+func startedIn(runner string, args []string) (string, []string) {
 	options := []string{"-p", "--package", "--filter", "-F", "-C", "--dir", "--cwd", "--prefix", "--workspace"}
-	if name != "pnpm" { // where -w is a switch
+	if runner != "pnpm" { // where -w is a switch
 		options = append(options, "-w")
 	}
 	for verbs := 0; len(args) > 0; {
@@ -71,10 +78,10 @@ func startedBy(name string, args []string, tool string) ([]string, bool) {
 			verbs++
 		default:
 			program, _, _ := strings.Cut(path.Base(word), "@")
-			return args, program == tool
+			return program, args
 		}
 	}
-	return nil, false
+	return "", nil
 }
 
 // onThisMachine reports a database address whose host is this machine. A host the
@@ -199,8 +206,10 @@ func composeVolumes(args []string) bool {
 // that use them.
 func (d *decider) volumes(run running) {
 	args := d.spelled(run)
-	compose := run.name == "docker-compose"
-	if !compose {
+	tool, compose := run.name, dockerLike[run.name] == "docker-compose"
+	if compose {
+		tool = strings.TrimSuffix(tool, "-compose")
+	} else {
 		args = dockerCommand(args)
 		if len(args) < 2 {
 			return
@@ -213,20 +222,24 @@ func (d *decider) volumes(run running) {
 		lines = append([]string{refused}, lines...)
 		d.refuse(answer{Rule: ruleVolume}, append(lines,
 			"What a volume holds, such as a database, has no other copy on this machine.",
-			fmt.Sprintf("To delete one on purpose, write its name out: %s=<name> docker volume rm <name>.", keep.Named))...)
+			fmt.Sprintf("To delete one on purpose, write its name out: %s=<name> %s volume rm <name>.", keep.Named, tool))...)
 	}
 	switch {
 	case compose:
 		if composeVolumes(args) {
-			refuse("With -v (--volumes), docker compose also deletes the project's volumes. Leave the option off to keep them.")
+			refuse("With -v (--volumes), " + tool + " compose also deletes the project's volumes. Leave the option off to keep them.")
 		}
 	case dockerHelp(args[2:]):
 	case args[0] == "volume" && args[1] == "prune":
-		refuse("`docker volume prune` deletes every volume that no container uses now, whoever made it.")
+		refuse("`" + tool + " volume prune` deletes every volume that no container uses now, whoever made it.")
 	case args[0] == "system" && args[1] == "prune":
 		if slices.ContainsFunc(args, func(arg string) bool { on, _ := boolean(arg, "--volumes"); return on }) {
-			refuse("With --volumes, `docker system prune` also deletes volumes that no container uses now, whoever made them. Leave the option off to keep them.")
+			refuse("With --volumes, `" + tool + " system prune` also deletes volumes that no container uses now, whoever made them. Leave the option off to keep them.")
 		}
+	case tool == "podman" && args[0] == "system" && args[1] == "reset":
+		refuse("`podman system reset` deletes every container, image and volume there is.")
+	case tool == "podman" && args[0] == "volume" && args[1] == "rm" && readLine(args[2:], nil).has("--all -a"):
+		refuse("`podman volume rm --all` deletes every volume there is.")
 	case args[0] == "volume" && (args[1] == "rm" || args[1] == "remove"):
 		names := slices.DeleteFunc(slices.Clone(args[2:]), func(arg string) bool { return strings.HasPrefix(arg, "-") })
 		if !d.onlyAsked(run, names) {

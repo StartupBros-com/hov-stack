@@ -44,6 +44,7 @@ func machine(t *testing.T) (Where, string) {
 	checkout(root + "/tmp/job/repo")   // below a scratch root
 	file(home + "/notes.txt")
 	file(home + "/.ssh/id")
+	file(home + "/Documents/old/a.txt")
 	file(home + "/scratch/build/out.o")
 	file(home + "/plain/a/b/c.txt")
 	// Shapes a reviewer found the first version missed.
@@ -131,11 +132,13 @@ func TestRemoval(t *testing.T) {
 		{name: "home", operands: []string{home}, reason: Home, path: home},
 		{name: "home with a slash", operands: []string{home + "/"}, reason: Home, path: home},
 		{name: "folder above home", operands: []string{root + "/home"}, reason: Home, path: root + "/home"},
-		{name: "everything in home", cwd: home, operands: []string{"SITES", "bares", "far", "link", "notes.txt", "odd", "plain", "scratch", "stray", "strayfile", "work"}, reason: Home, path: home, all: true},
+		{name: "everything in home", cwd: home, operands: []string{"Documents", "SITES", "bares", "far", "link", "notes.txt", "odd", "plain", "scratch", "stray", "strayfile", "work"}, reason: Home, path: home, all: true},
 		{name: "home has no override", operands: []string{home}, onPurpose: home, reason: Home, path: home},
 		{name: "the system", operands: []string{"/"}, reason: System, path: "/"},
 		{name: "a system folder", operands: []string{"/usr"}, reason: System, path: "/usr"},
 		{name: "keys", operands: []string{home + "/.ssh"}, reason: Account, path: home + "/.ssh"},
+		{name: "a person's files", operands: []string{home + "/Documents"}, reason: Account, path: home + "/Documents"},
+		{name: "some of them", operands: []string{home + "/Documents/old"}},
 
 		// Checkouts, their history, and the folders that hold them.
 		{name: "every project", operands: []string{home + "/SITES"}, reason: Checkouts, path: home + "/SITES"},
@@ -540,5 +543,25 @@ func TestAWideFolderIsSearchedToTheEnd(t *testing.T) {
 	}
 	if v := w.Removal("/", []string{w.Home + "/plain"}, ""); v.Reason != "" {
 		t.Fatalf("a small folder under the same limit: %+v", v)
+	}
+}
+
+// These folders are not on every machine that runs the tests, so they are asked about
+// by name.
+func TestServiceData(t *testing.T) {
+	c := &call{}
+	for path, want := range map[string]bool{
+		"/var/lib/dpkg":                      true,
+		"/var/lib/postgresql/16/main":        true,
+		"/opt/homebrew/var/postgresql@16":    true,
+		"/opt/homebrew/var/mysql/shop":       true,
+		"/var/lib/apt/lists":                 false,
+		"/var/lib/docker/tmp/build":          false,
+		"/var/library":                       false,
+		"/usr/local/var-old/postgresql/base": false,
+	} {
+		if got := c.outside(path); got != want {
+			t.Errorf("%s: %v, not %v", path, got, want)
+		}
 	}
 }

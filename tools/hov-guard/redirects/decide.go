@@ -38,6 +38,7 @@ type request struct {
 	NoStandIn bool   `json:"noStandIn"` // the calling hook cannot confirm runtime coverage
 	Rules     string `json:"rules"`     // the file of house rules this command could meet, "" for none
 	Agent     string `json:"agent"`     // which agent asks: a rule can hold for some of them only
+	Scripted  bool   `json:"-"`         // a stand-in asks, for a call a script made
 }
 
 // answer is what the guard is told. Only a refusal carries more than Decision, except
@@ -92,6 +93,8 @@ type decider struct {
 	away     bool               // the script runs on another machine: judge its paths as text
 	sent     []*syntax.Redirect // over ssh, the redirections ssh itself was given
 	typed    string             // the whole command, as the agent wrote it
+	moves    *bool              // whether it may change the Kubernetes cluster in use, once asked
+	scripted bool               // the call comes from a script, not from what the agent typed
 	rules    []houseRule        // the house rules that hold for the agent asking
 	purpose  []string           // HOV_GUARD_REMOVE values written in the command
 	homeless bool               // the script sets HOME itself, so ~ and $HOME are not known
@@ -147,7 +150,7 @@ func (sh *shell) lost() { sh.cwd, sh.named = "", "" }
 
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
-var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
 // Match the hook's fallback for words joined across quotes or escapes.
 var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
@@ -172,7 +175,7 @@ func (d *decider) decide(req request) answer {
 	// The shell that runs the command is started from the same environment as this
 	// check, so a CDPATH set here is set there.
 	d.cdpath = d.cdpath || os.Getenv("CDPATH") != ""
-	d.typed = req.Command
+	d.typed, d.scripted = req.Command, req.Scripted
 	if req.Rules != "" {
 		rules, err := readRules(req.Rules, req.Agent)
 		if err != nil {
@@ -1129,7 +1132,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.shrink(run)
 	case run.name == "curl":
 		d.curl(run)
-	case isSQLClient(run.name) || run.name == "docker" || run.name == "docker-compose":
+	case isSQLClient(run.name) || dockerLike[run.name] != "":
 		input := d.input(st, sh)
 		d.database(run, input)
 		d.migration(run, c.Assigns, input, sh.over)
@@ -1199,8 +1202,19 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	case run.name == "supabase" || run.name == "rimraf" || runners[run.name]:
 		d.supabase(run, d.input(st, sh))
 		d.rimraf(run)
+		if runners[run.name] {
+			d.provider(run, d.input(st, sh))
+		}
 	case run.name == "dropdb":
 		d.dropdb(run)
+	case providers[run.name] != nil:
+		d.provider(run, d.input(st, sh))
+	case run.name == "kubectl" || run.name == "oc" || run.name == "k3s" || run.name == "microk8s":
+		d.kubectl(run, d.input(st, sh))
+	case redisClients[run.name]:
+		d.redis(d.spelled(run), d.input(st, sh), d.away)
+	case run.name == "mongosh" || run.name == "mongo" || run.name == "mongorestore":
+		d.mongo(run, run.name, d.spelled(run), d.input(st, sh))
 	}
 }
 

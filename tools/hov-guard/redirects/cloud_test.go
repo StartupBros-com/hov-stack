@@ -11,7 +11,10 @@ import (
 // The program is built, linked under each tool's name, and put ahead of a pretend tool
 // that only writes down how it was called.
 func TestCloudToolsStartedByAScript(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir()) // a link on macOS, and refusals name the real place
+	if err != nil {
+		t.Fatal(err)
+	}
 	path := func(name string) string { return filepath.Join(root, name) }
 	put := func(name, text string) {
 		t.Helper()
@@ -52,7 +55,13 @@ func TestCloudToolsStartedByAScript(t *testing.T) {
 	for script, why := range map[string]string{
 		"hcloud server delete web":                                     "deletes a cloud server",
 		"NAME='a web'; hcloud --context prod server delete \"$NAME\"":  "deletes a cloud server",
+		"gcloud compute instances delete web-1 web-2 --quiet":          "deletes a server",
+		"doctl compute droplet delete --tag-name web --force":          "deletes a server",
 		"terraform destroy -auto-approve":                              "deletes every resource",
+		"kubectl delete namespace shop":                                "deletes a namespace",
+		"helm uninstall shop":                                          "deletes a release",
+		"aws rds delete-db-instance --db-instance-identifier app":      "deletes a hosted database",
+		"pulumi destroy --yes":                                         "deletes every resource",
 		"tofu -chdir=infra apply -destroy":                             "deletes every resource",
 		"terraform apply -auto-approve":                                "Save the plan",
 		"terraform apply kills":                                        "This plan destroys hcloud_server.web",
@@ -65,6 +74,11 @@ func TestCloudToolsStartedByAScript(t *testing.T) {
 	}
 	for script, want := range map[string]string{
 		"hcloud server list":                                       "[server][list]",
+		"kubectl delete pod web":                                   "[delete][pod][web]",
+		"HOV_GUARD_REMOVE=shop kubectl delete namespace shop":      "[delete][namespace][shop]",
+		"az group delete --name pool-1 --yes":                      "[group][delete][--name][pool-1][--yes]",
+		"aws ec2 terminate-instances --instance-ids i-1":           "[ec2][terminate-instances][--instance-ids][i-1]",
+		"gcloud compute instances delete job-1 --delete-disks all": "[compute][instances][delete][job-1][--delete-disks][all]",
 		"hcloud server create --name \"it's a web\" '' ":           "[server][create][--name][it's a web][]",
 		"terraform plan -out=grows":                                "[plan][-out=grows]",
 		"terraform apply grows":                                    "[apply][grows]",
@@ -79,5 +93,24 @@ func TestCloudToolsStartedByAScript(t *testing.T) {
 	record, _ := os.ReadFile(path("state/hov-guard/rm-refusals.jsonl"))
 	if !strings.Contains(string(record), `"via":"hcloud"`) || !strings.Contains(string(record), `"via":"terraform"`) {
 		t.Errorf("the record does not say which stand-in refused:\n%s", record)
+	}
+}
+
+// The installer links the names this program answers to, no more and no fewer.
+func TestInstallerLinksTheCloudTools(t *testing.T) {
+	text, err := os.ReadFile("../../../scripts/install-hov-guard-rm.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, list, _ := strings.Cut(string(text), "\nCLOUD_TOOLS=\"")
+	list, _, _ = strings.Cut(list, "\"")
+	names := strings.Fields(list)
+	if len(names) != len(cloudTools) {
+		t.Errorf("the installer links %d tools, not %d", len(names), len(cloudTools))
+	}
+	for _, name := range names {
+		if !cloudTools[name] {
+			t.Errorf("the installer links %s, which the program does not answer to", name)
+		}
 	}
 }

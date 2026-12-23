@@ -1330,7 +1330,7 @@ def cmd_stamp(args):
     print(f"az group create --name {group} --location <region> {lines['azure_tags']}")
     print(f"az vm create --resource-group {group} ... {lines['azure_tags']} --priority Spot --eviction-policy Delete "
           "--max-price <USD/h ceiling> --os-disk-delete-option Delete --nic-delete-option Delete")
-    print(f"  when the job ends: az group delete --name {group} --yes --no-wait   (sweep deletes the group once expired)")
+    print(f"  when the job ends: HOV_GUARD_REMOVE={group} az group delete --name {group} --yes --no-wait   (sweep deletes the group once expired)")
     if not adapter_venues(venues):
         print("(no wired venues in the venue file; the flags above are still valid)")
     return 0

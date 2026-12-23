@@ -128,7 +128,7 @@ func destructiveStatement(s []string, tool string, strict bool) bool {
 	switch {
 	case len(s) >= 3 && s[0] == "DROP":
 		switch s[1] {
-		case "TABLE", "SCHEMA", "DATABASE":
+		case "TABLE", "SCHEMA", "DATABASE", "KEYSPACE":
 			target = s[2:]
 		default:
 			return false
@@ -138,6 +138,9 @@ func destructiveStatement(s []string, tool string, strict bool) bool {
 				return false
 			}
 			target = target[2:]
+		}
+		if len(target) == 5 && s[1] == "DATABASE" && strings.Join(target[1:], " ") == "WITH ( FORCE )" {
+			target = target[:1]
 		}
 	case len(s) >= 2 && s[0] == "TRUNCATE":
 		target = s[1:]

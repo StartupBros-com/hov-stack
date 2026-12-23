@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -57,9 +58,17 @@ type Where struct {
 // whole mounted disk.
 var systemHolders = set("/usr", "/var", "/home", "/mnt", "/Users", "/Volumes", "/private", "/System", "/Library")
 
-// Folders at the top of the home folder that hold keys, logins, or the settings and
-// records of the tools agents run. Nothing routine removes one whole.
-var accountTop = set(".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config", ".local", ".claude", ".codex")
+// Folders at the top of the home folder that hold keys, logins, the settings and records
+// of the tools agents run, or a person's own files. Nothing routine removes one whole.
+var accountTop = set(".ssh", ".gnupg", ".age", ".password-store", ".aws", ".azure", ".kube", ".docker", ".config", ".local", ".claude", ".codex",
+	".mozilla", ".thunderbird", "Documents", "Desktop", "Pictures", "Movies", "Videos", "Music", "Library")
+
+// Where services keep their data: a folder for each. The store of a database or of
+// containers is no less so further down.
+var (
+	serviceData = set("/var/lib", "/usr/local/var", "/opt/homebrew/var")
+	stores      = regexp.MustCompile(`^/(?:var/lib|usr/local/var|opt/homebrew/var)/(?:postgres|pgsql|mysql|mariadb|mongo|redis|docker|containerd|rancher|etcd)[^/]*/`)
+)
 
 // StoreMark is the file at the top of the folder that work not pushed yet is copied to
 // (MARKER in scripts/work-copies.py). Losing that folder loses what this check counts
@@ -646,12 +655,15 @@ func Disposable(path string) bool {
 	return false
 }
 
-// outside reports a folder further down a Windows drive, and the folder of backups in
-// the home folder or one directly in it: the backup of a home folder reaches neither,
-// the second because a copy of copies is mostly left out.
+// outside reports a folder further down a Windows drive, the data of a service, and the
+// folder of backups in the home folder or one directly in it: the backup of a home folder
+// reaches none of them, the last because a copy of copies is mostly left out.
 func (c *call) outside(path string) bool {
 	if parts := strings.Split(path, "/"); len(parts) > 4 && parts[1] == "mnt" && len(parts[2]) == 1 {
 		return !Disposable(path)
+	}
+	if serviceData[filepath.Dir(path)] || stores.MatchString(path) && !Disposable(path) {
+		return true
 	}
 	backups := c.Home + "/backups"
 	return c.Home != "" && (path == backups || filepath.Dir(path) == backups)

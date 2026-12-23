@@ -19,13 +19,13 @@ var what = map[string]string{
 	Home:       "is the home folder, or a folder that holds it",
 	System:     "is the root folder, or a folder the system or another account lives in",
 	Drive:      "is on a Windows drive: a folder at the top of the drive, a home folder, or a folder at the top of one",
-	Account:    "is where this account keeps keys, logins or the settings and records of its tools",
+	Account:    "is where this account keeps keys, logins, personal files or the settings and records of its tools",
 	Checkout:   "is a Git checkout: the project's files, its history, and any work in it that was never pushed",
 	Worktree:   "is a linked Git worktree with uncommitted work in it, or one Git could not vouch for",
 	History:    "is Git history: every commit and branch of a repository, pushed or not",
 	Checkouts:  "is a folder that holds Git checkouts or worktrees",
 	Records:    "holds the only copy of work not pushed yet, or of past sessions and the notes agents keep",
-	Outside:    "is where a backup of this home folder does not reach: on a Windows drive, on another machine, or in the folder backups are kept in",
+	Outside:    "is where a backup of this home folder does not reach: on a Windows drive, on another machine, where a service keeps its data, or in the folder backups are kept in",
 	Unsearched: "has too many folders in it to search for Git checkouts before removing it",
 }
 
