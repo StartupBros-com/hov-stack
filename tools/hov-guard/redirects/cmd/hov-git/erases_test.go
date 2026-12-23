@@ -57,6 +57,7 @@ func TestWhatNothingBringsBackIsKept(t *testing.T) {
 		{"prune, a staged file", "echo staged >tracked.txt; git add .; git checkout -q HEAD -- tracked.txt\n", "git prune", objects, "1 saved object "},
 		{"reflog", undone, "git reflog expire --expire=now --all", reflog, "work"},
 		{"reflog, age apart", undone, "git reflog expire --all --expire-unreachable now", reflog, "work"},
+		{"reflog, age apart, by setting", undone, "git -c gc.reflogExpire=now -c gc.reflogExpireUnreachable=now reflog expire --all --expire-unreachable=30.days", reflog, "work"},
 		{"reflog, older stashes", "for n in 1 2; do echo $n >tracked.txt; git stash push -q -m number$n; done\n",
 			"git reflog expire --expire=now refs/stash", "git stash list | wc -l", "number1"},
 		{"mirror", remote, "git push -q --mirror origin", refs, "delete 1 branches or tags there that this clone does not have (refs/heads/theirs)"},
@@ -64,11 +65,28 @@ func TestWhatNothingBringsBackIsKept(t *testing.T) {
 		{"mirror, overwritten", remote + "git push -q origin :theirs; echo t >tracked.txt; git commit -qam theirs; git push -q origin main; git reset -q --hard HEAD~1; echo m >tracked.txt; git commit -qam mine\n",
 			"git push -q --mirror origin", refs, "overwrite 1 that have moved on without it (refs/heads/main)"},
 		{"mirror, by setting", remote + "git config remote.origin.mirror true\n", "git push -q", refs, "refs/heads/theirs"},
+		{"mirror, by setting, named", remote + "git config remote.origin.mirror true\n", "git push -q --receive-pack git-receive-pack origin", refs, "refs/heads/theirs"},
+		{"mirror, by setting, chosen", remote + "git config remote.origin.mirror true; git remote add other ../none.git; git config remote.pushDefault origin\n", "git push -q", refs, "refs/heads/theirs"},
+		{"mirror, by setting, of the branch", remote + "git config remote.origin.mirror true; git remote rename origin up 2>/dev/null; git remote add origin ../none.git; git config branch.main.pushRemote up\n",
+			"git push -q --push-option x -o y 2>/dev/null; git push -q", refs, "refs/heads/theirs"},
 		{"push --prune", remote, "git push -q --prune origin 'refs/heads/*:refs/heads/*'", refs, "refs/heads/theirs"},
 		{"clean", data, "git clean -qfdx", files, "to make again: var/."},
 		{"clean, apart", data, "git clean -q -d -f -X", files, "var/"},
 		{"clean, from a subfolder", data + "mkdir sub\n", "cd sub && git clean -qfdx ..", files, "var/"},
 		{"clean, a glob", data, "git clean -qfdx *", files, "var/"},
+		{"clean, a glob for git", data, "git clean -qfdx '*'", files, "var/"},
+		{"clean, a pattern", data, "git clean -qfdx 'v*'", files, "var/"},
+		{"clean, the top", data + "mkdir sub\n", "cd sub && git clean -qfdx :/", files, "var/"},
+		{"clean, the top in words", data, "git clean -qfdx ':(top)'", files, "var/"},
+		{"clean, this folder", data, "cd var && git clean -qfdx .", files, "var/db"},
+		{"clean, one name of two", data, "git clean -qfdx node_modules .", files, "var/"},
+		{"clean, --exclude apart", data, "git clean -qfdx --exclude node_modules", files, "var/"},
+		{"clean, --exclude shortened", data, "git clean -qfdx --exc '*.log'", files, "var/"},
+		{"clean, --exclude -n", data, "git clean -qfdx --exclude -n", files, "var/"},
+		{"clean, --exclude --dry-run", data, "git clean -qfdx --exclude --dry-run", files, "var/"},
+		{"clean, -n taken back", data, "git clean -qfdx -n --no-dry-run", files, "var/"},
+		{"clean, answered", data, "echo c | git clean -qfdxi", files, "var/"},
+		{"clean, an alias with a quoted word", data + "git config alias.tidy \"clean -qfdx -e 'a b'\"\n", "git tidy", files, "var/"},
 		{"clean, a large file", "echo big.db >>.git/info/exclude; head -c 6000000 /dev/zero >big.db\n", "git clean -qfx", files, "big.db"},
 		{"clean, more files than a copy takes", "echo '*.pyc' >>.git/info/exclude; mkdir a; i=0; while [ $i -lt 1000 ]; do i=$((i+1)); : >a/$i.pyc; done; echo KEY=1 >local.env; echo local.env >>.git/info/exclude\n",
 			"git clean -qfdx", files, "local.env"},
@@ -126,11 +144,12 @@ func TestWhatLosesNothingRuns(t *testing.T) {
 		{"push", remote, "git push -q origin main && git push -q --prune origin main && git push -q --mirror -n origin"},
 		{"mirror to an empty repository", "git init -q --bare ../empty.git\n", "git push -q --mirror ../empty.git && git push -q --mirror ../empty.git"},
 		{"mirror setting of another remote", remote + "git config remote.backup.mirror true; git config remote.backup.url ../none.git\n", "git push -q origin main:new"},
+		{"forced, beside a mirror", remote + "git config remote.backup.mirror true; git config remote.backup.url ../none.git; git commit -q --allow-empty -m more; git push -q -u origin main 2>/dev/null; git reset -q --hard HEAD~1\n", "git push -q -f"},
 		{"clean, rebuilt folders", "mkdir -p node_modules/x app/dist; echo x >node_modules/x/x; echo x >app/dist/x; echo dist >>.git/info/exclude\n", "git clean -qfdx && ! ls node_modules app 2>/dev/null"},
 		{"clean, a file the copy holds", "echo KEY=1 >.env\n", "git clean -qfdx && ! ls .env 2>/dev/null"},
 		{"clean, named", "mkdir .cache var; echo 1 >var/1; echo 1 >.cache/1; printf '.cache\nvar\n' >>.git/info/exclude\n", "git clean -qxdf .cache var node_modules && ! ls var 2>/dev/null"},
+		{"clean, named from a subfolder", "mkdir -p sub/var; echo 1 >sub/var/1; echo var >>.git/info/exclude\n", "cd sub && git clean -qxdf var/ \"$PWD/var\" && ! ls var 2>/dev/null"},
 		{"clean, left alone", "mkdir var; echo 1 >var/1; echo var >>.git/info/exclude\n", "git clean -qfdx -e var && git clean -qfd && git clean -nfdx && ls var >/dev/null"},
-		{"not a repository", "", "cd / && ! git prune 2>/dev/null && ! git clean -fdx 2>/dev/null && ! git push --mirror 2>/dev/null"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -140,6 +159,25 @@ func TestWhatLosesNothingRuns(t *testing.T) {
 				t.Errorf("exit %d, stderr %q", code, stderr)
 			}
 		})
+	}
+}
+
+// A call git turns down, or only answers, ends in git's own words and exit code.
+func TestGitSpeaksForItself(t *testing.T) {
+	b := setUp(t, "-X main.everywhere=yes")
+	b.sh(b.repo, dropped+remote+"git config remote.up.mirror true; git config remote.up.url ../remote.git")
+	for _, call := range []string{
+		"git prune -h", "git gc -h", "git push -h",
+		"git push --mirror ../nowhere.git", "git push up main", "git push --mirror origin main",
+		"cd / && git prune", "cd / && git gc --prune=now", "cd / && git clean -fdx", "cd / && git push --mirror", "cd / && git reflog expire --expire=now --all",
+	} {
+		stdout, stderr, code := b.run(b.repo, call, "HOV_GUARD_GIT=off")
+		if out, errs, c := b.run(b.repo, call); out != stdout || errs != stderr || c != code || code == 0 {
+			t.Errorf("%s:\n%d %q %q, git itself:\n%d %q %q", call, c, out, errs, code, stdout, stderr)
+		}
+	}
+	if record, err := os.ReadFile(b.root + "/home/.local/state/hov-guard/rm-refusals.jsonl"); err == nil {
+		t.Errorf("recorded: %s", record)
 	}
 }
 
@@ -172,12 +210,9 @@ func TestAFolderThatAppearsDuringTheCopyIsKept(t *testing.T) {
 	b.holds(b.repo+"/.env", "KEY=1\n")
 }
 
-// A call that cannot be judged is refused: a remote nobody can reach, a git that hangs.
+// A call that cannot be judged is refused, such as when git hangs.
 func TestACheckThatFailsRefuses(t *testing.T) {
-	b := setUp(t, "-X main.everywhere=yes")
-	if _, stderr, code := b.run(b.repo, "git push --mirror ../nowhere.git"); code == 0 || !strings.Contains(stderr, refusal) || !strings.Contains(stderr, "nowhere.git") {
-		t.Errorf("exit %d, stderr %q", code, stderr)
-	}
+	b := setUp(t, "")
 	slow := filepath.Join(b.root, "slow")
 	if err := os.MkdirAll(slow, 0o755); err != nil {
 		t.Fatal(err)

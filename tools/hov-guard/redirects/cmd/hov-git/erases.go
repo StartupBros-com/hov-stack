@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +27,10 @@ type loss struct {
 	path   string // the checkout or repository it is about, "" for a remote
 	what   string // one sentence
 	safe   string // what to do instead
+
+	// A call git turns down by itself loses nothing: these are its own words and exit code.
+	words []byte
+	code  int
 }
 
 // checking is how long git may take to say what a call would erase. The calls asked
@@ -43,13 +48,15 @@ func (c call) erases() (lost *loss, files bool) {
 			lost = unknown(fmt.Errorf("%v", fault))
 		}
 	}()
+	if len(c.rest) > 0 && (c.rest[0] == "--help" || len(c.rest) == 1 && c.rest[0] == "-h") {
+		return nil, false
+	}
 	switch c.command {
 	case "clean":
 		return c.cleaned()
 	case "prune":
-		o := options(c.rest, "")
 		when, given := value(c.rest, "--expire", true)
-		if !o.short['n'] && !o.has("--dry-run") && (!given || now(when)) {
+		if !options(c.rest, "").dry() && (!given || now(when)) {
 			return c.unreachable(), false
 		}
 	case "gc":
@@ -64,16 +71,12 @@ func (c call) erases() (lost *loss, files bool) {
 			return c.unlogged(), false
 		}
 	case "reflog":
-		if len(c.rest) == 0 || c.rest[0] != "expire" {
+		if len(c.rest) == 0 || c.rest[0] != "expire" || options(c.rest[1:], "").dry() {
 			break
 		}
-		o := options(c.rest[1:], "")
-		if o.short['n'] || o.has("--dry-run") {
-			break
-		}
-		// --expire is the start of --expire-unreachable, and either one will do.
-		when, given := value(c.rest[1:], "--expire-unreachable", true)
-		if now(when) || !given && c.expiries().reflog() {
+		// --expire is the start of --expire-unreachable, and either one will do. A setting
+		// still counts for the one that is not given.
+		if when, _ := value(c.rest[1:], "--expire-unreachable", true); now(when) || c.expiries().reflog() {
 			return c.unlogged(), false
 		}
 	case "push":
@@ -205,20 +208,24 @@ func (c call) unlogged() *loss {
 
 // pushed is what a push that makes the remote match this clone takes from it.
 func (c call) pushed() *loss {
-	o := options(c.rest, "o")
-	mirror, prune := o.has("--mirror"), o.has("--prune")
-	if o.short['n'] || o.has("--dry-run") || o.has("--delete") {
+	o := options(c.rest, "o", "--push-option", "--receive-pack", "--exec", "--repo", "--recurse-submodules")
+	if o.dry() || o.has("--delete") {
 		return nil
 	}
+	mirror := o.has("--mirror")
 	if !mirror { // a clone made with --mirror pushes as one without being told to
+		var remotes []string
 		out, _ := c.git("", "config", "--type=bool", "--get-regexp", `^remote\..*\.mirror$`)
 		for _, line := range strings.Split(out, "\n") {
-			key, on, _ := strings.Cut(line, " ")
-			name := strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".mirror")
-			mirror = mirror || on == "true" && (len(o.operands) == 0 || o.operands[0] == name)
+			if key, on, _ := strings.Cut(line, " "); on == "true" {
+				remotes = append(remotes, strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".mirror"))
+			}
+		}
+		if len(remotes) > 0 {
+			mirror = slices.Contains(remotes, c.remote(o))
 		}
 	}
-	if !mirror && !prune {
+	if !mirror && !o.has("--prune") {
 		return nil
 	}
 	out, err := c.git("", "push", dry(c.rest, "--porcelain", "--no-verify")...)
@@ -243,6 +250,10 @@ func (c call) pushed() *loss {
 		}
 	}
 	if err != nil && !answered {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.Exited() {
+			return &loss{words: exit.Stderr, code: exit.ExitCode()}
+		}
 		return unknown(err)
 	}
 	if len(gone)+len(over) == 0 {
@@ -258,6 +269,29 @@ func (c call) pushed() *loss {
 	return &loss{reason: "push",
 		what: "It would make the remote match this clone: " + strings.Join(parts, ", and ") + ". Other people's and other agents' work can be among them.",
 		safe: "Use `git push <remote> <branch>` for the branch you mean."}
+}
+
+// remote is the name of the remote a push goes to.
+func (c call) remote(o parsed) string {
+	if len(o.operands) > 0 {
+		return o.operands[0]
+	}
+	if name, given := value(c.rest, "--repo", true); given {
+		return name
+	}
+	branch, _ := c.git("", "symbolic-ref", "-q", "HEAD")
+	if branch != "" {
+		if name, _ := c.git("", "for-each-ref", "--format=%(push:remotename)", branch); name != "" {
+			return name
+		}
+	}
+	if name, _ := c.git("", "config", "--get", "remote.pushDefault"); name != "" {
+		return name
+	}
+	if names, _ := c.git("", "remote"); names != "" && !strings.Contains(names, "\n") {
+		return names
+	}
+	return "origin"
 }
 
 // Folders and files a build, an install or a test run makes again. scripts/lib/
@@ -284,8 +318,8 @@ const (
 // cleaned is what `git clean -x` or -X takes that git ignores, no build makes again and
 // no work copy holds. files reports ignored files that a copy does hold, once made.
 func (c call) cleaned() (lost *loss, files bool) {
-	o := options(c.rest, "e")
-	if !o.short['x'] && !o.short['X'] || o.short['n'] || o.has("--dry-run") || o.short['i'] || o.has("--interactive") {
+	o := options(c.rest, "e", "--exclude")
+	if !o.short['x'] && !o.short['X'] || o.dry() {
 		return nil, false
 	}
 	at, err := c.git("", "rev-parse", "--show-toplevel", "--show-prefix")
@@ -313,21 +347,24 @@ func (c call) cleaned() (lost *loss, files bool) {
 		}
 		ignored[folder] = !isFolder && count <= most
 	}
-	if len(o.operands) > 0 && all(o.operands, func(path string) bool {
-		if filepath.IsAbs(path) {
-			path, _ = filepath.Rel(top, path)
-		} else {
-			path = filepath.Join(inside, path)
+	// `git clean -xdf node_modules .cache` names the ignored folders it means. A shell's *
+	// names the ones git tracks as well, and git reads a pattern itself, so neither counts.
+	named := map[string]bool{}
+	for _, word := range o.operands {
+		path := filepath.Join(inside, word)
+		if filepath.IsAbs(word) {
+			path, _ = filepath.Rel(top, word)
 		}
 		_, err := os.Lstat(filepath.Join(top, path))
-		return err != nil || within(path, ignored)
-	}) {
-		// `git clean -xdf node_modules .cache` names the ignored folders it means. A
-		// shell's * names the ones git tracks as well, so it does not count.
-		return nil, false
+		if base := filepath.Base(filepath.Clean(word)); strings.HasPrefix(word, ":") || strings.ContainsAny(word, `*?[\`) ||
+			base == "." || base == ".." || err == nil && !within(path, ignored) {
+			clear(named)
+			break
+		}
+		named[path] = true
 	}
 	c.global = append(append([]string{}, c.global...), "-c", "core.quotePath=false")
-	out, err := c.git("", "clean", dry(c.rest)...)
+	out, err := c.git("", "clean", dry(c.rest, "--no-interactive")...)
 	if err != nil {
 		if said(err) {
 			return nil, false // git will turn the call down itself
@@ -346,12 +383,12 @@ func (c call) cleaned() (lost *loss, files bool) {
 		}
 		path = filepath.Join(inside, path)
 		taken[path] = true
-		if _, itself := ignored[path]; !itself && within(path, ignored) && !rebuilt(path) {
+		if _, itself := ignored[path]; !itself && within(path, ignored) && !within(path, named) && !rebuilt(path) {
 			gone = append(gone, path)
 		}
 	}
 	for path, room := range ignored {
-		if !within(path, taken) || rebuilt(path) {
+		if !within(path, taken) || within(path, named) || rebuilt(path) {
 			continue
 		}
 		info, err := os.Lstat(filepath.Join(top, path))
@@ -389,15 +426,6 @@ func within(path string, set map[string]bool) bool {
 	}
 	_, everything := set["."]
 	return everything
-}
-
-func all(words []string, holds func(string) bool) bool {
-	for _, word := range words {
-		if !holds(word) {
-			return false
-		}
-	}
-	return true
 }
 
 // dry returns the arguments of a call with --dry-run and the options given put after
@@ -467,6 +495,10 @@ func sample(names []string) string {
 
 // refuse says what would have been lost and ends the call.
 func refuse(l *loss) {
+	if l.code != 0 {
+		os.Stderr.Write(l.words)
+		os.Exit(l.code)
+	}
 	// Printed first: nothing that goes wrong with the record may hold it back.
 	fmt.Fprintf(os.Stderr, "git: hov-guard refused this command. Nothing was changed.\ngit: %s\ngit: %s\n"+
 		"git: This one has no override. If it really is meant, stop and ask the person you work for: they can run it in a terminal of their own. Do not reach for another git.\n",

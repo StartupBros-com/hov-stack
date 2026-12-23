@@ -22,6 +22,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 )
@@ -68,16 +69,51 @@ func resolve(args []string) call {
 		if c.command == "" || own[c.command] {
 			break
 		}
-		words := strings.Fields(ask(c.global, "config", "--get", "alias."+c.command))
+		words := split(ask(c.global, "config", "--get", "alias."+c.command))
 		if len(words) == 0 || strings.HasPrefix(words[0], "!") {
 			break
-		}
-		for i, word := range words {
-			words[i] = strings.Trim(word, `'"`)
 		}
 		c = read(append(append(append([]string{}, c.global...), words...), c.rest...))
 	}
 	return c
+}
+
+// split cuts an alias into words the way git does: at spaces, but for those in quotes or
+// after a backslash.
+func split(alias string) (words []string) {
+	var word strings.Builder
+	var quote rune
+	inWord, escaped := false, false
+	for _, r := range alias {
+		switch {
+		case escaped:
+			word.WriteRune(r)
+			escaped = false
+		case r == '\\' && quote != '\'':
+			inWord, escaped = true, true
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				word.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			inWord, quote = true, r
+		case unicode.IsSpace(r):
+			if inWord {
+				words = append(words, word.String())
+				word.Reset()
+			}
+			inWord = false
+		default:
+			inWord = true
+			word.WriteRune(r)
+		}
+	}
+	if inWord {
+		words = append(words, word.String())
+	}
+	return words
 }
 
 // before copies the checkout this call could take changes from, and reports a copy that

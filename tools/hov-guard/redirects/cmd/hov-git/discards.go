@@ -66,8 +66,8 @@ func (c call) discards() (loses, ignored bool, tree string) {
 		staged := o.short['S'] || o.has("--staged")
 		return !staged || o.short['W'] || o.has("--worktree"), false, ""
 	case "clean":
-		o := options(c.rest, "e")
-		return !o.short['n'] && !o.has("--dry-run"), o.short['x'] || o.short['X'], ""
+		o := options(c.rest, "e", "--exclude")
+		return !o.dry(), o.short['x'] || o.short['X'], ""
 	case "rm", "mv":
 		o := options(c.rest, "")
 		return (o.short['f'] || o.has("--force")) && !o.has("--cached") && !o.short['n'] && !o.has("--dry-run"), false, ""
@@ -153,8 +153,9 @@ type parsed struct {
 }
 
 // options reads the words after a command. In a bundle such as -fq, a letter in taking
-// is given the rest of the bundle, or the next word, as its value.
-func options(args []string, taking string) parsed {
+// is given the rest of the bundle, or the next word, as its value; the next word is also
+// the value of a long option in valued that has none joined to it.
+func options(args []string, taking string, valued ...string) parsed {
 	o := parsed{short: map[byte]bool{}}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -164,8 +165,14 @@ func options(args []string, taking string) parsed {
 			o.ended = i+1 < len(args)
 			return o
 		case strings.HasPrefix(arg, "--"):
-			name, _, _ := strings.Cut(arg, "=")
+			name, _, joined := strings.Cut(arg, "=")
 			o.long = append(o.long, name)
+			for _, long := range valued {
+				if !joined && len(name) > 2 && strings.HasPrefix(long, name) {
+					i++
+					break
+				}
+			}
 		case len(arg) > 1 && arg[0] == '-':
 			for at := 1; at < len(arg); at++ {
 				o.short[arg[at]] = true
@@ -191,4 +198,9 @@ func (o parsed) has(name string) bool {
 		}
 	}
 	return false
+}
+
+// dry reports a call that only says what it would do.
+func (o parsed) dry() bool {
+	return (o.short['n'] || o.has("--dry-run")) && !o.has("--no-dry-run")
 }
