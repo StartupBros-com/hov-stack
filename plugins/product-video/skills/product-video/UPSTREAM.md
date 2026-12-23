@@ -1,6 +1,6 @@
 # Upstream provenance
 
-This skill is locally authored. It does not fetch or update instructions at runtime.
+This skill is locally authored apart from the vendored text below. It does not fetch or update instructions at runtime.
 
 | Source                                                                  | Pinned revision                                                    | License/status                                                                                                                                                                                                                                                                                                                                                                                                         | Locally retained ideas                                                                                                                |
 | ----------------------------------------------------------------------- | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -14,9 +14,9 @@ This skill is locally authored. It does not fetch or update instructions at runt
 
 `references/launch/` holds text copied from [dzhng/skills](https://github.com/dzhng/skills) at `2902c019c540835420f1b15ff36a5ca7143d36b6` (MIT, [LICENSE](references/launch/LICENSE)). It is a frozen copy, not tracked.
 
-- `cinematic.md`: `skills/graphics/cinematic-shot/SKILL.md`. Front matter and the pointer to its landing-page brief removed, links adjusted, first line added.
+- `cinematic.md`: `skills/graphics/cinematic-shot/SKILL.md`. Front matter and the pointer to its landing-page brief removed, links adjusted, heading renamed, first line added.
 - `look.md` and `shot-list-example.md`: its reference files, reformatted only.
-- `motion-graphics.md`: `skills/graphics/launch-video/SKILL.md`. Front matter removed, first line added, step 5 (reveal in Finder, commit the project) replaced with a local hand-over.
+- `motion-graphics.md`: `skills/graphics/launch-video/SKILL.md`. Front matter removed, heading renamed, first line added, "package README" changed to "handoff", step 5 (reveal in Finder, commit the project) replaced with a local hand-over.
 
 `references/launch-film.md` is ours and settles where they conflict with this skill.
 

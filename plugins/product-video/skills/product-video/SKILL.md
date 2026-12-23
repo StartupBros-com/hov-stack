@@ -10,7 +10,7 @@ Produce product videos from source-traceable product material. A polished render
 
 ## Route the request
 
-1. **Launch film, teaser, trailer, sizzle or social promo:** read [launch-film.md](references/launch-film.md). **New ProductTour:** read [workflow.md](references/workflow.md).
+1. **Launch film, teaser, trailer, sizzle or promo:** read [launch-film.md](references/launch-film.md). **New ProductTour:** read [workflow.md](references/workflow.md).
 2. **Narrated browser tour:** read [workflow.md](references/workflow.md), [capture.md](references/capture.md), and [qa.md](references/qa.md). Use `NarratedBrowserTour` V1 rather than modifying the legacy `ProductTour` composition.
 3. **Authenticated browser capture:** read [capture.md](references/capture.md) before opening or attaching to a browser.
 4. **Existing-video timing or composition edit:** preserve the accepted story and edit only the requested layer; then use [qa.md](references/qa.md).

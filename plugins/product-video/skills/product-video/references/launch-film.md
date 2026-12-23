@@ -1,6 +1,6 @@
 # Launch films
 
-For a launch film, teaser, trailer, sizzle or social clip: a short film that makes someone want the product. A walkthrough or tour that has to show how the product really behaves uses [workflow.md](workflow.md) instead.
+For a launch film, teaser, trailer, sizzle or social clip: a short film that makes someone want the product. A walkthrough or tour that has to show how the product really behaves uses [workflow.md](workflow.md) instead. Recordings the user already has are cut with RecordedTour (route 5 in [SKILL.md](../SKILL.md)), even when they call the result a trailer.
 
 ## Pick one direction
 
@@ -14,11 +14,12 @@ Follow one, not a blend; they disagree about music, camera speed and text on pur
 ## Rules that win over both
 
 - **The brief decides length, frame rate, size, sound and end card.** Their numbers are defaults.
-- **Rebuilt interface, real content.** Both rebuild the interface so it can move. Commands, output, labels and numbers on screen come from running the real product on made-up data, or from its docs. The report lists what was rebuilt or staged, and a rebuilt screen is never called a recording.
+- **Pinned tools only.** "Any rendering stack" means one the repository already pins: Remotion, FFmpeg, the installed Chrome. If a shot needs anything else, name it and ask before installing it.
+- **Rebuilt interface, real content.** Both rebuild the interface so it can move. Commands, output, labels and numbers on screen come from running the real product on made-up data, or from its docs. A film made for one named recipient uses that recipient's own read-only account instead, as [SKILL.md](../SKILL.md) requires. The report lists what was rebuilt or staged, and a rebuilt screen is never called a recording.
 - **Every claim has a source.** List each line of on-screen text with where it comes from. A claim that needs a footnote gets a narrower headline.
 - **Nothing private in frame.** The data boundaries in [SKILL.md](../SKILL.md) apply to a rebuilt screen too.
 - **Frames are a pure function of time.** Port the CSS recipes to frame-driven values; no CSS transitions, clocks or unseeded randomness.
-- **Music.** A score synthesized in code needs no licence record. Any other track follows Music in [workflow.md](workflow.md).
+- **Music.** A score synthesized in code needs no licence record. Any other track needs a source, licence and licence record allowed under Music in [SKILL.md](../SKILL.md). Loudness follows the direction file.
 - **Stay local.** Render, hand over the path, and publish nothing.
 
 ## Before the final render
