@@ -70,7 +70,7 @@ function shapes(command, cwd) {
     || (/\bgh\b/.test(command) && /\b(issue|gist|release)\b/.test(command) && /\bdelete\b/.test(command))
     || (/\bgh\b/.test(command) && /visibility|\bprivate=/i.test(command))
     || (/\bgh\b/.test(command) && /\.env\b|\.netrc|\.pgpass|\.git-credentials|credentials\.json|\.npmrc|\.pypirc|\.ssh\/|\.aws\/|\/shadow\b/.test(command))
-    || (/\bcurl\b/.test(command) && /DELETE/i.test(command) && command.includes('api.github.com/'))
+    || (/\bcurl\b/.test(command) && /DELETE/i.test(command) && /\bgithub\b/i.test(command))
     || /\bdropdb\b/.test(command)
     || /\b(lvremove|vgremove|pvremove|lvreduce|lvresize)\b/.test(command)
     || /\b(btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil)\b/.test(command)
