@@ -10,9 +10,10 @@
     valid     frontmatter carries real colour tokens (structural; the official
               `designmd lint` is the deeper manual pass — remember it scores an
               EMPTY frontmatter clean, which is why this check exists at all)
-    wired     the app's agent instructions name design/DESIGN.md AND Claude
-              Code actually loads them: the app has its own CLAUDE.md (an
-              @AGENTS.md pointer counts), or it has an AGENTS.md with no
+    wired     an instruction file Claude Code actually loads names
+              design/DESIGN.md: the app's CLAUDE.md or .claude/CLAUDE.md, a
+              file one of those @imports (an @AGENTS.md pointer counts), or
+              its AGENTS.md with no
               project CLAUDE.md anywhere on the path above it (the user-scope
               ~/.claude/CLAUDE.md is exempt), which Claude Code 2.1.277+
               reads directly. An AGENTS.md under an ancestor
@@ -24,18 +25,24 @@
               the trend line migrations move
     enforced  a CI workflow runs the scanner with --fail-on budgets
 
-  At a workspace root (manifest-detected) every unit with UI files is checked;
-  a single app dir is checked alone. Exit 1 if any app FAILs a non-INFO check.
+  At a workspace root (manifest-detected) every apps/* unit with UI is
+  checked, or the root package itself when no unit has UI and the root's source
+  folders or index.html do; a single app dir is checked alone. The output says what was
+  checked, what has no UI, and which folders were not looked at. Exit 1 if any
+  app FAILs a non-INFO check, if an app could not be read far enough to tell
+  whether it has UI, or if there was nothing to examine. Stray UI files in
+  other root folders are named and do not fail the run.
 
   Usage:
     node posture.mjs <app-or-workspace-root> [--json]
 */
 
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { SKIP_DIRS, UI_EXT } from "./file-types.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
@@ -50,43 +57,134 @@ const read = (p) => {
   }
 };
 
-function workspaceUnits(r) {
-  const manifest =
-    existsSync(join(r, "pnpm-workspace.yaml")) ||
-    existsSync(join(r, "turbo.json")) ||
-    existsSync(join(r, "lerna.json"));
-  if (!manifest) return null;
-  const units = [];
-  const appsDir = join(r, "apps");
-  if (existsSync(appsDir)) {
-    for (const e of readdirSync(appsDir, { withFileTypes: true })) {
-      if (e.isDirectory() && existsSync(join(appsDir, e.name, "package.json"))) units.push(join(appsDir, e.name));
-    }
+const isDirectory = (p) => {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false; // a broken or looping symlink
   }
-  return units;
+};
+// `links` counts a symlink to a directory too: only for the folders directly
+// under apps/ and packages/. No walk follows one any deeper, so no cycles.
+const subdirs = (dir, links = false) => {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((e) => !SKIP_DIRS.has(e.name))
+      .filter((e) => e.isDirectory() || (links && e.isSymbolicLink() && isDirectory(join(dir, e.name))))
+      .map((e) => join(dir, e.name));
+  } catch {
+    return [];
+  }
+};
+const isPackage = (dir) => existsSync(join(dir, "package.json"));
+const parseJson = (p) => {
+  try {
+    return JSON.parse(read(p) || "");
+  } catch {
+    return null;
+  }
+};
+
+/** The member globs a workspace declares (pnpm, npm/yarn, lerna). */
+function memberGlobs(r) {
+  const yaml = (read(join(r, "pnpm-workspace.yaml")) || "").replace(/(^|\s)#.*$/gm, "");
+  const block = yaml.match(/^packages:[ \t]*(\[[^\]]*\]|(?:\r?\n(?:[ \t-].*)?)*)/m)?.[1] || "";
+  const pnpm = block.startsWith("[")
+    ? block.slice(1, -1).split(",")
+    : [...block.matchAll(/^[ \t]*-[ \t]+(.*)$/gm)].map((m) => m[1]);
+  const pkg = parseJson(join(r, "package.json"))?.workspaces;
+  return [pnpm, Array.isArray(pkg) ? pkg : pkg?.packages, parseJson(join(r, "lerna.json"))?.packages]
+    .flatMap((list) => (Array.isArray(list) ? list : []))
+    .map((g) => String(g).trim().replace(/^["']|["']$/g, "").replace(/^\.\//, "").replace(/\/$/, ""))
+    .filter(Boolean);
 }
 
-/** UI-bearing = has a styles dir or any .tsx source; a pure API/worker app is
- *  exempt from design posture rather than failed for lacking a system. */
-function bearsUi(app) {
-  if (existsSync(join(app, "styles"))) return true;
-  const stack = ["components", "app", "src"].map((d) => join(app, d)).filter(existsSync);
-  let depth = 0;
-  while (stack.length && depth < 4000) {
+const globRe = (glob) =>
+  new RegExp(
+    `^${glob
+      .replace(/[.+^$()|[\]\\]/g, "\\$&")
+      .replace(/\{([^}]*)\}/g, (_, alts) => `(?:${alts.split(",").join("|")})`)
+      .replace(/\*\*\/|\*\*|\*|\?/g, (t) => ({ "**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]" })[t])}$`,
+  );
+
+/** null when `r` is not a workspace root. `units` get the checks; `others` are
+ *  the folders that may hold code and do not. */
+// npm, Yarn and Bun declare members in package.json alone.
+const hasManifest = (r) =>
+  ["pnpm-workspace.yaml", "turbo.json", "lerna.json"].some((f) => existsSync(join(r, f))) || memberGlobs(r).length > 0;
+
+function workspace(r) {
+  if (!hasManifest(r)) return null;
+  const globs = memberGlobs(r);
+  const appsDir = join(r, "apps");
+  const packagesDir = join(r, "packages");
+  // A manifest that only carries settings (pnpm 10, turbo) over one package:
+  // the root is the app.
+  if (!globs.length && isPackage(r) && !existsSync(appsDir) && !existsSync(packagesDir)) return null;
+
+  const apps = subdirs(appsDir, true);
+  const units = apps.filter(isPackage);
+  const others = new Set([...apps, ...subdirs(packagesDir, true).filter(isPackage)]);
+  const include = globs.filter((g) => !g.startsWith("!") && !g.startsWith("..")).map(globRe);
+  const exclude = globs.filter((g) => g.startsWith("!")).map((g) => globRe(g.slice(1)));
+  const find = (dir, depth) => {
+    for (const d of subdirs(dir)) {
+      const rel = relative(r, d).split(sep).join("/");
+      if (isPackage(d) && include.some((re) => re.test(rel)) && !exclude.some((re) => re.test(rel))) others.add(d);
+      if (depth < 5) find(d, depth + 1);
+    }
+  };
+  if (include.length) find(r, 1);
+  for (const u of units) others.delete(u);
+  return {
+    units,
+    others: [...others].sort(),
+    // Members outside the root are never walked, so their UI is unknown.
+    outside: globs.filter((g) => g.startsWith("..")),
+  };
+}
+
+const WALK_LIMIT = 20000;
+
+// An app can keep all its UI in .js, .ts or .html, so these dependencies say it
+// has one. Never asked of a workspace root, which may list them for tooling.
+const UI_DEPS = [
+  "react", "preact", "next", "vue", "nuxt", "svelte", "@sveltejs/kit",
+  "astro", "solid-js", "lit", "@angular/core", "@builder.io/qwik",
+];
+const dependsOnUi = (dir) => {
+  const pkg = parseJson(join(dir, "package.json"));
+  const deps = { ...pkg?.dependencies, ...pkg?.devDependencies };
+  return UI_DEPS.some((name) => Object.hasOwn(deps, name));
+};
+
+/** UI-bearing = has a styles dir or any file of a UI type the scanner reads; a
+ *  `unit` (an app, package or other member, not a workspace root) also by a UI dependency or
+ *  an index.html. A pure API/worker app is exempt from design posture rather
+ *  than failed for lacking a system. null = could not tell: the walk stopped
+ *  early. */
+function bearsUi(app, { skip = [], unit = false } = {}) {
+  if (existsSync(join(app, "styles")) || (unit && dependsOnUi(app))) return true;
+  const stack = [app];
+  let seen = 0;
+  let unread = false;
+  while (stack.length && seen < WALK_LIMIT) {
     const dir = stack.pop();
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
+      unread = true;
       continue;
     }
     for (const e of entries) {
-      depth++;
-      if (e.isFile() && e.name.endsWith(".tsx")) return true;
-      if (e.isDirectory() && e.name !== "node_modules") stack.push(join(dir, e.name));
+      seen++;
+      if (e.isFile() && (UI_EXT.has(extname(e.name)) || (unit && e.name === "index.html"))) return true;
+      const full = join(dir, e.name);
+      if (e.isDirectory() && !SKIP_DIRS.has(e.name) && !skip.includes(full)) stack.push(full);
     }
   }
-  return false;
+  return stack.length || unread ? null : false;
 }
 
 // Claude Code 2.1.277+ reads an AGENTS.md directly only when no CLAUDE.md,
@@ -118,6 +216,101 @@ function claudeMdOnPath(dir) {
   }
 }
 
+/** Markdown as Claude Code parses it for @imports and mentions: code blocks
+ *  (fenced or indented) and spans dropped for imports, block-level HTML comments
+ *  stripped. */
+const uncommented = (md) => md.replace(/^[ \t]*<!--[\s\S]*?-->/gm, "");
+function prose(md) {
+  let fence = null;
+  let comment = false;
+  let indented = false;
+  let list = false;
+  let blank = true;
+  const kept = md.split("\n").filter((line) => {
+    const mark = line.match(/^\s*(`{3,}|~{3,})(.*)$/s);
+    if (fence) {
+      // A closing fence carries nothing but whitespace: ```bash is content.
+      if (mark && mark[1].startsWith(fence) && !mark[2].trim()) fence = null;
+      return false;
+    }
+    if (comment) {
+      comment = !line.includes("-->");
+      return true;
+    }
+    const afterBlank = blank;
+    blank = !line.trim();
+    if (blank) return true;
+    // Four spaces after a blank line is a code block, except inside a list item.
+    indented = /^(?: {4}| {0,3}\t)/.test(line) && !list && (indented || afterBlank);
+    if (indented) return false;
+    if (/^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:\s|$)/.test(line)) list = true;
+    else if (afterBlank && /^\S/.test(line)) list = false;
+    if (mark) {
+      fence = mark[1];
+      return false;
+    }
+    comment = /^ {0,3}<!--/.test(line) && !line.includes("-->");
+    return true;
+  });
+  return uncommented(kept.join("\n")).replace(/(`+)(?:(?!\n[ \t]*\n)[\s\S])*?\1/g, "");
+}
+
+/** `entry` and everything it @imports from inside `bound`, four hops deep. */
+function loadedFrom(entry, bound) {
+  const files = new Map();
+  let next = [entry];
+  for (let hop = 0; hop <= 4 && next.length; hop++) {
+    const found = [];
+    for (const file of next) {
+      const text = files.has(file) ? null : read(file);
+      if (text === null) continue;
+      files.set(file, text);
+      for (const m of prose(text).matchAll(/(?:^|\s)@((?:\\ |\S)+)/g)) {
+        const target = resolve(dirname(file), m[1].replace(/\\ /g, " "));
+        // An import from outside the project waits for each user's approval.
+        if (!relative(bound, target).startsWith("..")) found.push(target);
+      }
+    }
+    next = found;
+  }
+  return files;
+}
+
+const NAMES_DESIGN = /design\/DESIGN\.md/;
+
+function wiredRow(app, bound) {
+  const name = (p) => relative(app, p).split(sep).join("/");
+  const agentsPath = join(app, "AGENTS.md");
+  const own = CLAUDE_MD_NAMES.slice(0, 2)
+    .map((n) => join(app, n))
+    .filter(existsSync);
+  // AGENTS.md loads directly only if nothing CLAUDE.md-shaped sits on the path
+  // from the app up to the root.
+  const blocker = claudeMdOnPath(app);
+  const entries = blocker ? own : [...own, agentsPath];
+  for (const entry of entries) {
+    for (const [file, text] of loadedFrom(entry, bound)) {
+      if (!NAMES_DESIGN.test(uncommented(text))) continue;
+      const note =
+        file !== entry
+          ? `${name(file)} names it; ${name(entry)} imports it`
+          : entry === agentsPath
+            ? "AGENTS.md names it; no CLAUDE.md on the path, so Claude Code 2.1.277+ loads AGENTS.md directly"
+            : `${name(entry)} names it`;
+      return { check: "wired", pass: true, note };
+    }
+  }
+  return {
+    check: "wired",
+    pass: false,
+    note: !NAMES_DESIGN.test(uncommented(read(agentsPath) || ""))
+      ? "agent instructions never mention design/DESIGN.md — the file is inert"
+      : own.length
+        ? `AGENTS.md names it but ${own.map(name).join(" and ")} never imports it — the file is inert (add an @AGENTS.md line)`
+        : `no CLAUDE.md here and ${name(blocker)} keeps Claude Code on the CLAUDE.md path — this AGENTS.md never loads (add an @AGENTS.md pointer)`,
+  };
+}
+
 function checkApp(app, repoRoot) {
   const rows = [];
   const designMd = join(app, "design", "DESIGN.md");
@@ -141,28 +334,8 @@ function checkApp(app, repoRoot) {
         : "n/a — no file",
   });
 
-  const agents = read(join(app, "AGENTS.md"));
-  const claudeMd = read(join(app, "CLAUDE.md"));
-  const mentions = /design\/DESIGN\.md/.test(agents || "") || /design\/DESIGN\.md/.test(claudeMd || "");
-  // With no CLAUDE.md of its own, the app's AGENTS.md loads directly only if
-  // nothing CLAUDE.md-shaped sits on the path from the app up to the root.
-  const blocker = claudeMd === null && agents !== null ? claudeMdOnPath(app) : null;
-  const agentsLoads = claudeMd === null && agents !== null && blocker === null;
-  const claudeLoads = claudeMd !== null || agentsLoads;
-  const wired = mentions && claudeLoads;
-  rows.push({
-    check: "wired",
-    pass: wired,
-    note: wired
-      ? claudeMd !== null
-        ? "AGENTS.md names it; CLAUDE.md present"
-        : "AGENTS.md names it; no CLAUDE.md on the path, so Claude Code 2.1.277+ loads AGENTS.md directly"
-      : !mentions
-        ? "agent instructions never mention design/DESIGN.md — the file is inert"
-        : blocker
-          ? `no CLAUDE.md here and ${relative(app, blocker) || blocker} keeps Claude Code on the CLAUDE.md path — this AGENTS.md never loads (add an @AGENTS.md pointer)`
-          : "no CLAUDE.md — Claude Code will not load the instructions (add an @AGENTS.md pointer)",
-  });
+  const agents = read(join(app, "AGENTS.md")) || "";
+  rows.push(wiredRow(app, repoRoot === "/" ? app : repoRoot));
 
   // Brand scopes (#9): an app with design/brands.json is a multi-brand
   // surface, and its posture is judged per brand. The check that would have
@@ -264,34 +437,106 @@ function checkApp(app, repoRoot) {
   return rows;
 }
 
-const units = workspaceUnits(root);
+// The folders a root package keeps its own source in.
+const SOURCE_DIRS = new Set(["src", "app", "pages", "components", "styles"]);
+
+/** UI at a workspace root, outside apps/, packages/ and the members: the root
+ *  app's own folders, and everything else by the top-level name that holds it. */
+function rootLevel(r, members) {
+  // A symlinked member's UI is its target's: skip that folder too.
+  const real = realpathSync(r);
+  const targets = members.map((m) => join(r, relative(real, realpathSync(m))));
+  const skip = [join(r, "apps"), join(r, "packages"), ...members, ...targets];
+  const dirs = subdirs(r)
+    .filter((d) => !skip.includes(d))
+    .map((d) => ({
+      path: rel(d),
+      source: SOURCE_DIRS.has(rel(d)),
+      dir: true,
+      ui: rel(d) === "styles" ? true : bearsUi(d, { skip }),
+    }));
+  let files = [];
+  try {
+    files = readdirSync(r, { withFileTypes: true })
+      .filter((e) => e.isFile() && (UI_EXT.has(extname(e.name)) || (e.name === "index.html" && isPackage(r))))
+      // A root package's index.html is its own UI, like its source folders.
+      .map((e) => ({ path: e.name, source: e.name === "index.html", dir: false, ui: true }));
+  } catch {}
+  return [...dirs, ...files].filter((f) => f.ui !== false).sort((a, b) => a.path.localeCompare(b.path));
+}
+
+const ws = workspace(root);
 const results = [];
-if (units) {
-  // A system at the WORKSPACE root is the blend no app owns.
-  if (existsSync(join(root, "design", "DESIGN.md"))) {
-    results.push({
+const noUi = [];
+const unknown = [];
+const notLookedAt = [];
+const rel = (p) => relative(root, p).split(sep).join("/") || ".";
+// The enforcing repo root of a single app may be above; walk up to a .git.
+let repoRoot = root;
+while (!ws && repoRoot !== "/" && !existsSync(join(repoRoot, ".git"))) repoRoot = dirname(repoRoot);
+let strays = [];
+if (ws) {
+  for (const u of ws.units) {
+    const ui = bearsUi(u, { unit: true });
+    if (ui) results.push({ app: rel(u), rows: checkApp(u, root) });
+    else (ui === null ? unknown : noUi).push(rel(u));
+  }
+  const top = rootLevel(root, [...ws.units, ...ws.others]);
+  // With no UI under apps/, a root package with its own UI source is the app.
+  const rootIsApp = !results.length && isPackage(root) && top.some((f) => f.source && f.ui);
+  if (rootIsApp) results.push({ app: ".", rows: checkApp(root, root) });
+  // Otherwise a system at the WORKSPACE root is the blend no app owns.
+  else if (existsSync(join(root, "design", "DESIGN.md"))) {
+    results.unshift({
       app: ".",
       rows: [{ check: "exists", pass: false, note: "root design/DESIGN.md is a blended system no app owns — delete it, go per-app" }],
     });
   }
-  for (const u of units) {
-    if (!bearsUi(u)) continue;
-    results.push({ app: u.slice(root.length + 1), rows: checkApp(u, root) });
-  }
+  for (const d of ws.others) notLookedAt.push({ path: rel(d), ui: bearsUi(d, { unit: true }) });
+  for (const glob of ws.outside) notLookedAt.push({ path: glob, ui: null });
+  strays = rootIsApp ? top.filter((f) => !f.source && f.dir) : top;
+} else if (
+  // A settings-only manifest over one API package is exempt like any API unit.
+  hasManifest(root) &&
+  bearsUi(root, { unit: true }) === false
+) {
+  noUi.push(".");
 } else {
-  // Single app: the enforcing repo root may be above; walk up to a .git.
-  let repoRoot = root;
-  while (repoRoot !== "/" && !existsSync(join(repoRoot, ".git"))) repoRoot = dirname(repoRoot);
   results.push({ app: ".", rows: checkApp(root, repoRoot) });
 }
 
-let failed = false;
-for (const r of results) {
-  for (const row of r.rows) if (row.pass === false) failed = true;
-}
+const checked = results.map((r) => r.app);
+// A stray root file known to be UI is named but does not fail the run; a member
+// that may hold UI, or a root folder too big to tell, does.
+const blocking = [...notLookedAt.filter((n) => n.ui !== false), ...strays.filter((f) => f.ui === null)].map((n) => n.path);
+notLookedAt.push(...strays.map(({ path, ui }) => ({ path, ui })));
+const unseen = notLookedAt.filter((n) => n.ui !== false).map((n) => n.path);
+const advise = blocking.length ? blocking : strays.filter((f) => f.dir).map((f) => f.path);
+const verdict = results.some((r) => r.rows.some((row) => row.pass === false))
+  ? "fail"
+  : unknown.length
+    ? "incomplete"
+    : checked.length
+      ? "pass"
+      : noUi.length && !blocking.length
+        ? "nothing-to-check"
+        : "nothing-examined";
+const failed = verdict !== "pass" && verdict !== "nothing-to-check";
+
+const SUMMARY = {
+  fail: "posture: FAIL — fix the ✗ rows above",
+  incomplete: `posture: INCOMPLETE — could not tell whether ${unknown.join(", ")} has UI (too many files, or unreadable); run posture on that folder`,
+  pass: unseen.length
+    ? `posture: PASS for the apps checked only — UI may also sit in ${unseen.join(", ")}, which was not checked`
+    : "posture: PASS",
+  "nothing-to-check": `posture: nothing needed checking — no UI found in ${noUi.join(", ")}${unseen.length ? `; not checked: ${unseen.join(", ")}` : ""}`,
+  "nothing-examined": advise.length
+    ? `posture: NOTHING CHECKED — only apps/* units are checked, and UI may sit in ${advise.join(", ")}; run posture on that folder`
+    : "posture: NOTHING CHECKED — no apps/<name>/package.json unit to examine; run posture on an app folder",
+};
 
 if (asJson) {
-  console.log(JSON.stringify({ root, results, failed }, null, 2));
+  console.log(JSON.stringify({ root, results, failed, verdict, checked, noUi, unknown, notLookedAt }, null, 2));
 } else {
   for (const r of results) {
     console.log(`\n${r.app}`);
@@ -300,6 +545,14 @@ if (asJson) {
       console.log(`  ${mark} ${row.check.padEnd(9)} ${row.note}`);
     }
   }
-  console.log(failed ? "\nposture: FAIL — fix the ✗ rows above" : "\nposture: PASS");
+  console.log("");
+  if (checked.length) console.log(`checked: ${checked.join(", ")}`);
+  if (noUi.length) console.log(`no UI found: ${noUi.join(", ")}`);
+  if (unknown.length) console.log(`could not tell: ${unknown.join(", ")}`);
+  if (notLookedAt.length) {
+    const why = { true: "has UI files", false: "no UI found", null: "not read" };
+    console.log(`not checked: ${notLookedAt.map((n) => `${n.path} (${why[n.ui]})`).join(", ")}`);
+  }
+  console.log(SUMMARY[verdict]);
 }
 process.exit(failed ? 1 : 0);
