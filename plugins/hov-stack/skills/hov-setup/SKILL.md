@@ -390,23 +390,29 @@ Ready means exit 0. This test run builds a short sample clip, renders it and rea
 
 ### token-eater
 
-**Card:** Puts AI credits you'd otherwise lose to work. In a code project you pick, it tidies up code in a separate copy, checks the result and opens a draft pull request: a proposed change you review before anything lands. It never merges. Each run spends credits on the AI service you choose (Grok, Codex or Claude). You'll need a GitHub login. It's in beta. Good for people with a code project on GitHub and credits to spare.
+**Card:** Puts AI credits you'd otherwise lose to work on small upkeep jobs in your code. A job that passes its check becomes a pull request, a proposed change you can review; some jobs produce nothing. How it runs depends on your setup. The simple way works in one project you pick, using Grok, Codex or Claude, opens a draft and never merges. If you already run hov-router, a separate program that sends Claude's requests to other AI services, with Grok connected to it, it instead goes through up to three of your own or your organization's GitHub projects, the ones worked on last unless you name some, and opens finished pull requests. There it merges one itself only where your instructions or the project's tell Claude to merge its own. You can look first with `preview`, which still spends credits, or type `manual` to get the simple way. Either way it sends the project's code to that AI service, runs the project's code and tests on your computer, and spends credits. You'll need a GitHub login. It's in beta. Good for people with a code project on GitHub and credits to spare.
 
 **Credentials:** each AI service logs in through its own command, typed by the user in a separate terminal window (for Grok, run `grok` once and sign in), and GitHub through the GitHub login in the gh section. Never paste a token here.
 
 Check:
 
 ```bash
+python3 -I "<install-path>/skills/token-eater/scripts/eat.py" meter
 bash "<install-path>/skills/token-eater/scripts/detect-adapters.sh"
 bash "<install-path>/skills/token-eater/scripts/check-auth.sh" <grok|codex|claude>
 ```
 
-The first command lists each service's command as `available` or `missing`, and exits 3 when none is installed. The second, run for each `available` service, prints `ready` with exit 0, `needs-reauth` with exit 3, or `unknown` with exit 2. Ready means at least one service prints `ready`. Codex always prints `unknown` by design, so when Codex is the only service, report the check as unknown, not passed: token-eater cannot see a Codex login.
+The first command says which way a bare `/token-eater:token-eater` will run. It only reads hov-router's local database: it spends nothing and sends nothing. `route.status` is `available` when hov-router has a Grok route; then the check is ready, and no service login is needed. That shows the route is set up, not that the router is running or that Grok is signed in there, so say so. If only `meter` is `unavailable`, it still runs that way, with a smaller first batch. When `route.status` is `unavailable`, use the other two commands. `detect-adapters.sh` lists each service's command as `available` or `missing`, and exits 3 when none is installed. `check-auth.sh`, run for each `available` service, prints `ready` with exit 0, `needs-reauth` with exit 3, or `unknown` with exit 2. Then ready means at least one service prints `ready`. Codex always prints `unknown` by design, so when Codex is the only service, report the check as unknown, not passed: token-eater cannot see a Codex login.
 
 1. GitHub: run `gh auth status`. If gh is missing, install it as in the gh section; if it is not logged in, give them the GitHub login line there.
-2. If no service prints `ready`, the user signs in to the one they want to spend, through its own command in a separate terminal window.
+2. If there is no Grok route and no service prints `ready`, the user signs in to the one they want to spend, through its own command in a separate terminal window.
 3. Run the check.
-4. token-eater has nothing else to set up. Tell the user what its first run does, in plain words. The first time they type `/token-eater:token-eater` inside a code project, it asks what to clean up and which credits to spend. It warns that the project's own checks run with access to their files and network, and it may offer to install the compound-engineering plugin it uses for reviews. Once they agree, it starts a run that spends credits and opens a draft pull request. They start it when they're ready to spend.
+4. If `<version>` is 0.4.2 or older, update it first: run `claude plugin update token-eater@hov`, ask for `/reload-plugins`, and run the detector again. With a Grok route, those versions may merge a pull request when no instructions say who merges. If it stays on 0.4.2, tell the user that.
+5. token-eater has nothing else to set up. Tell the user what their first `/token-eater:token-eater` does, in plain words, by `route.status`. If the command failed or printed anything else, describe both ways and say you couldn't tell which applies.
+   - `available`: it starts right away, without asking first. It picks up to three of their own or their organization's most recently updated repos, or the ones they name after the command. It sends that code to xAI and runs it on this computer, with access to their files and network. It spends credits from the start, because looking for jobs costs most of the bill: `/token-eater:token-eater preview` stops before any code is changed, but it isn't free. It opens finished pull requests and leaves them for the user, unless their instructions or the repo's say Claude merges its own. `/token-eater:token-eater manual` runs the other way instead.
+   - `unavailable`: run inside a code project, it asks what to clean up and which credits to spend. It sends that project's code to the service they choose. It warns that the project's own checks run with access to their files and network, and it may offer to install the compound-engineering plugin it uses for reviews. Once they agree, it starts a run that spends credits and opens a draft pull request. It never merges.
+
+   They start it when they're ready to spend.
 
 ### harness-vet
 
