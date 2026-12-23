@@ -44,7 +44,7 @@ func TestDecidePipedScript(t *testing.T) {
 		{"cat", "", "cat <<'EOF' | bash\nmkfs.ext4 /dev/fake0\nEOF", ruleDisk, "/dev/fake0", "fixed"},
 		{"to another machine", "", "cat <<'EOF' | ssh box bash -s\nrm -rf /home/me\nEOF", "system", "/home/me", "fixed"},
 		{"to another machine's login shell", "", `echo 'docker volume rm app_db' | ssh box`, ruleVolume, "", "override"},
-		{"into Python", "", `echo 'import shutil; shutil.rmtree("/home")' | python3`, "system", "/home", "fixed"},
+		{"into Python", "", `echo 'import shutil; shutil.rmtree("/usr")' | python3`, "system", "/usr", "fixed"},
 		{"a script given by name reads it as data", "", `echo 'mkfs.ext4 /dev/fake0' | bash read.sh`, "", "", ""},
 		{"text for something else", "", `echo 'mkfs.ext4 /dev/fake0' | tee notes.txt; echo 'mkfs.ext4 /dev/fake0' | grep mkfs`, "", "", ""},
 		{"echo with options", "", `echo -n 'mkfs.ext4 /dev/fake0' | bash; echo -e 'cd /tmp\nmkfs.ext4 /dev/fake0' | sh`, ruleDisk, "/dev/fake0", "fixed"},

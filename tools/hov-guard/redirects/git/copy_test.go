@@ -89,7 +89,7 @@ func TestGitItselfKeepsWhatGitDoesNotMention(t *testing.T) {
 	has := func(script string) string { return strings.Replace(theirs, "%s", script, 1) }
 	for _, c := range []struct{ name, start, lose, file, want string }{
 		// Same size, in the second the index was written.
-		{"a quick edit", "printf aaaa >quick; git add quick; git commit -qm quick; touch -d @1700000000 quick .git/index; git update-index --refresh; printf bbbb >quick; touch -d @1700000000 quick .git/index",
+		{"a quick edit", "printf aaaa >quick; git add quick; git commit -qm quick; touch -t 202311142213.20 quick .git/index; git update-index --refresh; printf bbbb >quick; touch -t 202311142213.20 quick .git/index",
 			"sleep 1; git reset -q --hard", "quick", "bbbb"},
 		{"a file that became a folder", "rm tracked.txt; mkdir tracked.txt; echo in >tracked.txt/new", "git reset -q --hard", "tracked.txt/new", "in\n"},
 		{"a folder that became a file", "mkdir d; echo a >d/a; git add d; git commit -qm d; rm -r d; echo flat >d", "git reset -q --hard", "d", "flat\n"},

@@ -116,12 +116,12 @@ func TestHook(t *testing.T) {
 	if got := p.refusal(later); got != "" {
 		t.Errorf("refused, though the stand-in checks it: %s", got)
 	}
-	if p.refusal("PATH=/usr/bin:$PATH; "+later) == "" {
+	if p.refusal("PATH=/bin:$PATH; "+later) == "" {
 		t.Error("let through a command that moves the stand-in")
 	}
 	for _, first := range []string{"alias rm=/bin/rm; ", "if enable -f x y; then :; fi; ", "eval 'hash -p /bin/rm rm'; ", "export PATH=/bin; ",
 		"BASH_CMDS[rm]=/bin/rm; ", "BASH_ALIASES[rm]=/bin/rm; ", "X=1 hash -p /bin/rm rm; ", "builtin hash -p /bin/rm rm; ", "rm() { /bin/rm \"$@\"; }; ",
-		"export PATH=\"/usr/bin:$PATH\"; ", "read -r PATH </tmp/p; ", "for PATH in /bin; do :; done; ", "PATH=$OTHER:$PATH; ", "unset PATH; "} {
+		"export PATH=\"/bin:$PATH\"; ", "read -r PATH </tmp/p; ", "for PATH in /bin; do :; done; ", "PATH=$OTHER:$PATH; ", "unset PATH; "} {
 		if p.refusal(first+later) == "" {
 			t.Errorf("let through a command that starts with %s", first)
 		}
@@ -165,7 +165,7 @@ func TestHook(t *testing.T) {
 	other := filepath.Join(filepath.Dir(p.env), "sessionstart-hook-2.sh")
 	for text, refused := range map[string]bool{
 		"export PATH=\"$PATH:/usr/bin\"\n": false,
-		"export PATH=\"/usr/bin:$PATH\"\n": true,
+		"export PATH=\"/bin:$PATH\"\n": true,
 	} {
 		if err := os.WriteFile(other, []byte(text), 0o600); err != nil {
 			t.Fatal(err)
