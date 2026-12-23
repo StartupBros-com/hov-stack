@@ -1,6 +1,6 @@
 ---
 name: product-video
-description: Build or edit deterministic product walkthroughs, SaaS demo videos, feature tours, launch clips, narrated browser tours, and captioned screen recordings. Use whenever a user asks to record a product flow, turn app screens into a video, create a walkthrough/demo/promo, improve an existing product video, or mechanically verify a rendered MP4—even when they do not mention Remotion.
+description: Build or edit deterministic product walkthroughs, SaaS demo videos, feature tours, launch films, cinematic teasers, narrated browser tours, and captioned screen recordings. Use whenever a user asks to record a product flow, turn app screens into a video, create a walkthrough/demo/promo, improve an existing product video, or mechanically verify a rendered MP4—even when they do not mention Remotion.
 compatibility: Requires Node 24, the repository pnpm toolchain, FFmpeg/FFprobe, and an installed Chrome-compatible browser. Required narrated OCR verification additionally needs Tesseract. Authenticated capture additionally requires the existing wsl-cdp profile and the repository-pinned Playwright capture runtime; the skill never installs browser tooling at runtime.
 ---
 
@@ -10,7 +10,7 @@ Produce product videos from source-traceable product material. A polished render
 
 ## Route the request
 
-1. **New ProductTour or promo:** read [workflow.md](references/workflow.md).
+1. **Launch film, teaser, trailer, sizzle or promo:** read [launch-film.md](references/launch-film.md). **New ProductTour:** read [workflow.md](references/workflow.md).
 2. **Narrated browser tour:** read [workflow.md](references/workflow.md), [capture.md](references/capture.md), and [qa.md](references/qa.md). Use `NarratedBrowserTour` V1 rather than modifying the legacy `ProductTour` composition.
 3. **Authenticated browser capture:** read [capture.md](references/capture.md) before opening or attaching to a browser.
 4. **Existing-video timing or composition edit:** preserve the accepted story and edit only the requested layer; then use [qa.md](references/qa.md).
@@ -20,7 +20,7 @@ Produce product videos from source-traceable product material. A polished render
 
 ## Non-negotiable boundaries
 
-- Use real product captures for real product screens. Rebuild only an explicitly stylized scene or one isolated element that must animate.
+- Use real product captures for real product screens. Rebuild only an explicitly stylized scene or one isolated element that must animate. A launch film may rebuild the interface under the rules in [launch-film.md](references/launch-film.md).
 - Use either committed fixtures or the intended walkthrough recipient's own read-only account through the product's supported impersonation flow. Never substitute demo data when the request is recipient-specific. Before recording, verify that the viewport contains only recipient-visible product state and no credentials, unrelated customer data, private communications, internal-only values, or secrets. V1 does not redact media or create a human-review/redaction receipt.
 - Never automate login, MFA, CAPTCHA, password entry, token entry, or account recovery. Attach only to the dedicated profile after the operator has authenticated it.
 - Narrated live capture is loopback-CDP only, fail-closed, and dry-run first. Persist only normalized cursor/click/element geometry/scroll/declared-route telemetry—never URLs, selectors, DOM text, storage, requests, or account data.

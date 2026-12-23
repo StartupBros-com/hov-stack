@@ -1,6 +1,6 @@
 # Upstream provenance
 
-This skill is locally authored. It does not fetch or update instructions at runtime.
+This skill is locally authored apart from the vendored text below. It does not fetch or update instructions at runtime.
 
 | Source                                                                  | Pinned revision                                                    | License/status                                                                                                                                                                                                                                                                                                                                                                                                         | Locally retained ideas                                                                                                                |
 | ----------------------------------------------------------------------- | ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -9,6 +9,16 @@ This skill is locally authored. It does not fetch or update instructions at runt
 | [Microsoft Playwright CLI](https://github.com/microsoft/playwright-cli) | `v0.1.18` / `ca196c297169a494ee5517584883eada60dc8d0e`             | Apache-2.0; re-vetted 2026-09-02: npm tarball SHA-512 and `gitHead` match the pinned commit, current pnpm audit reports zero advisories, no lifecycle scripts. The CLI wrapper is not installed: sandbox proof showed `run-code` removes Node globals and writes session snapshots. Its exact `playwright@1.63.0-alpha-2026-08-05` runtime dependency is pinned and called directly; bundled skills are not installed. | Direct CDP attachment and the screencast/chapter APIs, without CLI notifier or snapshot side effects                                  |
 | [video-shotcraft](https://github.com/Vincentwei1021/video-shotcraft)    | `c30d78438ef2e8c9cb2b620f19fecff13d982bd3`                         | Apache-2.0                                                                                                                                                                                                                                                                                                                                                                                                             | Real product captures, product-derived visual language, one idea per shot, rest frames, beat-aware pacing, fresh-context final review |
 | [Hyperframes](https://github.com/heygen-com/hyperframes)                | `v0.8.20` / `724796e2f03bad42fb3f698aff91179051b20609`             | Apache-2.0; not installed because its skills self-update at runtime                                                                                                                                                                                                                                                                                                                                                    | Durable brief/storyboard artifacts, source-traceable assets, midpoint and cut-adjacent contact-sheet inspection                       |
+
+## Vendored text
+
+`references/launch/` holds text copied from [dzhng/skills](https://github.com/dzhng/skills) at `2902c019c540835420f1b15ff36a5ca7143d36b6` (MIT, [LICENSE](references/launch/LICENSE)). It is a frozen copy, not tracked.
+
+- `cinematic.md`: `skills/graphics/cinematic-shot/SKILL.md`. Front matter and the pointer to its landing-page brief removed, links adjusted, heading renamed, first line added.
+- `look.md` and `shot-list-example.md`: its reference files, reformatted only.
+- `motion-graphics.md`: `skills/graphics/launch-video/SKILL.md`. Front matter removed, heading renamed, first line added, "package README" changed to "handoff", step 5 (reveal in Finder, commit the project) replaced with a local hand-over.
+
+`references/launch-film.md` is ours and settles where they conflict with this skill.
 
 ## Local adaptations
 
