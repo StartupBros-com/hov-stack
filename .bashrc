@@ -171,7 +171,9 @@ save() {
 # the only prior in-repo occurrence is a test stub). The probe must hit a
 # KEY-GATED endpoint: /health is auth-exempt, so it would report a proxy
 # "healthy" under a revoked key and the session would fail on its first real
-# request. /api/api-keys measured 1-2ms cold and warm on the live guard.
+# request. It must also accept an api-only key, which is all a machine needs, and
+# must not reach a provider. `/v1/models?client_version=` does both: the router
+# answers it from its own copy of the Codex catalog, about 7 ms on the live guard.
 # Fallback launches proxy-neutralized at BOTH layers — process env unset AND a
 # --settings overlay blanking the settings-level values — because live
 # settings.json also carries the proxy env and would otherwise re-arm it.
@@ -330,11 +332,14 @@ claude() {
     # The auth header rides a -K process-substitution config, never argv:
     # /proc/*/cmdline is world-readable, so an -H header would expose the key
     # to any process lister for the probe's lifetime.
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "${HOV_ROUTER_PROBE_TIMEOUT:-3}" \
+    # --max-filesize stops at the headers (the catalog is 900 KB), so curl exits
+    # nonzero on a good answer: read the status it printed, not its exit code.
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-filesize 1 --max-time "${HOV_ROUTER_PROBE_TIMEOUT:-3}" \
         -K <(printf 'header = "%s"\n' "${auth_hdr:-x-api-key: unset}") \
-        "$base_url/api/api-keys" 2>/dev/null) || code=000
-    case "$code" in
-        200)
+        "$base_url/v1/models?client_version=hov-launcher" 2>/dev/null) || :
+    case "${code:=000}" in
+        # 404: the key was accepted, but the router has just started and has no catalog yet.
+        200|404)
             if (( idle_default )) && [ "${API_FORCE_IDLE_TIMEOUT+x}" != x ]; then
                 # One child only. Existing SDKs and direct/native launches are
                 # untouched, and API_TIMEOUT_MS/gateway finite limits remain.
