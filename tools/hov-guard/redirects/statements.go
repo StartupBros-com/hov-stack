@@ -2,10 +2,19 @@ package main
 
 import "strings"
 
+// What a statement does to the data that is there.
+type loss int
+
+const (
+	sqlNoLoss   loss = iota
+	sqlEveryRow      // overwrites a value in every row
+	sqlRemoval       // removes a table, a column or its rows
+)
+
 // Recognize a narrow statement grammar, not SQL substrings. Stop rather
 // than resynchronize inside unfamiliar client directives, escapes, dollar
 // strings or bulk input. Non-matches remain review, not a read-only verdict.
-func sqlRemoval(text, tool string, strict bool) bool {
+func sqlLoss(text, tool string, strict bool) (found loss) {
 	mysql := tool == "mysql" || tool == "mariadb"
 	inDefinition := false
 	var stmt []string
@@ -15,7 +24,7 @@ func sqlRemoval(text, tool string, strict bool) bool {
 		case text == "" || text[0] == ';':
 			if len(stmt) > 0 {
 				if stmt[0] == "COPY" || stmt[0] == "DELIMITER" {
-					return false
+					return found
 				}
 				// A stored body has its own semicolons. Resume top-level
 				// checks after its standalone END, not after the first one.
@@ -23,25 +32,27 @@ func sqlRemoval(text, tool string, strict bool) bool {
 					inDefinition = len(stmt) != 1 || stmt[0] != "END"
 				} else if strict && storedBody(stmt, tool) {
 					inDefinition = true
-				} else if destructiveStatement(stmt, tool, strict) {
-					return true
+				} else if destructiveStatement(stmt, tool, strict) || strict && dropsColumn(stmt) {
+					return sqlRemoval
+				} else if strict && updatesEveryRow(stmt, tool) {
+					found = sqlEveryRow
 				}
 				stmt = stmt[:0]
 			}
 			if text == "" {
-				return false
+				return found
 			}
 			text = text[1:]
 		case strings.HasPrefix(text, "--") || mysql && text[0] == '#':
 			if mysql && text[0] == '-' && len(text) > 2 && text[2] > ' ' {
-				return false
+				return found
 			}
 			_, text, _ = strings.Cut(text, "\n")
 		case strings.HasPrefix(text, "/*"):
 			comment, rest, ok := strings.Cut(text[2:], "*/")
 			executable := mysql && (strings.HasPrefix(comment, "!") || strict && strings.HasPrefix(comment, "M!"))
 			if !ok || strings.Contains(comment, "/*") || executable {
-				return false
+				return found
 			}
 			text = rest
 		case strings.ContainsRune("'\"`", rune(text[0])):
@@ -50,7 +61,7 @@ func sqlRemoval(text, tool string, strict bool) bool {
 			for {
 				end := strings.IndexByte(text, quote)
 				if end < 0 || strings.ContainsAny(text[:end], `\`) {
-					return false
+					return found
 				}
 				text = text[end+1:]
 				if len(text) == 0 || text[0] != quote {
@@ -63,8 +74,14 @@ func sqlRemoval(text, tool string, strict bool) bool {
 			} else {
 				stmt = append(stmt, "_quoted")
 			}
+		case strict && tool == "psql" && (strings.HasPrefix(text, "::") || text[0] == '['):
+			n := len("::")
+			if text[0] == '[' {
+				n = 1
+			}
+			stmt, text = append(stmt, text[:n]), text[n:]
 		case text[0] == '$' || text[0] == '\\' || text[0] == '[' || text[0] == ':':
-			return false
+			return found
 		case sqlLetter(text[0]):
 			i := 1
 			for i < len(text) && (sqlLetter(text[i]) || text[i] >= '0' && text[i] <= '9') {
@@ -156,4 +173,54 @@ func destructiveStatement(s []string, tool string, strict bool) bool {
 		target = target[2:]
 	}
 	return len(target) == 0 || len(target) == 1 && (target[0] == "CASCADE" || target[0] == "RESTRICT")
+}
+
+// What ALTER TABLE can drop that holds no data. Anything else after DROP is a column,
+// with or without the word, or in MySQL a partition with its rows.
+var dropsNoData = map[string]bool{"CONSTRAINT": true, "DEFAULT": true, "NOT": true, "INDEX": true, "KEY": true, "PRIMARY": true,
+	"FOREIGN": true, "CHECK": true, "IDENTITY": true, "EXPRESSION": true}
+
+// dropsColumn reports ALTER TABLE ... DROP of something that holds data.
+func dropsColumn(s []string) bool {
+	if len(s) < 5 || s[0] != "ALTER" || s[1] != "TABLE" {
+		return false
+	}
+	for i := 3; i+1 < len(s); i++ {
+		if s[i] != "DROP" {
+			continue
+		}
+		what := s[i+1]
+		if what == "IF" && i+3 < len(s) && s[i+2] == "EXISTS" {
+			what = s[i+3]
+		}
+		if sqlLetter(what[0]) && !dropsNoData[what] {
+			return true
+		}
+	}
+	return false
+}
+
+// updatesEveryRow reports an UPDATE that nothing narrows: no WHERE of its own, and in
+// MySQL no LIMIT. One inside brackets belongs to a query in the statement. A SQLite file
+// is mostly an agent's own, and is left alone.
+func updatesEveryRow(s []string, tool string) bool {
+	if s[0] != "UPDATE" || tool == "sqlite3" {
+		return false
+	}
+	depth, sets := 0, false
+	for _, word := range s[1:] {
+		switch word {
+		case "(":
+			depth++
+		case ")":
+			depth--
+		case "SET":
+			sets = sets || depth == 0
+		case "WHERE", "LIMIT":
+			if depth == 0 {
+				return false
+			}
+		}
+	}
+	return sets
 }

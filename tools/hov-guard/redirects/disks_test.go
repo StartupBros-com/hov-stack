@@ -52,6 +52,7 @@ func TestDecideDiskWrites(t *testing.T) {
 		{"parted that prints", "", "sudo parted /dev/fake0 print", "", "", ""},
 		{"parted that prints in bytes", "", "sudo parted -s /dev/fake0 unit B print free", "", "", ""},
 		{"parted that lists", "", "sudo parted -l", "", "", ""},
+		{"a FAT file system", "", "sudo mkdosfs -I /dev/fake0", ruleDisk, "/dev/fake0", "fixed"},
 		{"cryptsetup that formats", "", "sudo cryptsetup -q luksFormat /dev/fake0", ruleDisk, "/dev/fake0", "fixed"},
 		{"cryptsetup that erases the keys", "", "sudo cryptsetup luksErase /dev/fake1", ruleDisk, "/dev/fake1", "override"},
 		{"cryptsetup that opens", "", "sudo cryptsetup open /dev/fake0 data", "", "", ""},
