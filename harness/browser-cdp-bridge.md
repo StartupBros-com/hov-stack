@@ -102,8 +102,7 @@ Every constant is load-bearing:
 - `wsl-cdp mcp-add` — writes a per-repo `.mcp.json` entry for
   `chrome-devtools-mcp --browserUrl=http://127.0.0.1:9223` in the CWD. Per-repo by
   policy: stdio MCP servers multiply per-session RAM across ~20 concurrent
-  sessions and harness-doctor check 3 warns on new global stdio
-  ([[cc-mcp-architecture]]). The CLI is the default agent surface (CLI-over-MCP
+  sessions ([[cc-mcp-architecture]]). The CLI is the default agent surface (CLI-over-MCP
   doctrine); reach for the MCP server for long autonomous browse loops in a
   specific repo. `--browserUrl` chosen over playwright-mcp's `--cdp-endpoint`
   because the URL survives browser restarts. Page ids do not survive server

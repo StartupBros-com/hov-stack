@@ -32,7 +32,6 @@
 #                                      installer in this repo calls it since the root
 #                                      install.sh was removed
 #   lib/check.sh                     — manifest_check verifies them, read-only
-# harness-doctor.sh §10c runs that check with a named dotfiles checkout's own copy.
 #
 # Paths are repo-relative on the left, $HOME-relative on the right. No leading
 # slashes, no ~, no $HOME — both consumers prefix their own roots so the whole
@@ -71,8 +70,7 @@ DOTFILES_LINKS=(
   # leaderboard submissions (dotfiles#446). pnpm-rc precedent: live config nothing
   # owned. settings.json is deliberately ABSENT: tokscale rewrites it via atomic
   # rename, which replaces a symlink with a plain file (config set / autosubmit /
-  # TUI all save; plain submit never does) — it stays vendor-owned and is
-  # surveilled field-level by harness-weekly instead (plan R14).
+  # TUI all save; plain submit never does) — it stays vendor-owned (plan R14).
   "config/tokscale/custom-pricing.json|.config/tokscale/custom-pricing.json"
   # ccusage pricing overrides for better-ccflare route aliases that Codex logs
   # as its model (priced $0 otherwise, which makes straude.com abort a whole
@@ -180,8 +178,8 @@ DOTFILES_COPIES=(
 
 # The harness tree: the directories and files that sit at the repo root because
 # the root mirrors ~/.claude (the former mirror directory, flattened 2026-10).
-# ./setup installs them under ~/.claude or reads them in place, and harness-doctor
-# §10 checks those links; manifest_check only counts the entries as covered (§10c)
+# ./setup installs them under ~/.claude or reads them in place;
+# manifest_check only counts the entries as covered
 # and skips live links that point into them (scan c). skills-stack is linked only by
 # ./setup, one link per skill into ~/.claude/skills, the way it links the pack under
 # plugins/hov-stack/skills; sync.sh leaves both alone. config/ is deliberately

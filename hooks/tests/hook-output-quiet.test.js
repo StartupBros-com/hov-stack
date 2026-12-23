@@ -223,7 +223,7 @@ const ALLOWLIST = [
   {
     file: 'lib/stray-dot-git.js',
     text: 'process.stdout.write(`${describe(f)}\\n`)',
-    reason: 'CLI output (--check for harness-doctor, --heal by hand), not a hook entry; '
+    reason: 'CLI output (--check and --heal by hand), not a hook entry; '
       + 'the SessionStart path returns its text through launchpad-advisory.js',
   },
   {

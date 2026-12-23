@@ -9,10 +9,8 @@
 # `set -uo pipefail` of its own -- each caller already sets its own shell
 # options, and sourcing this must not silently change them.
 #
-# Consumers today: scripts/dispatcher-ledger.sh, scripts/harness-weekly.sh
-# (dispatcher keep-rate section) and scripts/lib/wt-roots.sh (cfg_get only).
-# dispatcher-tick.sh, dispatcher-status.sh and harness-doctor check 28 were
-# the other consumers until the dispatcher retired.
+# Consumers today: scripts/dispatcher-ledger.sh and scripts/lib/wt-roots.sh
+# (cfg_get only).
 
 # dispatcher_ledger_file(): echoes the ledger path -- DISPATCHER_LEDGER_FILE
 # if set, else the compiled-in default. Every caller that used to inline

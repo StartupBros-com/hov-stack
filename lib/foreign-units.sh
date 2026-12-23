@@ -2,8 +2,8 @@
 # shellcheck shell=bash
 #
 # foreign-units.sh — the foreign-unit register: --user units another repository owns,
-# which sync.sh's undeclared-unit check, scripts/unit-health.sh and
-# scripts/harness-doctor.sh must not report as nobody's.
+# which sync.sh's undeclared-unit check and scripts/unit-health.sh
+# must not report as nobody's.
 #
 # It has two halves. sync.sh's UNITS_FOREIGN="..." line names the units of public
 # repositories. A host's own units (a private repository's timers) are named in

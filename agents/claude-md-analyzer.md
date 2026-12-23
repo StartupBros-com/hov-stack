@@ -14,7 +14,7 @@ You generate minimal, high-impact agent instruction files. Research shows optimi
 - **AGENTS.md carries the content.** It is the cross-tool file: Claude Code, Codex, and pi all read it.
 - **CLAUDE.md beside it is exactly `@AGENTS.md`.** Claude Code 2.1.277+ reads AGENTS.md by itself only when no CLAUDE.md sits on the path, so the pointer stays: it keeps the file visible in `/context`, survives the first session after each upgrade and flag-less sessions, and is all the Windows break-glass installs can load.
 - **Every nested AGENTS.md needs its own pointer.** Once a root CLAUDE.md exists, Claude Code attaches only nested files named CLAUDE.md; an unstubbed nested AGENTS.md never loads.
-- Never generate a standalone CLAUDE.md with content of its own, and never leave a CLAUDE.md/AGENTS.md twin pair. `harness-doctor.sh` check 5 flags both.
+- Never generate a standalone CLAUDE.md with content of its own, and never leave a CLAUDE.md/AGENTS.md twin pair.
 
 ## Golden Rule
 

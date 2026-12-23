@@ -1248,10 +1248,8 @@ fi
 
 # The shipped service is a plan-only template (DRY_RUN=1, orphan stops and volume
 # reap off) that opts into strict failures and never enables idle stops (a quiet
-# checkout is still someone's); the weekly report requests additive JSON while retaining its
-# named counter.
+# checkout is still someone's).
 service=$(cat "$REPO/systemd/docker-hygiene.service")
-weekly=$(cat "$REPO/scripts/harness-weekly.sh")
 contains "$service" "Environment=STRICT=1" "scheduled hygiene opts into strict mode"
 omits "$service" "Environment=STOP_IDLE=1" "scheduled hygiene does not enable idle-stack stop"
 contains "$service" "Environment=DRY_RUN=1" "shipped template is plan-only: DRY_RUN=1, nothing is deleted until the reader flips it"
@@ -1259,8 +1257,6 @@ contains "$service" "Environment=STOP_ORPHANS=0" "shipped template is plan-only:
 contains "$service" "Environment=REAP_VOLUMES=0" "shipped template is plan-only: undeclared Supabase volume reap is off"
 contains "$(cat "$REPO/systemd/docker-hygiene.timer")" "OnCalendar=*-*-* 01:50:00" "hygiene timer fires daily (#1627)"
 contains "$service" "Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "scheduled hygiene carries the house PATH so supabase resolves under the user manager (#1555)"
-contains "$weekly" "DRY_RUN=1 JSON=1 \"\$SCRIPTS/docker-hygiene.sh\"" "weekly report surfaces additive hygiene JSON"
-contains "$weekly" "docker-flagged:" "weekly report preserves existing Docker counter consumer"
 
 # ---- REAP_VOLUMES (issue #1627) ----
 # Only a dangling, Supabase-labelled volume whose project no checkout under

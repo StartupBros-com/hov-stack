@@ -171,7 +171,7 @@ OUTCOME_FILE=$STATE_DIR/last-outcome.tsv
 # tsv_clean_cell <value> — formula-injection guard for a TSV cell.
 #
 # history.tsv and last-outcome.tsv are meant to be greppable AND spreadsheet-
-# openable (weekly sweep reads one, a human might double-click the other). The
+# openable (a script reads one, a human might double-click the other). The
 # `reason` field embeds free text from upstream release notes and error output,
 # so an untrusted string can land in it. Two hazards, same fix pstack's
 # show-me-your-work/scripts/log.sh clean() applies at log.sh:30-37: a raw tab,
@@ -197,8 +197,8 @@ tsv_clean_cell() {
 # notifier is a WSL->Windows PowerShell path absent on every other host.
 # Without this, a gate refusing every candidate for a month -- stale pin, broken
 # contract -- is indistinguishable from a healthy one everywhere the harness
-# looks, because the weekly sweep reads only systemd's Result= and a refusal
-# leaves that at success by design.
+# looks, because systemd's Result= stays at success on a refusal
+# by design.
 #
 # Written temp-then-rename so a reader never sees a half-line, and so this never
 # truncates the record it is replacing if the write dies midway.
@@ -271,7 +271,7 @@ check() { # file, expected
     # So "any nonzero exit is untrustworthy" -- which is what this said for one
     # round -- condemns EVERY blocked case in the corpus. Measured: all 26
     # blocked cases reported CRASHED, `CONTRACT_ONLY=1` exited 1, and
-    # harness-weekly turned that into "dcg enforcement contract FAILED -- the
+    # the weekly report turned that into "dcg enforcement contract FAILED -- the
     # guard may have stopped firing" every week, forever, on a healthy guard.
     # A WARN that is always on is one that gets muted, which is the exact
     # failure this file was written against.
@@ -324,8 +324,8 @@ if [ "$CONTRACT_ONLY" = "1" ]; then
   fi
   floor $((n_b + n_a)) "$MIN_CONTRACT_CASES" "dcg contract corpus" || exit 1
   if [ $((bad_b + bad_a)) -ne 0 ]; then
-    # ^WARN is what harness-weekly greps to fire the toast — an enforcement
-    # invariant breaking is precisely the case that must not sit in a log.
+    # An enforcement invariant breaking is a WARN and a nonzero exit, so a caller
+    # cannot read it as a clean run.
     echo "WARN dcg contract violated: $((bad_b + bad_a)) case(s) — the live guard is not behaving as this harness expects (see misses above)"
     exit 1
   fi
@@ -343,7 +343,7 @@ json=$("$BIN" update --check --format json --refresh 2>/dev/null) || {
   # broken and that is an ERROR. If it runs but the update check failed, the
   # likeliest cause really is a transient network, which must not page a laptop
   # that slept through the night -- so that stays exit 0, but it is now RECORDED
-  # rather than merely printed, and the weekly reader surfaces a run of them.
+  # rather than merely printed.
   if ! "$BIN" --version >/dev/null 2>&1; then
     err "guard binary at $BIN cannot report a version — it is broken, not offline"
   fi
@@ -365,7 +365,7 @@ if [ "$avail" != "true" ]; then
 fi
 
 if [ "$DRY_RUN" != "0" ]; then
-  # Match the Claude Code staleness convention already in harness-weekly: a
+  # Claude Code staleness convention: a
   # minor/major gap is worth a toast, a patch or two is not. Updates stay
   # deliberate (CLAUDE.md autonomy rules) — this only ever reports.
   # ANY gap is a WARN here, patch included. The "within tolerance" carve-out this
@@ -530,7 +530,7 @@ record_outcome PROMOTED "v$latest" "promoted from v$cur; $total/$total contract 
 # The TRACKED copy (dotfiles settings.json) names the symlink and records
 # no version (dotfiles#1201), so nothing in the repo needs to move on a promote;
 # `sync.sh reconcile-dcg` re-points the live file and retires the superseded
-# registration. harness-doctor 11b is the standing check that live == symlink.
+# registration.
 if [ -x "$HERE/../sync.sh" ]; then
   if "$HERE/../sync.sh" reconcile-dcg >/dev/null 2>&1; then
     echo "  live hook re-pointed to v$latest (~/.claude/settings.json; the repo keeps naming the symlink)"

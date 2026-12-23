@@ -10,8 +10,8 @@
 #   wt-sweep.service runs weekly with Environment=DRY_RUN=0 and no ROOT, so the
 #   automated worktree GC had never once swept dotfiles. It did not error or warn;
 #   it printed `removed:8` across all of ~/SITES and read as a healthy sweep. With
-#   $HOME included the same invocation plans 31. harness-weekly.sh calls it
-#   DRY_RUN=1 with no ROOT either, so the weekly *plan* never surfaced the backlog
+#   $HOME included the same invocation plans 31. The weekly report called it
+#   DRY_RUN=1 with no ROOT either, so its *plan* never surfaced the backlog
 #   and the 2026-08-12 manual reclaim (528 -> 72 worktrees, ~46 GB) silently
 #   re-accumulated. A tool whose target is out of scope reports success either way,
 #   which is why this went 15 days unnoticed.

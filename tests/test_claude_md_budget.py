@@ -43,7 +43,7 @@ DATED_CITATION_RE = re.compile(
 # focused code review of the same PR then showed the bare `docs/solutions`
 # alternative had the identical hole (bare prose satisfies it) and that the
 # extension list wrongly excluded `.sh`, the form CLAUDE.md already uses for
-# harness-doctor.sh and wt-done.sh; both are closed here.
+# the retired harness-doctor.sh and wt-done.sh; both are closed here.
 POINTER_RE = re.compile(
     r"`[^`\s]*/[^`\s]*\.(?:md|py|sh|js)`"   # backticked path with a directory separator
     r"|`docs/solutions[^`]*`"              # backticked learnings reference

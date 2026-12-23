@@ -4,7 +4,7 @@
 # overlay's value overrides this file's, and its list replaces this file's list: omp combines
 # overlay lists only for settings that declare a merge rule, and disabledProviders,
 # enabledModels and skills.customDirectories declare none. A private overlay that sets
-# disabledProviders repeats the two entries below (harness-doctor 10e3 checks the merged list).
+# disabledProviders repeats the two entries below.
 # Path-free: the same file on every host.
 
 # antigravity-cli stays off: Google's pilot covers the google-ai-ultra provider only.

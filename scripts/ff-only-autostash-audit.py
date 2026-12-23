@@ -2,10 +2,9 @@
 """ff-only-autostash-audit.py: every scripted fast-forward-only site switches autostash off.
 
 Ceremony Test (harness/evidence-regime.md §1):
-  consumer     harness-doctor.sh check 30 (Monday harness-weekly), and
-               tests/test_ff_only_autostash_audit.py, whose live-repo
+  consumer     tests/test_ff_only_autostash_audit.py, whose live-repo
                case runs this against the checkout on every PR.
-  gate         a finding turns the doctor red and fails the python suite; a
+  gate         a finding fails the python suite; a
                corpus it cannot inventory exits 2 and is reported as "did NOT
                run", never as clean.
   defect       OBSERVED, twice: lib/repo-update.sh passed its own planted
@@ -66,7 +65,7 @@ for that false positive is to spell the sentence without the flag.
 
 Usage: ff-only-autostash-audit.py [--root DIR] [--floor N]
 Exit: 0 clean, 1 findings, 2 corpus unavailable, below the site floor, or
-crashed (harness-doctor friendly). One "WARN <path>:<line>: <why>" per
+crashed. One "WARN <path>:<line>: <why>" per
 finding, then a one-line tally.
 """
 

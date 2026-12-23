@@ -5,7 +5,7 @@
 > `dispatcher-status.sh`) and the owner fleet it fed were removed; the
 > merge-and-end rule in `CLAUDE.md` is the successor.
 > `dispatcher-ledger.sh` and `dispatcher-cost.py` stay as the ledger readers
-> that claude-loop, harness-doctor and harness-weekly still consume. The
+> that claude-loop still consumes. The
 > rungs below are history.
 
 The always-on work dispatcher (issue #444; plan
@@ -103,12 +103,10 @@ disabled; you run ticks by hand:
   unreadable timer state, last-trigger time, or ledger is broken, not
   healthy. Ledger mtime is not a signal: an idle tick appends no row, so an
   empty backlog read as a stall (it did, 2026-09-17), and a healthy run
-  appends nothing between launched and ended. The row is read weekly by
-  harness-doctor section 27, which bounds detection latency; doctor check 28
-  owns ledger integrity.
+  appends nothing between launched and ended. `scripts/deferral-watch.sh`, run
+  by hand, evaluates the row.
 - Append the audit row.
-- Update `RUNG=1` in `config/dispatcher.env` (doctor check 28 reads it:
-  a missing ledger warns at rung >= 1).
+- Update `RUNG=1` in `config/dispatcher.env`.
 
 **Calibration owned at this rung:** `YIELD_MAX`, `YIELD_ALLOWLIST`, and
 `MAX_USD` in `dispatcher.env`. Known headless automation (e.g. the weekly

@@ -2,7 +2,7 @@
 # Git configuration bootstrap — registers the tracked config, sets nothing else.
 #
 # All shared settings live in git/config.shared (tracked, reviewed, drift-checked
-# by harness-doctor §10c via lib/check.sh (e)). This script only splices that file
+# by manifest_check in lib/check.sh (e)). This script only splices that file
 # into ~/.gitconfig
 # via include.path and reports what remains genuinely machine-local. Re-running
 # is always safe; the include is registered exactly once.

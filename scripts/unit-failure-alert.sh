@@ -1,15 +1,13 @@
 #!/usr/bin/bash
 # unit-failure-alert.sh: page the operator the moment a systemd --user unit
-# fails, instead of waiting for the Monday doctor to notice (issue #476).
+# fails (issue #476).
 #
-# WHY: harness-doctor.sh already asserts ExecMainStatus rather than mere timer
-# liveness, and it fires correctly — but it runs weekly while the jobs it
-# watches run daily, so a failure starting Tuesday is invisible for up to six
-# days. backup-harness burned three outages inside that window (2026-08-05,
+# WHY: a weekly check of daily jobs left a failure starting Tuesday invisible for
+# up to six days. backup-harness burned three outages inside that window (2026-08-05,
 # 2026-08-10, 2026-08-20; the last ran six consecutive nights). A silently
 # failing backup is strictly worse than no backup, because you believe you have
-# one. This closes the signal half; the weekly doctor stays the backstop for the
-# case OnFailure= structurally cannot catch — a timer that never fired at all.
+# one. This closes the signal half. OnFailure= structurally cannot catch a timer
+# that never fired at all.
 #
 # Usage: unit-failure-alert.sh <failed-unit-name>
 #   Wired as: OnFailure=harness-unit-failure-alert@%n.service

@@ -10,7 +10,7 @@
 #
 # Ceremony Test (HARNESS.md § Doctrine):
 #   consumer    — an operator on a host with no OS updater for omp (omp/README.md, Install step
-#                 1); harness-doctor 10e3 runs --check where it installed; omp/bin/omp and
+#                 1); omp/bin/omp and
 #                 bin/hov-omp run what it installs.
 #   gate        — the sha256 omp/OMP_VERSION pins for this platform, fail-closed (no line, no
 #                 install); then `--version` on the staged copy must report the pin before it is

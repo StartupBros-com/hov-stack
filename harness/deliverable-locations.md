@@ -476,7 +476,7 @@ rule from the always-on sentence in CLAUDE.md and get fixed when they actually d
 
 - `/eli5` and `/show-me`: landing path plus `open-deliverable`.
 - memory-dream: keeps `preview.html` in its patch-set directory (`~/.claude/logs/memory-dream/passes/<ts>/`,
-  a body-bearing file a `harness-weekly.sh` run prunes after 90 days; its timer retired 2026-10-17) and opens it with `open-deliverable`
+  a body-bearing file, so remove old sets by hand) and opens it with `open-deliverable`
   through the plugin's `preview_opener` key in `memory-dream.json`, never a Windows-home
   copy plus PowerShell `Start-Process`.
 - design-rails' `decide.mjs --open`: `claude-env.sh` exports

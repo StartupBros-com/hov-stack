@@ -17,7 +17,7 @@
  * a recycled PID cannot resurrect a dead session's file. Claude Code never
  * cleans this directory up (401/414 files were dead at introduction,
  * 2026-08-08), so the registry is only trustworthy with the janitor below
- * running; harness-weekly calls `--prune-stale` weekly.
+ * running. Nothing schedules it: run `--prune-stale` by hand.
  */
 
 const fs = require('fs');

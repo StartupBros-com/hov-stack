@@ -319,7 +319,7 @@ brc=$?
 #     crashes. This is the regression case: for one round the rule was "any
 #     nonzero exit is untrustworthy", and since dcg exits 1 on BLOCKED that made
 #     every blocked case in the 26-case corpus unknown — CONTRACT_ONLY=1 exited 1
-#     and harness-weekly printed "the guard may have stopped firing" every week,
+#     and the weekly report printed "the guard may have stopped firing" every week,
 #     forever, on a healthy guard. Measured against the live binary before the
 #     fix, not hypothesised.
 H=$(contract_env realexit real-exit-convention); rc=$(run_contract "$H")
@@ -339,7 +339,7 @@ H=$(contract_env okc ok); rc=$(run_contract "$H")
 
 # 11-13. record_outcome's TSV formula-injection guard. `reason` carries free
 # text from upstream release notes and error output, so an untrusted string can
-# reach history.tsv -- a file the weekly sweep greps AND a human might open in a
+# reach history.tsv -- a file scripts grep AND a human might open in a
 # spreadsheet. Same guard pstack's show-me-your-work/scripts/log.sh clean()
 # applies at log.sh:30-37 (dotfiles#1202, pstack vet 2026-09-18).
 cat > "$TMP/sanitize-probe.sh" <<'EOS'

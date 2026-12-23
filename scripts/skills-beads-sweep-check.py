@@ -21,7 +21,7 @@ the note is missing (the layer is off).
 
 Usage: skills-beads-sweep-check.py [--skills-dir PATH] [--json] [--gate]
   --gate  exit 1 if critical_count > 0 (PR completion proof); default exit 0
-          so harness-doctor (which parses the JSON) never sees a hard failure.
+          so a caller that parses the JSON never sees a hard failure.
 """
 
 import argparse

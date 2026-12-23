@@ -3,8 +3,7 @@
 #
 # profile.sh — resolve this machine's declared role from hosts.tsv.
 #
-# Consumers: sync.sh (timer enable-set, push authority),
-#            scripts/harness-doctor.sh (flags an unmapped host).
+# Consumer: sync.sh (timer enable-set, push authority).
 #
 # Fails CLOSED. An unmapped machine gets no role, and callers must treat that as
 # an error rather than guessing: guessing "satellite" would silently disable a

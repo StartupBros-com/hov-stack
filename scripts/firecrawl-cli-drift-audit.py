@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """KTD11: compare the hand-maintained verb map with offline vendor help.
 
-Consumer: harness-doctor check 32 and its planted-negative shell suite.
+Consumer: a run by hand (bin/firecrawl_cli.py names it when vendor output changes)
+and its planted-negative shell suite.
 Help-text drift only: silent Spark 1 -> spark-2 routing and the parse format
 undercount pass unchanged help. Billing and model routing need manual review.
 CLI 1.26.25 scrape/parse --only-main-content names the API default without

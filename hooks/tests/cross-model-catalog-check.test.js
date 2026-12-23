@@ -1,12 +1,10 @@
 'use strict';
 /**
- * cross-model-catalog-check: the standalone auditor behind harness-doctor's
- * check 33 (#1355 / #1356). In-process tests use explicit options and temp
+ * cross-model-catalog-check: the standalone auditor of the pinned cross-model
+ * Codex model (#1355 / #1356). In-process tests use explicit options and temp
  * fixtures to cover the catalog policy, including cache freshness, per-model
- * meters, and ranking. The bash-level fixtures cover the doctor's JSON (WARN
- * wiring, floor accounting, the typed contract). This file pins the JSON
- * contract and the branches harness-doctor.sh cannot reach on its own
- * (schema shape, staleness and future boundaries, exclusive repo buckets
+ * meters, and ranking. This file pins the JSON
+ * contract and its branches (schema shape, staleness and future boundaries, exclusive repo buckets
  * that always sum to repos.discovered, CE's peer-resolution rule).
  */
 const { test } = require('node:test');
@@ -71,7 +69,7 @@ function writeConfig(repo, file, body) {
   fs.writeFileSync(path.join(repo, '.compound-engineering', file), body);
 }
 
-/** The exclusive-bucket invariant the doctor's jq contract also enforces. */
+/** The exclusive-bucket invariant every result keeps. */
 function assertCountsReconcile(result) {
   const r = result.repos;
   assert.strictEqual(r.checked + r.skipped_other_peer + r.skipped_no_plugin + r.unreadable, r.discovered, `buckets must sum to discovered: ${JSON.stringify(r)}`);

@@ -12,7 +12,7 @@ Reads ~/.claude/projects/*/*.jsonl (main sessions only) and reports: where auto-
 where it lands (context after), compactions per session, the context histogram, and how many >20k-token cache
 re-writes are compaction-adjacent vs unexplained. Consumer: the autoCompactWindow decision (dotfiles PR #1255
 follow-up, 2026-09-20). Re-run after changing the window to compare the "ctx BEFORE compaction" line and the
-histogram; delete this script once the window is settled and the check has moved into harness-weekly or nowhere.
+histogram; delete this script once the window is settled and nothing still needs the check.
 Baseline 2026-09-20 (window = CC default ~967k): before median 901k / p90 999k, after median 79k, 13.5% of
 long-session requests above 800k, histogram flat ~12% per 100k band from 100k to 800k.
 Re-baselined 2026-09-22 after #1313 (requests counted once per message.id; the 2026-09-20 line above counted records,

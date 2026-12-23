@@ -10,9 +10,8 @@
 #   "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 180,
 #     "command": "[ ! -x \"$HOME/.claude/scripts/comment-check-hook.sh\" ] || exec \"$HOME/.claude/scripts/comment-check-hook.sh\""}]}]
 # The same line under "PostToolUse" gives the older mode: context after `gh pr create`.
-# It lives under scripts/, not hooks/, because harness-doctor warns about any file under
-# hooks/ that the live settings.json does not register, and on an install without the
-# registration this file would read as an orphan.
+# It lives under scripts/, not hooks/, because an install without the registration
+# would otherwise hold an unregistered file under hooks/.
 #
 # The gate: a Bash call runs this on every command, so Python starts only when the payload can
 # matter. Before the command (PreToolUse), that is a payload naming `push` or a `.sh` script,

@@ -11,8 +11,7 @@
 # lens/collect agents are exercised only by live runs (first on a real PR:
 # dotfiles #1337's own review, 2026-09-23).
 #
-# EXTRACTION APPROACH: same shape as skills-localize-names.test.sh and
-# harness-weekly-tokscale.test.sh -- sed-extract the marked blocks out of the
+# EXTRACTION APPROACH: same shape as skills-localize-names.test.sh -- sed-extract the marked blocks out of the
 # REAL shipped script (never a hand-copied reimplementation) into a scratch
 # Node file, with a sanity check so a rename/restructure of the markers fails
 # this suite loudly instead of silently testing stale code.

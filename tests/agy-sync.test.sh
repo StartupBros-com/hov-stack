@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hermetic contract tests for public agy/sync.sh + agy/lib/render.js +
-# harness-doctor check 10e1 + ./setup silent-when-absent / active-when-present.
+# ./setup silent-when-absent / active-when-present.
 #
 # Runs entirely under a scratch HOME/TMP with stubbed binaries (including a
 # jq-free PATH assertion proving zero jq dependency).
@@ -8,7 +8,6 @@ set -uo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 SYNC=$REPO/agy/sync.sh
-DOCTOR=$REPO/scripts/harness-doctor.sh
 TMP=$(mktemp -d /tmp/agy-sync-test.XXXXXX) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
@@ -363,34 +362,7 @@ out=$(run_sync "$H" check 2>&1); rc=$?
 assert_contains "$out" "BROKEN: the hov-stack-guard hook hit its error fallback" "launcher fallback caught by check"
 assert_contains "$out" "DRIFT:" "unrelated drift still reported alongside broken guard"
 
-# 9. harness-doctor check 10e1 reports ok when synced and WARN on DRIFT.
-H=$(make_env doctor)
-run_sync "$H" install >/dev/null 2>&1 || bad "doctor setup install"
-STUB=$H/stubbin
-mkdir -p "$STUB"
-for n in systemctl cass agy; do
-  printf '#!/usr/bin/env bash\nexit 0\n' >"$STUB/$n"
-  chmod +x "$STUB/$n"
-done
-JQ_DIR=$(dirname "$(command -v jq)")
-DOC_PATH="$H/home/.local/bin:$STUB:$JQ_DIR:$NODE_DIR:/usr/bin:/bin"
-doc_10e1() {
-  HOME="$H/home" PATH="$DOC_PATH" HOV_STACK="$REPO" \
-  CLAUDE_MEMORY_LIVE_ROOT="$H/home/.claude/projects" \
-  CLAUDE_MANAGED_SETTINGS_LOCK="$H/home/.claude/installed-managed-settings.json" \
-  HARNESS_DOCTOR_SKIP_TESTS=1 \
-  SYNC_EXAMINED=1 SYNC_STATUS=0 CODEX_OUTPUT="in sync" CODEX_STATUS=0 \
-  COLLISION_OUTPUT="" COLLISION_STATUS=0 SWEEP_OUTPUT="" SWEEP_STATUS=0 \
-    bash "$DOCTOR" 2>&1 | sed -n '/== 10e1\./,/== 10e2\./p'
-}
-out=$(doc_10e1)
-assert_contains "$out" "ok: agy config in sync with repo" "doctor 10e1 ok"
-assert_omits "$out" "WARN:" "doctor 10e1 clean"
-printf 'drifted\n' >"$H/home/.gemini/config/AGENTS.md"
-out=$(doc_10e1)
-assert_contains "$out" "WARN: agy " "doctor 10e1 flags drift"
-
-# 10. ./setup integration: silent no-op without agy on PATH; installs + passes --check with agy on PATH.
+# 9. ./setup integration: silent no-op without agy on PATH; installs + passes --check with agy on PATH.
 H=$(make_env setup-e2e)
 mkdir -p "$H/stub-no-agy" "$H/stub-with-agy"
 cat >"$H/stub-with-agy/agy" <<'SH'

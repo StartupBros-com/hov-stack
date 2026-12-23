@@ -81,7 +81,7 @@ if [[ $out != *"takes no further arguments"* ]]; then ok "'forget check' reaches
 #    nothing past it.
 help=$(bash "$SCRIPT" --help 2>&1)
 if [[ $help == *"It is a mode, not a"* ]]; then ok "--help documents that --dry-run is a mode"; else bad "--help lacks the --dry-run note"; fi
-if [[ $help == *"harness-doctor runs \`skills-localize.sh check\`"* ]]; then ok "--help reaches the last header line"; else bad "--help stops before the end of the header"; fi
+if [[ $help == *"zz-skills-localize.conf"* ]]; then ok "--help reaches the last header line"; else bad "--help stops before the end of the header"; fi
 if [[ $help != *"set -uo pipefail"* ]]; then ok "--help stops at the first line of code"; else bad "--help printed code past the header"; fi
 
 # 5. `sources` prints the real path of every input that exists, one per line, and

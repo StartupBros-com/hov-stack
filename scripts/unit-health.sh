@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # unit-health.sh — rate-aware health report for systemd --user units.
 #
-# WHY THIS EXISTS, GIVEN failed_unit_sweep() ALREADY CLASSIFIES FAILURES.
-# The sweep in harness-doctor.sh answers "which failed units is nothing watching?"
-# and answers it well. It cannot answer "how hard is this one failing?", because
+# WHY THIS EXISTS. A list of failed units cannot answer "how hard is this one failing?", because
 # `systemctl list-units --state=failed` is a snapshot: a unit that failed once on
 # Tuesday and a unit failing every 60 seconds are the same single row. Two
 # consequences, both measured on workstation 2026-08-29:
 #
-#   1. tend-runtime-watchdog.service had failed 1253 times in 24h. The sweep sees
+#   1. tend-runtime-watchdog.service had failed 1253 times in 24h. That list shows
 #      one row, identical to a unit that failed once. (That unit was retired and
 #      deleted later the same day -- kept here because it is the measurement
 #      this script exists to make, not a live example. The rate is the point.)
@@ -16,12 +14,9 @@
 #      alerting on a 60s timer pages 1440 times a day. Rate is the PRECONDITION
 #      for alerting a fast-timer unit at all, not a nicety on top of it.
 #
-# The sweep was weekly too (harness-weekly.timer, Mondays, retired 2026-10-17). Its
-# own header records a unit red since 08-21 found on 08-29 — eight days. Both now
-# run on demand.
+# This runs on demand.
 #
-# NO THIRD LIST. The header of failed_unit_sweep() warns that a third ownership
-# list would rot the way the first two did, and it is right. Coverage class here
+# NO THIRD LIST. A third ownership list would rot. Coverage class here
 # is read from the same three mechanisms that already own the decision:
 #   OnFailure=                 the alerting contract (#518)
 #   NO OnFailure= ON PURPOSE   that contract's documented-exemption marker (#518)
@@ -138,10 +133,9 @@ if [ ! -d "$REPO_SYSD" ] || [ -z "$FOREIGN" ]; then
   exit 2
 fi
 
-# --- coverage class: the same three reads failed_unit_sweep() performs -------
+# --- coverage class -------
 #
-# ONE DELIBERATE DIFFERENCE: DROP-INS COUNT.
-# failed_unit_sweep() tests `-f "$sysd/$file"` and reads only the main unit file.
+# DROP-INS COUNT.
 # systemd merges `<unit>.d/*.conf` into the unit, so an OnFailure= placed in a
 # drop-in is live and in force while being invisible to a main-file-only read --
 # that unit reports UNALERTED or UNOWNED when it is in fact wired to page.
@@ -151,10 +145,7 @@ fi
 # is the correct answer there -- but only by luck, and the next unit to put its
 # alerting in an override.conf would be misreported.
 #
-# This function therefore reads main file AND drop-ins. The same latent gap
-# exists in failed_unit_sweep(); it is left alone here rather than edited
-# through, because that function is pinned by its own suite and belongs to the
-# doctor. It is called out in the PR body instead.
+# This function therefore reads main file AND drop-ins.
 coverage_class() {
   local unit=$1 file base dropin
   case "$unit" in

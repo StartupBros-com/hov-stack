@@ -1891,7 +1891,7 @@ def main(argv: list[str] | None = None) -> int:
         if freed is not None:
             print(f"  freed (df): {human(freed)}")
         print(f"  total reclaimable: {human(total)} across {len(actionable)} item(s)")
-        # Trailing counter for the harness-weekly toast gate, same contract as
+        # Trailing machine-readable counter, same contract as
         # docker-flagged:N / agent-write-flagged:N.
         print(f"reclaim-flagged:{len(actionable)}")
 

@@ -10,8 +10,7 @@ inward vet's two evasions are pinned too: a --no-autostash in a trailing
 comment, or on a guarded sibling command chained on the same line, must not
 vouch for a bare command. Controls: the shapes the repo's fixed sites use
 stay clean. The last test scans the live repo and pins zero findings, so a
-new unguarded call site fails at PR time rather than on the next Monday
-doctor run.
+new unguarded call site fails at PR time.
 """
 
 from __future__ import annotations

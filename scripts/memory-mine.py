@@ -572,7 +572,7 @@ def cmd_inventory(args: argparse.Namespace) -> None:
 
 
 def cmd_staleness(args: argparse.Namespace) -> None:
-    """For harness-weekly: which live stores have unmined recent sessions?
+    """Which live stores have unmined recent sessions?
     Exit 0 always; text mode preserves the scheduler-facing legacy format."""
     projects_root = Path.home() / ".claude/projects"
     cutoff = time.time() - args.days * 86400

@@ -168,7 +168,7 @@ for scenario in unsupported hosted timeout malformed; do
   jcheck "$scenario error contract" "$OUT" "e=d['error']; assert e['code']=='$tag' and e['message'] and e['next_action']; assert e['retryable'] is ($exit_code==2)"
   case "$scenario" in
     unsupported) contains "$ERR" 'exa-cli contents https://x --json' 'unsupported site alternative' ;;
-    malformed) contains "$ERR" 'vendor output changed; run the drift check (harness-doctor check 32)' 'drift check hint' ;;
+    malformed) contains "$ERR" 'vendor output changed; run the drift check (python3 ~/.claude/scripts/firecrawl-cli-drift-audit.py' 'drift check hint' ;;
     *) contains "$ERR" 'retry after 5s, doubling to 60s' 'default transient backoff' ;;
   esac
 done
@@ -267,7 +267,7 @@ status_is 1 'login menu during credit preflight'
 jcheck 'login menu names the missing credential' "$OUT" "e=d['error']; assert e['code']=='credentials_missing' and not e['retryable'], e; assert 'FIRECRAWL_API_KEY' in e['next_action'] and 'firecrawl login' in e['next_action'], e"
 [[ "$(wc -l <"$FIRECRAWL_TEST_LOG")" -eq 1 ]] && ok || bad 'login menu preflight retried'
 omits "$ERR" 'failed transiently' 'login menu is not transient'
-omits "$ERR" 'harness-doctor check 32' 'login menu is not vendor drift'
+omits "$ERR" 'firecrawl-cli-drift-audit' 'login menu is not vendor drift'
 # Probed 2026-11-08 on vendor 1.26.25 with an empty HOME and no key: credit-usage exits 1
 # with this stderr and prints nothing on stdout; it must read as a missing credential.
 configure '{"credit-usage":{"stderr_text":"Error: Not authenticated. Set FIRECRAWL_API_KEY, pass --api-key, or run \"firecrawl login\" in a terminal.\n","exit":1}}'
