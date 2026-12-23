@@ -369,6 +369,56 @@ test("an escaped quote inside $'...' does not hide the Discord write after it (#
   await quiet(data[0], INTEGRATED);
 });
 
+test("a write verb's --help, and send or edit in a listed review channel, pass; everything beside them still asks", async () => {
+  const overlay = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'discord-no-ask-'));
+  const before = process.env.HOV_STACK_OVERLAY;
+  const decision = (command) => {
+    const out = evaluate(bash(command));
+    return out === null ? null : JSON.parse(out).hookSpecificOutput.permissionDecision;
+  };
+  const listed = [
+    'discord-cli send 555001 --content-file /tmp/x --confirm-write',
+    'discord-cli --json --timeout 5 send --content-file /tmp/x --confirm-write 555001',
+    'discord-cli send --conf --content=/tmp/x 555001', 'discord-cli send 555001 --content-file "$F" --confirm-write',
+    'discord-cli edit 555001 777 --content-file /tmp/x --confirm-write',
+    'discord-cli edit --message-id-file /tmp/id --content-file /tmp/x --confirm-write 555001',
+    'cd /tmp && discord-cli send 555001 --content-file x --confirm-write && discord-cli messages 555001 --limit 1',
+    'd=$(command -v discord-cli); discord-cli send 555001 --content-file x',
+    'python3 bin/discord_cli.py send 555001 --content-file x', 'timeout 20 discord-cli send 555001 --content-file x',
+  ];
+  try {
+    process.env.HOV_STACK_OVERLAY = overlay;
+    for (const command of listed) assert.strictEqual(decision(command), 'ask', `no list yet: ${command}`);
+    fs.writeFileSync(path.join(overlay, 'discord-no-ask-channels'), '# my drafts\n555001  # review\n\nnot-an-id\n');
+    for (const command of listed) assert.strictEqual(decision(command), null, command);
+    for (const command of [
+      'discord-cli send 555002 --content-file /tmp/x --confirm-write', 'discord-cli send 5550011 --content-file x',
+      'discord-cli delete 555001 777 --confirm-write', 'discord-cli api POST /channels/555001/messages --body b.json --confirm-write',
+      'discord-cli send "$CH" --content-file /tmp/x', 'discord-cli send $CH 555001 --content-file x',
+      'discord-cli send --content-file 555001 555002', 'discord-cli send --timeout 555001 555002 --content-file x',
+      'discord-cli send --content-file $F 555001', 'discord-cli send --unknown 555001', 'discord-cli send',
+      'discord-cli send not-an-id --content-file x', 'echo 555001 | xargs discord-cli send',
+      'discord-cli send 555001 --content-file x; discord-cli send 555002 --content-file x',
+      'discord-cli send 555001 --content-file x && discord-cli delete 555001 777',
+    ]) assert.strictEqual(decision(command), 'ask', command);
+    for (const command of ['discord-cli send --help', 'discord-cli edit -h', 'discord-cli delete --help', 'discord-cli send 1 --he', 'discord-cli channels; discord-cli edit --help | head -20']) {
+      assert.strictEqual(decision(command), null, command);
+    }
+    for (const command of ['discord-cli send 1 -- --help', 'discord-cli send $X --help', 'discord-cli send --help; discord-cli send 1 --content-file x', 'discord-cli send 1 --content-file=--help']) {
+      assert.strictEqual(decision(command), 'ask', command);
+    }
+    process.env.HOV_STACK_OVERLAY = path.relative(process.cwd(), overlay);
+    assert.strictEqual(decision(listed[0]), 'ask', 'a relative overlay path is read by nothing');
+    const wired = (command) => runHook(INTEGRATED, bash(command), { env: { HOV_STACK_OVERLAY: overlay } });
+    assertQuietPassThrough(await wired(listed[0]));
+    assert.match((await wired('discord-cli delete 555001 777')).stdout, /"permissionDecision":"ask"/);
+  } finally {
+    if (before === undefined) delete process.env.HOV_STACK_OVERLAY;
+    else process.env.HOV_STACK_OVERLAY = before;
+    fs.rmSync(overlay, { recursive: true, force: true });
+  }
+});
+
 test('the guard has no deny path', async () => {
   for (const command of [...ASKS, ...PASSES, ...HELD_ASKS, ...HELD_PASSES, ...API_ASKS, ...API_PASSES, 'discord-cli send "$CH" "$F"', '${D:-discord-cli} delete 1 2']) {
     const out = evaluate(bash(command));
