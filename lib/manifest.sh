@@ -242,6 +242,7 @@ DOTFILES_UNLINKED=(
                          # in place from the repo root (git rev-parse
                          # --show-toplevel); links nowhere. refs #1345
   .github          # CI config
+  .gitattributes   # line endings for this repo, not $HOME
   .gitignore       # governs this repo, not $HOME (.gitignore_global is the linked one)
   .gitleaks.toml   # gitleaks config for the CI secret scan; read in place
   .public-safety-allow   # exceptions the public-safety scan grants, each with its reason; read in place
