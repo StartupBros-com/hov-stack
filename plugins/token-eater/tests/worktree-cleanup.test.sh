@@ -3,7 +3,7 @@
 # under /var/tmp because sweep skips every worktree below /tmp.
 set -euo pipefail
 WT="$(cd "$(dirname "$0")/.." && pwd)/skills/token-eater/scripts/wt.sh"
-TMP="$(mktemp -d /var/tmp/te-wt.XXXXXX)"
+TMP="$(mktemp -d /var/tmp/te-wt.XXXXXX)" || exit 1
 trap 'rm -rf "${TMP:?}"' EXIT
 export HOME="$TMP" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 fails=0
