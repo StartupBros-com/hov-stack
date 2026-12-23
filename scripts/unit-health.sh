@@ -133,7 +133,7 @@ if [ ! -d "$REPO_SYSD" ] || [ -z "$FOREIGN" ]; then
   exit 2
 fi
 
-# --- coverage class -------
+# Coverage class.
 #
 # DROP-INS COUNT.
 # systemd merges `<unit>.d/*.conf` into the unit, so an OnFailure= placed in a
