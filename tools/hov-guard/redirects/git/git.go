@@ -120,7 +120,20 @@ func split(alias string) (words []string) {
 // was made. Where the harness keeps work copies there is an earlier one to go back to, and
 // nothing that goes wrong with this one may hold git back. Elsewhere it is the only one.
 func before(c call) (copied bool) {
-	defer func() { _ = recover() }()
+	saver := copier()
+	unsaved := func(where string, err error) {
+		lost := unknown(err)
+		lost.reason, lost.path = "copy", where
+		lost.what = "It can throw away changes in " + where + " that no commit holds, and they could not be copied first: " + why(err)
+		lost.safe = "Commit or stash what should stay, then run it again."
+		lost.way = "To run it without a copy, set " + switchVar + "=off on the command."
+		refuse(lost)
+	}
+	defer func() {
+		if fault := recover(); fault != nil && saver == "" {
+			unsaved("this checkout", fmt.Errorf("%v", fault))
+		}
+	}()
 	loses, ignored, tree := c.discards()
 	if !loses {
 		return false
@@ -129,21 +142,19 @@ func before(c call) (copied bool) {
 	if tree != "" {
 		at = append(append([]string{}, at...), "-C", worktree(ask(at, "worktree", "list", "--porcelain"), tree))
 	}
-	top := ask(at, "rev-parse", "--show-toplevel")
-	if top == "" || temporary(top) {
+	top, err := call{global: at}.git("", "rev-parse", "--show-toplevel")
+	if err != nil && !said(err) && saver == "" {
+		unsaved("this checkout", err)
+	}
+	if err != nil || top == "" || temporary(top) {
 		return false
 	}
-	if saver := copier(); saver != "" {
+	if saver != "" {
 		return copyFirst(saver, top, ignored)
 	}
-	copied, err := keepInGit(c, at, top, ignored)
+	copied, err = keepInGit(c, at, top, ignored)
 	if err != nil {
-		lost := unknown(err)
-		lost.reason, lost.path = "copy", top
-		lost.what = "It can throw away changes in " + top + " that no commit holds, and they could not be copied first: " + why(err)
-		lost.safe = "Commit or stash what should stay, then run it again."
-		lost.way = "To run it without a copy, set " + switchVar + "=off on the command."
-		refuse(lost)
+		unsaved(top, err)
 	}
 	return copied
 }

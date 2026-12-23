@@ -18,7 +18,7 @@ func alone(t *testing.T) bench {
 	return b
 }
 
-var kept = regexp.MustCompile(`To get them back: git -C '([^']+)' (checkout|worktree add --detach <new folder>) ([0-9a-f]{12})`)
+var kept = regexp.MustCompile(`To get them back: (git -C .*)`)
 
 func TestGitItselfKeepsWhatIsDiscarded(t *testing.T) {
 	b := alone(t)
@@ -48,7 +48,7 @@ func TestGitItselfKeepsWhatIsDiscarded(t *testing.T) {
 			if way == nil || strings.Count(stderr, "\n") != 1 {
 				t.Fatalf("stderr %q", stderr)
 			}
-			b.sh("/", "git -C '"+way[1]+"' checkout -q "+way[3]+" -- . 2>/dev/null")
+			b.sh("/", way[1])
 			for path, want := range c.back {
 				b.holds(b.repo+"/"+path, want)
 			}
@@ -56,17 +56,87 @@ func TestGitItselfKeepsWhatIsDiscarded(t *testing.T) {
 		})
 	}
 
-	// What was staged and then changed again is under the copy.
-	_, stderr := b.sh(b.repo, "echo staged >tracked.txt; git add .; echo later >tracked.txt; git reset -q --hard")
-	if out, _ := b.sh(b.repo, "git show "+kept.FindStringSubmatch(stderr)[3]+"^2:tracked.txt"); out != "staged\n" {
-		t.Errorf("staged: %q", out)
+	// Every file comes back as it was: what was staged is staged, and nothing else is.
+	state := "git status --porcelain; git ls-files --stage; tail -n +1 tracked.txt other.txt new.txt gone.txt bin 2>&1; git show :tracked.txt | od -c"
+	start := "for f in other gone; do echo base >$f.txt; done; printf 'a\\0b' >bin; git add .; git commit -qm more; git rm -q --cached other.txt; echo untracked >other.txt; " +
+		"printf 'staged\\r\\n' >tracked.txt; git add tracked.txt; printf 'later, no newline' >tracked.txt; echo new >new.txt; git add new.txt; rm gone.txt; printf 'c\\0d' >bin; "
+	var stderr string
+	for _, lose := range []string{"git reset -q --hard", "git checkout -q -f", "git clean -qfdx; rm -f other.txt", "git restore --staged --worktree ."} {
+		b.sh(b.repo, "HOV_GUARD_GIT=off git reset -q --hard main; "+start)
+		want, _ := b.sh(b.repo, state)
+		_, stderr = b.sh(b.repo, lose)
+		b.sh("/", kept.FindStringSubmatch(stderr)[1])
+		if got, _ := b.sh(b.repo, state); got != want {
+			t.Errorf("%s, then the way back:\n%s\nwas\n%s", lose, got, want)
+		}
 	}
+	sha := regexp.MustCompile(`source=([0-9a-f]{12})`).FindStringSubmatch(stderr)[1]
 	// Nothing leads to a copy: no push sends it, and git drops it in time.
 	if out, _ := b.sh(b.repo, "git for-each-ref; git stash list; git log --all --format=%s"); strings.Contains(out, "hov-guard") || strings.Contains(out, "stash") {
 		t.Errorf("a copy shows up in the history: %s", out)
 	}
-	if out, _ := b.sh(b.repo, "cat '"+b.root+"/state/hov-guard/rm-refusals.jsonl'"); !strings.Contains(out, kept.FindStringSubmatch(stderr)[3]) {
+	if out, _ := b.sh(b.repo, "cat '"+b.root+"/state/hov-guard/rm-refusals.jsonl'"); !strings.Contains(out, sha) {
 		t.Errorf("the copy is not in the record: %s", out)
+	}
+}
+
+// Changes that git itself does not report, or files that are in its way.
+func TestGitItselfKeepsWhatGitDoesNotMention(t *testing.T) {
+	const theirs = "git checkout -q -b has && %s && git add . && git commit -qm has && git checkout -q main; "
+	has := func(script string) string { return strings.Replace(theirs, "%s", script, 1) }
+	for _, c := range []struct{ name, start, lose, file, want string }{
+		// Same size, in the second the index was written.
+		{"a quick edit", "printf aaaa >quick; git add quick; git commit -qm quick; touch -d @1700000000 quick .git/index; git update-index --refresh; printf bbbb >quick; touch -d @1700000000 quick .git/index",
+			"sleep 1; git reset -q --hard", "quick", "bbbb"},
+		{"a file that became a folder", "rm tracked.txt; mkdir tracked.txt; echo in >tracked.txt/new", "git reset -q --hard", "tracked.txt/new", "in\n"},
+		{"a folder that became a file", "mkdir d; echo a >d/a; git add d; git commit -qm d; rm -r d; echo flat >d", "git reset -q --hard", "d", "flat\n"},
+		{"a new folder where the target has a file", has("echo theirs >p") + "mkdir p; echo mine >p/a", "git reset -q --hard has", "p/a", "mine\n"},
+		{"a new file where the target has a folder", has("mkdir p; echo theirs >p/a") + "echo mine >p", "git reset -q --hard has", "p", "mine\n"},
+		{"the branch before", has("echo theirs >u") + "git checkout -q has; git checkout -q main; echo mine >u", "git checkout -q -f -", "u", "mine\n"},
+		{"a branch only a remote has", has("echo theirs >u") + "git init -q --bare ../r.git; git remote add origin ../r.git; git push -q origin has; HOV_GUARD_GIT=off git branch -q -D has; echo mine >u",
+			"git checkout -q -f has", "u", "mine\n"},
+		{"assume-unchanged", "git update-index --assume-unchanged tracked.txt; echo local >tracked.txt; echo x >x; git add x", "git reset -q --hard", "tracked.txt", "local\n"},
+		{"outside a sparse checkout", "mkdir in out; echo a >in/a; echo b >out/b; git add .; git commit -qm two; git sparse-checkout set in; mkdir -p out; echo mine >out/b; echo more >in/a",
+			"git reset -q --hard", "out/b", "mine\n"},
+		{"a move over a new file", "echo mine >new", "git mv -f tracked.txt new", "new", "mine\n"},
+		{"a move into a folder", "mkdir into; echo mine >into/tracked.txt", "git mv -f tracked.txt into", "into/tracked.txt", "mine\n"},
+		{"a filter that leaves lines out", "git config filter.strip.clean 'sed /^out/d'; git config filter.strip.smudge 'sed s/^out/OUT/'; git config filter.strip.required true; echo '*.nb filter=strip' >.gitattributes; echo code >a.nb; git add .; git commit -qm nb; echo out: 1 >>a.nb",
+			"git reset -q --hard", "a.nb", "code\nout: 1\n"},
+		{"an index named from a folder below", "cp .git/index other.index; echo edited >tracked.txt; mkdir below", "cd below; GIT_INDEX_FILE=other.index git checkout -q -- ../tracked.txt", "tracked.txt", "edited\n"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			b := alone(t)
+			b.sh(b.repo, c.start)
+			b.holds(b.repo+"/"+c.file, c.want)
+			_, stderr := b.sh(b.repo, c.lose)
+			way := kept.FindStringSubmatch(stderr)
+			if way == nil {
+				t.Fatalf("stderr %q", stderr)
+			}
+			b.sh(b.repo, "rm -rf ./"+strings.Split(c.file, "/")[0]+"; "+way[1])
+			b.holds(b.repo+"/"+c.file, c.want)
+		})
+	}
+}
+
+// A bare repository with its folder elsewhere, as people keep their dotfiles.
+func TestTheWayBackNamesARepositoryElsewhere(t *testing.T) {
+	b := alone(t)
+	_, stderr := b.sh(b.repo, `git init -q --bare ../dots.git && mkdir ../place && cd ../place && echo one >rc
+		dots() { git --git-dir="$PWD/../dots.git" --work-tree="$PWD" "$@"; }
+		dots add rc && dots commit -qm one && echo mine >rc && dots reset -q --hard`)
+	b.holds(b.repo+"/../place/rc", "one\n")
+	b.sh("/", kept.FindStringSubmatch(stderr)[1])
+	b.holds(b.repo+"/../place/rc", "mine\n")
+}
+
+func TestARemovedWorktreeNamesWhatIsNotKept(t *testing.T) {
+	b := alone(t)
+	_, stderr := b.sh(b.repo, `echo 'data/' >>.git/info/exclude; echo big.db >>.git/info/exclude; git worktree add -q ../side
+		mkdir ../side/data ../side/node_modules; echo row >../side/data/row; head -c 6000000 /dev/zero >../side/big.db; echo x >../side/x; git worktree remove --force ../side`)
+	if !strings.Contains(stderr, "not in that commit: big.db, data/") {
+		t.Errorf("stderr %q", stderr)
 	}
 }
 
@@ -78,7 +148,7 @@ func TestGitItselfKeepsARemovedWorktree(t *testing.T) {
 	if way == nil {
 		t.Fatalf("stderr %q", stderr)
 	}
-	b.sh("/", "git -C '"+way[1]+"' worktree add -q --detach '"+b.root+"/back' "+way[3])
+	b.sh("/", strings.Replace(way[1], "<new folder>", "'"+b.root+"/back'", 1))
 	for path, want := range map[string]string{".env": "KEY=2\n", "notes.txt": "note\n", "tracked.txt": "edited\n"} {
 		b.holds(b.root+"/back/"+path, want)
 	}
@@ -92,6 +162,7 @@ func TestNothingAtStakeIsNotCopied(t *testing.T) {
 		"echo x >tracked.txt; git clean -qfd; git checkout -q -- . 2>&-", // and here one it does
 		"mkdir node_modules; echo x >node_modules/x; git clean -qfdx",
 		"git worktree add -q ../clean 2>/dev/null; git worktree remove ../clean",
+		"git init -q ../empty; cd ../empty; echo x >x; git reset -q --hard", // no commit, and git leaves x
 	} {
 		if _, stderr := b.sh(b.repo, script); stderr != "" {
 			t.Errorf("%s: %q", script, stderr)
@@ -127,6 +198,7 @@ func TestClearedStashesAreNamed(t *testing.T) {
 func TestForcedPushes(t *testing.T) {
 	b := alone(t)
 	b.sh(b.repo, `git init -q --bare ../remote.git; git remote add origin ../remote.git; git push -q origin main main:gone main:old
+		git --git-dir=../remote.git config uploadpack.allowFilter true; git clone -q --filter=blob:none -b main "file://$PWD/../remote.git" ../partial
 		git clone -q ../remote.git ../other 2>/dev/null; cd ../other; git checkout -q main; echo theirs >theirs.txt; git add .; git commit -qm theirs; git push -q origin main main:gone`)
 	b.sh(b.repo, "git commit -q --allow-empty -m mine")
 	tip := func(ref string) string {
@@ -134,6 +206,20 @@ func TestForcedPushes(t *testing.T) {
 		return strings.Fields(out + " none")[0]
 	}
 	theirs := tip("main")
+	// By a setting, to the second of two addresses, by an address that a setting rewrites, and
+	// from a clone that fetches what it lacks when git asks for it.
+	b.sh(b.repo, "git init -q --bare ../second.git; cd ../partial; git commit -q --allow-empty -m mine")
+	for _, push := range []string{
+		"git -c remote.origin.push=+main:main push -q origin", "git -c remote.origin.push=+refs/heads/main push -q",
+		`git -c remote.origin.pushurl="$PWD/../second.git" -c remote.origin.pushurl="$PWD/../remote.git" push -q -f origin main`,
+		`git -c url."$PWD/../".pushInsteadOf=there: push -q -f there:remote.git main`,
+		"cd ../partial; git push -q -f origin main",
+	} {
+		_, stderr, code := b.run(b.repo, push)
+		if code == 0 || !strings.Contains(stderr, "does not hold") || tip("main") != theirs {
+			t.Fatalf("%s: exit %d, %q", push, code, stderr)
+		}
+	}
 	for _, push := range []string{"--force origin main", "-f origin main", "origin +main", "--force origin HEAD:main"} {
 		_, stderr, code := b.run(b.repo, "git push -q "+push)
 		if code == 0 || !strings.Contains(stderr, "does not hold") || !strings.Contains(stderr, "git fetch origin") {

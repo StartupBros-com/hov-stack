@@ -188,7 +188,8 @@ func isThisProgram(path string) bool {
 }
 
 // tidy removes the folders of sessions that have not started, resumed or been compacted
-// for a month, and the programs of earlier versions that no session links to any more. A
+// for a month, and the programs of other versions that no session links to any more. One
+// that came today may be of an update whose first session is about to start. A
 // session older than that only loses the check when a script runs: its commands are
 // still read.
 func tidy(sessions, self string) {
@@ -205,7 +206,7 @@ func tidy(sessions, self string) {
 	}
 	programs, _ := filepath.Glob(filepath.Join(filepath.Dir(sessions), "*", filepath.Base(self)))
 	for _, program := range programs {
-		if !used[filepath.Dir(program)] {
+		if info, err := os.Stat(program); err == nil && time.Since(info.ModTime()) > 24*time.Hour && !used[filepath.Dir(program)] {
 			os.Remove(program)
 			os.Remove(filepath.Dir(program))
 		}
@@ -213,8 +214,19 @@ func tidy(sessions, self string) {
 }
 
 // Ways a command can stop finding the stand-in under the name rm: changing PATH, or
-// giving the name another meaning. Any mention counts.
-var movesRm = regexp.MustCompile(`\bPATH\b|\b(hash|alias|enable)\b|\brm\s*\(|\bfunction\s+rm\b`)
+// giving the name another meaning. Reading $PATH changes nothing, and `enable` has to be
+// where a command is.
+var movesRm = regexp.MustCompile("(^|[^$\\w{])PATH\\b" +
+	"|(^|[;&|(){}!`\n]|\\b(if|then|else|elif|while|until|do|time|eval|builtin|command)\\s)\\s*(hash|alias|enable)\\b" +
+	`|\brm\s*\(|\bfunction\s+rm\b`)
+
+// otherVersion reports this program as another version of the plugin has it. After an
+// update, a session keeps the links it started with, and they check a removal just as well.
+func otherVersion(real string) bool {
+	self, err := os.Executable()
+	data, errData := filepath.EvalSymlinks(os.Getenv("CLAUDE_PLUGIN_DATA"))
+	return err == nil && errData == nil && filepath.Base(real) == filepath.Base(self) && filepath.Dir(filepath.Dir(real)) == data
+}
 
 // standInComing says whether an rm that this command runs will reach the stand-in: the
 // session's shells still find it first, and the command does not change that.
@@ -224,7 +236,7 @@ func standInComing(session, command string) bool {
 		return false
 	}
 	standIn := filepath.Join(folder, links, "rm")
-	if real, err := filepath.EvalSymlinks(standIn); err != nil || !isThisProgram(real) {
+	if real, err := filepath.EvalSymlinks(standIn); err != nil || !isThisProgram(real) && !otherVersion(real) {
 		return false
 	}
 	note, err := os.ReadFile(filepath.Join(folder, envNote))

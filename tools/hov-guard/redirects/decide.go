@@ -447,7 +447,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 	}
 	// Redirects open in the shell's current directory, before even a cd takes effect.
 	for _, r := range st.Redirs {
-		if !d.away && sensitiveTruncation(r, sh.cwd) {
+		if !d.away && d.sensitiveTruncation(r, sh.cwd) {
 			d.refuse(answer{Rule: "protected_write", Fixed: true}, unwritten,
 				"This redirect can erase Git metadata or a credential file. Write to a separate file instead.", askFirst)
 			return

@@ -151,6 +151,7 @@ type parsed struct {
 	short    map[byte]bool
 	operands []string
 	ended    bool // "--" with a word after it
+	forced   int  // how many times -f or --force is there
 	dry      bool // -n or --dry-run, unless a later --no-dry-run takes it back
 }
 
@@ -169,6 +170,9 @@ func options(args []string, taking string, valued ...string) parsed {
 		case strings.HasPrefix(arg, "--"):
 			name, _, joined := strings.Cut(arg, "=")
 			o.long = append(o.long, name)
+			if len(name) > 2 && strings.HasPrefix("--force", name) {
+				o.forced++
+			}
 			if len(name) > 2 && strings.HasPrefix("--dry-run", name) {
 				o.dry = true
 			} else if len(name) > 5 && strings.HasPrefix("--no-dry-run", name) {
@@ -184,6 +188,9 @@ func options(args []string, taking string, valued ...string) parsed {
 			for at := 1; at < len(arg); at++ {
 				o.short[arg[at]] = true
 				o.dry = o.dry || arg[at] == 'n'
+				if arg[at] == 'f' {
+					o.forced++
+				}
 				if strings.IndexByte(taking, arg[at]) >= 0 {
 					if at == len(arg)-1 {
 						i++

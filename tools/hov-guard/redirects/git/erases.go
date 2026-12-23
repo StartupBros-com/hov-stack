@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -52,6 +53,9 @@ func (c call) erases() (lost *loss, files bool) {
 	if len(c.rest) > 0 && (c.rest[0] == "--help" || len(c.rest) == 1 && c.rest[0] == "-h") {
 		return nil, false
 	}
+	if lost := c.others(); lost != nil {
+		return lost, false
+	}
 	switch c.command {
 	case "clean":
 		return c.cleaned()
@@ -83,6 +87,74 @@ func (c call) erases() (lost *loss, files bool) {
 		return c.pushed(), false
 	}
 	return nil, false
+}
+
+// others is the work a call would take that is in a submodule, or in another repository or
+// worktree inside the one it removes. A clean looks for these itself.
+func (c call) others() *loss {
+	loses, _, tree := c.discards()
+	if !loses {
+		return nil
+	}
+	o := options(c.rest, "")
+	untracked, submodules := false, false
+	switch c.command {
+	case "worktree":
+		untracked = o.forced > 0 // else git does not remove one that has any
+		submodules = untracked
+	case "reset", "checkout", "switch", "restore", "read-tree":
+		if submodules = o.has("--recurse-submodules"); !submodules {
+			on, _ := c.git("", "config", "--type=bool", "--get", "submodule.recurse")
+			submodules = on == "true"
+		}
+	}
+	if !untracked && !submodules && c.command != "worktree" {
+		return nil
+	}
+	at, list := call{global: c.global}, ""
+	if tree != "" {
+		list, _ = at.git("", "worktree", "list", "--porcelain")
+		at.global = append(at.global[:len(at.global):len(at.global)], "-C", worktree(list, tree))
+	}
+	top, err := at.git("", "rev-parse", "--show-toplevel")
+	if err != nil && !said(err) {
+		return unknown(err)
+	}
+	if err != nil || top == "" || temporary(top) {
+		return nil
+	}
+	var found []string
+	for _, line := range strings.Split(list, "\n") {
+		if path, ok := strings.CutPrefix(line, "worktree "+top+"/"); ok && exists(filepath.Join(top, path)) {
+			found = append(found, path+"/")
+		}
+	}
+	if untracked || submodules {
+		out, err := at.git("", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none")
+		if err != nil {
+			return unknown(err)
+		}
+		for _, entry := range strings.Split(out, "\x00") {
+			path, ok := strings.CutPrefix(entry, "? ")
+			if part := strings.SplitN(entry, " ", 9); ok && untracked && strings.HasSuffix(path, "/") {
+				found = append(found, path)
+			} else if submodules && len(part) == 9 && part[0] == "1" && part[2][0] == 'S' && part[2] != "S..." {
+				found = append(found, part[8]) // 1 .M S.M. <three modes> <two hashes> <path>
+			}
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	slices.Sort(found)
+	return apart(top, slices.Compact(found)) // a worktree is in both lists
+}
+
+func apart(top string, found []string) *loss {
+	return &loss{reason: "nested", path: top,
+		what: fmt.Sprintf("It would also take what is in %s: a repository, worktree or submodule of its own, whose changes and commits no copy of this checkout holds.", sample(found)),
+		safe: "Commit and push what is in there, or move it out of the way, first.",
+		way:  "If it can go, set " + switchVar + "=off on the command."}
 }
 
 // now reports an expiry that spares nothing. Git reads "0" as this moment.
@@ -223,30 +295,45 @@ func (c call) pushed() *loss {
 		return nil
 	}
 	mirror := o.has("--mirror")
+	refs := o.operands[min(1, len(o.operands)):]
 	if !mirror { // a clone made with --mirror pushes as one without being told to
-		mirrors := map[string]bool{} // the last value counts
-		out, _ := c.git("", "config", "--type=bool", "--get-regexp", `^remote\..*\.mirror$`)
+		mirrors, usual := map[string]string{}, map[string][]string{} // of mirror, the last value counts
+		out, _ := c.git("", "config", "--get-regexp", `^remote\..*\.(mirror|push)$`)
 		for _, line := range strings.Split(out, "\n") {
-			if key, on, ok := strings.Cut(line, " "); ok {
-				mirrors[strings.TrimSuffix(strings.TrimPrefix(key, "remote."), ".mirror")] = on == "true"
+			key, set, ok := strings.Cut(line, " ")
+			name := strings.TrimPrefix(key, "remote.")
+			if remote, is := strings.CutSuffix(name, ".push"); is {
+				usual[remote] = append(usual[remote], set)
+			} else if remote, is := strings.CutSuffix(name, ".mirror"); is {
+				if mirrors[remote] = strings.ToLower(set); !ok {
+					mirrors[remote] = "true"
+				}
 			}
 		}
-		if len(mirrors) > 0 {
-			mirror = mirrors[c.remote(o)]
+		if len(mirrors)+len(usual) > 0 {
+			remote := c.remote(o)
+			mirror = !slices.Contains([]string{"", "false", "no", "off", "0"}, mirrors[remote])
+			if len(refs) == 0 {
+				refs = usual[remote]
+			}
 		}
 	}
-	forced := o.short['f'] || o.has("--force") || o.short['d'] || o.has("--delete") || len(o.operands) > 1 &&
-		slices.ContainsFunc(o.operands[1:], func(ref string) bool { return ref[:min(1, len(ref))] == "+" || len(ref) > 1 && ref[0] == ':' })
+	forced := o.short['f'] || o.has("--force") || o.short['d'] || o.has("--delete") ||
+		slices.ContainsFunc(refs, func(ref string) bool { return strings.HasPrefix(ref, "+") || len(ref) > 1 && ref[0] == ':' })
 	whole := mirror || o.has("--prune")
 	if !whole && !forced {
 		return nil
 	}
+	// Without this, a partial clone fetches a commit it lacks when git compares the two, and
+	// so would seem to have had it.
+	c.env = append(c.env[:len(c.env):len(c.env)], "GIT_NO_LAZY_FETCH=1")
 	out, err := c.git("", "push", dry(c.rest, "--porcelain", "--no-verify")...)
 	var gone, over []string
 	skip, answered := false, false
+	var sent string // where the push goes, less any password
 	for _, line := range strings.Split(out, "\n") {
 		if to, ok := strings.CutPrefix(line, "To "); ok {
-			to = strings.TrimPrefix(to, "file://")
+			sent, to = to, strings.TrimPrefix(to, "file://")
 			answered, skip = true, filepath.IsAbs(to) && temporary(to)
 			continue
 		}
@@ -273,7 +360,7 @@ func (c call) pushed() *loss {
 		return nil
 	}
 	if !whole {
-		return c.replaced(c.remote(o), gone, over)
+		return c.replaced(c.remote(o), sent, gone, over)
 	}
 	var parts []string
 	if len(gone) > 0 {
@@ -287,35 +374,52 @@ func (c call) pushed() *loss {
 		safe: "Use `git push <remote> <branch>` for the branch you mean."}
 }
 
+// password is the part of an address that git leaves out when it prints one.
+var password = regexp.MustCompile(`^([a-z+]+://)[^/@]*@`)
+
 // replaced is what a forced push takes from the branches or tags of a remote that it deletes
 // (gone) or writes over: nothing that cannot be put back, where this clone holds the commits
 // they are at. For one that is deleted, it gets them. Writing over a branch that has work
 // this clone never saw is a mistake even so.
-func (c call) replaced(remote string, gone, over []string) *loss {
+func (c call) replaced(remote, sent string, gone, over []string) *loss {
 	refs := append(gone, over...)
-	from := remote
-	if url, _ := c.git("", "remote", "get-url", "--push", remote); url != "" {
-		from = url
-	}
-	out, err := c.git("", "ls-remote", append([]string{from}, refs...)...)
+	// A push goes to every push URL of a remote. A URL given in place of a name can still be
+	// one that a setting rewrites.
+	urls, err := c.git("", "remote", "get-url", "--push", "--all", remote)
 	if err != nil {
-		return unknown(err)
+		if urls = remote; password.ReplaceAllString(remote, "$1") != sent {
+			urls = sent
+		}
 	}
 	var back, unheld []string
-	for _, line := range strings.Split(out, "\n") {
-		commit, ref, ok := strings.Cut(line, "\t")
-		if !ok || !slices.Contains(refs, ref) {
+	list := strings.Split(urls, "\n")
+	for _, url := range list {
+		if path := strings.TrimPrefix(url, "file://"); filepath.IsAbs(path) && temporary(path) {
 			continue
 		}
-		short := strings.TrimPrefix(strings.TrimPrefix(ref, "refs/heads/"), "refs/tags/")
-		_, err := c.git("", "cat-file", "-e", commit)
-		if err != nil && slices.Contains(gone, ref) {
-			_, err = c.git("", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", from, ref)
-		}
+		out, err := c.git("", "ls-remote", append([]string{url}, refs...)...)
 		if err != nil {
-			unheld = append(unheld, short)
-		} else {
-			back = append(back, fmt.Sprintf("%s was at %.12s; to put it back: git push --force %s %.12s:%s", short, commit, remote, commit, ref))
+			return unknown(err)
+		}
+		to := remote
+		if len(list) > 1 {
+			to = quoted(url)
+		}
+		for _, line := range strings.Split(out, "\n") {
+			commit, ref, ok := strings.Cut(line, "\t")
+			if !ok || !slices.Contains(refs, ref) {
+				continue
+			}
+			short := strings.TrimPrefix(strings.TrimPrefix(ref, "refs/heads/"), "refs/tags/")
+			_, err := c.git("", "cat-file", "-e", commit)
+			if err != nil && slices.Contains(gone, ref) {
+				_, err = c.git("", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, ref)
+			}
+			if err != nil {
+				unheld = append(unheld, short)
+			} else {
+				back = append(back, fmt.Sprintf("%s was at %.12s; to put it back: git push --force %s %.12s:%s", short, commit, to, commit, ref))
+			}
 		}
 	}
 	if len(unheld) > 0 {
@@ -375,7 +479,7 @@ const (
 // no work copy holds. files reports ignored files that a copy does hold, once made.
 func (c call) cleaned() (lost *loss, files bool) {
 	o := options(c.rest, "e", "--exclude")
-	if !o.short['x'] && !o.short['X'] || o.dry {
+	if !o.short['x'] && !o.short['X'] && o.forced < 2 || o.dry {
 		return nil, false
 	}
 	at, err := c.git("", "rev-parse", "--show-toplevel", "--show-prefix")
@@ -392,7 +496,11 @@ func (c call) cleaned() (lost *loss, files bool) {
 	}
 	ignored := map[string]bool{} // whether a copy has room for each
 	count := 0                   // the copier counts rebuilt files too, in the order git lists them
+	var nested []string          // repositories of their own
 	for _, entry := range strings.Split(listed, "\x00") {
+		if path, ok := strings.CutPrefix(entry, "?? "); ok && strings.HasSuffix(path, "/") {
+			nested = append(nested, strings.TrimSuffix(path, "/"))
+		}
 		path, ok := strings.CutPrefix(entry, "!! ")
 		if !ok {
 			continue
@@ -442,6 +550,12 @@ func (c call) cleaned() (lost *loss, files bool) {
 		if _, itself := ignored[path]; !itself && within(path, ignored) && !within(path, named) && !rebuilt(path) {
 			gone = append(gone, path)
 		}
+	}
+	nested = slices.DeleteFunc(nested, func(path string) bool { // `git clean -ffd old-clone` means that one
+		return !within(path, taken) || slices.ContainsFunc(o.operands, func(word string) bool { return filepath.Join(inside, word) == path })
+	})
+	if len(nested) > 0 {
+		return apart(top, nested), false
 	}
 	for path, room := range ignored {
 		if !within(path, taken) || within(path, named) || rebuilt(path) {

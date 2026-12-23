@@ -4,6 +4,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -118,6 +119,36 @@ func TestHook(t *testing.T) {
 	if p.refusal("PATH=/usr/bin:$PATH; "+later) == "" {
 		t.Error("let through a command that moves the stand-in")
 	}
+	for _, first := range []string{"alias rm=/bin/rm; ", "if enable -f x y; then :; fi; ", "eval 'hash -p /bin/rm rm'; ", "export PATH=/bin; "} {
+		if p.refusal(first+later) == "" {
+			t.Errorf("let through a command that starts with %s", first)
+		}
+	}
+	for _, first := range []string{"cmake --enable-shared . && ", "echo $PATH; ", "systemctl --user enable x; "} {
+		if got := p.refusal(first + later); got != "" {
+			t.Errorf("%s: %s", first, got)
+		}
+	}
+	// After an update the session still has the links it started with.
+	standIn := filepath.Join(p.data, "sessions/s-1/bin/rm")
+	earlier := filepath.Join(p.data, "0.0.1/hov-guard")
+	program, _ := os.ReadFile(p.program)
+	if err := errors.Join(os.Mkdir(filepath.Dir(earlier), 0o755), os.WriteFile(earlier, program, 0o755), os.Remove(standIn), os.Symlink(earlier, standIn)); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.refusal(later); got != "" {
+		t.Errorf("refused after an update: %s", got)
+	}
+	// A new file has nothing to erase, and one that is there does.
+	if got := p.refusal("cd " + p.data + " && echo A=1 > .env"); got != "" {
+		t.Errorf("a new .env: %s", got)
+	}
+	if err := os.WriteFile(p.data+"/.env", []byte("KEY=1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p.refusal("cd "+p.data+" && echo A=1 > .env") == "" {
+		t.Error("let a write over .env through")
+	}
 	if p.refusal("rm -rf /") == "" {
 		t.Error("let rm -rf / through")
 	}
@@ -217,6 +248,15 @@ func TestSessionStart(t *testing.T) {
 	}
 	before := time.Now().Add(-31 * 24 * time.Hour)
 	if err := os.Chtimes(p.data+"/sessions/s-1/env-file", before, before); err != nil {
+		t.Fatal(err)
+	}
+	if err := start("s-2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Errorf("removed a version that came today: %v", err)
+	}
+	if err := os.Chtimes(old, before, before); err != nil {
 		t.Fatal(err)
 	}
 	if err := start("s-2"); err != nil {
