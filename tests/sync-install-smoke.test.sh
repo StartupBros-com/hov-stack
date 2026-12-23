@@ -1792,10 +1792,10 @@ if [ -x "$CLAUDE_HOME/scripts/jsm-auto-update-wrapper.sh" ]; then
 else
   bad "scripts: jsm-auto-update-wrapper.sh was not installed executable"
 fi
-if [ -x "$CLAUDE_HOME/scripts/harness-doctor.sh" ]; then
+if [ -x "$CLAUDE_HOME/scripts/wt-sweep.sh" ]; then
   ok
 else
-  bad "scripts: ordinary executable harness-doctor.sh lost its executable mode"
+  bad "scripts: ordinary executable wt-sweep.sh lost its executable mode"
 fi
 if [ ! -x "$CLAUDE_HOME/scripts/migration-targets.sh" ]; then
   ok

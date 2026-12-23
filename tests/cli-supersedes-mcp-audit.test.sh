@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Contract test for harness-doctor check 31's scanner (dotfiles#977):
+# Contract test for the CLI-supersedes-MCP scanner (dotfiles#977):
 # a retired MCP server's permission entries, registrations, and doc mentions
 # must not survive its replacement CLI.
 #
@@ -28,18 +28,13 @@
 #       unparseable repo .mcp.json, a missing doc dir or tree, no rows, or a
 #       malformed row is exit 2 ("did NOT run"), never exit 0. A repo
 #       .mcp.json that does not exist is skipped with an info line.
-#   N6  the doctor wrapper: a scanner that exits 1 without a WARN line must be
-#       reported as "exited 1 but named no finding — treat as did NOT run",
-#       and must not print the section's clean line.
 #
 # Hermetic: every fixture is under /tmp, stub CLIs live on a private PATH, and
-# nothing reads the operator's ~/.claude state. The doctor-level case runs the
-# whole doctor under a scratch HOME with its test suites skipped.
+# nothing reads the operator's ~/.claude state.
 set -uo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SCANNER=$REPO/scripts/cli-supersedes-mcp-audit.py
-DOCTOR=$REPO/scripts/harness-doctor.sh
 TMP=$(mktemp -d /tmp/cli-supersedes-mcp.XXXXXX) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
@@ -217,63 +212,6 @@ contains "$OUT" "did NOT run: no retirement rows" "N5 no rows message"
 OUT=$(scan_with --settings "$SETTINGS" --claude-json "$CONFIG" --doc-dir "$TMP/docs" --row 'gsc|only-two'); ST=$?
 status_is "$ST" 2 "N5 malformed row"
 contains "$OUT" "malformed row" "N5 malformed row message"
-
-# N6 (doctor level): the wrapper treats a crash as did-NOT-run, and reports
-# the live-drift finding when the real scanner runs. The stub exa-cli from N3
-# comes off PATH first so the doctor sees this box's shape: gsc present,
-# exa-cli not yet shipped.
-rm -f "$STUBBIN/exa-cli"
-HOMEFIX=$TMP/home
-mkdir -p "$HOMEFIX/.claude" "$HOMEFIX/dotfiles/harness" "$HOMEFIX/dotfiles/scripts" \
-  "$HOMEFIX/dotfiles/memory" "$HOMEFIX/SITES/fixture-repo" "$HOMEFIX/windows-home/.claude"
-python3 - "$HOMEFIX/.claude/settings.json" "$HOMEFIX/SITES/fixture-repo/.mcp.json" <<'PY'
-import json, sys
-json.dump({"permissions": {"allow": ["mcp__google-search-console__*"], "ask": [], "deny": [], "defaultMode": "acceptEdits", "disableAutoMode": "disable"}, "hooks": {}, "env": {}}, open(sys.argv[1], "w"))
-json.dump({"mcpServers": {"google-search-console-fixture": {"command": "uvx", "args": ["mcp-gsc"]}}}, open(sys.argv[2], "w"))
-PY
-cp "$HOMEFIX/.claude/settings.json" "$HOMEFIX/dotfiles/settings.json"
-printf '%s\n' '{"mcpServers":{}}' >"$HOMEFIX/.claude.json"
-printf '%s\n' '# CLAUDE fixture' >"$HOMEFIX/dotfiles/CLAUDE.md"
-printf '%s\n' '# harness fixture' >"$HOMEFIX/dotfiles/harness/current.md"
-printf '%s\n' '{"permissions":{"allow":[],"deny":[],"ask":[],"disableAutoMode":"disable"}}' >"$HOMEFIX/windows-home/.claude/settings.json"
-cat >"$TMP/cs-crash.py" <<'PY'
-import sys
-print("Traceback (most recent call last):", file=sys.stderr)
-print("RuntimeError: fixture crash", file=sys.stderr)
-sys.exit(1)
-PY
-run_doctor() {
-  HOME="$HOMEFIX" PATH="$BASE_PATH" DOTFILES_REPO="${DOCTOR_REPO:-$HOMEFIX/dotfiles}" \
-  CLAUDE_CLI_SUPERSEDES_AUDIT="${CLAUDE_CLI_SUPERSEDES_AUDIT:-}" \
-  CLAUDE_MEMORY_LIVE_ROOT="$HOMEFIX/.claude/projects" \
-  CLAUDE_MEMORY_MIRROR_ROOT="${DOCTOR_MIRROR-$HOMEFIX/dotfiles/memory}" \
-  CLAUDE_HARNESS_REPO="${DOCTOR_REPO:-$HOMEFIX/dotfiles}" \
-  CLAUDE_WINDOWS_HOME="$HOMEFIX/windows-home" \
-  HARNESS_DOCTOR_SKIP_TESTS=1 \
-    timeout 600 bash "$DOCTOR" 2>&1
-}
-CRASH_OUT=$(CLAUDE_CLI_SUPERSEDES_AUDIT="$TMP/cs-crash.py" run_doctor)
-contains "$CRASH_OUT" "cli-supersedes-mcp audit exited 1 but named no finding" "N6 crashed scanner is not a verdict"
-omits "$CRASH_OUT" "no retired MCP server survives its CLI" "N6 crashed scanner false clean"
-LIVE_OUT=$(run_doctor)
-contains "$LIVE_OUT" "== 31. CLI-supersedes-MCP" "N6 section header"
-contains "$LIVE_OUT" "WARN: $HOMEFIX/.claude/settings.json: allow entry 'mcp__google-search-console__*' survives the google-search-console -> gsc retirement" "N6 doctor reports the live-drift finding"
-contains "$LIVE_OUT" "WARN: $HOMEFIX/SITES/fixture-repo/.mcp.json: mcpServers.google-search-console-fixture is still registered while gsc is on PATH" "N6 doctor globs repo .mcp.json files"
-contains "$LIVE_OUT" "info: exa-cli not on PATH; exa row dormant" "N6 doctor passes info lines through"
-omits "$LIVE_OUT" "firecrawl row excepted" "N6 doctor no longer excepts Firecrawl (#1178)"
-omits "$LIVE_OUT" "no retired MCP server survives its CLI" "N6 finding is not also a clean"
-
-# N7 (doctor level): the memory mirror is opt-in (section 4), so a checkout
-# with no memory/ and no CLAUDE_MEMORY_MIRROR_ROOT still runs the scan over
-# its harness docs and CLAUDE.md. Pass memory/ unconditionally again and this
-# run reports "doc tree missing" instead of the live-drift finding: the shape
-# of every hov-stack checkout, which has no memory/ directory.
-cp -R "$HOMEFIX/dotfiles" "$HOMEFIX/hov-stack"
-rmdir "$HOMEFIX/hov-stack/memory"
-NOMIRROR_OUT=$(DOCTOR_REPO="$HOMEFIX/hov-stack" DOCTOR_MIRROR='' run_doctor)
-omits "$NOMIRROR_OUT" "doc tree missing" "N7 absent memory mirror does not stop the scan"
-contains "$NOMIRROR_OUT" "WARN: $HOMEFIX/.claude/settings.json: allow entry 'mcp__google-search-console__*' survives the google-search-console -> gsc retirement" "N7 scan still runs without a mirror"
-contains "$NOMIRROR_OUT" "note: no memory mirror at $HOMEFIX/hov-stack/memory, so the retired-MCP scan skips memory notes" "N7 skipped mirror is named"
 
 echo "cli-supersedes-mcp-audit: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -21,7 +21,6 @@ from pathlib import Path
 
 CLAUDE = Path(__file__).resolve().parents[1]
 CHECKER = CLAUDE / "scripts" / "hook-seam-check.py"
-WEEKLY = CLAUDE / "scripts" / "harness-weekly.sh"
 
 _spec = importlib.util.spec_from_file_location("hook_seam_check_module", CHECKER)
 HSC = importlib.util.module_from_spec(_spec)
@@ -254,7 +253,7 @@ class MalformedRecordTests(SeamCheckBase):
     def test_an_assistant_record_with_null_message_does_not_crash_the_scan(self):
         """dict.get('message', {}) returns None, not {}, when the key exists with
         a null value -- the chained .get() then raised AttributeError and aborted
-        the entire run, which harness-weekly read as a clean zero."""
+        the entire run, which a caller reads as a clean zero."""
         now = time.time()
         d = self.projects / "-repo"
         d.mkdir()
@@ -583,7 +582,7 @@ class CliOutputTests(SeamCheckBase):
         self.assertEqual(len(payload["stale"]), 1)
         self.assertEqual(payload["unverified"], 0)
 
-    def test_text_mode_emits_the_trailing_counter_for_the_weekly_toast(self):
+    def test_text_mode_emits_the_trailing_counter(self):
         now = time.time()
         self.write_session("-home-user-repo", [tool_call_record(now - 10)], mtime=now - 10)
         self.write_beat(DEFAULT_CWD, now - 900)
@@ -594,7 +593,7 @@ class CliOutputTests(SeamCheckBase):
         self.assertIn("STALE", out)
 
     def test_unknown_list_is_capped_not_enumerated(self):
-        """A weekly run sees dozens of ephemeral scratch slugs; enumerating them
+        """A week of sessions holds dozens of ephemeral scratch slugs; enumerating them
         all buries the STALE lines that matter."""
         now = time.time()
         for i in range(12):
@@ -635,15 +634,6 @@ class CliOutputTests(SeamCheckBase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("heartbeat not deployed yet (no seam dir)", result.stdout)
         self.assertIn("seam-unverified:1", result.stdout)
-
-
-class WeeklyConsumerTests(unittest.TestCase):
-    def test_unverified_counter_is_gate_wired(self):
-        """PLANTED NEGATIVE: emitting a counter without consuming it is silent."""
-        source = WEEKLY.read_text(encoding="utf-8")
-        self.assertIn("seam-unverified:[0-9]+", source)
-        self.assertIn('${SEAM_UNVERIFIED:-0}" -gt 0', source)
-        self.assertIn("hook-seam scan(s) unverified", source)
 
 
 class PruneTests(SeamCheckBase):

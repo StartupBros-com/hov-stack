@@ -20,7 +20,7 @@ template is checked as it is now AND as it ever was on this branch's history:
    loads nothing and that, run with a 2 MiB payload, reads all of it, prints nothing and
    exits 0.
 4. Every script a plugin's hooks.json names under ${CLAUDE_PLUGIN_ROOT}, and every module a
-   mod's hooks.json lists, exists; live Codex paths are checked by harness-doctor 10e.
+   mod's hooks.json lists, exists. Live Codex paths are not checked here.
 5. No script is registered twice: twice in one event of settings.json, by settings.json and a
    plugin, or by a plugin after an earlier template registered it and the current one dropped
    it (an install that never merged then runs both). MOVED_TO_PLUGIN names the known cases;

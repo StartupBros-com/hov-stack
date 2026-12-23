@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
-# KTD11 / AE14: controlled offline help, exact allow set, and doctor crash guard.
+# KTD11 / AE14: controlled offline help and exact allow set.
 # Every fixture lives under /tmp. No operator state or vendor data is read.
 set -uo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 SCANNER=$REPO/scripts/firecrawl-cli-drift-audit.py
 MAP=$REPO/bin/firecrawl-cli-verbmap.json
-DOCTOR=$REPO/scripts/harness-doctor.sh
 TMP=$(mktemp -d /tmp/firecrawl-cli-drift.XXXXXX) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 PYTHON=$(command -v python3)
@@ -147,39 +146,6 @@ done
 OUT=$(PATH="$TMP/empty" "$PYTHON" "$SCANNER" --settings "$TMP/nonexistent.json" 2>&1); ST=$?
 status_is "$ST" 0 "missing vendor"
 contains "$OUT" "info: firecrawl not on PATH; drift check dormant" "dormant message"
-
-# Doctor-level guards run the full script with isolated HOME and no suites.
-HOMEFIX=$TMP/home
-mkdir -p "$HOMEFIX/.claude" "$HOMEFIX/windows-home/.claude" "$HOMEFIX/dotfiles/harness" \
-  "$HOMEFIX/dotfiles/memory"
-cp "$SETTINGS" "$HOMEFIX/.claude/settings.json"
-cp "$SETTINGS" "$HOMEFIX/dotfiles/settings.json"
-printf '%s\n' '{"mcpServers":{}}' >"$HOMEFIX/.claude.json"
-printf '%s\n' '# fixture' >"$HOMEFIX/dotfiles/CLAUDE.md"
-printf '%s\n' 'import sys' 'print("fixture crash", file=sys.stderr)' 'sys.exit(1)' >"$TMP/crash.py"
-printf '%s\n' 'import sys' 'print("fixture cannot run", file=sys.stderr)' 'sys.exit(2)' >"$TMP/cannot.py"
-printf '%s\n' 'print("info: fixture dormant")' 'print("fixture summary")' >"$TMP/dormant.py"
-run_doctor() {
-  HOME="$HOMEFIX" PATH="$TMP/bin:$(dirname "$PYTHON"):/usr/bin:/bin" \
-  DOTFILES_REPO="$HOMEFIX/dotfiles" CLAUDE_HARNESS_REPO="$HOMEFIX/dotfiles" \
-  CLAUDE_WINDOWS_HOME="$HOMEFIX/windows-home" DISPATCHER_CONFIG="$TMP/no-dispatcher" \
-  CLAUDE_MEMORY_LIVE_ROOT="$HOMEFIX/.claude/projects" \
-  CLAUDE_MEMORY_MIRROR_ROOT="$HOMEFIX/dotfiles/memory" \
-  HARNESS_DOCTOR_SKIP_TESTS=1 timeout 600 bash "$DOCTOR" 2>&1 |
-    sed -n '/^== 32\./,/^== 33\.\|^$/p'
-}
-OUT=$(CLAUDE_FIRECRAWL_DRIFT_AUDIT="$TMP/crash.py" run_doctor)
-contains "$OUT" "exited 1 but named no finding — treat as did NOT run" "doctor crash guard"
-omits "$OUT" "three-tool MCP allow list checked" "crash is never clean"
-OUT=$(CLAUDE_FIRECRAWL_DRIFT_AUDIT="$TMP/cannot.py" run_doctor)
-contains "$OUT" "audit did NOT run: fixture cannot run" "doctor exit 2"
-omits "$OUT" "three-tool MCP allow list checked" "exit 2 never clean"
-OUT=$(CLAUDE_FIRECRAWL_DRIFT_AUDIT="$TMP/dormant.py" run_doctor)
-contains "$OUT" "info: fixture dormant" "doctor info pass-through"
-contains "$OUT" "ok: fixture summary" "doctor summary"
-OUT=$(DRIFT_FIXTURE=default run_doctor)
-contains "$OUT" "WARN: firecrawl-cli-drift: parse --only-main-content: default changed from <not stated> to 'true'" "doctor WARN pass-through"
-omits "$OUT" "three-tool MCP allow list checked" "finding never clean"
 
 # Review 2026-09-13: a deployed wrapper whose vendor is missing is a finding, never dormant.
 mkdir -p "$TMP/deployed"

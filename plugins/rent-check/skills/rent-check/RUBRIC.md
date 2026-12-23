@@ -217,8 +217,7 @@ Citations for every tier claim: `EVIDENCE.md`.
   user-invoked-only (`disable-model-invocation`) for skills the agent never
   fires on its own but a human reaches for.
 - **P2 Overlap clustering** `[convergent-practice]` — **run
-  `~/.claude/scripts/skill-collision-check.py` first** (harness-doctor check
-  13b already runs it weekly) and eyeball only what its trigger-matching
+  `~/.claude/scripts/skill-collision-check.py` first** and eyeball only what its trigger-matching
   cannot see. Deriving by eye a fact a script already computes is how a
   MERGE verdict gets silently dropped. Where the script is absent — another
   harness, a fresh machine — record `n/a: collision script unavailable` in

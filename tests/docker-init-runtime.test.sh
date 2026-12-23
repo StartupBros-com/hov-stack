@@ -2,7 +2,7 @@
 # Real, disposable Docker proof for effective init and its direct-child limit.
 # This suite is intentionally absent from hermetic CI: a missing runtime lane is
 # not a passing result. It never adopts daemon policy or operates on non-fixtures.
-# harness-doctor-skip: needs operator-supplied --allow-real-docker, socket, images and containers (see --help)
+# Needs operator-supplied --allow-real-docker, socket, images and containers (see --help)
 set -Eeuo pipefail
 
 usage() {

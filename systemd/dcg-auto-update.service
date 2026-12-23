@@ -5,23 +5,23 @@
 # corpus through the CANDIDATE binary. The live symlink moves only if all of that
 # passes; any failure leaves the running guard untouched and exits 1.
 #
-# Why daily rather than on harness-weekly: dcg IS the destructive-command guard, so a
+# Why daily rather than weekly: dcg IS the destructive-command guard, so a
 # gap in it fails OPEN and is invisible — nothing happening is what success looks like.
 # The 2026-08 incident that motivated this was a compose-flag bypass (`docker compose
-# -f prod.yml down -v` was ALLOWED) that shipped as a PATCH release; the weekly report
+# -f prod.yml down -v` was ALLOWED) that shipped as a PATCH release; a weekly report
 # rated it "within tolerance" and would not have said a word for seven more days.
 Description=dcg guard auto-update (contract-gated promote)
 Documentation=https://github.com/Dicklesworthstone/destructive_command_guard
 
 # The whole point of splitting ERROR from REFUSAL is that an error reaches a
 # human. Without this, the new nonzero exits -- a tampered artifact, a failed
-# signature, a contract suite that could not run -- die in the journal until
-# Monday, which is the same silence the split was written to end.
+# signature, a contract suite that could not run -- die unread in the
+# journal, which is the same silence the split was written to end.
 #
 # A REFUSAL still exits 0 and does not page: upstream shipping something we
 # decline is the gate working, and paging for it is how a fleet learns to ignore
-# the pager. Repeated refusals surface through the weekly sweep instead, which
-# reads the durable record this script now writes.
+# the pager. Refusals are kept in the durable record this script writes; nothing
+# reads it on a schedule.
 # (This was held back on purpose until the reject/fail split existed, on the
 # grounds that exit 1 still conflated REJECTED with FAILED. That split is this
 # branch, so the precondition it named is met and the alert lands with it.)
@@ -29,7 +29,7 @@ OnFailure=harness-unit-failure-alert@%n.service
 
 [Service]
 Type=oneshot
-# DRY_RUN=0 is what distinguishes this from harness-weekly's report-only calls. It is
+# DRY_RUN=0 is what distinguishes this from a report-only run. It is
 # safe unattended ONLY because promotion is gated on the contract corpus, not on the
 # version gap — see dcg-update.sh "--- 3. contract ---".
 Environment=DRY_RUN=0

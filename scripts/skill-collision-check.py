@@ -4,10 +4,9 @@
 WHY THIS EXISTS
     Every skill loads name+description at session start so the model can route.
     When two installed skills carry near-identical descriptions, routing between
-    them is a coin flip -- and nothing in the harness catches it. The existing
-    doctor check (section 13) only verifies that skillOverrides keys RESOLVE to
-    an installed dir; it says nothing about two dirs competing for the same
-    trigger.
+    them is a coin flip -- and nothing in the harness catches it. A check that
+    skillOverrides keys RESOLVE to an installed dir says nothing about two dirs
+    competing for the same trigger.
 
     This is the failure mode the `-local` fork convention creates by design:
     retired-skills.txt already warns that the BASE name of every `-local` fork
@@ -54,7 +53,7 @@ uses. skills-localize.sh deploy_forks reads it so it does not copy a fork into
 with <plugin>:<name>). Exit 0 (empty output when no plugin skills), 2 on a bad path.
 
 Exit codes: 0 clean (no LIVE collisions), 1 LIVE collisions found, 2 scan
-corpus unavailable (harness-doctor friendly).
+corpus unavailable .
 """
 
 import argparse

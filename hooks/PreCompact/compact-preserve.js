@@ -111,12 +111,12 @@
  *               content harmless — a crafted summary read by the NEXT,
  *               fully-tooled turn is exactly the consent bug this seam's
  *               memory-dream fix patches.
- * delete-when — the contract dies in a CC upgrade (doctor check 24 WARNs) and
+ * delete-when — the contract dies in a CC upgrade and
  *               the ledger shows no category losses without steering; or CC
  *               ships documented compaction-instruction config (upstream
  *               anthropics/claude-code#55905).
- * verified-at — 2.1.346 (re-run the marker test and bump this stamp when
- *               doctor check 24 flags a version change). 2.1.346 (2026-12-11):
+ * verified-at — 2.1.346 (re-run the marker test and bump this stamp after a
+ *               version change). 2.1.346 (2026-12-11):
  *               live in a scratch git repo with this hook + lib/compact-anchors.js
  *               registered through the launcher, a `claude -p` turn then `/compact`;
  *               the real compact-summary record carried forward all 7 checks

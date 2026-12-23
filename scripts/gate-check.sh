@@ -2,7 +2,7 @@
 # gate-check.sh: assert a PR's required checks actually RAN and SUCCEEDED before merge.
 #
 # Ceremony Test (HARNESS.md § Doctrine):
-#   consumer  — any agent or human about to merge; harness-weekly reads nothing here.
+#   consumer  — any agent or human about to merge.
 #   gate      — merge. Non-zero exit means do not merge.
 #   defect    — OBSERVED: the members app's #1251 merged untested 2026-07-29 with `⚫️ Test = skipped`.
 #               GitHub counts a *skipped* required check as satisfied, so branch protection

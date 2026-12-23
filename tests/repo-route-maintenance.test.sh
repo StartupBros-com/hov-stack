@@ -330,25 +330,4 @@ if grep -E 'worktree (prune|remove)' "$TMP/git.log" >/dev/null; then
 fi
 grep -q 'repo-route scan result unverified; refusing all mutations' "$TMP/sweep-broken.out"
 
-# Weekly wiring order is itself an authority contract: scan and its named
-# counter must precede launchpad mutation and the toast predicate must include it.
-python3 - "$HERE/scripts/harness-weekly.sh" <<'PY'
-import pathlib, sys
-source = pathlib.Path(sys.argv[1]).read_text()
-umask = source.index('umask 077')
-report = source.index('REPORT=$LOGDIR/')
-secure_create = source.index(': >"$REPORT"')
-report_append = source.index('} >>"$REPORT" 2>&1')
-scan = source.index('## repository route scan')
-freshen = source.index('## launchpad freshen')
-extract = source.index('ROUTE=$(grep')
-predicate = source.index('if [ "${WARNS:-0}"')
-notify = source.index('repository route group(s) needing attention')
-assert umask < report < secure_create < report_append
-assert 'chmod 600 "$REPORT"' in source[secure_create:report_append]
-assert scan < freshen
-assert extract < predicate < notify
-assert '${ROUTE:-0}' in source[predicate:notify + 200]
-PY
-
 echo "ok — repo route maintenance fences"

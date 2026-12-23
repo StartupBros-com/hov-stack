@@ -101,7 +101,7 @@ grep -qxF <<<"$OUT" \
   && ok || bad "gh-unreachable: expected an 'unreachable' row; stdout was:
 $OUT"
 
-echo "-- WARN lines: only MOVED and no-pin warn, in harness-doctor.sh's 'WARN: ...' shape --"
+echo "-- WARN lines: only MOVED and no-pin warn, in the 'WARN: ...' shape --"
 grep -qF <<<"$ERR" \
   "WARN: skills-patches/overlay-x/nested pinned commit deadbeef00deadbeef00deadbeef00deadbeef0 is behind upstream head a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 (fixture-owner/fixture-repo)" \
   && ok || bad "MOVED row must emit a WARN line on stderr; stderr was:

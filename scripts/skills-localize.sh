@@ -104,8 +104,7 @@
 #   --dry-run             print what apply would do, change nothing. It is a mode, not a
 #                         flag: `apply --dry-run` exits 2, as does any extra word after
 #                         apply, --dry-run, check or audit
-#   check                exit 1 + DRIFT: lines if a live tree diverges (consumed by
-#                         harness-doctor)
+#   check                exit 1 + DRIFT: lines if a live tree diverges
 #   audit                 read-only report (dotfiles#1202): for every file under
 #                         plugins/hov-stack/skills/, print name | sha256 | deployed-claude
 #                         (same/DIFFERS/missing) | deployed-codex (same/DIFFERS/missing/n/a,
@@ -136,7 +135,6 @@
 #      dotup ran apply after install.sh (#909)
 #   2. the jsm auto-update unit: the wrapper runs `unapply` per pending skill, and
 #      ExecStopPost (jsm-auto-update.service.d/zz-skills-localize.conf) runs `apply`
-#   3. harness-doctor runs `skills-localize.sh check` and warns on DRIFT
 set -uo pipefail
 
 # Resolve THROUGH symlinks. The canonical invocation path is ~/.claude/scripts/, which
@@ -300,7 +298,7 @@ plugin_installed() {
 
 # retire_one <name> [<plugin>@<marketplace>] — the second argument is the entry's
 # replaced-by= plugin. While that plugin is not installed, the skill stays and the hold
-# is DRIFT in every mode, so harness-doctor's `check` surfaces it (#358).
+# is DRIFT in every mode, so `check` surfaces it (#358).
 retire_one() {
   local name="$1" replacement="${2:-}"; local dir="$SKILLS/$name"
   if [ -L "$dir" ] && [ -f "$dir/.claude-plugin/plugin.json" ]; then return 0; fi
@@ -491,8 +489,8 @@ deploy_codex() {
     # Codex ignores Claude's `disable-model-invocation`; its gate is agents/openai.yaml
     # (see codex-skills.txt). A fork demoted in Claude but missing that file is silently
     # model-invocable in Codex — the exact gap #219 fixed for six forks. Advisory ONLY:
-    # this is a repo-level policy omission, not live-tree drift, and harness-doctor
-    # consumes check's exit code, so it must never set drift=1.
+    # this is a repo-level policy omission, not live-tree drift. A caller
+    # may act on check's exit code, so it must never set drift=1.
     if [ ! -f "$src/agents/openai.yaml" ] &&
        grep -qs '^disable-model-invocation:[[:space:]]*true' "$src/SKILL.md"; then
       note "WARN: codex fork '$name' is invoke-only in Claude but ships no agents/openai.yaml — it is model-invocable in Codex"

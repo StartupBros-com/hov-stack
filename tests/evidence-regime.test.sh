@@ -9,7 +9,7 @@
 # defect = OBSERVED (a green aggregate that proves nothing: acme-app #1251);
 # delete-when = both scripts are deleted.
 #
-# Usage: tests/evidence-regime.test.sh   (also run by harness-doctor)
+# Usage: tests/evidence-regime.test.sh
 # Exit: 0 all pass, 1 any failure.
 set -uo pipefail
 

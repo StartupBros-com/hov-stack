@@ -1,8 +1,8 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034  # the OMP_BIN* variables set here are read by the scripts that source it
 # omp/lib/binary.sh: the omp release binary hov-stack installs, and which omp program hov-stack
-# runs (#1297). Sourced by bin/hov-omp, omp/bin/omp, omp/link.sh, scripts/omp-update.sh,
-# setup and scripts/harness-doctor.sh.
+# runs (#1297). Sourced by bin/hov-omp, omp/bin/omp, omp/link.sh, scripts/omp-update.sh
+# and setup.
 #
 # scripts/omp-update.sh can install the release omp/OMP_VERSION pins, sha256-checked, as
 # <root>/<version>/omp, where <root> is $XDG_DATA_HOME/hov-stack/omp (else

@@ -931,7 +931,7 @@ def local_chrome():
 
 
 def local_status():
-    """What capabilities (and harness-doctor) report about the local tier."""
+    """What capabilities (and the firecrawl drift audit) report about the local tier."""
     binary, note = local_binary()
     status = {
         "pinned_version": LOCAL_VERSION, "pinned_rev": LOCAL_REV, "install": LOCAL_INSTALL,
@@ -1509,7 +1509,8 @@ FAILURE_SHAPES = (
      "once on this host; then check: firecrawl --status", False),
     (set(), (), 2, "vendor_output_changed",
      "Vendor returned no valid JSON; vendor output changed; run the drift check "
-     "(harness-doctor check 32). {backoff}", "harness-doctor check 32", False),
+     "(python3 ~/.claude/scripts/firecrawl-cli-drift-audit.py --settings ~/.claude/settings.json). "
+     "{backoff}", "python3 ~/.claude/scripts/firecrawl-cli-drift-audit.py --settings ~/.claude/settings.json", False),
 )
 
 

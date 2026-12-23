@@ -20,23 +20,18 @@ cd ~/hov-stack && ./setup                     # symlinks the harness into ~/.cla
 | Windows break-glass stubs                                           | `windows-stub/`     | reference copies of `/mnt/c/Users/<user>/.claude` stubs                                                                                    |
 
 The full list of harness entries is `DOTFILES_HARNESS` in `lib/manifest.sh`;
-`./setup` links them, and harness-doctor §10 checks the links.
+`./setup` links them.
 
 **Deliberately NOT here:** credentials (`claude login` manually), `~/.claude.json`
 (runtime + oauth state), third-party skills (`jsm sync` restores them), plugin installs
 (`claude plugin`; the `enabledPlugins` list is inside settings.json), session
 history. Never add those.
 
-Drift detection: `~/.claude/scripts/harness-doctor.sh` runs `sync.sh check`
-(check 10); run it on demand (the Monday `harness-weekly` timer retired
-2026-10-17). It runs the test suites only with `--with-tests`, which
-`harness-weekly.sh` passes. It checks the author's machines, such as the Windows stub, the
-managed-settings lock and the host roster, so on a machine set up with
-`./setup` it warns about things setup never installs; check that machine with
-`./setup --check` instead. When it warns on the author's machines, each
-line names both fixes: the `./setup` step that puts the repo's copy back,
-and `sync.sh push`, then a commit and push of this repo, when the live edit
-is the one to keep. Read the live side before pushing: this repo is public.
+Drift detection: `sync.sh check` compares the live harness with this repo on the
+author's machines; on a machine set up with `./setup`, use `./setup --check`
+instead. To undo a live edit, run the `./setup` step that puts the repo's copy
+back. To keep it, run `sync.sh push`, then commit and push this repo. Read the
+live side before pushing: this repo is public.
 
 ## Outside the mirror
 
@@ -182,7 +177,7 @@ descriptions (the unquoted `#` YAML-comment bug), and injected-date review candi
 prints note bodies or detected values. Memory pushes refuse sensitive indicators and
 symlinks. Exit codes are 0 for no actionable findings, 1 for actionable findings or
 sync drift, and 2 for usage or runtime errors. Stale-date review candidates alone do
-not fail the audit, which keeps the weekly doctor concise.
+not fail the audit.
 
 ## Memory dream pass (consolidation)
 
@@ -214,8 +209,7 @@ sources, you review one patch set in the browser and approve item by item, the p
 apply snapshots every file it touches and writes only approved changes behind its
 safety stack. The harness supplies the plugin's config (`memory-dream.json`:
 preview opener). Every
-semantic change is proposal-only. The `harness-weekly` report (on demand since its timer
-retired 2026-10-17) ends with the same `flagged:N` line, so it tells you when a pass is
+semantic change is proposal-only. `memory-audit.py triage` ends with a `flagged:N` line, so it tells you when a pass is
 worth running.
 
 Apply is single-flight and per-project atomic, so a re-run never double-applies. Full operating procedure and the safety-stack rationale:

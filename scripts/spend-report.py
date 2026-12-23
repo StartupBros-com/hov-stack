@@ -15,7 +15,7 @@ constraint (5h/7d quota) already lives on the statusline. Hence trend flags,
 deliberately no budgets or caps (see spend-visibility posture memory,
 2026-08-08, and HARNESS.md's gated downgrade-hook trigger).
 
-Output contract (harness-weekly): human lines, [WARN]-bracketed findings, and
+Output contract: human lines, [WARN]-bracketed findings, and
 a trailing `spend-flagged:N` counter for the toast gate. A dead feed prints an
 unbracketed `WARN ...` line (trips the WARNS grep): a spend report that
 silently reports nothing is the silent-fallback failure mode.

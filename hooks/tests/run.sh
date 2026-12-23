@@ -97,7 +97,7 @@ else
   p2_rc=${PIPESTATUS[0]}
   set -e
   # Emit one combined summary line so callers that read the final pass/fail
-  # totals (e.g. scripts/harness-doctor.sh) see both phases together.
+  # totals see both phases together.
   awk '
     /(^|[[:space:]])(#|ℹ)[[:space:]]+tests[[:space:]]+[0-9]+/   { tests   += $NF }
     /(^|[[:space:]])(#|ℹ)[[:space:]]+pass[[:space:]]+[0-9]+/    { pass    += $NF }

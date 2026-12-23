@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import scope_trial as trial
 
 SUITES = {
-    "doctor-sites-symlink-dedupe": "harness-doctor",
     "marketplace-repin-merge": "marketplace-repin-merge",
 }
 

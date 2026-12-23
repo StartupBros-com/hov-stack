@@ -84,11 +84,17 @@ def shipped_elsewhere(root):
     return found
 
 
-def builtin_slash_commands():
-    """The built-in command names harness-doctor section 7 warns on, read from the doctor itself."""
-    text = (CLAUDE / "scripts" / "harness-doctor.sh").read_text()
-    match = re.search(r'^BUILTIN_SLASH_COMMANDS="([^"]*)"$', text, re.MULTILINE)
-    return set(match.group(1).split()) if match else set()
+# A snapshot of Claude Code's built-in commands and bundled skills. A same-named user skill was
+# observed to answer /skill-doctor in place of the built-in (2026-09-20).
+BUILTIN_SLASH_COMMANDS = frozenset("""
+init doctor skill-doctor review code-review security-review simplify loop schedule run verify
+run-skill-generator workflows compact clear help config model memory plugin plugins
+reload-plugins fewer-permission-prompts update-config keybindings-help claude-api status cost
+usage resume login logout mcp agents hooks permissions terminal-setup vim export rename
+release-notes bug feedback add-dir context upgrade ide rewind tasks theme output-style
+privacy-settings btw diff recap effort fast teleport tui voice rate-limit-options usage-credits
+cd
+""".split())
 
 
 def licence_files(skill):
@@ -287,13 +293,11 @@ class SkillPackTests(unittest.TestCase):
 
     def test_no_linked_skill_takes_a_built_in_command_name(self):
         # ./setup links every pack and skills-stack skill into ~/.claude/skills by its
-        # directory name, so a skill named like a built-in shadows it there; the doctor
+        # directory name, so a skill named like a built-in shadows it there; a check
         # warned on the pack's own `verify` until it was renamed verify-phases (0.3.8)
         # and then removed (0.3.9).
-        builtins = builtin_slash_commands()
-        self.assertTrue({"verify", "doctor", "review"} <= builtins, "doctor's built-in list did not parse")
         names = {p.name for p in skills()} | {p.name for p in stack_skills() if p.is_dir()}
-        self.assertEqual(sorted(names & builtins), [], "skills named like a built-in slash command")
+        self.assertEqual(sorted(names & BUILTIN_SLASH_COMMANDS), [], "skills named like a built-in slash command")
 
     def test_skill_name_pattern_rejects_a_planted_bad_name(self):
         # SKILL_NAME is the guard above; prove it refuses what it should.

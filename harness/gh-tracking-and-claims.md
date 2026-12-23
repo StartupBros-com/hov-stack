@@ -230,8 +230,7 @@ absolute path whose binary had moved (`!/home/user/.local/bin/gh`), so every
 independent of git's credential.helper), THEN hit the broken push — printed a
 bare WARN and exited 0, reporting a half-completed flow as success. The probe
 exercises the same credential path `git push` needs, as a read, before the
-first GitHub write. `harness-doctor.sh` check 22 is the standing version of
-the same check, so drift shows up between runs of `wt-new.sh` too.
+first GitHub write.
 
 `wt-new.sh` itself no longer pushes anything (dotfiles#1428), so the probe
 is purely preventive: it catches a broken credential path before the
@@ -390,10 +389,8 @@ for the operator. Since the owner fleet and dispatcher retired on 2026-10-17
 (dotfiles#1873) nothing finishes them unattended: a session finishes one
 in-session under merge-and-end (`CLAUDE.md`), merging after CI,
 or closes it.
-Pick one up only after its run has ended: the branch is
-`loop/<run_id>`, and the ledger (`~/.claude/logs/dispatcher-ledger.jsonl`
-unless `DISPATCHER_LEDGER_FILE` is set) holds an `"event":"ended"` row for
-that `run_id`. A named product choice stays the operator's: leave the PR open
+Pick one up only when no run is still pushing to its `loop/<run_id>` branch.
+A named product choice stays the operator's: leave the PR open
 with the choice named on it.
 
 ## Known limits

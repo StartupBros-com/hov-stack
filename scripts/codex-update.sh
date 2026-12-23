@@ -5,7 +5,7 @@
 # Ceremony Test (HARNESS.md § Doctrine):
 #   consumer    — codex-auto-update.timer (every 15 min, opt-in), HoV Router's Codex
 #                 client identity (it reads the verified-version record below),
-#                 harness-weekly (`--report`), and the operator by hand.
+#                 and the operator by hand.
 #   gate        — exact stable dist-tag; candidate manifest and host native artifact
 #                 checked before any install; the candidate is staged and must report
 #                 EXACTLY `codex-cli <version>` with its native artifact before the live
@@ -69,7 +69,7 @@
 #         codex-update.sh --rollback [V]  reinstall a retained version (default: newest),
 #                                         retain (offline, best effort) and hold the
 #                                         version it replaced
-#         codex-update.sh --report        staleness lines for harness-weekly
+#         codex-update.sh --report        staleness lines only
 # Exit:   0 = current, promoted, deferred, held, rejected, or report-only
 #         1 = failed; nothing promoted, or the prior version restored (see the output)
 #

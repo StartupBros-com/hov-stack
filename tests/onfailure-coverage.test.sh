@@ -79,7 +79,7 @@ done
 #    (2: df failed, or the alert was not delivered; dotfiles#1999), but its
 #    exit 1 is still a finding, and OnFailure= cannot tell 1 from 2. Its alerts
 #    stay a desk toast by the operator's choice; a failed unit of either kind
-#    shows in the doctor's failed-unit sweep.
+#    shows in `scripts/unit-health.sh`.
 wrong=""
 for b in disk-watermark; do
   grep -qE "^OnFailure=" "$SYSD/$b.service" 2>/dev/null && wrong="$wrong $b"

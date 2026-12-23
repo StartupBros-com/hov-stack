@@ -2725,91 +2725,11 @@ class CitedEnforcerTests(unittest.TestCase):
         self.assertEqual(sorted(item["token"] for item in flagged), ["gone-too.sh", "gone.sh"])
         self.assertEqual(payload["summary"]["cited_enforcer_scope"]["notes_other_repo"], 1)
 
-    def doctor_line(self, summary):
-        # harness-doctor.sh renders its memory-audit line with two inline Python
-        # programs; run the real ones so the shell file cannot drift from the audit.
-        text = (AUDITOR.parent / "harness-doctor.sh").read_text()
-        programs = {}
-        for name in ("_memory_summary", "_memory_actionable"):
-            match = re.search(rf"{name}=\$\(python3 -c '(.*?)' <<<", text)
-            self.assertIsNotNone(match, f"{name} snippet not found in harness-doctor.sh")
-            programs[name] = match.group(1)
-        payload = json.dumps({"summary": summary})
-        line = subprocess.run(["python3", "-c", programs["_memory_summary"]], input=payload, text=True, capture_output=True, check=True)
-        count = subprocess.run(["python3", "-c", programs["_memory_actionable"]], input=payload, text=True, capture_output=True, check=True)
-        return line.stdout.strip(), int(count.stdout.strip())
-
-    def doctor_alarm(self, summary):
-        # The doctor WARNs only on this count (phantom citations plus scope warnings);
-        # blocking findings alone render as a note.
-        text = (AUDITOR.parent / "harness-doctor.sh").read_text()
-        match = re.search(r"_memory_alarm=\$\(python3 -c '(.*?)' <<<", text)
-        self.assertIsNotNone(match, "_memory_alarm snippet not found in harness-doctor.sh")
-        payload = json.dumps({"summary": summary})
-        out = subprocess.run(["python3", "-c", match.group(1)], input=payload, text=True, capture_output=True, check=True)
-        return int(out.stdout.strip())
-
     def gate_audit(self, *args):
         # The in-process copy-gate run: sync.sh passes only --copy-gate, so the
         # enforcer repo and both discovery roots are the production defaults.
         argv = ["--live-root", str(self.fixture.live), "--mirror-root", str(self.fixture.mirror), "--copy-gate", *args]
         return MA.audit(MA.parser().parse_args(argv))
-
-    def test_doctor_snippets_render_every_summary_shape(self):
-        # Real auditor summaries, so a doctor program reading a field the auditor
-        # stopped writing fails here instead of rendering a clean line (CE on
-        # #1699: a missing enforcer repo rendered "0 actionable" at 28067804).
-        prefix = "0 actionable, 0 stale-date review candidate(s)"
-        self.write("n", "Run `gone.sh`, then `gone-too.sh`.")
-        _result, live, _flagged = self.audit()
-        self.assertEqual(self.doctor_line(live["summary"]), (f"{prefix}, 2 phantom enforcer citation(s)", 2))
-        self.assertEqual(self.doctor_alarm(live["summary"]), 2)
-        gone = self.repo.parent / "gone-repo"
-        _result, missing, _flagged = self.audit(enforcer_repo=gone)
-        self.assertEqual(self.doctor_line(missing["summary"]), (f"{prefix}, cited-enforcer repo unavailable ({gone})", 1))
-        self.assertEqual(self.doctor_alarm(missing["summary"]), 1)
-        for path in self.live.iterdir():
-            path.unlink()
-            (self.mirror / path.name).unlink()
-        self.write("p", "A project note cites `gone.sh` without being checked.", note_type="project")
-        _result, zero, _flagged = self.audit()
-        self.assertEqual(
-            self.doctor_line(zero["summary"]),
-            (f"{prefix}, cited-enforcer check covered 0 feedback notes (project {self.key})", 1),
-        )
-        self.assertEqual(self.doctor_alarm(zero["summary"]), 1)
-        skipped = self.gate_audit()["summary"]
-        self.assertEqual(skipped["cited_enforcer_scope"], {"skipped": "copy-gate"})
-        self.assertEqual(self.doctor_line(skipped), (prefix, 0))
-        self.assertEqual(self.doctor_alarm(skipped), 0)
-        # An auditor older than the check writes no scope block at all.
-        base = {"blocking_findings": 3, "review_candidates": 1}
-        self.assertEqual(self.doctor_line(base), ("3 actionable, 1 stale-date review candidate(s)", 3))
-        # Planted negative: blocking findings alone are the standing backlog, a note.
-        self.assertEqual(self.doctor_alarm(base), 0)
-        # Last, because unreadable_dir skips the test where mode 000 stays readable
-        # (root): every shape above must have asserted before that can happen. The
-        # live store now holds only the project note, so this is the two-warning line.
-        sealed = self.unreadable_dir("sealed-sites")
-        _result, degraded, _flagged = self.audit(sites=sealed)
-        self.assertEqual(
-            self.doctor_line(degraded["summary"]),
-            (
-                f"{prefix}, cited-enforcer check covered 0 feedback notes (project {self.key}), "
-                "cited-enforcer discovery degraded (1 error(s))",
-                2,
-            ),
-        )
-        # The combined shape, phantom citations plus degraded discovery, with the
-        # feedback note written back: the doctor's count adds both (CE on #1699
-        # round 5: the move above had dropped this shape from the suite).
-        self.write("n", "Run `gone.sh`, then `gone-too.sh`.")
-        _result, combined, _flagged = self.audit(sites=sealed)
-        self.assertEqual(
-            self.doctor_line(combined["summary"]),
-            (f"{prefix}, 2 phantom enforcer citation(s), cited-enforcer discovery degraded (1 error(s))", 3),
-        )
-        self.assertEqual(self.doctor_alarm(combined["summary"]), 3)
 
     def test_missing_enforcer_repo_is_reported_not_clean(self):
         # A deleted checkout or a wrong --enforcer-repo checks 0 notes. That is a

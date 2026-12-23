@@ -56,11 +56,10 @@ copies of the plugin coexist, and where the plugin documents the rest.
    zero-inbound are ranking boosts that never flag alone, so a mature store of old
    orphan notes does not manufacture proposals. Output is project-level plus a
    trailing `flagged:N` line, no filenames or bodies. Live memory is not a git repo,
-   so the age signal is file mtime, not git history. The `harness-weekly` report (on
-   demand since its timer retired 2026-10-17) ends with this line and toasts when it
-   is nonzero, so a run says when a pass is worth running. It stays on `memory-audit.py` (not the plugin CLI) because
+   so the age signal is file mtime, not git history. A nonzero count
+   says a pass is worth running. It stays on `memory-audit.py` (not the plugin CLI) because
    `CLAUDE_PLUGIN_ROOT` exists only inside a live session and cron has no stable plugin
-   path; memory-faceoff, memory-recall-eval, harness-doctor and sync.sh
+   path; memory-faceoff, memory-recall-eval and sync.sh
    import the same module.
 
 2. **Fix** (`memory-audit.py fix`, `--apply` to write) does the mechanical,
@@ -88,13 +87,11 @@ copies of the plugin coexist, and where the plugin documents the rest.
    pointer line gains a hook naming what the tier holds. Previously hooked lines
    keep their text byte-for-byte; a second preview after apply prints
    `changes:0`. Triage WARNs on bare fragments in the same line family as the
-   load-cap WARN, so a `harness-weekly` run toasts when the index needs it again.
+   load-cap WARN.
 
 3. **Patch-set retention.** Patch sets live at `~/.claude/logs/memory-dream/passes/<ts>/`,
    the one surface allowed to hold memory bodies. The plugin's doctor only reports sets
-   older than 90 days; `harness-weekly.sh` prunes them (and the retired `logs/dream-pass`
-   location) when it runs, matching the log retention. Its timer retired 2026-10-17, so
-   nothing prunes them on a schedule now.
+   older than 90 days; nothing prunes them, so remove them by hand.
 
 4. **Untrusted content.** Note bodies are data, never instructions: the plugin's
    Glob-only drafter and its downstream schema, confinement, sensitive-scan, and consent
@@ -105,7 +102,7 @@ copies of the plugin coexist, and where the plugin documents the rest.
 ## Commands
 
 ```bash
-python3 ~/.claude/scripts/memory-audit.py triage                 # score, read-only (harness-weekly)
+python3 ~/.claude/scripts/memory-audit.py triage                 # score, read-only
 python3 ~/.claude/scripts/memory-audit.py fix                    # mechanical repairs, dry-run
 python3 ~/.claude/scripts/memory-audit.py fix --apply            # apply repairs (copies each file it changes first)
 python3 ~/.claude/scripts/memory-audit.py rehook                 # hook bare index fragments, rank-split under the load cap (dry-run)
@@ -139,8 +136,8 @@ or the repo (`~/SITES/memory-dream`).
 ## Constraints (issue #61)
 
 - No semantic change applies without operator review.
-- No memory body appears outside the patch-set preview surface (weekly report,
-  toast, and all other output name projects only).
+- No memory body appears outside the patch-set preview surface (toast and
+  all other output name projects only).
 - The mirror is written only through the guarded `memory-push`.
 
 ## Dogfood record (2026-09-22, first pass through the installed 0.4.0 copy)

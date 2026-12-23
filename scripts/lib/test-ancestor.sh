@@ -5,7 +5,7 @@
 # under_test_suite: print the argv element that names a test runner in one of
 # this process's ancestors (pid 1 included) and return 0; return 1 when there is
 # none. The forms are a file or folder under tests/, a *.test.sh/.js/.mjs or
-# test_*.py file (harness-doctor.sh runs each suite as a bare `bash x.test.sh`
+# test_*.py file (a suite can be run as a bare `bash x.test.sh`
 # from inside tests/), a claude.tests module, and unittest or pytest.
 # claude-loop.sh's own argv is skipped: it carries a branch name, and a real alert
 # from a branch called fix/tests must go out. Elements containing

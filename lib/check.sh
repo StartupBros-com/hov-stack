@@ -4,19 +4,18 @@
 # check.sh — read-only verification that the manifest matches reality.
 #
 # Ceremony Test (HARNESS.md § Doctrine):
-#   consumer    — harness-doctor.sh §10c (weekly + on demand), install-smoke CI
-#                 (post-install assertion), tests/install-manifest.test.sh.
+#   consumer    — tests/repo/layout.test.sh and tests/install-manifest.test.sh.
 #   gate        — none by itself: emits one diagnostic line per finding on stdout;
-#                 each consumer applies its own gate (doctor warns, CI fails on any
-#                 output, tests assert exact lines).
+#                 each consumer applies its own gate (CI fails on any output, tests
+#                 assert exact lines).
 #   defect      — OBSERVED (dotfiles#204, #210): the doctor's inline copy of this
 #                 logic silently `continue`d on ROOT_FILES with a missing repo
 #                 source, and its completeness scan was top-level-only, so
 #                 hand-made links (~/.pi/agent/optional-extensions,
 #                 ~/.local/bin/{pishosts,pissh}) stayed invisible for months.
-#                 Extracting to one shared implementation gives the logic three
-#                 consumers, the same property that made lib/manifest.sh work.
-#   delete-when — never; this is §10c's implementation, not a scaffold.
+#                 Extracting to one shared implementation gives the logic one
+#                 copy, the same property that made lib/manifest.sh work.
+#   delete-when — never; this is the manifest check, not a scaffold.
 #
 # Zero side effects: no writes, no state. Safe to run from any consumer at any time.
 

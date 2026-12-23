@@ -2,9 +2,8 @@
 """hook-seam-check.py: detect a PreToolUse hook seam that stopped firing mid-session.
 
 Ceremony Test (HARNESS.md, Doctrine -> Evidence regime):
-  consumer     harness-weekly.sh, via the trailing `seam-flagged:N` line that
-               drives the Windows toast; plus any operator running it ad hoc
-               after suspecting a guard went quiet.
+  consumer     an operator running it by hand after suspecting a guard went
+               quiet.
   gate         none. Report-only, matching docker-hygiene.sh. It never blocks a
                merge or mutates state; a nonzero count is a prompt to restart
                the named session.
@@ -73,7 +72,7 @@ Usage:
   --unknown-escalate-sec  activity span with NO beat before it escalates to stale (default 21600)
   --json         machine-readable output (also enabled by JSON=1)
 
-Exit: 0 on a verified run (the trailing counters drive the weekly toast,
+Exit: 0 on a verified run (the trailing counters are machine-readable,
 matching docker-hygiene.sh); 2 on usage error or an unavailable scan corpus.
 """
 
@@ -117,7 +116,7 @@ TAIL_BYTES = 256 * 1024
 #
 # Detection lost by the settings-guard gate (#369 pass 4): a cwd whose tail window holds
 # Edit/Write/MultiEdit calls but no Bash/EnterWorktree call is no longer examined. Measured over
-# the 7-day weekly window (harness-weekly.sh --window-min 10080) with this file's own scan logic:
+# a 7-day window (--window-min 10080) with this file's own scan logic:
 # 1 of 96 examined cwds (1.0%; one worktree whose tail holds a single Edit); of the other 95, at
 # most 1 had its newest covered call move earlier by more than the grace window (0 and 1 in two
 # runs minutes apart). Ad-hoc 30-minute runs were not measured. The documented failure (HARNESS.md "Guard hooks can silently stop
@@ -526,7 +525,7 @@ def main() -> int:
                 "so a stale result is a strong signal but a healthy one is not a guarantee."
             )
 
-    # Trailing machine-readable line for harness-weekly's toast, matching
+    # Trailing machine-readable line, matching
     # docker-hygiene.sh's `docker-flagged:N` convention.
     print(f"seam-flagged:{flagged}")
     print(f"seam-unverified:{result['unverified']}")

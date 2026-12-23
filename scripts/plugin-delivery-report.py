@@ -6,7 +6,7 @@ successful check, published release or install. A later fix may be outside
 that bump even while the marketplace is still waiting for the new pin.
 
 Exit 0: current or a successful history query; 1: ahead; 2: unknown (wins).
-The weekly report counts one WARN per ahead/unknown card. No merge gate.
+Each ahead/unknown card prints one WARN. No merge gate.
 """
 
 from __future__ import annotations

@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 'use strict';
 /**
- * cross-model-catalog-check — standalone auditor behind harness-doctor's
- * check 33 (#1355 / #1356 round 3).
+ * cross-model-catalog-check — standalone auditor of the pinned cross-model
+ * Codex model (#1355 / #1356 round 3).
  *
- * Owns the catalog policy and plugin-version comparison for check 33.
- * The doctor consumes its JSON through timeout and jq.
+ * Owns the catalog policy and plugin-version comparison. Run it by hand.
  *
  * Contract: always prints exactly one JSON object to stdout and exits 0 —
- * findings are data, not an exit code; the doctor turns findings into WARNs.
+ * findings are data, not an exit code; a caller decides what to warn on.
  * A CLI usage error (bad flag, unparseable --now) exits 2 with a message on
  * stderr, before any JSON is printed. Every discovered repo lands in exactly
  * one of repos.checked / skipped_other_peer / skipped_no_plugin / unreadable,
- * and those four always sum to repos.discovered (the doctor checks the sum).
+ * and those four always sum to repos.discovered (a caller can check the sum).
  *
  * The catalog policy lives here. availableListed() defines which explicit
  * pins are selectable, including models with upgrade pointers.
@@ -564,7 +563,7 @@ function auditRepo(repoPath, isDotfiles, ctx) {
     }
     if (!plugin.script.ok) {
       // Per repo, never deduped: every repo that needs this default is one
-      // the check could not compare, and the doctor names each of them.
+      // the check could not compare, so each is named.
       findings.push({ code: 'plugin-default-unreadable', repo: repoPath, message: `${name}: the plugin's codex default is unknown — ${scriptProblem(plugin.script)}` });
       return { bucket: 'unreadable', findings, dotfilesSource: 'plugin default unknown' };
     }
@@ -687,10 +686,8 @@ function audit(opts) {
     }
   }
 
-  // No floor finding here: harness-doctor.sh keeps its own
-  // `floor "$_cm_checked" 1 "cross-model codex repos"` call (the demoted
-  // "zero repos" item asks for this explicitly) so repos.checked alone is
-  // the floor's input and this auditor does not duplicate that WARN.
+  // No floor finding here: repos.checked is in the output, so a caller that needs a
+  // minimum can test it.
 
   return {
     findings,

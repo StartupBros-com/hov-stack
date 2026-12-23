@@ -10,8 +10,7 @@
 #   reported the second as the first.
 #
 # Why a shared function rather than an inline `[ "$n" -gt 0 ]` per site: this
-# bug has been "fixed" twice in harness-doctor.sh (see its comments around the
-# test-suite section), both times by adding a new discovery glob and never a
+# bug was "fixed" twice in the retired harness-doctor.sh, both times by adding a new discovery glob and never a
 # floor. A new section copy-pasted from an existing one now inherits a floor
 # call instead of a bare ok.
 #

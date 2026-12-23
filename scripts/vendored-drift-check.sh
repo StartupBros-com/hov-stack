@@ -26,13 +26,13 @@
 #   `source: jsm <base>` fork, pinned by `base-version:`; jsm-auto-update-wrapper.sh
 #   checks it against `jsm versions` every night, with credentials this script
 #   lacks, so no gh call and no WARN here). MOVED and no-pin are
-#   WARN lines on stderr, same shape as harness-doctor.sh's `warn()`; ok and
+#   WARN lines on stderr, `WARN: ...` lines; ok and
 #   unreachable are not, since neither is actionable here (ok needs nothing, and
 #   unreachable is as likely a transient gh/network hiccup as a real problem).
 #
 # WARN-only: never modifies anything, never writes. Exits 0 regardless of how many
 # rows WARN — this is an advisory report, not a gate (nothing consumes its exit code
-# for pass/fail; a human or a future harness-doctor check reads the WARN lines). Exits
+# for pass/fail; a human reads the WARN lines). Exits
 # 2 only on a usage error (bad flag). Requires `gh` on PATH to resolve pinned rows;
 # missing `gh` degrades every pinned row to `unreachable` rather than erroring.
 set -uo pipefail

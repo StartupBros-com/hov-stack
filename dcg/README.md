@@ -76,8 +76,7 @@ Hook path policy (dotfiles#1201): the tracked `settings.json` names the
 stable symlink `/home/user/.local/bin/dcg` and never a version. The live
 `~/.claude/settings.json` names the resolved versioned binary, which is
 upstream's fail-closed absolute hook path and the form dcg's own self-heal
-writes. `sync.sh reconcile-dcg` bridges the two, and `harness-doctor.sh`
-section 11b warns when the live hook and the installed binary disagree.
+writes. `sync.sh reconcile-dcg` bridges the two.
 
 ## Usage
 
