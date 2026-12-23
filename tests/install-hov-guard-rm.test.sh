@@ -104,11 +104,23 @@ printf '#!/bin/sh\n' >"$TMP/tools/terraform"
 chmod +x "$TMP/tools/terraform"
 CLOUD="$TMP/cloud/bin"
 with_tools() { HOME="$TMP/nobody" PATH="$TMP/tools:$TMP/later:/usr/bin:/bin" run --dir "$CLOUD" "$@"; }
+# The links made, without those for tools the machine has itself (a CI image has aws and kubectl).
+links() {
+  local name
+  for name in "$CLOUD"/*; do
+    name=${name##*/}
+    case $name in
+      git|rm|terraform) ;;
+      *) if [ -e "/usr/bin/$name" ] || [ -e "/bin/$name" ] || [ -e "/usr/local/bin/$name" ]; then continue; fi ;;
+    esac
+    echo "$name"
+  done
+}
 rc=0; out=$(with_tools) || rc=$?
 chk 'an install with a cloud tool exits 0' 0 "$rc"
 has 'the cloud tool is reported' "$out" "hov-guard terraform: installed ($CLOUD/terraform)"
 chk 'its link leads to the command check' "$TMP/cloud/decide" "$(readlink "$CLOUD/terraform")"
-chk 'a tool that is not here gets no link' $'git\nrm\nterraform' "$(ls -A "$CLOUD")"
+chk 'a tool that is not here gets no link' $'git\nrm\nterraform' "$(links)"
 rc=0; out=$(with_tools --check) || rc=$?
 chk 'a check with every link in place exits 0' 0 "$rc"
 cp "$TMP/tools/terraform" "$TMP/later/hcloud"
@@ -132,7 +144,7 @@ printf '#!/bin/sh\n' >"$TMP/later/tofu"
 ln -sfn "$TMP/old/decide" "$CLOUD/terraform"
 rc=0; out=$(with_tools) || rc=$?
 chk 'the old link leads to the command check again' "$TMP/cloud/decide" "$(readlink "$CLOUD/terraform")"
-chk 'a tool outside PATH is linked, one that cannot run is not' $'git\nhcloud\nrm\nterraform' "$(ls -A "$CLOUD")"
+chk 'a tool outside PATH is linked, one that cannot run is not' $'git\nhcloud\nrm\nterraform' "$(links)"
 rm -r "$TMP/nobody" "$TMP/later/tofu"
 # What this script did not make stays.
 mkdir -p "$TMP/cloud-own/bin"
