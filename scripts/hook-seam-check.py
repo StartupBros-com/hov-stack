@@ -98,7 +98,7 @@ TAIL_BYTES = 256 * 1024
 
 # Tools whose PreToolUse dispatch is witnessed by a beat from a node guard that always
 # starts: the first-party guards that load hooks/lib/pretooluse-decision (settings.json:
-# Bash -> hov-hooks.js bash-all, which runs git/heavy-job/whatsapp and the rest in one process
+# Bash -> hov-hooks.js bash-all, which runs git/hov-guard/whatsapp and the rest in one process
 # (peer-loop is gated, see
 # below), EnterWorktree -> canonical-worktree-route-guard). Launcher gates (hooks/bin/node-hook, #369) skip a node
 # start: loop-guard (matcher `*`) unless CLAUDE_LOOP_GUARD=1, settings-guard (matcher

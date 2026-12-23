@@ -103,7 +103,7 @@ test('manifest-driven routing: serializeTargetRoutes + hov_native_route_lookup r
   try {
     fs.writeFileSync(path.join(tmp, 'routes'), serialized);
     const nodeHookRoutes = hovHooks.routes.filter((r) => r.launcher === 'node-hook');
-    assert.ok(nodeHookRoutes.length >= 22, `expected >=22 node-hook routes, got ${nodeHookRoutes.length}`);
+    assert.ok(nodeHookRoutes.length >= 21, `expected >=21 node-hook routes, got ${nodeHookRoutes.length}`);
 
     const probeSh = path.join(tmp, 'probe.sh');
     fs.writeFileSync(
@@ -629,7 +629,7 @@ test('dispatch.sh sidecar: resolves root/files/routes identically in /bin/sh & b
         { encoding: 'utf8', env: buildEnv() }
       );
       assert.strictEqual(hit.status, 0, `${sh} hit failed: ${hit.stderr}`);
-      assert.strictEqual(hit.stdout, `OK:bash-all:node_bin:${genDir}\n`);
+      assert.strictEqual(hit.stdout, `OK:bash-all::${genDir}\n`);
 
       const miss = spawnSync(
         sh,

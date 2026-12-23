@@ -34,6 +34,7 @@ const { buildEnv, mkTmp, rmTmp } = require('./lib/harness');
 const manifest = require('../lib/native-hooks-manifest');
 const nativeTargets = require('../../lib/native-targets');
 const hovHooks = require('../bin/hov-hooks');
+const structuredOutputUnwrap = require('../PreToolUse/structured-output-unwrap');
 const { trailingIncompleteUtf8Bytes } = require('../lib/stdin-read');
 
 const HOOKS_DIR = path.resolve(__dirname, '..');
@@ -60,6 +61,28 @@ function runClosedFd0(argv, env) {
     encoding: 'utf8',
     timeout: 10000,
   });
+}
+
+// A >200 KiB rewrite: the retry of a StructuredOutput call that failed one level too deep.
+// `want` is the hook's own in-process answer, so no pipe can have cut it short.
+function bigRewrite(dir) {
+  const transcript = path.join(dir, 'session.jsonl');
+  const wrapped = { input: { reasoning: 'first try' } };
+  fs.writeFileSync(transcript, [
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'StructuredOutput', input: wrapped }] } },
+    { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: "Output does not match required schema: root: must have required property 'reasoning'" }] } },
+  ].map((l) => `${JSON.stringify(l)}\n`).join(''));
+  const payload = JSON.stringify({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'StructuredOutput',
+    cwd: dir,
+    session_id: 'big-stdout-01',
+    transcript_path: transcript,
+    tool_input: { input: { reasoning: 'file_'.repeat(42000) } }, // ~210 KiB
+  });
+  const want = structuredOutputUnwrap.run(payload);
+  assert.ok(want.length > 200000 && want !== payload, `expected a >200 KiB rewrite, got ${want.length}`);
+  return { payload, want };
 }
 
 // ---------------------------------------------------------------------------
@@ -129,14 +152,14 @@ test('hov-hooks.js: --version, --list, and unknown subcommand exit contract', ()
 test('hov-hooks.js: a subcommand a settings.json may still register reads 2 MiB and blocks nothing', () => {
   const env = buildEnv();
   const input = JSON.stringify({ tool_name: 'Bash', tool_input: { command: `echo ${'a'.repeat(2 * 1024 * 1024)}` } });
-  for (const name of ['shape-rewrite', 'grep-cost-guard']) {
+  for (const name of ['shape-rewrite', 'grep-cost-guard', 'heavy-job-admission']) {
     const res = spawnSync(REAL_NODE, [HOV_HOOKS_JS, name], { input, env, encoding: 'utf8' });
     assert.deepStrictEqual([res.status, res.stdout, res.stderr, res.error], [0, '', '', undefined], name);
   }
 });
 
 test('hov-hooks.js: closed fd 0 exits 0 cleanly without hanging or stderr noise', () => {
-  const r = runClosedFd0([REAL_NODE, HOV_HOOKS_JS, 'heavy-job-admission'], buildEnv());
+  const r = runClosedFd0([REAL_NODE, HOV_HOOKS_JS, 'whatsapp-guard'], buildEnv());
   assert.strictEqual(r.status, 0, r.stderr);
   assert.strictEqual(r.signal, null);
   assert.strictEqual(r.stdout, '');
@@ -148,18 +171,19 @@ test('hov-hooks.js: 2 MiB stdin drains past the 1 MiB cap cleanly', () => {
     tool_name: 'Bash',
     tool_input: { command: `echo ${'a'.repeat(2 * 1024 * 1024)}` },
   });
-  const r = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'heavy-job-admission'], {
+  const r = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'whatsapp-guard'], {
     env: buildEnv(),
     input: big,
     encoding: 'utf8',
     timeout: 15000,
   });
+  assert.strictEqual(r.error, undefined, 'an unread payload must not leave the writer with EPIPE');
   assert.strictEqual(r.status, 0, r.stderr);
   assert.strictEqual(r.stdout, '');
   assert.strictEqual(r.stderr, '');
 });
 
-test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > rewrite > pass) and hook flags', () => {
+test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > pass) and hook flags', () => {
   const mkPayload = (command) => JSON.stringify({
     hook_event_name: 'PreToolUse',
     tool_name: 'Bash',
@@ -172,21 +196,22 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > rewrite 
   const passIn = mkPayload('ls -la');
   assert.strictEqual(hovHooks.runBashAll(passIn), passIn);
 
-  // Rewrite (heavy-job-admission wraps a build)
-  const rwOut = hovHooks.runBashAll(mkPayload('pnpm build'));
-  assert.strictEqual(hovHooks.classifyOutput(rwOut, '').rank, 2, `expected rewrite, got ${rwOut}`);
+  // Ask
+  const askOut = hovHooks.runBashAll(mkPayload('discord-cli send --channel 123456 --text hi'));
+  assert.strictEqual(hovHooks.classifyOutput(askOut, '').rank, 3, `expected ask, got ${askOut}`);
 
-  // Ask beats rewrite: discord write + a build in one compound command
-  const askBeatRw = hovHooks.runBashAll(
-    mkPayload('pnpm build && discord-cli send --channel 123456 --text hi'),
-  );
-  assert.strictEqual(hovHooks.classifyOutput(askBeatRw, '').rank, 3, `expected ask > rewrite, got ${askBeatRw}`);
-
-  // Deny beats ask + rewrite: git push --force + discord write + a build
+  // Deny beats ask: git push --force + discord write in one compound command
   const denyBeatAsk = hovHooks.runBashAll(
-    mkPayload('git push --force origin main && discord-cli send --channel 123456 --text hi && pnpm build'),
+    mkPayload('git push --force origin main && discord-cli send --channel 123456 --text hi'),
   );
   assert.strictEqual(hovHooks.classifyOutput(denyBeatAsk, '').rank, 4, `expected deny > ask, got ${denyBeatAsk}`);
+
+  // Rewrite ranks between ask and a plain allow. No Bash guard rewrites today.
+  const verdict = (hookSpecificOutput) => hovHooks.classifyOutput(JSON.stringify({ hookSpecificOutput }), '').rank;
+  assert.strictEqual(verdict({ updatedInput: { command: 'ls' } }), 2);
+  assert.strictEqual(verdict({ permissionDecision: 'allow', updatedInput: { command: 'ls' } }), 2);
+  assert.strictEqual(verdict({ permissionDecision: 'ask', updatedInput: { command: 'ls' } }), 3);
+  assert.strictEqual(verdict({ permissionDecision: 'allow' }), 1);
 
   // HOOK_DISABLED=pre:git-guard disables git-guard in `git-guard` and `bash-all`, not `git-guard-raw`
   const forcePush = mkPayload('git push --force origin main');
@@ -203,13 +228,13 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > rewrite 
   assert.strictEqual(rRaw.status, 0);
   assert.strictEqual(hovHooks.classifyOutput(rRaw.stdout, forcePush).rank, 4, 'git-guard-raw ignores hook-flags');
 
-  // BASH_ALL_SCRIPTS lists the 6 Bash-only guards bash-all runs
-  assert.strictEqual(hovHooks.BASH_ALL_SCRIPTS.length, 6);
+  // BASH_ALL_SCRIPTS lists the 5 Bash-only guards bash-all runs
+  assert.strictEqual(hovHooks.BASH_ALL_SCRIPTS.length, 5);
   for (const rel of hovHooks.BASH_ALL_SCRIPTS) {
     assert.ok(manifest.NATIVE_HOOK_SOURCES.includes(rel), `BASH_ALL_SCRIPTS member missing from manifest: ${rel}`);
   }
 
-  // runner-guard & pgrep-self-match-guard are enforced inside 6-in-1 bash-all (incl. JSON unicode escapes)
+  // runner-guard & pgrep-self-match-guard are enforced inside bash-all (incl. JSON unicode escapes)
   const rgDeny = hovHooks.runBashAll(mkPayload('kill -9 -1226368'));
   assert.strictEqual(hovHooks.classifyOutput(rgDeny, '').rank, 4, `expected runner-guard deny, got ${rgDeny}`);
   assert.match(rgDeny, /negative PID/);
@@ -229,6 +254,12 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > rewrite 
     const psgDeny = hovHooks.runBashAll(mkPayload('until ! pgrep -f zzqq-bashall; do sleep 5; done'));
     assert.strictEqual(hovHooks.classifyOutput(psgDeny, '').rank, 4, `expected pgrep-self-match-guard deny, got ${psgDeny}`);
     assert.match(psgDeny, /matches the command that runs it/);
+
+    // A later, stronger verdict replaces an earlier one: runner-guard allows, then this guard denies.
+    const laterDeny = hovHooks.runBashAll(
+      mkPayload('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.r1.service; until ! pgrep -f zzqq-bashall; do sleep 5; done'),
+    );
+    assert.strictEqual(hovHooks.classifyOutput(laterDeny, '').rank, 4, `expected a later deny > an earlier allow, got ${laterDeny}`);
 
     const psgEscDeny = hovHooks.runBashAll('{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"/tmp","session_id":"bash-all-esc","tool_input":{"command":"until ! \\u0070grep -f zzqq-bashall; do sleep 5; done"}}');
     assert.strictEqual(hovHooks.classifyOutput(psgEscDeny, '').rank, 4, `expected escaped pgrep deny, got ${psgEscDeny}`);
@@ -256,7 +287,6 @@ function makeStubWorld() {
     fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
     for (const f of [
       'PreToolUse/discord-write-guard.js',
-      'PreToolUse/heavy-job-admission.js',
       'PreToolUse/whatsapp-guard.js',
       'PreToolUse/resend-write-guard.js',
       'PreToolUse/git-guard.js',
@@ -294,7 +324,6 @@ function makeStubWorld() {
   const past = new Date(Date.now() - 60000);
   const tracked = [
     'PreToolUse/discord-write-guard.js',
-    'PreToolUse/heavy-job-admission.js',
     'PreToolUse/whatsapp-guard.js',
     'PreToolUse/resend-write-guard.js',
     'PreToolUse/git-guard.js',
@@ -328,14 +357,13 @@ function makeStubWorld() {
   return { base, home, realHooks, otherHooks, realNodeDir, binPath, genDir, exePath, tracked, env };
 }
 
-test('node-hook native dispatch: all 5 registered Bash guards exec hov-hooks via symlinked ~/.claude/hooks with 0 node/shim calls', () => {
+test('node-hook native dispatch: every registered Bash guard execs hov-hooks via symlinked ~/.claude/hooks with 0 node/shim calls', () => {
   const w = makeStubWorld();
   try {
     const linkHooks = path.join(w.home, '.claude', 'hooks');
     const cases = [
-      ['bash-all', [`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], path.join(w.realNodeDir, 'node')],
+      ['bash-all', [`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], ''],
       ['discord-write-guard', [`${linkHooks}/PreToolUse/discord-write-guard.js`], ''],
-      ['heavy-job-admission', [`${linkHooks}/PreToolUse/heavy-job-admission.js`], path.join(w.realNodeDir, 'node')],
       ['whatsapp-guard', [`${linkHooks}/PreToolUse/whatsapp-guard.js`], ''],
       ['resend-write-guard', [`${linkHooks}/PreToolUse/resend-write-guard.js`], ''],
       ['git-guard', [`${linkHooks}/run-with-flags.js`, 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], ''],
@@ -513,27 +541,17 @@ test('stdin-read: trailingIncompleteUtf8Bytes & multibyte JSON >1 MiB bytes (<1 
 
 test('hov-hooks.js: large (>200 KiB) piped rewrite output flushes completely without process.exit truncation', () => {
   // Exceeds the 64 KiB Linux pipe buffer by >3x so an immediate process.exit(0) truncates stdout.
-  // Uses heavy-job-admission (whose original Node entrypoint drains stdout naturally without process.exit).
-  const bigArg = 'file_'.repeat(42000); // ~210 KiB
-  const payload = JSON.stringify({
-    hook_event_name: 'PreToolUse',
-    tool_name: 'Bash',
-    cwd: '/tmp',
-    session_id: 'big-stdout-01',
-    tool_input: { command: `pnpm build -- ${bigArg}` },
-  });
-  const env = buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR, HOV_NODE_BIN: REAL_NODE });
-  const rDirect = spawnSync(REAL_NODE, [path.join(HOOKS_DIR, 'PreToolUse', 'heavy-job-admission.js')], {
-    env, input: payload, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 15000,
-  });
-  const rDisp = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'heavy-job-admission'], {
-    env, input: payload, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 15000,
-  });
-  assert.strictEqual(rDirect.status, 0, rDirect.stderr);
-  assert.strictEqual(rDisp.status, 0, rDisp.stderr);
-  assert.ok(rDirect.stdout.length > 200000, `expected >200 KiB rewrite, got ${rDirect.stdout.length}`);
-  assert.strictEqual(rDisp.stdout, rDirect.stdout, 'hov-hooks.js must drain complete >200 KiB stdout');
-  assert.doesNotThrow(() => JSON.parse(rDisp.stdout));
+  const base = mkTmp('big-stdout-');
+  try {
+    const { payload, want } = bigRewrite(base);
+    const r = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'structured-output-unwrap'], {
+      env: buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR }), input: payload, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 15000,
+    });
+    assert.strictEqual(r.status, 0, r.stderr);
+    assert.strictEqual(r.stdout, want, 'hov-hooks.js must drain complete >200 KiB stdout');
+  } finally {
+    rmTmp(base);
+  }
 });
 
 test('build-native-hooks.mjs: atomic generations prevent cross-checkout mixup and mid-compile edits abort publication', () => {
@@ -749,21 +767,7 @@ test('compiled native binary: byte-identical differential matrix across the guar
   assert.strictEqual(ver.status, 0);
   assert.strictEqual(ver.stdout, 'hov-hooks 1 (scriptc)\n');
 
-  // Fixture for heavy-job-admission low-memory pressure test
   const fxBase = mkTmp('native-diff-fx-');
-  const procLow = path.join(fxBase, 'proc-low');
-  fs.mkdirSync(procLow, { recursive: true });
-  fs.writeFileSync(
-    path.join(procLow, 'meminfo'),
-    [
-      'MemTotal:       16000000 kB',
-      'MemFree:          100000 kB',
-      'MemAvailable:     200000 kB',
-      'SwapTotal:             0 kB',
-      'SwapFree:              0 kB',
-    ].join('\n') + '\n',
-  );
-  fs.writeFileSync(path.join(procLow, 'pressure_memory'), 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n');
 
   // Fixture for whatsapp-guard binary sha256 verification (requires /tmp/ prefix)
   let wacliFx = null;
@@ -836,20 +840,6 @@ test('compiled native binary: byte-identical differential matrix across the guar
     { name: 'git: ALLOW_DESTRUCTIVE_GIT=1 allows', sub: 'git-guard', nodeArgs: ['run-with-flags.js', 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], stdin: bash('git reset --hard HEAD~1'), env: { ALLOW_DESTRUCTIVE_GIT: '1' } },
     { name: 'git: malformed json', sub: 'git-guard', nodeArgs: ['run-with-flags.js', 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], stdin: '{bad' },
 
-    // --- heavy-job-admission ---
-    { name: 'hja: allow ls', sub: 'heavy-job-admission', nodeArgs: ['PreToolUse/heavy-job-admission.js'], stdin: bash('ls -la') },
-    {
-      name: 'hja: deny heavy cargo build under low memory',
-      sub: 'heavy-job-admission',
-      nodeArgs: ['PreToolUse/heavy-job-admission.js'],
-      stdin: bash('cargo build --release'),
-      env: {
-        CLAUDE_HEAVY_JOB_TEST_MODE: '1',
-        CLAUDE_HEAVY_JOB_TEST_PROC_ROOT: procLow,
-      },
-    },
-    { name: 'hja: malformed json', sub: 'heavy-job-admission', nodeArgs: ['PreToolUse/heavy-job-admission.js'], stdin: '{bad' },
-
     // --- whatsapp-guard (incl. discord + resend delegation) ---
     { name: 'wa: allow ls', sub: 'whatsapp-guard', nodeArgs: ['PreToolUse/whatsapp-guard.js'], stdin: bash('ls -la') },
     { name: 'wa: deny wacli send', sub: 'whatsapp-guard', nodeArgs: ['PreToolUse/whatsapp-guard.js'], stdin: bash('wacli send text --to 123 --message hi') },
@@ -882,8 +872,7 @@ test('compiled native binary: byte-identical differential matrix across the guar
     { name: 'bash-all: deny force push', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main') },
     { name: 'bash-all: deny runner kill-group', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('kill -9 -1226368') },
     { name: 'bash-all: deny pgrep self-match', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('until ! pgrep -f zzqq-diff >/dev/null; do sleep 5; done') },
-    { name: 'bash-all: rewrite pnpm build (HOV_NODE_BIN)', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build') },
-    { name: 'bash-all: ask beats rewrite', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build && discord-cli send --channel 123456 --text hi') },
+    { name: 'bash-all: a build passes through', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build') },
     { name: 'bash-all: deny beats ask', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main && discord-cli send --channel 123456 --text hi') },
 
     // hov-guard runs inside bash-all only: it has no route of its own.
@@ -1027,7 +1016,7 @@ test('compiled native binary: byte-identical differential matrix across the guar
     }
 
     // Closed fd 0 on compiled binary directly
-    const rClosed = runClosedFd0([NATIVE_BIN, 'heavy-job-admission'], buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR }));
+    const rClosed = runClosedFd0([NATIVE_BIN, 'whatsapp-guard'], buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR }));
     assert.strictEqual(rClosed.status, 0, rClosed.stderr);
     assert.strictEqual(rClosed.stdout, '');
     assert.strictEqual(rClosed.stderr, '');
@@ -1051,23 +1040,12 @@ test('compiled native binary: byte-identical differential matrix across the guar
     assert.strictEqual(rUtfNat.stdout, rUtfNode.stdout, 'compiled binary must match Node on >1 MiB UTF-8 JSON');
 
     // Large (>200 KiB) piped rewrite output parity on compiled binary (exceeds 64 KiB pipe buffer)
-    const bigRewriteIn = JSON.stringify({
-      hook_event_name: 'PreToolUse',
-      tool_name: 'Bash',
-      cwd: fxBase,
-      session_id: 'diff-bigout-01',
-      tool_input: { command: `pnpm build -- ${'file_'.repeat(42000)}` },
-    });
-    const rBigNode = spawnSync(REAL_NODE, [path.join(HOOKS_DIR, 'PreToolUse', 'heavy-job-admission.js')], {
-      cwd: fxBase, env: buildEnv({ TMPDIR: '/tmp' }), input: bigRewriteIn, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 15000,
-    });
-    const rBigNat = spawnSync(NATIVE_BIN, ['heavy-job-admission'], {
-      cwd: fxBase, env: buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR, HOV_NODE_BIN: REAL_NODE, TMPDIR: '/tmp' }), input: bigRewriteIn, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 15000,
+    const big = bigRewrite(fxBase);
+    const rBigNat = spawnSync(NATIVE_BIN, ['structured-output-unwrap'], {
+      cwd: fxBase, env: buildEnv({ HOV_HOOKS_DIR: HOOKS_DIR, TMPDIR: '/tmp' }), input: big.payload, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 15000,
     });
     assert.strictEqual(rBigNat.status, 0, rBigNat.stderr);
-    assert.ok(rBigNat.stdout.length > 200000, `expected >200 KiB output, got ${rBigNat.stdout.length}`);
-    assert.strictEqual(rBigNat.stdout, rBigNode.stdout, 'compiled binary must flush complete >200 KiB rewrite output');
-    assert.doesNotThrow(() => JSON.parse(rBigNat.stdout));
+    assert.strictEqual(rBigNat.stdout, big.want, 'compiled binary must flush complete >200 KiB rewrite output');
   } finally {
     rmTmp(fxBase);
     if (wacliFx) rmTmp(wacliFx.wRoot);
@@ -1121,7 +1099,6 @@ test('compiled native binary: end-to-end node-hook dispatch matches HOV_NATIVE_H
       [[`${linkHooks}/PreToolUse/discord-write-guard.js`], 'discord-cli send --channel 123456 --text hi'],
       [[`${linkHooks}/PreToolUse/discord-write-guard.js`], 'ls -la'],
       [[`${linkHooks}/run-with-flags.js`, 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], 'git push --force origin main'],
-      [[`${linkHooks}/PreToolUse/heavy-job-admission.js`], 'ls -la'],
       [[`${linkHooks}/PreToolUse/whatsapp-guard.js`], 'discord-cli send --channel 123456 --text hi'],
       [[`${linkHooks}/PreToolUse/resend-write-guard.js`], 'ls -la'],
     ];
@@ -2071,46 +2048,11 @@ esac
   }
 });
 
-test('compiled hov-hooks: heavy-job-headroom, gateway-models-refresh, compact-preserve parity & 0-Node admission-run E2E', {
+test('compiled hov-hooks: node-hook runs gateway-models-refresh and compact-preserve with 0 Node starts and Node parity', {
   skip: !NATIVE_BIN ? 'set HOV_NATIVE_TEST_BIN to run compiled parity tests' : false,
 }, () => {
   const base = mkTmp('hov-hooks-cluster2-');
   try {
-    // 1. heavy-job-headroom CLI differential parity (memory/swap limit normalization + headroom check)
-    const headroomScript = path.join(REPO_ROOT, 'scripts', 'heavy-job-headroom.js');
-    const procOk = path.join(base, 'proc-ok');
-    const procLow = path.join(base, 'proc-low');
-    for (const [dir, availKb] of [[procOk, 16 * 1024 * 1024], [procLow, 100 * 1024]]) {
-      fs.mkdirSync(path.join(dir, 'pressure'), { recursive: true });
-      fs.writeFileSync(
-        path.join(dir, 'meminfo'),
-        `MemTotal:       41943040 kB\nMemAvailable:   ${availKb} kB\nSwapFree:       8388608 kB\n`
-      );
-      fs.writeFileSync(
-        path.join(dir, 'pressure', 'memory'),
-        'some avg10=0.10 avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n'
-      );
-    }
-    const headroomCases = [
-      { label: 'ok headroom', args: [], env: { CLAUDE_HEAVY_JOB_TEST_MODE: '1', CLAUDE_HEAVY_JOB_TEST_PROC_ROOT: procOk } },
-      { label: 'low headroom pressure (exit 75)', args: [], env: { CLAUDE_HEAVY_JOB_TEST_MODE: '1', CLAUDE_HEAVY_JOB_TEST_PROC_ROOT: procLow } },
-      { label: 'normalize-memory-limit 4G', args: ['--normalize-memory-limit', '4G'], env: {} },
-      { label: 'normalize-memory-limit off', args: ['--normalize-memory-limit', 'off'], env: {} },
-      { label: 'normalize-memory-limit malformed', args: ['--normalize-memory-limit', 'bogus'], env: {} },
-      { label: 'normalize-swap-limit default', args: ['--normalize-swap-limit', '', '4294967296'], env: {} },
-      { label: 'normalize-swap-limit 2.5GiB', args: ['--normalize-swap-limit', '2.5GiB', '4294967296'], env: {} },
-      { label: 'normalize-swap-limit none', args: ['--normalize-swap-limit', 'none', '4294967296'], env: {} },
-    ];
-    for (const c of headroomCases) {
-      const env = buildEnv({ SCRIPTC_DEFERRED_REPORT: 'all', ...c.env });
-      const rNode = spawnSync(REAL_NODE, [headroomScript, ...c.args], { env, encoding: 'utf8' });
-      const rNat = spawnSync(NATIVE_BIN, ['heavy-job-headroom', ...c.args], { env, encoding: 'utf8' });
-      assert.strictEqual(rNat.status, rNode.status, `${c.label}: status mismatch`);
-      assert.strictEqual(rNat.stdout, rNode.stdout, `${c.label}: stdout mismatch`);
-      assert.strictEqual(rNat.stderr, rNode.stderr, `${c.label}: stderr mismatch`);
-    }
-
-    // 2. End-to-end heavy-job-admission-run.sh with fresh hov-hooks generation -> 0 Node starts for all 3 headroom calls
     const binDir = path.join(base, 'bin');
     const genDir = path.join(binDir, '.hov-hooks.gen-c2');
     fs.mkdirSync(genDir, { recursive: true });
@@ -2133,45 +2075,6 @@ test('compiled hov-hooks: heavy-job-headroom, gateway-models-refresh, compact-pr
       `#!/bin/sh\necho hit >> ${JSON.stringify(nodeLog)}\nexec ${JSON.stringify(REAL_NODE)} "$@"\n`,
       { mode: 0o755 }
     );
-    const fakeSysdDir = path.join(base, 'fake-sysd');
-    fs.mkdirSync(fakeSysdDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(fakeSysdDir, 'systemd-run'),
-      '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n',
-      { mode: 0o755 }
-    );
-    const runtimeDir = path.join(base, 'runtime');
-    fs.mkdirSync(runtimeDir, { mode: 0o700 });
-    const runner = path.join(HOOKS_DIR, 'lib', 'heavy-job-admission-run.sh');
-    const runEnv = buildEnv({
-      HOME: base,
-      PATH: `${fakeSysdDir}:${wrapNodeDir}:/usr/bin:/bin`,
-      HOV_NATIVE_BIN_DIR: binDir,
-      CLAUDE_HEAVY_JOB_TEST_MODE: '1',
-      CLAUDE_HEAVY_JOB_TEST_PROC_ROOT: procOk,
-      CLAUDE_HEAVY_JOB_TEST_RUNTIME_DIR: runtimeDir,
-      CLAUDE_CODE_TOOL_MEMORY_LIMIT: '4G',
-      HOV_STACK_TOOL_SWAP_LIMIT: '2G',
-      SCRIPTC_DEFERRED_REPORT: 'all',
-    });
-    const rAdmitNat = spawnSync('/bin/bash', [runner, wrapNode, headroomScript, 'echo admitted-ok'], {
-      env: runEnv,
-      encoding: 'utf8',
-    });
-    assert.strictEqual(rAdmitNat.status, 0, rAdmitNat.stderr);
-    assert.strictEqual(rAdmitNat.stdout.trim(), 'admitted-ok');
-    assert.strictEqual(fs.existsSync(nodeLog), false, 'native heavy-job-admission-run.sh must start 0 Node processes');
-
-    const rAdmitNode = spawnSync('/bin/bash', [runner, wrapNode, headroomScript, 'echo admitted-ok'], {
-      env: { ...runEnv, HOV_NATIVE_HOOKS: '0' },
-      encoding: 'utf8',
-    });
-    assert.strictEqual(rAdmitNode.status, 0, rAdmitNode.stderr);
-    assert.strictEqual(rAdmitNode.stdout, rAdmitNat.stdout);
-    const nodeHits = fs.readFileSync(nodeLog, 'utf8').trim().split('\n').filter(Boolean).length;
-    assert.strictEqual(nodeHits, 3, `HOV_NATIVE_HOOKS=0 fallback must invoke Node 3 times, got ${nodeHits}`);
-
-    // 3. End-to-end node-hook dispatch for gateway-models-refresh.js & compact-preserve.js (0 Node starts + exact parity)
     for (const [label, relScript, payload] of [
       ['gateway-models-refresh', 'SessionStart/gateway-models-refresh.js', JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup' })],
       ['compact-preserve auto', 'PreCompact/compact-preserve.js', JSON.stringify({ hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' })],

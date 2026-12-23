@@ -90,7 +90,6 @@ const BASH_ALL_KEY = 'bin/hov-hooks.js';
 // Bash-only guards multiplexed into `bin/hov-hooks.js bash-all` in settings.json (#1228).
 const BASH_ALL_MEMBERS = new Set([
   'run-with-flags:pre:git-guard',
-  'PreToolUse/heavy-job-admission.js',
   'PreToolUse/whatsapp-guard.js',
   'PreToolUse/runner-guard.js',
   'PreToolUse/pgrep-self-match-guard.js',
@@ -210,14 +209,6 @@ add(REWRITE_ID, 'git-guard: commit on main denied', 'deny', { fx: gitRepo, paylo
 add(REWRITE_ID, 'git-guard: git status allowed', 'quiet', { fx: gitRepo, payload: (fx) => bash('git status', { cwd: fx.cwd }) });
 add(REWRITE_ID, 'git-guard: specific add allowed', 'quiet', { fx: gitRepo, payload: (fx) => bash('git add -- f', { cwd: fx.cwd }) });
 add(REWRITE_ID, 'git-guard: non-Bash tool ignored', 'quiet', { fx: gitRepo, payload: (fx) => ({ tool_name: 'Read', tool_input: { file_path: '/etc/hostname' }, cwd: fx.cwd }) });
-
-const HJ = 'PreToolUse/heavy-job-admission.js';
-add(HJ, 'heavy-job: turbo --parallel denied', 'deny', { payload: () => bash('turbo run build --parallel') });
-add(HJ, 'heavy-job: TURBO_CONCURRENCY override denied', 'deny', { payload: () => bash('TURBO_CONCURRENCY=99 pnpm build') });
-add(HJ, 'heavy-job: pnpm build wrapped (rewrite)', 'rewrite', { payload: () => bash('pnpm build') });
-add(HJ, 'heavy-job: pnpm typecheck wrapped (rewrite)', 'rewrite', { payload: () => bash('pnpm typecheck') });
-add(HJ, 'heavy-job: pnpm compile wrapped (rewrite)', 'rewrite', { payload: () => bash('pnpm compile') });
-add(HJ, 'heavy-job: ls allowed', 'quiet', { payload: () => bash('ls -la') });
 
 const WA = 'PreToolUse/whatsapp-guard.js';
 add(WA, 'whatsapp: wacli send needs a decision', 'ask', { payload: () => bash('wacli send text --to 15551234567 --message hi') });
@@ -663,7 +654,7 @@ test('OLD vs NEW: identical stdout, exit code and files left under HOME for ever
   t.diagnostic(`per hook: ${JSON.stringify(summary)}`);
   t.diagnostic(`stderr differs on ${stderrOnly.length} case(s)${stderrOnly.length ? `: ${stderrOnly.map((r) => r.spec.name).join('; ')}` : ''}`);
   assert.deepStrictEqual(diffs.map((r) => `${r.spec.name}: ${r.diffs.join(', ')}`), []);
-  assert.ok((kinds.deny || 0) >= 10 && (kinds.ask || 0) >= 4 && (kinds.rewrite || 0) >= 3, `corpus has decayed: ${JSON.stringify(kinds)}`);
+  assert.ok((kinds.deny || 0) >= 10 && (kinds.ask || 0) >= 4, `corpus has decayed: ${JSON.stringify(kinds)}`);
 });
 
 test('the lever engaged: OLD goes through the mise shim on every case, NEW never does for its own launch', async () => {
