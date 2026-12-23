@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# install-hov-guard-rm.sh: build hov-guard's rm stand-in (tools/hov-guard/redirects/cmd/hov-rm)
-# and install it under the name `rm` in a folder of its own, and build the command check
-# the bash-all hook asks (tools/hov-guard/redirects, run as `decide --decide`) and install
-# it next to that folder, never in it: the folder is a PATH entry.
+# install-hov-guard-rm.sh: build hov-guard's rm and git stand-ins (cmd/hov-rm and cmd/hov-git
+# in tools/hov-guard/redirects) and install them under the names `rm` and `git` in a folder
+# of their own, and build the command check the bash-all hook asks (tools/hov-guard/redirects,
+# run as `decide --decide`) and install it next to that folder, never in it: the folder is a
+# PATH entry.
 #
 # The build is reproducible, so the freshly built file is the freshness check: when it
 # is byte-for-byte the installed one, nothing is replaced. Go's build cache makes that
@@ -34,7 +35,7 @@ Options:
   --if-stale     Build, and install each file that differs from the installed one (default)
   --check        Build and compare without installing (exit 0 current, 1 missing or stale)
   --best-effort  Exit 0 with a skipped message when there is no go to build with
-  --dir PATH     Folder that receives the file `rm` (default: ~/.local/lib/hov-guard/bin)
+  --dir PATH     Folder that receives `rm` and `git` (default: ~/.local/lib/hov-guard/bin)
   --decide PATH  File the command check is installed as (default: `decide` next to that
                  folder, which is where the hook looks unless HOV_GUARD_DECIDE names another)
   --repo PATH    hov-stack checkout root (default: parent of scripts/)
@@ -88,8 +89,8 @@ check_separate() {
 }
 check_separate "$(dirname "$DECIDE")"
 
-# A directory named rm cannot be replaced by the file, and a PATH entry on this folder
-# would not give a command named rm.
+# A directory cannot be replaced by the file, and a PATH entry on this folder would not
+# give a command of that name.
 check_destination() {
   if [ -d "$1" ]; then
     echo "install-hov-guard-rm: $1 is a directory; move it away and re-run" >&2
@@ -186,10 +187,19 @@ settle() {
   echo "hov-guard $name: installed ($installed)"
 }
 
-# The stand-in is settled before the command check is built: it is live on its own, and
-# a command check that does not build must not hold its update back.
+# The rm stand-in is settled before anything else is built: it is live on its own, and
+# another part that does not build must not hold its update back.
 rc=0
 settle rm "$WORK/rm" "$DEST/rm" || rc=1
+if [ -d "$DEST/git" ]; then
+  echo "install-hov-guard-rm: $DEST/git is a directory; move it away and re-run" >&2
+  rc=1
+elif build "$WORK/git" ./cmd/hov-git; then
+  settle git "$WORK/git" "$DEST/git" || rc=1
+else
+  echo "install-hov-guard-rm: the git stand-in did not build; $DEST/git is unchanged" >&2
+  rc=1
+fi
 check_destination "$DECIDE"
 if build "$WORK/decide" .; then
   settle decide "$WORK/decide" "$DECIDE" || rc=1

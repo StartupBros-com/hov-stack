@@ -8,6 +8,7 @@ a reset. `save` copies what only the local disk holds into a private store;
 
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -26,6 +27,9 @@ get back what was in a checkout ten minutes ago:
   work-copies.py list --worktree <part of its path>   # newest first; pick an ID
   work-copies.py restore <ID> <new empty folder>
 After a reset the newest copy can be empty: take the last one that has files.
+
+`save --worktree PATH` copies that one checkout now, for a caller about to
+discard what it holds (hov-guard's git stand-in), and prints how to get it back.
 
 `list` shows two kinds of copy:
   files    one per worktree: files git sees as modified, staged or untracked.
@@ -62,6 +66,8 @@ Settings, each read from the environment, else <overlay>/env
 HERE = os.path.dirname(os.path.realpath(__file__))
 MARKER = "WORK-COPIES-STORE"
 MAX_FILE = 5 * 1024 * 1024
+MAX_IGNORED = 1000
+LOOKS = 4  # at one checkout, for a caller about to discard what is in it
 GIT_TIMEOUT = 120
 PRUNE_EVERY = 6 * 3600
 # A repository's commit copies share packs. Start over after this many, so a
@@ -157,6 +163,7 @@ class Store:
     def __init__(self, path):
         self.path = os.path.realpath(os.path.expanduser(path))
         self.read_back = False  # True on the passes that check every pack in use
+        self.flush = True  # False where a caller waits for the copy
 
     def prune_due(self):
         try:
@@ -184,6 +191,13 @@ class Store:
             if os.path.islink(self.at(name)):
                 raise Failed("%s is a symlink; a store holds real folders" % self.at(name))
 
+    @contextlib.contextmanager
+    def writers(self, how):
+        """Shared: a write is under way. Exclusive: none is, so what no copy names can go."""
+        with open(self.at("writers"), "a") as handle:
+            fcntl.flock(handle, how)
+            yield
+
     def temp(self):
         try:
             return tempfile.mkstemp(dir=self.at("tmp"))
@@ -193,11 +207,12 @@ class Store:
     def publish(self, temp, *parts):
         """Rename a finished temp file into place, so a kill leaves no half file."""
         try:
-            fd = os.open(temp, os.O_RDONLY)
-            try:
-                os.fsync(fd)  # or a power cut can leave the name with nothing in it
-            finally:
-                os.close(fd)
+            if self.flush:
+                fd = os.open(temp, os.O_RDONLY)
+                try:
+                    os.fsync(fd)  # or a power cut can leave the name with nothing in it
+                finally:
+                    os.close(fd)
             os.makedirs(os.path.dirname(self.at(*parts)), mode=0o700, exist_ok=True)
             os.replace(temp, self.at(*parts))
         except OSError as error:
@@ -274,8 +289,9 @@ class Store:
         return None, None
 
     def keep(self, key, record, same_as):
-        """Store a record. An unchanged state only marks the last copy current.
+        """Store a record; return (its file name, whether it is new).
 
+        An unchanged state only marks the last copy current.
         A copy's mtime is the last time it described the source, which is what
         pruning ages: a state that held for a month and was then reset is kept
         for the full age after the reset.
@@ -295,13 +311,13 @@ class Store:
             else:  # only stat data moved: remember it, keep the time taken
                 record["taken"] = last.get("taken")
                 self.write(json.dumps(record).encode(), "copies", key, name)
-            return False
+            return name, False
         if last is None and not holds(record):
-            return False  # nothing to lose, and nothing was lost
+            return None, False  # nothing to lose, and nothing was lost
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(record["taken"]))
         stamp += "%06dZ" % int(record["taken"] % 1 * 1e6)
         self.write(json.dumps(record).encode(), "copies", key, stamp + ".json")
-        return True
+        return stamp + ".json", True
 
 
 def quiet_filters(worktree):
@@ -396,23 +412,31 @@ def comparable(record):
     return [record.get("branch"), record.get("head"), entries]
 
 
-def save_worktree(store, repo, tree, others):
+def save_worktree(store, repo, tree, others, ignored=False):
     worktree = tree["worktree"]
     key = digest(worktree)
     now = time.time()
     quiet, warnings = quiet_filters(worktree), []
     raw = git(worktree, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-              "--no-renames", "--ignore-submodules=all", warnings=warnings, **quiet)
+              "--no-renames", "--ignore-submodules=all",
+              *(["--ignored=matching"] if ignored else []), warnings=warnings, **quiet)
     _, last = store.latest(key)
     before = {e["p"]: e for e in (last or {}).get("entries", ())
               if e["t"] == "file" and "st" in e}
-    present, deleted, staged = {}, [], []
+    present, deleted, staged, ignored_files = {}, [], [], 0
     for item in raw.split(b"\0"):
         if not item:
             continue
         index, work = chr(item[0]), chr(item[1])
         path = item[3:].decode("utf-8", "surrogateescape")
         full = os.path.join(worktree, path)
+        if index == "!":
+            if path.endswith("/"):  # node_modules and its like
+                continue
+            ignored_files += 1
+            if ignored_files > MAX_IGNORED:
+                present[path] = {"p": path, "t": "skipped", "why": "over %d ignored files" % MAX_IGNORED}
+                continue
         if path.endswith("/"):
             full = full.rstrip("/")
             if full in others:  # another worktree; it has its own copy
@@ -657,15 +681,51 @@ def unlisted(repo, trees, found):
         if not os.path.lexists(os.path.join(path, ".git")):
             continue
         try:
-            if common_dir(path) != repo:
-                continue
-            head = git(path, "rev-parse", "-q", "--verify", "HEAD", ok=(0, 1))
-            branch = git(path, "symbolic-ref", "-q", "HEAD", ok=(0, 1))
+            if common_dir(path) == repo:
+                extra.append(described(path))
         except Failed:
             continue  # a neighbour with a broken .git
-        extra.append({"worktree": path, "HEAD": head.decode().strip(),
-                      "branch": branch.decode("utf-8", "surrogateescape").strip()})
     return extra
+
+
+def described(path):
+    """A checkout as `git worktree list` would name it."""
+    head = git(path, "rev-parse", "-q", "--verify", "HEAD", ok=(0, 1))
+    branch = git(path, "symbolic-ref", "-q", "HEAD", ok=(0, 1))
+    return {"worktree": path, "HEAD": head.decode().strip(),
+            "branch": branch.decode("utf-8", "surrogateescape").strip()}
+
+
+def save_one(store, path, ignored):
+    """Copy one checkout now, beside a full pass if one is running.
+
+    Only into a store a full pass has made: that pass is what deletes old copies.
+    """
+    if not store.marked():
+        return 0
+    top = git(path, "rev-parse", "--show-toplevel").decode("utf-8", "surrogateescape").rstrip("\n")
+    top, repo = os.path.realpath(top), common_dir(path)
+    trees = worktrees(repo)
+    # A caller is waiting, and 1,000 new files took 12 s to flush one by one. The disk
+    # has them within the minute, unless the power goes first.
+    store.flush = False
+    tree = next((t for t in trees if os.path.realpath(t["worktree"]) == top), None) or described(top)
+    with store.writers(fcntl.LOCK_SH):
+        # Someone may save a file that was already copied while the rest still is, so
+        # look again until nothing moved. The copy is known by its name: a full pass or
+        # another caller may have added a later one by now.
+        for _ in range(LOOKS):
+            name, new = save_worktree(store, repo, tree, {t["worktree"] for t in trees}, ignored)
+            if not new:
+                break
+        entries = store.load(digest(tree["worktree"]), name)["entries"] if name else []
+    left = sum(e["t"] == "skipped" for e in entries)
+    files = len({e["p"] for e in entries if e["t"] not in ("deleted", "skipped")})  # one, if staged too
+    if files or left:
+        print("work-copies: copied %d changed file%s first%s. To get them back: %s restore %s.%s <new empty folder>"
+              % (files, "" if files == 1 else "s", ", left out %d" % left if left else "",
+                 os.path.join(HERE, os.path.basename(__file__)), digest(tree["worktree"]), name[:-5]))
+    return 0
 
 
 def save(store):
@@ -676,8 +736,9 @@ def save(store):
     except BlockingIOError:
         print("work-copies: another run holds the store; nothing to do")
         return 0
-    for name in os.listdir(store.at("tmp")):  # left by a killed run
-        os.unlink(store.at("tmp", name))
+    with store.writers(fcntl.LOCK_EX):
+        for name in os.listdir(store.at("tmp")):  # left by a killed run
+            os.unlink(store.at("tmp", name))
     started = time.time()
     store.read_back = store.prune_due()
     repos, errors = repositories()
@@ -702,7 +763,7 @@ def save(store):
         new, failed, unwritten = 0, 0, False
         for path, job in jobs:
             try:
-                new += job.result()
+                new += job.result()[1]
             except Exception as error:  # one bad repository never stops the rest
                 errors.append("%s: %s" % (path, error))
                 failed += 1
@@ -712,7 +773,8 @@ def save(store):
     if not unwritten:
         store.write("".join(e + "\n" for e in errors).encode("utf-8", "backslashreplace"), "problems")
     if store.read_back:
-        prune(store)
+        with store.writers(fcntl.LOCK_EX):
+            prune(store)
     print("work-copies: %d repositories, %d worktrees, %d new copies, %d errors, %.1fs, store %s"
           % (len(repos), seen, new, len(errors), time.time() - started, store.path))
     if not repos:
@@ -987,7 +1049,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="work-copies.py", description=HELP,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("save", help="take a copy now (work-copies.timer runs this)")
+    saving = sub.add_parser("save", help="take a copy now (work-copies.timer runs this)")
+    saving.add_argument("--worktree", help="only the checkout this folder is in")
+    saving.add_argument("--ignored", action="store_true",
+                        help="with --worktree: ignored files too, but not ignored folders")
     listing = sub.add_parser("list", help="copies, newest first: when, which worktree, how many files")
     listing.add_argument("--worktree", help="only paths holding this text")
     listing.add_argument("--limit", type=int, default=30, help="rows to show, 0 for all (default 30)")
@@ -1004,7 +1069,7 @@ def main(argv=None):
         store = Store(setting("WORK_COPIES_DIR", os.path.join(
             os.environ.get("XDG_STATE_HOME") or "~/.local/state", "work-copies")))
         if args.command == "save":
-            return save(store)
+            return save_one(store, args.worktree, args.ignored) if args.worktree else save(store)
         if args.command == "list":
             return show(store, args.worktree, args.limit)
         if args.command == "restore":
@@ -1014,7 +1079,8 @@ def main(argv=None):
             raise Failed("%s has no %s file; nothing deleted" % (store.path, MARKER))
         with open(store.at("lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            prune(store)
+            with store.writers(fcntl.LOCK_EX):
+                prune(store)
         return 0
     except (Failed, OSError, ValueError, subprocess.CalledProcessError) as error:
         print("work-copies: %s" % error, file=sys.stderr)

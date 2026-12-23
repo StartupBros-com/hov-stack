@@ -296,6 +296,107 @@ class Case(unittest.TestCase):
         self.run_tool("prune", code=1)
         self.assertEqual(os.listdir(self.store), ["mine"])
 
+    def test_one_checkout_is_copied_on_request_and_says_how_to_get_it_back(self):
+        repo, other = self.repo(), self.repo("other")
+        self.assertEqual(self.run_tool("save", "--worktree", str(repo)), "")
+        self.assertFalse(self.store.exists(), "a store no full pass prunes was started")
+        self.run_tool("save")
+        self.assertEqual(self.run_tool("save", "--worktree", str(repo)), "", "nothing to copy")
+
+        (repo / "dir").mkdir()
+        (repo / "tracked.txt").write_text("edited\n")
+        (repo / "dir" / "new.txt").write_text("new\n")
+        (other / "tracked.txt").write_text("not asked for\n")
+        said = self.run_tool("save", "--worktree", str(repo / "dir"))
+        self.assertIn("copied 2 changed files first.", said)
+        (ident, content), = self.copies("files", repo)
+        self.assertEqual(content, "2 files, 0 deleted, 0 left out")
+        self.assertEqual(self.copies("files", other), [])
+        self.assertIn("%s restore %s <new empty folder>" % (SCRIPT, ident), said)
+        out = self.restore(ident)
+        self.assertEqual((out / "files" / "tracked.txt").read_text(), "edited\n")
+        self.assertEqual((out / "files" / "dir" / "new.txt").read_text(), "new\n")
+
+        # The same state again is the same copy, for either kind of pass.
+        self.assertIn(ident, self.run_tool("save", "--worktree", str(repo)))
+        self.run_tool("save")
+        self.assertEqual([i for i, _ in self.copies("files", repo)], [ident])
+
+    def test_one_checkout_with_its_ignored_files_but_not_its_ignored_folders(self):
+        repo = self.repo()
+        self.run_tool("save")
+        (repo / ".git" / "info" / "exclude").write_text(".env\nnode_modules\n")
+        (repo / ".env").write_text("KEY=1\n")
+        (repo / "node_modules").mkdir()
+        (repo / "node_modules" / "a.js").write_text("a\n")
+        self.assertEqual(self.run_tool("save", "--worktree", str(repo)), "")
+        said = self.run_tool("save", "--worktree", str(repo), "--ignored")
+        self.assertIn("copied 1 changed file first.", said)
+        out = self.restore(self.copies("files", repo)[0][0])
+        self.assertEqual((out / "files" / ".env").read_text(), "KEY=1\n")
+        self.assertFalse((out / "files" / "node_modules").exists())
+
+    def test_the_way_back_names_the_copy_just_made_and_not_a_later_one(self):
+        repo = self.repo()
+        self.run_tool("save")
+        (repo / ".git" / "info" / "exclude").write_text(".env\n")
+        (repo / ".env").write_text("KEY=1\n")
+        (repo / "tracked.txt").write_text("edited\n")
+        # A full pass, which takes no ignored files, copies the checkout in between.
+        said = self.run_patched(
+            "one = wc.save_worktree\n"
+            "def both(store, repo, tree, others, ignored=False):\n"
+            "    made = one(store, repo, tree, others, ignored)\n"
+            "    one(store, repo, tree, others)\n"
+            "    return made\n"
+            "wc.save_worktree = both\n",
+            "save", "--worktree", str(repo), "--ignored")
+        self.assertGreater(len(self.copies("files", repo)), 1)
+        out = self.restore(said.split(" restore ")[1].split()[0])
+        self.assertEqual((out / "files" / ".env").read_text(), "KEY=1\n")
+
+    def test_an_edit_made_during_the_copy_is_in_it(self):
+        repo = self.repo()
+        self.run_tool("save")
+        (repo / "tracked.txt").write_text("edited\n")
+        said = self.run_patched(
+            "one, edits = wc.save_worktree, ['later\\n', 'last\\n']\n"
+            "def edited(store, repo, tree, *rest):\n"
+            "    made = one(store, repo, tree, *rest)\n"
+            "    if edits:\n"
+            "        open(tree['worktree'] + '/tracked.txt', 'w').write(edits.pop(0))\n"
+            "    return made\n"
+            "wc.save_worktree = edited\n",
+            "save", "--worktree", str(repo))
+        out = self.restore(said.split(" restore ")[1].split()[0])
+        self.assertEqual((out / "files" / "tracked.txt").read_text(), "last\n")
+
+    def test_a_staged_version_alone_is_worth_a_way_back(self):
+        repo = self.repo()
+        self.run_tool("save")
+        (repo / "tracked.txt").write_text("staged\n")
+        self.git(repo, "add", "tracked.txt")
+        (repo / "tracked.txt").unlink()
+        self.assertIn("copied 1 changed file first.", self.run_tool("save", "--worktree", str(repo)))
+
+    def test_one_checkout_is_copied_while_a_full_pass_holds_the_store_but_not_while_it_prunes(self):
+        repo = self.repo()
+        self.run_tool("save")
+        (repo / "tracked.txt").write_text("edited\n")
+        with open(self.store / "lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertIn("copied 1 changed file", self.run_tool("save", "--worktree", str(repo)))
+        (repo / "tracked.txt").write_text("edited again\n")
+        with open(self.store / "writers", "a") as pruning:
+            fcntl.flock(pruning, fcntl.LOCK_EX)
+            waiting = subprocess.Popen([sys.executable, "-I", str(SCRIPT), "save", "--worktree", str(repo)],
+                                       env=self.env, stdout=subprocess.PIPE, text=True)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                waiting.wait(1.5)
+            self.assertEqual(len(self.copies("files", repo)), 1)
+        self.assertIn("copied 1 changed file", waiting.communicate(timeout=60)[0])
+        self.assertEqual(len(self.copies("files", repo)), 2)
+
     def test_a_second_run_leaves_the_store_to_the_first(self):
         repo = self.repo()
         self.run_tool("save")
@@ -696,6 +797,7 @@ class Case(unittest.TestCase):
         done = subprocess.run([sys.executable, "-I", "-c", code, str(SCRIPT), *args],
                               env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
 
     def test_list_survives_a_copy_pruned_while_it_reads(self):
         repo = self.repo()

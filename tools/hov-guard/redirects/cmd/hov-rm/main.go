@@ -14,23 +14,20 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 )
 
 const (
 	switchVar = "HOV_GUARD_RM"       // "off" hands every call straight to the next rm
 	namedVar  = keep.Named           // folders to remove on purpose, separated like PATH
 	depthVar  = "HOV_GUARD_RM_DEPTH" // how many times this stand-in has passed one call on
-	maxDepth  = 16
-	askName   = "hov-rm" // the name under which this program only answers
-	fault     = "fault"  // the reason given when the check itself failed
-	adrift    = "adrift" // the reason given when a relative path has no folder to start from
+	askName   = "hov-rm"             // the name under which this program only answers
+	fault     = "fault"              // the reason given when the check itself failed
+	adrift    = "adrift"             // the reason given when a relative path has no folder to start from
 )
 
 // removal is the check. A variable so a test can make it fail.
@@ -63,7 +60,7 @@ func main() {
 			record(cleared, "override")
 		}
 	}
-	next(args)
+	standin.Next("rm", depthVar, args)
 }
 
 // judge returns the refusal for this call, or a zero Verdict. A check that fails
@@ -149,74 +146,4 @@ func record(v keep.Verdict, through string) {
 		row["reason"], row["cleared"] = through, v.Reason
 	}
 	keep.Record(row)
-}
-
-// next replaces this process with the next rm: the first one on PATH after this file's
-// own folder, as a shell would have found had this file not been there. It runs under
-// the name rm, so its messages read as rm's.
-func next(args []string) {
-	// This file, so the search can pass over it. Where the system cannot say which file
-	// is running, the name it was run by is the lead: a path, or the first rm on PATH.
-	path, err := os.Executable()
-	if err != nil {
-		path, _ = exec.LookPath(os.Args[0])
-	}
-	self, _ := os.Stat(path)
-	depth, _ := strconv.Atoi(os.Getenv(depthVar))
-	target := ""
-	if depth < maxDepth {
-		target = find(filepath.SplitList(os.Getenv("PATH")), self)
-	}
-	// Reached when PATH has no other rm, or when a wrapper further along keeps handing
-	// the call back to the front of PATH.
-	for _, system := range []string{"/bin/rm", "/usr/bin/rm"} {
-		if target == "" && runnable(system, self) {
-			target = system
-		}
-	}
-	if target == "" {
-		fmt.Fprintln(os.Stderr, "rm: hov-guard found no rm to run")
-		os.Exit(127)
-	}
-	os.Setenv(depthVar, strconv.Itoa(depth+1))
-	err = syscall.Exec(target, append([]string{"rm"}, args...), os.Environ())
-	if err == syscall.ENOEXEC {
-		// A script that names no interpreter: a shell would run it with sh.
-		err = syscall.Exec("/bin/sh", append([]string{"sh", target}, args...), os.Environ())
-	}
-	fmt.Fprintf(os.Stderr, "rm: %s: %v\n", target, err)
-	os.Exit(126)
-}
-
-// find returns the first runnable rm listed after this file's own folder. An rm listed
-// before it has already run and handed the call on. When this file was run by its full
-// path and is not on PATH, the whole list is searched.
-func find(entries []string, self os.FileInfo) string {
-	for i, entry := range entries {
-		if info, err := os.Stat(candidate(entry)); err == nil && self != nil && os.SameFile(info, self) {
-			entries = entries[i+1:]
-			break
-		}
-	}
-	for _, entry := range entries {
-		if path := candidate(entry); runnable(path, self) {
-			return path
-		}
-	}
-	return ""
-}
-
-func candidate(entry string) string {
-	if entry == "" {
-		entry = "."
-	}
-	return filepath.Join(entry, "rm")
-}
-
-func runnable(path string, self os.FileInfo) bool {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || syscall.Access(path, 1) != nil { // 1: may run it
-		return false
-	}
-	return self == nil || !os.SameFile(info, self)
 }

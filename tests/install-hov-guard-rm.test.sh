@@ -30,6 +30,8 @@ FAKE_REPO="$TMP/repo"
 SRC="$FAKE_REPO/tools/hov-guard/redirects/cmd/hov-rm"
 mkdir -p "$SRC"
 echo 'v1' >"$SRC/main.go"
+mkdir -p "$FAKE_REPO/tools/hov-guard/redirects/cmd/hov-git"
+echo 'g1' >"$FAKE_REPO/tools/hov-guard/redirects/cmd/hov-git/main.go"
 # The command check is the package at the module root.
 echo 'd1' >"$FAKE_REPO/tools/hov-guard/redirects/main.go"
 
@@ -48,8 +50,9 @@ while [ \$# -gt 0 ]; do
   pkg=\$1
   shift
 done
+[ "\${GO_TEST:-ok}" != no-git ] || [ "\$pkg" != ./cmd/hov-git ] || { echo 'fake go: the git stand-in did not build' >&2; exit 1; }
 [ "\${GO_TEST:-ok}" != no-check ] || [ "\$pkg" != . ] || { echo 'fake go: the command check did not build' >&2; exit 1; }
-if [ "\$pkg" = . ]; then cat main.go >"\$out"; else cat cmd/hov-rm/main.go >"\$out"; fi
+cat "\$pkg/main.go" >"\$out"
 EOF
 chmod +x "$FAKE_GO"
 
@@ -70,12 +73,15 @@ has 'install reports the file' "$out" "hov-guard rm: installed ($DEST/rm)"
 has 'install reports the command check' "$out" "hov-guard decide: installed ($DECIDE)"
 chk 'installed file holds the build' 'v1' "$(cat "$DEST/rm")"
 chk 'the command check holds its own build' 'd1' "$(cat "$DECIDE")"
+has 'install reports the git stand-in' "$out" "hov-guard git: installed ($DEST/git)"
+chk 'the git stand-in holds its own build' 'g1' "$(cat "$DEST/git")"
+[ -x "$DEST/git" ] && ok || bad 'the git stand-in is not executable'
 [ -x "$DEST/rm" ] && ok || bad 'installed file is not executable'
 [ -x "$DECIDE" ] && ok || bad 'the command check is not executable'
 has 'built without the C library' "$(cat "$CALLS")" 'cgo=0'
 has 'built from the module folder' "$(cat "$CALLS")" "cwd=$FAKE_REPO/tools/hov-guard/redirects build"
 # The folder is a PATH entry: the command check goes next to it, never in it.
-chk 'the folder holds rm and nothing else' 'rm' "$(ls -A "$DEST")"
+chk 'the folder holds the two stand-ins and nothing else' $'git\nrm' "$(ls -A "$DEST")"
 chk 'the folder next to it holds the command check and no staging file' 'bin decide' "$(ls -A "$TMP/lib" | tr '\n' ' ' | sed 's/ $//')"
 
 before=$(stat -c '%i %Y' "$DEST/rm")
@@ -159,10 +165,22 @@ rc=0; out=$(GO_TEST=no-check run --check --dir "$TMP/standin-only/bin" --decide 
 chk 'a check with a command check that does not build exits 1' 1 "$rc"
 has 'a check still reports the stand-in' "$out" "hov-guard rm: up-to-date ($TMP/standin-only/bin/rm)"
 
+# The same for a git stand-in that does not build: the other two are still settled.
+rc=0; out=$(GO_TEST=no-git run --dir "$TMP/no-git/bin") || rc=$?
+chk 'a git stand-in that does not build exits 1' 1 "$rc"
+has 'the git stand-in that failed is named' "$out" "install-hov-guard-rm: the git stand-in did not build; $TMP/no-git/bin/git is unchanged"
+has 'rm is installed all the same' "$out" "hov-guard rm: installed ($TMP/no-git/bin/rm)"
+has 'so is the command check' "$out" "hov-guard decide: installed ($TMP/no-git/decide)"
+mkdir -p "$TMP/git-folder/bin/git"
+rc=0; out=$(run --dir "$TMP/git-folder/bin") || rc=$?
+chk 'a folder in the place of git exits 1' 1 "$rc"
+has 'and is named' "$out" "$TMP/git-folder/bin/git is a directory"
+chk 'nothing goes inside it' '' "$(ls -A "$TMP/git-folder/bin/git")"
+
 rc=0; out=$(run --dir "$DEST") || rc=$?
 has 'a changed source is installed' "$out" "hov-guard rm: installed ($DEST/rm)"
 chk 'installed file holds the new build' 'v2' "$(cat "$DEST/rm")"
-chk 'no staging file is left behind' 'rm' "$(ls -A "$DEST")"
+chk 'no staging file is left behind' $'git\nrm' "$(ls -A "$DEST")"
 
 rc=0; out=$(HOV_GUARD_RM_DIR="$TMP/from-env" run) || rc=$?
 has 'HOV_GUARD_RM_DIR names the folder' "$out" "hov-guard rm: installed ($TMP/from-env/rm)"
@@ -178,8 +196,9 @@ chk 'no go without --best-effort exits 1' 1 "$rc"
 rc=0; out=$(GOFLAGS=-v GOOS=freebsd GOARCH=arm64 GOEXPERIMENT=boringcrypto GOAMD64=v3 run --check --dir "$DEST") || rc=$?
 want='flags=unset goos=unset goarch=unset exp=[] amd64=unset'
 case $(uname -m) in x86_64|amd64) want='flags=unset goos=unset goarch=unset exp=[] amd64=v1' ;; esac
-# One line a build: the stand-in, then the command check.
-chk 'the build environment is pinned for both builds' "$want
+# One line a build: the two stand-ins, then the command check.
+chk 'the build environment is pinned for every build' "$want
+$want
 $want" "$(cat "$CALLS.env")"
 
 # A directory named rm is refused, and nothing is left behind.
