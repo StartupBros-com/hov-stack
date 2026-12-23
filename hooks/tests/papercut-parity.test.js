@@ -63,6 +63,10 @@ const ESCAPED_TEXTS = [
     `password: ${first}${nl}api_key: ${FAKE}`])),
   `{\\"token\\": \\"${FAKE}\\"}`,
   `${'Author' + 'ization'}: Basic abcd\\nCookie: sid=${FAKE}`,
+  // The first value swallows the second field's name, so it has to take that field's value too.
+  ...['"', '\\"', '\\\\\\"', "'"].flatMap((q) => ['\\n\\t', '\\r\\n', '%0A%09', '\\nclient.', '\\n[prod]', '\\nexport x.'].flatMap((gap) =>
+    ['token', 'Author' + 'ization'].flatMap((name) => [': ', '= ', ' = ', `${q}: ${q}`].map((eq) =>
+      `{${q}${name}${q}: ${q}abcd${gap}api_key${eq}${FAKE}`)))),
   `password: abcd\\n${'Author' + 'ization'}: Digest ${FAKE}`.replace('Digest', 'Basic'),
   // A backslash inside the value, which a literal \n is too: the rest of it must not show.
   ...['\\n', '\\r', '\\\\n', '\\q', '\\'].flatMap((mark) => ['a', 'abcdef'].flatMap((first) => [

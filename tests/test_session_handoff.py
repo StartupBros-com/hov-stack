@@ -529,7 +529,7 @@ class SessionHandoffTests(unittest.TestCase):
 
     def test_the_fallback_rules_catch_a_token_after_an_encoded_separator(self):
         token = "gh" + "p_" + "0FAKE" * 6
-        for sep in ("\\n", "\\u000a", "%0A", "\x1b[32m", "\\u001b[1;31m"):
+        for sep in ("\\n", "\\u000a", "%0A", "\x1b[32m", "\x1b[m", "\\u001b[1;31m"):
             text = f"line{sep}{token}"
             for pattern, replacement in H._FALLBACK_REDACTIONS:
                 text = pattern.sub(replacement, text)

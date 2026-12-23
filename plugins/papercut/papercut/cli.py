@@ -161,17 +161,16 @@ def _rule(keep: str, secret: str, flags: int = 0) -> re.Pattern[str]:
     return re.compile(rf"({_EDGE}(?:{keep})){secret}", flags)
 
 
-# An escaped line break inside a value. A literal \n can be part of a password or the end of
-# the line, so a value runs on through it, and takes the value of a name that follows too:
-# taking only the name would leave that line's secret with nothing to match.
-_NEXT = (r"""(?:\\+(?:[nr]|u000[ad]|x0[ad])|%0[ad]){1,4}[\w-]{1,64}(?:\\*["'])?\s*[:=]\s*"""
-         r"""(?:\\*["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?""")
+# A separator inside a value. A literal \n can be part of a password or the end of the line,
+# so a value runs on through it and can swallow the next field's name. It then takes that
+# field's value too, which would otherwise have no name left to be found by.
+_SEP = r"""(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?"""
 
 REDACTIONS = [
     (re.compile(_KEY_BLOCK), r"\1<redacted>\2"),
     (_rule(r"bearer\s+", r"[\w./+=-]{12,}", re.I), r"\1<redacted>"),
     (_rule(r"""authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?""",
-           rf"(?:{_NEXT}|[^\s\\]|\\+)+", re.I), r"\1<redacted>"),
+           rf"(?:{_SEP}|[^\s\\]|\\+)+", re.I), r"\1<redacted>"),
     (_rule(r"sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-", r"[\w-]{8,}"),
      r"\1<redacted>"),
     # Stripe uses an UNDERSCORE (sk_live_/sk_test_), so the hyphenated `sk-` rule
@@ -202,7 +201,7 @@ REDACTIONS = [
     # including an 87-character name, at 0.09s instead of 28.3s.
     (re.compile(r"([\w-]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key"
                 r"|private[_-]?key))((?:\\*[\"'])?\s*[:=]\s*(?:\\*[\"'])?)"
-                rf"(?:(?:{_NEXT}|[^\s\"'\\,;&)]|\\+[^\s\"'\\,;&)]){{4,}}|[^\s\"',;&)]{{4,}})", re.I),
+                rf"(?:(?:{_SEP}|[^\s\"'\\,;&)]|\\+[^\s\"'\\,;&)]){{4,}}|[^\s\"',;&)]{{4,}})", re.I),
      r"\1\2<redacted>"),
 ]
 

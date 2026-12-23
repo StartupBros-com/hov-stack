@@ -4552,6 +4552,9 @@ class RedactionTests(unittest.TestCase):
                     for token in ("gh" + "p_" + fake, "AS" + "IA" + "0FAKE" * 3 + "0", "sk" + "-" + "0FAKE")]
         escaped += ["Author" + "ization: Bearer " + "a" * 20 + "\\nX-Api-Key: " + fake,
                     "password: a\\napi_key: " + fake]
+        escaped += ["{" + q + name + q + ": " + q + "abcd" + gap + "api_key" + eq + fake
+                    for q in ('"', '\\"', "'") for gap in ("\\n\\t", "%0A%09", "\\nclient.", "\\n[prod]")
+                    for name in ("token", "Author" + "ization") for eq in (": ", " = ", q + ": " + q)]
         for text in escaped + quoted:
             self.assertNotIn("0FAKE", S.redact(text))
         for text in [t for t, _v in credential_texts()] + escaped + quoted + benign:

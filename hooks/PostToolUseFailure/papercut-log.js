@@ -115,16 +115,15 @@ const EDGE = String.raw`(?:\b|\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[
   + String.raw`|(?:\x1b|\\(?:u001[bB]|x1[bB]|033|e))\[[0-9;]*[A-Za-z])`;
 const rule = (keep, secret, flags) => new RegExp(`(${EDGE}(?:${keep.source}))${secret.source}`, flags);
 
-// An escaped line break inside a value. A literal \n can be part of a password or the end of
-// the line, so a value runs on through it, and takes the value of a name that follows too:
-// taking only the name would leave that line's secret with nothing to match.
-const NEXT = String.raw`(?:\\+(?:[nr]|u000[ad]|x0[ad])|%0[ad]){1,4}[\w-]{1,64}(?:\\*["'])?\s*[:=]\s*`
-  + String.raw`(?:\\*["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?`;
+// A separator inside a value. A literal \n can be part of a password or the end of the line,
+// so a value runs on through it and can swallow the next field's name. It then takes that
+// field's value too, which would otherwise have no name left to be found by.
+const SEP = String.raw`(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?`;
 const REDACTIONS = [
   { re: KEY_BLOCK, rep: '$1<redacted>$2' },
   { re: rule(/bearer\s+/, /[\w./+=-]{12,}/, 'gi'), rep: '$1<redacted>' },
   { re: rule(/authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?/,
-    { source: String.raw`(?:${NEXT}|[^\s\\]|\\+)+` }, 'gi'), rep: '$1<redacted>' },
+    { source: String.raw`(?:${SEP}|[^\s\\]|\\+)+` }, 'gi'), rep: '$1<redacted>' },
   { re: rule(/sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-/, /[\w-]{8,}/, 'g'), rep: '$1<redacted>' },
   // Stripe uses an UNDERSCORE (sk_live_/sk_test_), so the hyphenated `sk-` rule
   // above never matched it. Measured gap: a live Stripe key passed through clean.
@@ -145,7 +144,7 @@ const REDACTIONS = [
   // still attempted, so a longer name matches later in itself and only the
   // captured group is shorter. Truncation stays as the second line of defence.
   { re: new RegExp(String.raw`([\w-]{0,64}(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key))`
-      + String.raw`((?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)(?:(?:${NEXT}|[^\s"'\\,;&)]|\\+[^\s"'\\,;&)]){4,}|[^\s"',;&)]{4,})`, 'gi'),
+      + String.raw`((?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)(?:(?:${SEP}|[^\s"'\\,;&)]|\\+[^\s"'\\,;&)]){4,}|[^\s"',;&)]{4,})`, 'gi'),
     rep: '$1$2<redacted>' },
 ];
 

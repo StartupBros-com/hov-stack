@@ -19,12 +19,12 @@ macro_rules! edge {
     };
 }
 
-/// papercut's `_NEXT`: an escaped line break inside a value, and the name on the next line.
-macro_rules! next {
+/// papercut's `_SEP`: a separator inside a value, which takes the value after it too.
+macro_rules! sep {
     () => {
         concat!(
-            r"(?-u:(?:\\+(?:[nr]|u000[ad]|x0[ad])|%0[ad]){1,4}[\w-]{1,64}(?:\\*[\x22'])?\s*[:=]\s*",
-            r"(?:\\*[\x22'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?)"
+            r"(?-u:(?:\\*[\x22'])?\s*[:=]\s*(?:\\*[\x22'])?",
+            r"(?:(?:basic|bearer|token|apikey|bot|key)\s+)?)"
         )
     };
 }
@@ -41,7 +41,7 @@ const AUTH_PAT: &str = concat!(
     edge!(),
     r"authorization(?:\\?[\x22'])?(?-u:\s)*[:=](?-u:\s)*(?:\\?[\x22'])?",
     r"(?:(?:basic|bearer|token|apikey|bot|key)(?-u:\s)+)?)(?:",
-    next!(),
+    sep!(),
     r"|[^\s\\]|\\+)+"
 );
 const TOK_PAT: &str = concat!(
@@ -68,8 +68,8 @@ fn pref_tail_pat() -> String {
 }
 fn named_pat() -> String {
     format!(
-        r"(?i)({NAME_PAT})((?:\\*[\x22'])?(?-u:\s)*[:=](?-u:\s)*(?:\\*[\x22'])?)(?:(?:{next}|[^\s\x22'\\,;&)]|\\+[^\s\x22'\\,;&)]){{4,}}|[^\s\x22',;&)]{{4,}})",
-        next = next!()
+        r"(?i)({NAME_PAT})((?:\\*[\x22'])?(?-u:\s)*[:=](?-u:\s)*(?:\\*[\x22'])?)(?:(?:{sep}|[^\s\x22'\\,;&)]|\\+[^\s\x22'\\,;&)]){{4,}}|[^\s\x22',;&)]{{4,}})",
+        sep = sep!()
     )
 }
 fn named_esc_pat() -> String {
@@ -96,7 +96,8 @@ fn rule_set() -> &'static ByteRegexSet {
         let kb_open = format!(r"(?s-u)-----BEGIN [A-Z ]*{KB_TAIL}[\s\S]+\z");
         let pref_tail = pref_tail_pat();
         let named = format!(
-            r"(?i-u){NAME_PAT}(?:\\*[\x22'])?\s*[:=]\s*(?:\\*[\x22'])?[^\s\x22',;&)]{{4,}}"
+            r"(?i-u){NAME_PAT}(?:\\*[\x22'])?\s*[:=]\s*(?:\\*[\x22'])?(?:{sep}|[^\s\x22',;&)]){{4,}}",
+            sep = sep!()
         );
         let named_esc = format!(
             r"(?i-u){NAME_PAT}(?:\\[\x22']\s*[:=]\s*(?:\\[\x22'])?|\s*[:=]\s*\\[\x22'])[^\s\x22'\\,;&)]{{4,}}"
@@ -377,6 +378,18 @@ mod tests {
             ),
         ] {
             assert_eq!(redact(&text), shown);
+        }
+        for quote in ["\"", "\\\"", "'"] {
+            for gap in [r"\n\t", "%0A%09", r"\nclient.", r"\n[prod]"] {
+                for name in ["token", "Authorization"] {
+                    for eq in [": ", " = ", &format!("{quote}: {quote}")] {
+                        let text = format!(
+                            "{{{quote}{name}{quote}: {quote}abcd{gap}api_key{eq}{fake_pass}"
+                        );
+                        assert!(!redact(&text).contains(&fake_pass), "{name}{gap}{eq}");
+                    }
+                }
+            }
         }
         // A cut-off key block after a complete one.
         let (open, close) = (

@@ -243,7 +243,7 @@ STATUS_PROXY_MARKERS = (
 # literal \n, \u000a, %0A, a colour code), whose last character hides the boundary.
 _START = (
     r"(?:\b|(?<=\\[bfnrtv0])|(?<=\\u[0-9a-fA-F]{4})|(?<=\\x[0-9a-fA-F]{2})|(?<=%[0-7][0-9a-fA-F])"
-    r"|(?<=\[[0-9;]m)|(?<=[0-9;][0-9]m))"
+    r"|(?<=\[m)|(?<=\[[0-9;]m)|(?<=[0-9;][0-9]m))"
 )
 SECRET_PATTERNS = (
     (
