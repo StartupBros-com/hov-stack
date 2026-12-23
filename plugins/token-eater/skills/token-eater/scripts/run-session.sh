@@ -244,7 +244,7 @@ if [ -n "$GATE" ]; then
     echo "  baseline: GREEN ($GATE)"; GATE_TIER=explicit
   else
     echo "  baseline: RED - refusing to run (see $LOG/baseline.log)"; tail -5 "$LOG/baseline.log"
-    bash "$HERE/wt.sh" cleanup "$REPO" "$WORKTREE" drop >/dev/null 2>&1 || true
+    bash "$HERE/wt.sh" cleanup "$REPO" "$WORKTREE" drop >/dev/null || true
     exit 3
   fi
 else
@@ -512,7 +512,7 @@ if [ "$GATEOK" = 0 ]; then
   exit 4
 fi
 if [ "${COMMITS:-0}" -lt 1 ]; then
-  bash "$HERE/wt.sh" cleanup "$REPO" "$WORKTREE" drop >/dev/null 2>&1 || true
+  bash "$HERE/wt.sh" cleanup "$REPO" "$WORKTREE" drop >/dev/null || true
   if [ "$INVOKE_OK" = 0 ]; then
     # The service crashed / failed to complete (auth, rate-limit, delegate error). Zero commits here is
     # a FAILURE, not a clean no-op - don't let callers read it as success.
