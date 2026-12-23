@@ -1,7 +1,8 @@
-"""Local, opt-in OTLP/HTTP JSON recorder. No network client and no mail database access."""
+"""Opt-in recorder of traces and command results. Local, unless ENDPOINT names where results also go."""
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import io
 import json
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
@@ -32,9 +34,20 @@ PROVIDERS = {'anthropic', 'codex', 'anthropic-compatible', 'openai-compatible', 
              'alibaba-coding-plan', 'qwen', 'ollama', 'ollama-cloud', 'meta'}
 NUMERIC = {'hov.schema', 'hov.attempt', 'http.response.status_code', 'attempt', 'input_tokens',
            'output_tokens', 'cache_read_tokens', 'cache_creation_tokens'}
+LOCAL = {'hov.run', 'hov.verify'}
+# A label its author chose, in characters a collector's filter can tell from text or a path.
+LABEL = re.compile('[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
+# What verify can say about a check: its flag, its key in the store, its key when sent.
+LABELS = (('--name', 'check', 'hov.check'), ('--agent', 'agent', 'hov.checked_agent'))
+ENDPOINT = 'HOV_OBSERVE_OTLP_ENDPOINT'
+SEND_SECONDS = 2
 
 
 class Conflict(Exception):
+    pass
+
+
+class NoTrace(Exception):
     pass
 
 
@@ -203,7 +216,7 @@ def explain(db: sqlite3.Connection, tid: str) -> dict:
     spans = [{'id': i, 'parent': p, 'name': n, 'start_ns': start, 'end_ns': end, 'fields': json.loads(fields)}
              for i, p, n, start, end, fields in rows]
     if not spans:
-        raise ValueError('no such trace')
+        raise NoTrace
     ids = {s['id'] for s in spans}
     checks = {s['fields']['exit'] == 0 for s in spans if s['name'] == 'hov.verify'}
     run = next((s for s in spans if s['name'] == 'hov.run'), None)
@@ -246,7 +259,7 @@ def failure(name: str, fields: dict) -> str | None:
         if status >= 400:
             return f'http {status}'
         return 'terminal error' if terminal == 'error' else None
-    if name in ('hov.run', 'hov.verify'):
+    if name in LOCAL:
         return f"exit {fields['exit']}" if fields['exit'] != 0 else None
     return 'success=false' if fields.get('success') is False else None
 
@@ -280,10 +293,18 @@ def attributes(fields: dict) -> list:
     return attrs
 
 
+def result(fields: dict) -> dict:
+    named = {**fields, 'hov.exit': fields['exit'], 'hov.result': 'failed' if fields['exit'] else 'passed'}
+    for _, stored, sent in LABELS:
+        if stored in named:
+            named[sent] = named.pop(stored)
+    return named
+
+
 def export(view: dict) -> dict:
     spans = []
     for row in view['spans']:
-        attrs = attributes(row['fields'])
+        attrs = attributes(result(row['fields']) if row['name'] in LOCAL else row['fields'])
         s = {'traceId': view['trace'], 'spanId': row['id'], 'name': row['name'], 'attributes': attrs,
                  'startTimeUnixNano': str(row['start_ns']), 'endTimeUnixNano': str(row['end_ns'])}
         if row['parent']:
@@ -292,7 +313,51 @@ def export(view: dict) -> dict:
         if reason:
             s['status'] = {'code': 2, 'message': reason}  # STATUS_CODE_ERROR; viewers map it to an error level
         spans.append(s)
-    return {'resourceSpans': [{'scopeSpans': [{'scope': {'name': 'hov.observe', 'version': '1'}, 'spans': spans}]}]}
+    return {'resourceSpans': [{'resource': {'attributes': attributes({'service.name': 'hov-observe'})},
+                               'scopeSpans': [{'scope': {'name': 'hov.observe', 'version': '1'}, 'spans': spans}]}]}
+
+
+def post(url: str, payload: dict) -> str | None:
+    """Send one OTLP/HTTP JSON batch. Returns why it did not arrive, in fixed words, or None."""
+    import http.client
+    import urllib.error
+    import urllib.request
+
+    class Stay(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    if not url.startswith(('http://', 'https://')):
+        return 'not an http or https URL'
+    try:
+        request = urllib.request.Request(url, json.dumps(payload).encode(), {'Content-Type': 'application/json'})
+        # No proxy: the usual endpoint is a collector on this host.
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), Stay).open(request, timeout=SEND_SECONDS) as reply:
+            answer = json.loads(reply.read(65536) or b'{}')
+        return 'the endpoint rejected it' if int((answer.get('partialSuccess') or {}).get('rejectedSpans') or 0) else None
+    except urllib.error.HTTPError as exc:
+        return f'http {exc.code}'
+    except (AttributeError, TypeError, ValueError):
+        return 'not an OTLP/HTTP JSON endpoint'
+    except (OSError, http.client.HTTPException) as exc:
+        reason = getattr(exc, 'reason', exc)
+        return getattr(reason, 'strerror', None) or type(reason).__name__
+
+
+def send(payload: dict) -> None:
+    url = os.environ.get(ENDPOINT)
+    if not url:
+        return
+    why = ['no answer in time']
+    # A socket timeout restarts with every byte and does not cover name lookup; the join bounds the whole call.
+    worker = threading.Thread(target=lambda: why.append(post(url, payload)), daemon=True)
+    worker.start()
+    try:
+        worker.join(SEND_SECONDS)
+    except KeyboardInterrupt:
+        why[0] = 'interrupted'
+    if why[-1]:
+        print(f'observe: result not sent to {ENDPOINT}: {why[-1]}', file=sys.stderr)
 
 
 MAX_SNAPSHOT = 3 * MAX_BYTES
@@ -306,8 +371,12 @@ def validate_row(values: list) -> None:
             type(start) is not int or type(end) is not int or number(start) > number(end) or
             not isinstance(fields, dict)):
         raise ValueError('invalid journal row')
-    if name in ('hov.run', 'hov.verify'):
-        if parent is not None or set(fields) != {'exit'} or type(fields['exit']) is not int or not -2**31 <= fields['exit'] < 2**32:
+    if name in LOCAL:
+        labels = {key: value for key, value in fields.items() if key != 'exit'}
+        if (type(fields.get('exit')) is not int or not -2**31 <= fields['exit'] < 2**32
+                or not set(labels) <= {stored for _, stored, _ in LABELS}
+                or not all(isinstance(value, str) and LABEL.fullmatch(value) for value in labels.values())
+                or (name == 'hov.run' and (parent is not None or labels))):
             raise ValueError('invalid local outcome')
     elif name not in NAMES or safe_fields({'name': name, 'attributes': attributes(fields)}) != fields:
         raise ValueError('invalid journal attributes')
@@ -393,27 +462,61 @@ def replay(db: sqlite3.Connection, path: Path, expected: str) -> dict:
     return {'inserted': db.total_changes - before, 'sha256': expected}
 
 
+def current_span() -> tuple[str, str]:
+    # Claude Code gives each Bash command the ID of the exact tool call that ran it.
+    found = re.fullmatch('(?!ff)[0-9a-f]{2}-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}', os.environ.get('TRACEPARENT', ''))
+    if not found:
+        raise ValueError('no current trace: TRACEPARENT is not set here. Record the work first, then check it:\n'
+                         '  hov observe run -- COMMAND\n'
+                         '  hov observe verify TRACE -- CHECK    (run prints TRACE)')
+    return identity(found[1]), identity(found[2], 16)
+
+
+def target(trace: str | None, root: Callable[[], Path]) -> tuple[str, str | None]:
+    """The trace a check belongs to, and the span in it that the check hangs from."""
+    if trace is None:
+        return current_span()
+    try:
+        tid = identity(trace)
+    except ValueError:
+        raise ValueError(f'{trace!r} is not a trace ID. To check work done in this session, put -- before the check:\n'
+                         '  hov observe verify --name NAME -- CHECK') from None
+    with closing(open_store(root)) as db:
+        spans = db.execute("SELECT id, name='hov.run' FROM spans WHERE trace=? ORDER BY 2 DESC, start_ns", (tid,)).fetchall()
+    if not spans:
+        raise ValueError(no_trace(root))
+    return tid, spans[0][0] if spans[0][1] else None
+
+
+def no_trace(root: Callable[[], Path]) -> str:
+    return (f'no such trace in {root() / "observe-v1.db"}\n'
+            '  hov observe list    shows the traces in this store; HOV_STATE_DIR selects another one')
+
+
 def run(a: argparse.Namespace, root: Callable[[], Path]) -> int:
-    cmd = a.command[1:] if a.command[:1] == ['--'] else a.command
-    if not cmd:
-        raise ValueError('expected -- COMMAND [ARG ...]')
+    if not a.command:
+        raise ValueError(f'expected a command after --, for example: hov observe {a.action} -- pytest -q')
     sid = secrets.token_hex(8)
     env = os.environ.copy()
+    fields: dict[str, Any] = {}
+    parent = None
     if a.action == 'run':
         tid = secrets.token_hex(16)
         print(f'observe: trace {tid}', file=sys.stderr, flush=True)
         env['TRACEPARENT'] = f'00-{tid}-{sid}-01'
-        env.pop('TRACESTATE', None)
     else:
-        tid = identity(a.trace)
-        with closing(open_store(root)) as db:
-            if not db.execute('SELECT 1 FROM spans WHERE trace=?', (tid,)).fetchone():
-                raise ValueError('no such trace')
-    if a.action == 'verify':
+        for flag, stored, _ in LABELS:
+            value = getattr(a, flag[2:])
+            if value is not None:
+                if not LABEL.fullmatch(value):
+                    raise ValueError(f'{flag} takes up to 64 letters, digits and . _ : - (no spaces or paths), '
+                                     'for example: --name unit-tests')
+                fields[stored] = value
+        tid, parent = target(a.trace, root)
         env.pop('TRACEPARENT', None)
-        env.pop('TRACESTATE', None)
+    env.pop('TRACESTATE', None)
     start = time.time_ns()
-    with subprocess.Popen(cmd, env=env) as child:
+    with subprocess.Popen(a.command, env=env) as child:
         try:
             exit_code = child.wait()
         except KeyboardInterrupt:
@@ -423,34 +526,107 @@ def run(a: argparse.Namespace, root: Callable[[], Path]) -> int:
                 child.send_signal(signal.SIGINT)
             exit_code = child.wait()
     end = max(start, time.time_ns())
+    fields['exit'] = exit_code
+    name = 'hov.' + a.action
     try:
         with closing(open_store(root)) as db:
-            record(db, [(tid, sid, None, 'hov.' + a.action, start, end, json.dumps({'exit': exit_code}))])
+            record(db, [(tid, sid, parent, name, start, end, json.dumps(fields, sort_keys=True))])
     except (OSError, sqlite3.Error, Conflict):
         print('observe: command finished but terminal evidence was lost', file=sys.stderr)
+    send(export({'trace': tid, 'spans': [
+        {'id': sid, 'parent': parent, 'name': name, 'start_ns': start, 'end_ns': end, 'fields': fields}]}))
     return exit_code if exit_code >= 0 else 128 - exit_code
 
 
+ACTIONS = {
+    'run': 'run a command under a new trace and record its exit status',
+    'verify': 'run a separate check and record whether it passed, on this session or on a trace from run',
+    'list': 'summarize the most recent traces in the local store',
+    'failures': 'like list, but only traces with an error, a cancellation or a failed check',
+    'explain': 'print one trace as JSON: execution, verification and every span',
+    'export': 'print one trace as OTLP JSON for another viewer',
+    'listen': 'receive OTLP/HTTP JSON on loopback until interrupted',
+    'snapshot': 'write a new private checkpoint of every recorded span',
+    'replay': 'merge a trusted checkpoint atomically, without replacing any spans',
+}
+# Words that spelling alone does not lead back to a command.
+GUESSES = {'show': 'explain', 'get': 'explain', 'view': 'explain', 'ls': 'list', 'summary': 'list', 'status': 'list',
+           'report': 'list', 'errors': 'failures', 'check': 'verify', 'test': 'verify', 'exec': 'run', 'serve': 'listen',
+           'backup': 'snapshot', 'restore': 'replay', 'import': 'replay'}
+FLAGS = ('--agent', '--help', '--limit', '--name', '--port', '--sha256')
+EPILOG = f"""examples:
+  hov observe verify --name unit-tests -- pytest -q     record a check on the tool call that runs it
+  hov observe verify --agent ID -- pytest -q            the same, for work a helper agent did
+  hov observe run -- make build                         record a command under a new trace
+  hov observe verify TRACE -- ./check-build.sh          check that command; run printed TRACE
+
+output and exit status:
+  JSON goes to stdout, diagnostics to stderr. run and verify exit with the command's own status;
+  every other command exits 0, or 2 for a mistake in how it was called.
+
+environment:
+  {ENDPOINT}   also send each run and verify result to this OTLP/HTTP JSON traces URL.
+                              The command, its arguments and its output are never sent.
+  HOV_STATE_DIR               the folder that holds the local store, observe-v1.db
+"""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        wrong = re.match('unrecognized arguments: (--[a-z0-9-]+)', message)
+        near = difflib.get_close_matches(wrong[1], FLAGS, 1) if wrong else []
+        super().error(message + (f'\n  did you mean {near[0]}?' if near else ''))
+
+
+def split_command(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Our own options and trace, then the command, whose arguments argparse must never read."""
+    at, trace, seen = 1, argv[0] == 'verify', False
+    while at < len(argv):
+        label = argv[at].split('=')[0] in {flag for flag, _, _ in LABELS}
+        if argv[at] == '--':
+            return argv[:at], argv[at + 1:]
+        if label or (argv[at].startswith('-') and not seen):
+            at += 2 if label and '=' not in argv[at] else 1
+        elif trace and not seen:
+            at, seen = at + 1, True
+        else:
+            break
+    return argv[:at], argv[at:]
+
+
 def main(argv: list[str], root: Callable[[], Path]) -> int:
-    p = argparse.ArgumentParser(prog='hov observe')
-    sub = p.add_subparsers(dest='action', required=True)
-    listen = sub.add_parser('listen', help='receive OTLP/HTTP JSON on loopback until interrupted')
-    listen.add_argument('--port', type=int, default=4318)
-    for name in ('run', 'verify'):
-        q = sub.add_parser(name, help='record process exit separately from model and stream outcomes')
-        if name == 'verify':
-            q.add_argument('trace')
-        q.add_argument('command', nargs=argparse.REMAINDER)
+    p = Parser(prog='hov observe', usage='hov observe COMMAND ...', epilog=EPILOG,
+               description='Record whether agent work succeeded and whether a separate check passed.',
+               formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest='action', prog='hov observe', required=True, metavar='COMMAND', title='commands')
+    q = {name: sub.add_parser(name, help=text, description=text[0].upper() + text[1:] + '.') for name, text in ACTIONS.items()}
+    q['listen'].add_argument('--port', type=int, default=4318)
+    q['run'].usage = 'hov observe run -- COMMAND [ARG ...]'
+    q['verify'].usage = 'hov observe verify [--name NAME] [--agent ID] [TRACE] -- COMMAND [ARG ...]'
+    q['verify'].add_argument('--name', help='a short label for the check, for example unit-tests')
+    q['verify'].add_argument('--agent', metavar='ID',
+                             help='the helper agent whose work this checks: the agent ID its launch returned')
+    q['verify'].add_argument('trace', nargs='?', metavar='TRACE',
+                             help='the trace that run printed; without it, the tool call this runs in (TRACEPARENT)')
     for name in ('explain', 'export'):
-        sub.add_parser(name).add_argument('trace')
+        q[name].add_argument('trace', metavar='TRACE')
     for name in ('list', 'failures'):
-        sub.add_parser(name).add_argument('--limit', type=int, default=20)
-    snap = sub.add_parser('snapshot', help='write a new private checkpoint of every recorded span')
-    snap.add_argument('file', type=Path)
-    restore = sub.add_parser('replay', help='merge a trusted checkpoint atomically, without replacing any spans')
-    restore.add_argument('file', type=Path)
-    restore.add_argument('--sha256', required=True, help='digest from the trusted snapshot receipt')
+        q[name].add_argument('--limit', type=int, default=20, help='1 to 200 (default 20)')
+    q['snapshot'].add_argument('file', type=Path)
+    q['replay'].add_argument('file', type=Path)
+    q['replay'].add_argument('--sha256', required=True, help='digest from the trusted snapshot receipt')
+    if not argv:
+        p.print_help(sys.stderr)
+        return 2
+    if argv[0] not in ACTIONS and not argv[0].startswith('-'):
+        near = [GUESSES[argv[0]]] if argv[0] in GUESSES else difflib.get_close_matches(argv[0], ACTIONS, 1)
+        p.error(f'unknown command {argv[0]!r}' + (f'\n  did you mean: hov observe {near[0]}' if near else '')
+                + '\n  every command: hov observe --help')
+    command: list[str] = []
+    if argv[0] in ('run', 'verify'):
+        argv, command = split_command(argv)
     a = p.parse_args(argv)
+    a.command = command
     try:
         if a.action in ('run', 'verify'):
             return run(a, root)
@@ -466,12 +642,18 @@ def main(argv: list[str], root: Callable[[], Path]) -> int:
             elif a.action == 'replay':
                 print(json.dumps(replay(db, a.file, a.sha256)))
             elif a.action in ('explain', 'export'):
-                view = explain(db, identity(a.trace))
+                try:
+                    view = explain(db, identity(a.trace))
+                except NoTrace:
+                    raise ValueError(no_trace(root)) from None
                 print(json.dumps(view if a.action == 'explain' else export(view)))
             else:
                 if not 1 <= a.limit <= 200:
                     p.error('limit must be 1..200')
                 print(json.dumps(summaries(db, a.action == 'failures', a.limit)))
+                if not db.execute('SELECT 1 FROM spans LIMIT 1').fetchone():
+                    print(f'observe: {root() / "observe-v1.db"} holds no traces. HOV_STATE_DIR selects another store; '
+                          'traces that a client sends to its own endpoint are read there, not here.', file=sys.stderr)
         return 0
     except KeyboardInterrupt:
         return 130
