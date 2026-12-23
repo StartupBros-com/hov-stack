@@ -79,7 +79,7 @@ _group_timeout_watch "$@"' group-timeout "$secs_arg" "$ticks" "$pid" "$fired" "$
     rc=137
   elif [ -e "$fired.term" ]; then
     # As `timeout` without --preserve-status: once SECS elapsed the answer is 124, whatever
-    # status a TERM handler chose on the way out. red-first reads 124/137 as unresolved; a
+    # status a TERM handler chose on the way out. a caller reads 124/137 as a timeout; a
     # handler's `exit 1` must not read as a genuine failure.
     rc=124
   fi

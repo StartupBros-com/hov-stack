@@ -8,7 +8,6 @@
 # --refs-only: put "Refs <issue-ref>" in the draft PR body instead of the
 #   default "Closes <issue-ref>", so merging it does not close the issue. Use
 #   it when issue-ref names an umbrella or multi-phase issue.
-#   bash ~/.claude/bin/claude-loop.sh <repo-dir> "<task prompt>" --use-worktree <path> --run-id <id>
 #
 # Example:
 #   bash ~/.claude/bin/claude-loop.sh ~/SITES/example-app "Fix all failing tests" nightly-fixes
@@ -18,19 +17,6 @@
 # unit from minute one, per the CLAUDE.md doctrine; the branch is pushed again
 # after the run so the agent's commits land on the PR. --no-pr skips all of that
 # (local-only experiment; remember: a branch with no PR/issue is invisible work).
-#
-# --use-worktree <path> --run-id <id> (issue #444): run inside a worktree the
-# caller already made (the always-on dispatcher did, until it retired in
-# #1873). This mode skips the start-of-run commit, push and draft PR and
-# instead cd's straight into the given worktree (validated as a real LINKED
-# worktree, never a bare/main checkout), derives the branch to push from the
-# worktree's own checked-out HEAD, and still runs the fences, the spend
-# pre-flight, claude -p, and the final push. It opens no PR: the
-# pr-open-if-missing.sh helper that did is retired (fleet teardown move 7,
-# 2026-10-17), so the run log names the pushed branch and the caller opens
-# the PR with `gh pr create`.
-# Both flags are required together: one without the other is a usage error,
-# not a silently different mode.
 #
 # Safety model (isolation-first, per 2026 best practice):
 #   - runs in a throwaway worktree on its own branch  -> file isolation + git rollback
@@ -46,8 +32,6 @@
 set -euo pipefail
 
 NO_PR=0
-USE_WT=""
-RUN_ID=""
 REFS_ONLY=0
 ARGS=()
 while [ $# -gt 0 ]; do
@@ -55,26 +39,19 @@ while [ $# -gt 0 ]; do
     --no-pr)        NO_PR=1; shift ;;
     --refs-only)    REFS_ONLY=1; shift ;;
     --quality)      echo "claude-loop: --quality was retired with loop_quality (dotfiles#1914)" >&2; exit 1 ;;
-    --use-worktree) [ $# -ge 2 ] || { echo "usage: --use-worktree needs a path" >&2; exit 1; }
-                    USE_WT="$2"; shift 2 ;;
-    --run-id)       [ $# -ge 2 ] || { echo "usage: --run-id needs an id" >&2; exit 1; }
-                    RUN_ID="$2"; shift 2 ;;
     *)              ARGS+=("$1"); shift ;;
   esac
 done
 set -- "${ARGS[@]}"
 
 # --- EXIT-trap setup, armed BEFORE any validation exit (issue #444, F-L) ------
-# The trap must be live before the pairing/repo/worktree checks below, not after
-# them: a DISPATCHED run (--run-id already set by arg parsing above) that dies in
-# worktree validation must still write its `ended` ledger row, or gate 3 sees a
-# `launched` row with no terminal event and treats the run as in-flight forever
-# (the loop wedges). It must also notify off-machine — a dead overnight run can
-# no longer be silent (the loop's founding blocker, ideation 2026-08-21). One
-# EXIT trap covers every ending: success, a failed validation, a failed claude
-# run (a non-zero exit no longer aborts before post-run code — see F-K below),
-# a failed push. Every finish() var is `${VAR:-}`-guarded so the trap is safe
-# even on the earliest exit, before REPO/BRANCH/LOG are assigned.
+# The trap must be live before the repo checks below, not after them: a dead
+# overnight run can no longer be silent (the loop's founding blocker, ideation
+# 2026-08-21), so it must notify off-machine however it ends. One EXIT trap
+# covers every ending: success, a failed validation, a failed claude run (a
+# non-zero exit no longer aborts before post-run code — see F-K below), a failed
+# push. Every finish() var is `${VAR:-}`-guarded so the trap is safe even on the
+# earliest exit, before REPO/BRANCH/LOG are assigned.
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" 2>/dev/null && pwd)"
 NOTIFY="$SCRIPTS_DIR/discord-notify.sh"
 local_event() { printf '%s\n' "$1" >>"${LOG:-/dev/null}" 2>/dev/null || true; }
@@ -86,21 +63,8 @@ notify() {
   [ -x "$NOTIFY" ] && "$NOTIFY" --title "claude-loop" -- "$body" >/dev/null 2>&1 || true
 }
 
-# Run-end cost capture + overlap probe (issue #444 R10): same relative-path
-# resolution idiom as NOTIFY, each with an env override so hermetic tests can
-# point them at stubs instead of the operator's real ledger / live-sessions
-# registry (mirrors DISPATCHER_LEDGER_FILE elsewhere in this harness).
-DISPATCHER_COST_BIN="${DISPATCHER_COST_BIN:-$SCRIPTS_DIR/dispatcher-cost.py}"
-DISPATCHER_LEDGER_BIN="${DISPATCHER_LEDGER_BIN:-$SCRIPTS_DIR/dispatcher-ledger.sh}"
-LIVE_SESSIONS_BIN="${LIVE_SESSIONS_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../hooks/lib" 2>/dev/null && pwd)/live-sessions.js}"
 # shellcheck source=../scripts/lib/headless-gateway-model.sh
 . "$SCRIPTS_DIR/lib/headless-gateway-model.sh"
-
-# Epoch milliseconds for the run window. %N, trimmed to three digits, rather than a %3N width:
-# uutils date (rust-coreutils 0.10.0-1ubuntu2~26.04.1, Ubuntu 26.04's default) drops the
-# fraction's leading zeros under a width, so %3N reads up to 900 ms high during the first tenth
-# of each second (uutils/coreutils#15697) and the window can miss the run's own gateway rows.
-epoch_ms() { local ns; ns=$(date +%s%N); printf '%s\n' "${ns%??????}"; }
 
 # Vars finish() reads — initialized so the trap is safe on an early exit, then
 # reassigned to their real values further down as each becomes known.
@@ -108,11 +72,9 @@ REPO=""
 BRANCH=""
 LOG=""
 PR_URL=""
-START_MS=""
 PUSH_FAILED=""   # set by the post-run push block when the run's commits fail to
                  # reach the PR; finish() surfaces it in the run-end notify so a
-                 # failed publish is never silent (a kept run whose commits never
-                 # pushed would otherwise reconcile as waste).
+                 # failed publish is never silent.
 CUT_SHORT=""     # reason this run was cut short mid-task, or empty for a run
                  # that ran to its own end (issue #583, generalizing the #562
                  # budget-only seam). Closed enum, one reason per run:
@@ -133,8 +95,7 @@ DIRTY_N=""       # modified-but-uncommitted path count in the worktree at exit
 EMPTY=""         # set post-run when the branch gained no commits beyond the
                  # pre-launch HEAD AND the worktree is clean (issue #583): the
                  # empty-delivery backstop that catches the NEXT unknown kill
-                 # path without enumerating it. Named on every surface and
-                 # carried as empty:true on the ledger's ended row.
+                 # path without enumerating it. Named on every surface.
 START_SHA=""     # worktree HEAD captured immediately before claude launches;
                  # the empty-delivery check compares the end HEAD against it.
 FAILURE_REASON=""
@@ -222,59 +183,10 @@ finish() {
     fi
     notify "Work on $repo_name (${BRANCH:-unknown branch}): $observed.$push_warn$dirty_warn$empty_warn Service impact unknown. $action${PR_URL:+ PR: $PR_URL} Worktree: ${WT:-unknown}. Log: ${LOG:-unavailable}"
   fi
-
-  # Run-end ledger row (issue #444 R10): best-effort, only when the caller
-  # passed --run-id (a bare interactive run has no dispatcher ledger row to
-  # close). Every step below is guarded so a lookup/append failure WARNs to
-  # the log and never touches $rc — a ledger outage must not turn a good run
-  # into a reported failure, or vice versa.
-  if [ -n "${RUN_ID:-}" ]; then
-    END_MS=$(epoch_ms)
-    COST_JSON='{"window_cost_usd": null, "tokens": null}'
-    if OUT=$(python3 "$DISPATCHER_COST_BIN" "${START_MS:-$END_MS}" "$END_MS" 2>>"${LOG:-/dev/null}"); then
-      COST_JSON="$OUT"
-    else
-      echo "WARN: dispatcher-cost.py failed; recording null cost/tokens" >>"${LOG:-/dev/null}" 2>/dev/null || true
-    fi
-    COST=$(printf '%s' "$COST_JSON" | jq -r '.window_cost_usd // .cost_usd // empty' 2>/dev/null) || COST=""  # .cost_usd: a helper from before dotfiles#1429, after a rollback
-    TOKENS=$(printf '%s' "$COST_JSON" | jq -r '.tokens // empty' 2>/dev/null) || TOKENS=""
-
-    # Overlap: ANY live session at all (beyond none) counts as overlap —
-    # over-flagging is the deliberately safe direction, not a bug. A probe
-    # failure (missing node, missing script, malformed output) also fails
-    # toward "true" (contaminated), never toward "clean".
-    OVERLAP="true"
-    if LIVE_JSON=$(node "$LIVE_SESSIONS_BIN" --list 2>/dev/null); then
-      N=$(printf '%s' "$LIVE_JSON" | jq 'length' 2>/dev/null) || N=""
-      [ "$N" = "0" ] && OVERLAP="false"
-    fi
-
-    # stopped:"<reason>" on the ended row (issues #562/#583) lets
-    # `dispatcher-ledger.sh summary` count cut-short runs separately from
-    # clean ends, by reason; empty:true (issue #583) marks a run that
-    # delivered no commits regardless of why. Both omitted entirely on every
-    # other path, so a clean committing row's shape is byte-identical to
-    # before.
-    STOPPED_ARGS=()
-    [ -n "${CUT_SHORT:-}" ] && STOPPED_ARGS+=(--stopped "$CUT_SHORT")
-    [ -n "${EMPTY:-}" ] && STOPPED_ARGS+=(--empty true)
-    "$DISPATCHER_LEDGER_BIN" append --event ended --run-id "$RUN_ID" \
-      --exit "$rc" --cost "$COST" --tokens "$TOKENS" --overlap "$OVERLAP" "${STOPPED_ARGS[@]}" \
-      >>"${LOG:-/dev/null}" 2>&1 || echo "WARN: dispatcher-ledger append (ended) failed" >>"${LOG:-/dev/null}" 2>/dev/null || true
-  fi
 }
 trap finish EXIT
 
-# --use-worktree and --run-id are a pair: a worktree with no run-id would
-# skip PR creation with nothing to close the ledger loop later; a run-id
-# with no worktree would try to create a fresh one anyway and orphan the
-# ledger key. Either alone is a usage error, not a silent partial mode.
-if { [ -n "$USE_WT" ] && [ -z "$RUN_ID" ]; } || { [ -z "$USE_WT" ] && [ -n "$RUN_ID" ]; }; then
-  echo "usage: --use-worktree PATH and --run-id ID must be given together" >&2
-  exit 1
-fi
-
-REPO="${1:?usage: claude-loop.sh <repo-dir> \"<prompt>\" [branch] [issue-ref] [--no-pr] [--refs-only] | --use-worktree PATH --run-id ID}"
+REPO="${1:?usage: claude-loop.sh <repo-dir> \"<prompt>\" [branch] [issue-ref] [--no-pr] [--refs-only]}"
 PROMPT="${2:?provide a task prompt}"
 BRANCH="${3:-loop/$(date +%Y%m%d-%H%M%S)}"
 ISSUE_REF="${4:-}"
@@ -283,56 +195,33 @@ REPO="$(realpath "$REPO")"
 cd "$REPO"
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "not a git repo: $REPO"; exit 1; }
 
-if [ -n "$USE_WT" ]; then
-  # The worktree already exists (created by wt-new.sh at claim time).
-  # Validate it's a real LINKED worktree: git-dir differs from
-  # git-common-dir only for a linked worktree, so this also refuses a
-  # bare/main checkout passed in by mistake -- this script must never
-  # treat the operator's main checkout as disposable run scratch.
-  WT="$(realpath -e "$USE_WT" 2>/dev/null)" || { echo "--use-worktree path does not exist: $USE_WT" >&2; exit 1; }
-  git -C "$WT" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
-    || { echo "--use-worktree path is not a git worktree: $WT" >&2; exit 1; }
-  GIT_DIR=$(git -C "$WT" rev-parse --path-format=absolute --git-dir 2>/dev/null)
-  COMMON_DIR=$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
-  [ -n "$GIT_DIR" ] && [ "$GIT_DIR" != "$COMMON_DIR" ] \
-    || { echo "--use-worktree path is not a linked worktree (looks like a main checkout): $WT" >&2; exit 1; }
-  WORKTREE_ID=$(realpath -e "$GIT_DIR" 2>/dev/null) \
-    || { echo "--use-worktree git-dir is unavailable: $GIT_DIR" >&2; exit 1; }
-  BRANCH=$(git -C "$WT" symbolic-ref --quiet --short HEAD) \
-    || { echo "--use-worktree path has no branch checked out (detached HEAD): $WT" >&2; exit 1; }
-else
-  WT="$REPO/.claude/worktrees/${BRANCH//\//-}"
-fi
+WT="$REPO/.claude/worktrees/${BRANCH//\//-}"
 
 LOGDIR="$HOME/.claude/loop-logs"; mkdir -p "$LOGDIR"
 # Run-unique log name (issue #562 follow-up): repo+branch+seconds collides for
 # two same-second launches — and the budget-stop marker derives from $LOG, so a
 # collision let one run's pre-clear erase another's stop marker (refute-lens
-# probe). $RUN_ID when the dispatcher supplied one, plus $$ always: unique for
-# legacy launches too, with no second-resolution window.
-LOG="$LOGDIR/$(basename "$REPO")-${BRANCH//\//-}-$(date +%Y%m%d-%H%M%S)${RUN_ID:+-$RUN_ID}-$$.log"
+# probe). $$ makes it unique, with no second-resolution window.
+LOG="$LOGDIR/$(basename "$REPO")-${BRANCH//\//-}-$(date +%Y%m%d-%H%M%S)-$$.log"
 
 echo "==> repo:    $REPO"
 echo "==> branch:  $BRANCH"
 echo "==> worktree:$WT"
 echo "==> log:     $LOG"
 
-if [ -z "$USE_WT" ]; then
-  # fresh worktree on a unique branch (avoids the 'same branch in two worktrees' error)
-  git worktree add -b "$BRANCH" "$WT" >/dev/null
-  # copy gitignored runtime files (.env etc.) the agent will need, if present
-  [ -f "$REPO/.env" ] && cp "$REPO/.env" "$WT/.env" 2>/dev/null || true
-fi
+# fresh worktree on a unique branch (avoids the 'same branch in two worktrees' error)
+git worktree add -b "$BRANCH" "$WT" >/dev/null
+# copy gitignored runtime files (.env etc.) the agent will need, if present
+[ -f "$REPO/.env" ] && cp "$REPO/.env" "$WT/.env" 2>/dev/null || true
 
 cd "$WT"
 
 # Tracking unit up front: empty start commit -> push -> draft PR. It stays a
 # draft because loop-guard.js denies `gh pr ready`/`gh pr merge` under
 # CLAUDE_LOOP_GUARD=1; a PR opened ready would step around that fence.
-# Skipped entirely under --use-worktree, which opens no PR (see the header).
 # Failures WARN and continue (a headless overnight run must not die on a
 # network hiccup).
-if [ -z "$USE_WT" ] && [ "$NO_PR" = 0 ]; then
+if [ "$NO_PR" = 0 ]; then
   git commit --allow-empty -q -m "chore: start claude-loop task${ISSUE_REF:+ (refs $ISSUE_REF)}"
   if git push -u origin "$BRANCH" 2>/dev/null; then
     PR_BODY="Autonomous claude-loop run."
@@ -423,7 +312,7 @@ export CLAUDE_LOOP_STOP_MARKER="$LOG.budget-stop"
 # must not recreate the false-success this seam exists to kill (refute-lens
 # probe). The fallback lives under the guard's own state dir, which the guard
 # proves writable on every tool call; the basename stays collision-proof
-# because $LOG now embeds run id + pid. Both are pre-cleared here and removed
+# because $LOG embeds the pid. Both are pre-cleared here and removed
 # after a positive read, so a stale marker can never fake a stop.
 STOP_MARKER_FALLBACK="$HOME/.claude/.loop-state/stop-markers/$(basename "$CLAUDE_LOOP_STOP_MARKER")"
 rm -f "$CLAUDE_LOOP_STOP_MARKER" "$STOP_MARKER_FALLBACK" 2>/dev/null || true
@@ -455,19 +344,17 @@ MAX_USD="${CLAUDE_LOOP_MAX_USD:-60}"
 # A pre-set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS wins (per-run override) --
 # EXCEPT 0 (wait forever), which is overridden to the wall-clock value: the
 # loop-guard fence only ticks on tool calls, so an idle infinite wait would
-# be unfenced (the ratchet doc's "never 0", enforced here rather than
-# trusted). Calibration is a ratchet-doc concern
-# (harness/dispatcher-ratchets.md), like MAX_USD.
+# be unfenced.
 if [ -z "${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-}" ]; then
   export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="$CLAUDE_LOOP_MAX_MS"
 elif [ "${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-}" = "0" ]; then
-  echo "==> note: CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 (wait forever) overridden to ${CLAUDE_LOOP_MAX_MS} — an idle wait is unfenced (dispatcher-ratchets.md)"
+  echo "==> note: CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 (wait forever) overridden to ${CLAUDE_LOOP_MAX_MS} — an idle wait is unfenced"
   export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="$CLAUDE_LOOP_MAX_MS"
 fi
 
 # Distinct exit code for a budget-stopped run (issue #562): claude itself
 # exits 0 after a hook hard-stop, so the wrapper substitutes this code to make
-# the kill visible to the ledger, the dispatcher run log, and any caller.
+# the kill visible to any caller.
 # 97 avoids claude's own small codes, this script's validation exits (1),
 # sysexits (64-78), and the shell-reserved 126+ range.
 BUDGET_STOP_EXIT=97
@@ -475,12 +362,12 @@ BUDGET_STOP_EXIT=97
 # budget-only so existing consumers keep their meaning; 96 sits beside it in
 # the same safe range (clear of claude's own small codes, this script's
 # validation exits, sysexits 64-78, and the shell-reserved 126+ range). The
-# ledger row's stopped:<reason> names WHICH kill path fired; the exit code
-# says only "cut short, not done".
+# run log and the notice name WHICH kill path fired; the exit code says only
+# "cut short, not done".
 CUT_SHORT_EXIT=96
 
 # R8 spend pre-flight (issue #444 KD6/KTD6): mandatory on EVERY invocation
-# path (legacy and --use-worktree), immediately before claude ever runs.
+# path, immediately before claude ever runs.
 # Fail-closed: an unreachable/unconfigured proxy route must never silently
 # fall back to the ambient API key. Two-tier probe: `curl -sf` on /health
 # accepts any 2xx; some proxy builds 404 that exact path while the socket
@@ -518,13 +405,12 @@ echo "==> launching headless Claude Code (bypassPermissions, deny-list + loop-gu
 # a --max-budget-usd cap produces, a NORMAL end for a dispatched run — would
 # otherwise kill the script here, before the post-run push, and the agent's
 # commits would never reach the PR. Capture it, always push, then exit with it
-# so the ledger/notify still reflect the true exit code.
+# so the notice still reflects the true exit code.
 # Pre-launch HEAD for the empty-delivery check (issue #583). Captured at the
-# last moment before claude runs, so the legacy path's own start commit above
+# last moment before claude runs, so the script's own start commit above
 # is already included — "no commits beyond the start commit" means beyond
 # THIS sha.
 START_SHA=$(git -C "$WT" rev-parse HEAD 2>/dev/null) || START_SHA=""
-START_MS=$(epoch_ms)
 CLAUDE_RC=0
 # Truncate once before launch; tee appends the child output below.
 : >"$LOG"
@@ -571,29 +457,16 @@ env -u ANTHROPIC_API_KEY claude -p "$PROMPT" \
 BG_CEILING_HIT=""
 grep -Eq '^Background tasks still running after [0-9]+s; terminating' "$LOG" 2>/dev/null && BG_CEILING_HIT=1
 
-# land the agent's commits on the branch's tracking PR. Under --use-worktree
-# this ALWAYS runs; the legacy path keeps its --no-pr gate. Runs
-# unconditionally after claude regardless of CLAUDE_RC (see F-K above). A
-# push failure is NOT silent: it is captured into PUSH_FAILED so finish()
-# surfaces it in the run-end notify (a kept run whose commits never reached
-# the PR would otherwise reconcile as waste — "no silent fallback"). Push
-# output goes to the run log, not /dev/null, so the failure is diagnosable.
-# The push still never overrides CLAUDE_RC (exit below): publish success is
-# orthogonal to the agent's own exit code.
-do_push=0
-if [ -n "$USE_WT" ]; then
-  do_push=1
-elif [ "$NO_PR" = 0 ]; then
-  do_push=1
-fi
-if [ "$do_push" = 1 ]; then
+# land the agent's commits on the branch's tracking PR (--no-pr skips this).
+# Runs regardless of CLAUDE_RC (see F-K above). A push failure is NOT silent: it
+# is captured into PUSH_FAILED so finish() surfaces it in the run-end notify
+# ("no silent fallback"). Push output goes to the run log, not /dev/null, so the
+# failure is diagnosable. The push still never overrides CLAUDE_RC (exit below):
+# publish success is orthogonal to the agent's own exit code.
+if [ "$NO_PR" = 0 ]; then
   if ! git push origin "$BRANCH" >>"${LOG:-/dev/null}" 2>&1; then
     PUSH_FAILED="git push origin $BRANCH failed"
     echo "WARN: $PUSH_FAILED" >>"${LOG:-/dev/null}" 2>/dev/null || true
-  elif [ -n "$USE_WT" ]; then
-    # Nothing opens a PR here any more (move 7 retired pr-open-if-missing.sh);
-    # the log says so instead of the push passing silently.
-    echo "==> pushed $BRANCH; no PR opened (open one with: gh pr create --head $BRANCH)" >>"${LOG:-/dev/null}" 2>/dev/null || true
   fi
 fi
 
@@ -622,7 +495,7 @@ if [ -f "${CLAUDE_LOOP_STOP_MARKER:-}" ] || [ -f "${STOP_MARKER_FALLBACK:-}" ]; 
 elif [ -n "${BG_CEILING_HIT:-}" ]; then
   # The marker outranks the string when both fired: it is a structured,
   # per-run signal from our own guard; the string is a heuristic over the
-  # merged output stream. One reason per run — the ledger enum is closed.
+  # merged output stream. One reason per run.
   CUT_SHORT=background-tasks
 fi
 
@@ -684,7 +557,7 @@ echo "    merge:   git merge $BRANCH"
 echo "    discard: git worktree remove --force $WT && git branch -D $BRANCH"
 
 # Propagate claude's real exit code (F-K): the EXIT trap's finish() reads it as
-# $rc for the notify + `ended` ledger row, so a budget cap or crash is recorded
+# $rc for the notify, so a budget cap or crash is recorded
 # honestly rather than masked by the pushes' exit 0. A cut-short run exits
 # BUDGET_STOP_EXIT / CUT_SHORT_EXIT above instead — claude's own 0 there is
 # exactly the lie issues #562/#583 exist to stop.

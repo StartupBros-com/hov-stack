@@ -140,18 +140,6 @@ The visible trace a guard leaves when it changes an agent's call instead of refu
 
 The test a rewriting guard runs before it changes a call: not a fixed list of banned commands, but whether the guard can bound the call's effect statically to the session's worktree and scratch areas. It refuses whatever it cannot bound — git, `cd`, an outside path, the opaque-command set (`eval`, `xargs`, `parallel`, `awk`/`gawk`/`mawk`/`nawk`, `sed`), an inline or stdin-fed interpreter program (`python`/`node`/`perl`/`ruby` with `-c`/`-m`/`-e`/`--eval`, a bare `-`, or a heredoc), `find -exec`/`-execdir`, `gh pr checkout` and `gh repo clone|sync`, symlink creation (`ln -s`, `ln -f`, `cp -s`), a wrapper prefix carrying an option it doesn't recognize, an argument built from a variable or expression it can't resolve on a path-capable command, a literal argument that canonicalizes outside the allowed roots (a symlink counts), and a reaching command name appearing anywhere in a segment rather than only at its head. A call that reaches is never rewritten, because a script that carries it past the verifier is the `bash -c` hole wearing a filename.
 
-### Never-red test
-
-A changed, attributable regression **case** that passes both on its effective pre-fix source (with head tests overlaid) and at the reviewed head; it has not demonstrated that it catches the defect. It yields P1, or visible P3 with a reasoned path exemption. Unrun/unattributable cases and file-level fallbacks are P2, not RED proof, even when exempt. The requested manifest baseline may differ from the effective pre-fix revision after a valid later U2 trailer correction; both remain visible. Local RED is limited to an explicitly trusted later PR head of the operator-authorized current task, not arbitrary PR isolation. The baseline and first-round limits are in [evidence regime §8](harness/evidence-regime.md#8-review-round-evidence-and-freeze).
-
-### Round record
-
-A trusted, numbered PR marker comment containing the reviewed head, stable three-dot patch ID and changed-line size, actual/underlying verdict, live findings by severity/file, per-case RED evidence and effective baselines, streak, override and re-run status. The next round reads the full authoritative history; an already seen head or the previous non-rerun scored patch marks a re-run without changing the streak. A failed post has exact recovery paths for the pending record and captured ledger; file existence is unconfirmed until checked, and only U1 `confirm` reporting the exact single append, plus an exact pending-file match, proves a completed round (agents carry U1's compact view and confirm outcome, never re-typed history; the compact view leaves each RED test's command, reason and per-case statuses on the comment and keeps case names, which the never-red carry reads). Incomplete trusted marker history refuses instead of resetting to round one. See [evidence regime §8](harness/evidence-regime.md#8-review-round-evidence-and-freeze).
-
-### Freeze verdict
-
-`FROZEN` is the fourth PR review verdict when two consecutive scored rounds have positive, non-decreasing live P1+P2 counts **and** non-shrinking three-dot changed-line sizes. It names residual P1/P2 classes by file and preserves the underlying verdict. It stops further adversarial rounds, not required CE/security/CI review or the operator's prevalence decision; a PR-disclosed, operator-authorized boolean override admits only one invocation. An admission stop at an existing freeze creates no new round. See [evidence regime §8](harness/evidence-regime.md#8-review-round-evidence-and-freeze).
-
 ## Outcome taxonomy
 
 The closed set of ways a negative or inconclusive result may be recorded. The set is closed precisely because free text loses the last two, and losing them manufactures false certainty.
@@ -285,7 +273,7 @@ The window is judged by each record's own time. A worktree under a git worktree 
 
 ## Autonomous dispatch
 
-The vocabulary for the always-on work dispatcher. Settled by the 2026-08-21 Always-On Work Dispatcher brainstorm. The dispatcher itself retired on 2026-10-17 (dotfiles#1873); the terms stay because open `loop-run` PRs still need a disposition and the ledger readers remain.
+The vocabulary for the always-on work dispatcher. Settled by the 2026-08-21 Always-On Work Dispatcher brainstorm. The dispatcher itself retired on 2026-10-17 (dotfiles#1873); the terms stay because open `loop-run` PRs still need a disposition and older plans cite them. Nothing records or computes them now.
 
 ### Disposition
 
