@@ -225,8 +225,7 @@ const optionWords = (words) => {
 };
 // A short-option word that carries the letter: `-n`, `-rn`.
 const hasShortFlag = (word, letter) => /^-[A-Za-z]+$/.test(word) && word.includes(letter);
-// `git push` takes any prefix of --mirror: no other option of it starts with an m.
-const pushesMirror = (opts) => opts.some((w) => abbreviates(w, '--mirror', 3));
+const dryRun = (opts) => opts.some((w) => hasShortFlag(w, 'n') || abbreviates(w, '--dry-run', 4));
 // An expiry age that spares nothing. git reads `0` as this moment, so it acts
 // as `now` does.
 const expiresEverything = (age) => /^(?:now|all|0)$/.test(age.replace(/["']/g, ''));
@@ -331,8 +330,8 @@ const showOverwritesSource = (c, expand = (s) => s, cwd = '') => {
 // `recoverable: true` marks the documented mid-rebase recovery path
 // (the path forms of checkout, restore), which is allowed while a rebase is in
 // progress.
-// `permanent` marks what nothing brings back afterwards: ALLOW_DESTRUCTIVE_GIT=1 does not
-// clear it. The rest leaves something to go back to, such as the reflog or a pushed commit.
+// `permanent` marks the commands that erase what git would recover other losses from, or
+// everyone's branches on the remote. ALLOW_DESTRUCTIVE_GIT=1 does not clear those.
 const DESTRUCTIVE_GIT = [
   {
     label: 'git reset --hard',
@@ -406,16 +405,27 @@ const DESTRUCTIVE_GIT = [
     safe: 'on a branch with an open PR, `gh pr update-branch` or merge `origin/<default>` and push normally; otherwise `git push --force-with-lease` (fails if the remote moved), or drop the `+` prefix',
   },
   {
-    label: 'git push --mirror / --prune',
+    label: 'git push --mirror',
     danger: (c) => {
-      const words = subWords(c, 'push');
-      if (!words) return false;
-      const opts = optionWords(words);
-      if (opts.some((w) => hasShortFlag(w, 'n') || abbreviates(w, '--dry-run', 4))) return false;
-      return pushesMirror(opts) || opts.some((w) => abbreviates(w, '--prune', 5));
+      const opts = optionWords(subWords(c, 'push') || []);
+      // No other option of `git push` starts with an m.
+      return !dryRun(opts) && opts.some((w) => abbreviates(w, '--mirror', 3));
     },
-    why: "deletes every branch on the remote that this clone does not have, other agents' and other machines' included; --mirror also overwrites the rest, the main branch among them",
-    safe: '`git push <remote> <branch>` for the branch you mean; `git push --dry-run` with the same options lists what would go',
+    permanent: true,
+    why: "makes the remote a copy of this clone: every branch and tag without a local one is deleted there, other agents' and other machines' included, and the rest are overwritten",
+    safe: '`git push <remote> <branch>` for the branch you mean; to fill a new, empty repository, `git push --all <remote>` and then `git push --tags <remote>`; with --dry-run, a mirror only lists what it would do',
+  },
+  {
+    label: 'git push --prune',
+    danger: (c, expand) => {
+      const opts = optionWords(subWords(c, 'push') || []);
+      if (dryRun(opts) || !opts.some((w) => abbreviates(w, '--prune', 5))) return false;
+      // A branch named in full is only pushed; a pattern, or no refspec, takes in the others.
+      const refspecs = (pushArgTokens(c) || []).slice(1);
+      return !refspecs.length || refspecs.some((t) => expand(t).includes('*'));
+    },
+    why: "deletes the branches or tags on the remote that have no local one of the same name, other agents' and other machines' included",
+    safe: '`git push <remote> <branch>` for the branch you mean; the same command with --dry-run lists what would go',
   },
   {
     label: 'git clean -f',
@@ -889,10 +899,11 @@ function run(rawInput, ctx) {
     }
 
 
-    // A recovery command allowed mid-rebase (2, below). The answer waits until
-    // every later segment has been checked, so the second half of
-    // `git checkout -- a.txt && git reset --hard` is still refused.
-    let recovery = '';
+    // Why a segment was allowed: a recovery command mid-rebase (2, below), or
+    // ALLOW_MAIN_COMMIT=1 (3). The answer waits until every later segment has
+    // been checked, so the second half of `git checkout -- a.txt && git reset --hard`
+    // or of `ALLOW_MAIN_COMMIT=1 git push origin main && git prune` is still refused.
+    let allowed = '';
 
     for (const { command: gitCommand, cwd: segmentCwd, expand } of hits) {
       // 1. Block: git add . / git add -A / git add --all (-C-aware). The deny
@@ -947,8 +958,8 @@ function run(rawInput, ctx) {
         if (escapedDestructive && !rule.permanent) continue;
         if (rule.danger(gitCommand, expand, segmentCwd)) {
           if (rule.recoverable && rebaseInProgress(extractCwd(gitCommand, segmentCwd, expand))) {
-            recovery =
-              recovery ||
+            allowed =
+              allowed ||
               'Rebase in progress — allowing `' + rule.label +
                 '` as the documented recovery path.';
             break;
@@ -978,10 +989,7 @@ function run(rawInput, ctx) {
       if (gitMutation[1] === 'push') {
         // pushTokens[0] is the remote; everything after it is a refspec.
         const pushTokens = pushArgTokens(gitCommand) || [];
-        const specs = pushTokens.slice(1);
-        // A mirror writes every branch, so it writes the protected one without naming it.
-        if (pushesMirror(optionWords(subWords(gitCommand, 'push') || []))) specs.push('main');
-        for (const spec of specs) {
+        for (const spec of pushTokens.slice(1)) {
           const dest = spec
             .slice(spec.lastIndexOf(':') + 1)
             .replace(/^\+/, '')
@@ -990,9 +998,8 @@ function run(rawInput, ctx) {
           if (PROTECTED_BRANCHES.has(dest)) {
             const escapedRefspec = escapeLeads(command, 'ALLOW_MAIN_COMMIT');
             if (escapedRefspec) {
-              return allow(
-                'ALLOW_MAIN_COMMIT=1 set — proceeding with push to ' + dest + '.'
-              );
+              allowed = allowed || 'ALLOW_MAIN_COMMIT=1 set — proceeding with push to ' + dest + '.';
+              break;
             }
             return deny(
               'Blocked: git push targeting ' + dest + ' via refspec `' + spec + '`. ' +
@@ -1021,9 +1028,9 @@ function run(rawInput, ctx) {
         if (PROTECTED_BRANCHES.has(branch)) {
           const escaped = escapeLeads(command, 'ALLOW_MAIN_COMMIT');
           if (escaped) {
-            return allow(
-              'ALLOW_MAIN_COMMIT=1 set — proceeding with git ' + gitMutation[1] + ' on ' + branch + '.'
-            );
+            allowed =
+              allowed || 'ALLOW_MAIN_COMMIT=1 set — proceeding with git ' + gitMutation[1] + ' on ' + branch + '.';
+            continue;
           }
           return deny(
             'Blocked: git ' + gitMutation[1] + ' on ' + branch + '. Doctrine: never commit or push ' +
@@ -1036,7 +1043,7 @@ function run(rawInput, ctx) {
       }
     }
 
-    if (recovery) return allow(recovery);
+    if (allowed) return allow(allowed);
   } catch {
     // Invalid JSON -- pass through
   }

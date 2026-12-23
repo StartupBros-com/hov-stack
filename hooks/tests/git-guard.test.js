@@ -767,20 +767,33 @@ test('what nothing brings back stays refused with ALLOW_DESTRUCTIVE_GIT=1, and s
   }
 });
 
-test('a push that deletes the remote branches this clone lacks is refused; --mirror also counts as a push to main', async () => {
+test('a push that deletes the remote branches this clone lacks is refused; the override clears --prune, not --mirror', async () => {
   const repo = tmpRepoOnBranch();
   try {
-    const destructive = { ALLOW_DESTRUCTIVE_GIT: '1' };
-    for (const c of ['git push --mirror origin', 'git push --mir https://git.example/o/r.git', 'git push origin --prune "refs/heads/*"']) {
+    const env = { ALLOW_DESTRUCTIVE_GIT: '1' };
+    const prunes = ['git push origin --prune "refs/heads/*"', 'git push --prune origin', 'git push --all --prune origin'];
+    for (const c of ['git push --mirror origin', 'git push --mir https://git.example/o/r.git', ...prunes]) {
       assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
     }
-    assertQuietPassThrough(await runHook(HOOK, cmd('git push origin --prune "refs/heads/*"'), { cwd: repo, env: destructive }));
-    const mirror = cmd('git push --mirror origin');
-    assert.strictEqual(decisionOf(await runHook(HOOK, mirror, { cwd: repo, env: destructive })), 'block');
-    assertPreToolUseAllow(await runHook(HOOK, mirror, { cwd: repo, env: { ...destructive, ALLOW_MAIN_COMMIT: '1' } }));
-    for (const c of ['git push --prune --dry-run origin', 'git push --progress origin feature-x', 'git push origin mirror', 'git fetch --prune origin', 'git remote prune origin']) {
+    for (const c of prunes) assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo, env }));
+    const mirror = await runHook(HOOK, cmd('git push --mirror origin'), { cwd: repo, env: { ...env, ALLOW_MAIN_COMMIT: '1' } });
+    assert.strictEqual(decisionOf(mirror), 'block');
+    for (const c of ['git push --mirror --dry-run origin', 'git push -n --prune origin', 'git push --prune origin feature-x', 'git push --progress origin feature-x', 'git push origin mirror', 'git fetch --prune origin']) {
       assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
     }
+  } finally {
+    rmTmp(repo);
+  }
+});
+
+test('ALLOW_MAIN_COMMIT=1 on one git command does not end the check of the next', async () => {
+  const repo = tmpRepoOnBranch();
+  try {
+    const env = { ALLOW_MAIN_COMMIT: '1' };
+    for (const c of ['git push origin main && git prune', 'git push origin main && git reset --hard']) {
+      assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo, env })), 'block', c);
+    }
+    assertPreToolUseAllow(await runHook(HOOK, cmd('git push origin main && git status'), { cwd: repo, env }));
   } finally {
     rmTmp(repo);
   }
