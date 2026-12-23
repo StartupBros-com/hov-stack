@@ -4,8 +4,11 @@
  * through python -m discord_cli, a wrapper, a shell, or eval of a held string)
  * with a write verb (send, edit, delete), an api call whose method is not a
  * literal GET, or a verb or method that cannot be read statically. Never
- * denies; every other command passes through. --confirm-write
- * is not human approval, so the ask holds under bypassPermissions. Renamed
+ * denies; every other command passes through, and so do a write verb's --help
+ * and a send or edit in a channel the operator listed in the private overlay's
+ * `discord-no-ask-channels` (one ID per line; delete and api still ask there).
+ * --confirm-write is not human approval, so the ask holds under
+ * bypassPermissions. Renamed
  * copies, python -c, shells outside SHELLS, exec -a, brace-expanded verbs,
  * script files read from stdin, and raw API clients remain outside this
  * classifier. So do these shapes:
@@ -27,6 +30,8 @@
  */
 'use strict';
 
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const {
   segments, commandShape, shellPayload, lex, withoutSingleQuotedLiterals,
@@ -112,8 +117,44 @@ function apiWrites(args) {
   return true;
 }
 
-// True when the first positional (after the global flags) is a write verb, an
-// api write, or cannot be read statically. --help/--where/--version and bare
+// The operator's own review channels. Read per call, so a change reaches running
+// sessions; a missing or unreadable file lists none.
+function noAskChannels() {
+  const overlay = process.env.HOV_STACK_OVERLAY
+    || path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'hov-stack');
+  if (!path.isAbsolute(overlay)) return [];
+  try {
+    const lines = fs.readFileSync(path.join(overlay, 'discord-no-ask-channels'), 'utf8').split('\n');
+    return lines.map((line) => line.replace(/#.*/, '').trim()).filter((id) => /^\d+$/.test(id));
+  } catch {
+    return [];
+  }
+}
+
+// A write verb's own arguments ask, unless argparse stops at --help before it
+// acts, or a send or edit names a listed channel as plain text.
+function verbAsks(verb, args) {
+  for (const value of args) {
+    if (value === '--' || UNREADABLE.test(value)) break;
+    if (value === '-h' || abbreviates(value, '--help')) return false;
+  }
+  if (verb !== 'send' && verb !== 'edit') return true;
+  for (let index = 0; index < args.length; index += 1) {
+    const value = args[index];
+    const name = value.split('=')[0];
+    if (['--json', '--confirm-write'].some((option) => abbreviates(value, option))) continue;
+    if (['--timeout', '--content-file', '--message-id-file'].some((option) => abbreviates(name, option))) {
+      index = optionValue(args, index, name);
+      if (index === -1) return true;
+      continue;
+    }
+    return !noAskChannels().includes(value);
+  }
+  return true;
+}
+
+// True when the first positional (after the global flags) is a write verb that
+// verbAsks about, an api write, or cannot be read statically. --help/--where/--version and bare
 // calls have no effect.
 function writeVerb(args) {
   for (let index = 0; index < args.length; index += 1) {
@@ -128,7 +169,8 @@ function writeVerb(args) {
     if (value === '-h' || ['--where', '--help', '--version'].some((option) => abbreviates(value, option))) return false;
     if (value.startsWith('-') && !/[$`]/.test(value)) continue;
     if (value === 'api') return apiWrites(args.slice(index + 1));
-    return WRITES.has(value) || UNREADABLE.test(value);
+    if (WRITES.has(value)) return verbAsks(value, args.slice(index + 1));
+    return UNREADABLE.test(value);
   }
   return false;
 }
@@ -452,7 +494,7 @@ function evaluate(event, ctx) {
   }
   if (!writes) return null;
   return ask(
-    'This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call), or its verb or method cannot be read statically. ' +
+    'This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call), or its verb, method or channel cannot be read statically. ' +
     'Human approval is required for the exact Bash command even with --confirm-write and bypassPermissions.'
   );
 }
