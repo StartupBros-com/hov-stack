@@ -153,8 +153,8 @@ function verbAsks(verb, args) {
   return true;
 }
 
-// True when the first positional (after the global flags) is a write verb, an
-// api write, or cannot be read statically. --help/--where/--version and bare
+// True when the first positional (after the global flags) is a write verb that
+// verbAsks about, an api write, or cannot be read statically. --help/--where/--version and bare
 // calls have no effect.
 function writeVerb(args) {
   for (let index = 0; index < args.length; index += 1) {

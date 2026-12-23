@@ -1471,7 +1471,7 @@ const DISCORD_WRITE_RE = new RegExp(String.raw`\b(?:discord-cli|discord_cli\.py)
 // --where, --version, --help and a bare call stay quiet.
 const RESEND_COMMAND_RE = /\b(?:resend-cli|resend_cli(?:\.py)?)['"]?(?:\s+(?:--confirm-\S+|--json|-q|--quiet|--account(?:=\S*|\s+\S+)))*\s+["']?[^\s"'-]/;
 // Fallback when docker-run-guard.js cannot load.
-const DOCKER_RUN_RE = /\bdocker\b[^\n;|&]*\srun\b/;
+const DOCKER_RUN_RE = /\bdocker\b(?:\\\n|[^\n;|&])*\srun\b/;
 
 function run(rawInput, ctx) {
   try {
@@ -1596,6 +1596,7 @@ module.exports = {
   classifyCommand,
   lex,
   segments,
+  contextEnd,
   commandShape,
   safeInvocation,
   shellPayload,

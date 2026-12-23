@@ -5,17 +5,18 @@
  * - full control of the machine: --privileged, the host's process or user
  *   namespace, a capability that amounts to root, or a raw disk;
  * - Docker itself: its socket, or --use-api-socket;
- * - a system folder, a whole drive, or the whole home folder;
- * - a folder in the home folder that holds logins, shell startup files or
- *   agent settings.
+ * - a system folder, a whole drive, or a whole home folder;
+ * - a hidden file or folder of a home folder (logins, shell startup files,
+ *   agent settings), except the caches in HOME_CACHE.
  * It replaced a `Bash(docker run:*)` ask rule that stopped every container.
  * Three ask rules in settings.json (--privileged, docker.sock, a mount of /)
  * stay as the net for a session whose hooks cannot run at all.
  *
- * $NAME, $(pwd), ~ and a leading `cd` are followed when the same command (or
+ * $NAME, $(pwd), ~ and an earlier `cd` are followed when the same command (or
  * the hook's environment) sets them to plain text. When an option or a mount
- * still cannot be read, only a risky word elsewhere in the command asks, so
- * `-v "$SRC":/x` with SRC computed at run time passes. Also outside it:
+ * still cannot be read, only a risky option or mount spelled out somewhere in
+ * the command asks, so `-v "$SRC":/x` with SRC computed at run time passes.
+ * Also outside it: a wrapper command missing from RUNNERS,
  * docker create, docker compose, docker run over ssh, --volumes-from, symlinks
  * to a system folder, and a container given a project folder, which it can
  * change as freely as the agent can. A floor for ordinary calls, not a sandbox.
@@ -24,7 +25,7 @@
 
 const os = require('node:os');
 const path = require('node:path');
-const { segments, commandShape, shellPayload } = require('./whatsapp-guard');
+const { segments, commandShape, shellPayload, contextEnd } = require('./whatsapp-guard');
 const { ask } = require('../lib/pretooluse-decision');
 const { executedPieces, hasTokenSpan } = require('../lib/heredoc-scan');
 const { writeHookOutput } = require('../lib/hook-output');
@@ -44,16 +45,20 @@ const SYSTEM = /^\/(?:bin|boot|dev|etc|lib|lib32|lib64|opt|proc|root|run|sbin|sy
 const SCRATCH = /^\/(?:dev\/(?:shm|null)|var\/tmp|(?:private\/)?var\/folders)(?:\/|$)/;
 // Public files containers are routinely shown; safe only when read-only.
 const READABLE = /^\/(?:usr(?:\/|$)|etc\/(?:localtime|timezone|passwd|group|hosts|resolv\.conf|ssl\/certs|ca-certificates)(?:\/|$))/;
-const PRIVATE = /^\.(?:ssh|gnupg|aws|azure|kube|docker|config|claude|codex|gemini|netrc|git-credentials|gitconfig|npmrc|pypirc|bashrc|bash_profile|profile|zshrc|zshenv|local$|local\/bin)(?:\/|$)/;
-const JOB_SCRATCH = /^\.claude\/jobs\/[^/]+\/./;
+const HOME = /^\/(?:home|Users|mnt\/[a-z]\/Users)\/[^/]+(?:\/(.+))?$/;
+const HOME_CACHE = /^\.(?:(?:cache|npm|nvm|pyenv|rustup)(?:\/|$)|(?:cargo\/(?:registry|git)|gradle\/caches|m2\/repository|local\/share\/(?:pnpm|uv))(?:\/|$)|claude\/jobs\/[^/]+\/.)/;
+// Commands that start the command named in their arguments, or after -c.
+const RUNNERS = new Set(['chrt', 'flock', 'ionice', 'runuser', 'script', 'setsid', 'sg', 'su', 'systemd-run', 'taskset', 'watch', 'xargs']);
 // For text the reader could not resolve, and when it throws.
-const RISKY_TEXT = /--privileged|--use-api-socket|--pid[= ]+["']?host|--userns[= ]+["']?host|\b(?:docker|containerd|podman)\.sock\b|(?:-v|--volume|source|src)[= ]*["']?\/(?::|,|["'\s]|(?:etc|root|boot|proc|sys|var|usr|dev)\b)/;
+const RISKY_WORD = /--privileged(?!=(?:false|0|f)\b)|--use-api-socket|--pid[= ]+["']?host|--userns[= ]+["']?host|\b(?:docker|containerd|podman|crio)\.sock\b/;
+const WRITTEN_MOUNT = /(?:-v|--volume|\bsource|\bsrc)[= ]*["']?(?:(~|\$HOME|\$\{HOME\})(\/[^\s"':,]*)?|(\/[^\s"':,]*))/g;
 
 // Marks an expansion before lexing: the shared lexer ends a command at an
 // unquoted ${...} or $(...).
 const OPEN = '\u0001';
 const CLOSE = '\u0002';
 const MARK = /\u0001([^\u0002]*)\u0002/g;
+const BODY = /\u0001\?(\d+)\u0002/g;
 
 /** What mounting `source` hands over, or null when it is an ordinary folder. */
 function mountRisk(source, readOnly, home) {
@@ -62,11 +67,14 @@ function mountRisk(source, readOnly, home) {
   if (SOCKET.test(at)) return `control of Docker itself (${at})`;
   if (SCRATCH.test(at) || (readOnly && READABLE.test(at))) return null;
   if (SYSTEM.test(at)) return `a system folder (${at})`;
+  if (/^\/mnt\/[a-z]\/(?:Windows|Program Files[^/]*|ProgramData)(?:\/|$)/i.test(at)) return `a system folder (${at})`;
   if (/^\/mnt(?:\/[^/]+)?$/.test(at)) return `a whole drive (${at})`;
-  if (at === home || /^\/(?:home|Users)(?:\/[^/]+)?$/.test(at)) return `a whole home folder (${at})`;
-  if (!at.startsWith(`${home}/`)) return null;
-  const inHome = at.slice(home.length + 1);
-  return PRIVATE.test(inHome) && !JOB_SCRATCH.test(inHome) ? `a folder of logins or settings (${at})` : null;
+  if (at === home || /^\/(?:home|Users|mnt\/[a-z]\/Users)$/.test(at)) return `a whole home folder (${at})`;
+  const other = HOME.exec(at);
+  if (!other && !at.startsWith(`${home}/`)) return null;
+  const inHome = at.startsWith(`${home}/`) ? at.slice(home.length + 1) : other[1];
+  if (!inHome) return `a whole home folder (${at})`;
+  return /^(?:\.|AppData(?:\/|$))/.test(inHome) && !HOME_CACHE.test(inHome) ? `a folder of logins or settings (${at})` : null;
 }
 
 /** The risk of one option, null when it has none, or undefined when it cannot be read. */
@@ -148,18 +156,45 @@ function dockerRisk(args, state) {
   return risk;
 }
 
+/**
+ * Replaces what the shared lexer cannot carry with a marked word: $NAME and
+ * ${NAME} by name, a $(...), `...` or ( ... ) group by its place in `bodies`,
+ * so each is judged where it stands. Text inside '...' is left alone.
+ */
 function markExpansions(script, bodies) {
-  let text = script
-    .replace(/\$\(\s*pwd(?:\s+-[PL])?\s*\)|`pwd`/g, `${OPEN}PWD${CLOSE}`)
-    .replace(/\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g, (_, braced, bare) => OPEN + (braced || bare) + CLOSE);
-  for (let before = ''; before !== text;) {
-    before = text;
-    text = text.replace(/\$\(([^()]*)\)|`([^`]*)`|\$\{[^{}]*\}/g, (_, body, ticked) => {
-      if (body || ticked) bodies.push(body || ticked);
-      return `${OPEN}?${CLOSE}`;
-    });
+  const keep = (body) => `${OPEN}?${bodies.push(body) - 1}${CLOSE}`;
+  let out = '';
+  let quoted = false;
+  for (let index = 0; index < script.length; index += 1) {
+    const char = script[index];
+    const pair = char + (script[index + 1] ?? '');
+    const opener = pair === '$(' || pair === '${' || (pair === "$'" && !quoted) ? pair : char;
+    if (char === '\\') {
+      out += pair;
+      index += 1;
+    } else if (opener === "$'" || (opener === "'" && !quoted)) {
+      const end = contextEnd(script, index, opener);
+      out += script.slice(index, end + 1);
+      index = end;
+    } else if (opener === '$(' || opener === '${' || opener === '`') {
+      const end = contextEnd(script, index, opener);
+      const body = script.slice(index + opener.length, end);
+      if (opener === '${') out += OPEN + (/^[A-Za-z_]\w*(?::?[-=?][^]*)?$/.test(body) ? body : '?') + CLOSE;
+      else out += /^\s*pwd(?:\s+-[PL])?\s*$/.test(body) ? `${OPEN}PWD${CLOSE}` : keep(body);
+      index = end;
+    } else if (char === '(' && !quoted && script[index - 1] !== '=' && script[index + 1] !== ')') {
+      const end = contextEnd(script, index - 1, '$(');
+      const word = keep(script.slice(index + 1, end));
+      out += /[<>]/.test(script[index - 1] ?? '') ? word : ` ${word} `;
+      index = end;
+    } else {
+      const name = char === '$' ? /^[A-Za-z_]\w*/.exec(script.slice(index + 1, index + 129)) : null;
+      if (char === '"') quoted = !quoted;
+      out += name ? OPEN + name[0] + CLOSE : char;
+      if (name) index += name[0].length;
+    }
   }
-  return text;
+  return out;
 }
 
 /** The first risk any `docker run` in the script carries; undefined when one cannot be read. */
@@ -172,13 +207,23 @@ function classify(script, state, depth = 0) {
     if (name === 'HOME') return state.home;
     return vars.has(name) ? vars.get(name) : process.env[name];
   };
-  const resolve = (value) => value.replace(MARK, (mark, name) => known(name) ?? mark);
+  const resolve = (value) => value.replace(MARK, (mark, inner) => {
+    const [, name, fallback] = /^(\w*)(?::?[-=]([^]*))?/.exec(inner);
+    return (name && known(name)) || (fallback ? resolve(markExpansions(fallback, [])) : mark);
+  });
   let unread = false;
   const judge = (found) => {
     if (found === undefined) unread = true;
     return found || null;
   };
+  const inside = (text) => judge(classify(text, { ...state, vars: new Map(vars) }, depth + 1));
   for (const words of segments(markExpansions(script, bodies))) {
+    for (const word of words) {
+      for (const [, body] of word.value.matchAll(BODY)) {
+        const found = inside(bodies[body]);
+        if (found) return found;
+      }
+    }
     // An unquoted $OPTS splits into words; a quoted one stays a single word.
     const tokens = words.flatMap((word) => {
       const value = resolve(word.value);
@@ -196,22 +241,33 @@ function classify(script, state, depth = 0) {
       continue;
     }
     if (tokens[0].value === 'for' && tokens[1]) vars.set(tokens[1].value, `${OPEN}?${CLOSE}`);
+    if (executable === 'popd' || (executable === 'cd' && shape.args.includes('-'))) {
+      [state.cwd, state.before] = [state.before ?? null, null];
+      continue;
+    }
     if (executable === 'cd' || executable === 'pushd') {
       const to = (shape.args.find((arg) => !arg.startsWith('-')) ?? state.home).replace(/^~(?=\/|$)/, state.home);
+      state.before = state.cwd;
       state.cwd = to.includes(OPEN) || (state.cwd === null && !to.startsWith('/')) ? null : path.posix.resolve(state.cwd ?? '/', to);
       continue;
     }
-    const nested = shellPayload(shape) ?? (executable === 'eval' ? shape.args.join(' ') : null);
-    const found = executable === 'docker' ? judge(dockerRisk(shape.args, state))
-      : nested ? judge(classify(nested, { ...state, vars: new Map(vars) }, depth + 1)) : null;
-    if (found) return found;
-  }
-  for (const body of bodies) {
-    if (!body.includes('docker')) continue;
-    const found = judge(classify(body, { ...state, vars: new Map(vars) }, depth + 1));
+    let args = executable === 'docker' ? shape.args : null;
+    let nested = shellPayload(shape) ?? (executable === 'eval' ? shape.args.join(' ') : null);
+    if (RUNNERS.has(executable)) {
+      const at = shape.args.findIndex((arg, i) => path.posix.basename(arg) === 'docker' && !/^(?:-c|docker)$/.test(shape.args[i + 1] ?? ''));
+      if (at !== -1) args = shape.args.slice(at + 1);
+      if (shape.args.includes('-c')) nested = shape.args[shape.args.indexOf('-c') + 1] ?? null;
+    }
+    const found = (args && judge(dockerRisk(args, state))) || (nested && inside(nested));
     if (found) return found;
   }
   return unread ? undefined : null;
+}
+
+/** Whether the text spells out a risky option or mount anywhere. */
+function mentionsRisk(command, home) {
+  return RISKY_WORD.test(command) || [...command.matchAll(WRITTEN_MOUNT)]
+    .some(([, tilde, inHome = '', absolute]) => mountRisk(tilde ? home + inHome : absolute, true, home));
 }
 
 function evaluate(event, ctx) {
@@ -232,7 +288,7 @@ function evaluate(event, ctx) {
   } catch {
     // Unreadable text: judged by its words below.
   }
-  if (!risk && !RISKY_TEXT.test(command)) return null;
+  if (!risk && !mentionsRisk(command, os.homedir())) return null;
   return ask(
     `This docker run would give the container ${risk || 'more of the machine than an ordinary one, as far as the command can be read'}. ` +
     'Human approval is required for the exact Bash command even under bypassPermissions. ' +
@@ -250,4 +306,4 @@ if (require.main === module) {
   process.stdin.on('data', (chunk) => { if (data.length < 1024 * 1024) data += chunk; });
   process.stdin.on('end', () => { writeHookOutput(run(data), data); process.exit(0); });
 }
-module.exports = { evaluate, run, mountRisk, RUN_FLAGS, GLOBAL_FLAGS, SHORT_FLAGS };
+module.exports = { evaluate, run, RUN_FLAGS, GLOBAL_FLAGS, SHORT_FLAGS };

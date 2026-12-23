@@ -28,6 +28,11 @@ const ASKS = {
     'X=1 docker run --privileged alpine', 'ls && docker run --privileged alpine', 'bash -c "docker run --privileged alpine"',
     'id=$(docker run -d --privileged alpine)', 'docker run --name "$N" --privileged alpine', 'OPTS="--rm --privileged"; docker run $OPTS alpine',
     "eval 'docker run --privileged alpine'", "bash <<'EOF'\ndocker run --privileged alpine\nEOF", 'docker run \\\n  --rm \\\n  --privileged alpine',
+    'docker run -e "X=$(date -d "(1 day)")" --privileged alpine', '(cd /tmp && docker run --privileged alpine) | tee log',
+    'D=docker; (true; $D run --privileged alpine)', 'x=`docker run --privileged alpine`', 'diff <(docker run --privileged alpine) f',
+    'flock /tmp/l docker run --privileged alpine', 'setsid docker run --privileged alpine', 'ionice -c3 docker run --privileged alpine',
+    'ionice -c 3 docker run --privileged alpine', 'systemd-run --user --scope docker run --privileged alpine',
+    'xargs -n1 docker run --privileged alpine', 'sg docker -c "docker run --privileged alpine"', 'taskset -c 0 docker run --privileged alpine',
   ],
   'own processes or users': ['docker run --pid=host alpine', 'docker run --pid host alpine', 'docker run --userns=host alpine'],
   'a raw disk or memory': ['docker run --device /dev/sda alpine', 'docker run --device=/dev/nvme0n1:/dev/x:r alpine', 'docker run --device /dev alpine'],
@@ -35,7 +40,8 @@ const ASKS = {
     'docker run -v /:/host alpine', 'docker run -v/:/host alpine', 'docker run -itv /:/host:ro alpine', 'docker run --volume=/:/host alpine',
     'docker run --mount type=bind,source=/,target=/host alpine', 'docker run --mount "type=bind,src=/,dst=/h,readonly" alpine',
     'R=/; docker run -v $R:/host alpine', 'R=/; docker run -v ${R}:/host alpine', 'cd / && docker run -v "$(pwd)":/host alpine',
-    'cd /; docker run -v .:/host alpine', 'docker run -v /tmp/../:/host alpine', 'docker run -v //:/host alpine',
+    'cd /; docker run -v .:/host alpine', 'cd /; (docker run -v .:/host alpine)', 'export R=/; docker run -v $R:/host alpine',
+    'docker run -v ${NOT_SET_ANYWHERE:-/}:/host alpine', 'docker run -e PORT=$((PORT+1)) -v /:/h alpine', 'docker run -v /tmp/../:/host alpine', 'docker run -v //:/host alpine',
   ],
   'control of Docker itself': [
     'docker run -v /var/run/docker.sock:/var/run/docker.sock alpine', 'docker run -v /run/docker.sock:/s:ro alpine',
@@ -45,19 +51,28 @@ const ASKS = {
   'a system folder': [
     'docker run -v /etc:/etc alpine', 'docker run -v /etc/passwd:/etc/passwd alpine', 'docker run -v /var/lib/docker:/d alpine',
     'docker run -v /root/.ssh:/s:ro alpine', 'docker run -v /usr/local/bin:/b alpine', 'docker run -v /proc:/p:ro alpine',
+    'docker run --rm -p $((8000+1)):80 -v /etc:/etc nginx', 'pushd /etc; docker run -v .:/w alpine', 'docker run -v /mnt/c/Windows:/w alpine',
+    'docker run -v "/mnt/c/Program Files/x":/w alpine', 'docker run --mount type=bind,src=/etc/hosts,dst=/etc/hosts alpine',
+    'docker run --mount type=bind,src=/etc/hosts,dst=/etc/hosts,readonly=false alpine',
+    ...['bin', 'boot', 'dev', 'lib', 'lib64', 'opt', 'root', 'run', 'sbin', 'sys', 'usr', 'var', 'System', 'Library', 'private/etc'].map((d) => `docker run -v /${d}:/x alpine`),
   ],
   'a whole drive': ['docker run -v /mnt/c:/c alpine', 'docker run -v /mnt:/m:ro alpine'],
   'a whole home folder': [
     'docker run -v ~:/h alpine', 'docker run -v "$HOME":/h alpine', 'docker run -v ${HOME}/:/h alpine', 'docker run -v /home/someone:/h alpine',
+    'docker run -v /home:/h alpine', 'docker run -v /mnt/c/Users:/h alpine', 'docker run -v /mnt/c/Users/bob:/h alpine', 'docker run -v "${NOT_SET_ANYWHERE:-$HOME}":/h alpine',
     'cd && docker run -v "$PWD":/h alpine', 'cd ~ && docker run -v $(pwd):/h alpine', 'cd ~/a && docker run -v ..:/h alpine',
   ],
   'a folder of logins or settings': [
     'docker run -v ~/.ssh:/s:ro alpine', 'docker run -v $HOME/.aws/credentials:/c:ro alpine', 'docker run -v ~/.claude:/c alpine',
     'docker run -v ~/.claude/settings.json:/c alpine', 'docker run -v ~/.config/tool:/c alpine', 'docker run -v ~/.bashrc:/c alpine',
     'docker run -v ~/.local/bin:/c alpine', 'docker run -v ~/.claude/jobs:/c alpine',
+    'docker run -v ~/.claude/jobs/abc:/c alpine', 'docker run -v ~/.cargo:/c alpine', 'docker run -v ~/.local/share:/c alpine',
+    'docker run -v /home/someone/.ssh:/s alpine', 'docker run -v /mnt/c/Users/bob/AppData/Roaming:/s alpine',
+    ...['.gnupg', '.kube', '.secrets', '.claude.json', '.zprofile', '.a-tool-made-tomorrow'].map((d) => `docker run -v ~/${d}:/x:ro alpine`),
   ],
   'as far as the command can be read': [
     'ARGS=(--rm --privileged); docker run "${ARGS[@]}" alpine', 'docker run -v "$(dirname /etc/x)":/e -e S=/var/run/docker.sock alpine',
+    'V=(-v ~/.ssh:/s); docker run "${V[@]}" alpine', 'V=(--mount type=bind,src=$HOME,dst=/h); docker run "${V[@]}" alpine',
   ],
 };
 const PASSES = [
@@ -71,12 +86,21 @@ const PASSES = [
   'docker run --device /dev/kvm --group-add 992 emu', 'docker run --gpus all --ipc=host --shm-size 8g cuda', 'docker run --network host alpine',
   'docker run --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges alpine', 'docker run --privileged=false alpine',
   'docker run --tmpfs /run --tmpfs /var/run alpine', 'docker run -v /dev/shm:/dev/shm alpine', 'docker run --name privileged alpine',
+  // An unread mount beside harmless ones, and folders a group or popd left again.
+  'docker run -v "$(mktemp -d)":/w -v /etc/localtime:/etc/localtime:ro -v /dev/shm:/dev/shm -v /var/tmp/c:/c -v /usr/share/fonts:/f:ro alpine',
+  '(cd ~ && ls); docker run --rm -v "$PWD":/w alpine', 'pushd /etc; cat hosts; popd; docker run --rm -v .:/w alpine',
+  'cd /etc; cd -; docker run -v "$PWD":/w alpine', 'cd -; docker run -v .:/w alpine', 'docker run --rm -p $((8000+1)):80 -v /tmp/x:/x nginx',
+  'docker run --mount type=bind,src=/etc/hosts,dst=/etc/hosts,readonly alpine', 'docker run -v ~/.cargo/registry:/r alpine',
+  'docker run -v "${OUT:-/tmp/out}":/o alpine', 'flock /tmp/docker.lock docker run --rm alpine', 'xargs -n1 docker run --rm alpine < names',
+  'docker run -v /mnt/data/set:/d alpine', 'docker run -v /home/someone/project:/p alpine',
   // After the image, words belong to the program inside.
   'docker run alpine sh -c "ls -v /:/x --privileged"', 'docker run alpine --privileged', 'docker run -- alpine -v /:/x',
   'docker run -v "$SRC":/x alpine', 'docker run --name "$(date +%s)" alpine', 'docker run "$IMG" --version', 'for f in a b; do docker run -v /tmp/$f:/x alpine; done',
   // Not a docker run.
   'docker ps', 'docker compose up -d', 'docker build -t run .', 'docker exec c run --privileged', 'docker logs run', 'docker rm -v x',
   "echo 'docker run --privileged alpine'", 'rg "docker run -v /:/host" docs/', 'git commit -m "docker run --privileged now asks"',
+  "git commit -m 'guard: `docker run --privileged` now asks'", "gh pr create --title x --body 'now `docker run -v /:/h` asks, $(docker run --privileged a) too'",
+  "# don't docker run --privileged here\ndocker ps", "gh pr create --body \"$(cat <<'EOF'\nit's (docker run --privileged)\nEOF\n)\"",
   "cat > n.md <<'EOF'\ndocker run --privileged alpine\nEOF", 'grep -c privileged f; docker images | grep run',
 ];
 
@@ -90,6 +114,36 @@ test('ordinary containers, words after the image, and mentions pass', () => {
   for (const command of PASSES) assert.strictEqual(reason(command), null, command);
   assert.match(reason('docker run -v .:/w alpine', HOME), /a whole home folder/);
   assert.match(reason('docker run -v "$(pwd)":/w alpine', '/etc/nginx'), /a system folder/);
+});
+
+test('every root-like capability, socket and disk is on its list', () => {
+  for (const cap of ['ALL', 'SYS_ADMIN', 'SYS_MODULE', 'SYS_PTRACE', 'SYS_RAWIO', 'SYS_BOOT', 'DAC_READ_SEARCH', 'BPF']) {
+    assert.match(reason(`docker run --cap-add ${cap} alpine`) ?? '', /full control of the machine/, cap);
+  }
+  for (const socket of ['/run/containerd/containerd.sock', '/run/user/1000/podman/podman.sock', '/run/crio/crio.sock', '/tmp/x/docker.raw.sock']) {
+    assert.match(reason(`docker run -v ${socket}:/s alpine`) ?? '', /control of Docker itself/, socket);
+  }
+  for (const disk of ['sda1', 'hda', 'vda', 'xvda', 'nvme0n1', 'dm-0', 'md0', 'loop0', 'mapper/x', 'disk/by-id/x', 'block', 'mem', 'kmem', 'port']) {
+    assert.match(reason(`docker run --device /dev/${disk} alpine`) ?? '', /a raw disk or memory/, disk);
+  }
+});
+
+test('text the guard cannot read asks only when it spells out a risk, and hostile nesting stays quick', () => {
+  const broken = { getExecutedPieces() { throw new Error('fixture'); } };
+  assert.match(evaluate(bash('docker run --privileged alpine'), broken) ?? '', /"ask"/);
+  assert.match(evaluate(bash('docker run -v ~/.ssh:/s alpine'), broken) ?? '', /"ask"/);
+  assert.strictEqual(evaluate(bash('docker run --rm --privileged=false -v /tmp/x:/x alpine'), broken), null);
+  const deep = (inner) => '$('.repeat(9) + inner + ')'.repeat(9);
+  assert.match(reason(`echo ${deep('docker run --privileged alpine')}`) ?? '', /as far as the command can be read/);
+  assert.strictEqual(reason(`echo ${deep('docker run alpine')}`), null);
+  process.env.DOCKER_GUARD_TEST_DIR = '/etc';
+  try { assert.match(reason('docker run -v $DOCKER_GUARD_TEST_DIR:/e alpine') ?? '', /a system folder/); } finally { delete process.env.DOCKER_GUARD_TEST_DIR; }
+  for (const unit of ['$(', '${A:-', '(', '"$(', '`', '$((']) {
+    const started = process.hrtime.bigint();
+    reason(`docker run ${unit.repeat(8000)} alpine`);
+    const ms = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.ok(ms < 2500, `${unit} took ${Math.round(ms)} ms`);
+  }
 });
 
 test('the registered hook asks for the risky form, stays quiet for the ordinary one, and settings no longer ask for every run', async () => {
@@ -114,6 +168,7 @@ test('any docker run asks while this guard cannot load', () => {
     return spawnSync(process.execPath, ['-e', source], { encoding: 'utf8' }).stdout;
   };
   assert.match(run('docker run --rm alpine true'), /"permissionDecision":"ask"/);
+  assert.match(run('docker \\\n  run --cap-add SYS_ADMIN alpine'), /"permissionDecision":"ask"/);
   assert.doesNotMatch(run('docker ps'), /permissionDecision/);
 });
 
