@@ -191,22 +191,32 @@ settle() {
 # link NAME: put the command check in front of a cloud tool. Only where the tool is
 # installed: a link on its own would tell a script that the machine has it.
 link() {
-  local entry entries installed="$DEST/$1"
-  [ ! "$installed" -ef "$DECIDE" ] || return 0
+  local entry entries tool="" installed="$DEST/$1"
   IFS=: read -ra entries <<<"$PATH:$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin"
   for entry in "${entries[@]}"; do
     [[ -f $entry/$1 && -x $entry/$1 && ! $entry -ef $DEST ]] || continue
+    tool="$entry/$1"
+    break
+  done
+  if [ -e "$installed" ] && [ ! -L "$installed" ]; then
+    echo "hov-guard $1: left alone, $installed is not a link this script made" >&2
+    return 0
+  elif [ -n "$tool" ]; then
+    [ ! "$installed" -ef "$DECIDE" ] || return 0
     if [ "$MODE" = check ]; then
       echo "hov-guard $1: MISSING ($installed)"
       return 1
     fi
-    if [ -d "$installed" ] || ! ln -sfn "$DECIDE" "$installed"; then
-      echo "install-hov-guard-rm: could not link $installed" >&2
+    ln -sfn "$DECIDE" "$installed" || return 1
+    echo "hov-guard $1: installed ($installed)"
+  elif [ "$installed" -ef "$DECIDE" ]; then
+    if [ "$MODE" = check ]; then
+      echo "hov-guard $1: STALE ($installed), the tool is gone"
       return 1
     fi
-    echo "hov-guard $1: installed ($installed)"
-    return 0
-  done
+    rm -f "$installed" || return 1
+    echo "hov-guard $1: removed ($installed), the tool is gone"
+  fi
 }
 
 # The rm stand-in is settled before anything else is built: it is live on its own, and

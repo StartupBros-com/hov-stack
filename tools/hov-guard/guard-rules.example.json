@@ -7,8 +7,8 @@
     {
       "name": "print-token",
       "programs": ["gh"],
-      "words": ["auth", "token"],
-      "match": ["^gh {flags}auth {flags}token(?: |$)"],
+      "words": ["auth"],
+      "match": ["^gh {flags}auth {flags}(?:token(?: |$)|status(?: .*)? (?:-t|--show-token)(?: |$))"],
       "reason": "This prints a live credential into the transcript. gh signs in by itself: use the gh command you need."
     },
     {
@@ -24,7 +24,7 @@
       "name": "public-setting",
       "programs": ["acme"],
       "words": ["settings", "public"],
-      "match": ["^acme settings put(?: |$)"],
+      "match": ["^acme {flags}settings {flags}put(?: |$)"],
       "text": "\"public\"\\s*:\\s*true",
       "reason": "This makes the project public."
     },

@@ -97,13 +97,60 @@ func readRules(path, agent string) ([]houseRule, error) {
 	return held, nil
 }
 
-// launchers run the program named further along in their own words.
+// launchers run the program named further along in their own words. Those marked true take
+// words of their own before it, so any of their words may be the program.
 var launchers = map[string]bool{
-	"npx": true, "pnpx": true, "bunx": true, "pnpm": true, "npm": true, "yarn": true, "bun": true,
-	"uv": true, "uvx": true, "pipx": true, "mise": true, "direnv": true,
-	"flock": true, "watch": true, "parallel": true, "script": true, "chronic": true, "unbuffer": true,
-	"strace": true, "ltrace": true, "systemd-run": true, "unshare": true, "runuser": true, "setpriv": true,
-	"taskset": true, "find": true, "source": true, ".": true,
+	"npx": false, "pnpx": false, "bunx": false, "pnpm": false, "npm": false, "yarn": false, "bun": false,
+	"uv": false, "uvx": false, "pipx": false, "poetry": false, "pipenv": false,
+	"doppler": false, "op": false, "dotenv": false, "dotenvx": false, "source": false, ".": false,
+	"mise": true, "direnv": true, "flock": true, "watch": true, "parallel": true, "script": true,
+	"chronic": true, "unbuffer": true, "strace": true, "ltrace": true, "systemd-run": true,
+	"unshare": true, "runuser": true, "setpriv": true, "taskset": true,
+}
+
+// beforeProgram are the words of a launcher that the program, or another option, follows.
+var beforeProgram = map[string]bool{
+	"exec": true, "run": true, "dlx": true, "x": true, "tool": true, "-y": true, "--yes": true,
+	"-q": true, "--quiet": true, "-s": true, "--silent": true, "-r": true, "--recursive": true,
+}
+
+// launched finds the words of a launcher that may be the program it runs: the first plain
+// word, or one that may be an option's value instead. `npm view acme` runs no acme.
+func launched(words []string) (at []int) {
+	for i, w := range words {
+		switch {
+		case i > 0 && words[i-1] == "--":
+			return append(at, i)
+		case beforeProgram[w] || strings.HasPrefix(w, "-"):
+		case i > 0 && strings.HasPrefix(words[i-1], "-") && !beforeProgram[words[i-1]] || w == "workspace" || i > 0 && words[i-1] == "workspace":
+			at = append(at, i)
+		default:
+			return append(at, i)
+		}
+	}
+	return at
+}
+
+// scriptFile finds the script file among a shell's words, or -1: it was given its script
+// as text (-c), reads it from its input (-s), or only checks it (-n).
+func scriptFile(words []string) int {
+	for i := 0; i < len(words); i++ {
+		switch w := words[i]; {
+		case w == "--rcfile" || w == "--init-file":
+			i++
+		case strings.HasPrefix(w, "--"):
+		case len(w) > 1 && (w[0] == '-' || w[0] == '+'):
+			if strings.ContainsAny(w, "cns") {
+				return -1
+			}
+			if strings.ContainsAny(w, "oO") {
+				i++ // `-euo pipefail`
+			}
+		default:
+			return i
+		}
+	}
+	return -1
 }
 
 // texters are the launchers that take a whole command as one word.
@@ -124,13 +171,24 @@ func (d *decider) house(run running, sh *shell) {
 		}
 	}
 	d.ruled(run.name, words)
+	anywhere, launcher := launchers[run.name]
 	switch {
 	case shells[run.name]:
 		// `bash deploy.sh` runs deploy.sh.
-		if i := slices.IndexFunc(words, func(w string) bool { return !strings.HasPrefix(w, "-") }); i >= 0 {
+		if i := scriptFile(words); i >= 0 {
 			d.ruled(words[i], words[i+1:])
 		}
-	case launchers[run.name]:
+	case run.name == "find":
+		for i, w := range words[:max(0, len(words)-1)] {
+			if w == "-exec" || w == "-execdir" || w == "-ok" || w == "-okdir" {
+				d.ruled(words[i+1], words[i+2:])
+			}
+		}
+	case launcher && !anywhere:
+		for _, i := range launched(words) {
+			d.ruled(words[i], words[i+1:])
+		}
+	case launcher:
 		for i, w := range words {
 			d.ruled(w, words[i+1:])
 			if texters[run.name] && strings.ContainsAny(w, " \t\n") {
@@ -143,9 +201,15 @@ func (d *decider) house(run running, sh *shell) {
 	}
 }
 
+// version is what a program's name can end in: `acme@latest`, `python3.12`.
+var version = regexp.MustCompile(`^([^@]+)@.*$|^(python3)\.\d+$`)
+
 // ruled refuses a program and its words when a rule matches them.
 func (d *decider) ruled(program string, args []string) {
-	name := filepath.Base(program)
+	if strings.ContainsAny(program, " \t\n") {
+		return // a script, which is read as one
+	}
+	name := version.ReplaceAllString(filepath.Base(program), "$1$2")
 	line := ""
 	for _, r := range d.rules {
 		if !slices.Contains(r.Programs, name) {
@@ -163,7 +227,7 @@ func (d *decider) ruled(program string, args []string) {
 		}
 		if slices.ContainsFunc(r.match, func(re *regexp.Regexp) bool { return !re.MatchString(line) }) ||
 			r.unless != nil && r.unless.MatchString(line) ||
-			r.text != nil && !r.text.MatchString(d.typed) {
+			r.text != nil && !r.text.MatchString(d.typed) && !r.text.MatchString(strings.ReplaceAll(d.typed, `\"`, `"`)) {
 			continue
 		}
 		d.refuse(answer{Rule: ruleHouse, Target: r.Name, Fixed: true},

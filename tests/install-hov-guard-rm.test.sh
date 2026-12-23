@@ -118,10 +118,29 @@ has 'the new tool is reported missing' "$out" "hov-guard hcloud: MISSING ($CLOUD
 [ ! -e "$CLOUD/hcloud" ] && ok || bad 'a check made a link'
 rc=0; out=$(with_tools) || rc=$?
 chk 'the next install links it' "$TMP/cloud/decide" "$(readlink "$CLOUD/hcloud")"
-mkdir -p "$TMP/cloud-folder/bin/terraform"
-rc=0; out=$(HOME="$TMP/nobody" PATH="$TMP/tools:/usr/bin:/bin" run --dir "$TMP/cloud-folder/bin") || rc=$?
-chk 'a folder in the place of a link exits 1' 1 "$rc"
-has 'and is named' "$out" "could not link $TMP/cloud-folder/bin/terraform"
+# The tool is gone: its link goes too, and never counts as the tool itself.
+rm "$TMP/later/hcloud"
+rc=0; out=$(PATH="$CLOUD:$PATH" HOME="$TMP/nobody" run --dir "$CLOUD" --check) || rc=$?
+has 'a link without its tool is stale' "$out" "hov-guard hcloud: STALE ($CLOUD/hcloud)"
+rc=0; out=$(with_tools) || rc=$?
+chk 'an install that drops a link exits 0' 0 "$rc"
+[ ! -L "$CLOUD/hcloud" ] && ok || bad 'the link outlived its tool'
+# A tool outside PATH counts, one that cannot run does not, and an old link is pointed anew.
+mkdir -p "$TMP/nobody/.local/bin"
+cp "$TMP/tools/terraform" "$TMP/nobody/.local/bin/hcloud"
+printf '#!/bin/sh\n' >"$TMP/later/tofu"
+ln -sfn "$TMP/old/decide" "$CLOUD/terraform"
+rc=0; out=$(with_tools) || rc=$?
+chk 'the old link leads to the command check again' "$TMP/cloud/decide" "$(readlink "$CLOUD/terraform")"
+chk 'a tool outside PATH is linked, one that cannot run is not' $'git\nhcloud\nrm\nterraform' "$(ls -A "$CLOUD")"
+rm -r "$TMP/nobody" "$TMP/later/tofu"
+# What this script did not make stays.
+mkdir -p "$TMP/cloud-own/bin"
+echo mine >"$TMP/cloud-own/bin/terraform"
+rc=0; out=$(HOME="$TMP/nobody" PATH="$TMP/tools:/usr/bin:/bin" run --dir "$TMP/cloud-own/bin") || rc=$?
+chk 'a file in the place of a link exits 0' 0 "$rc"
+has 'and is named' "$out" "left alone, $TMP/cloud-own/bin/terraform"
+chk 'and is kept' mine "$(cat "$TMP/cloud-own/bin/terraform")"
 
 # A change to the command check alone is stale on its own line, and installs alone.
 echo 'd2' >"$FAKE_REPO/tools/hov-guard/redirects/main.go"

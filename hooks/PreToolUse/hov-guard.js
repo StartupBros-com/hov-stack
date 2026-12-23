@@ -197,8 +197,9 @@ function names(text, program) {
 
 /**
  * The overlay's rules file, when this command could meet one of its rules: it has one of
- * the rule's programs and all of its words. Otherwise ''. A file that is not JSON goes to
- * the checker for the programs it still names, and the checker says what is wrong with it.
+ * the rule's programs and all of its words. Otherwise ''. A file that is not JSON, or has
+ * a rule of the wrong shape, goes to the checker for the programs it still names, and the
+ * checker says what is wrong with it.
  */
 function rulesFor(command, agent, env = process.env) {
   const file = path.join(overlayDir(env), 'guard-rules.json');
@@ -212,12 +213,14 @@ function rulesFor(command, agent, env = process.env) {
   const plain = joined(command);
   const has = (program) => names(command, program) || names(plain, program);
   try {
-    const met = JSON.parse(text).rules.some((rule) => (!rule.agents || rule.agents.length === 0 || rule.agents.includes(agent))
+    const { rules } = JSON.parse(text);
+    if (!rules.every((rule) => Array.isArray(rule.programs))) throw new Error('programs is a list');
+    const met = rules.some((rule) => (!rule.agents || rule.agents.length === 0 || rule.agents.includes(agent))
       && rule.programs.some(has)
       && (rule.words || []).every((word) => command.includes(word) || plain.includes(word)));
     return met ? file : '';
   } catch {
-    const named = (text.match(/"programs"\s*:\s*\[[^\]]*/g) || []).join(' ').match(/"[^"]+"/g) || [];
+    const named = (text.match(/"programs"\s*:\s*(\[[^\]]*|"[^"]*")/g) || []).join(' ').match(/"[^"]+"/g) || [];
     return named.some((name) => has(name.slice(1, -1))) ? file : '';
   }
 }

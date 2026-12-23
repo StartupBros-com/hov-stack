@@ -68,6 +68,8 @@ func TestCloudToolsStartedByAScript(t *testing.T) {
 		"hcloud server create --name \"it's a web\" '' ":           "[server][create][--name][it's a web][]",
 		"terraform plan -out=grows":                                "[plan][-out=grows]",
 		"terraform apply grows":                                    "[apply][grows]",
+		"terraform plan -var \"a=$(printf '\\377')\"":              "[plan][-var][a=\xff]",
+		"HOV_GUARD_RM=off terraform destroy":                       "[destroy]",
 		"HOV_GUARD_REMOVE=" + path("dns") + " terraform apply dns": "[apply][dns]",
 	} {
 		if code, said, reached := run(script); code != 7 || reached != want || said != "" {

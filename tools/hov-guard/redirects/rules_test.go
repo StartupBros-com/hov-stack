@@ -31,7 +31,9 @@ func TestRulesFindTheProgramHoweverItIsStarted(t *testing.T) {
 		"parallel '" + deploy + "' ::: 1", "script -c '" + deploy + "' /dev/null", "su -c '" + deploy + "' me",
 		"find . -name x -exec " + deploy + ` \;`, `find . -exec sh -c '` + deploy + `' \;`,
 		"ssh box '" + deploy + "'", "ssh box " + deploy, "mise exec -- " + deploy, "npx " + deploy, "pnpm dlx " + deploy, "strace -f " + deploy,
-		"if [ 1 ; then " + deploy + "; fi", // the parser cannot read this one
+		"npx --yes acme@latest deploy --prod", "pnpm --filter web exec " + deploy, "yarn workspace web " + deploy,
+		"uv run --with a " + deploy, "doppler run -- " + deploy, "op run --env-file .env -- " + deploy,
+		deploy + `; echo "half a quote`, // the parser cannot read this one
 	} {
 		if a := underRules(t, "codex", command); a.Decision != "deny" || a.Rule != ruleHouse || a.Target != "production-deploy" ||
 			!strings.Contains(a.Message, "only when I say so") || !strings.Contains(a.Message, "Do not reword it") {
@@ -46,6 +48,9 @@ func TestRulesLeaveTextAlone(t *testing.T) {
 		"gh pr create --title t --body 'Do not run acme deploy --prod until CI is green'", `git commit -m "acme deploy --prod later"`,
 		"ls  # later: acme deploy --prod", "cat > go.sh <<'EOF'\nacme deploy --prod\nEOF", "rg -n 'x|acme deploy --prod' docs",
 		"cat scripts/release.sh", "shellcheck scripts/release.sh", "which acme", "echo acme deploy --prod",
+		`bash -lc "cat scripts/release.sh"`, "bash -n scripts/release.sh", "find . -name release.sh", "watch 'cat scripts/release.sh'",
+		"pnpm exec prettier --check scripts/release.sh", "uv run pytest -k release.sh", "npm view release.sh",
+		"acme deploy --note 'not with --prod yet'",
 		"gh auth status", "acme settings put --body '{\"public\": false}'", "echo '\"public\": true' > a.json",
 	} {
 		if a := underRules(t, "codex", command); a.Rule == ruleHouse {
@@ -59,7 +64,11 @@ func TestRulesWithTextAndScripts(t *testing.T) {
 		"gh auth token":                                            "print-token",
 		"export GH_TOKEN=$(gh auth token)":                         "print-token",
 		"gh --hostname a.example auth token":                       "print-token",
+		"gh auth status --show-token":                              "print-token",
 		"./scripts/release.sh 1.2":                                 "release-script",
+		"bash -euo pipefail scripts/release.sh":                    "release-script",
+		"find . -name x -exec ./scripts/release.sh {} +":           "release-script",
+		`acme -c a.toml settings put --body "{\"public\": true}"`:  "public-setting",
 		"bash -x scripts/release.sh":                               "release-script",
 		"source scripts/release.sh":                                "release-script",
 		"DRY_RUN=0 /opt/app/release.sh --now":                      "release-script",
