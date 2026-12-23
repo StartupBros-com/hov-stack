@@ -633,6 +633,81 @@ test('a checker that never answers is stopped, and the same rule applies', { tim
   assert.match(reasonOf(uncovered), /its checker did not answer \(ETIMEDOUT\)/);
 });
 
+/** An overlay whose rules file holds `text`, and an environment that uses it. */
+function withRules(dir, text) {
+  const overlay = fs.mkdtempSync(path.join(dir, 'overlay-'));
+  const file = path.join(overlay, 'guard-rules.json');
+  fs.writeFileSync(file, text);
+  return { file, env: { ...ON, HOV_STACK_OVERLAY: overlay } };
+}
+const EXAMPLE_RULES = fs.readFileSync(path.join(HOOKS_DIR, '..', 'tools', 'hov-guard', 'guard-rules.example.json'), 'utf8');
+
+test('a command that could meet a rule of the overlay\'s goes to the checker with the rules and the agent', async (t) => {
+  const w = world(t);
+  const { file, env } = withRules(w.dir, EXAMPLE_RULES);
+  const run = (command, over) => runHook(HOOK, bash(command, over), { env: { ...env, HOV_GUARD_DECIDE: w.refuses.program } });
+  const expected = [];
+  for (const [command, over, agent] of [
+    ['gh auth token', {}, 'claude'],
+    ['x=$(/usr/bin/gh auth token)', {}, 'claude'],
+    ["g\\h au'th' to\"ken\"", {}, 'claude'],
+    ['gh auth token', { turn_id: 't1' }, 'codex'],
+    ['acme deploy --prod', { turn_id: 't1' }, 'codex'],
+    ['./scripts/release.sh', { turn_id: 't1' }, 'codex'],
+    // It is refused for its own reasons too; the rules go along.
+    ['rm -rf /home/user; gh auth token', {}, 'claude'],
+  ]) {
+    assertPreToolUseDeny(await run(command, over), command);
+    expected.push({ command, cwd: '/home/user/SITES/demo', noStandIn: true, rules: file, agent });
+  }
+  assert.deepStrictEqual(w.refuses.requests(), expected);
+});
+
+test('a command no rule could be about never starts the checker', async (t) => {
+  const w = world(t);
+  const { env } = withRules(w.dir, EXAMPLE_RULES);
+  for (const command of ['ls -la', 'gh pr status', 'acme deploy', 'acme deploy --prod', './scripts/release.sh', 'echo through auth token', 'gh-dash auth token', 'high auth token']) {
+    assertQuietPassThrough(await runHook(HOOK, bash(command), { env: { ...env, HOV_GUARD_DECIDE: w.refuses.program } }), command);
+  }
+  const off = { ...env, HOV_GUARD_COMMANDS: 'off', HOV_GUARD_DECIDE: w.refuses.program };
+  assertQuietPassThrough(await runHook(HOOK, bash('gh auth token'), { env: off }));
+  assert.deepStrictEqual(w.refuses.requests(), []);
+});
+
+test('no checker: a command a rule could be about is refused, stand-in or not, and no other', async (t) => {
+  const w = world(t);
+  const { env } = withRules(w.dir, EXAMPLE_RULES);
+  const broken = { ...env, ...withStandIn(w.dir), HOV_GUARD_DECIDE: path.join(w.dir, 'missing') };
+  const res = await runHook(HOOK, bash('gh auth token'), { env: broken });
+  assertPreToolUseDeny(res);
+  assert.match(reasonOf(res), /could not check this command/);
+  // Nothing but the rule makes this one worth stopping for.
+  assertPreToolUseDeny(await runHook(HOOK, bash("acme settings put --body '{\"public\": true}'"), { env: broken }));
+  assertQuietPassThrough(await runHook(HOOK, bash('gh pr status'), { env: broken }));
+});
+
+test('a rules file that is not JSON: the programs it names go to the checker, and nothing else does', async (t) => {
+  const w = world(t);
+  const { file, env } = withRules(w.dir, EXAMPLE_RULES.slice(0, -4));
+  const run = (command) => runHook(HOOK, bash(command), { env: { ...env, HOV_GUARD_DECIDE: w.refuses.program } });
+  assertPreToolUseDeny(await run('gh pr list'));
+  assertPreToolUseDeny(await run('bash scripts/release.sh'));
+  assertQuietPassThrough(await run('ls -la'));
+  assert.deepStrictEqual(w.refuses.requests().map((r) => r.rules), [file, file]);
+  const { env: misshapen } = withRules(w.dir, '{"rules": [{"name": "a", "reason": "r", "programs": "acme"}]}');
+  assertPreToolUseDeny(await runHook(HOOK, bash('acme status'), { env: { ...misshapen, HOV_GUARD_DECIDE: w.refuses.program } }));
+});
+
+test('a rule for agy holds for the commands agy\'s adapter hands over', async (t) => {
+  const w = world(t);
+  const { env } = withRules(w.dir, EXAMPLE_RULES);
+  const asked = path.join(w.dir, 'agy.js');
+  fs.writeFileSync(asked, `const raw = require('node:fs').readFileSync(0, 'utf8');
+require(${JSON.stringify(path.join(HOOKS_DIR, HOOK))}).run(raw, { input: JSON.parse(raw), shell: 'inherit' });`);
+  await spawnNode(asked, { stdin: JSON.stringify(bash('acme deploy --prod')), env: { ...env, HOV_GUARD_DECIDE: w.refuses.program } });
+  assert.deepStrictEqual(w.refuses.requests().map((r) => r.agent), ['agy']);
+});
+
 test('a refusal with no message still refuses', async (t) => {
   const w = world(t);
   const bare = checker(w.dir, 'bare', answering({ decision: 'deny', rule: 'home' }));
