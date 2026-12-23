@@ -200,13 +200,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/product-video",
-        "sha": "7d91d69e8c5e6d8510f07c40dd93983164fba850"
+        "sha": "1cb923501a7fe17efa7c5e1de57bd1a88e3f0678"
       },
       "description": "Agent-native product walkthrough videos. Capture a real authenticated browser tour over CDP at a forced 16:9 geometry so a tall operator window cannot letterbox the recording, overlay a real cursor driven by telemetry that carries no URLs, DOM text, or account data, compose in Remotion, and render a digest-bound H.264 you can verify frame by frame.",
       "metadata": {
-        "version": "0.4.0",
-        "releaseId": 465588158,
-        "releaseTag": "product-video--v0.4.0"
+        "version": "0.5.0",
+        "releaseId": 494030669,
+        "releaseTag": "product-video--v0.5.0"
       },
       "card": {
         "rows": [
@@ -294,13 +294,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "3a21db9cf7908f42d3fbd2eb367d36743ad53e41"
+        "sha": "6b9dcb43fd2caf1e06b45384fa3bff8e88ae36ce"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.14.0",
-        "releaseId": 493876535,
-        "releaseTag": "hov-stack--v0.14.0"
+        "version": "0.15.0",
+        "releaseId": 494037034,
+        "releaseTag": "hov-stack--v0.15.0"
       },
       "card": {
         "rows": [
