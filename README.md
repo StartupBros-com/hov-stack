@@ -126,9 +126,10 @@ The `pro-gate` review plugin was retired on 2026-12-21. If you installed it, see
 
 ### Installed by hand
 
-Neither `./setup` nor `/hov-setup` installs this one; add it with `/plugin install hov@hov`.
+Neither `./setup` nor `/hov-setup` installs these; add one with `/plugin install <name>@hov`.
 
 - `hov`: a mailbox between your agent sessions. One Claude Code session sends with `/hov:hov`, and the other gets the mail at its next prompt or tool call, framed as untrusted peer text; a session that skips permission prompts gets only the sender and the count. On Linux, WSL and macOS, a session idle at its prompt is woken when direct mail arrives: the woken turn starts from the count and the senders, never a message body, runs under that session's own permissions, and each idle session keeps one small Python watcher for it. It needs Python 3.9 or later with an SQLite that has FTS5. Reaching Codex or another machine takes extra setup, which `plugins/hov/README.md` describes.
+- `git-guard`: refuses a git command that is hard to take back (a commit or push on main, a force push, a hard reset, a clean that takes your `.env`) and names the safer one, so the agent makes a branch and carries on. If you ran `./setup` you already have this guard, so leave the plugin out.
 
 ## More that `/hov-setup` offers
 

@@ -310,6 +310,30 @@
         ],
         "run": "Then run `/hov-stack:interface-review` on your next UI change"
       }
+    },
+    {
+      "name": "git-guard",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/StartupBros-com/hov-stack.git",
+        "path": "plugins/git-guard",
+        "sha": "5b97996353ec07a9d9a30ed205b7df7b813de4c2"
+      },
+      "description": "Stops an agent before a git command that is hard to take back: a commit or push on main, a force push, a hard reset, a clean that takes your .env. It names the safer command, so the agent usually makes a branch and carries on. One hook, no model call, works with bypassPermissions on. It prevents accidents; it is not a sandbox.",
+      "metadata": {
+        "version": "0.1.0",
+        "releaseId": 495166835,
+        "releaseTag": "git-guard--v0.1.0"
+      },
+      "card": {
+        "tagline": "Claude Code plugin · one hook · needs Node.js 18+ · auto-updates",
+        "rows": [
+          "🛑 **Your agent stops before it pushes to main** · it makes a branch and pushes that instead",
+          "♻️ **Lost work gets caught first** · force pushes, hard resets and cleans that delete your `.env` are refused, with the safer command named",
+          "🔧 **You can still say yes** · one setting turns it off for a project, and branch protection stays your real lock"
+        ],
+        "run": "Then ask your agent to commit and push while you're on main"
+      }
     }
   ],
   "renames": {
