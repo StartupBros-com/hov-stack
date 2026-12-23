@@ -317,6 +317,14 @@ def export(view: dict) -> dict:
                                'scopeSpans': [{'scope': {'name': 'hov.observe', 'version': '1'}, 'spans': spans}]}]}
 
 
+def note(text: str) -> None:
+    # Python exits 120 when it cannot flush stderr; the command's own status must survive that.
+    try:
+        os.write(2, f'observe: {text}\n'.encode())
+    except OSError:
+        pass
+
+
 def post(url: str, payload: dict) -> str | None:
     """Send one OTLP/HTTP JSON batch. Returns why it did not arrive, in fixed words, or None."""
     import http.client
@@ -337,11 +345,13 @@ def post(url: str, payload: dict) -> str | None:
         return 'the endpoint rejected it' if int((answer.get('partialSuccess') or {}).get('rejectedSpans') or 0) else None
     except urllib.error.HTTPError as exc:
         return f'http {exc.code}'
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError, RecursionError):
         return 'not an OTLP/HTTP JSON endpoint'
     except (OSError, http.client.HTTPException) as exc:
         reason = getattr(exc, 'reason', exc)
-        return getattr(reason, 'strerror', None) or type(reason).__name__
+        kind = type(reason).__name__
+        # A certificate error's text names the endpoint's host.
+        return kind if kind.startswith('SSL') else getattr(reason, 'strerror', None) or kind
 
 
 def send(payload: dict) -> None:
@@ -357,7 +367,7 @@ def send(payload: dict) -> None:
     except KeyboardInterrupt:
         why[0] = 'interrupted'
     if why[-1]:
-        print(f'observe: result not sent to {ENDPOINT}: {why[-1]}', file=sys.stderr)
+        note(f'result not sent to {ENDPOINT}: {why[-1]}')
 
 
 MAX_SNAPSHOT = 3 * MAX_BYTES
@@ -532,7 +542,7 @@ def run(a: argparse.Namespace, root: Callable[[], Path]) -> int:
         with closing(open_store(root)) as db:
             record(db, [(tid, sid, parent, name, start, end, json.dumps(fields, sort_keys=True))])
     except (OSError, sqlite3.Error, Conflict):
-        print('observe: command finished but terminal evidence was lost', file=sys.stderr)
+        note('command finished but terminal evidence was lost')
     send(export({'trace': tid, 'spans': [
         {'id': sid, 'parent': parent, 'name': name, 'start_ns': start, 'end_ns': end, 'fields': fields}]}))
     return exit_code if exit_code >= 0 else 128 - exit_code
@@ -553,7 +563,7 @@ ACTIONS = {
 GUESSES = {'show': 'explain', 'get': 'explain', 'view': 'explain', 'ls': 'list', 'summary': 'list', 'status': 'list',
            'report': 'list', 'errors': 'failures', 'check': 'verify', 'test': 'verify', 'exec': 'run', 'serve': 'listen',
            'backup': 'snapshot', 'restore': 'replay', 'import': 'replay'}
-FLAGS = ('--agent', '--help', '--limit', '--name', '--port', '--sha256')
+FLAGS = {'--agent': 'verify', '--help': 'COMMAND', '--limit': 'list', '--name': 'verify', '--port': 'listen', '--sha256': 'replay'}
 EPILOG = f"""examples:
   hov observe verify --name unit-tests -- pytest -q     record a check on the tool call that runs it
   hov observe verify --agent ID -- pytest -q            the same, for work a helper agent did
@@ -575,7 +585,11 @@ class Parser(argparse.ArgumentParser):
     def error(self, message):
         wrong = re.match('unrecognized arguments: (--[a-z0-9-]+)', message)
         near = difflib.get_close_matches(wrong[1], FLAGS, 1) if wrong else []
-        super().error(message + (f'\n  did you mean {near[0]}?' if near else ''))
+        if near == [message.split()[2].split('=')[0]]:
+            message += f'\n  {near[0]} is an option of: hov observe {FLAGS[near[0]]}'
+        elif near:
+            message += f'\n  did you mean {near[0]}?'
+        super().error(message)
 
 
 def split_command(argv: list[str]) -> tuple[list[str], list[str]]:
@@ -599,7 +613,8 @@ def main(argv: list[str], root: Callable[[], Path]) -> int:
                description='Record whether agent work succeeded and whether a separate check passed.',
                formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='action', prog='hov observe', required=True, metavar='COMMAND', title='commands')
-    q = {name: sub.add_parser(name, help=text, description=text[0].upper() + text[1:] + '.') for name, text in ACTIONS.items()}
+    q = {name: sub.add_parser(name, help=text, description=text[0].upper() + text[1:] + '.', allow_abbrev=False)
+         for name, text in ACTIONS.items()}
     q['listen'].add_argument('--port', type=int, default=4318)
     q['run'].usage = 'hov observe run -- COMMAND [ARG ...]'
     q['verify'].usage = 'hov observe verify [--name NAME] [--agent ID] [TRACE] -- COMMAND [ARG ...]'

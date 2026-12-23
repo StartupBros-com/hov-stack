@@ -1,4 +1,5 @@
 """Exercise the local receiver and CLI as separate processes; no model account required."""
+import contextlib
 import hashlib
 import json
 import select
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -491,7 +493,10 @@ class Endpoint(BaseHTTPRequestHandler):
             self.send_header('Location', '/elsewhere')
         self.send_header('Content-Length', str(len(answer)))
         self.end_headers()
-        self.wfile.write(answer)
+        with contextlib.suppress(ConnectionError):  # the sender has given up on a slow answer
+            for piece in ([bytes([byte]) for byte in answer] if self.server.drip else [answer]):
+                time.sleep(self.server.drip)
+                self.wfile.write(piece)
 
     def do_GET(self):
         self.server.got.append((self.path, None, None))
@@ -506,7 +511,7 @@ class SendCase(HovFixture):
         super().setUp()
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Endpoint)
         self.server.daemon_threads = True
-        self.server.got, self.server.plan = [], (200, b'{}', 0)
+        self.server.got, self.server.plan, self.server.drip = [], (200, b'{}', 0), 0
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -563,8 +568,10 @@ class SendCase(HovFixture):
         plans = {'http 503': (503, b'', 0), 'http 302': (302, b'', 0), 'the endpoint rejected it':
                  (200, b'{"partialSuccess":{"rejectedSpans":"1"}}', 0), 'no answer in time': (200, b'{}', 6),
                  'not an OTLP/HTTP JSON endpoint': (200, b'<html>', 0)}
-        for why, plan in plans.items():
-            with self.subTest(why):
+        cases = [*plans.items(), ('not an OTLP/HTTP JSON endpoint', (200, b'[' * 60000, 0)),
+                 ('not an OTLP/HTTP JSON endpoint', (200, b'{"partialSuccess":{"rejectedSpans":1e999}}', 0))]
+        for why, plan in cases:
+            with self.subTest(why, answer=plan[1][:40]):
                 self.server.got.clear()
                 self.server.plan = plan
                 began = time.monotonic()
@@ -582,6 +589,42 @@ class SendCase(HovFixture):
                 ran = self.hov('observe', 'run', '--', 'true')
                 self.assertIn('observe: result not sent to', ran.stderr)
                 self.assertNotIn(url, ran.stderr)
+
+    def test_an_endpoint_that_trickles_cannot_hold_the_command(self):
+        self.server.plan, self.server.drip = (200, b' ' * 40, 0), 0.25
+        began = time.monotonic()
+        ran = self.hov('observe', 'run', '--', 'true')
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertIn('no answer in time', ran.stderr)
+
+    @unittest.skipUnless(Path('/dev/full').exists(), 'needs /dev/full')
+    def test_an_unwritable_stderr_does_not_change_the_exit_status(self):
+        self.env['TRACEPARENT'] = f"00-{TRACE}-{'b' * 16}-01"
+        self.env['HOV_OBSERVE_OTLP_ENDPOINT'] = 'http://127.0.0.1:1/v1/traces'
+        for state in (self.env['HOV_STATE_DIR'], '/dev/null'):
+            with open('/dev/full', 'w') as full:
+                ran = subprocess.run([sys.executable, '-I', str(HOV), 'observe', 'verify', '--', 'true'],
+                                     env={**self.env, 'HOV_STATE_DIR': state}, stderr=full, timeout=20, check=False)
+            self.assertEqual(ran.returncode, 0)
+
+    def test_the_command_gets_its_own_arguments_unread(self):
+        code = 'import sys; print(sys.argv[1:])'
+        own = ['--name', 'x', '--', '--agent', 'y', '--help']
+        for ours in (['run', '--'], ['run'], ['verify', '--name', 'n', '--']):
+            with self.subTest(ours):
+                self.env['TRACEPARENT'] = f"00-{TRACE}-{'b' * 16}-01"
+                ran = self.hov('observe', *ours, sys.executable, '-c', code, *own)
+                self.assertEqual(ran.stdout, f'{own}\n')
+
+    def test_a_certificate_error_does_not_name_the_host(self):
+        import runpy
+        import ssl
+        import urllib.request
+        from unittest import mock
+        observe = runpy.run_path(str(HOV.with_name('observe.py')))
+        wrong = ssl.SSLCertVerificationError(1, "certificate is not valid for 'private-host'")
+        with mock.patch.object(urllib.request.OpenerDirector, 'open', side_effect=urllib.error.URLError(wrong)):
+            self.assertEqual(observe['post']('https://private-host/v1/traces', {}), 'SSLCertVerificationError')
 
     def test_nothing_is_sent_without_an_endpoint_and_a_proxy_is_not_used(self):
         self.env['http_proxy'] = 'http://127.0.0.1:1'
@@ -624,6 +667,8 @@ class SendCase(HovFixture):
             ('show', TRACE): 'did you mean: hov observe explain',
             ('verfy', '--', 'touch', str(marker)): 'did you mean: hov observe verify',
             ('list', '--limt', '3'): 'did you mean --limit?',
+            ('run', '--name', 'x', '--', 'touch', str(marker)): '--name is an option of: hov observe verify',
+            ('verify', '--nam', 'x', TRACE, '--', 'touch', str(marker)): 'did you mean --name?',
             ('verify', 'touch', str(marker)): "'touch' is not a trace ID",
             ('verify', 'touch', '-c', str(marker)): "'touch' is not a trace ID",
             ('verify', '--name', 'two words', '--', 'touch', str(marker)): '--name takes up to 64',

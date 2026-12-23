@@ -10,4 +10,4 @@ Set `HOV_OBSERVE_OTLP_ENDPOINT` to an OTLP/HTTP JSON traces URL and `run` and `v
 - Sending waits at most two seconds and never changes the command's exit status. A result that did not arrive says so on stderr and stays in the local store.
 - `verify --name LABEL` labels a check, and `--agent ID` says which helper agent's work it judged. `verify TRACE -- COMMAND` works as before and now hangs from the run it checks.
 - `hov observe --help` explains every command. A misspelled command or option names the right one, and an empty store says where it looked.
-- An older hov refuses a snapshot that holds a labeled check or a check made inside a session.
+- An older hov cannot read a snapshot that holds a check recorded by this version. This version reads older stores and snapshots.
