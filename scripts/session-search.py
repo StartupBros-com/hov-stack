@@ -334,8 +334,8 @@ _NAME = (
 # check that on every fixture): the key-block header, URL userinfo, a webhook
 # path, a token prefix, a JWT, or a secret-bearing name next to : or =.
 TRIGGER = re.compile(
-    _KB + r"|://[^\s:@/]+:[^\s@/]+(?:@|\Z)|webhooks/\d|\b(?:" + _PREFIXES + r"|eyJ)"
-    r"|(?i:bearer\s|authorization\s*[:=]|" + _NAME + r"\\?[\"']?\s*[:=])"
+    _KB + r"|://[^\s:@/]+:[^\s@/]+(?:@|\Z)|webhooks/\d|(?:\b|(?<=\\[nrt]))(?:" + _PREFIXES + r"|eyJ)"
+    r"|(?i:bearer\s|authorization(?:\\?[\"'])?\s*[:=]|" + _NAME + r"\\?[\"']?\s*[:=])"
 )
 # Cases papercut's capture text never needed, run after its table:
 EXTRA_REDACTIONS = [

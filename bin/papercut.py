@@ -151,17 +151,20 @@ def die(msg: str) -> None:
 _KEY_BLOCK = (r"(-----BEGIN [A-Z ]*PRIV" + r"ATE KEY-----)[\s\S]*?"
               r"(-----END [A-Z ]*PRIV" + r"ATE KEY-----)")
 
+# Where a credential can start: a word boundary, or straight after the two
+# characters of a JSON-escaped newline or tab, whose letter would hide one.
+_START = r"(?:\b|(?<=\\[nrt]))"
 REDACTIONS = [
     (re.compile(_KEY_BLOCK), r"\1<redacted>\2"),
-    (re.compile(r"\b(bearer\s+)[\w./+=-]{12,}", re.I), r"\1<redacted>"),
-    (re.compile(r"\b(authorization\s*[:=]\s*)\S+", re.I), r"\1<redacted>"),
-    (re.compile(r"\b(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}"),
+    (re.compile(_START + r"(bearer\s+)[\w./+=-]{12,}", re.I), r"\1<redacted>"),
+    (re.compile(_START + r"""(authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:(?:basic|bearer|token|apikey|bot|key)\s+)?)\S+""", re.I), r"\1<redacted>"),
+    (re.compile(_START + r"(sk-|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|xox[abprs]-|AKIA|glpat-)[\w-]{8,}"),
      r"\1<redacted>"),
     # Stripe uses an UNDERSCORE (sk_live_/sk_test_), so the hyphenated `sk-` rule
     # above never matched it. Measured gap: a live Stripe key passed through clean.
-    (re.compile(r"\b((?:sk|pk|rk)_(?:live|test)_)\w{8,}"), r"\1<redacted>"),
-    (re.compile(r"\b(AIza)[\w-]{20,}"), r"\1<redacted>"),                        # Google API key
-    (re.compile(r"\b(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b"), r"\1.<redacted>"),  # bare JWT
+    (re.compile(_START + r"((?:sk|pk|rk)_(?:live|test)_)\w{8,}"), r"\1<redacted>"),
+    (re.compile(_START + r"(AIza)[\w-]{20,}"), r"\1<redacted>"),                        # Google API key
+    (re.compile(_START + r"(eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b"), r"\1.<redacted>"),  # bare JWT
     # Single scheme character before :// — earlier prefixes stay untouched in
     # the surrounding text, avoiding backtracking across long word runs while
     # matching the exact same userinfo URLs byte-for-byte.
@@ -177,7 +180,7 @@ REDACTIONS = [
 
 
 _REDACT_TRIGGER = re.compile(
-    r"-----BEGIN |bearer\s|authorization\s*[:=]|sk-|gh[pousr]_|github_pat_|xox[abprs]-|"
+    r"-----BEGIN |bearer\s|authorization(?:\\?[\"'])?\s*[:=]|sk-|gh[pousr]_|github_pat_|xox[abprs]-|"
     r"AKIA|glpat-|(?:sk|pk|rk)_(?:live|test)_|AIza|eyJ|://|"
     r"password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key",
     re.I,

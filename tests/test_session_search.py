@@ -4542,7 +4542,14 @@ class RedactionTests(unittest.TestCase):
             "clone ssh://git@example.test:repo",
             "",
         ]
-        for text in [t for t, _v in credential_texts()] + benign:
+        fake = "0FAKE" * 6
+        escaped = ['{"out": "line\\n' + token + '"}' for token in
+                   ("gh" + "p_" + fake, "sk" + "-" + fake, "AI" + "za" + fake,
+                    "ey" + "J" + "header." + fake + "." + fake)]
+        quoted = ['{"Author' + 'ization": "Basic ' + fake + '"}']
+        for text in escaped + quoted:
+            self.assertNotIn(fake, S.redact(text))
+        for text in [t for t, _v in credential_texts()] + escaped + quoted + benign:
             with self.subTest(text=text[:60]):
                 self.assertEqual(S.redact(text), S.apply_redactions(text))
         self.assertEqual(
