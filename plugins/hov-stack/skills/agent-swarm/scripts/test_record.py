@@ -226,12 +226,34 @@ class OpenAndSync(RecordCase):
             "gates: none\n"
             "- held: 9, the public merge, " + rule + "\n"
             "held: 8.7, waiting on a yes, told the operator 2026-01-05\n")
-        self.assertIn("own choice: 8.5, file seven, 0.2 ahead of the leader two of our names on one board", out)
+        self.assertIn("link: 8.5, file seven, 0.2 ahead of the leader two of our names on one board", out)
         self.assertEqual(out.count("held back with no quoted rule"), 1)
         self.assertNotIn("public merge", out)
         self.assertNotIn("8.7", out)
         out = self.sync_board('public: none\nheld: 8.5, "two of our names on one board"\n')
-        self.assertIn("own choice: 8.5", out)  # quotation marks without a source are not a rule
+        self.assertIn("link: 8.5", out)  # quotation marks without a source are not a rule
+
+    def test_sync_judges_each_hold_on_its_own_words(self):
+        self.open_a()
+        rule = '"you may not submit code from others" https://example.org/rules'
+        printed = ['8.1, the "seven" file waits out of "caution" https://example.org/r',
+                   "none of our three better files is filed", "nothing blocks 8.2 but we are waiting",
+                   "8.3, our own choice, unlike 9 where " + rule,
+                   '8.4, "two of our names on one board", not yet put to the operator, since 2026-01-04',
+                   "8.5 bullet, waiting", "8.6 bullet, waiting", "8.7 bullet, waiting"]
+        kept = ["none", "Nothing.", "none (read 2026-01-04)", "none as of 2026-01-04", "9.1, " + rule,
+                '9.2, "do not submit before Friday" operator, 2026-01-04', "9.3 bullet, " + rule, "9.4, no truthful wording for what it shows"]
+        out = self.sync_board(
+            "\ufeffpublic: none\n" + "".join("held: %s\n" % hold for hold in printed[:5] + kept[:6] + kept[7:])
+            + "## held:\n  - %s\n  - %s\n\n" % (kept[6], printed[5])
+            + "held:\n- %s\n- %s\n" % tuple(printed[6:]) + "held:\n  none\n")
+        for hold in printed:
+            self.assertIn("link: " + hold, out)
+        self.assertEqual(out.count("held back with no quoted rule"), len(printed), out)
+        self.assertNotIn("no `public:` line", out)
+        out = self.sync_board("public:\nheld:\n")
+        self.assertIn("no `public:` line", out)
+        self.assertIn("no `held:` line", out)
 
     def test_list_names_the_campaigns_on_the_remote(self):
         self.assertIn("no campaigns", self.record("list", self.repo).stdout)
