@@ -387,8 +387,8 @@ func TestALoopEndsAtTheSystemRm(t *testing.T) {
 	if _, err := os.Stat(b.root + "/one-file"); err == nil {
 		t.Fatal("the file is still there")
 	}
-	if got := strings.Count(b.calls(), "again\n"); got != 1 {
-		t.Fatalf("the wrapper ran %d times, want 1", got)
+	if got := strings.Count(b.calls(), "again\n"); got != 2 {
+		t.Fatalf("the wrapper ran %d times, want 2", got)
 	}
 }
 

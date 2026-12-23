@@ -3,6 +3,12 @@
 # that the hook hands every refused one to the checker. Nothing here is ever run.
 
 == refused
+kubectl --server https://127.0.0.1:6443 delete namespace shop
+kubectl --context prod-eks --server https://127.0.0.1:6443 delete namespace shop
+ssh prodbox kubectl --server https://127.0.0.1:6443 delete namespace shop
+ssh prodbox 'helm --kube-apiserver https://127.0.0.1:6443 uninstall db'
+gsutil rm 's3://prod/**'
+gsutil rm 'gs://prod/**.*'
 gsutil -m rm gs://prod-assets/**
 gsutil -m rm -a 'gs://prod-assets/logs/*'
 gcloud storage rm --all-versions gs://prod-assets/**
@@ -149,7 +155,8 @@ HOV_GUARD_REMOVE=job-1 gcloud compute instances delete job-1 --delete-disks all
 HOV_GUARD_REMOVE='//prod-assets/logs/**' gsutil -m rm 'gs://prod-assets/logs/**'
 gsutil rm gs://prod-assets/logs/*.tmp
 kubectl exec --context kind-dev redis-0 -- redis-cli FLUSHDB
-kubectl --server https://127.0.0.1:6443 delete namespace shop
+kubectl --context kind-dev --server https://127.0.0.1:6443 delete namespace shop
+HOV_GUARD_REMOVE=job-1 az vm delete --force-deletion -g rg -n job-1 --yes
 HOV_GUARD_REMOVE=/app/audit aws logs delete-log-group --log-group-name /app/audit
 aws s3api delete-object --bucket logs --key a.json
 aws kms cancel-key-deletion --key-id 1234

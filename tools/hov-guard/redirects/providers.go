@@ -144,7 +144,7 @@ var providerTable = []provider{
 	},
 	{
 		names:  "az",
-		valued: "--output -o --query --subscription --resource-group -g --mode -m --force-deletion --force-deletion-types -f",
+		valued: "--output -o --query --subscription --resource-group -g --mode -m --force-deletion --force-deletion? --force-deletion-types -f",
 		// `az deployment ... --what-if` only shows the changes.
 		rehearse: "--what-if -w",
 		removals: []removal{
@@ -495,6 +495,7 @@ type line struct {
 
 // readLine tells options and their values from the words of a command. An option that is
 // not listed is taken for a switch: its value is then one word more.
+// An option in valued that is also there with a ? behind it can stand without a value.
 func readLine(args, valued []string) line {
 	var l line
 	for len(args) > 0 {
@@ -508,7 +509,8 @@ func readLine(args, valued []string) line {
 			continue
 		}
 		name, value, given := strings.Cut(arg, "=")
-		if held, rest, ok := valueOption(args, valued...); ok {
+		alone := len(args) < 2 || strings.HasPrefix(args[1], "-")
+		if held, rest, ok := valueOption(args, valued...); ok && !(alone && !given && slices.Contains(valued, name+"?")) {
 			if !given && len(rest) == len(args)-1 {
 				name = arg[:2] // -nprod
 			}
@@ -664,11 +666,11 @@ func (d *decider) byName(run running, command, does, what string, operands []str
 		fmt.Sprintf("To do it on purpose, write out the name of %s in front of the command: %s=<name> %s ...", what, keep.Named, command))
 }
 
-// everyObject reports a name that ends in nothing but stars: gs://bucket/** is every
+// everyObject reports a name that ends in nothing but wildcards: gs://bucket/** is every
 // file in the bucket, with no -r written.
 func everyObject(operand string) bool {
 	last := operand[strings.LastIndex(operand, "/")+1:]
-	return strings.HasPrefix(operand, "gs://") && last != "" && strings.Trim(last, "*") == ""
+	return strings.Contains(operand, "://") && strings.Contains(last, "*") && strings.Trim(last, "*?.") == ""
 }
 
 // carries judges the SQL a tool hands to a database: an argument, an option's value, or
@@ -690,13 +692,13 @@ var onLocalCluster = regexp.MustCompile(`^(?:kind|k3d|colima)-.|^(?:minikube|doc
 // localCluster reports that a command goes to a cluster on this machine: the context it
 // names is one, or it names none and the one in use is.
 func (d *decider) localCluster(run running, context, config, server string) bool {
-	if server != "" { // it wins over the one the context names
-		return onThisMachine(server)
+	if server != "" && !onThisMachine(server) { // it wins over the one the context names
+		return false
 	}
 	if context != "" {
 		return onLocalCluster.MatchString(context)
 	}
-	if config != "" || d.away || run.other || d.movesCluster() {
+	if server != "" || config != "" || d.away || run.other || d.movesCluster() {
 		return false
 	}
 	files := filepath.SplitList(os.Getenv("KUBECONFIG"))

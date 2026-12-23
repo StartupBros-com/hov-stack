@@ -62,6 +62,43 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// A tool that starts itself again with the same words gets itself, not the next copy on
+// PATH. A wrapper that takes its own folder off PATH gets the one behind it.
+func TestTheSameCopyRuns(t *testing.T) {
+	root := t.TempDir()
+	me, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{
+		"again":  "#!/bin/sh\necho again\n[ -n \"$INNER\" ] || INNER=1 sometool \"$@\"\n",
+		"reexec": "#!/bin/sh\necho reexec\n[ -n \"$INNER\" ] || INNER=1 exec sometool \"$@\"\n",
+		"drops":  "#!/bin/sh\necho drops\nPATH=$(echo \"$PATH\" | sed \"s#[^:]*/drops:##\") exec sometool \"$@\"\n",
+		"other":  "#!/bin/sh\necho other\n",
+	} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, name, "sometool"), []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(root+"/own", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(me, root+"/own/sometool"); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"again": "again\nagain\n", "reexec": "reexec\nreexec\n", "drops": "drops\nother\n"} {
+		cmd := exec.Command(root+"/own/sometool", "version")
+		cmd.Env = []string{"PATH=" + root + "/own:" + root + "/" + name + ":" + root + "/other:/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		if string(out) != want {
+			t.Errorf("%s: got %q (%v), want %q", name, out, err, want)
+		}
+	}
+}
+
 // Two wrappers look for the tool from the front of PATH, as a version manager's shim
 // does, and both find the stand-in first. The tool is in no system folder.
 func TestWrappersThatSearchFromTheFront(t *testing.T) {

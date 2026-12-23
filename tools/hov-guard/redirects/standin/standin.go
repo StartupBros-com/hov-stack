@@ -24,7 +24,11 @@ const MaxDepth = 16
 // how many times this stand-in has passed one call on.
 func Next(name, depthVar string, args []string) {
 	sentVar, call := depthVar+"_SENT", fingerprint(name, args)
-	target, depth := locate(name, depthVar, cameBack(os.Getenv(sentVar), call))
+	handed, again := cameBack(os.Getenv(sentVar), call)
+	target, depth := locate(name, depthVar, handed, again)
+	if handed != "" && !again {
+		call += "+"
+	}
 	if target == "" {
 		fmt.Fprintf(os.Stderr, "%s: hov-guard found no %s to run\n", name, name)
 		os.Exit(127)
@@ -43,7 +47,7 @@ func Next(name, depthVar string, args []string) {
 // Real names the program Next would run, or nothing, and how often this call has
 // already been passed on.
 func Real(name, depthVar string) (target string, depth int) {
-	return locate(name, depthVar, "")
+	return locate(name, depthVar, "", false)
 }
 
 // fingerprint tells one call from another without putting its arguments in the environment.
@@ -52,19 +56,22 @@ func fingerprint(name string, args []string) string {
 	return fmt.Sprintf("%x", sum[:8])
 }
 
-// cameBack names the program this same call was last handed to, when it is here again.
-// Another stand-in or a version manager's shim looks from the front of PATH for the next
-// program and finds this file. A call with other arguments is a new one, started by the
-// program that ran, and gets the whole search.
-func cameBack(sent, call string) string {
+// cameBack names the program this same call was last handed to, when it is here again, and
+// whether that program has had it twice. Another stand-in or a version manager's shim looks
+// from the front of PATH for the next program and finds this file, every time. A tool that
+// starts itself again does so once, and gets itself. A call with other arguments is a new
+// one, started by the program that ran, and gets the whole search.
+func cameBack(sent, call string) (handed string, again bool) {
 	before, target, _ := strings.Cut(sent, " ")
-	if before != call {
-		return ""
+	if before == call || before == call+"+" {
+		return target, before != call
 	}
-	return target
+	return "", false
 }
 
-func locate(name, depthVar, returned string) (target string, depth int) {
+// locate finds the program to run: the next one on PATH or, for a call that was handed to a
+// program and is back, that same one, and the one behind it when it is back again.
+func locate(name, depthVar, handed string, again bool) (target string, depth int) {
 	// This file, so the search can pass over it. Where the system cannot say which file
 	// is running, the name it was run by is the lead: a path, or the first on PATH.
 	path, err := os.Executable()
@@ -74,9 +81,13 @@ func locate(name, depthVar, returned string) (target string, depth int) {
 	self, _ := os.Stat(path)
 	depth, _ = strconv.Atoi(os.Getenv(depthVar))
 	entries := filepath.SplitList(os.Getenv("PATH"))
-	if past, err := os.Stat(returned); err == nil && depth < MaxDepth {
-		target = findPast(name, entries, past, self)
-	} else if depth < MaxDepth {
+	reached := false
+	if past, err := os.Stat(handed); err == nil && depth < MaxDepth {
+		if target, reached = findPast(name, entries, past, self); reached && !again {
+			target = handed
+		}
+	}
+	if !reached && depth < MaxDepth { // a wrapper may take its own folder off PATH
 		target = find(name, entries, self)
 	}
 	// Reached when PATH has no other, or when a wrapper further along keeps handing the
@@ -86,16 +97,15 @@ func locate(name, depthVar, returned string) (target string, depth int) {
 			target = system
 		}
 	}
-	if target == "" && returned != "" && depth < MaxDepth {
+	if target == "" && handed != "" && depth < MaxDepth {
 		target = find(name, entries, self)
 	}
 	return target, depth
 }
 
 // findPast returns the first runnable program of that name after the one that sent the
-// call back, wherever PATH repeats that one or this file.
-func findPast(name string, entries []string, past, self os.FileInfo) string {
-	reached := false
+// call back, wherever PATH repeats that one or this file, and whether PATH still has it.
+func findPast(name string, entries []string, past, self os.FileInfo) (found string, reached bool) {
 	for _, entry := range entries {
 		path := candidate(name, entry)
 		info, err := os.Stat(path)
@@ -105,10 +115,10 @@ func findPast(name string, entries []string, past, self os.FileInfo) string {
 		if os.SameFile(info, past) {
 			reached = true
 		} else if reached && runnable(path, self) {
-			return path
+			return path, true
 		}
 	}
-	return ""
+	return "", reached
 }
 
 // find returns the first runnable program of that name listed after this file's own
