@@ -336,6 +336,49 @@ class Case(unittest.TestCase):
         self.assertEqual((out / "files" / ".env").read_text(), "KEY=1\n")
         self.assertFalse((out / "files" / "node_modules").exists())
 
+    def test_the_way_back_names_the_copy_just_made_and_not_a_later_one(self):
+        repo = self.repo()
+        self.run_tool("save")
+        (repo / ".git" / "info" / "exclude").write_text(".env\n")
+        (repo / ".env").write_text("KEY=1\n")
+        (repo / "tracked.txt").write_text("edited\n")
+        # A full pass, which takes no ignored files, copies the checkout in between.
+        said = self.run_patched(
+            "one = wc.save_worktree\n"
+            "def both(store, repo, tree, others, ignored=False):\n"
+            "    made = one(store, repo, tree, others, ignored)\n"
+            "    one(store, repo, tree, others)\n"
+            "    return made\n"
+            "wc.save_worktree = both\n",
+            "save", "--worktree", str(repo), "--ignored")
+        self.assertGreater(len(self.copies("files", repo)), 1)
+        out = self.restore(said.split(" restore ")[1].split()[0])
+        self.assertEqual((out / "files" / ".env").read_text(), "KEY=1\n")
+
+    def test_an_edit_made_during_the_copy_is_in_it(self):
+        repo = self.repo()
+        self.run_tool("save")
+        (repo / "tracked.txt").write_text("edited\n")
+        said = self.run_patched(
+            "one, edits = wc.save_worktree, ['later\\n', 'last\\n']\n"
+            "def edited(store, repo, tree, *rest):\n"
+            "    made = one(store, repo, tree, *rest)\n"
+            "    if edits:\n"
+            "        open(tree['worktree'] + '/tracked.txt', 'w').write(edits.pop(0))\n"
+            "    return made\n"
+            "wc.save_worktree = edited\n",
+            "save", "--worktree", str(repo))
+        out = self.restore(said.split(" restore ")[1].split()[0])
+        self.assertEqual((out / "files" / "tracked.txt").read_text(), "last\n")
+
+    def test_a_staged_version_alone_is_worth_a_way_back(self):
+        repo = self.repo()
+        self.run_tool("save")
+        (repo / "tracked.txt").write_text("staged\n")
+        self.git(repo, "add", "tracked.txt")
+        (repo / "tracked.txt").unlink()
+        self.assertIn("copied 1 changed file first.", self.run_tool("save", "--worktree", str(repo)))
+
     def test_one_checkout_is_copied_while_a_full_pass_holds_the_store_but_not_while_it_prunes(self):
         repo = self.repo()
         self.run_tool("save")
@@ -754,6 +797,7 @@ class Case(unittest.TestCase):
         done = subprocess.run([sys.executable, "-I", "-c", code, str(SCRIPT), *args],
                               env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
 
     def test_list_survives_a_copy_pruned_while_it_reads(self):
         repo = self.repo()

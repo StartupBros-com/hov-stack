@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
@@ -43,7 +45,10 @@ func main() {
 
 // before copies the checkout this call could take changes from.
 func before(args []string) {
-	defer func() { _ = recover() }() // nothing that goes wrong here may hold git back
+	// Nothing that goes wrong here may hold git back: not a fault, and not a reader of
+	// standard error that has gone, whose signal would end this process.
+	defer func() { _ = recover() }()
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	c := read(args)
 	for range 5 { // an alias may name another alias
 		if c.command == "" || own[c.command] {
@@ -53,6 +58,9 @@ func before(args []string) {
 		if len(words) == 0 || strings.HasPrefix(words[0], "!") {
 			return
 		}
+		for i, word := range words {
+			words[i] = strings.Trim(word, `'"`)
+		}
 		c = read(append(append(append([]string{}, c.global...), words...), c.rest...))
 	}
 	loses, ignored, tree := c.discards()
@@ -61,13 +69,29 @@ func before(args []string) {
 	}
 	at := c.global
 	if tree != "" {
-		at = append(append([]string{}, at...), "-C", tree)
+		at = append(append([]string{}, at...), "-C", worktree(ask(at, "worktree", "list", "--porcelain"), tree))
 	}
 	top := ask(at, "rev-parse", "--show-toplevel")
 	if top == "" || (everywhere == "" && keep.Here().Temporary(top)) {
 		return
 	}
 	copyFirst(top, ignored)
+}
+
+// worktree is the folder `git worktree remove` takes for name: the one worktree whose
+// path ends in it, else the path itself.
+func worktree(list, name string) string {
+	var found []string
+	for _, line := range strings.Split(list, "\n") {
+		path, ok := strings.CutPrefix(line, "worktree ")
+		if ok && !filepath.IsAbs(name) && strings.HasSuffix(path, "/"+strings.TrimSuffix(name, "/")) {
+			found = append(found, path)
+		}
+	}
+	if len(found) == 1 {
+		return found[0]
+	}
+	return name
 }
 
 // ask runs the real git and returns what it printed, or nothing when it fails.
@@ -87,14 +111,12 @@ func ask(global []string, args ...string) string {
 
 func copyFirst(top string, ignored bool) {
 	saver := os.Getenv("HOV_GUARD_SAVER")
-	if saver == "" {
-		config := os.Getenv("CLAUDE_CONFIG_DIR")
-		if config == "" {
-			config = filepath.Join(os.Getenv("HOME"), ".claude")
+	for _, config := range []string{os.Getenv("CLAUDE_CONFIG_DIR"), filepath.Join(os.Getenv("HOME"), ".claude")} {
+		if path := filepath.Join(config, "scripts", "work-copies.py"); saver == "" && config != "" && exists(path) {
+			saver = path
 		}
-		saver = filepath.Join(config, "scripts", "work-copies.py")
 	}
-	if _, err := os.Stat(saver); err != nil {
+	if !exists(saver) {
 		return // this machine keeps no work copies
 	}
 	args := []string{"-IB", saver, "save", "--worktree", top}
@@ -112,4 +134,9 @@ func copyFirst(top string, ignored bool) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "hov-guard: the changed files in %s were not copied before this git command (%v)\n", top, err)
 	}
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

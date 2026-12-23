@@ -100,23 +100,25 @@ Then git runs with the arguments it was given. The stand-in refuses nothing. Whe
 
 It copies before:
 
-- `reset --hard` and `--merge`; `checkout` of a path, or with `-f`; `restore`, unless only `--staged`; `switch -f` and `--discard-changes`;
-- `clean`, unless `-n`; `rm -f`, unless `--cached`; `read-tree --reset`; `checkout-index -f`;
+- `reset --hard` and `--merge`; `checkout` of a path, or with `-f` or `-m`; `restore`, unless only `--staged`; `switch -f`, `-m` and `--discard-changes`;
+- `clean`, unless `-n`; `rm -f`, unless `--cached`; `mv -f`; `apply -R`; `read-tree --reset`; `checkout-index -f`;
 - `--abort` and `--skip` of a merge, rebase, cherry-pick, revert or `am`;
 - `worktree remove`, of the worktree it names.
 
-An alias is read as what it stands for, and `-C`, `--git-dir` and `--work-tree` are followed. The copy holds modified, staged and untracked files. Ignored files are in it only for `clean -x`, `clean -X` and `worktree remove`, which take them too, and then not the ones inside an ignored folder such as `node_modules`.
+An alias is read as what it stands for, and `-C`, `--git-dir` and `--work-tree` are followed. The copy holds modified, staged and untracked files. Ignored files are in it only for `clean -x`, `clean -X` and `worktree remove`, which take them too, and then not the ones inside an ignored folder such as `node_modules`. Such a file can hold a secret (`.env`); the store is readable by its owner only and drops a copy after seven days.
 
 **Install and switch on.** The installer above builds both stand-ins, and whatever puts the folder on `PATH` for `rm` puts `git` there too. `HOV_GUARD_GIT=off` in the environment turns this one off by itself. It needs a store that `work-copies.timer` or one `work-copies.py save` has made; without one it does nothing. `HOV_GUARD_SAVER` names another `work-copies.py`.
 
-**What it costs.** About 2 ms on every `git` call (medians of 40 calls on one busy workstation: `rev-parse` 3.3 ms against 1.5 ms, `status` 8.7 ms against 7.0 ms), and about 0.1 s more on a call that discards something. The first copy of a checkout with 978 changed files took 1.4 s, and the next one 0.25 s.
+**What it costs.** 2 to 4 ms on every `git` call (medians of 40 calls on one busy workstation: `rev-parse` 3.3 ms against 1.5 ms at one load, 6.0 ms against 2.2 ms at twice that), and 0.1 to 0.2 s more on a call that discards something. The first copy of a checkout with 978 changed files took 1.4 s.
 
 **What it does not see.**
 
 - A program that calls `/usr/bin/git` by full path, uses a Git library, or overwrites a file itself. It runs only where the folder is on `PATH`, as [above](#the-rm-stand-in-linux-off-by-default).
 - A script that git itself starts: a hook, an alias that begins with `!`, `rebase --exec`. Git puts its own program folder first on `PATH` for those.
 - Files over 5 MB, ignored files past the first 1,000, and submodules, which the store leaves out. The line it prints counts the files it left out.
-- A checkout in a temporary folder, which it does not copy.
+- An ignored file that a branch, a merge or a hard reset overwrites because the other side tracks it, or that `sparse-checkout` removes.
+- An edit that another agent saves in the last moment before git runs. The copier looks again until nothing has moved, up to four times, and git starts right after. Edits timed to land in that gap were lost over 10 to 20 ms with 3 changed files, and up to 0.1 s with 1,000 on a loaded machine; without the second look it was 80 ms and 0.4 s.
+- A checkout in a temporary folder, which it does not copy. A bare repository with a work tree of its own (dotfiles are often kept that way): the copy fails, says so, and git runs.
 - A stash that is dropped. Its commit stays in the repository until `git gc` removes it.
 - The loss of the disk. The store is on this machine.
 

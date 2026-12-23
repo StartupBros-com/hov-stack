@@ -67,6 +67,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 MARKER = "WORK-COPIES-STORE"
 MAX_FILE = 5 * 1024 * 1024
 MAX_IGNORED = 1000
+LOOKS = 4  # at one checkout, for a caller about to discard what is in it
 GIT_TIMEOUT = 120
 PRUNE_EVERY = 6 * 3600
 # A repository's commit copies share packs. Start over after this many, so a
@@ -288,8 +289,9 @@ class Store:
         return None, None
 
     def keep(self, key, record, same_as):
-        """Store a record. An unchanged state only marks the last copy current.
+        """Store a record; return (its file name, whether it is new).
 
+        An unchanged state only marks the last copy current.
         A copy's mtime is the last time it described the source, which is what
         pruning ages: a state that held for a month and was then reset is kept
         for the full age after the reset.
@@ -309,13 +311,13 @@ class Store:
             else:  # only stat data moved: remember it, keep the time taken
                 record["taken"] = last.get("taken")
                 self.write(json.dumps(record).encode(), "copies", key, name)
-            return False
+            return name, False
         if last is None and not holds(record):
-            return False  # nothing to lose, and nothing was lost
+            return None, False  # nothing to lose, and nothing was lost
         stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime(record["taken"]))
         stamp += "%06dZ" % int(record["taken"] % 1 * 1e6)
         self.write(json.dumps(record).encode(), "copies", key, stamp + ".json")
-        return True
+        return stamp + ".json", True
 
 
 def quiet_filters(worktree):
@@ -709,22 +711,21 @@ def save_one(store, path, ignored):
     store.flush = False
     tree = next((t for t in trees if os.path.realpath(t["worktree"]) == top), None) or described(top)
     with store.writers(fcntl.LOCK_SH):
-        save_worktree(store, repo, tree, {t["worktree"] for t in trees}, ignored)
-        name, record = store.latest(digest(tree["worktree"]))
-    files, _, left = tally(record or {"entries": []})
+        # Someone may save a file that was already copied while the rest still is, so
+        # look again until nothing moved. The copy is known by its name: a full pass or
+        # another caller may have added a later one by now.
+        for _ in range(LOOKS):
+            name, new = save_worktree(store, repo, tree, {t["worktree"] for t in trees}, ignored)
+            if not new:
+                break
+        entries = store.load(digest(tree["worktree"]), name)["entries"] if name else []
+    left = sum(e["t"] == "skipped" for e in entries)
+    files = len({e["p"] for e in entries if e["t"] not in ("deleted", "skipped")})  # one, if staged too
     if files or left:
         print("work-copies: copied %d changed file%s first%s. To get them back: %s restore %s.%s <new empty folder>"
               % (files, "" if files == 1 else "s", ", left out %d" % left if left else "",
                  os.path.join(HERE, os.path.basename(__file__)), digest(tree["worktree"]), name[:-5]))
     return 0
-
-
-def tally(record):
-    """How many files a copy holds, how many were deleted and how many it left out."""
-    entries = [e for e in record["entries"] if not e.get("staged")]
-    gone = sum(e["t"] == "deleted" for e in entries)
-    left = sum(e["t"] == "skipped" for e in entries)
-    return len(entries) - gone - left, gone, left
 
 
 def save(store):
@@ -762,7 +763,7 @@ def save(store):
         new, failed, unwritten = 0, 0, False
         for path, job in jobs:
             try:
-                new += job.result()
+                new += job.result()[1]
             except Exception as error:  # one bad repository never stops the rest
                 errors.append("%s: %s" % (path, error))
                 failed += 1
@@ -879,7 +880,10 @@ def show(store, match, limit):
             if match and not any(match in path for path in held):
                 continue
             if record["kind"] == "files":
-                what = "%d files, %d deleted, %d left out" % tally(record)
+                entries = [e for e in record["entries"] if not e.get("staged")]
+                gone = sum(e["t"] == "deleted" for e in entries)
+                left = sum(e["t"] == "skipped" for e in entries)
+                what = "%d files, %d deleted, %d left out" % (len(entries) - gone - left, gone, left)
             else:
                 what = "%d unpushed commits, %d tips" % (record["count"], len(record["tips"]))
             rows.append((record["taken"], current, "%s.%s" % (key, name[:-5]), record, what))

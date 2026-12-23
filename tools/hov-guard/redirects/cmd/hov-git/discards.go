@@ -60,7 +60,7 @@ func (c call) discards() (loses, ignored bool, tree string) {
 		return c.checkout(), false, ""
 	case "switch":
 		o := options(c.rest, "cC")
-		return o.short['f'] || o.has("--force") || o.has("--discard-changes"), false, ""
+		return o.short['f'] || o.has("--force") || o.has("--discard-changes") || o.short['m'] || o.has("--merge"), false, ""
 	case "restore":
 		o := options(c.rest, "sU")
 		staged := o.short['S'] || o.has("--staged")
@@ -68,9 +68,12 @@ func (c call) discards() (loses, ignored bool, tree string) {
 	case "clean":
 		o := options(c.rest, "e")
 		return !o.short['n'] && !o.has("--dry-run"), o.short['x'] || o.short['X'], ""
-	case "rm":
+	case "rm", "mv":
 		o := options(c.rest, "")
 		return (o.short['f'] || o.has("--force")) && !o.has("--cached") && !o.short['n'] && !o.has("--dry-run"), false, ""
+	case "apply": // git diff | git apply -R
+		o := options(c.rest, "pC")
+		return (o.short['R'] || o.has("--reverse")) && !o.has("--check") && !o.has("--cached"), false, ""
 	case "merge", "rebase", "cherry-pick", "revert", "am":
 		o := options(c.rest, "")
 		return o.has("--abort") || o.has("--skip"), false, ""
@@ -95,7 +98,7 @@ func (c call) discards() (loses, ignored bool, tree string) {
 func (c call) checkout() bool {
 	o := options(c.rest, "bB")
 	switch {
-	case o.short['f'] || o.has("--force"):
+	case o.short['f'] || o.has("--force") || o.short['m'] || o.has("--merge"):
 		return true
 	case o.short['b'] || o.short['B'] || o.has("--orphan"):
 		return false
@@ -104,9 +107,10 @@ func (c call) checkout() bool {
 	case len(o.operands) == 0:
 		return false
 	}
-	// One word: a branch, or a path to put back.
+	// One word: a branch, or a path to put back. Where the worktree is named apart from
+	// the folder the call runs in, the path may be in either.
 	word := o.operands[0]
-	if strings.HasPrefix(word, ":") || strings.ContainsAny(word, "*?[") {
+	if strings.HasPrefix(word, ":") || strings.ContainsAny(word, "*?[") || c.elsewhere() {
 		return true
 	}
 	if !filepath.IsAbs(word) {
@@ -114,6 +118,15 @@ func (c call) checkout() bool {
 	}
 	_, err := os.Lstat(word)
 	return err == nil
+}
+
+func (c call) elsewhere() bool {
+	for _, arg := range c.global {
+		if strings.HasPrefix(arg, "--git-dir") || strings.HasPrefix(arg, "--work-tree") {
+			return true
+		}
+	}
+	return os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != ""
 }
 
 // folder is where the call runs, after every -C.
@@ -173,7 +186,7 @@ func options(args []string, taking string) parsed {
 // has reports a long option, given in full or shortened as git allows.
 func (o parsed) has(name string) bool {
 	for _, given := range o.long {
-		if len(given) > 3 && strings.HasPrefix(name, given) {
+		if len(given) > 2 && strings.HasPrefix(name, given) {
 			return true
 		}
 	}

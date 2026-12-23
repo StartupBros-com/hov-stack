@@ -52,6 +52,10 @@ func TestDiscards(t *testing.T) {
 		"-C sub checkout deep.txt":         "yes",
 		"checkout -- gone.txt":             "yes",
 		"checkout HEAD file.txt":           "yes",
+		"checkout -m main":                 "yes",
+		"checkout --f main":                "yes",
+		"--work-tree=x checkout main":      "yes",
+		"reset --h":                        "yes",
 		"checkout -f main":                 "yes",
 		"checkout -qf main":                "yes",
 		"checkout --force -b new":          "yes",
@@ -60,6 +64,7 @@ func TestDiscards(t *testing.T) {
 		"switch -c feat":                   "no",
 		"switch -cf":                       "no",
 		"switch -f main":                   "yes",
+		"switch -m main":                   "yes",
 		"switch --discard-changes main":    "yes",
 		"restore file.txt":                 "yes",
 		"restore -s HEAD~1 file.txt":       "yes",
@@ -76,6 +81,12 @@ func TestDiscards(t *testing.T) {
 		"rm file.txt":                      "no",
 		"rm -f file.txt":                   "yes",
 		"rm -f --cached file.txt":          "no",
+		"mv file.txt other":                "no",
+		"mv -f file.txt other":             "yes",
+		"apply x.patch":                    "no",
+		"apply -R":                         "yes",
+		"apply -p1 --reverse x.patch":      "yes",
+		"apply --check -R x.patch":         "no",
 		"merge main":                       "no",
 		"merge --abort":                    "yes",
 		"rebase --skip":                    "yes",
@@ -174,7 +185,7 @@ func setUp(t *testing.T, flags string) bench {
 		"WORK_COPIES_DIR="+root+"/store", "HOV_GUARD_SAVER="+saver, "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
 	b.sh(b.repo, `git init -q -b main && echo old >tracked.txt && printf '.env\nnode_modules\n' >.gitignore &&
-		git add . && git commit -qm base && git config alias.co checkout && git config alias.back 'co -q --' &&
+		git add . && git commit -qm base && git config alias.co checkout && git config alias.back 'co -q --' && git config alias.undo "'reset' -q \"--hard\"" &&
 		python3 -I "$HOV_GUARD_SAVER" save >/dev/null`)
 	return b
 }
@@ -228,6 +239,10 @@ func TestWhatAScriptDiscardsComesBack(t *testing.T) {
 		{"restore", edit + "git restore tracked.txt", []string{"tracked.txt"}},
 		{"clean", edit + "git clean -qfdx", []string{"new/a.txt", ".env"}},
 		{"alias", edit + "git back tracked.txt", []string{"tracked.txt"}},
+		{"alias with quotes", edit + "git undo", []string{"tracked.txt"}},
+		{"reverse patch", edit + "git diff | git apply -R", []string{"tracked.txt"}},
+		{"worktree named", edit + "cd / && git --git-dir='" + b.repo + "/.git' --work-tree='" + b.repo + "' checkout -q tracked.txt", []string{"tracked.txt"}},
+		{"worktree in the environment", edit + "cd / && GIT_DIR='" + b.repo + "/.git' GIT_WORK_TREE='" + b.repo + "' git checkout -q tracked.txt", []string{"tracked.txt"}},
 		{"-C", edit + "cd / && git -C '" + b.repo + "' reset -q --hard", []string{"tracked.txt"}},
 		{"conflict", `git checkout -q -b side && echo side >tracked.txt && git commit -qam side &&
 			git checkout -q main && echo main >tracked.txt && git commit -qam main && ! git merge side >/dev/null 2>&1
@@ -261,6 +276,10 @@ func TestARemovedWorktreeComesBackWithItsIgnoredFile(t *testing.T) {
 	if _, err := os.Stat(files + "/node_modules"); err == nil {
 		t.Error("an ignored folder was copied")
 	}
+
+	// git takes the end of a worktree's path for its name, from any folder.
+	_, stderr = b.sh(b.repo, `git worktree add -q ../more/side && echo KEY=3 >../more/side/.env && git worktree remove side`)
+	b.holds(b.restored(stderr)+"/.env", "KEY=3\n")
 }
 
 // Output, exit codes and odd arguments are git's own, and nothing extra is said where
@@ -302,6 +321,19 @@ func TestGitRunsWhateverHappensToTheCopy(t *testing.T) {
 	if !strings.HasPrefix(stdout, "HEAD is now at ") || !strings.Contains(stderr, "no room") || !strings.Contains(stderr, "were not copied") {
 		t.Errorf("a copy that failed: stdout %q stderr %q", stdout, stderr)
 	}
+}
+
+// Whoever read standard error may be gone, as with `| head -1`.
+func TestGitRunsWhenNobodyReadsTheWayBack(t *testing.T) {
+	b := setUp(t, "-X main.everywhere=yes")
+	b.sh(b.repo, "echo x >tracked.txt; { echo start; sleep 0.3; git checkout -q -- tracked.txt; } 2>&1 | head -1")
+	for range 100 { // the shell need not wait for the first half
+		if got, _ := os.ReadFile(b.repo + "/tracked.txt"); string(got) == "old\n" {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Error("git did not run")
 }
 
 func TestATemporaryCheckoutIsNotCopied(t *testing.T) {
