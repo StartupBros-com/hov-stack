@@ -6,8 +6,8 @@
 // returns, not the input the agent sent (code.claude.com/docs/en/hooks,
 // updatedInput: "Claude Code evaluates permission rules ... against the input
 // your hook returns"). A hook that wraps the whole command in one quoted
-// argument (heavy-job-admission) or replaces it with `bash <script>`
-// (shape-rewrite) therefore hides every subcommand from those rules:
+// argument (heavy-job-admission) therefore hides every subcommand from those
+// rules:
 // `pnpm build && pnpm publish` would run past a `Bash(pnpm publish:*)` deny.
 // Before such a rewrite, the hook asks this module, and leaves the command
 // untouched when a rule could apply, so Claude Code applies it to the text the
@@ -133,9 +133,9 @@ function settingsFiles({ cwd, env = process.env } = {}) {
   return [...new Set(files)];
 }
 
-/** The Bash deny and ask rules in `files`, plus any file that could not be read. */
-function loadBashRules(files) {
-  const rules = [];
+/** The `permissions` object of each readable file in `files`, plus any file that could not be read. */
+function readPermissions(files) {
+  const entries = [];
   const unreadable = [];
   for (const file of files) {
     let text;
@@ -154,7 +154,16 @@ function loadBashRules(files) {
       continue;
     }
     const perms = settings && typeof settings === 'object' ? settings.permissions : null;
-    if (!perms || typeof perms !== 'object') continue;
+    if (perms && typeof perms === 'object') entries.push({ file, perms });
+  }
+  return { entries, unreadable };
+}
+
+/** The Bash deny and ask rules in `files`, plus any file that could not be read. */
+function loadBashRules(files) {
+  const { entries, unreadable } = readPermissions(files);
+  const rules = [];
+  for (const { file, perms } of entries) {
     for (const kind of ['deny', 'ask']) {
       if (!Array.isArray(perms[kind])) continue;
       for (const rule of perms[kind]) {
@@ -164,6 +173,40 @@ function loadBashRules(files) {
     }
   }
   return { rules, unreadable };
+}
+
+/**
+ * Every deny rule in `files`, in any form, for a harness that applies Claude Code's deny list
+ * itself (omp/extension). Each is { rule, tool, spec, file }: `tool` is the name before any
+ * parenthesis, `spec` the text inside it, or null for a bare tool name. A Bash rule also
+ * carries `pattern`, as loadBashRules gives it. A rule that is not a string counts as
+ * unreadable, so a caller that fails closed refuses rather than skips it.
+ */
+function loadDenyRules(files) {
+  const { entries, unreadable } = readPermissions(files);
+  const rules = [];
+  for (const { file, perms } of entries) {
+    if (perms.deny === undefined) continue;
+    if (!Array.isArray(perms.deny)) {
+      unreadable.push(file);
+      continue;
+    }
+    for (const rule of perms.deny) {
+      if (typeof rule !== 'string' || !rule.trim()) {
+        unreadable.push(file);
+        continue;
+      }
+      const r = rule.trim();
+      const open = r.indexOf('(');
+      const parenthesised = open > 0 && r.endsWith(')');
+      const tool = parenthesised ? r.slice(0, open).trim() : r;
+      const spec = parenthesised ? r.slice(open + 1, -1) : null;
+      const entry = { rule, tool, spec, file };
+      if (tool === 'Bash') entry.pattern = bashPattern(r);
+      rules.push(entry);
+    }
+  }
+  return { rules, unreadable: [...new Set(unreadable)] };
 }
 
 /** The text inside Bash(...), '' for a bare Bash rule, null for anything else. */
@@ -201,15 +244,17 @@ function collect(text, depth, scan, deadline) {
   const toks = shellTokens(text, { preserveWords: true });
   const ops = toks.ops || [];
   const meta = toks.meta || [];
-  let stream = '';
+  const streamParts = [];
+  let streamLen = 0;
   const starts = [];
   const append = (word, isStart) => {
     if (isStart) {
-      starts.push(stream.length);
+      starts.push(streamLen);
       const slash = Math.max(word.lastIndexOf('/'), word.lastIndexOf('\\'));
-      if (slash >= 0 && slash < word.length - 1) starts.push(stream.length + slash + 1);
+      if (slash >= 0 && slash < word.length - 1) starts.push(streamLen + slash + 1);
     }
-    stream += `${word} `;
+    streamParts.push(word, ' ');
+    streamLen += word.length + 1;
   };
   let atStart = true;
   let wrapped = false;
@@ -250,7 +295,7 @@ function collect(text, depth, scan, deadline) {
     atStart = false;
     if (WRAPPERS.has(basename(word))) wrapped = true;
   }
-  if (starts.length) scan.streams.push({ stream, starts });
+  if (starts.length) scan.streams.push({ stream: streamParts.join(''), starts });
 }
 
 /**
@@ -328,13 +373,12 @@ function looseMatch(pattern, words, haystack) {
 }
 
 /**
- * @param {string} command the Bash command the agent sent
- * @param {{cwd?: string, env?: object, deadline?: number}} opts
- * @returns {{applies: boolean, reason?: string}}
+ * The first of `rules` (each with a `pattern`, as loadBashRules or loadDenyRules give it) that
+ * could match `command`. Over-inclusive in the same way as permissionRuleMayApply: a command
+ * that cannot be scanned in time counts as matching.
+ * @returns {{applies: boolean, reason?: string, rule?: object}}
  */
-function permissionRuleMayApply(command, { cwd, env = process.env, deadline } = {}) {
-  const { rules, unreadable } = loadBashRules(settingsFiles({ cwd, env }));
-  if (unreadable.length) return { applies: true, reason: `unreadable settings file ${unreadable[0]}` };
+function bashRulesMayApply(command, rules, { deadline } = {}) {
   if (!rules.length) return { applies: false };
   const text = String(command);
   const haystack = `${text.toLowerCase()}\n${normalize(text)}`;
@@ -347,15 +391,31 @@ function permissionRuleMayApply(command, { cwd, env = process.env, deadline } = 
   }
   for (const r of rules) {
     if (Date.now() > until) return { applies: true, reason: 'command ran out of time checking against permission rules' };
-    if (ruleMayMatch(r.pattern, scan, haystack)) return { applies: true, reason: `${r.kind} rule ${r.rule} (${r.file})` };
+    if (ruleMayMatch(r.pattern, scan, haystack)) {
+      return { applies: true, reason: `${r.kind || 'deny'} rule ${r.rule} (${r.file})`, rule: r };
+    }
   }
   return { applies: false };
 }
 
+/**
+ * @param {string} command the Bash command the agent sent
+ * @param {{cwd?: string, env?: object, deadline?: number}} opts
+ * @returns {{applies: boolean, reason?: string}}
+ */
+function permissionRuleMayApply(command, { cwd, env = process.env, deadline } = {}) {
+  const { rules, unreadable } = loadBashRules(settingsFiles({ cwd, env }));
+  if (unreadable.length) return { applies: true, reason: `unreadable settings file ${unreadable[0]}` };
+  const { applies, reason } = bashRulesMayApply(command, rules, { deadline });
+  return applies ? { applies, reason } : { applies };
+}
+
 module.exports = {
   permissionRuleMayApply,
+  bashRulesMayApply,
   settingsFiles,
   loadBashRules,
+  loadDenyRules,
   commandWords,
   MANAGED_DIR_ENV,
 };

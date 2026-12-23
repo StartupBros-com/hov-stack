@@ -6,7 +6,7 @@
 #   vastai  ~/.local/share/vastai-cli/venv with vastai. bin/vastai runs
 #           <venv>/bin/vastai; VASTAI_VENV moves the venv, as it does for the wrapper.
 #
-# Usage:  venv-install.sh <gsc|vastai> [install|check] [--uv PATH]
+# Usage:  venv-install.sh <gsc|vastai> [install|check|show] [--uv PATH]
 #   install  make the venv hold the pins (a no-op when it already does). A venv
 #            whose python is missing or does not run is moved to
 #            ~/.local/lib/tool-backups/<name>-venv.<time> first; a working venv
@@ -14,6 +14,9 @@
 #            per venv: a lock beside it (flock, or a lock directory where flock
 #            is absent, as on macOS); a second run waits, then rechecks.
 #   check    exit 0 when the venv holds the pins, 1 otherwise (no lock, no network)
+#   show     print one tab-separated line, `<venv path> <lock file> <pins, space separated>`,
+#            and nothing else (no lock, no network). scripts/venv-update.sh reads the pins
+#            and the venv from here, so the PINS below stay the one place they are written.
 #
 # Holding the pins means: <venv>/bin/python runs, every pinned distribution
 # reports its pinned version, the listed modules import, and for vastai
@@ -31,7 +34,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: venv-install.sh <gsc|vastai> [install|check] [--uv PATH]" >&2
+  echo "usage: venv-install.sh <gsc|vastai> [install|check|show] [--uv PATH]" >&2
   exit 64
 }
 
@@ -49,6 +52,7 @@ while [ $# -gt 0 ]; do
     --uv=*) UV=${1#--uv=}; shift ;;
     install|--install) [ -z "$MODE" ] || usage; MODE=install; shift ;;
     check|--check) [ -z "$MODE" ] || usage; MODE=check; shift ;;
+    show|--show) [ -z "$MODE" ] || usage; MODE=show; shift ;;
     gsc|vastai) [ -z "$NAME" ] || usage; NAME=$1; shift ;;
     *) usage ;;
   esac
@@ -81,6 +85,10 @@ case $NAME in
   vastai)
     VENV=${VASTAI_VENV:-$ROOT/.local/share/vastai-cli/venv}
     PINS=(vastai==1.8.3)
+    # vastai.cli.main is the vendor entry point's module: importing it loads requests and the
+    # rest of vastai's dependencies, with no network and no key, so a dependency upgrade that
+    # breaks vastai fails the check. Running the binary would contact console.vast.ai.
+    MODULES=(vastai.cli.main)
     BIN_CHECK=bin/vastai
     ;;
 esac
@@ -139,6 +147,11 @@ PY
 show_log() {
   tail -n 20 "$1" | sed -E -e 's#(://)[^/@[:space:]]+@#\1[redacted]@#g' -e 's/^/    /' >&2
 }
+
+if [ "$MODE" = show ]; then
+  printf '%s\t%s\t%s\n' "$VENV" "$LOCK" "${PINS[*]}"
+  exit 0
+fi
 
 if [ "$MODE" = check ]; then
   if converged; then

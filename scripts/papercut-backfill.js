@@ -68,7 +68,7 @@ const PERMISSION_RE = new RegExp([
 
 function usage(msg) {
   if (msg) process.stderr.write(`papercut-backfill: ${msg}\n`);
-  process.stderr.write('usage: papercut-backfill.js [--days N] [--dry-run] [--projects DIR] [--coverage FILE]\n');
+  process.stderr.write('usage: papercut-backfill.js [--days N] [--dry-run] [--projects DIR] [--agy-brain DIR] [--coverage FILE]\n');
   process.exit(2);
 }
 
@@ -78,15 +78,29 @@ function parseArgs(argv) {
     days: 8,
     dryRun: false,
     projects: path.join(configDir || path.join(os.homedir(), '.claude'), 'projects'),
+    agyBrain: null,
     coverage: null,
   };
+  let explicitProjects = false;
+  let explicitAgyBrain = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--days') opts.days = Number(argv[++i]);
-    else if (a === '--projects') opts.projects = argv[++i];
+    else if (a === '--projects') { opts.projects = argv[++i]; explicitProjects = true; }
+    else if (a === '--agy-brain') { opts.agyBrain = argv[++i]; explicitAgyBrain = true; }
     else if (a === '--coverage') opts.coverage = argv[++i];
     else usage(`unknown argument: ${a}`);
+  }
+  if (!explicitAgyBrain) {
+    if (process.env.AGY_BRAIN_DIR !== undefined) {
+      opts.agyBrain = process.env.AGY_BRAIN_DIR.trim() || null;
+    } else if (!explicitProjects && !configDir) {
+      const def = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+      if (fs.existsSync(def)) opts.agyBrain = def;
+    }
+  } else if (!opts.agyBrain) {
+    opts.agyBrain = null;
   }
   if (!Number.isFinite(opts.days) || opts.days <= 0) usage('--days needs a positive number');
   if (!opts.projects) usage('--projects needs a directory');
@@ -294,6 +308,95 @@ function scanFile(file, cutoffMs, store, tools, dryRun) {
   }
 }
 
+function* agyTranscripts(brainRoot, cutoffMs, stats) {
+  let entries;
+  try { entries = fs.readdirSync(brainRoot, { withFileTypes: true }); } catch (e) {
+    stats.scanErrors += 1;
+    process.stderr.write(`papercut-backfill: unreadable agy brain ${brainRoot}: ${(e && e.code) || e}\n`);
+    return;
+  }
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const p = path.join(brainRoot, e.name, '.system_generated', 'logs', 'transcript_full.jsonl');
+    try {
+      const st = fs.statSync(p);
+      if (st.isFile() && st.mtimeMs >= cutoffMs) yield { file: p, sessionId: e.name };
+    } catch { /* no transcript_full.jsonl */ }
+  }
+}
+
+const AGY_EXIT_RE = /^Command exited with code (\d+)\./m;
+const AGY_CD_RE = /^\s*cd\s+(?:'([^']+)'|"([^"]+)"|([^\s;&|]+))\s*(?:&&|;)/;
+
+function agyCommandCwd(cmd) {
+  const m = AGY_CD_RE.exec(String(cmd || ''));
+  const dir = m && (m[1] || m[2] || m[3]);
+  if (dir && path.isAbsolute(dir)) return dir;
+  return os.homedir();
+}
+
+function scanAgyFile(file, sessionId, cutoffMs, store, tools, dryRun) {
+  const pendingCalls = [];
+  for (const raw of lines(file)) {
+    const r = parse(raw);
+    if (!r || typeof r !== 'object') continue;
+    if (r.type === 'PLANNER_RESPONSE') {
+      pendingCalls.length = 0;
+      if (Array.isArray(r.tool_calls)) {
+        for (const tc of r.tool_calls) pendingCalls.push(tc);
+      }
+      continue;
+    }
+    if (r.type === 'USER_INPUT' || r.type === 'CHECKPOINT') {
+      pendingCalls.length = 0;
+      continue;
+    }
+    if (r.type !== 'GENERIC') continue;
+    const call = pendingCalls.length ? pendingCalls.shift() : null;
+    if (!call || call.name !== 'run_command' || r.status !== 'DONE') continue;
+    const t = Date.parse(r.created_at || r.timestamp);
+    if (!(t >= cutoffMs)) continue;
+    const content = typeof r.content === 'string' ? r.content : '';
+    if (!content || content.includes('Encountered error in tool execution:')) continue;
+    const m = AGY_EXIT_RE.exec(content);
+    if (!m) continue;
+    const exitCode = Number(m[1]);
+    if (!Number.isFinite(exitCode) || exitCode === 0) continue;
+
+    let body = '';
+    const outIdx = content.indexOf('Command output:\n');
+    if (outIdx !== -1) {
+      body = content.slice(outIdx + 'Command output:\n'.length).replace(/\r\n/g, '\n').trim();
+    }
+    const cmd = (call.args && typeof call.args.CommandLine === 'string') ? call.args.CommandLine : '';
+    const cwd = agyCommandCwd(cmd);
+    const errorText = body ? `Exit code ${exitCode}\n${body}` : `Exit code ${exitCode}`;
+
+    const line = papercut.record({
+      tool_name: 'Bash',
+      tool_input: { command: cmd },
+      error: errorText,
+      cwd,
+      session_id: sessionId,
+      agent_id: '',
+    });
+    if (!line) { bump(tools, 'Bash', 'filtered'); continue; }
+    const rec = JSON.parse(line);
+    bump(tools, 'Bash', 'tagged');
+    const stepIdx = r.step_index !== undefined && r.step_index !== null ? String(r.step_index) : String(t);
+    const tu = `agy:${String(sessionId).slice(-8)}:${stepIdx}`;
+    if (store.tus.has(tu)) { bump(tools, 'Bash', 'already'); continue; }
+    if (matched(store, rec, t)) { bump(tools, 'Bash', 'captured_tagged'); continue; }
+    const out = stamp(line, new Date(t).toISOString(), tu);
+    if (!out || (!dryRun && !papercut.appendRecord(cwd, out, { keepMtime: true }))) {
+      bump(tools, 'Bash', 'dropped');
+      continue;
+    }
+    store.tus.add(tu);
+    bump(tools, 'Bash', 'backfilled');
+  }
+}
+
 function writeCoverage(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
@@ -364,6 +467,15 @@ function scanAll(opts) {
     try { scanFile(file, cutoffMs, store, tools, opts.dryRun); } catch (e) {
       stats.scanErrors += 1;
       process.stderr.write(`papercut-backfill: skipped ${file}: ${e && e.message ? e.message : e}\n`);
+    }
+  }
+  if (opts.agyBrain && fs.existsSync(opts.agyBrain)) {
+    for (const { file, sessionId } of agyTranscripts(opts.agyBrain, cutoffMs, stats)) {
+      files += 1;
+      try { scanAgyFile(file, sessionId, cutoffMs, store, tools, opts.dryRun); } catch (e) {
+        stats.scanErrors += 1;
+        process.stderr.write(`papercut-backfill: skipped ${file}: ${e && e.message ? e.message : e}\n`);
+      }
     }
   }
   const totals = Object.fromEntries(COUNTERS.map((k) => [k, 0]));

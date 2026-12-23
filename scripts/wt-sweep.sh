@@ -24,6 +24,8 @@
 #   no remote configured ..................... bundle --all as backup, leave worktree in place
 #   recently active / under /tmp or .claude/jobs ..... SKIP (a live job owns it)
 #   any live process has its cwd inside ...... SKIP (/proc scan — mtime alone is not liveness)
+#   a docker container bind-mounts it ........ SKIP (lib/docker_mounts.py, running or exited;
+#                                               docker that cannot answer holds: hov-stack#1413)
 #   locked (git worktree lock) ............... SKIP, before any other check
 #   a Claude Code job/session holds it ....... SKIP (lib/wt_session_hold.py; a done job holds the
 #                                               worktree it is bound to for WT_RESUMABLE_HOURS (24)
@@ -84,8 +86,6 @@ LIB="${WT_SWEEP_LIB:-$(dirname "$(readlink -f "$0")")/lib}"
 . "$LIB/wt-roots.sh"
 # Merged-PR anchors (refs/remotes/pr-merged/<branch>) written by wt-done.sh: the
 # anchor-excluded unshipped count and the orphan listing are shared, not copied.
-# Missing lib = refuse to run: this script has no errexit, so without the guard every
-# unshipped count would read empty, i.e. 0, and the clean path force-removes.
 # shellcheck source=SCRIPTDIR/lib/wt-anchor.sh
 . "$LIB/wt-anchor.sh" 2>/dev/null || { echo "wt-sweep: cannot load $LIB/wt-anchor.sh" >&2; exit 1; }
 # Session holds, ignored-deliverable rescue and detached-HEAD pins (hov-stack#384).
@@ -107,8 +107,6 @@ now=$(date +%s); declare -A seen locked
 n_rm=0; n_keep=0; n_drop=0; n_bundle=0; n_skip=0; n_leave=0; n_route=0; n_anchor=0; n_resume=0
 n_locked=0; n_idle=0
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-# shellcheck source=SCRIPTDIR/lib/pr-owner-state.sh
-. "$HERE/lib/pr-owner-state.sh" || { echo 'wt-sweep: cannot load PR-owner state contract' >&2; exit 1; }
 ROUTE_RESOLVER="${REPO_ROUTE_RESOLVER:-$HERE/repo-route.py}"
 # This scan happens before `worktree prune` and every removal path. A verified,
 # registered canonical common-dir may proceed to the existing safety gates even
@@ -245,15 +243,55 @@ alive(){ python3 "${LIB:?}/proc_liveness.py" --quiet --alias-roots="${ALIAS_ROOT
   case $? in 0) return 0;; 1) return 1;;
     *) echo "      !! proc_liveness unavailable — treating as live: $1" >&2; return 0;; esac; }
 # ALIVE_END
+# stash create captures the working tree, with HEAD and the index as its
+# first and second parents. It does not include untracked files.
+still_captured(){
+  local wt=$1 capture=$2 tip saved untracked
+  tip=$(git -C "$wt" rev-parse --verify HEAD) &&
+    saved=$(git -C "$wt" rev-parse --verify "$capture^1") && [ "$tip" = "$saved" ] &&
+    git -C "$wt" diff --cached --quiet "$capture^2" -- &&
+    git -C "$wt" diff --quiet --ignore-submodules=none "$capture" -- &&
+    untracked=$(git -C "$wt" ls-files --others --exclude-standard) && [ -z "$untracked" ]
+}
+
 # Every removal goes through here. `worktree remove` deletes gitignored files with or
 # without --force, and .claude/deliverables/ is ignored, so those are copied out first;
 # a copy that fails or does not verify keeps the worktree (hov-stack#384).
-remove_wt(){ # $1 repo  $2 worktree
+remove_wt(){ # $1 repo  $2 worktree  [$3 bundled stash commit]
   if ! wt_rescue_deliverables "$1" "$2" "$DRY_RUN" "$STAMP"; then
     echo "      => SKIP (ignored deliverables could not be copied out; nothing removed)"
     n_skip=$((n_skip+1)); return 1
   fi
-  run "git -C '$1' worktree remove --force '$2'"; }
+  # A bundle or WIP commit cannot save a flagged edit made during the sweep.
+  if ! wt_skipped_clean "$2"; then
+    echo "      => SKIP (hidden edits, populated submodule or index check failed; nothing removed)"
+    n_skip=$((n_skip+1)); return 1
+  fi
+  # stash create leaves the archived edits in place. Commit only tracked
+  # work locally so Git can still veto removal if another save arrives.
+  if [ -n "${3:-}" ]; then
+    if [ "$DRY_RUN" != 1 ] && ! still_captured "$2" "$3"; then
+      echo "      => SKIP (worktree changed after capture or verification failed; nothing removed)"
+      n_skip=$((n_skip+1)); return 1
+    fi
+    if [ "$br" = "$def" ] || ! run "git -C '$2' commit --no-verify -a -m 'wip: archived by wt-sweep $STAMP'"; then
+      echo "      => SKIP (cannot make an archive commit on this branch; nothing removed)"
+      n_skip=$((n_skip+1)); return 1
+    fi
+    # A save during commit could have made the new HEAD clean but different
+    # from the bundle. Require the exact archived tree and sole parent.
+    if [ "$DRY_RUN" != 1 ]; then
+      local actual expected
+      if ! actual=$(git -C "$2" log -1 --format='%T %P') ||
+         ! expected=$(git -C "$2" log -1 --format='%T %P' "$3") ||
+         [ "$actual" != "${expected% *}" ] || [ -z "$actual" ] || ! wt_skipped_clean "$2"; then
+        echo "      => SKIP (archive commit differs from bundle or could not be verified; nothing removed)"
+        n_skip=$((n_skip+1)); return 1
+      fi
+    fi
+  fi
+  run "git -C '$1' worktree remove '$2'"
+}
 def_of(){ local r="$1" d
   d=$(git -C "$r" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null|sed 's@^origin/@@')
   [ -z "$d" ] && for c in main master; do git -C "$r" rev-parse --verify -q "origin/$c">/dev/null 2>&1 && { d=$c;break;}; done
@@ -341,7 +379,12 @@ except Exception:
     fi
     mt=$(stat -c %Y "$wt" 2>/dev/null||echo 0); if (( (now-mt)/60 < ACTIVE_MIN )); then echo "  ~ skip (active <${ACTIVE_MIN}m): $(basename "$wt")"; n_skip=$((n_skip+1)); continue; fi
     if alive "$wt"; then echo "  ~ skip (held by live process): $(basename "$wt")"; n_skip=$((n_skip+1)); continue; fi
-    if pr_owner_worktree_owned "$wt"; then echo "  ~ skip (PR owner): $(basename "$wt")"; n_skip=$((n_skip+1)); continue; fi
+    # A container's processes run as root in their own mount namespace, so alive()
+    # cannot see a bind mount; removing the worktree breaks the container at its
+    # next start (hov-stack#1413).
+    if chold=$(wt_container_hold "$wt"); then
+      echo "  ~ skip ($chold): $(basename "$wt")"; n_skip=$((n_skip+1)); continue
+    fi
     # A session idling in a worktree it entered shows up in neither check above
     # (hov-stack#384: a working job lost its worktree on 2026-11-03).
     # Unless the one hold left is a transcript that has not named it for
@@ -361,7 +404,27 @@ except Exception:
     fi
     base=$(basename "$wt"); bf="${base//\//_}"
     br=$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null||echo ""); det=0; [ -z "$br" ]&&det=1
-    porc=$(git -C "$wt" status --porcelain 2>/dev/null)
+    # A broken HEAD also breaks status. Diagnose the missing history first.
+    # pr-merged anchors are excluded: wt-done has to re-prove that tip below
+    # before the branch can be dropped. An unreadable count is never zero.
+    if ! unp=$(wt_unshipped_count "$wt") || [ -z "$unp" ]; then
+      echo "  ~ skip (cannot count unshipped commits; nothing removed): $(basename "$wt")"; n_skip=$((n_skip+1)); continue
+    fi
+    # A WIP commit must not finish an operation the owner left in progress.
+    if ! g=$(git -C "$wt" rev-parse --absolute-git-dir) || [ ! -d "$g" ] ||
+       [ -e "$g/MERGE_HEAD" ] || [ -e "$g/CHERRY_PICK_HEAD" ] || [ -e "$g/REVERT_HEAD" ] ||
+       [ -e "$g/rebase-merge" ] || [ -e "$g/rebase-apply" ] || [ -e "$g/sequencer" ] || [ -e "$g/BISECT_LOG" ]; then
+      echo "  ~ skip (Git operation in progress or metadata unavailable): $base"; n_skip=$((n_skip+1)); continue
+    fi
+    if ! porc=$(git -C "$wt" status --porcelain --untracked-files=normal); then
+      echo "  ~ skip (cannot read status): $base"; n_skip=$((n_skip+1)); continue
+    fi
+    if grep -Eq '^(DD|AU|UD|UA|DU|AA|UU) ' <<<"$porc"; then
+      echo "  ~ skip (unresolved index conflicts): $base"; n_skip=$((n_skip+1)); continue
+    fi
+    if ! wt_skipped_clean "$wt"; then
+      echo "  ~ skip (hidden edits, populated submodule or index check failed; nothing removed): $base"; n_skip=$((n_skip+1)); continue
+    fi
     trk=$(printf '%s' "$porc"|grep -vc '^??'); [ -z "$porc" ]&&trk=0
     unt=$(printf '%s' "$porc"|grep -c '^??'); [ -z "$porc" ]&&unt=0
     # An idle release never takes the WIP-commit, bundle or preserve paths: no session
@@ -375,14 +438,6 @@ except Exception:
         echo "  ~ skip (Claude session, idle but keeps ignored $extra: ${hold#idle: }): $base"; n_skip=$((n_skip+1)); continue
       fi
       echo "  ~ $hold"
-    fi
-    # pr-merged anchors are excluded: they make a proven tip closable in Agent View,
-    # but the branch is only dropped below when wt-done re-proves it and prints
-    # WT_DONE_PROOF=head. Counting them would send an anchored worktree down the
-    # clean path with its branch kept as litter.
-    # A count that cannot be read is not 0: the clean path below force-removes.
-    if ! unp=$(wt_unshipped_count "$wt") || [ -z "$unp" ]; then
-      echo "  ~ skip (cannot count unshipped commits; nothing removed): $(basename "$wt")"; n_skip=$((n_skip+1)); continue
     fi
     # HEAD as wt-done will see it. Its proof is spent below only while HEAD is still
     # this commit, so a commit landing after the proof is never force-removed with it.
@@ -438,7 +493,7 @@ except Exception:
       # it was about, in the state it was checked in.
       if [ "$shipped_tip" = 1 ] && [ "$DRY_RUN" != 1 ] &&
          { [ "$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null)" != "$head0" ] ||
-           [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; }; then
+           ! latest=$(git -C "$wt" status --porcelain --untracked-files=normal) || [ -n "$latest" ]; }; then
         echo "      => SKIP (worktree changed after wt-done's proof; nothing removed)"; n_skip=$((n_skip+1)); continue
       fi
       if remove_wt "$repo" "$wt"; then
@@ -473,6 +528,10 @@ except Exception:
     # untracked files never qualify for the bundle-and-drop path (bundles hold commits, not untracked)
     stale=0; (( age>AGE_ALIVE_DAYS && behind>BEHIND_STALE && unp<2 && unt==0 )) && stale=1
     if [ $stale = 1 ]; then
+      if [ "$trk" -gt 0 ] && [ "$br" = "$def" ]; then
+        echo "      => SKIP (dirty default branch; no automatic commit or removal)"
+        n_skip=$((n_skip+1)); continue
+      fi
       ssha=""
       if [ "$trk" -gt 0 ]; then
         if [ "$DRY_RUN" = 1 ]; then
@@ -484,8 +543,9 @@ except Exception:
         fi
       fi
       if run "mkdir -p '$arch'" && run "git -C '$wt' bundle create '$arch/$bf.bundle' HEAD $ssha"; then
-        echo "      => DROP (abandoned; bundled to $arch/$bf.bundle)"; n_bundle=$((n_bundle+1))
-        if remove_wt "$repo" "$wt"; then
+        n_bundle=$((n_bundle+1))
+        if remove_wt "$repo" "$wt" "$ssha"; then
+          echo "      => DROP (abandoned; bundled to $arch/$bf.bundle)"
           n_rm=$((n_rm+1))
           [ $det = 0 ] && [ "$br" != "$def" ] && run "git -C '$repo' branch -D '$br'" && n_drop=$((n_drop+1))
         fi
@@ -495,7 +555,14 @@ except Exception:
     else
       echo "      => preserve (branch kept local$([ $PUSH = 1 ]&&echo ', pushed'))"
       if [ "$trk" -gt 0 ] || [ "$unt" -gt 0 ]; then
-        if ! run "git -C '$wt' add -A" || ! run "git -C '$wt' commit --no-verify -m 'wip: archive before wt-sweep $STAMP'"; then
+        # Without --directory, Git lists nested checkouts, but not ordinary
+        # folders, with a trailing slash. add -A would stage just a gitlink.
+        if [ "$unt" -gt 0 ] && ! git -C "$wt" ls-files --others --exclude-standard -z |
+          (while IFS= read -r -d '' entry; do case $entry in */) exit 1 ;; esac; done); then
+          echo "      => SKIP (nested checkout or untracked listing failed; nothing staged)"
+          n_skip=$((n_skip+1)); continue
+        fi
+        if ! run "git -C '$wt' add -A" || ! wt_skipped_clean "$wt" || ! run "git -C '$wt' commit --no-verify -m 'wip: archive before wt-sweep $STAMP'"; then
           echo "      => SKIP (WIP commit failed — nothing removed)"; n_skip=$((n_skip+1)); continue
         fi
       fi

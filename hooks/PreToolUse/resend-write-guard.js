@@ -27,7 +27,7 @@ const {
   segments, commandShape, shellPayload, lex, withoutSingleQuotedLiterals,
 } = require('./whatsapp-guard');
 const { ask } = require('../lib/pretooluse-decision');
-const { executedPieces, NestingTooDeep } = require('../lib/heredoc-scan');
+const { executedPieces, NestingTooDeep, hasTokenSpan } = require('../lib/heredoc-scan');
 const { writeHookOutput } = require('../lib/hook-output');
 
 // Keep equal to COMMANDS and ALIASES in bin/resend_cli.py (cross-checked
@@ -108,24 +108,39 @@ const INSPECT = new Set(['ls', 'head', 'tail', 'wc', 'mv', 'cp', 'rm', 'touch', 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash']);
 const DECLARATIONS = new Set(['alias', 'export', 'readonly', 'declare', 'typeset']);
 const SIGNAL = /\b(?:resend-cli|resend_cli)\b/;
+const NAMED_BINS = new Set(['resend-cli', 'resend_cli.py']);
 const basename = (value) => path.posix.basename(value.replace(/\\/g, '/'));
-const named = (value) => new Set(['resend-cli', 'resend_cli.py']).has(basename(value));
+const named = (value) => NAMED_BINS.has(basename(value));
 
 // Literal named CLI, optional leading wrapper flags, then a send, write or
 // destructive path (an alias spelling counts) or an expansion in any path
 // position. Covers text the lexer cannot attribute to one command.
+// Built lazily so loading this module on non-Resend Bash calls compiles neither
+// giant alternation regex.
 const spell = (token) => {
   const spellings = [token, ...Object.keys(ALIASES).filter((alias) => ALIASES[alias].includes(token))];
   return spellings.length > 1 ? '(?:' + spellings.join('|') + ')' : token;
 };
 const joinPath = (key) => key.split(' ').map(spell).join(String.raw`\s+["']?`);
-const WRITE_TAIL = String.raw`(?:\s+(?:--confirm-\S+|--json|-q|--quiet|--account(?:=\S*|\s+\S+)))*\s+["']?(?:`
-  + [
-    ...Object.keys(TIERS).filter((key) => ASK_TIERS.has(TIERS[key])).map((key) => joinPath(key) + String.raw`\b`),
-    '[$`]',
-    ...[...GROUPS].map((group) => joinPath(group) + String.raw`\s+["']?[$\`]`),
-  ].join('|') + ')';
-const WRITE_RE = new RegExp(String.raw`\b(?:resend-cli|resend_cli\.py)['"]?` + WRITE_TAIL);
+let cachedWriteTail = null;
+function getWriteTail() {
+  if (cachedWriteTail === null) {
+    cachedWriteTail = String.raw`(?:\s+(?:--confirm-\S+|--json|-q|--quiet|--account(?:=\S*|\s+\S+)))*\s+["']?(?:`
+      + [
+        ...Object.keys(TIERS).filter((key) => ASK_TIERS.has(TIERS[key])).map((key) => joinPath(key) + String.raw`\b`),
+        '[$`]',
+        ...[...GROUPS].map((group) => joinPath(group) + String.raw`\s+["']?[$\`]`),
+      ].join('|') + ')';
+  }
+  return cachedWriteTail;
+}
+let cachedWriteRe = null;
+function getWriteRe() {
+  if (cachedWriteRe === null) {
+    cachedWriteRe = new RegExp(String.raw`\b(?:resend-cli|resend_cli\.py)['"]?` + getWriteTail());
+  }
+  return cachedWriteRe;
+}
 // The lexer splits an unquoted brace expansion (`emails {send,list}`) into
 // separate segments, so one after the named CLI is read from the raw text.
 const BRACE_RE = /\b(?:resend-cli|resend_cli\.py)\b[^\n;&|]*\{[^}\n]*(?:,|\.\.)[^}\n]*\}/;
@@ -139,10 +154,16 @@ const BRACE_RE = /\b(?:resend-cli|resend_cli\.py)\b[^\n;&|]*\{[^}\n]*(?:,|\.\.)[
 // command line are not unwrapped either. The text is still there, and a
 // mention that spells a write is asked on by design.
 const NAME_RE = /\b(?:resend-cli|resend_cli)\b/;
-const LEAF_RE = new RegExp(
-  String.raw`(?<=^|[\s"'=(,{};|&])["']?(?:`
-  + Object.keys(TIERS).filter((key) => ASK_TIERS.has(TIERS[key])).map(joinPath).join('|')
-  + String.raw`)\b`, 'gm');
+let cachedLeafRe = null;
+function getLeafRe() {
+  if (cachedLeafRe === null) {
+    cachedLeafRe = new RegExp(
+      String.raw`(?<=^|[\s"'=(,{};|&])["']?(?:`
+      + Object.keys(TIERS).filter((key) => ASK_TIERS.has(TIERS[key])).map(joinPath).join('|')
+      + String.raw`)\b`, 'gm');
+  }
+  return cachedLeafRe;
+}
 const CONFIRMS = new Set(['--confirm-send', '--confirm-write', '--confirm-destructive']);
 const OPERATOR_RE = /;;&|;;|;&|&&|\|\||\|&|&>>|&>|<<<|<<-|<<|<>|<&|>>|>&|>\||[;&|()<>]/y;
 const REDIRECTS = new Set(['<', '>', '>>', '<<', '<<-', '<<<', '<>', '<&', '>&', '>|', '&>', '&>>']);
@@ -170,23 +191,39 @@ const procSub = (text, i) => (text[i] === '<' || text[i] === '>') && text[i + 1]
 // every result keeps; tail, those after the last unknown part.
 function readWord(text, at) {
   let i = at;
-  let value = '';
+  const valParts = [];
+  const litsParts = [];
+  const tailParts = [];
+  let runStart = -1;
   let known = true;
   let split = false;
-  let lits = '';
-  let tail = '';
+  const flushRun = (end) => {
+    if (runStart >= 0) {
+      if (end > runStart) {
+        const seg = text.slice(runStart, end);
+        if (known) valParts.push(seg);
+        litsParts.push(seg);
+        tailParts.push(seg);
+      }
+      runStart = -1;
+    }
+  };
   const literal = (chars) => {
-    value += chars;
-    lits += chars;
-    tail += chars;
+    if (chars.length > 0) {
+      if (known) valParts.push(chars);
+      litsParts.push(chars);
+      tailParts.push(chars);
+    }
   };
   const unknown = () => {
+    flushRun(i);
     known = false;
-    tail = '';
+    tailParts.length = 0;
   };
   // $name, $1 or a bounded substitution leaves the value unknown; a nested
   // one has no certain extent; any other $ is text.
   const expansion = (quoted) => {
+    flushRun(i);
     const bounded = sticky(BOUNDED_RE, text, i) || sticky(PARAMETER_RE, text, i);
     if (bounded) {
       unknown();
@@ -199,6 +236,7 @@ function readWord(text, at) {
     i += 1;
     return true;
   };
+  const joinParts = (arr) => (arr.length === 0 ? '' : arr.length === 1 ? arr[0] : arr.join(''));
   while (i < text.length && (procSub(text, i) || !META_RE.test(text[i]))) {
     const c = text[i];
     if (procSub(text, i)) {
@@ -207,29 +245,38 @@ function readWord(text, at) {
       unknown();
       i += bounded.length;
     } else if (c === '\\') {
+      flushRun(i);
       if (i + 1 === text.length) return undefined;
       if (text[i + 1] !== '\n') literal(text[i + 1]);
       i += 2;
     } else if (c === "'") {
+      flushRun(i);
       const close = text.indexOf("'", i + 1);
       if (close === -1) return undefined;
       literal(text.slice(i + 1, close));
       i = close + 1;
     } else if (c === '$' && text[i + 1] === "'") {
+      flushRun(i);
       // An escape is not decoded here, so it leaves the value unknown.
       let close = i + 2;
       while (close < text.length && text[close] !== "'") close += text[close] === '\\' ? 2 : 1;
       if (close >= text.length) return undefined;
-      if (text.slice(i + 2, close).includes('\\')) unknown();
-      else literal(text.slice(i + 2, close));
+      const body = text.slice(i + 2, close);
+      if (body.includes('\\')) unknown();
+      else literal(body);
       i = close + 1;
     } else if (c === '"' || (c === '$' && text[i + 1] === '"')) {
+      flushRun(i);
       i += c === '$' ? 2 : 1;
       for (;;) {
         if (i >= text.length) return undefined;
         const d = text[i];
-        if (d === '"') break;
+        if (d === '"') {
+          flushRun(i);
+          break;
+        }
         if (d === '\\') {
+          flushRun(i);
           if (i + 1 === text.length) return undefined;
           const next = text[i + 1];
           if (!'$`"\\\n'.includes(next)) literal('\\');
@@ -238,26 +285,32 @@ function readWord(text, at) {
         } else if (d === '$' || d === '`') {
           if (!expansion(true)) return undefined;
         } else {
-          literal(d);
+          if (runStart < 0) runStart = i;
           i += 1;
         }
       }
       i += 1;
     } else if (c === '$' || c === '`') {
       if (!expansion(false)) return undefined;
-    } else if ('*?[{'.includes(c)) {
+    } else if (c === '*' || c === '?' || c === '[' || c === '{') {
       // A glob matches names that keep its other characters; a brace or a
       // bracket set may yield any word.
       unknown();
       if (c === '[' || c === '{') split = true;
-      value += c;
       i += 1;
     } else {
-      literal(c);
+      if (runStart < 0) runStart = i;
       i += 1;
     }
   }
-  return { value: known ? value : null, end: i, split, lits, tail };
+  flushRun(i);
+  return {
+    value: known ? joinParts(valParts) : null,
+    end: i,
+    split,
+    lits: joinParts(litsParts),
+    tail: joinParts(tailParts),
+  };
 }
 
 // Whether bash may hand the wrapper a -- here, after which a flag is an operand.
@@ -402,7 +455,11 @@ function literalWrite(text) {
   const at = text.search(NAME_RE);
   if (at === -1) return false;
   let spans;
-  for (const match of text.slice(at).matchAll(LEAF_RE)) {
+  const leafRe = getLeafRe();
+  leafRe.lastIndex = 0;
+  const tail = text.slice(at);
+  let match;
+  while ((match = leafRe.exec(tail)) !== null) {
     spans ??= noEffectSpans(text);
     if (covered(spans, at + match.index)) continue; // argv of a no-effect call
     return true;
@@ -516,6 +573,7 @@ function shellPipelines(script) {
 }
 
 function stripQuotedDataHeredocs(script) {
+  if (!script.includes('<<')) return script;
   const lines = script.split('\n');
   const kept = [];
   let delimiter = null;
@@ -646,7 +704,7 @@ const EXEC_HELPER = (shape, executable) => executable === 'eval' || executable =
 // Quoted text an execution helper runs: a named write, or the named CLI with
 // $'...' escapes, which the shared lexer does not decode.
 const quotedWrite = (word) => !word.singleOnly && word.quoted && SIGNAL.test(word.value)
-  && (WRITE_RE.test(word.value) || /\\(?:x[0-9a-f]{2}|[0-7]{2,3}|u[0-9a-f]{4})/i.test(word.value));
+  && (getWriteRe().test(word.value) || /\\(?:x[0-9a-f]{2}|[0-7]{2,3}|u[0-9a-f]{4})/i.test(word.value));
 const aliasVar = (value) => /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(value)?.[1];
 const SYNTH_NAME = String.raw`(?:resend-cli|resend_cli\.py)`;
 // A synthesized executable (command/backtick/parameter substitution naming the
@@ -664,7 +722,7 @@ const wordValues = (text) => lex(text).filter((word) => word.type === 'word').ma
 // destructive path (or one it cannot read).
 function classify(inputScript, depth = 0, inheritedNames = new Map()) {
   const script = stripQuotedDataHeredocs(inputScript);
-  if (depth > 4) return WRITE_RE.test(script);
+  if (depth > 4) return getWriteRe().test(script);
   const parsed = segments(script);
   const aliases = new Map(inheritedNames);
   for (const words of parsed) {
@@ -692,7 +750,7 @@ function classify(inputScript, depth = 0, inheritedNames = new Map()) {
     if (!aliases.has(match[1])) aliases.set(match[1], []);
   }
   for (const name of aliases.keys()) {
-    if (new RegExp(String.raw`"?\$\{?${name}\}?"?` + WRITE_TAIL).test(unquoted)) return true;
+    if (new RegExp(String.raw`"?\$\{?${name}\}?"?` + getWriteTail()).test(unquoted)) return true;
   }
 
   for (const match of script.matchAll(SYNTHESIZED)) {
@@ -705,8 +763,8 @@ function classify(inputScript, depth = 0, inheritedNames = new Map()) {
   for (const pipeline of shellPipelines(script)) {
     for (const shape of pipeline) {
       const word = hereStringWord(shape);
-      if (word && (WRITE_RE.test(word.value) || classify(word.value, depth + 1, aliases) || quotedWrite(word))) return true;
-      if (DATA.has(basename(shape.executable)) && shape.args.some((arg) => WRITE_RE.test(arg))) return true;
+      if (word && (getWriteRe().test(word.value) || classify(word.value, depth + 1, aliases) || quotedWrite(word))) return true;
+      if (DATA.has(basename(shape.executable)) && shape.args.some((arg) => getWriteRe().test(arg))) return true;
     }
   }
   // Process substitutions run too, as does an unquoted <<<$(...) the lexer
@@ -718,17 +776,17 @@ function classify(inputScript, depth = 0, inheritedNames = new Map()) {
   const substitutions = [...script.matchAll(/(?:[<>]|<<<\s*\$)\(([^()]*)\)/g)];
   // [^()]* cannot span nested parentheses, so an opener it left unmatched
   // fails closed, as the per-word $(...) scan below does.
-  if ((script.match(/(?:[<>]|<<<\s*\$)\(/g) || []).length > substitutions.length && WRITE_RE.test(script)) return true;
+  if ((script.match(/(?:[<>]|<<<\s*\$)\(/g) || []).length > substitutions.length && getWriteRe().test(script)) return true;
   // A shell in >(...) reads the command's output, here-string data included;
   // one in <(...) reads the stdin the command inherits, such as a pipe. Any
   // word on the line may be that input, so each gets a shell's script checks.
   let fed;
-  const feedsWrite = () => (fed ??= WRITE_RE.test(script) || parsed.some((words) => words.some((word) =>
+  const feedsWrite = () => (fed ??= getWriteRe().test(script) || parsed.some((words) => words.some((word) =>
     classify(word.value, depth + 1, aliases) || quotedWrite(word))));
   for (const match of substitutions) {
     if (/^[<>]\(/.test(match[0]) && runsShell(match[1]) && feedsWrite()) return true;
     if (!SIGNAL.test(match[1])) continue;
-    if (classify(match[1], depth + 1, aliases) || (feedsShell && WRITE_RE.test(match[1]))) return true;
+    if (classify(match[1], depth + 1, aliases) || (feedsShell && getWriteRe().test(match[1]))) return true;
   }
   // A split here-string also gets the quoted-text check a shell's own words get.
   for (const word of splitHereStrings(script)) {
@@ -742,7 +800,7 @@ function classify(inputScript, depth = 0, inheritedNames = new Map()) {
     for (const word of words) {
       if (word.singleOnly || !SIGNAL.test(word.value)) continue;
       const substitutions = [...word.value.matchAll(/\$\(([^()]*)\)/g)];
-      if ((word.value.match(/\$\(/g) || []).length > substitutions.length && WRITE_RE.test(word.value)) return true;
+      if ((word.value.match(/\$\(/g) || []).length > substitutions.length && getWriteRe().test(word.value)) return true;
       for (const match of substitutions) if (classify(match[1], depth + 1, aliases)) return true;
     }
     const executableText = words.filter((word) => !word.singleOnly).map((word) => word.value).join(' ');
@@ -788,23 +846,24 @@ const MAX_READ = 32 * 1024;
 const UNREAD = 'This command names the Resend CLI and is over 32 KiB, too long for the Resend guard to read. ' +
   'Human approval is required for the exact Bash command.';
 
-function evaluate(event) {
+function evaluate(event, ctx) {
   if (event.tool_name && event.tool_name !== 'Bash') return null;
   const command = event.tool_input?.command;
   if (typeof command !== 'string') return null;
+  if (!hasTokenSpan(command, 'resend')) return null;
   if (command.length > MAX_READ && NAME_RE.test(command)) return ask(UNREAD);
   let writes;
   try {
     // Heredoc bodies and comments out of the shell text, each runnable body
     // its own piece; a command with several pieces is also read whole so an
     // alias set before a body that runs still reaches it.
-    const pieces = executedPieces(command);
+    const pieces = ctx && ctx.getExecutedPieces ? ctx.getExecutedPieces() : executedPieces(command);
     writes = literalWrite(command) || pieces.some((piece) => classify(piece.text))
       || (pieces.length > 1 && classify(command));
   } catch (err) {
     // Nesting past the scanner's limit cannot be read: naming the CLI asks.
     writes = literalWrite(command) || (err instanceof NestingTooDeep && NAME_RE.test(command))
-      || WRITE_RE.test(command);
+      || getWriteRe().test(command);
   }
   if (!writes) return null;
   return ask(
@@ -823,4 +882,6 @@ if (require.main === module) {
   process.stdin.on('data', (chunk) => { if (data.length < 1024 * 1024) data += chunk; });
   process.stdin.on('end', () => { writeHookOutput(run(data), data); process.exit(0); });
 }
-module.exports = { classify, evaluate, run, writePath, literalWrite, TIERS, ALIASES, ASK_TIERS, WRITE_RE };
+const exportsObj = { classify, evaluate, run, writePath, literalWrite, TIERS, ALIASES, ASK_TIERS };
+Object.defineProperty(exportsObj, 'WRITE_RE', { enumerable: true, get: getWriteRe });
+module.exports = exportsObj;

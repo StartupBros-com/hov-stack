@@ -1,0 +1,19 @@
+[Unit]
+Description=work-copies: copy uncommitted and unpushed work
+Documentation=https://github.com/StartupBros-com/hov-stack
+
+# A pass exits 1 when the store cannot be written, no repository is found or
+# nothing could be saved. One broken repository is reported in the journal and
+# does not fail the pass.
+OnFailure=harness-unit-failure-alert@%n.service
+
+[Service]
+Type=oneshot
+# The first pass copies everything; a later one only what changed. Each copy is
+# renamed into place as it finishes, so a pass cut here keeps what it saved.
+TimeoutStartSec=30m
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 %h/.claude/scripts/work-copies.py save
+MemoryHigh=1G
+Nice=10
+IOSchedulingClass=idle

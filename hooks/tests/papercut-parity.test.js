@@ -12,7 +12,7 @@
 //
 // This file runs every copy on the same inputs and requires the same answers. The copies may
 // differ in comments, in require paths, and in one sentence of readLimitHint (the harness copy
-// points at the cass CLI, which the plugin cannot assume is installed), so it compares behaviour,
+// points at the hov-search CLI, which the plugin cannot assume is installed), so it compares behaviour,
 // never source text. Delete a copy's leg when that copy stops being a separate file.
 const { test } = require('node:test');
 const assert = require('node:assert');

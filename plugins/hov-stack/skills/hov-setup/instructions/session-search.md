@@ -1,1 +1,1 @@
-- Search past agent sessions with `{script} search "<words>"` before redoing work: `{script} show <ref>` prints the transcript around a hit, and `{script} status` says what is indexed and what is still waiting.
+- Search past agent sessions with `hov-search search "<words>"` (or `{script} search "<words>"` if `hov-search` is absent) before redoing work: `hov-search show <ref>` (or `{script} show <ref>`) prints the transcript around a hit, and `hov-search status` / `{script} status` says what is indexed and what is still waiting.

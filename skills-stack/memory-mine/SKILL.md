@@ -1,6 +1,6 @@
 ---
 name: memory-mine
-description: Run one deterministic, budgeted directed-capture batch for an explicit Claude Code project store. Use manual workspace mode only when cross-agent cass sessions are intentionally in scope.
+description: Run one deterministic, budgeted directed-capture batch for an explicit Claude Code project store. Use manual workspace mode only when cross-agent hov-search sessions are intentionally in scope.
 argument-hint: <project-slug> [workspace:/absolute/path]
 disable-model-invocation: true
 allowed-tools: Bash, Read
@@ -30,7 +30,7 @@ slug begins with `-`, pass it using `--project=<slug>` so argparse cannot treat 
 as an option.
 
 An optional second argument may be `workspace:/absolute/path`. This is a manual-only
-request to include cass-discovered cross-agent sessions for that exact workspace.
+request to include hov-search-discovered cross-agent sessions for that exact workspace.
 The controller validates the workspace and still selects exactly one two-session
 batch. Scheduled runs never accept a workspace and never guess one from the slug.
 

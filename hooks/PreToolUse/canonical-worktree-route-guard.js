@@ -9,8 +9,11 @@ const path = require('path');
 const { allow, deny, setDenyContext } = require('../lib/pretooluse-decision');
 const { writeHookOutput } = require('../lib/hook-output');
 
+const REPO_ROOT = process.env.HOV_HOOKS_DIR
+  ? path.resolve(process.env.HOV_HOOKS_DIR, '..')
+  : path.resolve(__dirname, '..', '..');
 const RESOLVER = process.env.REPO_ROUTE_RESOLVER
-  || path.resolve(__dirname, '..', '..', 'scripts', 'repo-route.py');
+  || path.join(REPO_ROOT, 'scripts', 'repo-route.py');
 
 function resolve(cwd) {
   const out = execFileSync('python3', [RESOLVER, 'resolve', '--repo', cwd, '--format', 'json'], {
@@ -46,7 +49,7 @@ function run(rawInput) {
       'canonical', 'canonical-sibling', 'noncanonical-independent-clone',
       'unregistered', 'unhosted', 'unverified', 'ambiguous', 'misconfigured', 'error',
     ]);
-    if (!knownStates.has(state)) {
+    if (typeof state !== 'string' || !knownStates.has(state)) {
       return deny(`[canonical-worktree-route-guard] Unknown repository route classification (${state || 'missing'}); refusing EnterWorktree before effect.`);
     }
     if (state === 'unhosted') return rawInput;

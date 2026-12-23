@@ -463,6 +463,22 @@ while IFS= read -r f; do
 done < <(find "$HOME/SITES" -maxdepth 3 -path '*/.claude/settings.json' 2>/dev/null)
 [ "$WARNS" -eq "$w0" ] && ok "no project-level model pins"
 
+echo "== 2b. Live model is an alias or route, not an explicit versioned id =="
+w0=$WARNS
+_live_model=$(python3 -c '
+import json, os
+try:
+    m = json.load(open(os.path.expanduser("~/.claude/settings.json"))).get("model")
+except (OSError, ValueError):
+    m = None
+print(m if isinstance(m, str) else "")
+' 2>/dev/null)
+case "$_live_model" in
+  claude-bccf-route-*) ;;
+  claude-*[a-z]-[0-9]*|claude-[0-9]*) warn "live ~/.claude/settings.json model is the explicit versioned id '$_live_model' — it goes stale when a newer model ships. Fix: set an alias (opus, sonnet, haiku, fable, optionally with [1m]) or a router route name." ;;
+esac
+[ "$WARNS" -eq "$w0" ] && ok "live model is unset, an alias or a router route"
+
 echo "== 3. Global MCP policy (http global, stdio per-repo) =="
 w0=$WARNS
 _global_mcp=$(python3 -c '
@@ -541,8 +557,6 @@ fi
 echo "== 5. Repo AGENTS.md / CLAUDE.md pairs (CLAUDE.md should be '@AGENTS.md') =="
 n5=$NOTES
 w0=$WARNS
-# Repos where the twin convention is upstream's, not ours (upstream-synced content):
-TWIN_EXCEPTIONS="pi-compound-engineering"
 # Own repos cloned directly under $HOME are audited too; the host's exemption list
 # (<overlay>/instruction-file-exempt) skips nested files that are not directory instructions.
 if [ -f "$HD_ROOT/lib/overlay.sh" ]; then
@@ -553,7 +567,6 @@ fi
 mapfile -t CHECK5_REPOS < <(check5_repos)
 for repo in "${CHECK5_REPOS[@]}"; do
   name=$(basename "$repo")
-  case " $TWIN_EXCEPTIONS " in *" $name "*) continue ;; esac
   a="$repo/AGENTS.md" c="$repo/CLAUDE.md"
   { [ -f "$a" ] && [ -f "$c" ]; } || continue
   origin=$(git -C "$repo" remote get-url origin 2>/dev/null || true)
@@ -570,7 +583,6 @@ done
 # bundles + worktree copies and test fixtures.
 for repo in "${CHECK5_REPOS[@]}"; do
   name=$(basename "$repo")
-  case " $TWIN_EXCEPTIONS " in *" $name "*) continue ;; esac
   git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || continue
   origin=$(git -C "$repo" remote get-url origin 2>/dev/null || true)
   case "$origin" in *github.com[:/]StartupBros*|"") ;; *) continue ;; esac
@@ -601,7 +613,6 @@ done
 # Same skips as the loop above.
 for repo in "${CHECK5_REPOS[@]}"; do
   name=$(basename "$repo")
-  case " $TWIN_EXCEPTIONS " in *" $name "*) continue ;; esac
   git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || continue
   # Any of the three root spellings keeps the engine on the CLAUDE.md path; the
   # gitignored CLAUDE.local.md counts too (this check reads the filesystem, not
@@ -717,6 +728,45 @@ done
 [ "$_skill_dirs_scanned" -gt 0 ] || warn "skill-name collision check scanned zero skill directories under ~/.claude, ~/.agents and ~/.codex (vacuity)"
 [ "$WARNS" -eq "$w0" ] && ok "skills structurally sound and no skill shadows a built-in slash command ($_skill_dirs_scanned dirs)"
 
+echo "== 7b. A repo's .claude/skills and .agents/skills hold the same skills =="
+w0=$WARNS
+# Claude Code reads a repo's .claude/skills; Codex and agy read .agents/skills (probed
+# 2026-12-21: Claude Code 2.1.354, Codex 0.179.0, agy 1.6.1). Two real copies drift, and
+# each tool then follows a different skill under one name: a private repo carried a
+# five-month-old gitignored .agents/skills copy that way. One folder linked to the other
+# cannot drift, but a checkout with core.symlinks=false writes the link as a text file and
+# the tool behind it sees no skills. A repo with only one of the two folders is left alone.
+# Consumer: own repos, as in check 5. Deletion condition: Claude Code reads .agents/skills.
+for _rs_repo in "${CHECK5_REPOS[@]}"; do
+  _rs_repo=${_rs_repo%/}
+  case "$(git -C "$_rs_repo" remote get-url origin 2>/dev/null || true)" in
+    *github.com[:/]StartupBros*|"") ;;
+    *) continue ;;
+  esac
+  _rs_broken=0
+  for _rs_dir in .claude/skills .agents/skills; do
+    if [ -L "$_rs_repo/$_rs_dir" ] || [ -e "$_rs_repo/$_rs_dir" ]; then
+      [ -d "$_rs_repo/$_rs_dir" ] && continue
+      warn "$(basename "$_rs_repo"): $_rs_dir is not a folder and does not lead to one, so the tools that read it see no skills (a dangling link, or a link git wrote as a text file: check core.symlinks)"
+      _rs_broken=1
+    fi
+  done
+  [ "$_rs_broken" -eq 0 ] || continue
+  [ -d "$_rs_repo/.claude/skills" ] && [ -d "$_rs_repo/.agents/skills" ] || continue
+  [ "$_rs_repo/.claude/skills" -ef "$_rs_repo/.agents/skills" ] && continue
+  _rs_differ=""
+  for _rs_skill in "$_rs_repo"/.agents/skills/*/; do
+    _rs_name=$(basename "$_rs_skill")
+    _rs_twin=$_rs_repo/.claude/skills/$_rs_name
+    { [ -f "$_rs_skill/SKILL.md" ] && [ -f "$_rs_twin/SKILL.md" ]; } || continue
+    [ "$_rs_skill" -ef "$_rs_twin" ] && continue
+    diff -rq -x __pycache__ -x node_modules -- "$_rs_skill" "$_rs_twin" >/dev/null 2>&1 || _rs_differ="$_rs_differ $_rs_name"
+  done
+  [ -n "$_rs_differ" ] &&
+    warn "$(basename "$_rs_repo"): .claude/skills and .agents/skills hold different copies of:$_rs_differ (Claude Code follows the first, Codex and agy the second; merge what you want to keep into .claude/skills, then in the repo run: mv .agents/skills .agents/skills.old && ln -s ../.claude/skills .agents/skills)"
+done
+[ "$WARNS" -eq "$w0" ] && ok "no repo gives its tools two versions of one skill"
+
 echo "== 8. Hook files all wired: settings.json, agent frontmatter, an enabled plugin, a script, or a registered sibling's require() =="
 w0=$WARNS
 HOOKS_ROOT=$HOME/.claude/hooks
@@ -754,8 +804,7 @@ hook_registered() {
   return 1
 }
 # A hook module that a script outside tests/ loads as a library:
-# scripts/lib/wf-pin-lex.js loads PreToolUse/fanout-admission.js for section 23,
-# and scripts/papercut-backfill.js loads PostToolUseFailure/papercut-log.js. $1 is
+# scripts/papercut-backfill.js loads PostToolUseFailure/papercut-log.js. $1 is
 # the hook's path under the hooks root; the match is the require's literal tail.
 hook_required_by_script() {
   local rel=$1 stem=${1%.*}
@@ -879,77 +928,9 @@ _hookreg_note=
 
 echo "== 8b. History-mining and skill-update maintenance =="
 w0=$WARNS
-cass_ok="cass healthy"
-if command -v cass >/dev/null 2>&1; then
-  cass_health=$(timeout 30 cass status --json 2>/dev/null || true)
-  # ROUTINE STALENESS IS NOT A FAULT. cass calls the index stale as soon as one
-  # new session lands after the last lexical checkpoint (reason "database
-  # fingerprint changed ...") or the index passes its 30 min threshold, and the
-  # daily cass-index run is what catches it up, so `.healthy` was false about
-  # 23 h a day and this warn fired on every doctor run (measured 2026-11-20).
-  # Tolerated only when everything else in cass's own healthy AND still holds
-  # (run_status: db present and openable, index present and not empty, no
-  # rebuild, no critical quarantine, no integrity warning): index.status
-  # "stale" already outranks stalled, rebuilding, missing, legacy-engine and
-  # hollow, and the reason list keeps out the four stale reasons that ARE faults
-  # (corrupt manifest, checkpoint for another DB, contract mismatch, incomplete
-  # checkpoint). 48 h covers the longest run seen (7h20m) on a 24 h cycle, and is
-  # the only guard here if the timer stops firing. It cannot see a run that
-  # DEFERS the lexical repair (the 2026-09 rot below): cass resets last_indexed_at
-  # on every run, so that streak is read from index.lexical_repair_deferred,
-  # which cass adds only while it lasts. An unknown reason string from a future
-  # cass warns, the safe direction.
-  cass_routine_stale='
-    .healthy != true and .health_level == "unhealthy"
-    and .index.status == "stale"
-    and (.index.reason == "database fingerprint changed since the last lexical checkpoint"
-         or .index.reason == "lexical index is older than the stale threshold")
-    and (.index.age_seconds // 1e18) < 172800
-    and .index.lexical_repair_deferred == null
-    and .index.exists == true and .index.empty_with_messages != true
-    and .database.exists == true
-    and (.database.opened == true or .database.open_retryable == true)
-    and ((.warnings // []) | length) == 0'
-  if [ -z "$cass_health" ]; then
-    warn "cass status timed out or returned no JSON"
-  elif printf '%s' "$cass_health" | jq -e "$cass_routine_stale" >/dev/null 2>&1; then
-    age_h=$(printf '%s' "$cass_health" | jq -r '(.index.age_seconds / 3600) | floor' 2>/dev/null)
-    cass_ok="cass index ${age_h}h behind new sessions (routine; the daily cass-index run catches it up)"
-  elif ! printf '%s' "$cass_health" | jq -e '.healthy == true' >/dev/null 2>&1; then
-    level=$(printf '%s' "$cass_health" | jq -r '.health_level // "unknown"' 2>/dev/null)
-    istatus=$(printf '%s' "$cass_health" | jq -r '.index.status // "unknown"' 2>/dev/null)
-    ireason=$(printf '%s' "$cass_health" | jq -r '.index.reason // "none given"' 2>/dev/null)
-    age_h=$(printf '%s' "$cass_health" | jq -r 'if .index.age_seconds then (.index.age_seconds / 3600 | floor | tostring) + "h" else "unknown" end' 2>/dev/null)
-    # Backticks stay ESCAPED here. Unescaped inside "..." bash command-substitutes
-    # them, so this advisory RAN `cass status --json` and `cass index --full`
-    # instead of quoting them: a read-only doctor silently launching a 20+ minute
-    # full index rebuild, inline and synchronous, in the one branch that fires when
-    # cass is ALREADY unhealthy. Observed 2026-08-11 — a doctor run wedged for
-    # 23+ minutes on a `cass index --full` child, and the operator's warn text
-    # would have carried those commands' OUTPUT rather than their names.
-    warn "cass index unhealthy (level=$level index=$istatus age=$age_h: $ireason) — inspect \`cass status --json\` and \`systemctl --user status cass-index.service\`; rebuild a damaged index with a detached \`scripts/cass-index-rebuild.sh\`"
-  fi
-  # Independent of .healthy, on purpose. cass's run_status/run_health EXCLUDE
-  # index.partial and index.hollow from their aggregate, so a checkpoint-
-  # incomplete or hollow index reports healthy:true and the branch above never
-  # fires. That is exactly how the lexical index rotted unnoticed 2026-09-07..10:
-  # `cass index` hit the deferred-repair size gate (the DB is ~15x over the 1 GiB
-  # DEFAULT_INCREMENTAL_AUTHORITATIVE_LEXICAL_REPAIR_MAX_DB_BYTES cap), exited 0
-  # with a warning, no unit failed, and search degraded to hangs for three days
-  # before a human noticed. The partial flag was already being READ here at the
-  # line above -- but only to decorate a message inside a branch that cannot run.
-  #
-  # Advisory only: do not repair inline. A prior version of this section ran
-  # `cass index --full` from the doctor and wedged it for 23+ minutes.
-  if [ -n "$cass_health" ] && printf '%s' "$cass_health" \
-       | jq -e '.index.partial == true or .index.hollow == true' >/dev/null 2>&1; then
-    p=$(printf '%s' "$cass_health" | jq -r '.index.partial // false' 2>/dev/null)
-    h=$(printf '%s' "$cass_health" | jq -r '.index.hollow // false' 2>/dev/null)
-    ck=$(printf '%s' "$cass_health" | jq -r '.index.checkpoint.completed // "unknown"' 2>/dev/null)
-    warn "cass lexical index rotting (partial=$p hollow=$h checkpoint.completed=$ck) despite healthy=true — search is silently omitting conversations; repair with a detached \`scripts/cass-index-rebuild.sh\`"
-  fi
-else
-  warn "cass binary missing; /cass and /cass-rerank-local cannot mine session history"
+search_ok="hov-search active"
+if ! command -v hov-search >/dev/null 2>&1; then
+  warn "hov-search not found on PATH; session history search unavailable"
 fi
 # jsm auto-update runs through the tracked wrapper (one `jsm upgrade --list`,
 # then each pending skill by name; jsm's own `auto-update run` deadlocks). The wrapper preserves
@@ -965,7 +946,7 @@ if command -v systemctl >/dev/null 2>&1; then
     *) warn "jsm-auto-update.service last Result='$jsm_result' — inspect journalctl --user -u jsm-auto-update.service" ;;
   esac
 fi
-[ "$WARNS" -eq "$w0" ] && ok "$cass_ok + jsm auto-update timer green"
+[ "$WARNS" -eq "$w0" ] && ok "$search_ok + jsm auto-update timer green"
 
 echo "== 8c. Live hooks/scripts resolve through a default-branch checkout (parked = unmerged code live) =="
 # PR #419 incident (2026-08-21, issue #424): an agent worked directly in the
@@ -1267,6 +1248,251 @@ PY
 ) || warn "check 10e: codex hook-trust scan errored (python/tomllib)"
 while IFS= read -r m; do [ -n "$m" ] && warn "$m"; done <<< "$_codex_trust"
 [ "$WARNS" -eq "$w0" ] && ok "every live codex hook entry has a trust entry and all absolute command paths exist"
+
+echo "== 10e1. agy (Antigravity CLI) config in sync with repo =="
+w0=$WARNS
+_agy_script_root=$(cd "$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd -P)
+AGY_SYNC=${AGY_SYNC_SCRIPT:-$HD_ROOT/agy/sync.sh}
+[ -f "$AGY_SYNC" ] || AGY_SYNC=$_agy_script_root/agy/sync.sh
+if ! command -v agy >/dev/null 2>&1; then
+  ok "not applicable: agy is not on PATH"
+elif [ -f "$AGY_SYNC" ]; then
+  _agy_sync_out=$(bash "$AGY_SYNC" check 2>&1); _agy_sync_status=$?
+  _agy_sync_issues=0
+  while IFS= read -r line; do
+    case "$line" in
+      DRIFT:*) warn "agy ${line#DRIFT: }"; _agy_sync_issues=$((_agy_sync_issues + 1)) ;;
+      BROKEN:*) warn "agy ${line#BROKEN: }"; _agy_sync_issues=$((_agy_sync_issues + 1)) ;;
+    esac
+  done <<< "$_agy_sync_out"
+  if [ "$_agy_sync_status" -ne 0 ] && [ "$_agy_sync_issues" -eq 0 ]; then
+    warn "agy sync check failed (exit $_agy_sync_status): $(printf '%s\n' "$_agy_sync_out" | tail -1)"
+  fi
+  [ "$WARNS" -eq "$w0" ] && ok "agy config in sync with repo"
+else
+  ok "not applicable: no agy/sync.sh in $HD_ROOT"
+fi
+
+echo "== 10e2. agy (Antigravity CLI) hooks carry dcg and agy-guard =="
+w0=$WARNS
+# agy fails open on every hook failure (crash, timeout, missing command), so a
+# registered-but-broken hook is a silent hole. When agy is installed, its user
+# hooks file must name a dcg hook and an agy-guard.sh hook, and every hook command's
+# executable must resolve. Warn-only: the owner's config stage installs the file.
+if ! command -v agy >/dev/null 2>&1; then
+  ok "not applicable: agy is not on PATH"
+else
+  _agy_hooks=${AGY_HOOKS_FILE:-$HOME/.gemini/config/hooks.json}
+  _agy_out=$(python3 - "$_agy_hooks" <<'PY'
+import json, os, shlex, shutil, sys
+path = sys.argv[1]
+try:
+    data = json.load(open(path))
+except FileNotFoundError:
+    print(f"agy hooks file missing: {path}")
+    sys.exit(0)
+except Exception as error:
+    print(f"agy hooks file unreadable: {path}: {error}")
+    sys.exit(0)
+commands = []
+for group in data.values() if isinstance(data, dict) else []:
+    for entry in (group or {}).get("PreToolUse", []) if isinstance(group, dict) else []:
+        for hook in entry.get("hooks", []):
+            commands.append(hook.get("command", ""))
+SHELLS = {"sh", "bash", "dash", "zsh"}
+def parse(command):
+    """Return (launcher, script); script is the shell-launched path, else None."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None, None
+    if not tokens:
+        return None, None
+    # "/bin/sh <script>" runs the script without needing its exec bit.
+    if os.path.basename(tokens[0]) in SHELLS:
+        for t in tokens[1:]:
+            if not t.startswith("-"):
+                return tokens[0], t
+    return tokens[0], None
+def resolves(launcher):
+    if os.sep in launcher:
+        return os.path.isfile(launcher) and os.access(launcher, os.X_OK)
+    return shutil.which(launcher) is not None
+parsed = [parse(c) for c in commands]
+names = [os.path.basename(script or launcher or "") for launcher, script in parsed]
+if "dcg" not in names:
+    print("agy hooks have no PreToolUse hook running dcg")
+if "agy-guard.sh" not in names:
+    print("agy hooks have no PreToolUse hook running agy-guard.sh")
+for command, (launcher, script) in zip(commands, parsed):
+    if not launcher:
+        print(f"agy hook command cannot be parsed: {command!r}")
+        continue
+    if not resolves(launcher):
+        print(f"agy hook executable does not resolve: {launcher}")
+    if script is not None and not (os.path.isfile(script) and os.access(script, os.R_OK)):
+        print(f"agy hook script is not a readable file: {script}")
+PY
+  ) || warn "check 10e2: agy hooks scan errored (python3)"
+  while IFS= read -r m; do [ -n "$m" ] && warn "$m"; done <<< "$_agy_out"
+  [ "$WARNS" -eq "$w0" ] && ok "agy hooks run dcg and agy-guard.sh and every command resolves"
+fi
+
+# 10e3: omp (Oh My Pi), docs/plans/2026-12-10-2356-feat-hov-stack-on-omp-plan.md U5. Silent where
+# there is no omp (neither on PATH nor hov-stack's own release binary, omp/lib/binary.sh): a host
+# without omp gets no omp row. The rows: the omp release against
+# omp/OMP_VERSION; where omp comes from, and with hov-stack's opt-in release binary whether it is
+# intact and omp on the shell's and the desktop session's PATH is its wrapper (#1297); the ~/.omp/agent links (omp/link.sh check); omp reading hov-omp.yml, the
+# private overlay.yml and models.yml as bin/hov-omp hands them over; the trusted extension
+# importing under bun, which omp runs on; and each Claude Code deny rule in effect in a form the
+# guard shim checks (one it cannot check refuses every call to its tool under omp).
+_omp_root=$HD_ROOT
+[ -f "$_omp_root/omp/link.sh" ] || _omp_root=$_agy_script_root
+OMP_BIN="" OMP_BIN_KIND=none
+_omp_binlib=$_omp_root/omp/lib/binary.sh
+if [ ! -f "$_omp_binlib" ]; then
+  # A checkout from before omp/lib/binary.sh: find omp with this script's copy, pin from that checkout.
+  _omp_binlib=$_agy_script_root/omp/lib/binary.sh
+  HOV_OMP_VERSION_FILE=${HOV_OMP_VERSION_FILE:-$_omp_root/omp/OMP_VERSION}
+fi
+if [ -f "$_omp_binlib" ]; then
+  # shellcheck source=../omp/lib/binary.sh
+  . "$_omp_binlib"
+  omp_resolve
+fi
+if [ "$OMP_BIN_KIND" != none ] && [ -f "$_omp_root/omp/link.sh" ]; then
+  echo "== 10e3. omp (Oh My Pi): release, links, settings, extension and deny rules =="
+  w0=$WARNS
+  _omp_min=$(omp_pin_field min) _omp_pin=$(omp_pin_field pin)
+  # Every omp and bun call below runs on the bun bin/hov-omp starts omp on: the newest the host
+  # has (omp/lib/bun.sh). PATH goes back to what it was at the end of this section.
+  _omp_path0=$PATH
+  _omp_lib=$_omp_root/omp/lib/bun.sh
+  [ -f "$_omp_lib" ] || _omp_lib=$_agy_script_root/omp/lib/bun.sh
+  # shellcheck source=../omp/lib/bun.sh
+  . "$_omp_lib"
+  omp_bun_first
+  _omp_links=$(bash "$_omp_root/omp/link.sh" check 2>&1); _omp_status=$?
+  _omp_last=$(printf '%s\n' "$_omp_links" | tail -n 1)
+  if [ "$_omp_status" -eq 3 ]; then
+    warn "$_omp_last"
+  else
+    omp_read_version
+    _omp_on=""
+    [ -n "$OMP_BUN" ] && _omp_on=" on bun $OMP_BUN_VERSION ($OMP_BUN)"
+    ok "omp $OMP_HAVE (minimum $_omp_min, pinned $_omp_pin)$_omp_on"
+    # Who owns the omp binary, and which omp a caller that looks omp up on PATH gets (#1297).
+    # By default omp is the host's own (Omarchy's package or mise tool, kept current by
+    # `omarchy update`): a fact, not a fault. hov-stack's own pinned binary is opt-in.
+    case $OMP_BIN_KIND in
+      pinned)
+        if _omp_upd=$(bash "$_omp_root/scripts/omp-update.sh" --check 2>&1); then ok "$_omp_upd"; else warn "$_omp_upd"; fi ;;
+      installed)
+        warn "hov-stack's omp $OMP_BIN_VERSION runs; the pinned release $_omp_pin is not installed: bash $_omp_root/scripts/omp-update.sh" ;;
+      *)
+        if [ "$OMP_HAVE" = "$_omp_pin" ]; then _omp_t="the release hov-stack was tested on"; else _omp_t="hov-stack was tested on $_omp_pin"; fi
+        ok "omp comes from ${OMP_BIN:-PATH}, which this machine updates, not hov-stack ($_omp_t); omp started by name skips hov-stack's layer, so start it with hov-omp" ;;
+    esac
+    if [ "$OMP_BIN_KIND" = pinned ] || [ "$OMP_BIN_KIND" = installed ]; then
+      _omp_wrap=$(omp_wrapper)
+      _omp_desk=""
+      if command -v systemctl >/dev/null 2>&1; then
+        _omp_desk=$(systemctl --user show-environment 2>/dev/null | sed -n 's/^PATH=//p')
+      fi
+      for _omp_where in shell desktop; do
+        if [ "$_omp_where" = shell ]; then _omp_p=$_omp_path0; else _omp_p=$_omp_desk; fi
+        [ -n "$_omp_p" ] || continue
+        # A fresh shell: this one's command hash may hold an omp from another PATH.
+        _omp_first=$(env PATH="$_omp_p" bash -c 'type -P omp' 2>/dev/null) || _omp_first=""
+        if [ -n "$_omp_first" ] && [ "$_omp_first" -ef "$_omp_wrap" ]; then
+          ok "omp on the $_omp_where PATH is hov-stack's wrapper ($_omp_first)"
+        elif [ -z "$_omp_first" ] && [ "$_omp_where" = desktop ]; then
+          # Nothing there can start omp at all, so nothing there skips hov-omp (WSL's user
+          # manager, for one, never has ~/.local/bin on its PATH).
+          ok "no omp on the desktop PATH, so nothing started from the desktop runs omp without hov-omp"
+        elif [ -z "$_omp_first" ]; then
+          warn "omp is not on the shell PATH, so omp typed by name does not start: put ~/.local/bin, where ./setup links hov-stack's wrapper, on PATH"
+        else
+          warn "omp on the $_omp_where PATH is ${_omp_first:-missing}, not hov-stack's wrapper ($_omp_wrap), so omp started by name there skips hov-omp: take that omp off PATH (a mise tool: remove it from mise's config, then mise reshim) and run ./setup"
+        fi
+      done
+    fi
+    # omp started some other way runs on the bun first on PATH. When that is an older one than
+    # hov-stack picked, say whether omp still starts on it.
+    if [ "$OMP_BUN_MOVED" = 1 ]; then
+      _omp_plain=$(PATH=$_omp_path0 omp --version 2>&1 | head -n 1)
+      case "$_omp_plain" in
+        omp/*) ;;
+        *) warn "omp started outside hov-omp fails in this shell: the bun first on PATH is ${OMP_BUN_FIRST_VERSION:-of no version} ($OMP_BUN_FIRST) and omp says: ${_omp_plain:-nothing}. hov-omp puts $OMP_BUN first, so it starts; update the other bun or take it off PATH for plain omp too" ;;
+      esac
+    fi
+    _omp_w=$WARNS
+    case $_omp_status in
+      0) while IFS= read -r line; do
+           case "$line" in "left alone, not hov-stack's:"*) warn "omp $line" ;; esac
+         done <<< "$_omp_links" ;;
+      1) warn "$_omp_last" ;;
+      *) warn "omp/link.sh check failed (exit $_omp_status): $_omp_last" ;;
+    esac
+    [ "$WARNS" -eq "$_omp_w" ] && ok "$_omp_last"
+
+    # The settings omp reads, as bin/hov-omp sets them. omp stops on an overlay it cannot parse,
+    # and reports a models.yml it cannot parse on a line of its own while still exiting 0.
+    _omp_overlay=${XDG_CONFIG_HOME:-}
+    case $_omp_overlay in /*) ;; *) _omp_overlay=$HOME/.config ;; esac
+    _omp_overlay=${HOV_STACK_OVERLAY:-$_omp_overlay/hov-stack}/omp/overlay.yml
+    _omp_files=$_omp_root/omp/hov-omp.yml
+    _omp_read="hov-omp.yml"
+    if [ -f "$_omp_overlay" ]; then _omp_files="$_omp_files:$_omp_overlay"; _omp_read="$_omp_read, overlay.yml"; fi
+    [ -f "${PI_CODING_AGENT_DIR:-$HOME/.omp/agent}/models.yml" ] && _omp_read="$_omp_read, models.yml"
+    _omp_models=$(env -u ANTHROPIC_BASE_URL PI_CONFIG_FILES="$_omp_files" timeout 120 "${OMP_BIN:-omp}" models 2>&1); _omp_mstatus=$?
+    _omp_bad=$(printf '%s\n' "$_omp_models" | sed -n 's/^ *//; /^error: /p; /^Failed to load config file/p' | head -n 3)
+    if [ -n "$_omp_bad" ]; then
+      while IFS= read -r line; do warn "omp cannot read its settings: $line"; done <<< "$_omp_bad"
+    elif [ "$_omp_mstatus" -ne 0 ]; then
+      warn "omp models failed (exit $_omp_mstatus): $(printf '%s\n' "$_omp_models" | tail -n 1)"
+    else
+      _omp_providers=$(printf '%s\n' "$_omp_models" | grep -E '^[A-Za-z0-9._-]+ \([0-9]+\)$' | paste -sd ',' - | sed 's/,/, /g')
+      ok "omp reads $_omp_read; models from ${_omp_providers:-no provider}"
+      # A later overlay's disabledProviders replaces hov-omp.yml's list (omp combines only lists
+      # that declare a merge rule), so a private overlay that sets it must repeat both entries.
+      _omp_off=$(env -u ANTHROPIC_BASE_URL PI_CONFIG_FILES="$_omp_files" timeout 60 "${OMP_BIN:-omp}" config get disabledProviders 2>&1)
+      for _omp_p in antigravity-cli agents; do
+        case "$_omp_off" in
+          *"\"$_omp_p\""*) ;;
+          *) warn "omp's settings leave the $_omp_p provider on: overlay.yml's disabledProviders replaces hov-omp.yml's list, so list $_omp_p there too (omp says: $(printf '%s' "$_omp_off" | tail -n 1))" ;;
+        esac
+      done
+    fi
+
+    # The extension entry and the deny rules, read by the shim's own code under bun.
+    if ! command -v bun >/dev/null 2>&1; then
+      warn "bun is not on PATH, so the omp extension check cannot run (omp itself runs on bun)"
+    else
+      _omp_ext=$(cd "$HOME" && bun "$_omp_root/omp/extension/doctor.ts" "$HOME" 2>&1); _omp_estatus=$?
+      _omp_entry=$(printf '%s\n' "$_omp_ext" | sed -n 's/^entry //p' | head -n 1)
+      case "$_omp_entry" in
+        "ok "*) ok "hov-stack's omp extension imports under bun (${_omp_entry#ok })" ;;
+        "failed "*) warn "hov-stack's omp extension does not import under bun, so hov-omp cannot start: ${_omp_entry#failed }" ;;
+        *) warn "omp extension check failed (exit $_omp_estatus): $(printf '%s\n' "$_omp_ext" | tail -n 1)" ;;
+      esac
+      _omp_deny=$(printf '%s\n' "$_omp_ext" | sed -n 's/^deny //p' | head -n 1)
+      _omp_w=$WARNS
+      while IFS= read -r line; do
+        case "$line" in
+          "unchecked "*) IFS=$'\t' read -r _omp_tool _omp_rule _omp_file <<< "${line#unchecked }"
+            warn "omp refuses every $_omp_tool call: Claude Code's deny rule $_omp_rule ($_omp_file) is in a form the omp guard cannot check yet" ;;
+          "unreadable "*) warn "omp refuses every tool call: the deny list in ${line#unreadable } cannot be read" ;;
+        esac
+      done <<< "$_omp_ext"
+      if [ -n "$_omp_deny" ] && [ "$WARNS" -eq "$_omp_w" ]; then
+        ok "the $_omp_deny Claude Code deny rules in effect are all in forms the omp guard checks"
+      fi
+    fi
+  fi
+  PATH=$_omp_path0
+  hash -r
+fi
 
 echo "== 10f. fx skill bridge + settings in sync with repo =="
 w0=$WARNS
@@ -1644,10 +1870,16 @@ if [ -x "$LOCALIZE" ]; then
   if systemctl --user list-unit-files jsm-auto-update.service >/dev/null 2>&1; then
     [ -f "$JSM_DROPIN" ] || warn "skills-localize: jsm-auto-update post-service drop-in missing ($JSM_DROPIN) — retired skills will silently return at 03:00 (./setup --enable-units restores it)"
   fi
-  # Surface residual drift regardless of wiring.
+  # Surface residual drift regardless of wiring (capture stderr too so hov-skills
+  # anchor/config errors are never silently dropped).
+  _loc_rc=0
+  _loc_out=$("$LOCALIZE" check 2>&1) || _loc_rc=$?
   while IFS= read -r line; do
     [ -n "$line" ] && warn "skills-localize: $line"
-  done < <("$LOCALIZE" check 2>/dev/null | grep -E '^(DRIFT|ERROR):' || true)
+  done < <(printf '%s\n' "$_loc_out" | grep -E '^[[:space:]]*(DRIFT|ERROR|ANCHOR ERROR):' || true)
+  if [ "$_loc_rc" -ne 0 ] && [ "$WARNS" -eq "$w0" ]; then
+    warn "skills-localize: check exited $_loc_rc: $(printf '%s\n' "$_loc_out" | tail -1)"
+  fi
 else
   warn "skills-localize.sh missing or not executable: jsm can re-add retired skills with no reconciler"
 fi
@@ -1881,64 +2113,6 @@ while IFS= read -r val; do
 done < <(git config --global --get-all credential.helper 2>/dev/null)
 [ "$WARNS" -eq "$w0" ] && ok "no dangling absolute-path git credential helpers"
 
-echo "== 23. Workflow scripts: model pins + fan-out caps + schema breadth =="
-# The agent-swarm skill ("Workflow stage tiers", from CLAUDE.md -> Model Routing
-# until 2026-10-18) cites wf-pin-audit.py as defense-in-depth; until
-# 2026-08-11 nothing invoked it (rent-check dogfood run 1: paper-tiger gate).
-# --days 8 covers the weekly cadence with a day of margin. Exit 1 = unpinned
-# agent() call sites. Uncapped-fan-out and over-broad-required-schema
-# findings never touch the exit code -- they are WARN lines in stdout, and
-# until 2026-09-02 this check read only the exit code and the last line, so
-# every one of them (699 in one week) was computed and discarded (rent-check
-# run 2: the same gate, paper tiger for two of its three checks). Tally them.
-w0=$WARNS
-n23=$NOTES
-# CLAUDE_WF_PIN_AUDIT is a test seam (harness-doctor-vacuity.test.sh points it
-# at a stub auditor); the live doctor never sets it. CLAUDE_WF_PIN_AUDIT_TIMEOUT_S
-# overrides the external timeout bound below for the same reason -- a stub
-# that deliberately sleeps past a small bound, instead of the vacuity suite
-# waiting out the real default. Finding #7 (PR #1352 round 7): unlike every
-# other subprocess this doctor shells out to (see the `timeout 300` calls
-# above), this call had no external timeout of its own -- an oversized
-# corpus could hang check 23 indefinitely instead of failing closed within a
-# bounded time. `timeout`'s own exit 124 is mapped to a dedicated WARN naming
-# the timeout, never treated as a silent ok.
-WF_PIN_AUDIT=${CLAUDE_WF_PIN_AUDIT:-$DOCTOR_DIR/wf-pin-audit.py}
-WF_PIN_AUDIT_TIMEOUT_S=${CLAUDE_WF_PIN_AUDIT_TIMEOUT_S:-330}
-if [ -f "$WF_PIN_AUDIT" ]; then
-  _wf_out=$(timeout "$WF_PIN_AUDIT_TIMEOUT_S" python3 "$WF_PIN_AUDIT" --days 8 2>&1)
-  _wf_status=$?
-  if [ "$_wf_status" -eq 124 ]; then
-    warn "wf-pin-audit: timed out after ${WF_PIN_AUDIT_TIMEOUT_S}s — run wf-pin-audit.py --days 8 for the list"
-  elif [ "$_wf_status" -ne 0 ]; then
-    # Exit 1 with the auditor's own count line is the standing unpinned backlog (a
-    # note); any other exit, or exit 1 without that line (python's status for an
-    # unhandled exception), means the audit did not finish, and stays a WARN.
-    _wf_last=$(echo "$_wf_out" | tail -1)
-    case "$_wf_status:$_wf_last" in
-      1:*"unpinned agent() call"*) note "wf-pin-audit: ${_wf_last#wf-pin-audit: } — run wf-pin-audit.py --days 8 for the list" ;;
-      *) warn "wf-pin-audit exited $_wf_status without its count line: $_wf_last" ;;
-    esac
-  fi
-  # Expected to stay nonzero until a bulk remediation (2026-09-02: 431 and 270
-  # of 1,327 scanned) -- the denominator and the example paths are the signal,
-  # a bare count would read as a fresh finding every Monday.
-  _wf_fanout=$(printf '%s\n' "$_wf_out" | grep -c 'data-driven fan-out with no .slice( cap')
-  _wf_schema=$(printf '%s\n' "$_wf_out" | grep -c 'demands too many required properties')
-  _wf_agents=$(printf '%s\n' "$_wf_out" | grep -c 'missing omitClaudeMd: true')
-  _wf_scanned=$(printf '%s\n' "$_wf_out" | tail -1 | sed -n 's/.*(\([0-9][0-9]*\) distinct script(s).*/\1/p')
-  # awk both dedups and caps: a trailing `head -3` closed the pipe early on a
-  # long WARN list and the upstream writers printed "Broken pipe" into the
-  # report (first live run, 2026-09-02, 692 WARN lines). awk drains its input.
-  _wf_paths=$(printf '%s\n' "$_wf_out" | grep '^WARN ' | sed 's/^WARN *//; s/:.*$//' | awk '!seen[$0]++ && n < 3 { print; n++ }' | tr '\n' ' ')
-  if [ "$_wf_fanout" -gt 0 ] || [ "$_wf_schema" -gt 0 ] || [ "$_wf_agents" -gt 0 ]; then
-    note "wf-pin-audit soft findings (last 8 days, ${_wf_scanned:-?} scripts scanned): $_wf_fanout with an uncapped fan-out, $_wf_schema with an over-broad required schema — e.g. ${_wf_paths}— run wf-pin-audit.py --days 8 for the list, $_wf_agents agents file(s) missing omitClaudeMd"
-  fi
-else
-  warn "wf-pin auditor missing: $WF_PIN_AUDIT"
-fi
-[ "$WARNS" -eq "$w0" ] && [ "$NOTES" -eq "$n23" ] && ok "workflow scripts pinned, capped, and schema-lean (last 8 days)"
-
 ### harness test suites -------------------------------------------------------
 # Until 2026-08-06 NOTHING ran the harness's own tests, so harness-weekly's run
 # of this script became their first automation. CI (ci.yml) now runs
@@ -1964,8 +2138,8 @@ else
   w0=$WARNS
   # Up to three failing test names from a suite's output, so a red WARN says
   # what failed instead of sending the reader to re-run the suite. awk caps
-  # without closing the pipe early (check 23's `head -3` printed "Broken pipe"
-  # into the weekly report) and drops the indent TAP gives a failing subtest.
+  # without closing the pipe early (a trailing `head -3` once printed "Broken
+  # pipe" into the weekly report) and drops the indent TAP gives a failing subtest.
   _fail_names() { grep -E "$1" | awk 'n < 3 { sub(/^[[:space:]]+/, ""); print; n++ }' | cut -c1-90 | paste -sd ';' -; }
   # The doctor no longer loops over suites itself (#356). It asks the CI runner,
   # tests/run-claude-tests.sh, which gives every suite a scratch HOME, honours
@@ -2117,7 +2291,7 @@ else
   # Hook suites live in hooks/tests/*.test.js, which NONE of the three
   # discoveries above can reach: python keys on tests/test_*.py, node on
   # plugins/hov-stack/skills/*.test.mjs, bash on tests/*.test.sh. So 17 suites -- git-guard,
-  # runner-guard, verify-on-stop and both compaction hooks among them -- have been
+  # runner-guard and both compaction hooks among them -- have been
   # shipping unrun while doctor reported "all harness test suites green"; the same
   # zero-run-green trap the bash block above was added to close.
   # hooks/tests/README.md has asked for this wiring since the suite landed.
@@ -2491,7 +2665,7 @@ echo "== 33. cross-model Codex model pinned in the served catalog (#1355) =="
 # plugin-version scope, and catalog visibility policy are all in one place
 # that node --test can exercise directly, and this check becomes a thin
 # `timeout` + `jq` consumer of its JSON, same shape as memory-audit.py /
-# skills-beads-sweep-check.py / wf-pin-audit.py elsewhere in this doctor.
+# skills-beads-sweep-check.py elsewhere in this doctor.
 w0=$WARNS
 CM_CODEX_CACHE=${CLAUDE_CODEX_MODELS_CACHE:-$HOME/.codex/models_cache.json}
 CM_REGISTRY=${CLAUDE_INSTALLED_PLUGINS:-$HOME/.claude/plugins/installed_plugins.json}
@@ -2597,6 +2771,102 @@ else
   esac
 fi
 [ "$WARNS" -eq "$w0" ] && ok "no .git on /, /tmp, the cc-daemon dirs, \$HOME or its parent"
+
+echo
+echo "== 35. native ScriptC hook/statusline binaries (#1251) =="
+w0=$WARNS
+_nat_hooks=$(readlink -f "$HOME/.claude/hooks" 2>/dev/null || true)
+_nat_repo=${_nat_hooks:+$(dirname "$_nat_hooks")}
+_nat_builder=${_nat_repo:+$_nat_repo/scripts/build-native.mjs}
+_nat_bin_dir=${HOV_NATIVE_BIN_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.hov-stack/bin}
+if [ -z "$_nat_builder" ] || [ ! -f "$_nat_builder" ]; then
+  note "native binaries: build-native.mjs not found under checkout"
+elif ! compgen -G "$_nat_bin_dir/*.current" >/dev/null 2>&1; then
+  note "native binaries: none installed (optional; build with: node $_nat_builder --install-scriptc)"
+elif ! command -v node >/dev/null 2>&1; then
+  warn "native binaries: node missing, cannot check freshness"
+else
+  _nat_out=$(node "$_nat_builder" --check 2>&1)
+  _nat_rc=$?
+  if [ "$_nat_rc" -eq 0 ]; then
+    _nat_cnt=$(printf '%s\n' "$_nat_out" | grep -c ': OK ' || true)
+    ok "native binaries fresh ($_nat_cnt target(s))"
+  else
+    while IFS= read -r _nat_line; do
+      case "$_nat_line" in
+        *': STALE '* | *': MISSING '*)
+          warn "native binary $_nat_line (rebuild: node $_nat_builder --if-stale)"
+          ;;
+      esac
+    done <<<"$_nat_out"
+    [ "$WARNS" -eq "$w0" ] && warn "native binaries check exited $_nat_rc: $(printf '%s' "$_nat_out" | head -n 3 | tr '\n' ' ')"
+  fi
+fi
+
+echo
+echo "== 36. hov-search session search health =="
+w0=$WARNS
+if ! command -v hov-search >/dev/null 2>&1; then
+  note "hov-search not on PATH (optional Rust engine; build from tools/hov-search)"
+elif ! command -v jq >/dev/null 2>&1; then
+  warn "hov-search: jq missing, cannot parse hov-search doctor --json"
+else
+  _hs_json=$(timeout 15 hov-search doctor --json 2>/dev/null || true)
+  if [ -z "$_hs_json" ] || ! printf '%s' "$_hs_json" | jq -e '.overall' >/dev/null 2>&1; then
+    warn "hov-search doctor --json timed out or returned invalid JSON"
+  else
+    while IFS=$'\t' read -r _hs_name _hs_status _hs_detail; do
+      [ -z "$_hs_name" ] && continue
+      if [ "$_hs_status" = "error" ]; then
+        warn "hov-search ${_hs_name}: ${_hs_detail}"
+      elif [ "$_hs_status" = "warn" ] && [ "$_hs_name" = "card_vectors" ]; then
+        note "hov-search card_vectors: ${_hs_detail}"
+      elif [ "$_hs_status" = "warn" ]; then
+        warn "hov-search ${_hs_name}: ${_hs_detail}"
+      fi
+    done < <(printf '%s' "$_hs_json" | jq -r '.checks[]? | [.name, .status, .detail] | @tsv')
+    if [ "$WARNS" -eq "$w0" ]; then
+      _hs_summary=$(printf '%s' "$_hs_json" | jq -r '[.checks[]? | select(.name == "tantivy_backend" or .name == "card_vectors") | "\(.name)=\(.status)"] | join(", ")')
+      ok "hov-search healthy (${_hs_summary})"
+    fi
+  fi
+  _hs_installer=${_nat_repo:+$_nat_repo/scripts/install-hov-search.sh}
+  if [ -n "$_hs_installer" ] && [ -f "$_hs_installer" ] && [ -f "$_nat_repo/tools/hov-search/Cargo.toml" ]; then
+    _hs_bin=$(command -v hov-search)
+    _hs_chk=$(bash "$_hs_installer" --check --bin "$_hs_bin" 2>&1 || true)
+    case "$_hs_chk" in
+      'hov-search: OK '*) ;;
+      *)
+        warn "${_hs_chk:-hov-search binary stale} (rebuild: bash $_hs_installer --if-stale)"
+        ;;
+    esac
+  fi
+fi
+
+if command -v hov-skills >/dev/null 2>&1; then
+  _hsk_bin=$(command -v hov-skills)
+  _hsk_installer=${_nat_repo:+$_nat_repo/scripts/install-hov-skills.sh}
+  if [ -n "$_hsk_installer" ] && [ -f "$_hsk_installer" ] && [ -f "$_nat_repo/tools/hov-skills/Cargo.toml" ]; then
+    _hsk_chk=$(bash "$_hsk_installer" --check --bin "$_hsk_bin" 2>&1 || true)
+    case "$_hsk_chk" in
+      'hov-skills: OK '*) ;;
+      *)
+        warn "${_hsk_chk:-hov-skills binary stale} (rebuild: bash $_hsk_installer --if-stale)"
+        ;;
+    esac
+  fi
+  _hsk_runner=${_nat_repo:+$_nat_repo/scripts/hov-skills-run.sh}
+  if [ -n "$_hsk_runner" ] && [ -x "$_hsk_runner" ] && [ -d "${HOV_SKILLS_JSM_UPSTREAM:-$HOME/.local/share/jsm-upstream/skills}" ]; then
+    _hsk_doc_rc=0
+    _hsk_doc_out=$(HOV_STACK_REPO="$_nat_repo" "$_hsk_runner" doctor --fail-on all 2>&1) || _hsk_doc_rc=$?
+    if [ "$_hsk_doc_rc" -eq 0 ]; then
+      ok "hov-skills healthy (immutable upstream active; 0 findings across all doctor categories)"
+    else
+      _hsk_first=$(printf '%s\n' "$_hsk_doc_out" | grep -m1 'gate failed' || printf '%s\n' "$_hsk_doc_out" | head -n1)
+      warn "hov-skills doctor failed: ${_hsk_first}"
+    fi
+  fi
+fi
 
 echo
 if [ "$WARNS" -eq 0 ]; then

@@ -33,7 +33,7 @@ const {
   DISCORD_WRITE_TAIL: WRITE_TAIL, DISCORD_WRITE_RE: WRITE_RE,
 } = require('./whatsapp-guard');
 const { ask } = require('../lib/pretooluse-decision');
-const { executedPieces, NestingTooDeep } = require('../lib/heredoc-scan');
+const { executedPieces, NestingTooDeep, hasTokenSpan } = require('../lib/heredoc-scan');
 const { writeHookOutput } = require('../lib/hook-output');
 
 // Keep equal to WRITES in bin/discord_cli.py (cross-checked by the test).
@@ -49,8 +49,9 @@ const SIGNAL = /\b(?:discord-cli|discord_cli\.py)\b/;
 // adjacent literal GET) covers text the lexer cannot attribute to one command;
 // it lives in whatsapp-guard.js so the fallback there for an unloadable
 // classifier matches it. It also asks when api options precede the method.
+const NAMED_BINS = new Set(['discord-cli', 'discord_cli.py']);
 const basename = (value) => path.posix.basename(value.replace(/\\/g, '/'));
-const named = (value) => new Set(['discord-cli', 'discord_cli.py']).has(basename(value));
+const named = (value) => NAMED_BINS.has(basename(value));
 
 function cliArgs(shape) {
   if (named(shape.executable)) return shape.args;
@@ -166,6 +167,7 @@ function shellPipelines(script) {
 }
 
 function stripQuotedDataHeredocs(script) {
+  if (!script.includes('<<')) return script;
   const lines = script.split('\n');
   const kept = [];
   let delimiter = null;
@@ -432,16 +434,17 @@ function classify(inputScript, depth = 0, inheritedNames = new Map()) {
   return false;
 }
 
-function evaluate(event) {
+function evaluate(event, ctx) {
   if (event.tool_name && event.tool_name !== 'Bash') return null;
   const command = event.tool_input?.command;
   if (typeof command !== 'string') return null;
+  if (!hasTokenSpan(command, 'discord')) return null;
   let writes;
   try {
     // Heredoc bodies and comments out of the shell text, each runnable body
     // its own piece; a command with several pieces is also read whole so an
     // alias set before a body that runs still reaches it.
-    const pieces = executedPieces(command);
+    const pieces = ctx && ctx.getExecutedPieces ? ctx.getExecutedPieces() : executedPieces(command);
     writes = pieces.some((piece) => classify(piece.text)) || (pieces.length > 1 && classify(command));
   } catch (err) {
     // Nesting past the scanner's limit cannot be read: naming the CLI asks.

@@ -319,7 +319,12 @@ def session_id() -> str:
     dogfooding; the CLAUDE_SESSION_ID fallback is kept only in case a caller sets
     it deliberately.
     """
-    raw = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDE_SESSION_ID") or ""
+    raw = (
+        os.environ.get("CLAUDE_CODE_SESSION_ID")
+        or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+        or os.environ.get("CLAUDE_SESSION_ID")
+        or ""
+    )
     return raw[-8:]
 
 
@@ -1302,20 +1307,16 @@ def quarantine_rule(sig: str) -> str | None:
     # structure, not signal -- the key lands on whichever file sorted first.
     if re.match(r"^bash:(?:total <n>$|[bcdlps-](?:[r-][w-][xst-]){3}[ .+@])", s):
         return "file-listing-line"
-    # A rewrite guard that let the call run logs a receipt through the denial
-    # channel so rewrites stay countable: `shape-rewrite:<shape>[+<shape>]` and
-    # a-cost-guard's opaque rewrite. The receipt says "no action needed", yet
-    # on 2026-10-16 the heredoc and pkgmgr keys ranked third and sixth in the
-    # 7-day fix queue. The refused form (`shape-rewrite-refused:`) and the
-    # guard's real block are friction and stay ranked.
+    # Stored records keyed `shape-rewrite:<shape>[+<shape>]` or with an opaque
+    # rewrite from the slow-search guard are receipts: the call was rewritten
+    # and ran. On 2026-10-16 the heredoc and pkgmgr keys ranked third and sixth
+    # in the 7-day fix queue. The refused form (`shape-rewrite-refused:`) and a
+    # real block are friction and stay ranked.
     if re.match(r"^guard_blocked:(?:shape-rewrite:[a-z0-9]+(?:\+[a-z0-9]+)*"
                 r"|a-cost-guard:opaque-rewrite)$", s):
         return "advisory-rewrite"
-    # A rewritten command that then fails prints the rewrite receipt first, so
-    # the failure is keyed on the receipt instead of its cause (552 records in
-    # the 30 days to 2026-10-16). papercut-log.js now skips that line
-    # (the source harness#1840); this keeps the legacy keys already in the store, and
-    # those from sessions still running the old hook, out of the fix queue.
+    # A failure keyed on the receipt line instead of its cause says nothing
+    # fixable (552 records in the 30 days to 2026-10-16).
     if s.startswith("bash:[shape-rewrite] rewritten:"):
         return "rewrite-receipt-line"
     return None
@@ -1376,7 +1377,7 @@ _FIXTURE_ONLY_REASONS = ("Hook input is malformed", "Hook input is not an object
 _FIXTURE_HOOK_TEST_CWD = re.compile(r"^/tmp/|/claude(?:/hooks)?$")
 
 # A third fixture shape (measured 2026-08-29): the a-cost-guard and
-# an-admission-guard suites pin cwd to a directory that does not exist on
+# an-admission-guard suites pinned cwd to a directory that does not exist on
 # this machine -- /home/user/SITES/demo, hardcoded in their test payloads --
 # so the same frozen pre-an earlier change worktree run that wrote the route-guard matrix
 # (09:01:13.879Z, 2026-08-28) landed 2,793 records there two seconds later
@@ -1453,12 +1454,7 @@ def fixture_rule(rec: dict) -> str | None:
 
 
 def count_fixture_records(days: int) -> int:
-    """Window count of the fixture records read_records is dropping.
-
-    Rollup's recurrence counter: read_records filters silently (a generator
-    cannot also report), and a silent filter would hide a NEW leak from the
-    very loop built to catch recurring friction — so rollup re-reads with the
-    escape hatch and prints the volume."""
+    """Count excluded fixtures for callers that don't need the ranked records."""
     return sum(
         1 for rec in read_records(days, include_fixtures=True) if fixture_rule(rec)
     )
@@ -3631,8 +3627,14 @@ def cmd_rollup(args: argparse.Namespace) -> None:
     # Refused up front: an unusable window must not surface after a full report,
     # and must never reach the --apply path that writes to GitHub.
     window_days = validate_window(getattr(args, "window", None))
-    records = list(read_records(args.days))
-    fixture_dropped = count_fixture_records(args.days)
+    # Count and rank the same window, even if a capture arrives mid-report.
+    records = []
+    fixture_dropped = 0
+    for rec in read_records(args.days, include_fixtures=True):
+        if fixture_rule(rec):
+            fixture_dropped += 1
+        else:
+            records.append(rec)
     # The dropped count alone is a one-sided view: it says what the fixture
     # rules caught, never what they missed. That asymmetry is why a 28%
     # synthetic corpus went unnoticed for weeks, and why the first version of

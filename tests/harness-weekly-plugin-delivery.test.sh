@@ -119,13 +119,16 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 git init -q -b main "$r"
 git -C "$r" remote add origin https://github.com/acme/stack.git
 mkdir -p "$r/plugins/alpha/bin" "$r/plugins/beta" "$r/scripts" "$r/.claude-plugin"
+echo 0.2.1 >> "$r/plugins/alpha/VERSION"
 echo 'echo 1' > "$r/plugins/alpha/bin/run.sh"
 echo 'x' > "$r/plugins/beta/VERSION"
 git -C "$r" add -A
 git -C "$r" commit -q -m 'feat: alpha and beta'
 pin=$(git -C "$r" rev-parse HEAD)
 echo 'echo 2' > "$r/plugins/alpha/bin/run.sh"
-git -C "$r" commit -q -am 'fix(alpha): echo 2'
+GIT_COMMITTER_DATE=2020-01-01T00:00:00Z git -C "$r" commit -q -am 'fix(alpha): echo 2'
+echo 'echo 3' >> "$r/plugins/alpha/bin/run.sh"
+git -C "$r" commit -q -am 'perf(alpha): echo 3'
 printf '{"plugins":[%s,%s]}\n' \
   "{\"name\":\"alpha\",\"source\":{\"source\":\"git-subdir\",\"url\":\"https://github.com/acme/stack.git\",\"path\":\"plugins/alpha\",\"sha\":\"$pin\"}}" \
   "{\"name\":\"beta\",\"source\":{\"source\":\"git-subdir\",\"url\":\"https://github.com/acme/stack.git\",\"path\":\"plugins/beta\",\"sha\":\"$pin\"}}" \
@@ -138,6 +141,8 @@ contains "$out" "WARN plugin delivery: alpha ships files that changed since its 
 contains "$out" "1 current, 1 ahead of their pin, 0 could not be compared" "the real report counts both cards"
 omits "$out" "diagnostics" "the real report writes nothing to stderr"
 warns_are "$out" 1 "the toast gate counts exactly the one ahead card"
+contains "$out" 'prepare_release.py alpha 0.2.2' 'weekly proposes a patch for the old fix'
+contains "$out" 'perf(alpha): echo 3' 'weekly shows the newer change in the same candidate'
 
 echo "harness-weekly plugin delivery section: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

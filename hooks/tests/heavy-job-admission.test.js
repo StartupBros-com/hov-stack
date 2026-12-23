@@ -288,7 +288,7 @@ test('#1853: an apostrophe in a heredoc assigned through $( ) does not hide a la
   assert.match(updated, /heavy-job-admission-run\.sh/);
 });
 
-test('#1853: analyzeCommand, which shape-rewrite and grep-cost-guard defer to, reads heredocs the same way', () => {
+test('#1853: analyzeCommand reads heredocs the same way', () => {
   const { analyzeCommand } = require('../PreToolUse/heavy-job-admission.js');
   assert.strictEqual(analyzeCommand("cat > notes.md <<'EOF'\npnpm build\nEOF").heavy, false);
   assert.strictEqual(analyzeCommand("git commit -q -F - <<'EOF'\nit's\nEOF\npnpm build").heavy, true);

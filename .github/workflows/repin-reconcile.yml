@@ -81,8 +81,53 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Share the existing main/scheduled wakeups, not a working tree or release
+  # token. Only queued editorial files opt in. Plugin code runs in CI, not here.
+  # It runs after `reconcile` because a plugin's next version waits until its pinned
+  # release is public, and `reconcile` publishes it. Side by side, the run that landed a
+  # card always looked too early, and queued notes then sat until the next push or timer
+  # tick. A failed `reconcile` does not hold it back: the script checks the release itself.
+  versions:
+    needs: reconcile
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.repository == 'StartupBros-com/hov-stack' && !inputs.only_plugin && !inputs.migrate_plugin }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash release/scripts/allocate-versions.sh --list > "$RUNNER_TEMP/release-plugins"
+          if [ -s "$RUNNER_TEMP/release-plugins" ]; then echo 'due=true' >> "$GITHUB_OUTPUT"; fi
+      - id: bot
+        if: steps.queue.outputs.due == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.HOV_MARKETPLACE_APP_ID }}
+          private-key: ${{ secrets.HOV_MARKETPLACE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Reconcile queued plugin versions
+        if: steps.queue.outputs.due == 'true'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          BOT_SLUG: ${{ steps.bot.outputs.app-slug }}
+          CHECKS_TOKEN: ${{ github.token }}
+        run: bash release/scripts/allocate-versions.sh
+
   reconcile:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment: release
     permissions:
       contents: write

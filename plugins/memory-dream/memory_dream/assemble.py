@@ -55,6 +55,26 @@ def re_findall_words(body: str) -> list[str]:
     return re.findall(r"[a-z0-9]{4,}", body.lower())
 
 
+def _shared_masks(tokens: list[set[str]]) -> list[int] | None:
+    """Encode intersections exactly, or use sets for small groups and wide vocabularies."""
+    if len(tokens) < 32:
+        return None
+    seen: set[str] = set()
+    shared: set[str] = set()
+    for row in tokens:
+        # Bound scratch space even if all words are unique. Overestimating
+        # the distinct count only selects the exact set comparison earlier.
+        if len(seen) + len(row) > 32_768:
+            return None
+        shared.update(seen & row)
+        # Otherwise words occurring twice can make the masks quadratic in note count.
+        if len(shared) > 16_384:
+            return None
+        seen.update(row)
+    positions = {word: i for i, word in enumerate(shared)}
+    return [sum(1 << positions[word] for word in row if word in positions) for row in tokens]
+
+
 def build_clusters(
     flagged: list[dict[str, Any]],
     sensitive: set[tuple[str, str]],
@@ -87,10 +107,14 @@ def build_clusters(
             return index
 
         tokens = [body_tokens(note["body"]) for note in notes]
+        masks = _shared_masks(tokens)
+        lengths = [len(row) for row in tokens]
         for i in range(len(notes)):
             for j in range(i + 1, len(notes)):
-                union = tokens[i] | tokens[j]
-                if union and len(tokens[i] & tokens[j]) / len(union) >= config.MERGE_JACCARD:
+                overlap = (masks[i] & masks[j]).bit_count() if masks is not None else len(tokens[i] & tokens[j])
+                # Singletons never intersect, but still count toward the union.
+                union_size = lengths[i] + lengths[j] - overlap
+                if union_size and overlap / union_size >= config.MERGE_JACCARD:
                     parent[find(i)] = find(j)
 
         groups: dict[int, list[dict[str, Any]]] = {}
@@ -166,16 +190,23 @@ def sensitive_paths(live_root: Path, mirror_root: Path | None) -> set[tuple[str,
     return flagged
 
 
-def collect_flagged(live_root: Path, now: dt.date) -> list[dict[str, Any]]:
-    """Flagged notes with bodies attached, reusing the auditor's triage scoring."""
+def collect_flagged(
+    live_root: Path, now: dt.date, *, sensitive: set[tuple[str, str]] | None = None
+) -> list[dict[str, Any]]:
+    """Collect notes and optionally record sensitive paths from the exact copy scored."""
     live = AUDIT.project_dirs(live_root, live=True)
     flagged: list[dict[str, Any]] = []
     for project in sorted(live):
         memory_dir = live[project]
         if memory_dir.is_symlink() or memory_dir.parent.is_symlink():
             continue
-        records = AUDIT.scan_project_notes(memory_dir)
-        _count, project_flagged = AUDIT.triage_project(project, memory_dir, now)
+        if sensitive is None:
+            records = AUDIT.scan_project_notes(memory_dir)
+        else:
+            marked: set[str] = set()
+            records = AUDIT.scan_project_notes(memory_dir, sensitive=marked)
+            sensitive.update((project, path) for path in marked)
+        _count, project_flagged = AUDIT.triage_records(project, records, now)
         # Consolidation-refire suppression, mirroring triage: a note a recent
         # applied pass already touched is already in its durable form and
         # should not be re-flagged within the suppression window.
@@ -205,8 +236,10 @@ def run_plan(args: argparse.Namespace) -> int:
         return 2
     mirror_root = Path(args.mirror_root).expanduser() if args.mirror_root else None
     now = args.now or dt.date.today()
-    flagged = collect_flagged(live_root, now)
-    sensitive = sensitive_paths(live_root, mirror_root)
+    # A note can change or disappear between collection and the independent audit.
+    sensitive: set[tuple[str, str]] = set()
+    flagged = collect_flagged(live_root, now, sensitive=sensitive)
+    sensitive.update(sensitive_paths(live_root, mirror_root))
     clusters, deferred, manual_review = build_clusters(
         flagged, sensitive, args.max_clusters, args.max_notes
     )

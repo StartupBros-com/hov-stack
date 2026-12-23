@@ -1,3 +1,7 @@
+> **Legacy (superseded).** This per-chore runbook predates the session model. The manual path
+> ([MANUAL.md](../MANUAL.md)) follows [session-run.md](session-run.md), and a bare `/token-eater`
+> follows [SKILL.md](../SKILL.md) with `scripts/eat.py`. Kept as history; don't follow it.
+
 # Chore discovery
 
 Chore discovery builds the backlog token-eater may delegate. The trust boundary is simple: admit a chore only when a deterministic gate can verify it (KTD9, R5). Everything else stays out of the unattended path, even if it looks useful.

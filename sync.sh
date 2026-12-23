@@ -50,10 +50,10 @@
 #                     existing live settings.json. Backs up before changing it.
 #   sync.sh reconcile-runtime-env
 #                     Merge portable runtime policy: the durable memory/env-file keys,
+#                     the deprecated advisor opt-out (CLAUDE_CODE_DISABLE_ADVISOR_TOOL, #1588),
 #                     the background-shell pressure-reap opt-out
 #                     (CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP, dotfiles#1442),
-#                     canonical WACLI_STORE_DIR, the pro-gate round guard
-#                     (PRO_GATE_ROUND_GUARD), the Read token cap
+#                     canonical WACLI_STORE_DIR, the Read token cap
 #                     (CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS), disabled TypeScript
 #                     LSP, disabled Auto mode, and the canonical EnterPlanMode deny.
 #   sync.sh reconcile-windows-auto-mode
@@ -150,6 +150,8 @@ SYS=$HOME/.config/systemd/user
 STATUSLINE_DIR=${CLAUDE_SYNC_STATUSLINE_DIR:-$HOME/.config/statusline-stack}
 STATUSLINE_RENDERER=$STATUSLINE_DIR/local-statusline.mjs
 STATUSLINE_REF=$HERE/statusline-stack/local-statusline.mjs
+STATUSLINE_LAUNCHER=$STATUSLINE_DIR/local-statusline.sh
+STATUSLINE_LAUNCHER_REF=$HERE/statusline-stack/local-statusline.sh
 # Overridable for hermetic CI/test runs only (tests/sync-install-smoke.test.sh);
 # the real box never sets this, so install()/check() behavior there is unchanged.
 SYSTEM_SYS=${CLAUDE_SYNC_SYSTEM_SYS_DIR:-/etc/systemd/system}
@@ -231,7 +233,7 @@ HOV_ROUTER_URL_SATELLITE=${HOV_ROUTER_URL_SATELLITE:-}
 # Flat unit names, plus drop-in overrides written as "<unit>.d/<file>.conf". The
 # jsm-auto-update drop-ins are overrides, not a unit we own: jsm installs and may
 # rewrite jsm-auto-update.service itself, while drop-ins survive that rewrite.
-UNITS="harness-unit-failure-alert@.service backup-harness.service backup-harness.timer dcg-auto-update.service dcg-auto-update.timer tools-auto-update.service tools-auto-update.timer codex-auto-update.service codex-auto-update.timer jsm-auto-update.service.d/override.conf jsm-auto-update.service.d/zz-skills-localize.conf wt-sweep.service wt-sweep.timer pkg-cache-prune.service pkg-cache-prune.timer docker-hygiene.service docker-hygiene.timer reclaim-sweep.service reclaim-sweep.timer disk-watermark.service disk-watermark.timer jsm-auto-update.timer mcp-servers-update.service mcp-servers-update.timer skills-update.service skills-update.timer cass-release-promote.service cass-release-promote.timer session-archive.service session-archive.timer session-search.service session-search.timer"
+UNITS="harness-unit-failure-alert@.service backup-harness.service backup-harness.timer dcg-auto-update.service dcg-auto-update.timer tools-auto-update.service tools-auto-update.timer codex-auto-update.service codex-auto-update.timer jsm-auto-update.service.d/override.conf jsm-auto-update.service.d/zz-skills-localize.conf wt-sweep.service wt-sweep.timer pkg-cache-prune.service pkg-cache-prune.timer docker-hygiene.service docker-hygiene.timer reclaim-sweep.service reclaim-sweep.timer disk-watermark.service disk-watermark.timer jsm-auto-update.timer mcp-servers-update.service mcp-servers-update.timer skills-update.service skills-update.timer session-archive.service session-archive.timer session-search.service session-search.timer work-copies.service work-copies.timer"
 # The deletion-capable hygiene timers stay out of the enable-now line below by
 # convention.
 # codex-auto-update.timer stays out of it too (dotfiles#1377): it promotes a new Codex
@@ -243,6 +245,8 @@ UNITS="harness-unit-failure-alert@.service backup-harness.service backup-harness
 # multi-GB archive of the host's transcripts and that is the owner's call.
 # session-search.timer too (`systemctl --user enable --now session-search.timer`):
 # its first runs read that whole archive to build the index.
+# work-copies.timer too (`systemctl --user enable --now work-copies.timer`): it
+# keeps copies of uncommitted files, so where they go is the owner's call.
 # Live --user units owned by other repositories are deliberately not managed here.
 # Consumed by check() so another owner's units do not reappear every week.
 # Owners were verified against each repository on 2026-08-27, not assumed.
@@ -347,18 +351,47 @@ MODE=${1:-check}
 # High precision (private-key/service-account signatures only) -> no false
 # positives on ordinary config. Returns 1 and prints offenders if any found.
 guard_no_credentials() {
-  local hits re
+  local hits='' re rg_rc=2 _d _p _rg_out
+  local -a find_prunes
   # Patterns are assembled from fragments so this scanner does not match its
   # own source (grep would otherwise flag sync.sh itself). At runtime the
   # shell concatenates each fragment back into the full signature.
   re="BEGIN [A-Z ]*PRIV""ATE KEY|\"type\":[[:space:]]*\"service""_account\"|\"priv""ate_key_id\""
   # Pruned: .git anywhere; every node_modules, whose package READMEs carry example
-  # keys (dotenv's does) and which this tree never tracks; and .claude/worktrees,
-  # other agents' separate checkouts, which a run from the main checkout would
-  # otherwise sweep and refuse on. Everything else is scanned as before, symlinks
-  # still not followed.
-  hits=$(find "$HERE" \( -name .git -o -type d -name node_modules -o -path "$HERE/.claude/worktrees" \) -prune \
-      -o -type f -print0 2>/dev/null | xargs -0 -r grep -IlE "$re" -- 2>/dev/null) || true
+  # keys (dotenv's does) and which this tree never tracks; every .scriptc build dir;
+  # .claude/worktrees, other agents' separate checkouts, which a run from the main
+  # checkout would otherwise sweep and refuse on; and tools/*/target, Cargo build
+  # caches (gigabytes of compiled .rlib/.rmeta artifacts). Everything else is
+  # scanned as before, symlinks still not followed.
+  if command -v rg >/dev/null 2>&1; then
+    rg_rc=0
+    _rg_out=$(
+      cd "$HERE" && rg --no-config -l --no-ignore --hidden \
+        -g '!**/.git' -g '!**/.git/**' \
+        -g '!**/node_modules/**' \
+        -g '!**/.scriptc/**' \
+        -g '!/.claude/worktrees/**' \
+        -g '!/tools/*/target/**' \
+        -e "$re" -- . 2>/dev/null
+    ) || rg_rc=$?
+    if [ "$rg_rc" -eq 0 ]; then
+      while IFS= read -r _p; do
+        [ -n "$_p" ] || continue
+        _p=${_p#./}
+        hits="${hits}${hits:+$'\n'}${HERE}/${_p}"
+      done <<< "$_rg_out"
+    elif [ "$rg_rc" -eq 1 ]; then
+      hits=
+    fi
+  fi
+  if [ "$rg_rc" -ne 0 ] && [ "$rg_rc" -ne 1 ]; then
+    find_prunes=(-name .git -o -type d -name node_modules -o -type d -name .scriptc -o \( -type d -path "$HERE/.claude/worktrees" \))
+    for _d in "$HERE"/tools/*/target; do
+      [ -d "$_d" ] && find_prunes+=(-o -path "$_d")
+    done
+    hits=$(find "$HERE" \( "${find_prunes[@]}" \) -prune \
+        -o -type f -print0 2>/dev/null | xargs -0 -r grep -IlE "$re" -- 2>/dev/null) || true
+  fi
   if [ -n "$hits" ]; then
     echo "SECRET GUARD: credential material found in the dotfiles tree — refusing to proceed:" >&2
     echo "$hits" | sed 's/^/  /' >&2
@@ -1165,10 +1198,10 @@ reconcile_runtime_env() (
     | {
         env: {
           CLAUDE_CODE_TOOL_MEMORY_LIMIT: $env.CLAUDE_CODE_TOOL_MEMORY_LIMIT,
+          CLAUDE_CODE_DISABLE_ADVISOR_TOOL: $env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL,
           CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP: $env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP,
           CLAUDE_ENV_FILE: $env.CLAUDE_ENV_FILE,
           WACLI_STORE_DIR: $env.WACLI_STORE_DIR,
-          PRO_GATE_ROUND_GUARD: $env.PRO_GATE_ROUND_GUARD,
           CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS: $env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS
         },
         autoCompactWindow: $settings.autoCompactWindow,
@@ -2003,6 +2036,17 @@ install_statusline() {
     else
       rm -f "$STATUSLINE_RENDERER.tmp.$$"
       echo "  WARN failed to link statusline-stack/local-statusline.mjs"
+      return 1
+    fi
+  fi
+  if [ -f "$STATUSLINE_LAUNCHER_REF" ]; then
+    mkdir -p "$STATUSLINE_DIR"
+    if ln -sfn "$STATUSLINE_LAUNCHER_REF" "$STATUSLINE_LAUNCHER.tmp.$$" \
+       && mv -Tf "$STATUSLINE_LAUNCHER.tmp.$$" "$STATUSLINE_LAUNCHER"; then
+      echo "  linked statusline-stack/local-statusline.sh"
+    else
+      rm -f "$STATUSLINE_LAUNCHER.tmp.$$"
+      echo "  WARN failed to link statusline-stack/local-statusline.sh"
       return 1
     fi
   fi
@@ -2874,7 +2918,7 @@ build_settings_desired() (
 )
 
 apply_settings() (
-  local plan=0 quiet=0 rev='' role tmp base rc
+  local plan=0 quiet=0 rev='' role tmp base rc trial
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --plan) plan=1 ;;
@@ -2898,6 +2942,11 @@ apply_settings() (
     git -C "$HERE" rev-parse --verify "$rev^{commit}" >/dev/null 2>&1 || { echo "invalid seed revision" >&2; return 2; }
   fi
   if [ "$plan" = 0 ]; then
+    trial=$(node "$HERE/lib/settings-apply.js" --trial-overlay 2>/dev/null) || trial=
+    if [ -n "$trial" ]; then
+      echo "settings: skipped (the overlay in use is in the git worktree $trial, and every session shares settings.json)"
+      return 0
+    fi
     if [ -n "$rev" ] && [[ "$role" != workstation && "$role" != satellite ]]; then
       echo "settings: skipped (host role $role: --seed-base needs a workstation or satellite host)"; return 2
     fi
@@ -3201,6 +3250,13 @@ check() {
     [ -L "$STATUSLINE_RENDERER" ] \
       && [ "$(readlink -f "$STATUSLINE_RENDERER")" = "$(readlink -f "$STATUSLINE_REF")" ] || {
         echo "DRIFT: statusline-stack/local-statusline.mjs is not linked to the versioned renderer"; drift=1;
+      }
+  fi
+  if [ -f "$STATUSLINE_LAUNCHER_REF" ]; then
+    examined=$((examined + 1))
+    [ -L "$STATUSLINE_LAUNCHER" ] \
+      && [ "$(readlink -f "$STATUSLINE_LAUNCHER")" = "$(readlink -f "$STATUSLINE_LAUNCHER_REF")" ] || {
+        echo "DRIFT: statusline-stack/local-statusline.sh is not linked to the versioned launcher"; drift=1;
       }
   fi
   if memory_mirror_opted_in; then

@@ -35,10 +35,12 @@ BODY = "reach-body-that-must-stay-in-the-mailbox-7c41"
 SUBJECT = "reach-subject-that-must-stay-in-the-mailbox-e2b9"
 
 FAKE_CLAUDE = r'''
-import json, os, sys, time
+import json, os, stat, sys, time
 argv = sys.argv[1:]
 try:
-    closed = os.fstat(0).st_size == 0 and not os.isatty(0) and os.readlink("/proc/self/fd/0") == "/dev/null"
+    # the null device itself, told by its device number rather than by a /proc path, so it reads the same on macOS
+    s0, null = os.fstat(0), os.stat(os.devnull)
+    closed = stat.S_ISCHR(s0.st_mode) and s0.st_rdev == null.st_rdev
 except OSError:
     closed = None
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as f:
@@ -667,6 +669,10 @@ class ReachCase(HovFixture):
         out = self.hov("inbox", "--as", "alpha").stdout
         last = out.rstrip("\n").splitlines()[-1]
         self.assertTrue(last.startswith("You are testhost:alpha. Reply: "), out)
-        self.assertTrue(last.endswith(f" send --to 'testhost:a sender with spaces' --thread {sent['thread']} \"text\""), out)
+        self.assertTrue(last.endswith(f" reply {sent['ids'][0]} \"text\""), out)
+        # the printed command, run as printed, lands in the thread and goes to the sender whose name has spaces
+        again = json.loads(self.hov("reply", "--as", "alpha", sent["ids"][0], "--json", "an answer").stdout)
+        self.assertEqual(again["thread"], sent["thread"])
+        self.assertIn("an answer", self.hov("inbox", "--as", "a sender with spaces").stdout)
         self.hov("send", "--as", "ceo", "--to", "beta", "--kind", "status", "fyi")
         self.assertNotIn("Reply:", self.hov("inbox", "--as", "beta").stdout)

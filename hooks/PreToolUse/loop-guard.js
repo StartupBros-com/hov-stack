@@ -298,7 +298,8 @@ function fenceGitVerb(segment) {
 function isOwnerScriptRun(segment, cmd) {
   if (!FENCE_RE_OWNER_SCRIPT.test(segment)) return false;
   if (FENCE_OWNER_SCRIPT_READERS.has(cmd)) return false;
-  return !(cmd === 'git' && FENCE_OWNER_SCRIPT_GIT_VERBS.has(fenceGitVerb(segment)));
+  const verb = fenceGitVerb(segment);
+  return !(cmd === 'git' && verb !== null && FENCE_OWNER_SCRIPT_GIT_VERBS.has(verb));
 }
 
 // 1. MERGE surface: `gh pr merge`/`gh pr ready` in any flag order (including
@@ -452,7 +453,7 @@ function isInstalledScriptsMutation(segment, cwd, argv, redirects) {
   if (redirects.some((target) => fenceUnderInstalledScripts(fenceResolve(cwd, target)))) return true;
   if (cmd === 'git') {
     const { dir, verb } = fenceGitTarget(argv, cwd);
-    if (FENCE_GIT_READ_VERBS.has(verb)) return false;
+    if (verb !== null && FENCE_GIT_READ_VERBS.has(verb)) return false;
     if (fenceInInstalledCheckout(dir)) return true;
     return words.some((w) => fenceUnderInstalledScripts(fenceResolve(dir, w)));
   }
@@ -655,7 +656,7 @@ const UNWRITABLE_STATE = 'its state is unwritable, so the tool-call budget canno
 const UNREADABLE_STATE = 'its state file could not be read as valid loop state, so the tool-call count is unknown';
 const UNLOCKED_STATE = 'its state is unwritable or locked by another call, so the tool-call budget cannot be tracked';
 
-// Validate this caller's schema, not fanout-admission's independent state.
+// Validate this caller's schema: the shared state lib stores any JSON object.
 // JavaScript coercion must never turn corrupted fields into a disabled fence.
 function prepareLoopState(state, meta, now) {
   const counter = (n) => Number.isSafeInteger(n) && n >= 0;
@@ -742,7 +743,7 @@ function run(rawInput) {
     return deny(fenceReason);
   }
 
-  // State read-mutate-persist is shared with fanout-admission.js's Task path
+  // State read-mutate-persist is shared with peer-loop-guard.js
   // (../lib/session-state.js, extracted #1284) via updateState(), which wraps
   // this whole cycle in a cross-process exclusive lock (added for
   // adversarial-review defect P2 on PR #1294) — same atomic temp+rename, same

@@ -1,5 +1,16 @@
 {
   "enabled": true,
+  "model": "opus",
+  "chains": {
+    "claude": [
+      { "model": "opus", "effort": "xhigh" },
+      { "model": "sonnet", "effort": "high" }
+    ],
+    "default": [
+      { "model": "opus", "effort": "xhigh" },
+      { "model": "sonnet", "effort": "high" }
+    ]
+  },
   "skip_path_contains": ["client-work", "/projects/-home-me-scratch/"],
   "drop_agent_lines_matching": ["\\bcodename\\b"],
   "drop_operator_messages_matching": ["password", "passphrase"]

@@ -154,6 +154,9 @@ run "$T" --list
 has '^sh    run    tests/good.test.sh' "--list did not list the suite"
 ok "--list prints the discovered suites and runs none"
 
+bash "$RUNNER" --list | grep -Fx 'py    run    tools/hov-guard/tests/test_prepare_release.py' || fail 'release preparation suite absent or excluded'
+ok 'CI discovers release preparation as a required unittest suite'
+
 echo "== 10: positional arguments select suites; an unknown one exits 2 =="
 T=$(plant pick)
 suite "$T" a "touch '$T/a-ran'; exit 0"
@@ -363,5 +366,119 @@ run "$T"
 [ "$RC" = 0 ] || { printf '%s\n' "$OUT"; fail "control: nothing moved the checkout, but the run exited $RC"; }
 lacks 'moved during the run' "control: the guard fired on a checkout nothing moved"
 ok "control: a run that leaves the checkout where it was stays green"
+
+echo "== 21: --shard K/N partitions suites disjointly and completely with size-balanced snake draft =="
+T=$(plant shards)
+# Give suites distinct sizes so snake-draft places the top 3 on distinct shards.
+suite "$T" a-small "touch '$T/ran-a'; exit 0"
+suite "$T" b-med "$(printf '# %080d' 0)"$'\n'"touch '$T/ran-b'; exit 0"
+suite "$T" c-big "$(printf '# %0300d' 0)"$'\n'"touch '$T/ran-c'; exit 0"
+suite "$T" d-huge "$(printf '# %0600d' 0)"$'\n'"touch '$T/ran-d'; exit 0"
+suite "$T" e-giant "$(printf '# %0900d' 0)"$'\n'"touch '$T/ran-e'; exit 0"
+: >"$T/all-listed"
+for k in 1 2 3; do
+  run "$T" --list --shard "$k/3"
+  [ "$RC" = 0 ] || { printf '%s\n' "$OUT"; fail "--list --shard $k/3 exited $RC"; }
+  printf '%s\n' "$OUT" | awk '{print $3}' >>"$T/all-listed"
+  printf '%s\n' "$OUT" | awk '{print $3}' >"$T/shard-$k"
+done
+# The 3 largest suites (e-giant, d-huge, c-big) must land on shards 1, 2, 3 respectively.
+grep -qx 'tests/e-giant.test.sh' "$T/shard-1" || fail "largest suite not on shard 1"
+grep -qx 'tests/d-huge.test.sh' "$T/shard-2" || fail "2nd largest suite not on shard 2"
+grep -qx 'tests/c-big.test.sh' "$T/shard-3" || fail "3rd largest suite not on shard 3"
+# Disjoint and complete union == full --list.
+run "$T" --list
+full_list=$(printf '%s\n' "$OUT" | awk '{print $3}' | sort)
+sharded_list=$(sort "$T/all-listed")
+sharded_uniq=$(sort -u "$T/all-listed")
+[ "$sharded_list" = "$sharded_uniq" ] || fail "--shard K/N overlapped suites across shards"
+[ "$sharded_list" = "$full_list" ] || fail "--shard K/N union did not match full discovery"
+# Execute all 3 shards and verify every suite ran exactly once.
+for k in 1 2 3; do
+  run "$T" --shard "$k/3"
+  [ "$RC" = 0 ] || { printf '%s\n' "$OUT"; fail "--shard $k/3 execution exited $RC"; }
+  has "^claude-tests: shard $k/3 " "summary missing shard label for $k/3"
+done
+for tag in a b c d e; do
+  [ -e "$T/ran-$tag" ] || fail "suite $tag did not run across 3 shards"
+done
+# An empty shard (N > total suites) exits 0 cleanly without running anything.
+run "$T" --shard 7/7
+[ "$RC" = 0 ] || { printf '%s\n' "$OUT"; fail "empty shard 7/7 exited $RC"; }
+has '0 ran: 0 ok, 0 failed' "empty shard summary wrong"
+ok "--shard K/N yields a disjoint, complete, size-balanced partition and handles empty shards cleanly"
+
+echo "== 22: --shard K/N planted negatives (invalid specs, failing shard, global stale skip) =="
+for bad_shard in 0/3 4/3 1/0 abc 1/ /3 -1/3; do
+  run "$T" --shard "$bad_shard"
+  [ "$RC" = 2 ] || { printf '%s\n' "$OUT"; fail "bad --shard '$bad_shard' exited $RC, want 2"; }
+done
+T=$(plant shard-neg)
+suite "$T" ok1 'exit 0'
+suite "$T" boom 'echo shard-failure; exit 1'
+suite "$T" ok2 'exit 0'
+boom_shard=
+for k in 1 2 3; do
+  run "$T" --shard "$k/3"
+  if grep -q '^FAIL   tests/boom.test.sh' <<<"$OUT"; then
+    [ "$RC" = 1 ] || { printf '%s\n' "$OUT"; fail "failing shard $k/3 exited $RC, want 1"; }
+    boom_shard=$k
+  else
+    [ "$RC" = 0 ] || { printf '%s\n' "$OUT"; fail "clean shard $k/3 exited $RC, want 0"; }
+  fi
+done
+[ -n "$boom_shard" ] || fail "planted failing suite boom was not executed on any shard"
+# A stale skip path must still fail closed with exit 2 on EVERY shard.
+printf 'skip\ttests/nonexistent.test.sh\tghost\n' >"$T/tests/claude-tests.skips"
+for k in 1 2 3; do
+  run "$T" --shard "$k/3"
+  [ "$RC" = 2 ] || { printf '%s\n' "$OUT"; fail "stale skip on shard $k/3 exited $RC, want 2"; }
+done
+ok "--shard K/N rejects malformed specs (exit 2), fails the shard with a failing suite (exit 1), and validates skips globally"
+
+echo "== 23: size-first runlist launches larger suites before smaller ones while --list stays alphabetical =="
+T=$(plant order)
+suite "$T" a-tiny "printf 'a-tiny\n' >>'$T/order.log'; exit 0"
+suite "$T" z-large "$(printf '# %0500d' 0)"$'\n'"printf 'z-large\n' >>'$T/order.log'; exit 0"
+run "$T" --list
+first_listed=$(printf '%s\n' "$OUT" | head -n 1 | awk '{print $3}')
+[ "$first_listed" = tests/a-tiny.test.sh ] || fail "--list is not alphabetical (first=$first_listed)"
+set +e
+OUT=$(bash "$T/tests/run-claude-tests.sh" -j 1 -o "$T/logs" 2>&1); RC=$?
+set -e
+[ "$RC" = 0 ] || { printf '%s\n' "$OUT"; fail "size-first run exited $RC"; }
+first_ran=$(head -n 1 "$T/order.log")
+[ "$first_ran" = z-large ] || fail "expected z-large to run first, got $first_ran"
+ok "size-first runlist launches larger suites first while --list stays alphabetical"
+
+echo "== 24: hooks/tests/run.sh 2-phase execution reports combined totals and fails on either phase =="
+HK=$WORK/hooks-phases
+mkdir -p "$HK"
+cp "$ROOT/hooks/tests/run.sh" "$HK/run.sh"
+printf "import test from 'node:test';\ntest('p1-a', () => {});\ntest('p1-b', () => {});\n" >"$HK/alpha.test.js"
+printf "import test from 'node:test';\ntest('p2-a', () => {});\n" >"$HK/agy-guard.test.js"
+set +e
+OUT=$(bash "$HK/run.sh" 2>&1); RC=$?
+set -e
+[ "$RC" = 0 ] || { printf '%s\n' "$OUT"; fail "2-phase hooks/tests/run.sh exited $RC, want 0"; }
+has '# hooks/tests/run.sh combined: tests 3 pass 3 fail 0' "missing combined pass footer"
+# Planted negative: failure in Phase 1 (parallel) must still fail the run and report fail 1 at the tail.
+printf "import test from 'node:test';\nimport assert from 'node:assert';\ntest('p1-fail', () => { assert.fail('boom'); });\n" >"$HK/alpha.test.js"
+set +e
+OUT=$(bash "$HK/run.sh" 2>&1); RC=$?
+set -e
+[ "$RC" -ne 0 ] || { printf '%s\n' "$OUT"; fail "Phase 1 failure exited 0"; }
+last_fail=$(printf '%s' "$OUT" | grep -oE 'fail [0-9]+' | tail -1)
+[ "$last_fail" = 'fail 1' ] || { printf '%s\n' "$OUT"; fail "harness-doctor tail fail count was '$last_fail', want 'fail 1'"; }
+# Planted negative: failure in Phase 2 (serial) must fail the run and report fail 1 at the tail.
+printf "import test from 'node:test';\ntest('p1-a', () => {});\n" >"$HK/alpha.test.js"
+printf "import test from 'node:test';\nimport assert from 'node:assert';\ntest('p2-fail', () => { assert.fail('boom2'); });\n" >"$HK/agy-guard.test.js"
+set +e
+OUT=$(bash "$HK/run.sh" 2>&1); RC=$?
+set -e
+[ "$RC" -ne 0 ] || { printf '%s\n' "$OUT"; fail "Phase 2 failure exited 0"; }
+last_fail=$(printf '%s' "$OUT" | grep -oE 'fail [0-9]+' | tail -1)
+[ "$last_fail" = 'fail 1' ] || { printf '%s\n' "$OUT"; fail "Phase 2 tail fail count was '$last_fail', want 'fail 1'"; }
+ok "hooks/tests/run.sh runs both phases, emits combined pass/fail totals, and fails on either phase"
 
 echo "all $pass checks passed"

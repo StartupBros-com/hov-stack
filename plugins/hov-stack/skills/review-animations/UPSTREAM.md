@@ -21,5 +21,5 @@ is the review PROCEDURE: ten non-negotiable standards, the escalation trigger li
 nine-step remedial preference hierarchy (delete > reduce > fix easing > fix origin >
 interruptibility > GPU > asymmetric timing > polish > a11y), and an explicit
 Block/Approve gate. Off the default merge path since 2026-10-17: CLAUDE.md's
-Merge-and-end rule runs no review tier except the gated /pro-gate, so this skill
+Merge-and-end rule runs only the fresh /ce-code-review read, so this skill
 runs only when the operator names it.

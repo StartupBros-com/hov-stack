@@ -14,7 +14,7 @@ const detectPath = join(here, "detect.mjs");
 const skillDir = join(here, "..");
 const skillText = readFileSync(join(skillDir, "SKILL.md"), "utf8");
 const offersJson = JSON.parse(readFileSync(join(here, "offers.json"), "utf8"));
-const ORDER = ["sign-it", "wsl-cdp", "product-video", "token-eater", "pro-gate"];
+const ORDER = ["sign-it", "wsl-cdp", "product-video", "token-eater"];
 const EXTRA_ORDER = ["harness-vet", "rent-check", "harness-optimizer"];
 const HOV_ALL = [...ORDER, ...EXTRA_ORDER];
 const ALL = offersJson.offers.map((o) => o.name);
@@ -185,10 +185,11 @@ test("with everything absent, lists every offer and helper with the line to run"
     assert.equal(r.stdout.includes("also installed"), false);
     const rep = report(dir);
     assert.equal(rep.marketplace.added, true);
-    // With none of their commands linked, gsc, ga4 and vastai are not applicable: they come with a checkout.
+    // With none of their checkout commands/scripts linked, gsc, ga4, vastai and hov-search are not applicable.
+    const checkoutOnly = [...VENV_NAMES, "hov-search"];
     assert.deepEqual(
       rep.plugins.map((p) => [p.name, p.state]),
-      ALL.map((p) => [p, VENV_NAMES.includes(p) ? "not-applicable" : "absent"]),
+      ALL.map((p) => [p, checkoutOnly.includes(p) ? "not-applicable" : "absent"]),
     );
     assert.deepEqual(rep.alsoInstalled, []);
   });
@@ -227,19 +228,19 @@ test("alsoInstalled lists the other hov plugins at user scope, with what they do
   });
 });
 
-test("an installed pro-gate gets no install line and reports its version and path", () => {
-  withFake({ plugins: [user("pro-gate", { version: "0.65.2", installPath: "/cache/pro-gate/0.65.2" })] }, (dir) => {
+test("an installed plugin gets no install line and reports its version and path", () => {
+  withFake({ plugins: [user("token-eater", { version: "0.4.2", installPath: "/cache/token-eater/0.4.2" })] }, (dir) => {
     const r = detect(dir);
     assert.equal(r.status, 0, r.stderr);
-    assert.ok(r.stdout.includes("  pro-gate: installed 0.65.2\n"), r.stdout);
-    assert.equal(r.stdout.includes("install pro-gate@hov"), false);
-    for (const p of HOV_ALL.filter((n) => n !== "pro-gate")) {
+    assert.ok(r.stdout.includes("  token-eater: installed 0.4.2\n"), r.stdout);
+    assert.equal(r.stdout.includes("install token-eater@hov"), false);
+    for (const p of HOV_ALL.filter((n) => n !== "token-eater")) {
       assert.ok(r.stdout.includes(`claude plugin install ${p}@hov --scope user`), p);
     }
-    const pg = row(report(dir), "pro-gate");
+    const te = row(report(dir), "token-eater");
     assert.deepEqual(
-      [pg.state, pg.version, pg.installPath, pg.next],
-      ["installed", "0.65.2", "/cache/pro-gate/0.65.2", null],
+      [te.state, te.version, te.installPath, te.next],
+      ["installed", "0.4.2", "/cache/token-eater/0.4.2", null],
     );
   });
 });
@@ -295,7 +296,7 @@ test("a failing claude read exits 1 with its error and reports nothing absent", 
 });
 
 test("output from claude that is not a JSON list exits 1", () => {
-  withFake({ raw: "{\"id\": \"pro-gate@hov\"}" }, (dir) => {
+  withFake({ raw: "{\"id\": \"token-eater@hov\"}" }, (dir) => {
     const r = detect(dir, "--json");
     assert.equal(r.status, 1);
     assert.match(r.stderr, /not a JSON list/);
@@ -304,7 +305,7 @@ test("output from claude that is not a JSON list exits 1", () => {
 });
 
 test("it only reads, through the two list commands", () => {
-  withFake({ plugins: [user("pro-gate"), user("sign-it", { enabled: false })] }, (dir) => {
+  withFake({ plugins: [user("token-eater"), user("sign-it", { enabled: false })] }, (dir) => {
     detect(dir, "--json");
     assert.deepEqual(readFileSync(join(dir, "calls"), "utf8").trim().split("\n"), [
       "plugin marketplace list --json",
@@ -314,12 +315,12 @@ test("it only reads, through the two list commands", () => {
 });
 
 test("run through a symlinked skill dir, the way ./setup links skills, it still reports", () => {
-  withFake({ plugins: [user("pro-gate")] }, (dir) => {
+  withFake({ plugins: [user("token-eater")] }, (dir) => {
     const link = join(dir, "skill-link");
     symlinkSync(join(here, ".."), link, "dir");
     const r = detectAt(join(link, "scripts", "detect.mjs"), dir, {}, "--json");
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(row(JSON.parse(r.stdout), "pro-gate").state, "installed");
+    assert.equal(row(JSON.parse(r.stdout), "token-eater").state, "installed");
   });
   assert.ok(existsSync(join(here, "..", "SKILL.md")), "cleanup followed the link into the skill");
 });
@@ -384,16 +385,13 @@ test("each offer section opens with a card in plain words", () => {
   }
 });
 
-test("a card names its publisher when it is not hov-stack, and cass and jeffreys-skills say what they must", () => {
+test("a card names its publisher when it is not hov-stack, and jeffreys-skills says what it must", () => {
   const all = sections(skillText);
   for (const o of OFFERS) {
     const card = cardOf(all.get(o.name) ?? "");
     assert.ok(card, `${o.name} has no card`);
     if (o.publisher !== "hov-stack") assert.ok(card.includes(o.publisher), `${o.name}'s card does not name ${o.publisher}`);
   }
-  const cass = cardOf(all.get("cass") ?? "");
-  assert.ok(cass && cass.includes("OpenAI"), "cass card does not say OpenAI");
-  assert.ok(cass.includes("Anthropic"), "cass card does not say Anthropic");
   const js = cardOf(all.get("jeffreys-skills") ?? "");
   assert.ok(js && js.includes("$20 a month"), "jeffreys-skills card does not give the price");
   assert.ok(js.includes("never hands out"), "jeffreys-skills card does not say what it never hands out");
@@ -410,7 +408,7 @@ test("SKILL.md states the credential rule before Step 1, naming where a credenti
 
 test("SKILL.md puts the credential instruction before the first step of each plugin that needs one", () => {
   const all = sections(skillText);
-  for (const name of ["wsl-cdp", "token-eater", "pro-gate", "gh", "wacli", "gsc", "ga4", "vercel", "vastai", "codex", "last30days", "jeffreys-skills"]) {
+  for (const name of ["wsl-cdp", "token-eater", "gh", "wacli", "gsc", "ga4", "vercel", "vastai", "codex", "last30days", "jeffreys-skills"]) {
     const body = all.get(name);
     assert.ok(body, `${name} has no section`);
     const cred = body.indexOf("**Credentials:**");
@@ -505,13 +503,13 @@ test("a disabled other-plugin is offered the enable line with the alias id; a pr
 });
 
 test("a tool on PATH is installed and on PATH; one only in an extra directory is installed but not on PATH", () => {
-  withFake({ pathBins: ["gh"], extraBins: ["cass"] }, (dir) => {
+  withFake({ pathBins: ["gh"], extraBins: ["hov-search"] }, (dir) => {
     const rep = report(dir);
     const gh = row(rep, "gh");
     assert.deepEqual([gh.state, gh.path, gh.onPath, gh.next], ["installed", join(dir, "pbin", "gh"), true, null]);
-    const cass = row(rep, "cass");
-    assert.deepEqual([cass.state, cass.path, cass.onPath, cass.next], ["installed", join(dir, "xbin", "cass"), false, null]);
-    assert.match(detect(dir).stdout, /^  cass: installed \(.*cass\)\. Not on PATH$/m);
+    const hs = row(rep, "hov-search");
+    assert.deepEqual([hs.state, hs.path, hs.onPath, hs.next], ["installed", join(dir, "xbin", "hov-search"), false, null]);
+    assert.match(detect(dir).stdout, /^  hov-search: installed \(.*hov-search\)\. Not on PATH$/m);
   });
 });
 
@@ -519,10 +517,23 @@ test("a file that is not executable, or is a directory, is not a tool", () => {
   withFake({}, (dir) => {
     writeFileSync(join(dir, "pbin", "gh"), "#!/bin/sh\n");
     chmodSync(join(dir, "pbin", "gh"), 0o644);
-    mkdirSync(join(dir, "pbin", "cass"));
+    mkdirSync(join(dir, "pbin", "ast-grep"));
     const rep = report(dir);
     assert.equal(row(rep, "gh").state, "absent");
-    assert.equal(row(rep, "cass").state, "absent");
+    assert.equal(row(rep, "ast-grep").state, "absent");
+  });
+});
+
+test("hov-search is not applicable without a checkout script, absent when the checkout script exists, and installed when on PATH", () => {
+  withFake({}, (dir) => {
+    const noCheckout = row(report(dir), "hov-search");
+    assert.equal(noCheckout.state, "not-applicable");
+    assert.match(noCheckout.next, /install-hov-search\.sh/);
+    mkdirSync(join(dir, "cfg", "scripts"), { recursive: true });
+    writeFileSync(join(dir, "cfg", "scripts", "install-hov-search.sh"), "#!/bin/sh\n");
+    const withCheckout = row(report(dir), "hov-search");
+    assert.equal(withCheckout.state, "absent");
+    assert.equal(withCheckout.next, `bash "${join(dir, "cfg", "scripts", "install-hov-search.sh")}"`);
   });
 });
 
@@ -578,8 +589,8 @@ test("linux platforms install synthetic-panel with the CPU torch backend; macOS 
   });
 });
 
-test("Intel Macs offer supported tools and keep cass and synthetic-panel unavailable", () => {
-  withFake({ pathBins: ["cass", "synthetic-panel"] }, (dir) => {
+test("Intel Macs offer supported tools and keep synthetic-panel unavailable", () => {
+  withFake({ pathBins: ["synthetic-panel"] }, (dir) => {
     const rep = report(dir, { HOV_SETUP_PLATFORM: "darwin-x86_64" });
     for (const [name, line] of [
       ["gh", `bash "${join(here, "install-release.sh")}" gh`],
@@ -589,11 +600,9 @@ test("Intel Macs offer supported tools and keep cass and synthetic-panel unavail
       assert.deepEqual([row(rep, name).state, row(rep, name).next], ["absent", line], name);
     }
     assert.deepEqual([rep.helpers[0].state, rep.helpers[0].next], ["absent", `bash "${join(here, "install-release.sh")}" uv`]);
-    for (const name of ["cass", "synthetic-panel"]) {
-      const p = row(rep, name);
-      assert.deepEqual([p.state, p.path], ["not-applicable", null], name);
-      assert.equal(p.next, "only offered on darwin-arm64, linux-x86_64, linux-aarch64", name);
-    }
+    const p = row(rep, "synthetic-panel");
+    assert.deepEqual([p.state, p.path], ["not-applicable", null], "synthetic-panel");
+    assert.equal(p.next, "only offered on darwin-arm64, linux-x86_64, linux-aarch64", "synthetic-panel");
   });
 });
 
@@ -619,9 +628,9 @@ test("an unsupported platform makes every tool, paid-skills row and helper not a
 });
 
 test("it runs nothing but the two claude list commands, never a tool it finds", () => {
-  withFake({ pathBins: ["gh", "uv", "cass"], extraBins: ["jsm", "ast-grep", "synthetic-panel"] }, (dir) => {
+  withFake({ pathBins: ["gh", "uv", "hov-search"], extraBins: ["jsm", "ast-grep", "synthetic-panel"] }, (dir) => {
     const rep = report(dir);
-    for (const n of ["gh", "uv", "cass", "jeffreys-skills", "ast-grep", "synthetic-panel"]) {
+    for (const n of ["gh", "uv", "hov-search", "jeffreys-skills", "ast-grep", "synthetic-panel"]) {
       const state = (row(rep, n) ?? rep.helpers.find((h) => h.name === n)).state;
       assert.equal(state, "installed", n);
     }

@@ -40,16 +40,11 @@ const NEUTRALIZE = [
   'CLAUDE_LOOP_MAX',
   'CLAUDE_LOOP_MAX_MS',
   'CLAUDE_LOOP_STOP_MARKER',
-  'CLAUDE_FANOUT_GATE_BLOCK',
-  'CLAUDE_FANOUT_TASK_THRESHOLD',
-  'CLAUDE_FANOUT_TASK_WINDOW_MS',
   'CLAUDE_PACKAGE_MANAGER',
   'ALLOW_DESTRUCTIVE_GIT',
   'ALLOW_MAIN_COMMIT',
+  'CLAUDE_ENV_FILE',
   'CLAUDE_PLUGIN_ROOT',
-  'CLAUDE_VERIFY_ON_STOP',
-  'CLAUDE_VERIFY_TRUSTED_ROOTS',
-  'CLAUDE_VERIFY_CMD',
   'WORKTREE_CLAIM_DEDUP',
   'CLAUDE_HEAVY_JOB_TEST_MODE',
   'CLAUDE_HEAVY_JOB_TEST_PROC_ROOT',
@@ -70,8 +65,6 @@ const NEUTRALIZE = [
   // Keep ambient Codex home and API credentials out of spawned fixtures.
   'CODEX_HOME',
   'OPENAI_API_KEY',
-  // verify-on-stop uses this to locate mise when MISE_DATA_DIR is unset.
-  'XDG_DATA_HOME',
   'CLAUDE_HOME',
   // SessionStart's workspace-trust seed (lib/workspace-trust.js) writes the
   // global config these locate; a runner's live values must not point a
@@ -86,9 +79,35 @@ const NEUTRALIZE = [
   'DOTFILES_ROLE_FILE',
   'HOV_STACK_OVERLAY',
   'XDG_CONFIG_HOME',
+  // PreToolUse/hov-guard.js: a tool shell that sourced the overlay carries the
+  // switch, and a fixture must never ask the installed checker about its commands.
+  'HOV_GUARD_COMMANDS',
+  'HOV_GUARD_DECIDE',
+  'HOV_GUARD_RM',
+  'HOV_GUARD_RM_DIR',
   // lib/permission-rule-overlap reads project settings from here; a runner
   // launched inside a Claude session would otherwise lend fixtures its rules.
   'CLAUDE_PROJECT_DIR',
+  // SessionStart/gateway-models-refresh.js acts on these; a runner launched
+  // behind a gateway must not make fixtures fetch from it.
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_CUSTOM_HEADERS',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY',
+  'CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS',
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+  // Outside-read overrides: keep golden and hook tests hermetic against ambient state dirs.
+  'CLAUDE_OUTSIDE_READ_DIR',
+  'CLAUDE_OUTSIDE_READ_CHILD',
+  // Native hook dispatch overrides: keep test runs hermetic against any host build.
+  'HOV_NATIVE_HOOKS',
+  'HOV_NATIVE_BIN',
+  'HOV_NATIVE_BIN_DIR',
+  'HOV_HOOKS_DIR',
+  'HOV_NODE_BIN',
 ];
 
 // One throwaway home per test process, shared by every spawn AND by the test
@@ -154,13 +173,31 @@ function buildEnv(overrides = {}) {
 /**
  * Spawn `node <script> [argv...]`, feed `stdin`, resolve with the result.
  * Never rejects — a spawn error resolves as {code:-1, stderr}.
+ *
+ * When `HOV_NATIVE_DISPATCH_MAP` is set (JSON map of scriptRel -> [exe, ...prefixArgs],
+ * used by `scripts/run-native-hook-suites.mjs` for CI dual-run verification), matching
+ * hooks spawn the compiled native binary instead of Node.
  */
 function spawnNode(scriptRel, { argv = [], stdin = '', env = {}, cwd } = {}) {
   const scriptAbs = path.isAbsolute(scriptRel) ? scriptRel : path.join(HOOKS_DIR, scriptRel);
+  let exe = process.execPath;
+  let args = [scriptAbs, ...argv];
+  let nativeEnv = null;
+  if (process.env.HOV_NATIVE_DISPATCH_MAP) {
+    try {
+      const map = JSON.parse(process.env.HOV_NATIVE_DISPATCH_MAP);
+      const spec = map && map[scriptRel];
+      if (Array.isArray(spec) && spec.length >= 1) {
+        exe = spec[0];
+        args = [...spec.slice(1), ...argv];
+        nativeEnv = { HOV_HOOKS_DIR: HOOKS_DIR, HOV_NODE_BIN: process.execPath };
+      }
+    } catch { /* invalid map falls back to Node */ }
+  }
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [scriptAbs, ...argv], {
+    const child = spawn(exe, args, {
       cwd: cwd || HOOKS_DIR,
-      env: buildEnv(env),
+      env: buildEnv(nativeEnv ? { ...nativeEnv, ...env } : env),
     });
     let stdout = '';
     let stderr = '';
@@ -168,6 +205,9 @@ function spawnNode(scriptRel, { argv = [], stdin = '', env = {}, cwd } = {}) {
     child.stderr.on('data', (d) => { stderr += d; });
     child.on('close', (code) => resolve({ code, stdout, stderr }));
     child.on('error', (e) => resolve({ code: -1, stdout, stderr: String((e && e.stack) || e) }));
+    // A fast native child (or a hook that intentionally never reads stdin, such as
+    // gateway-models-refresh) can exit before the parent finishes closing the stdin pipe.
+    child.stdin.on('error', () => {});
     child.stdin.end(stdin);
   });
 }

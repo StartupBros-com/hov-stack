@@ -55,8 +55,11 @@ install nowhere under `~/.claude` and `./setup` never touches them:
 | `config/`                                                               | tool configs the owner’s checkout links (`DOTFILES_LINKS`) beside the harness's policy files `sync.sh` reads in place |
 | `dcg/`, `windows/`                                                      | the DCG guard install and the Windows-side copies, each with its own installer                             |
 | `harnesses/codex/skills/` | Codex-only skills installed by `scripts/skills-localize.sh` |
+| `agy/` | Antigravity CLI (`agy`) global rules (`AGENTS.md`), renderer (`lib/render.js`), and installer (`sync.sh`), invoked by `./setup` when `agy` is on `PATH` (`DOTFILES_TOPICS`) |
+| `omp/` | omp (Oh My Pi) layer read in place: the overlay (`hov-omp.yml`), rules (`AGENTS.md`, `RULES.md`), agents, the router-lane template (`models.example.yml`), the guard extension (`extension/`), the launcher's plugin-dir resolver and the choice of bun omp runs on (`lib/`), the pin (`OMP_VERSION`) and the linker (`link.sh`), invoked by `./setup` when omp 19.4.10 or later is on `PATH` (`DOTFILES_TOPICS`) |
 | `hosts.tsv`                                                             | the host-to-role table `lib/profile.sh` reads in place; absent from this copy, so each host keeps a copy of the fleet table in the private overlay (`<overlay>/hosts.tsv`), and `sync.sh check` reports a host whose live tree has neither |
 | `tests/repo/`                                                           | suites about the repository itself (`setup`, the suite runner, this layout), run by CI directly            |
+| `tools/`                                                                | standalone compiled Rust tools built on demand (e.g. `tools/hov-search`), read in place (`DOTFILES_UNLINKED`) |
 | `docs/`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `STRATEGY.md`, `LICENSE`, `NOTICE.md`, `.github/`, `.gitleaks.toml`, `.public-safety-allow`, `.public-safety-repos`, `.compound-engineering/`, `renovate.json` | repository docs and CI config, read in place (`DOTFILES_UNLINKED`)                                         |
 
 `tests/run-claude-tests.sh` discovers the harness suites directly under `tests/` and

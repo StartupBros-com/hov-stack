@@ -22,6 +22,12 @@
 #                                 is skipped, and check reports an existing real
 #                                 ~/.claude/skills/<name> as a duplicate DRIFT. Codex still
 #                                 gets the fork.
+#   skills-stack/<name>/          harness-coupled skills (run ~/.claude/scripts/...) → deployed
+#                                 into ~/.claude/skills/ alongside plugins/hov-stack/skills/
+#                                 (existing ./setup symlinks are preserved untouched) and into
+#                                 ~/.codex/skills/ when codex-skills.txt lists them.
+#                                 SKILLS_STACK_DIR names another dir (empty disables when
+#                                 SKILLS_LOCAL_DIR is overridden in hermetic tests).
 #   harnesses/codex/skills/<name>/  Codex-only skills → deployed into ~/.codex/skills/ when
 #                                 codex-skills.txt lists them, never into the Claude tree.
 #                                 Looked up after the pack and before skill-plugins folders.
@@ -37,9 +43,9 @@
 #                                 SKILLS_HOST_PATCHES_DIR names another dir, or none when
 #                                 empty; SKILLS_PATCHES_DIR alone means no host patches
 #   local-tooling-note.md        one-line note put after the frontmatter of every jsm skill
-#   local-tooling-note.codex.md  whose pristine text names beads/br/bv, NTM, Agent Mail or
-#                                 idea-wizard (none installed here); the Codex trees get the
-#                                 .codex one
+#   local-tooling-note.codex.md  whose pristine text names beads/br/bv, NTM, Agent Mail,
+#                                 idea-wizard or retired cass commands (none installed here);
+#                                 the Codex trees get the .codex one
 #   codex-skills.txt             pack forks and harnesses/codex/skills/ names that deploy to ~/.codex/skills/
 #   <overlay>/codex-skills.txt   extra Codex names, from local forks or listed plugin skills;
 #                                 CODEX_SKILLS_HOST_LIST overrides it (empty means none)
@@ -149,6 +155,15 @@ INSTALLED_PLUGINS="${SKILLS_INSTALLED_PLUGINS:-$HOME/.claude/plugins/installed_p
 # plugins/hov-stack/skills/, harnesses/codex/skills/, codex-skills.txt, overlays, notes
 # and saved layer state.
 LOCAL="${SKILLS_LOCAL_DIR:-$HERE/plugins/hov-stack/skills}"
+# Match HOST_PATCHES's hermetic-test rule: when a caller overrides SKILLS_LOCAL_DIR
+# without setting SKILLS_STACK_DIR, do not pull this checkout's skills-stack/ into it.
+if [ -n "${SKILLS_STACK_DIR+set}" ]; then
+  STACK_SKILLS=$SKILLS_STACK_DIR
+elif [ -z "${SKILLS_LOCAL_DIR+set}" ]; then
+  STACK_SKILLS="$HERE/skills-stack"
+else
+  STACK_SKILLS=""
+fi
 CODEX_ONLY="${SKILLS_CODEX_ONLY_DIR:-$HERE/harnesses/codex/skills}"
 PATCHES="${SKILLS_PATCHES_DIR:-$HERE/skills-patches}"
 NOTE_CLAUDE="${SKILLS_NOTE_FILE:-$HERE/local-tooling-note.md}"
@@ -187,7 +202,7 @@ MARKER='> **Local tooling on this machine.**'
 # *.md text with the note line itself excluded.
 # Covers every command skills-beads-sweep-check.py flags, so a skill it would call CRITICAL
 # always earns the note.
-VOCAB='\bbr (create|list|close|update|ready|show|sync|dep)\b|\bbv (--|robot|prioritize\b)|\bbd (onboard|ready|show|update|close|sync)\b|\bbeads\b|\bbeads-|\bntm\b|agent mail|agent-mail|mcp_agent_mail|file_reservation|idea-wizard'
+VOCAB='\bbr (create|list|close|update|ready|show|sync|dep)\b|\bbv (--|robot|prioritize\b)|\bbd (onboard|ready|show|update|close|sync)\b|\bbeads\b|\bbeads-|\bntm\b|agent mail|agent-mail|mcp_agent_mail|file_reservation|idea-wizard|\bcass (search|index|health|stats|status|view|expand|timeline|export|doctor|capabilities|introspect|context|diag)\b|\bcass-rerank\b|\bcass-vec\b|/cass\b|\bcass-mine\b|\bcass-juncture-mine\b'
 
 usage() { echo "usage: skills-localize.sh [apply|--dry-run|check|audit|sources|unapply <skill>...|forget <skill>...|rebase <skill> <version>]" >&2; }
 
@@ -402,39 +417,45 @@ plugin_skill_names() {
 }
 
 deploy_forks() {
-  [ -d "$LOCAL" ] || return 0
-  local d name plugin provided=""
+  local src_root d name plugin provided="" label_dir
+  [ -d "$LOCAL" ] || { [ -n "$STACK_SKILLS" ] && [ -d "$STACK_SKILLS" ]; } || return 0
   if ! provided=$(plugin_skill_names); then
     note "WARN: could not list plugin-provided skills ($(printf '%s' "$provided" | head -n1)) — deploying every fork"
     provided=""
   fi
-  for d in "$LOCAL"/*/; do
-    [ -d "$d" ] || continue
-    name=$(basename "$d")
-    [ -n "$name" ] || continue
-    [ -f "$d/SKILL.md" ] || { note "WARN: plugins/hov-stack/skills/$name has no SKILL.md — skipped"; continue; }
-    plugin=$(printf '%s\n' "$provided" | awk -F'\t' -v n="$name" '$1 == n { print $2; exit }')
-    if [ -n "$plugin" ]; then
-      if [ "$MODE" = check ]; then
-        if [ -d "$SKILLS/$name" ] && [ ! -L "$SKILLS/$name" ]; then
-          note "DRIFT: ~/.claude/skills/$name duplicates plugin skill $plugin:$name; remove it"; drift=1
+  for src_root in "$LOCAL" ${STACK_SKILLS:+"$STACK_SKILLS"}; do
+    [ -d "$src_root" ] || continue
+    label_dir="plugins/hov-stack/skills"
+    [ "$src_root" = "$LOCAL" ] || label_dir="skills-stack"
+    for d in "$src_root"/*/; do
+      [ -d "$d" ] || continue
+      name=$(basename "$d")
+      [ -n "$name" ] || continue
+      [ -f "$d/SKILL.md" ] || { note "WARN: $label_dir/$name has no SKILL.md — skipped"; continue; }
+      plugin=$(printf '%s\n' "$provided" | awk -F'\t' -v n="$name" '$1 == n { print $2; exit }')
+      if [ -n "$plugin" ]; then
+        if [ "$MODE" = check ]; then
+          if [ -d "$SKILLS/$name" ] && [ ! -L "$SKILLS/$name" ]; then
+            note "DRIFT: ~/.claude/skills/$name duplicates plugin skill $plugin:$name; remove it"; drift=1
+          fi
+        else
+          note "skip claude fork $name: plugin skill $plugin:$name provides it"
         fi
-      else
-        note "skip claude fork $name: plugin skill $plugin:$name provides it"
+        continue
       fi
-      continue
-    fi
-    sync_fork "$d" "$SKILLS" "$name" "claude"
+      sync_fork "$d" "$SKILLS" "$name" "claude"
+    done
   done
 }
 
 # codex_source <name> — print the folder deploy_codex copies <name> from: the skill pack,
-# then harnesses/codex/skills, then the skill-plugins folders. Fails when none holds it.
+# then skills-stack, then harnesses/codex/skills, then the skill-plugins folders. Fails when none holds it.
 # The Codex-only folder comes before plugin folders because a Claude plugin's copy can
 # run commands through ${CLAUDE_PLUGIN_ROOT}, which Codex never sets (papercut, #249).
 codex_source() {
   local folder
   if [ -d "$LOCAL/$1" ]; then printf '%s\n' "$LOCAL/$1"; return 0; fi
+  if [ -n "$STACK_SKILLS" ] && [ -d "$STACK_SKILLS/$1" ]; then printf '%s\n' "$STACK_SKILLS/$1"; return 0; fi
   if [ -d "$CODEX_ONLY/$1" ]; then printf '%s\n' "$CODEX_ONLY/$1"; return 0; fi
   for folder in ${PLUGIN_FOLDERS[@]+"${PLUGIN_FOLDERS[@]}"}; do
     if [ -d "$folder/skills/$1" ]; then printf '%s\n' "$folder/skills/$1"; return 0; fi
@@ -481,6 +502,35 @@ deploy_codex() {
   done
 }
 
+# In hov-skills mode, jsm and skills-cli compile into ~/.agents/skills (never ~/.codex/skills).
+# Codex CLI loads both ~/.agents/skills and deprecated ~/.codex/skills and lists duplicates twice,
+# so ~/.codex/skills must only hold entries allowlisted in codex-skills.txt (plus symlinks, dot-dirs
+# like .system, and sbh when installed). Report unowned or ~/.agents/skills-duplicated plain dirs
+# as DRIFT in check mode so stale copies never silently shadow fresh compiled skills.
+check_codex_unowned() {
+  [ "$MODE" = check ] && [ -d "$CODEX_SKILLS" ] || return 0
+  local d name
+  for d in "$CODEX_SKILLS"/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    name=$(basename "$d")
+    case $name in .*) continue ;; esac
+    if [ "$name" = sbh ] && command -v sbh >/dev/null 2>&1; then continue; fi
+    if codex_wants "$name"; then
+      if [ -d "$AGENTS_SKILLS/$name" ]; then
+        note "DRIFT: $CODEX_SKILLS/$name is allowlisted in codex-skills.txt and also present in $AGENTS_SKILLS/$name (Codex CLI lists duplicates twice)"
+        drift=1
+      fi
+      continue
+    fi
+    if [ -d "$AGENTS_SKILLS/$name" ]; then
+      note "DRIFT: $CODEX_SKILLS/$name is an unowned plain copy duplicating $AGENTS_SKILLS/$name (shadows/duplicates in Codex CLI; remove it)"
+    else
+      note "DRIFT: $CODEX_SKILLS/$name is an unowned plain copy not in codex-skills.txt (remove it or add to codex-skills.txt)"
+    fi
+    drift=1
+  done
+}
+
 # A plain copy has no updater; only check mode reports it, when plugins are in use.
 check_unowned() {
   [ "$MODE" = check ] && [ "${#PLUGIN_FOLDERS[@]}" -gt 0 ] || return 0
@@ -500,6 +550,7 @@ check_unowned() {
     if [ "$name" = sbh ] && command -v sbh >/dev/null 2>&1; then continue; fi
     [ ! -f "$d/.claude-plugin/plugin.json" ] || continue  # a plugin folder made in place
     [ ! -d "$LOCAL/$name" ] || continue
+    [ -z "$STACK_SKILLS" ] || [ ! -d "$STACK_SKILLS/$name" ] || continue
     case $owned in *" $name "*) continue ;; esac
     suffix=
     for folder in "${PLUGIN_FOLDERS[@]}"; do
@@ -992,7 +1043,7 @@ layer_skill() {
   local label="$1" root="$2" skill="$3" noteline="$4" dir="$2/$3" rel live old stale=0
   local -a towrite=()
   valid_skill_name "$skill" || return 0
-  if [ ! -d "$dir" ] || [ -L "$dir" ] || [ -f "$LOCAL/$skill/SKILL.md" ] || codex_plugin_fork "$label" "$skill"; then
+  if [ ! -d "$dir" ] || [ -L "$dir" ] || [ -f "$LOCAL/$skill/SKILL.md" ] || { [ -n "$STACK_SKILLS" ] && [ -f "$STACK_SKILLS/$skill/SKILL.md" ]; } || codex_plugin_fork "$label" "$skill"; then
     drop_state "$label" "$skill"; return 0
   fi
   if [ ! -e "$STATE/$label/manifest/$skill" ] && legacy_hits "$label" "$dir" "$skill"; then
@@ -1344,13 +1395,31 @@ audit() {
 # checkout that holds one, so an input missing here deploys only at the 03:00 run.
 print_sources() {
   local p
-  for p in "$HERE" "$LOCAL" "$CODEX_ONLY" "$PATCHES" "$NOTE_CLAUDE" "$NOTE_CODEX" "$CODEX_LIST" \
+  for p in "$HERE" "$LOCAL" ${STACK_SKILLS:+"$STACK_SKILLS"} "$CODEX_ONLY" "$PATCHES" "$NOTE_CLAUDE" "$NOTE_CODEX" "$CODEX_LIST" \
     "$LEGACY" "$RETIRED" ${OVERLAY:+"$OVERLAY"} ${HOST_PATCHES:+"$HOST_PATCHES"} \
+    ${OVERLAY:+"$OVERLAY/skills-overlays"} ${OVERLAY:+"$OVERLAY/skills-manifest.toml"} ${OVERLAY:+"$OVERLAY/tooling-map.toml"} \
+    "$HERE/tools/hov-skills/tooling-map.toml" "$HERE/tools/hov-skills/skills-manifest.toml" \
     ${CODEX_HOST_LIST:+"$CODEX_HOST_LIST"} ${RETIRED_HOST_LIST:+"$RETIRED_HOST_LIST"} \
     ${PLUGIN_LIST:+"$PLUGIN_LIST"} ${PLUGIN_FOLDERS[@]+"${PLUGIN_FOLDERS[@]}"}; do
     [ -e "$p" ] && readlink -f -- "$p"
   done
   return 0
+}
+
+# Detect when this host has migrated to the immutable-upstream hov-skills
+# compiler (StartupBros-com/hov-stack#1394). Hermetic tests that override
+# SKILLS_*_DIR/SKILLS_PATCHES_DIR/SKILLS_LOCALIZE_STATE stay on the legacy
+# engine unless they explicitly invoke hov-skills directly.
+hov_skills_active() {
+  [ "${SKILLS_LOCALIZE_LEGACY:-0}" = 1 ] && return 1
+  [ -n "${SKILLS_CLAUDE_DIR+x}" ] && return 1
+  [ -n "${SKILLS_CODEX_DIR+x}" ] && return 1
+  [ -n "${SKILLS_AGENTS_DIR+x}" ] && return 1
+  [ -n "${SKILLS_PATCHES_DIR+x}" ] && return 1
+  [ -n "${SKILLS_LOCALIZE_STATE+x}" ] && return 1
+  local hs_bin="${HOV_SKILLS_BIN:-$HOME/.local/bin/hov-skills}"
+  local up_dir="${HOV_SKILLS_JSM_UPSTREAM:-$HOME/.local/share/jsm-upstream/skills}"
+  [ -x "$hs_bin" ] && [ -d "$up_dir" ] && [ -x "$HERE/scripts/hov-skills-run.sh" ]
 }
 
 case "$MODE" in
@@ -1383,9 +1452,31 @@ reap_broken_links "$SKILLS" "claude-skills"
 reap_broken_links "$CODEX_SKILLS" "codex-skills"
 deploy_forks
 report_shadowed
-apply_layer
-deploy_codex
-check_unowned
+if hov_skills_active; then
+  hs_rc=0
+  if [ "$MODE" = check ]; then
+    hs_out=$(HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" check 2>&1) || hs_rc=$?
+    if [ "$hs_rc" -ne 0 ]; then
+      # Strip leading indent on DRIFT:/ANCHOR ERROR: so callers grepping ^(DRIFT|ERROR): see them.
+      printf '%s\n' "$hs_out" | sed -E 's/^[[:space:]]+(DRIFT:)/\1/; s/^[[:space:]]+(ANCHOR ERROR:)/ERROR: \1/'
+      drift=1
+    fi
+  elif [ "$DRY" = 1 ]; then
+    hs_out=$(HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" compile --dry-run 2>&1) || hs_rc=$?
+    printf '%s\n' "$hs_out" | sed -E 's/^[[:space:]]+(ANCHOR ERROR:)/ERROR: \1/; s/^[[:space:]]+(COLLISION:)/WARN: \1/; s/^[[:space:]]+MERGE CONFLICT \(kept ours\): /conflict (hov-skills): /'
+    [ "$hs_rc" -eq 0 ] || errors=1
+  else
+    hs_out=$(HOV_STACK_REPO="$HERE" "$HERE/scripts/hov-skills-run.sh" compile 2>&1) || hs_rc=$?
+    printf '%s\n' "$hs_out" | sed -E 's/^[[:space:]]+(ANCHOR ERROR:)/ERROR: \1/; s/^[[:space:]]+(COLLISION:)/WARN: \1/; s/^[[:space:]]+MERGE CONFLICT \(kept ours\): /conflict (hov-skills): /'
+    [ "$hs_rc" -eq 0 ] || errors=1
+  fi
+  deploy_codex
+  check_codex_unowned
+else
+  apply_layer
+  deploy_codex
+  check_unowned
+fi
 if [ "$MODE" = check ]; then
   [ "$drift" -eq 0 ] && echo "skills policy in sync" || true
   exit "$drift"

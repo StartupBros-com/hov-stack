@@ -229,6 +229,7 @@ class TestSessionAttribution(PapercutBase):
     def add(self, env_extra, cwd="/x"):
         env = dict(os.environ, PAPERCUT_STORE=str(self.store))
         env.pop("CLAUDE_CODE_SESSION_ID", None)
+        env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
         env.pop("CLAUDE_SESSION_ID", None)
         env.update(env_extra)
         subprocess.run(
@@ -240,6 +241,10 @@ class TestSessionAttribution(PapercutBase):
     def test_reads_the_variable_claude_code_actually_exports(self):
         rec = self.add({"CLAUDE_CODE_SESSION_ID": "aaaaaaaabbbbcccc"})
         self.assertEqual(rec["session"], "bbbbcccc")
+
+    def test_falls_back_to_antigravity_conversation_id(self):
+        rec = self.add({"ANTIGRAVITY_CONVERSATION_ID": "12345678-aaaa-bbbb-cccc-999900001111"})
+        self.assertEqual(rec["session"], "00001111")
 
     def test_falls_back_to_claude_session_id_when_set_deliberately(self):
         rec = self.add({"CLAUDE_SESSION_ID": "1111111122223333"})
@@ -428,7 +433,7 @@ class TestSynthesizedIdentityFixtureLane(PapercutBase):
 
     def test_a_demo_cwd_fixture_write_is_dropped(self):
         # /home/user/SITES/demo does not exist on disk; it is the literal cwd
-        # grep-cost-guard.test.js and heavy-job-admission.test.js pin in their
+        # heavy-job-admission.test.js pins in its
         # payloads, so records land there only when a suite runs unsandboxed
         # (the frozen pre-#530 worktree) -- with a REAL session id, which is
         # exactly why the conjunctive rule above cannot catch them.
@@ -5355,6 +5360,42 @@ class TestFixtureRollup(PapercutBase):
         out = self.run_rollup("--days", "7").stdout
         self.assertIn("papercuts-fixture-records:0", out)
         self.assertNotIn("test-fixture record(s) dropped", out)
+
+
+class TestReadRecordsFastPaths(PapercutBase):
+    def test_epoch_zero_mtime_files_are_not_pruned(self):
+        self.write("-epoch-zero", [self.rec(sig="kept:epoch0", days_ago=1)])
+        fp = self.store / "-epoch-zero.jsonl"
+        os.utime(fp, (0, 0))
+        sigs = [r["sig"] for r in PC.read_records(7)]
+        self.assertEqual(sigs, ["kept:epoch0"])
+
+    def test_old_mtime_file_is_pruned_and_embedded_ts_in_msg_is_not_misread(self):
+        # Backdated file strictly older than window + 24h is pruned cleanly.
+        self.write("-ancient", [self.rec(sig="old:sig", days_ago=30)])
+        ancient = self.store / "-ancient.jsonl"
+        old_epoch = time.time() - 30 * 86400
+        os.utime(ancient, (old_epoch, old_epoch))
+
+        # Active file with non-leading ts and an old `"ts":"2020-01-01"` quoted in err must still load.
+        rec_ts = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        line = json.dumps({
+            "err": 'embedded {"ts":"2020-01-01T00:00:00Z"} quote',
+            "sig": "kept:embedded-ts",
+            "ts": rec_ts,
+            "session": "s1",
+            "cwd": "/work/app",
+        })
+        (self.store / "-active.jsonl").write_text(line + "\n", encoding="utf-8")
+        sigs = [r["sig"] for r in PC.read_records(7)]
+        self.assertEqual(sigs, ["kept:embedded-ts"])
+
+    def test_redact_fast_trigger_matches_all_redaction_classes(self):
+        clean = "plain command error without credentials or urls"
+        self.assertEqual(PC.redact(clean), clean)
+        self.assertIn("<redacted>", PC.redact("Authorization: Bearer abcdefghijklmnop"))
+        self.assertIn("<redacted>", PC.redact("https://alice:supersecret@db.example/app"))
+        self.assertIn("<redacted>", PC.redact("password=mysecretvalue"))
 
 
 if __name__ == "__main__":

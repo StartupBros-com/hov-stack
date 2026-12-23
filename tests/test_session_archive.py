@@ -313,6 +313,22 @@ class FollowedFilesTests(Case):
             ("codex", "2026/11/24/rollout-1.jsonl"),
         ])
 
+    def test_antigravity_follows_only_transcript_full_jsonl(self):
+        agy_root = os.path.join(self.tmp, "agy-brain")
+        os.makedirs(agy_root, exist_ok=True)
+        sid = "b7cb02d3-306f-4c66-b83c-2e71960b91b9"
+        for rel in (
+            f"{sid}/.system_generated/logs/transcript_full.jsonl",
+            f"{sid}/.system_generated/logs/transcript.jsonl",
+            f"{sid}/.system_generated/logs/chunks/transcript/00000000.jsonl",
+            f"{sid}/.system_generated/logs/chunks/transcript_full/00000000.jsonl",
+            f"{sid}/scratch/notes.jsonl",
+            "stray.jsonl",
+        ):
+            self.put(rel, b"x", root=agy_root)
+        keys = sorted(key for key, _, _ in A.walk(A.Root("antigravity", agy_root, 0)))
+        self.assertEqual(keys, [f"{sid}/.system_generated/logs/transcript_full.jsonl"])
+
 
 class SecondFolderTests(Case):
     """One session's file under more than one project folder (a worktree move, a resume elsewhere)."""
@@ -2167,7 +2183,9 @@ class CommandLineTests(Case):
                          [A.Root("extra", os.path.join(home, "some/where"), 2), A.Root("flat", "/srv/logs", 0)])
         self.assertEqual([(root.agent, os.path.relpath(root.path, home), root.depth) for root in A.parse_roots(None)],
                          [("claude", ".claude/projects", 1), ("codex", ".codex/sessions", 0),
-                          ("pi", ".pi/agent/sessions", 1), ("factory", ".factory/sessions", 1)])
+                          ("pi", ".pi/agent/sessions", 1), ("omp", ".omp/agent/sessions", 1),
+                          ("factory", ".factory/sessions", 1),
+                          ("antigravity", ".gemini/antigravity-cli/brain", 0)])
 
     def test_missing_zstd_is_exit_3_with_the_reason(self):
         empty = os.path.join(self.tmp, "no-tools")
@@ -2536,6 +2554,174 @@ class DeviceFillTests(Case):
             self.assertEqual(reader.status()["last_pass"]["device_filled"], 0)
         finally:
             reader.close()
+
+
+class OmpTitleSlotTests(Case):
+    """omp rewrites bytes [0, 256) in place when a session title updates; the archive masks only that slot."""
+
+    def setUp(self):
+        super().setUp()
+        self.omp = os.path.join(self.tmp, "omp-sessions")
+        os.makedirs(self.omp)
+        self.roots.append(A.Root("omp", self.omp, 1))
+
+    @staticmethod
+    def title_slot(title: str, updated: str = "2026-12-10T10:00:00Z") -> bytes:
+        base = json.dumps(
+            {"type": "title", "v": 1, "title": title, "source": "auto", "updatedAt": updated, "pad": ""},
+            separators=(",", ":"),
+        )
+        # Pad inside the "pad" string so total UTF-8 length + "\n" is exactly 256 bytes.
+        pad_len = A.OMP_TITLE_SLOT - len(base.encode("utf-8")) - 1
+        assert pad_len >= 0
+        rec = json.dumps(
+            {"type": "title", "v": 1, "title": title, "source": "auto", "updatedAt": updated, "pad": " " * pad_len},
+            separators=(",", ":"),
+        ).encode("utf-8") + b"\n"
+        assert len(rec) == A.OMP_TITLE_SLOT
+        return rec
+
+    def test_default_roots_includes_omp(self):
+        self.assertIn(("omp", ".omp/agent/sessions", 1), A.DEFAULT_ROOTS)
+
+    def test_title_slot_rewrite_and_append_continues_version_one(self):
+        line1_v1 = self.title_slot("Initial title")
+        line2 = (
+            json.dumps(
+                {
+                    "type": "session",
+                    "version": 3,
+                    "id": "11111111-2222-4333-8444-555555555555",
+                    "timestamp": "2026-12-10T10:00:00Z",
+                    "cwd": "/work/repo",
+                    "title": "Initial title",
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+        rel = "--work-repo--/2026-12-10T10-00-00Z_11111111-2222-4333-8444-555555555555.jsonl"
+        key = rel.split("/", 1)[1]
+        path = self.put(rel, line1_v1 + line2, root=self.omp)
+
+        first = self.run_pass()
+        self.assertEqual((first["streams"], first["versions"], first["appended"]), (1, 0, 1))
+
+        # Rewrite line 1 (exact 256 bytes) in place and append line 3.
+        line1_v2 = self.title_slot("Updated omp title", updated="2026-12-10T10:05:00Z")
+        line3 = (
+            json.dumps(
+                {
+                    "type": "message",
+                    "timestamp": "2026-12-10T10:05:01Z",
+                    "message": {"role": "user", "content": "hello omp"},
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+        with open(path, "r+b") as fh:
+            fh.seek(0)
+            fh.write(line1_v2)
+            fh.seek(0, os.SEEK_END)
+            fh.write(line3)
+        self.stamp(path)
+
+        second = self.run_pass()
+        self.assertEqual((second["streams"], second["versions"], second["appended"]), (0, 0, 1))
+
+        # Only version 1 exists, raw bytes (original line 1 + line 2 + line 3) are stored on disk,
+        # and verify() agrees with the live file despite the updated 256-byte title slot.
+        store_file = self.archive().path_for("omp", key, 1)
+        self.assertFalse(os.path.exists(self.archive().path_for("omp", key, 2)))
+        self.assertEqual(zstd_decode(store_file), line1_v1 + line2 + line3)
+
+        reader = A.Archive(self.store, [], readonly=True)
+        try:
+            report = reader.verify([], 10 << 20)
+        finally:
+            reader.close()
+        self.assertEqual((report["same"], report["different"]), (1, 0))
+
+    def test_title_slot_rewrite_without_append_stays_on_version_one(self):
+        line1_v1 = self.title_slot("First title")
+        line2 = b'{"type":"session","version":3,"id":"22222222-2222-4222-8222-222222222222","cwd":"/work"}\n'
+        rel = "--work--/2026-12-10T10-00-00Z_22222222-2222-4222-8222-222222222222.jsonl"
+        path = self.put(rel, line1_v1 + line2, root=self.omp)
+        self.run_pass()
+
+        line1_v2 = self.title_slot("Renamed in place only")
+        with open(path, "r+b") as fh:
+            fh.seek(0)
+            fh.write(line1_v2)
+        self.stamp(path)
+
+        second = self.run_pass()
+        self.assertEqual((second["versions"], second["appended"], second["proved"]), (0, 0, 1))
+
+    def test_rewrite_after_title_slot_creates_version_two(self):
+        line1 = self.title_slot("Title")
+        line2 = b'{"type":"session","version":3,"id":"33333333-3333-4333-8333-333333333333","cwd":"/work/a"}\n'
+        rel = "--work--/2026-12-10T10-00-00Z_33333333-3333-4333-8333-333333333333.jsonl"
+        path = self.put(rel, line1 + line2, root=self.omp)
+        self.run_pass()
+
+        # Mutate bytes past offset 256.
+        mutated = line2.replace(b"/work/a", b"/work/b")
+        self.put(rel, line1 + mutated, root=self.omp)
+        second = self.run_pass()
+        self.assertEqual(second["versions"], 1)
+
+
+class LibzstdParityTests(Case):
+    def test_libzstd_matches_cli_on_exact_frame_boundaries_and_errors(self):
+        if not A.use_libzstd():
+            self.skipTest("libzstd unavailable")
+        # Payload spanning >2 MiB so frame 0 hits exact 1 MiB (8 * 131072) output boundary
+        # and includes embedded NUL/non-ASCII bytes.
+        unit = b'{"msg":"caf\xc3\xa9\x00probe","n":12345}\n'
+        payload = unit * ((2 * (1 << 20)) // len(unit) + 17)
+        rel = "proj/11111111-1111-4111-8111-111111111111.jsonl"
+        self.put(rel, payload)
+        self.run_pass()
+
+        store_file = self.store_path("claude", "11111111-1111-4111-8111-111111111111.jsonl", 1)
+        size = os.path.getsize(store_file)
+        spans = A.frame_spans(store_file, 0, size)
+        self.assertGreaterEqual(len(spans), 3)
+
+        # CLI zstd decodes our libzstd-written frames identically.
+        self.assertEqual(zstd_decode(store_file), payload)
+        # In-process libzstd decodes both whole file and each individual span identically.
+        self.assertEqual(b"".join(A.decode(store_file)), payload)
+        with open(store_file, "rb") as fh:
+            span_decoded = b"".join(
+                chunk
+                for s, e in spans
+                for chunk in A.decode_stream_libzstd(fh, store_file, s, e, "test")
+            )
+        self.assertEqual(span_decoded, payload)
+
+        # Fallback CLI path via SESSION_ARCHIVE_NO_LIBZSTD=1 also matches identically.
+        with mock.patch.dict(os.environ, {"SESSION_ARCHIVE_NO_LIBZSTD": "1"}):
+            self.assertFalse(A.use_libzstd())
+            self.assertEqual(b"".join(A.decode(store_file)), payload)
+
+        # In-process libzstd decodes CLI-compressed --long=27 frames identically.
+        cli_long = os.path.join(self.tmp, "cli-long.zst")
+        with open(cli_long, "wb") as fh:
+            fh.write(zstd_frame(payload, "--long=27"))
+        self.assertEqual(b"".join(A.decode(cli_long)), payload)
+
+        # Error parity: empty file, truncated frame, and mid-frame offset all raise StoreError.
+        empty = os.path.join(self.tmp, "empty.zst")
+        with open(empty, "wb"):
+            pass
+        with self.assertRaises(A.StoreError):
+            b"".join(A.decode(empty))
+        with self.assertRaises(A.StoreError):
+            b"".join(A.decode(store_file, upto=spans[0][1] - 5))
+        with open(store_file, "rb") as fh:
+            with self.assertRaises(A.StoreError):
+                b"".join(A.decode_stream_libzstd(fh, store_file, 7, spans[0][1], "test"))
 
 
 if __name__ == "__main__":

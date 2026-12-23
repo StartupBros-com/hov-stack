@@ -163,16 +163,6 @@ EXACT: list[tuple[str, str]] = [
     # differs, which is what makes this a vendor rule rather than a source
     # edit.
     ("hooks/PostToolUseFailure/papercut-log.js", "hooks/papercut-log.js"),
-    # DOCTRINE below is keyed by bare code, and this comment cites a DIFFERENT
-    # plan's codes (docs/plans/2026-09-20-2120-feat-rewrite-not-deny-hook-plan.md):
-    # its KTD6 is the receipt-in-the-script rule, while DOCTRINE's KTD6 is
-    # papercut's open-work cap. The bare-code rule would ship the wrong
-    # meaning, so the three are named here, before DOCTRINE runs.
-    (
-        "shape-rewrite (KTD2/KTD6/KTD7):",
-        "shape-rewrite (its fresh-script-per-call, receipt-in-the-script, and "
-        "friction-accounting rules):",
-    ),
     # ---- SKILL.md customer-facing passages ----
     # The private harness runs the report-only rollup on demand (its Monday
     # timer and toast were retired with dotfiles#1893); the plugin ships
@@ -290,11 +280,11 @@ EXACT: list[tuple[str, str]] = [
     ("'the hook died'. cass exited 0 daily for 21 days",
      "'the hook died'. A sibling indexing tool exited 0 daily for 21 days"),
     ("# The cass shape:", "# The dead-index shape:"),
-    # The transcript hint names cass, this harness's transcript-search CLI.
-    # A stranger's machine has no cass; the packaged hint keeps the generic
+    # The transcript hint names hov-search, this harness's transcript-search CLI.
+    # A stranger's machine has no hov-search; the packaged hint keeps the generic
     # slicing advice instead of advertising a tool that is not there.
     (
-        "'The cass CLI searches transcripts without loading them; '\n"
+        "'The hov-search CLI searches transcripts without loading them; '\n"
         "      + 'jq/grep/tail also work for slicing.'",
         "'jq, grep and tail can slice it without loading the whole file.'",
     ),
@@ -653,6 +643,28 @@ def verify_fresh() -> int:
     return 0
 
 
+def uncommitted(outputs: dict[str, str]) -> list[str]:
+    """The destinations this run would change whose present bytes the last commit does not hold.
+
+    On 2026-12-22 a run with no arguments replaced six files of uncommitted work in the
+    default skeleton. The bytes are compared because `git status` can be told to stay
+    quiet about a file. A symlink counts, since the write would land on its target, and
+    so does every existing file outside a git checkout.
+    """
+    root = SKELETON.resolve()
+    at_risk: list[str] = []
+    for rel, out in outputs.items():
+        dst = SKELETON / rel
+        if not dst.exists() or dst.read_bytes() == out.encode("utf-8"):
+            continue
+        committed = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "blob", f"HEAD:./{rel}"], capture_output=True)
+        if (committed.returncode != 0 or committed.stdout != dst.read_bytes()
+                or dst.resolve() != root / rel):
+            at_risk.append(rel)
+    return at_risk
+
+
 def main() -> int:
     check_only = "--check" in sys.argv
     if not SKELETON.exists():
@@ -669,6 +681,7 @@ def main() -> int:
               "<overlay>/private-tokens; vendoring with the fixed rules only",
               file=sys.stderr)
 
+    outputs: dict[str, str] = {}
     for src_rel, dst_rel in VENDORED.items():
         src = SOURCE / src_rel
         if not src.exists():
@@ -677,13 +690,26 @@ def main() -> int:
         out = transform(src.read_text(encoding="utf-8"))
         if dst_rel == "skills/papercut/SKILL.md":
             out = apply_skill_launcher_form(out)
-        dst = SKELETON / dst_rel
+        outputs[dst_rel] = out
         if check_only:
             print(f"  would write {dst_rel} ({len(out)} bytes)")
-            continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(out, encoding="utf-8")
-        print(f"  vendored {src_rel} -> {dst_rel}")
+
+    if not check_only:
+        at_risk = uncommitted(outputs)
+        if at_risk:
+            print(f"nothing written: {SKELETON} holds changes that no commit has, and this "
+                  "run would replace them:", file=sys.stderr)
+            for rel in at_risk:
+                print(f"  {rel}", file=sys.stderr)
+            print("Set PAPERCUT_VENDOR_SKELETON to a clean worktree. If they are only the output "
+                  "of an earlier run of this script, discard them there and run again.",
+                  file=sys.stderr)
+            return 1
+        for src_rel, dst_rel in VENDORED.items():
+            dst = SKELETON / dst_rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(outputs[dst_rel], encoding="utf-8")
+            print(f"  vendored {src_rel} -> {dst_rel}")
 
     if check_only:
         return 0

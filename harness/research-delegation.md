@@ -31,19 +31,15 @@ Rules: one paragraph, no bullet list in the deliverable itself; 3-6
 numbered sub-questions, one mission per prompt; embed all context so the
 researcher never has to ask; verifiable/citable facts only, no opinions.
 
-An implementation brief (a worker that edits or runs things rather than
-researches) uses the labeled worker-brief schema in `agent-swarm/SKILL.md`
-instead: GOAL, CONTEXT, SCOPE, ACCEPTANCE, VERIFY, TIMEBOX, FORBIDDEN,
-REPORT, STANDING, with TIMEBOX and FORBIDDEN never empty (dotfiles#1202).
+For implementation, use the [worker brief guidance](../plugins/hov-stack/skills/agent-swarm/SKILL.md#worker-briefs) instead.
 
 ## Sizing the fan-out
 
-Classify the mission, then let the unit count size the dispatch — one
-subagent per unit, no more; going past ~5 means the mission genuinely
-contains that many independent units:
+A single factual lookup can stay inline. When splitting research, group related
+questions in one brief and give each researcher a distinct assignment:
 
-- **Straightforward** — one factual answer, a single good source settles
-  it: one researcher, minimum-query tier from the table below.
+- **Straightforward** — one good source settles the question; if delegated,
+  one researcher is enough. See the query guidance below.
 - **Breadth-first** — the mission decomposes into independent
   sub-questions (compare X/Y/Z, survey a landscape): the unit is the
   sub-question; each brief carries a different sub-question.
@@ -87,7 +83,7 @@ synthesizing.
 
 ## Native WebSearch
 
-Native `WebSearch` works through better-ccflare since better-ccflare#441
+Native `WebSearch` works through HoV Router since better-ccflare#441
 (deployed 2026-10-05, one live search confirmed that day): the search runs
 natively on a first-party Anthropic account. It is a lane for one bounded
 single-fact lookup with no attribution, comparison or discovery intent (the
@@ -97,9 +93,8 @@ and every query counted toward the minimums above, use `exa-cli` /
 
 Only a Claude Code session the operator started may use it, in its main loop
 or in a subagent it spawns. Scripted traffic must not reach Anthropic-backed
-accounts (better-ccflare `AGENTS.md`). So anything a script, timer, cron job,
-daemon or loop launches (headless `claude -p`, `claude-loop`,
-`pro-review-daemon`) uses `exa-cli` / `firecrawl-cli`, and so does every
+accounts (HoV Router `AGENTS.md`). So anything a script, timer, cron job,
+daemon or loop launches (headless `claude -p`, `claude-loop`) uses `exa-cli` / `firecrawl-cli`, and so does every
 subagent such a run spawns, even when `WebSearch` is in its tool list.
 Codex, non-Claude scripts, and lean-reader / lean-collector stages have no
 `WebSearch`.

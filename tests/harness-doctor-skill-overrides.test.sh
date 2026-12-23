@@ -13,7 +13,7 @@
 # ghost, and a key whose skill gained a '-local' suffix. HONEST CONTROL: user,
 # synced, and bundled keys together, at the 60-entry corpus floor, stay quiet.
 #
-# Hermetic: every home is under /tmp; systemctl and cass are PATH stubs;
+# Hermetic: every home is under /tmp; systemctl and hov-search are PATH stubs;
 # nothing reads or writes the operator's ~/.claude.
 set -uo pipefail
 
@@ -37,8 +37,8 @@ omits() {
 STUBBIN=$TMP/bin
 mkdir -p "$STUBBIN"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$STUBBIN/systemctl"
-printf '#!/usr/bin/env bash\nexit 0\n' >"$STUBBIN/cass"
-chmod +x "$STUBBIN/systemctl" "$STUBBIN/cass"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$STUBBIN/hov-search"
+chmod +x "$STUBBIN/systemctl" "$STUBBIN/hov-search"
 JQ_DIR=$(dirname "$(command -v jq)")
 NODE_DIR=$(dirname "$(command -v node 2>/dev/null || echo /usr/bin/node)")
 TEST_PATH=$STUBBIN:$JQ_DIR:$NODE_DIR:/usr/bin:/bin

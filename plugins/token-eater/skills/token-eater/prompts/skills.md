@@ -1,0 +1,5 @@
+- private-skills:simplify-and-refactor-code-isomorphically-local: collapse real duplication (repeated blocks, near-identical components, copied helpers) into one shared piece with identical behaviour. Proof: the gates pass before and after, and observable output (rendered HTML, CLI output, API responses) is byte-identical.
+- compound-engineering:ce-simplify-code: delete dead code, unused exports, stale flags or needless indirection. Proof: no remaining references, gates pass before and after.
+- tdd: fix a real bug you can reproduce. Name the exact input and the wrong output you observed by running it. Proof: a new test that fails on the base tree and passes after.
+- library-updater: patch or minor dependency bumps only. Proof: install and the gates pass after.
+- de-slopify: internal developer docs only. Never member-facing, customer-facing or marketing copy. Proof: no facts change.

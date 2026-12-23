@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # gh-repo-helpers.sh: sourced-only helpers shared by gh-templates-install.sh,
-# wt-new.sh, claude-loop.sh, needs-human.sh, pr-land.sh, merge-freeze.sh and
-# pro-gate-loop.sh. Not executable on its own.
+# wt-new.sh, needs-human.sh, pr-land.sh and merge-freeze.sh. Not executable on
+# its own.
 # wt-sweep.sh / branch-triage.sh keep their inline copies for now; migrating
 # them is a deferred pure-dedup refactor (see the harness-frontier blueprint in
 # docs/plans/), deliberately not bundled with new-feature work.

@@ -192,11 +192,13 @@ function readJson(file) {
 
 /** Names demoted to user-invocable-only via settings.json. */
 function overriddenNames(settings) {
+  const names = new Set();
   const overrides = settings.skillOverrides;
-  if (!overrides || typeof overrides !== 'object') return new Set();
-  return new Set(
-    Object.keys(overrides).filter((k) => overrides[k] === 'user-invocable-only'),
-  );
+  if (!overrides || typeof overrides !== 'object') return names;
+  for (const k of Object.keys(overrides)) {
+    if (overrides[k] === 'user-invocable-only') names.add(k);
+  }
+  return names;
 }
 
 /**

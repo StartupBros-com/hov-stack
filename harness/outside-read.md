@@ -7,12 +7,13 @@ It is off unless a host turns it on. Code: `hooks/lib/outside-read.js`, started 
 ## What happens at a compaction
 
 1. The PreCompact hook starts one reader in the background and returns. It never blocks a compaction.
-2. The reader gets three things about the session and nothing else:
+2. The reader gets four things about the session and nothing else:
    - every message the operator typed, word for word;
    - the most recent 60,000 characters of what the session wrote and ran, with tool output and the session's own summaries left out;
+   - mechanical workspace and verification anchors (`Part 2b`, from `hooks/lib/compact-anchors.js`, filtered through `drop_agent_lines_matching`): live git branch/HEAD/dirty files and recent check commands with their tool `ok`/`error` status;
    - its own newest six notes on the session, so each note adds something. Every read starts blank, and without them one session was asked about the same gap in six notes in ninety minutes.
-3. In one request on the host's default model, it writes at most 150 words in the operator's first person: the outcome the operator wants (quoted), what the session spent the stretch on, the gap between the two or "on course", and one question. The question looks past the task list to the problem (something the work takes as settled, or never mentions, that could matter more than everything it is adjusting) and is worded so the session answers it by going to look or by a few minutes' try.
-4. The hook also adds one line to the compaction instructions, so the summary opens by naming the note. The next window opens the note before it resumes. The note's last line tells it the question is its next step: go and look, or make a few minutes' try, then say what it looked at, what it found, and what that changes in the step it was about to take.
+3. In one request on the configured `model` (or the host's default model when `model` is unset), it writes at most 150 words in the operator's first person: the outcome the operator wants (quoted), what the session spent the stretch on, the gap between the two or "on course", and one question. The question looks past the task list to the problem (something the work takes as settled, or never mentions, that could matter more than everything it is adjusting) and is worded so the session answers it by going to look or by a few minutes' try.
+4. The hook also adds one line to the compaction instructions, so the summary opens by naming the note. When the detached reader finishes writing a real note, it also records `<session id>/pending.json`, and `hooks/PostToolUse/outside-read-deliver.js` atomically claims and delivers the unread note once via `PostToolUse` `additionalContext` on the next tool call (skipping subagents, stale >2h markers, and notes the session already opened with `Read`). The note's last line tells the session to consider the question within its authorized task and report what it found.
 5. The reader ends its answer with one line for the script, not for the session: `State: on course`, `State: new gap` or `State: same gap, N earlier notes`. The script takes the line off before it writes the note and keeps it as the session's state, which the status line draws.
 
 A manual `/compact` with the user's own focus starts no reader, like the preserve list.
@@ -42,6 +43,11 @@ Put `outside-read.json` in the host overlay (`$HOV_STACK_OVERLAY`, else `${XDG_C
 | Key | Meaning |
 | --- | --- |
 | `enabled` | `true` turns reads on. Anything else, or no file, leaves the hook exactly as it was. |
+| `model` | Optional single-rung fallback. Model alias, model ID, or router profile ID passed to `claude -p --bare` via `--model`. Trimmed, non-empty, at most 128 characters, with no leading `-`, whitespace, or control characters; absent or invalid values omit `--model` and keep the host default. |
+| `effort` | Optional default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) passed via `--effort` when a rung omits its own `effort`. |
+| `models` | Optional ordered fallback list of rungs (each a model string or `{ "model", "effort" }` object) tried left-to-right on provider errors or stream stalls. |
+| `chains` | Optional caller-aware fallback chains keyed by session model family (`claude`, `codex`, `gemini`, `grok`, `default`). The detached reader detects the active session's model from the newest non-sidechain assistant entry in the transcript and picks `chains[family]`, else `chains.default`, else `models`, else `[model]`. Prefer version-free pooled aliases (`opus`, `fable`) and dynamic router profiles (`claude-bccf-route-codex-pool-astra[1m]`, `claude-bccf-route-grok-primary`) so each lane tracks the latest release across the full pool. |
+| `stall_timeout_ms` | Optional stream-inactivity watchdog in ms for multi-rung chains (default `180000`). Resets on every meaningful streamed thinking/text delta (ignoring keepalive pings) so healthy slow runs are never killed mid-generation, while hung streams fail over under the `420000` ms (`CLAUDE_OUTSIDE_READ_TIMEOUT_MS`) hard ceiling. Note: routes that do not emit intermediate `thinking_delta` frames during reasoning (such as Codex/Astra via `hov-router`) rely on the `180000` ms ceiling as a generous TTFT limit. |
 | `skip_path_contains` | A session is never read when its working folder or its transcript path contains one of these strings. |
 | `drop_agent_lines_matching` | Case-insensitive patterns. A matching line of the session's own text never reaches the reader. |
 | `drop_operator_messages_matching` | Case-insensitive patterns. A matching operator message never reaches the reader. Default: `password`, `passphrase`. |
@@ -55,8 +61,9 @@ The reader runs `claude -p --bare`, which takes API-key or proxy auth and never 
 Under `~/.claude/run/outside-read/` (`CLAUDE_OUTSIDE_READ_DIR` overrides it):
 
 - `<session id>/<UTC time>.md` is one note per read. A read that could not be made leaves a one-line note saying so.
+- `<session id>/pending.json` is written when a real note lands and atomically claimed and removed on first `PostToolUse` delivery by `hooks/PostToolUse/outside-read-deliver.js`.
 - `<session id>/state.json` is the state kept from the newest read whose last line the script could read: when, which note, the session's working folder, `on course` or `gap`, and the count.
-- `reads.log` has one JSON line when a read starts and one when it ends: `written`, `failed` or `skipped`, the reason, seconds, the model that served it, its tokens, how many earlier notes the reader was shown, and the state and count kept from it (`"state": null` when the answer had no last line the script could read).
+- `reads.log` has one JSON line when a read starts and one when it ends: `written`, `failed` or `skipped`, the reason, seconds, `caller_model`/`caller_family`, `requested_model`/`effort`, the model that served it, per-rung `attempts` on multi-rung chains, its tokens, how many earlier notes the reader was shown, and the state and count kept from it (`"state": null` when the answer had no last line the script could read). On-demand `bin/hov-advise` consults also append single-line completion entries tagged with `"kind": "advise"` (filter on `.kind != "advise"` when querying passive `outside-read` rows only).
 
 A summary line that names a note with no `started` line in the log means the hook never ran; a `started` line with no ending means the reader died.
 
@@ -69,8 +76,8 @@ The hook fires more often than the session compacts. A session's helpers compact
 ## Limits
 
 - Email addresses are replaced with `[address]`. Nothing else is redacted beyond the host's own patterns.
-- The read goes to whatever model the host's default route serves. That can be a different provider from the one the session itself runs on, so the operator's messages, the session's recent record and the reader's earlier notes go there too.
-- A read takes one to three minutes and an automatic compaction can finish in under a second. The summary line tells the session to look again over its next few steps; a note that arrives after that is not opened. `reads.log` shows when each read started and ended, to compare with when the session resumed.
+- When `model` is unset, the read goes to whatever model the host's default route serves; setting `model` pins an explicit reviewer (for example, a fast cross-family frontier model so adapter-only or slow local defaults never receive tool-less reads). That can be a different provider from the one the session itself runs on, so the operator's messages, the session's recent record, mechanical workspace/check anchors (git status, recent check commands, active files — filtered by `drop_agent_lines_matching` and `skip_path_contains`) and the reader's earlier notes go there too.
+- A read typically takes 15–90 seconds while an automatic compaction finishes in under a second. When the note finishes, `hooks/PostToolUse/outside-read-deliver.js` atomically claims `pending.json` and delivers the unread note once on the next tool call (skipping subagents, notes already opened with `Read`, and markers older than two hours). If the session stops without making another tool call after the reader finishes, the note stays unread on disk. `reads.log` shows when each read started and ended, to compare with when the session resumed.
 - A helper's compaction and a session nobody typed to get no read.
 - The note catches drift a session would agree with once asked. It does not out-argue a session that has already heard the question from its operator and said no.
 - A session acts soonest on a question it can settle by going to look. Among the notes delivered on 2026-11-30 and 2026-12-01 (22 sessions), "what is our rank on each board" and "are our own polls the load" each got a lookup and an answer within half an hour. An open question fared worse: one session was asked about the same quality gap in six notes and wrote no answer to any of them until its closing report. That is why the reader is told to word its question so a look answers it.

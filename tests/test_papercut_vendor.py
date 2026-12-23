@@ -8,6 +8,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
@@ -32,10 +33,8 @@ REQUIRE_RE = re.compile(r"require\((['\"])(\.\.?/[^'\"]+)\1\)")
 # Mirrors ~/SITES/papercut/scripts/check_no_private_refs.py's DOCTRINE_RE.
 # Duplicated rather than imported: that file lives in the skeleton repo, not
 # this one, and a vendor run only reaches it against a real skeleton checkout
-# that this test suite cannot assume exists. KTD2 and AE5 shipped in
-# papercut-log.js's shape-rewrite comment (added by #1266, unrelated to this
-# file's own DOCTRINE additions) with nothing here to catch it before a real
-# vendor run hit that downstream gate.
+# that this test suite cannot assume exists. A code that no DOCTRINE entry names
+# must fail here, before a real vendor run reaches that downstream gate.
 DOCTRINE_CODE_RE = re.compile(r"\b(?:R1?[0-9]|KTD[0-9]+|AE[0-9]+)\b")
 
 
@@ -178,6 +177,91 @@ class TestPrivateTokens(unittest.TestCase):
                                          err.getvalue())
 
 
+class TestUncommittedWorkIsKept(unittest.TestCase):
+    """A run with no arguments once replaced six uncommitted files in the default skeleton."""
+
+    REL = "lib/hook-output.js"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.skeleton = Path(tmp.name)
+        self.dst = self.skeleton / self.REL
+        self.dst.parent.mkdir()
+        self.dst.write_text("committed\n")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.skeleton), "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid", *args],
+                       check=True, capture_output=True)
+
+    def commit(self):
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--no-verify", "-m", "start")
+
+    def vendor(self):
+        err, out = io.StringIO(), io.StringIO()
+        with (patch.object(VENDOR, "SKELETON", self.skeleton),
+              patch.object(sys, "argv", ["vendor"]),
+              contextlib.redirect_stderr(err), contextlib.redirect_stdout(out)):
+            return VENDOR.main(), err.getvalue()
+
+    def assert_kept(self, text):
+        code, err = self.vendor()
+        self.assertEqual(code, 1)
+        self.assertIn(self.REL, err)
+        self.assertEqual(self.dst.read_text(), text)
+        self.assertFalse((self.skeleton / "papercut/cli.py").exists(), "a refused run wrote a file")
+
+    def test_an_uncommitted_edit_stops_the_run_before_any_write(self):
+        self.commit()
+        self.dst.write_text("someone's work\n")
+        self.assert_kept("someone's work\n")
+
+    def test_a_staged_edit_stops_it_too(self):
+        self.commit()
+        self.dst.write_text("staged work\n")
+        self.git("add", "-A")
+        self.assert_kept("staged work\n")
+
+    def test_a_file_git_status_is_silent_about_stops_it_too(self):
+        for hide in ("untracked", "assume-unchanged", "skip-worktree"):
+            with self.subTest(hide):
+                self.setUp()
+                if hide == "untracked":
+                    self.dst.unlink()
+                    (self.skeleton / "README").write_text("r\n")
+                    self.commit()
+                    self.git("config", "status.showUntrackedFiles", "no")
+                else:
+                    self.commit()
+                    self.git("update-index", f"--{hide}", self.REL)
+                self.dst.write_text("hidden work\n")
+                self.assert_kept("hidden work\n")
+
+    def test_the_target_of_a_committed_symlink_is_kept(self):
+        target = self.skeleton / "elsewhere.js"
+        target.write_text("work behind a link\n")
+        self.dst.unlink()
+        self.dst.symlink_to("../elsewhere.js")
+        self.commit()
+        self.assert_kept("work behind a link\n")
+
+    def test_a_file_outside_any_repository_is_kept(self):
+        with patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.skeleton.parent)}):
+            self.assert_kept("committed\n")
+
+    def test_committed_files_are_replaced_and_a_second_run_passes(self):
+        self.commit()
+        self.vendor()
+        written = self.dst.read_text()
+        self.assertNotEqual(written, "committed\n")
+        _code, err = self.vendor()  # its own output, still uncommitted
+        self.assertNotIn("nothing written", err)
+        self.assertEqual(self.dst.read_text(), written)
+
+
 class TestSubstitutionSafety(unittest.TestCase):
     def test_a_bare_word_never_fires_inside_an_identifier(self):
         """The trap that produced invalid Python.
@@ -219,19 +303,6 @@ class TestTransformMeaning(unittest.TestCase):
         self.assertNotIn("KTD6", out)
         self.assertIn("open-work cap", out,
                       "a code must become the invariant it names, not vanish")
-
-    def test_another_plans_code_is_not_named_by_this_plans_meaning(self):
-        """DOCTRINE is keyed by bare code, and codes repeat across plans.
-
-        papercut-log.js cites the shape-rewrite plan's KTD2/KTD6/KTD7; that
-        plan's KTD6 is the receipt-in-the-script rule, not papercut's
-        open-work cap, so the bare-code rule would ship a wrong meaning.
-        """
-        out = VENDOR.transform(
-            "// shape-rewrite (KTD2/KTD6/KTD7): the PreToolUse hook writes the rewritten\n")
-        self.assertNotIn("KTD", out)
-        self.assertNotIn("open-work cap", out)
-        self.assertIn("receipt", out)
 
     def test_evidence_survives_and_only_the_address_goes(self):
         """The rule the whole transform exists to honour.
@@ -329,14 +400,11 @@ class TestDoctrineCodesResolve(unittest.TestCase):
     """DOCTRINE only translates a code it has an entry for; anything else
     ships as a literal citation and fails the skeleton's own
     check_no_private_refs.py the first time a real vendor run reaches that
-    gate -- which is exactly what happened to KTD2 and AE5 in
-    papercut-log.js's shape-rewrite signature comment (added by #1266, long
-    before this file's own DOCTRINE additions, so not caused by them) with no
-    test catching it beforehand. This resolves every doctrine-shaped code in
+    gate. This resolves every doctrine-shaped code in
     a vendored source against VENDOR.DOCTRINE the same way
     TestVendoredRequiresResolve resolves require() targets. It resolves the
     text DOCTRINE actually receives (after the EXACT overrides): a code an
-    EXACT rule names first, such as another plan's KTD6, never reaches the
+    EXACT rule names first never reaches the
     bare-code map and must not be forced into it.
     """
 

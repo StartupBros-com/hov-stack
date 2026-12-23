@@ -1,8 +1,10 @@
 ---
 name: cass-rerank-local
 description: >-
-  Lexical session search with optional semantic reranking. Use INSTEAD of bare `cass search` for top-1/top-few relevant-session results
-  (past fixes, decisions, "how did I do X"); for broad scans, plain cass.
+  Legacy cross-encoder reranker wrapper over cass / session-search candidates. Superseded by
+  the `hov-search` skill for everyday session search; invoke explicitly only when running
+  `cass-rerank` or diagnosing legacy cass lexical retrieval.
+disable-model-invocation: true
 ---
 
 <!--
@@ -56,8 +58,10 @@ Each result prints the ranked snippet + `source_path:line` you can open.
 
 | Situation | Tool |
 |-----------|------|
-| "Find the ONE session where I solved X" (top-1 matters) | `cass-rerank` |
-| Broad keyword scan, many hits | `CASS_AUTO_REFRESH=0 cass search "query" --robot --no-maintenance --mode lexical --limit 3 --timeout 300000` |
+| Default session search (sub-100 ms hybrid lexical + F2LLM-v2-8B semantic, echo-suppressed, all agents) | `hov-search search "<query>"` (fallback: `session-search.py search "<query>"`) |
+| Inspect transcript lines around a hit | `hov-search show <ref>` |
+| Legacy neural reranker over cass / session-search candidates | `cass-rerank` |
+| Legacy cass archive fallback (only if needed; reads full index per call) | `CASS_AUTO_REFRESH=0 cass search "query" --robot --no-maintenance --mode lexical --limit 3 --timeout 300000` |
 | Deep dive / cited evidence pack | `cass pack "..." --robot` (jsm cass skill) |
 
 ## Diagnose retrieval without maintenance

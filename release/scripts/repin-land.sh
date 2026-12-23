@@ -151,20 +151,34 @@ repins="$(jq -c --arg slug "$BOT_SLUG" --arg prefix "$BRANCH_PREFIX" '
 
 desired_pr=''
 if [ -n "$DESIRED_BRANCH" ]; then
-  [ -n "$EXPECTED_BLOB" ] || fail 'EXPECTED_BLOB is required with DESIRED_BRANCH'
+  if [[ "$BRANCH_PREFIX" =~ ^versions/[a-z0-9][a-z0-9-]*/auto-$ ]]; then
+    [ -n "${EXPECTED_DELTA:-}" ] || fail 'missing expected release delta'
+  else
+    [ -n "$EXPECTED_BLOB" ] || fail 'EXPECTED_BLOB is required with DESIRED_BRANCH'
+  fi
   pr="$(jq -c --arg b "$DESIRED_BRANCH" '[ .[] | select(.headRefName == $b) ] | first // empty' <<<"$repins")"
   [ -n "$pr" ] || fail "no open repin PR by app/$BOT_SLUG for $DESIRED_BRANCH"
   desired_pr="$(jq -r '.number' <<<"$pr")"
   head="$(jq -r '.headRefOid' <<<"$pr")"
 
-  files="$(gh pr view "$desired_pr" --repo "$REPO" --json files --jq '[.files[].path] | join(",")' 2>/dev/null)" \
-    || fail "could not read the files of #$desired_pr"
-  [ "$files" = "$LAND_PATH" ] \
-    || fail "#$desired_pr changes more than $LAND_PATH ($files); not requesting auto-merge"
-  blob="$(gh api "repos/$REPO/contents/$LAND_PATH?ref=$head" --jq '.sha' 2>/dev/null)" \
-    || fail "could not read $LAND_PATH at ${head:0:12}"
-  [ "$blob" = "$EXPECTED_BLOB" ] \
-    || fail "#$desired_pr head ${head:0:12} carries manifest $blob, not the reconciler's $EXPECTED_BLOB"
+  if [[ "$BRANCH_PREFIX" == versions/* ]]; then
+    # No path-list truncation or mode ambiguity: prove every old and new blob,
+    # path and mode against the locally generated release, deletions included.
+    [ "$(jq -r '.baseRefName' <<<"$pr")" = main ] || fail 'expected a release PR to main'
+    git fetch --quiet --no-tags --no-write-fetch-head origin "$head"
+    base=$(git merge-base HEAD "$head")
+    actual=$(git diff-tree --no-renames --raw --no-abbrev -r -z "$base" "$head" | git hash-object --stdin)
+    [ "$actual" = "$EXPECTED_DELTA" ] || fail "#$desired_pr does not match the generated release delta"
+  else
+    files="$(gh pr view "$desired_pr" --repo "$REPO" --json files --jq '[.files[].path] | join(",")' 2>/dev/null)" \
+      || fail "could not read the files of #$desired_pr"
+    [ "$files" = "$LAND_PATH" ] \
+      || fail "#$desired_pr changes more than $LAND_PATH ($files); not requesting auto-merge"
+    blob="$(gh api "repos/$REPO/contents/$LAND_PATH?ref=$head" --jq '.sha' 2>/dev/null)" \
+      || fail "could not read $LAND_PATH at ${head:0:12}"
+    [ "$blob" = "$EXPECTED_BLOB" ] \
+      || fail "#$desired_pr head ${head:0:12} carries manifest $blob, not the reconciler's $EXPECTED_BLOB"
+  fi
 
   if [ "$REQUEST_AUTO_MERGE" != true ]; then
     # A request an earlier run made (with auto-merge on then) still merges the PR as the

@@ -1,0 +1,333 @@
+package main
+
+import (
+	"fmt"
+	"net"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
+)
+
+// Deletes whose data is not a file in this machine's folders: a hosted database, a
+// database on a server, a container volume, a repository on GitHub. No checkout, copy
+// of unpushed work or home backup holds any of it.
+const (
+	ruleDatabase = "database"
+	ruleRows     = "rows" // overwriting a value in every row of a table
+	ruleVolume   = "volume"
+)
+
+// spelled gives each argument as far as the command writes it out: elsewhere stands
+// for the parts only a running shell knows.
+func (d *decider) spelled(run running) []string {
+	args := make([]string, len(run.raw))
+	for i, w := range run.raw {
+		text, ok := d.handed(unslashed(w.Parts), "")
+		if !ok {
+			text = string(elsewhere)
+		}
+		args[i] = text
+	}
+	return args
+}
+
+// onlyAsked reports that the command names every one of these databases or volumes in
+// HOV_GUARD_REMOVE. Names that arrive on standard input are never among them.
+func (d *decider) onlyAsked(run running, names []string) bool {
+	return !run.piped && !slices.ContainsFunc(names, func(name string) bool {
+		return !slices.ContainsFunc(d.purpose, func(list string) bool {
+			return slices.Contains(filepath.SplitList(list), name)
+		})
+	})
+}
+
+// The package runners that can start a package's tool.
+var runners = map[string]bool{"npx": true, "pnpx": true, "bunx": true, "pnpm": true, "npm": true, "yarn": true, "bun": true}
+
+// startedBy gives what a package's tool is handed, started by its name or through a
+// package runner. A script of the same name (`pnpm run supabase`) is not read.
+func startedBy(name string, args []string, tool string) ([]string, bool) {
+	if name == tool {
+		return args, true
+	}
+	options := []string{"-p", "--package", "--filter", "-F", "-C", "--dir", "--cwd", "--prefix", "--workspace"}
+	if name != "pnpm" { // where -w is a switch
+		options = append(options, "-w")
+	}
+	for verbs := 0; len(args) > 0; {
+		if _, rest, ok := valueOption(args, options...); ok {
+			args = rest
+			continue
+		}
+		word := args[0]
+		args = args[1:]
+		switch {
+		case strings.HasPrefix(word, "-"):
+		case verbs == 0 && (word == "exec" || word == "dlx" || word == "x"):
+			verbs++
+		default:
+			program, _, _ := strings.Cut(path.Base(word), "@")
+			return args, program == tool
+		}
+	}
+	return nil, false
+}
+
+// onThisMachine reports a database address whose host is this machine. A host the
+// command does not write out is not.
+func onThisMachine(address string) bool {
+	_, host, _ := strings.Cut(address, "://")
+	if end := strings.IndexAny(host, "/?#"); end >= 0 {
+		host = host[:end]
+	}
+	host = host[strings.LastIndex(host, "@")+1:]
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	return strings.EqualFold(host, "localhost") || net.ParseIP(strings.Trim(host, "[]")).IsLoopback()
+}
+
+// supabase reads what a Supabase command is aimed at. With none of these options a reset
+// is the local database's, and a push the hosted one's.
+func (d *decider) supabase(run running, input shellInputData) {
+	args, ok := startedBy(run.name, d.spelled(run), "supabase")
+	if !ok {
+		return
+	}
+	var t aim
+	for len(args) > 0 {
+		if address, rest, ok := valueOption(args, "--db-url"); ok {
+			if onThisMachine(address) {
+				t.here = true
+			} else {
+				t.remote = true
+			}
+			args = rest
+			continue
+		}
+		if _, rest, ok := valueOption(args, "--project-ref"); ok {
+			t.remote, args = true, rest
+			continue
+		}
+		if _, rest, ok := valueOption(args, "--workdir", "--profile", "--output", "-o", "--output-format", "--log-level", "--agent", "--dns-resolver", "--network-id",
+			"--version", "--last", "--sql-paths", "--password", "-p", "--file", "-f"); ok {
+			args = rest
+			continue
+		}
+		switch arg := args[0]; {
+		case arg == "--help" || arg == "-h":
+			return
+		case arg == "--linked" || arg == "--linked=true" || arg == "--remote" || strings.HasPrefix(arg, "--remote="):
+			t.remote = true
+		case arg == "--local" || arg == "--local=true":
+			t.here = true
+		case arg == "--dry-run" || arg == "--dry-run=true":
+			t.dry = true
+		case arg == "-r" || arg == "--recursive":
+			t.recursive = true
+		case !strings.HasPrefix(arg, "-"):
+			t.words = append(t.words, arg)
+		}
+		args = args[1:]
+	}
+	d.hosted(run, t, input)
+}
+
+func (d *decider) dropdb(run running) {
+	var names []string
+	for args := d.spelled(run); len(args) > 0; {
+		if _, rest, ok := valueOption(args, "-h", "--host", "-p", "--port", "-U", "--username", "--maintenance-db"); ok {
+			args = rest
+			continue
+		}
+		switch arg := args[0]; {
+		case arg == "--help" || arg == "-?" || arg == "--version" || arg == "-V":
+			return
+		case !strings.HasPrefix(arg, "-"):
+			names = append(names, arg)
+		}
+		args = args[1:]
+	}
+	if d.onlyAsked(run, names) {
+		return
+	}
+	d.refuse(answer{Rule: ruleDatabase}, refused, "`dropdb` deletes a whole database, and nothing on this machine keeps a copy of it.",
+		fmt.Sprintf("To do it on purpose, write its name out: %s=<name> dropdb <name>.", keep.Named))
+}
+
+// composeVolumes reports that docker compose is told to delete volumes. An option it
+// does not know changes nothing about the ones it does.
+func composeVolumes(args []string) bool {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		if _, rest, ok := valueOption(args, "-p", "--project-name", "-f", "--file", "--profile", "--ansi", "--progress", "--parallel", "--project-directory", "--env-file"); ok {
+			args = rest
+			continue
+		}
+		if try, _ := boolean(args[0], "--dry-run"); try {
+			return false
+		}
+		args = args[1:]
+	}
+	if len(args) == 0 || args[0] != "down" && args[0] != "rm" {
+		return false
+	}
+	down, gone := args[0] == "down", false
+	for args = args[1:]; len(args) > 0 && args[0] != "--"; {
+		if _, rest, ok := valueOption(args, "-t", "--timeout", "--rmi"); ok && down {
+			args = rest
+			continue
+		}
+		arg := args[0]
+		args = args[1:]
+		if nothing, _ := boolean(arg, "--dry-run", "--help", "-h"); nothing {
+			return false
+		}
+		if on, ok := boolean(arg, "--volumes", "-v"); ok {
+			gone = on
+		} else if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg, "v") {
+			gone = true // one word of several short options, as in -sfv or -vt 5
+		}
+	}
+	return gone
+}
+
+// volumes refuses deleting container volumes, by name or along with the containers
+// that use them.
+func (d *decider) volumes(run running) {
+	args := d.spelled(run)
+	compose := run.name == "docker-compose"
+	if !compose {
+		args = dockerCommand(args)
+		if len(args) < 2 {
+			return
+		}
+		if args[0] == "compose" {
+			compose, args = true, args[1:]
+		}
+	}
+	refuse := func(lines ...string) {
+		lines = append([]string{refused}, lines...)
+		d.refuse(answer{Rule: ruleVolume}, append(lines,
+			"What a volume holds, such as a database, has no other copy on this machine.",
+			fmt.Sprintf("To delete one on purpose, write its name out: %s=<name> docker volume rm <name>.", keep.Named))...)
+	}
+	switch {
+	case compose:
+		if composeVolumes(args) {
+			refuse("With -v (--volumes), docker compose also deletes the project's volumes. Leave the option off to keep them.")
+		}
+	case dockerHelp(args[2:]):
+	case args[0] == "volume" && args[1] == "prune":
+		refuse("`docker volume prune` deletes every volume that no container uses now, whoever made it.")
+	case args[0] == "system" && args[1] == "prune":
+		if slices.ContainsFunc(args, func(arg string) bool { on, _ := boolean(arg, "--volumes"); return on }) {
+			refuse("With --volumes, `docker system prune` also deletes volumes that no container uses now, whoever made them. Leave the option off to keep them.")
+		}
+	case args[0] == "volume" && (args[1] == "rm" || args[1] == "remove"):
+		names := slices.DeleteFunc(slices.Clone(args[2:]), func(arg string) bool { return strings.HasPrefix(arg, "-") })
+		if !d.onlyAsked(run, names) {
+			refuse()
+		}
+	}
+}
+
+const deletesRepository = "A DELETE on repos/<owner>/<name> deletes that repository on GitHub with its issues, pull requests and releases."
+
+// github refuses deleting a repository, a release, an issue or a gist, changing who can
+// see a repository, and handing over a file of credentials.
+func (d *decider) github(run running, input shellInputData) {
+	args := d.spelled(run)
+	// The repository may be named before the group, and between it and its verb.
+	for at := range 2 {
+		for at < len(args) {
+			_, rest, ok := valueOption(args[at:], "-R", "--repo")
+			if !ok {
+				break
+			}
+			args = append(args[:at:at], rest...)
+		}
+	}
+	if len(args) < 2 {
+		return
+	}
+	d.publishes(args, input)
+	switch args[0] {
+	case "issue", "gist", "release":
+		if args[1] == "delete" {
+			d.githubLoss(run, args[0], args[2:])
+		}
+		if args[1] == "delete-asset" && len(args) > 3 {
+			d.githubLoss(run, "release file", args[3:])
+		}
+	case "repo":
+		if args[1] == "edit" && slices.ContainsFunc(args, func(arg string) bool { return arg == "--visibility" || strings.HasPrefix(arg, "--visibility=") }) {
+			d.seen()
+		}
+		if args[1] == "delete" && !hasWord(run.args, "--help", "-h") {
+			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused,
+				"`gh repo delete` deletes a repository on GitHub with its issues, pull requests and releases.", askFirst)
+		}
+	case "api":
+		method, address, shows := "", "", false
+		for args = args[1:]; len(args) > 0; {
+			if verb, rest, ok := valueOption(args, "-X", "--method"); ok {
+				method, args = strings.ToUpper(verb), rest
+				continue
+			}
+			if field, rest, ok := valueOption(args, "-f", "--raw-field", "-F", "--field"); ok {
+				shows, args = shows || visibility.MatchString(field), rest
+				continue
+			}
+			if _, rest, ok := valueOption(args, "-H", "--header", "-q", "--jq", "-t", "--template", "-p", "--preview", "--cache", "--hostname", "--input"); ok {
+				args = rest
+				continue
+			}
+			if address == "" && !strings.HasPrefix(args[0], "-") {
+				address = args[0]
+			}
+			args = args[1:]
+		}
+		if method == "PATCH" && shows && wholeRepository(address) {
+			d.seen()
+		}
+		if method == "DELETE" && wholeRepository(address) {
+			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused,
+				deletesRepository, askFirst)
+		} else if m := oneOfARelease.FindStringSubmatch(address); method == "DELETE" && m != nil {
+			d.githubLoss(run, map[string]string{"gists/": "gist", "releases/": "release", "releases/assets/": "release file"}[m[1]], []string{m[2]})
+		}
+	}
+}
+
+// The API address of a release, a file of one, or a gist. A comment on a gist is not one.
+var oneOfARelease = regexp.MustCompile(`(?:^|/)(gists/|releases/|releases/assets/)([^/?]+)$`)
+
+// What the API can delete right under a repository's address without deleting it.
+var repositorySettings = map[string]bool{
+	"automated-security-fixes": true, "immutable-releases": true, "interaction-limits": true, "lfs": true,
+	"pages": true, "private-vulnerability-reporting": true, "subscription": true, "vulnerability-alerts": true,
+}
+
+// wholeRepository reports the API address of a repository, not of something in it.
+// `repos/$R` counts: a variable there holds the owner and the name, so `repos/$R/pages`
+// is that repository's site.
+func wholeRepository(address string) bool {
+	if _, rest, ok := strings.Cut(address, "://"); ok {
+		_, address, _ = strings.Cut(rest, "/")
+	}
+	address, _, _ = strings.Cut(address, "?")
+	address = strings.TrimPrefix(strings.Trim(address, "/"), "api/v3/")
+	rest, ok := strings.CutPrefix(address, "repos/")
+	if !ok {
+		return false
+	}
+	owner, name, both := strings.Cut(rest, "/")
+	if !both {
+		return strings.ContainsRune(owner, elsewhere)
+	}
+	return !strings.Contains(name, "/") && !(owner == string(elsewhere) && repositorySettings[name])
+}

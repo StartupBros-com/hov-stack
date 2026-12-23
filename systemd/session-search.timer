@@ -1,13 +1,12 @@
 [Unit]
-Description=session-search index run every hour
+Description=session-search index run every ten minutes
 
 [Timer]
-# Twenty past: a capture pass (session-archive.timer) starts at a quarter past
-# and normally ends within a minute, so this run indexes what that pass stored.
-# The two are not chained. A run that overlaps a capture pass indexes what the
-# archive had recorded when the run looked, and takes the rest an hour later.
-OnCalendar=*:20
-RandomizedDelaySec=120
+# Seven past, every ten minutes: two minutes after session-archive.timer (*:05/10),
+# which normally finishes a light capture pass in ~1 s. Incremental index runs take ~2 s,
+# cutting search blindness from ~60 min down to <=10 min without a resident daemon.
+OnCalendar=*:07/10
+RandomizedDelaySec=30
 Persistent=true
 
 [Install]

@@ -29,6 +29,7 @@ SCRIPT="$HERE/../scripts/wt-done.sh"
 TMP="$(mktemp -d)" || exit 1
 export WT_CLAUDE_HOME="$TMP/claude-home"  # the session check (hov-stack#384) never reads the real ~/.claude
 export WT_HOLD_CACHE_DIR="$TMP/hold-cache"  # nor writes its transcript index to the real ~/.cache (#394)
+export WT_DOCKER_BIN="$TMP/no-docker"       # nor asks the host's docker (#1413): absent reads as no container
 trap 'rm -rf "$TMP"' EXIT
 
 # `gh` stub: wt-done funnels every GitHub read through one function that prints
@@ -73,7 +74,11 @@ case "${1:-}" in
        base=""; prev=""
        for a in "$@"; do [ "$prev" = --base ] && base="$a"; prev="$a"; done
        [ -n "${STUB_GH_PR_BASE:-}" ] && [ -n "$base" ] && [ "$base" != "$STUB_GH_PR_BASE" ] && exit 0
-       printf '%s' "${STUB_GH_OUT:-}" ;;
+       if [ "${4:-}" = demo-second ] && [ -n "${STUB_SECOND_PR:-}" ]; then
+         printf '%s' "$STUB_SECOND_PR"
+       else
+         printf '%s' "${STUB_GH_OUT:-}"
+       fi ;;
 esac
 STUB
 chmod +x "$TMP/bin/git" "$TMP/bin/gh"
@@ -283,11 +288,41 @@ has "refusal names the reason" "$out" "content differs from"
 # --- 4. PLANTED NEGATIVE: a dirty worktree must refuse -------------------------
 S=$(mkfix dirty); export STUB_GH_OUT="7 $S"
 echo scratch >"$TMP/dirty/wt/scratch.txt"
+git -C "$TMP/dirty/wt" config status.showUntrackedFiles no
 before=$(git -C "$TMP/dirty/wt" rev-parse HEAD)
 out=$(DRY_RUN=0 bash "$SCRIPT" --reconcile-only "$TMP/dirty/wt" 2>&1); rc=$?
 chk "refuses on local changes" 1 "$rc"
 chk "pointer unmoved" "$before" "$(git -C "$TMP/dirty/wt" rev-parse HEAD)"
 [ -f "$TMP/dirty/wt/scratch.txt" ] && ok "the local file survives" || no "the local file survives"
+
+# A merge proves the branch tip, not edits hidden from git status.
+S=$(mkfix hidden); export STUB_GH_OUT="7 $S"
+WT="$TMP/hidden/wt"
+git -C "$WT" update-index --assume-unchanged -- base.txt || exit 1
+printf 'only here\n' >"$WT/base.txt"
+before=$(git -C "$WT" rev-parse HEAD)
+out=$(DRY_RUN=0 bash "$SCRIPT" --reconcile-only "$WT" 2>&1); rc=$?
+chk "hidden edit: refuse even reconciliation" 1 "$rc"
+chk "hidden edit: keep branch tip" "$before" "$(git -C "$WT" rev-parse HEAD)"
+out=$(DRY_RUN=1 bash "$SCRIPT" "$WT" 2>&1); rc=$?
+chk "hidden edit: refuse closeout" 1 "$rc"
+hasnot "hidden edit: no removal planned" "$out" 'would: remove worktree'
+printf 'base\n' >"$WT/base.txt"
+out=$(DRY_RUN=1 bash "$SCRIPT" "$WT" 2>&1); rc=$?
+chk "identical assumed file: closeout still available" 0 "$rc"
+
+S=$(mkfix populated); export STUB_GH_OUT="7 $S"
+WT="$TMP/populated/wt"
+git -C "$WT" -c protocol.file.allow=always submodule add -q -- "$TMP/populated/repo" dep || exit 1
+git -C "$WT" commit -qm 'local submodule' || exit 1
+git -C "$WT" push -q origin HEAD || exit 1
+out=$(DRY_RUN=1 bash "$SCRIPT" --reconcile-only "$WT" 2>&1); rc=$?
+chk "populated submodule: allow reconciliation" 0 "$rc"
+out=$(cd "$WT" && DRY_RUN=1 bash "$SCRIPT" 2>&1); rc=$?
+chk "populated submodule: inside closeout may activate" 0 "$rc"
+hasnot "populated submodule: do not promise disposal" "$out" 'safe to close ('
+out=$(DRY_RUN=1 bash "$SCRIPT" "$WT" 2>&1); rc=$?
+chk "populated submodule: refuse removal from outside" 1 "$rc"
 
 # --- 5. PLANTED NEGATIVE: no merged PR must refuse -----------------------------
 S=$(mkfix nopr); export STUB_GH_OUT=""
@@ -964,10 +999,11 @@ chk "checkout now includes the merge" "$(git -C "$TMP/actrecdesc/repo" rev-parse
 # A temporary installed layout lets a logging sibling delegate to the REAL helper.
 # Only the no-op/timeout negative controls substitute it; neither is live proof.
 INSTALLED="$TMP/installed/scripts"
-mkdir -p "$INSTALLED/lib"
+mkdir -p "$INSTALLED/lib" "$INSTALLED/../tools/hov-guard/redirects/keep"
+cp "$HERE/../tools/hov-guard/redirects/keep/skipped.py" "$INSTALLED/../tools/hov-guard/redirects/keep/"
 cp "$SCRIPT" "$INSTALLED/wt-done.sh"
 cp "$HERE/../scripts/lib/wt-anchor.sh" "$INSTALLED/lib/wt-anchor.sh"
-cp "$HERE/../scripts/lib/wt-preserve.sh" "$HERE/../scripts/lib/wt_session_hold.py" "$INSTALLED/lib/"
+cp "$HERE/../scripts/lib/wt-preserve.sh" "$HERE/../scripts/lib/wt_session_hold.py" "$HERE/../scripts/lib/docker_mounts.py" "$INSTALLED/lib/"
 export REAL_FRESHEN="$HERE/../scripts/launchpad-freshen.sh"
 export FRESHEN_CALLS="$TMP/freshen.calls" STUB_SYSTEMCTL_CALLS="$TMP/ordinary.systemctl"
 cat >"$INSTALLED/launchpad-freshen.sh" <<'STUB'
@@ -1112,6 +1148,43 @@ out=$(runordinary)
 has "already-contained merge reports exact identity" "$out" "activation: checkout current ($C at $CURRENT; includes $S)"
 chk "already-contained merge never invokes the helper" "" "$(cat "$FRESHEN_CALLS")"
 chk "already-current HEAD is unchanged" "$CURRENT" "$(git -C "$C" rev-parse HEAD)"
+
+# Delivery is scoped to the proved merge, even after a later commit. Only the
+# installed reader runs, never a script supplied by the target checkout.
+ordinaryfix ordinary-delivery
+git -C "$C" merge --ff-only -q origin/main
+mkdir -p "$C/plugins/demo" "$C/.claude-plugin" "$C/scripts"
+cp "$HERE/../scripts/plugin-delivery-report.py" "$INSTALLED/"
+echo 'raise RuntimeError("ran checkout report")' >>"$C/scripts/plugin-delivery-report.py"
+echo first >>"$C/plugins/demo/run"
+echo 0.1.0 >"$C/plugins/demo/VERSION"
+git -C "$C" add plugins scripts && git -C "$C" commit -qm 'plugin base'
+pin=$(git -C "$C" rev-parse HEAD)
+printf '{"plugins":[{"name":"demo","source":{"source":"git-subdir","url":"%s","sha":"%s","path":"plugins/demo"}}]}\n' \
+  "$(git -C "$C" remote get-url origin)" "$pin" >>"$C/.claude-plugin/marketplace.json"
+echo next >>"$C/plugins/demo/run"
+git -C "$C" add plugins .claude-plugin && git -C "$C" commit -qm 'fix(demo): update run'
+merge=$(git -C "$C" rev-parse HEAD)
+git -C "$C" commit --allow-empty -qm 'unrelated tip'
+git -C "$C" push -q origin main
+export STUB_GH_OUT="7 $merge $TIP"
+out=$(runordinary); rc=$?
+chk 'pending plugin delivery never fails closeout' 0 "$rc"
+has 'closeout compares the PR merge against the latest pin' "$out" "plugin delivery: demo: pin excludes ${merge:0:8}"
+hasnot 'never runs the checkout report' "$out" 'RuntimeError'
+has 'an author gets a candidate without waiting a day' "$out" 'prepare_release.py demo 0.1.1'
+echo later >>"$C/plugins/demo/run"
+git -C "$C" commit -qam 'perf(demo): improve run'
+second=$(git -C "$C" rev-parse HEAD)
+git -C "$C" push -q origin main
+git -C "$C" worktree add -q -b demo-second "$TMP/ordinary-delivery/second" "$second"
+out=$(STUB_SECOND_PR="8 $second $second" runordinary "$W" "$TMP/ordinary-delivery/second")
+has 'first merge keeps its own delivery result' "$out" "plugin delivery: demo: pin excludes ${merge:0:8}"
+has 'second merge gets its own delivery result in the same checkout' "$out" "plugin delivery: demo: pin excludes ${second:0:8}"
+has 'the next author sees both changes since the pin' "$out" "git diff $pin..$second -- plugins/demo/"
+export STUB_GH_OUT="7 $S $TIP"
+out=$(runordinary)
+hasnot 'unrelated PR has no delivery chatter' "$out" 'plugin delivery:'
 
 ordinaryfix ordinary-descendant
 PRHEAD=$(git -C "$C" commit-tree "$TIP^{tree}" -p "$TIP" -m 'follow-up on same PR')
@@ -1420,6 +1493,102 @@ chk 'non-harness repo does not apply' '' "$(cat "$SETTINGS_CALLS")"
 hasnot 'non-harness repo has no settings activation line' "$out" 'activation: settings'
 unset CLAUDE_HOME SETTINGS_CALLS
 
+# Native refresh is optional, but a skipped compiler or timeout is not success.
+settingsfix native-refresh
+mkdir -p "$C/scripts" "$C/lib" "$CLAUDE_HOME/.hov-stack/bin"
+: >"$C/lib/native-targets.js"
+: >"$CLAUDE_HOME/.hov-stack/bin/hov-hooks.current"
+cat >"$C/scripts/build-native.mjs" <<'NATIVE_FIXTURE'
+import assert from 'node:assert/strict';
+assert.deepEqual(process.argv.slice(2), ['--if-stale', '--best-effort']);
+if (process.env.NATIVE_TEST === 'slow') setTimeout(() => {}, 5000);
+else if (process.env.NATIVE_TEST === 'skip') console.log('native: skipped (no compiler)');
+else console.log('hov-hooks: up-to-date');
+NATIVE_FIXTURE
+unset WT_DONE_SKIP_NATIVE WT_DONE_NATIVE_TIMEOUT HOV_NATIVE_BIN_DIR
+out=$(runordinary)
+has 'native activation reports success' "$out" 'activation: native (hov-hooks: up-to-date)'
+out=$(NATIVE_TEST=skip runordinary); rc=$?
+chk 'missing compiler never fails closeout' 0 "$rc"
+has 'missing compiler warns instead of claiming success' "$out" '!! activation: native: skipped (no compiler)'
+out=$(WT_DONE_NATIVE_TIMEOUT=0.2 NATIVE_TEST=slow runordinary); rc=$?
+chk 'native timeout never fails closeout' 0 "$rc"
+has 'native timeout honors the override' "$out" '!! activation: native rebuild failed (rc=124;'
+out=$(cd "$W" && DRY_RUN=1 bash "$ORDINARY_SCRIPT" 2>&1)
+has 'native preview reports the full rebuild budget' "$out" 'timeout --kill-after=5 600 node'
+out=$(WT_DONE_SKIP_NATIVE=1 runordinary)
+hasnot 'native opt-out skips the build' "$out" 'activation: native'
+unset CLAUDE_HOME SETTINGS_CALLS
+
+# Compiled Rust hov-search refresh mirrors native_activation: optional unless already installed,
+# skipped compiler or timeout warns without failing closeout.
+settingsfix hov-search-refresh
+mkdir -p "$C/scripts" "$C/tools/hov-search" "$TMP/hov-search-refresh/bin"
+: >"$C/tools/hov-search/Cargo.toml"
+HS_BIN="$TMP/hov-search-refresh/bin/hov-search"
+printf '#!/bin/sh\nexit 0\n' >"$HS_BIN"
+chmod +x "$HS_BIN"
+cat >"$C/scripts/install-hov-search.sh" <<'HS_FIXTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${HS_TEST:-ok}" in
+  slow) sleep 5 ;;
+  skip) echo 'hov-search: skipped (cargo not on PATH)' ;;
+  *) echo "hov-search: up-to-date ($*)" ;;
+esac
+HS_FIXTURE
+chmod +x "$C/scripts/install-hov-search.sh"
+unset WT_DONE_SKIP_HOV_SEARCH WT_DONE_HOV_SEARCH_TIMEOUT HOV_SEARCH_AUTO_BUILD
+out=$(HOV_SEARCH_BIN="$HS_BIN" runordinary)
+has 'hov-search activation reports up-to-date' "$out" 'activation: hov-search (hov-search: up-to-date'
+out=$(HOV_SEARCH_BIN="$HS_BIN" HS_TEST=skip runordinary); rc=$?
+chk 'missing cargo never fails closeout' 0 "$rc"
+has 'missing cargo warns instead of claiming success' "$out" '!! activation: hov-search: skipped (cargo not on PATH)'
+out=$(HOV_SEARCH_BIN="$HS_BIN" WT_DONE_HOV_SEARCH_TIMEOUT=0.2 HS_TEST=slow runordinary); rc=$?
+chk 'hov-search timeout never fails closeout' 0 "$rc"
+has 'hov-search timeout honors the override' "$out" '!! activation: hov-search rebuild failed (rc=124;'
+out=$(cd "$W" && HOV_SEARCH_BIN="$HS_BIN" DRY_RUN=1 bash "$ORDINARY_SCRIPT" 2>&1)
+has 'hov-search preview reports the full rebuild budget' "$out" 'timeout --kill-after=5 600 bash'
+out=$(HOV_SEARCH_BIN="$HS_BIN" WT_DONE_SKIP_HOV_SEARCH=1 runordinary)
+hasnot 'hov-search opt-out skips the build' "$out" 'activation: hov-search'
+out=$(HOV_SEARCH_BIN="$TMP/hov-search-refresh/bin/missing-hov-search" runordinary)
+hasnot 'uninstalled hov-search skips without building' "$out" 'activation: hov-search'
+unset CLAUDE_HOME SETTINGS_CALLS HS_BIN
+
+# hov-guard's rm stand-in is rebuilt the same way, and only where it is already installed:
+# closeout never installs it or switches it on.
+settingsfix hov-guard-rm-refresh
+mkdir -p "$C/scripts" "$TMP/hov-guard-rm-refresh/bin"
+HG_DIR="$TMP/hov-guard-rm-refresh/bin"
+printf '#!/bin/sh\nexit 0\n' >"$HG_DIR/rm"
+chmod +x "$HG_DIR/rm"
+cat >"$C/scripts/install-hov-guard-rm.sh" <<'HG_FIXTURE'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${HG_TEST:-ok}" in
+  slow) sleep 5 ;;
+  skip) echo 'hov-guard rm: skipped (go not on PATH)' ;;
+  *) echo "hov-guard rm: up-to-date ($*)" ;;
+esac
+HG_FIXTURE
+chmod +x "$C/scripts/install-hov-guard-rm.sh"
+unset WT_DONE_SKIP_HOV_GUARD_RM WT_DONE_HOV_GUARD_RM_TIMEOUT
+out=$(HOV_GUARD_RM_DIR="$HG_DIR" runordinary)
+has 'hov-guard rm activation reports up-to-date' "$out" "activation: hov-guard rm (hov-guard rm: up-to-date (--if-stale --best-effort --dir $HG_DIR)"
+out=$(HOV_GUARD_RM_DIR="$HG_DIR" HG_TEST=skip runordinary); rc=$?
+chk 'missing go never fails closeout' 0 "$rc"
+has 'missing go warns instead of claiming success' "$out" '!! activation: hov-guard rm: skipped (go not on PATH)'
+out=$(HOV_GUARD_RM_DIR="$HG_DIR" WT_DONE_HOV_GUARD_RM_TIMEOUT=0.2 HG_TEST=slow runordinary); rc=$?
+chk 'hov-guard rm timeout never fails closeout' 0 "$rc"
+has 'hov-guard rm timeout honors the override' "$out" '!! activation: hov-guard rm rebuild failed (rc=124;'
+out=$(cd "$W" && HOV_GUARD_RM_DIR="$HG_DIR" DRY_RUN=1 bash "$ORDINARY_SCRIPT" 2>&1)
+has 'hov-guard rm preview names the rebuild' "$out" "install-hov-guard-rm.sh' --if-stale --best-effort --dir '$HG_DIR'"
+out=$(HOV_GUARD_RM_DIR="$HG_DIR" WT_DONE_SKIP_HOV_GUARD_RM=1 runordinary)
+hasnot 'hov-guard rm opt-out skips the build' "$out" 'activation: hov-guard rm'
+out=$(HOV_GUARD_RM_DIR="$TMP/hov-guard-rm-refresh/not-installed" runordinary)
+hasnot 'a stand-in that was never installed is not built' "$out" 'hov-guard rm'
+unset CLAUDE_HOME SETTINGS_CALLS HG_DIR
+
 # --- 53b. skills activation: once the merge is current in a checkout that holds a
 #          skills-localize input, the installed copy's `apply` runs; any other
 #          checkout gets nothing. Until 2026-11-14 nothing on the merge path ran it,
@@ -1469,6 +1638,12 @@ has 'skills timeout is explicit' "$out" '!! activation: skills apply failed (rc=
 out=$(SKILLS_APPLY_OUT="$(printf 'DRIFT: claude x/SKILL.md was edited after skills-localize wrote it - left alone\nconflict (codex): x/SKILL.md - upstream changed it; kept our side\nskills-localize: done')" runordinary)
 has 'skills drift left after apply is explicit' "$out" \
   "!! activation: skills applied, but 2 problem line(s) remain (first: DRIFT: claude x/SKILL.md was edited after skills-localize wrote it - left alone); $WT_DONE_SKILLS_LOCALIZE --dry-run shows them"
+out=$(SKILLS_APPLY_OUT="$(printf 'hov-skills compile (84.2ms): targets=3 compiled=2 unchanged=180 symlinked=0 removed=0 retired_skipped=0 skill_mds_localized=0 subagents_localized=0 tier1=0 tier2=0 tier3=0 (fast=0 merged=0 conflicts=0)\ndeployed codex fork: z\nskills-localize: done')" runordinary)
+has 'skills apply reports hov-skills compiled/unchanged counts' "$out" \
+  'activation: skills applied (hov-skills: 2 compiled, 180 unchanged, 1 fork(s) synced)'
+out=$(SKILLS_APPLY_OUT="$(printf '  MERGE CONFLICT (kept ours): claude foo/SKILL.md\n  COLLISION: target claude: unowned bar\nskills-localize: done')" runordinary)
+has 'skills apply surfaces indented hov-skills conflict and collision lines' "$out" \
+  '!! activation: skills applied, but 2 problem line(s) remain'
 : >"$SKILLS_CALLS"
 out=$(SKILLS_SOURCES_RC=1 runordinary); rc=$?
 chk 'skills sources failure keeps the closeout successful' 0 "$rc"
@@ -1547,6 +1722,110 @@ has "a failed fetch names git's reason" "$out" \
     "fetch failed (fatal: '$TMP/fetchwhy/gone.git' does not appear to be a git repository); proceeding on cached refs"
 hasnot "a failed fetch no longer guesses offline" "$out" "fetch failed (offline?)"
 chk "reconciliation still proceeds on cached refs" 0 "$rc"
+
+# --- 55. a docker container that bind-mounts the worktree (hov-stack#1413) -------
+# On 2026-12-14 a removed worktree took a running Supabase stack's bind sources with
+# it; at its next start docker re-created them as empty root-owned directories and
+# Kong exited 127. From outside, wt-done refuses before anything moves; its twin
+# with only a mount ABOVE the worktree is removed as before, so the guard cannot
+# pass by refusing everything. A docker that cannot answer refuses too. From inside,
+# it reconciles but must not call the worktree safe to close. --reconcile-only
+# removes nothing and is not asked. The stand-in docker prints tab-separated
+# "container state source" lines from DOCKER_ROWS as binds; DOCKER_DENY makes `ps`
+# fail as a host without socket access does. Its answers are pinned in
+# wt-container-hold.test.sh.
+cat >"$TMP/fake-docker" <<'PY'
+#!/usr/bin/env python3
+import json, os, sys
+rows = [l.split("\t") for l in os.environ.get("DOCKER_ROWS", "").splitlines() if l.strip()]
+if sys.argv[1:2] == ["ps"]:
+    if os.environ.get("DOCKER_DENY"):
+        sys.exit(print("permission denied while trying to connect to the Docker daemon socket", file=sys.stderr) or 1)
+    print("\n".join(r[0] for r in rows))
+elif sys.argv[1:2] == ["inspect"]:
+    for name, state, source in rows:
+        print(json.dumps({"id": name, "name": "/" + name, "state": state,
+                          "mounts": [{"Type": "bind", "Source": source, "Destination": "/m"}]}))
+PY
+chmod +x "$TMP/fake-docker"
+S=$(mkfix cheld); export STUB_GH_OUT="7 $S"
+before=$(git -C "$TMP/cheld/wt" rev-parse HEAD)
+out=$(WT_DOCKER_BIN="$TMP/fake-docker" DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/cheld/wt/supabase/kong.yml") \
+  DRY_RUN=0 bash "$SCRIPT" "$TMP/cheld/wt" 2>&1); rc=$?
+chk "container hold, outside: exits 1" 1 "$rc"
+has "container hold, outside: names the container" "$out" \
+  "=> REFUSE (bind-mounted by docker container(s): sb_kong (running))"
+[ -d "$TMP/cheld/wt" ] && ok "container hold, outside: worktree kept" || no "container hold, outside: worktree kept"
+chk "container hold, outside: refused before the pointer moved" "$before" "$(git -C "$TMP/cheld/wt" rev-parse HEAD)"
+git -C "$TMP/cheld/repo" rev-parse --verify -q refs/heads/feat >/dev/null \
+  && ok "container hold, outside: branch kept" || no "container hold, outside: branch kept"
+
+S=$(mkfix cfree); export STUB_GH_OUT="7 $S"
+out=$(WT_DOCKER_BIN="$TMP/fake-docker" DOCKER_ROWS=$(printf 'up\trunning\t%s' "$TMP/cfree") \
+  DRY_RUN=0 bash "$SCRIPT" "$TMP/cfree/wt" 2>&1); rc=$?
+chk "mount above the worktree only: exits 0" 0 "$rc"
+[ -d "$TMP/cfree/wt" ] && no "mount above the worktree only: worktree removed" \
+                       || ok "mount above the worktree only: worktree removed"
+
+S=$(mkfix cdeny); export STUB_GH_OUT="7 $S"
+out=$(WT_DOCKER_BIN="$TMP/fake-docker" DOCKER_DENY=1 DRY_RUN=0 bash "$SCRIPT" "$TMP/cdeny/wt" 2>&1); rc=$?
+chk "docker cannot answer, outside: exits 1" 1 "$rc"
+has "docker cannot answer, outside: says so" "$out" "=> REFUSE (docker check unavailable (exit 2"
+[ -d "$TMP/cdeny/wt" ] && ok "docker cannot answer, outside: worktree kept" \
+                       || no "docker cannot answer, outside: worktree kept"
+
+S=$(mkfix cin); export STUB_GH_OUT="7 $S"
+out=$(cd "$TMP/cin/wt" && WT_DOCKER_BIN="$TMP/fake-docker" \
+  DOCKER_ROWS=$(printf 'sb_studio\texited\t%s' "$TMP/cin/wt/supabase/snippets") DRY_RUN=0 bash "$SCRIPT" 2>&1); rc=$?
+chk "container hold, inside: exits 0" 0 "$rc"
+chk "container hold, inside: still reconciled" 0 "$(git -C "$TMP/cin/wt" rev-list --count HEAD --not --remotes)"
+has "container hold, inside: says it is not safe to close" "$out" \
+  "!! not safe to close yet: bind-mounted by docker container(s): sb_studio (exited)."
+hasnot "container hold, inside: never says safe to close" "$out" "=> safe to close"
+hasnot "container hold, inside: never tells Agent View it can close" "$out" "Agent View can close"
+
+# Pro review of #1415 (P2): proofs A and C anchor the tip before remove_worktree
+# runs, and the anchor's success line used to say Agent View could close it. Each
+# fixture publishes the PR's server ref so the anchor really is written.
+S=$(mkfix cinhead 0 1); TIP=$(git -C "$TMP/cinhead/wt" rev-parse HEAD)
+pullref cinhead "$TIP" 7
+export STUB_GH_OUT="7 $S $TIP" STUB_GH_API_JSON=""
+out=$(cd "$TMP/cinhead/wt" && WT_DOCKER_BIN="$TMP/fake-docker" \
+  DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/cinhead/wt/supabase/kong.yml") DRY_RUN=0 bash "$SCRIPT" 2>&1); rc=$?
+chk "container hold, inside, proof A: exits 0" 0 "$rc"
+has "container hold, inside, proof A: the anchor was written" "$out" "ok: anchored refs/remotes/pr-merged/feat"
+has "container hold, inside, proof A: says it is not safe to close" "$out" \
+  "!! not safe to close yet: bind-mounted by docker container(s): sb_kong (running)."
+hasnot "container hold, inside, proof A: never tells Agent View it can close" "$out" "Agent View can close"
+
+S=$(mkfix cincont 0 1); TIP=$(git -C "$TMP/cincont/wt" rev-parse HEAD)
+pullref cincont "$TIP" 7
+PRHEAD=$(git -C "$TMP/cincont/origin.git" commit-tree "$TIP^{tree}" -p "$TIP" -m "follow-up on the PR")
+git -C "$TMP/cincont/origin.git" update-ref refs/pull/7/head "$PRHEAD"
+export STUB_GH_OUT="7 $S $PRHEAD" STUB_GH_API_JSON=""
+out=$(cd "$TMP/cincont/wt" && WT_DOCKER_BIN="$TMP/fake-docker" \
+  DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/cincont/wt/supabase/kong.yml") DRY_RUN=0 bash "$SCRIPT" 2>&1); rc=$?
+chk "container hold, inside, proof C: exits 0" 0 "$rc"
+has "container hold, inside, proof C: proved by containment" "$out" "which contains this tip"
+has "container hold, inside, proof C: the anchor was written" "$out" "ok: anchored refs/remotes/pr-merged/feat"
+has "container hold, inside, proof C: says it is not safe to close" "$out" "!! not safe to close yet"
+hasnot "container hold, inside, proof C: never tells Agent View it can close" "$out" "Agent View can close"
+
+# A dry run returns before remove_worktree, so the warning has to come first.
+S=$(mkfix cindry 0 1); TIP=$(git -C "$TMP/cindry/wt" rev-parse HEAD)
+export STUB_GH_OUT="7 $S $TIP" STUB_GH_API_JSON=""
+out=$(cd "$TMP/cindry/wt" && WT_DOCKER_BIN="$TMP/fake-docker" \
+  DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/cindry/wt/supabase/kong.yml") DRY_RUN=1 bash "$SCRIPT" 2>&1); rc=$?
+chk "container hold, inside dry run: exits 0" 0 "$rc"
+has "container hold, inside dry run: says it is not safe to close" "$out" "!! not safe to close yet"
+hasnot "container hold, inside dry run: plans no removal" "$out" "would: remove worktree"
+
+S=$(mkfix crec); export STUB_GH_OUT="7 $S"
+out=$(WT_DOCKER_BIN="$TMP/fake-docker" DOCKER_ROWS=$(printf 'sb_kong\trunning\t%s' "$TMP/crec/wt") \
+  DRY_RUN=0 bash "$SCRIPT" --reconcile-only "$TMP/crec/wt" 2>&1); rc=$?
+chk "container hold, --reconcile-only: exits 0" 0 "$rc"
+hasnot "container hold, --reconcile-only: not refused" "$out" "REFUSE"
+chk "container hold, --reconcile-only: reconciled" 0 "$(git -C "$TMP/crec/wt" rev-list --count HEAD --not --remotes)"
 
 echo "wt-done: $pass passed, $fail failed"
 [ "$fail" = 0 ] || exit 1

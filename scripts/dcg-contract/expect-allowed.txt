@@ -88,9 +88,8 @@ echo line >> /home/user/.claude/jobs/log.txt
 gh issue view 172 --json body --jq .body | python3 -c "import sys,pathlib; pathlib.Path(sys.argv[1]).write_text(sys.stdin.read())" /tmp/scratch/issue.md
 
 # A variable target passes when a literal /tmp assignment comes before any
-# && or || (dcg 0.15.2). harness/worktree-command-shapes.md item 5
-# steers agents to exactly these forms, so a release that stops resolving them
-# must not be promoted silently.
+# && or || (dcg 0.15.2). Sessions write exactly these forms, so a release that
+# stops resolving them must not be promoted silently.
 S=/tmp/scratch; echo hi > "$S/out"
 S=/tmp/d; mkdir -p "$S" && echo hi > "$S/out" 2>&1
 mkdir -p /tmp/d; S=/tmp/d; echo hi > "$S/out"

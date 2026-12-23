@@ -7,7 +7,7 @@
 #   --print    resolve the branch and URL, print them, launch nothing
 #   --raw      hand a Markdown file to the browser as it is, without rendering it
 #   --measure  open nothing; print what a reader of the page faces (the "page:" line below).
-#              Run it before opening: every open is a tab the operator has to look at
+#              Run it before opening to catch a part that did not draw
 #   --kit      list the ready-made page parts (big numbers, bars, a trend line, steps,
 #              side-by-side panels, a fold). A .md page built from them opens as designed HTML
 #
@@ -17,19 +17,20 @@
 # to delete. Every other file and every URL opens unchanged.
 #
 # --measure says what a reader of a local .md or .html page faces, in one line:
-#   page: 412 words, 3 pictures, 22 words before the first one (within budget)
-# The budget is a page read in about two minutes: at most 700 words showing, the answer within
-# the first 60, a picture once the page passes 350 words, tables of at most 5 columns and 12
-# rows. Text inside a fold is not counted. A page past the budget gets one "  over:" line per
-# limit and two lines on how to fix it. An open adds one line of its own for a page past the
-# budget or with a block that needs a fix, naming what is wrong and these two commands, and
-# nothing for any other page; the page is open either way. DELIVERABLE_MEASURE=1 prints the
-# whole count after every open instead, DELIVERABLE_MEASURE=0 prints nothing after any.
+#   page: 412 words, 3 pictures, 22 words before the first one
+# Text inside a fold is not counted with the rest; it is added as "N more words folded". In a
+# hand-written page that is text inside a <details> element, and a chart drawn from styled
+# boxes counts as a picture once its wrapper is a <figure> or carries role="img". The line is
+# facts, not a verdict: a page has no word budget. A part that could not be drawn as written
+# gets a "  fix:" line under it. An open prints its launch line and nothing more;
+# DELIVERABLE_MEASURE=1 prints the count after every open of a local page as well.
 #
 # Exit codes: 0 launched (or printed with --print, --measure or --kit), 2 usage / missing file,
 #             3 no viewer on this host (headless or SSH, or the only launcher failed): the path
 #               and URL are printed so the caller can report them; nothing else to do here.
-#               Also 3 when --measure has no node or renderer to measure with.
+#               Also 3, with a "not shown:" line, when the session is in WSL and Windows
+#               programs cannot start from it (interop down), and when --measure has no node or
+#               renderer to measure with.
 #
 # Why this exists (dotfiles #908): under Claude Code, `open`/`xdg-open` exit 0 and show nothing
 # (the session env carries BROWSER=true), Windows' default browser on the WSL host is Edge, and
@@ -42,6 +43,17 @@
 #
 # "launched:" means the browser process was handed the URL and detached; a detached launch
 # cannot confirm rendering, so the caller still reports the path.
+#
+# In WSL a Windows browser runs only through the WSLInterop binfmt_misc entry. When that entry
+# is gone (dotfiles #1643: four days in October 2026), Linux hands brave.exe to /bin/sh, which
+# reads it as a shell script, and the open used to print "launched:" with nothing on screen
+# (dotfiles #1646). Before starting a Windows program the opener now reads that table, the one
+# bin/wsl-interop-heal.sh repairs every 5 minutes, and when it shows Windows programs cannot
+# start it prints
+#   open-deliverable: not shown: Windows programs cannot start from this WSL session (...)
+# on stderr, the path on stdout, and exits 3. When the table cannot tell (WSL1, no table to
+# read) the launch goes ahead as before. WSL_INTEROP_BINFMT_DIR and WSL_INTEROP_OSRELEASE point
+# the check at other files, as they do for the healer; the tests stand in a fake table with them.
 set -u
 
 # The checkout this script lives in: the renderer and the block list sit beside it under lib/.
@@ -50,10 +62,10 @@ root=$(cd -P "$(dirname "$self")/.." 2>/dev/null && pwd)
 
 print_only=0
 raw=0
-measure=over # after an open: "over" speaks only for a page past the budget, "all" for every page
+measure=0 # 1: print the count after every open of a local page
 measure_only=0
 [ "${DELIVERABLE_RAW:-0}" = 1 ] && raw=1
-case ${DELIVERABLE_MEASURE:-} in 1) measure=all ;; 0) measure=off ;; esac
+[ "${DELIVERABLE_MEASURE:-0}" = 1 ] && measure=1
 while [ $# -gt 0 ]; do
   case $1 in
     --print) print_only=1; shift ;;
@@ -62,7 +74,7 @@ while [ $# -gt 0 ]; do
     --kit)
       [ -f "$root/lib/deliverable-blocks.txt" ] || { echo "open-deliverable: the block list is not installed beside this script" >&2; exit 2; }
       cat "$root/lib/deliverable-blocks.txt"; exit 0 ;;
-    -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^# --raw from the environment\.$/p' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -71,58 +83,25 @@ target=${1:-}
 
 is_page() { case $1 in *.[mM][dD]|*.[mM][aA][rR][kK][dD][oO][wW][nN]|*.[hH][tT][mM]|*.[hH][tT][mM][lL]) return 0 ;; esac; return 1; }
 
-# Print what a reader of the page faces and, when it is past a limit, how to fix it. Prints
-# nothing without node or the renderer: measuring never fails an open. $2 is "opened" when
-# the page was just launched. What the limits rest on, how this line was tested and why an
-# open speaks only for a page past them: harness/deliverable-locations.md, "Page blocks and
-# the measured line".
+# Print what a reader of the page faces, and a line for each part that needs a fix. Prints
+# nothing without node or the renderer: measuring never fails an open. What the count rests on,
+# and why an open prints nothing more by default: harness/deliverable-locations.md, "Page blocks
+# and the measured line".
 measure_page() {
   local out
   command -v node >/dev/null 2>&1 && [ -f "$root/lib/deliverable-render.js" ] || return 0
   out=$(cd / && node "$root/lib/deliverable-render.js" --measure "$1" 2>/dev/null) || return 0
-  [ -n "$out" ] || return 0
-  printf '%s\n' "$out"
-  case $out in *"(within budget)"*) return 0 ;; esac
-  echo "The operator reads a page in about two minutes: the answer first, pictures over paragraphs, long evidence in a fold or a linked file. No fact has to go: move it."
-  case $1 in
-    *.[hH][tT][mM]|*.[hH][tT][mM][lL])
-      echo "In a hand-written page, text inside a <details> element is folded and not counted, and a chart drawn from styled boxes counts as a picture once its wrapper is a <figure> or carries role=\"img\". \`open-deliverable --kit\` lists ready-made parts for a page written as Markdown, if rewriting is quicker than trimming." ;;
-    *)
-      echo "\`open-deliverable --kit\` lists ready-made parts (big numbers, bars, a trend line, steps, side-by-side panels, a fold) that you write as short Markdown blocks." ;;
-  esac
-  [ "${2:-}" = opened ] && echo "It is open as it is. To replace it, fix the page and run this again."
+  [ -z "$out" ] || printf '%s\n' "$out"
   return 0
 }
 
-# The one line an open adds for a page past the budget or with a block that needs a fix: what is
-# wrong, and the two commands that say how to fix it. Prints nothing for any other page, or
-# without node or the renderer. A session that never read the help still runs this command to
-# show its page, so this is where it hears the budget.
-#
-# The page is already open when this runs, and a caller may wait only seconds for the command to
-# return (design-rails' decide.mjs waits five, then opens the page a second time). So a file
-# over 20 MB is not read at all, and the renderer stops measuring any page after a second and a
-# half and says nothing about it.
-over_line() {
-  local past bytes
-  command -v node >/dev/null 2>&1 && [ -f "$root/lib/deliverable-render.js" ] || return 0
-  bytes=$(wc -c < "$1" 2>/dev/null) || return 0
-  [ "${bytes:-0}" -le 20000000 ] || return 0
-  past=$(cd / && node "$root/lib/deliverable-render.js" --over "$1" 2>/dev/null) || return 0
-  [ -n "$past" ] || return 0
-  printf '%s. It is open as it is. `open-deliverable --measure %q` says how to fix it; `open-deliverable --kit` lists ready-made parts.\n' "$past" "$1"
-}
-
-# Every successful launch ends here: the line callers already read, then that one line for a
-# page that needs it, or the whole count for every page under DELIVERABLE_MEASURE=1. Only a
-# regular file is measured: reading a named pipe would keep this command waiting for ever.
+# Every successful launch ends here: the line callers already read, then, under
+# DELIVERABLE_MEASURE=1, the count for a local page. Only a regular file is measured: reading a
+# named pipe would keep this command waiting for ever.
 launched() {
   echo "$1"
-  if [ "$kind" = file ] && [ -f "$src" ] && is_page "$src"; then
-    case $measure in
-      all) measure_page "$src" opened ;;
-      over) over_line "$src" ;;
-    esac
+  if [ "$measure" = 1 ] && [ "$kind" = file ] && [ -f "$src" ] && is_page "$src"; then
+    measure_page "$src"
   fi
   exit 0
 }
@@ -156,6 +135,85 @@ fi
 # What a local absolute path is appended to in a file URL the browser on this host can open.
 file_prefix="file://"
 if [ "$os" != Darwin ] && [ "$is_wsl" = 1 ]; then file_prefix="file://wsl.localhost/${distro:-Ubuntu}"; fi
+
+# WSL2 starts Windows programs through a binfmt_misc entry that hands them to /init: WSLInterop,
+# or WSLInterop-late on newer WSL. interop_down prints why they cannot start and returns 0 only
+# when the table shows they cannot; whenever it cannot tell, it returns 1 and the launch goes
+# ahead as before, so the check never blocks a launch that would have worked:
+#   - WSL1 (kernel release ending "-Microsoft") runs them without binfmt_misc;
+#   - no table to read (a sandbox with its own /proc, say) is unknown, not down;
+#   - any enabled entry whose interpreter is /init counts, whatever WSL names it.
+binfmt_dir=${WSL_INTEROP_BINFMT_DIR:-/proc/sys/fs/binfmt_misc}
+osrelease_file=${WSL_INTEROP_OSRELEASE:-/proc/sys/kernel/osrelease}
+interop_down() {
+  local e state
+  case $(head -n 1 "$osrelease_file" 2>/dev/null) in *-Microsoft) return 1 ;; esac
+  state=$(head -n 1 "$binfmt_dir/status" 2>/dev/null)
+  [ -n "$state" ] || return 1
+  if [ "$state" != enabled ]; then
+    echo "binfmt_misc is switched off: $binfmt_dir/status says $state"
+    return 0
+  fi
+  for e in "$binfmt_dir"/*; do
+    case ${e##*/} in register|status) continue ;; esac
+    [ "$(head -n 1 "$e" 2>/dev/null)" = enabled ] && grep -Fqx 'interpreter /init' "$e" 2>/dev/null && return 1
+  done
+  echo "no enabled entry in $binfmt_dir hands them to /init; WSLInterop is missing or off"
+  return 0
+}
+
+# A Windows program is a PE file, which starts with "MZ": the magic WSL registers /init for.
+# A bare name is looked up on PATH first. Anything else (a Linux browser named in
+# DELIVERABLE_BROWSER, a wrapper script) runs without interop and is not checked.
+windows_program() {
+  local p=$1
+  case $p in */*) ;; *) p=$(command -v -- "$p" 2>/dev/null) || return 1 ;; esac
+  [ "$(head -c 2 -- "$p" 2>/dev/null)" = MZ ]
+}
+
+# Sessions started from systemd, tmux, or daemonized agent shells can have WSL_INTEROP unset or
+# pointing at a dead session's socket. When that happens, select the newest live
+# /run/WSL/<pid>_interop socket whose /proc/<pid> still exists. WSL_INTEROP_SOCKET_DIR and
+# WSL_INTEROP_PROC_DIR override those paths for hermetic tests.
+interop_socket_dir=${WSL_INTEROP_SOCKET_DIR:-/run/WSL}
+interop_proc_dir=${WSL_INTEROP_PROC_DIR:-/proc}
+resolve_wsl_interop() {
+  local sock pid best=""
+  if [ -n "${WSL_INTEROP:-}" ] && [ -S "$WSL_INTEROP" ]; then
+    pid=${WSL_INTEROP##*/}; pid=${pid%_interop}
+    case $pid in
+      ''|*[!0-9]*) return 0 ;;
+      *) [ -d "$interop_proc_dir/$pid" ] && return 0 ;;
+    esac
+  fi
+  for sock in "$interop_socket_dir"/*_interop; do
+    [ -S "$sock" ] || continue
+    pid=${sock##*/}; pid=${pid%_interop}
+    case $pid in ''|*[!0-9]*) continue ;; esac
+    [ -d "$interop_proc_dir/$pid" ] || continue
+    if [ -z "$best" ] || [ "$sock" -nt "$best" ]; then
+      best=$sock
+    fi
+  done
+  if [ -n "$best" ]; then
+    export WSL_INTEROP="$best"
+  elif [ -n "${WSL_INTEROP:-}" ]; then
+    unset WSL_INTEROP
+  fi
+  return 0
+}
+
+# A launch that would not reach the screen: say so, print the path the caller reports (as every
+# other failure here does), and exit 3.
+not_shown() {
+  echo "open-deliverable: not shown: $1" >&2
+  echo "open-deliverable: the page is $url" >&2
+  [ "$kind" = file ] && echo "$src"
+  exit 3
+}
+interop_message() {
+  printf 'Windows programs cannot start from this WSL session (%s). Restore with: sudo systemctl restart systemd-binfmt.service' "$1"
+}
 
 # Render a Markdown file to a page in the cache and print the page's path. Never fails the
 # open: with no node, no renderer beside this script, or a renderer error, the page is the
@@ -212,10 +270,45 @@ else
   url="file://$(url_encode_path "$abs")"
 fi
 
-# Detached launch: never blocks the caller, never inherits our stdio. LAUNCH_CWD lets the WSL
-# branch start from a Windows-visible directory (interop warns on a Linux cwd).
+# Detached launch: never blocks the caller, never inherits our stdio (an open PTY stdin can hang
+# WSL /init). Using python3's Popen(start_new_session=True) blocks on its O_CLOEXEC errpipe until
+# setsid() and execve() have completed in the child, eliminating the race where a short-lived
+# caller (e.g. tool runner PTY teardown / killpg) kills a backgrounded child before setsid() runs.
 LAUNCH_CWD=/
-launch() { ( cd "$LAUNCH_CWD" 2>/dev/null || cd /; setsid nohup "$@" >/dev/null 2>&1 & ); }
+launch() {
+  (
+    cd "$LAUNCH_CWD" 2>/dev/null || cd /
+    trap '' HUP
+    if command -v python3 >/dev/null 2>&1; then
+      python3 -c '
+import errno, shutil, subprocess, sys
+argv = sys.argv[1:]
+kw = dict(
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+    close_fds=True,
+)
+try:
+    subprocess.Popen(argv, **kw)
+except OSError as exc:
+    if exc.errno == errno.ENOEXEC and argv:
+        resolved = shutil.which(argv[0]) or argv[0]
+        try:
+            subprocess.Popen(["/bin/sh", resolved, *argv[1:]], **kw)
+        except OSError:
+            sys.exit(1)
+    else:
+        sys.exit(1)
+' "$@" 2>/dev/null
+    elif command -v setsid >/dev/null 2>&1; then
+      setsid -f -- "$@" </dev/null >/dev/null 2>&1
+    else
+      nohup "$@" </dev/null >/dev/null 2>&1 &
+    fi
+  )
+}
 
 if [ "$os" = Darwin ]; then
   app=${DELIVERABLE_BROWSER:-}
@@ -240,14 +333,19 @@ elif [ "$is_wsl" = 1 ]; then
   LAUNCH_CWD=/mnt/c
   if [ -n "$exe" ]; then
     if [ "$print_only" = 1 ]; then echo "would open: $url via wsl $(basename "$exe")$note"; exit 0; fi
-    launch "$exe" "$url"
+    if windows_program "$exe" && why=$(interop_down); then not_shown "$(interop_message "$why")"; fi
+    resolve_wsl_interop
+    launch "$exe" "$url" || not_shown "could not launch $(basename "$exe")"
     launched "launched: $url via wsl $(basename "$exe")$note"
   fi
-  # No Brave: Windows' default browser (Edge here), better than nothing.
+  # No Brave: Windows' default browser (Edge here), better than nothing. cmd.exe is a Windows
+  # program too, so a dead interop stops here with the reason rather than a bare start failure.
+  if [ "$print_only" = 0 ] && why=$(interop_down); then not_shown "$(interop_message "$why")"; fi
   if [ "$kind" = file ]; then win=$(wslpath -w "$abs" 2>/dev/null) || win=""; else win=$url; fi
   [ -n "$win" ] || { echo "open-deliverable: wslpath could not translate $abs" >&2; echo "$src"; exit 3; }
   if [ "$print_only" = 1 ]; then echo "would open: $win via wsl cmd.exe start (default browser)$note"; exit 0; fi
-  if ( cd /mnt/c 2>/dev/null || cd /; cmd.exe /c start "" "$win" >/dev/null 2>&1 ); then
+  resolve_wsl_interop
+  if ( cd /mnt/c 2>/dev/null || cd /; cmd.exe /c start "" "$win" </dev/null >/dev/null 2>&1 ); then
     launched "launched: $win via wsl cmd.exe start (default browser)$note"
   fi
   echo "open-deliverable: cmd.exe start failed for $win" >&2; [ "$kind" = file ] && echo "$src"; exit 3
@@ -260,14 +358,18 @@ elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
     done
   fi
   if [ "$print_only" = 1 ]; then echo "would open: $url via linux ${bin:-xdg-open}$note"; exit 0; fi
-  if [ -n "$bin" ]; then launch "$bin" "$url"; else launch env -u BROWSER xdg-open "$url"; fi
+  if [ -n "$bin" ]; then
+    launch "$bin" "$url" || not_shown "could not launch $(basename "$bin")"
+  else
+    launch env -u BROWSER xdg-open "$url" || not_shown "could not launch xdg-open"
+  fi
   launched "launched: $url via linux ${bin:-xdg-open}$note"
 
 else
   # Headless: only an explicit, executable override can launch anything here.
   if [ -n "${DELIVERABLE_BROWSER:-}" ] && command -v "$DELIVERABLE_BROWSER" >/dev/null 2>&1; then
     if [ "$print_only" = 1 ]; then echo "would open: $url via headless $(basename "$DELIVERABLE_BROWSER")$note"; exit 0; fi
-    launch "$DELIVERABLE_BROWSER" "$url"
+    launch "$DELIVERABLE_BROWSER" "$url" || not_shown "could not launch $(basename "$DELIVERABLE_BROWSER")"
     launched "launched: $url via headless $(basename "$DELIVERABLE_BROWSER")$note"
   fi
   echo "no viewer on this host (no display, not WSL, not macOS): $url$note" >&2

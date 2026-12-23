@@ -78,9 +78,21 @@ def hook_commands(manifest):
                     yield event, group.get("matcher", ""), hook["command"]
 
 
+def bash_all_scripts(root=ROOT):
+    """Scripts under hooks/ multiplexed by hooks/bin/hov-hooks.js bash-all."""
+    path = root / "hooks" / "bin" / "hov-hooks.js"
+    if not path.is_file():
+        return []
+    match = re.search(r"const\s+BASH_ALL_SCRIPTS\s*=\s*\[([^\]]*)\]", path.read_text(), flags=re.S)
+    if not match:
+        return []
+    return ["hooks/" + rel for rel in re.findall(r"['\"]([^'\"]+)['\"]", match.group(1))]
+
+
 def claude_paths(command):
     """The ~/.claude/-relative paths a command needs: each word naming .../.claude/<rel>, plus the
-    script run-with-flags.js runs, its second argument, relative to hooks/."""
+    script run-with-flags.js runs (its second argument, relative to hooks/) and the scripts
+    hooks/bin/hov-hooks.js bash-all multiplexes."""
     try:
         words = shlex.split(command)
     except ValueError:
@@ -92,15 +104,17 @@ def claude_paths(command):
             out.append(rel)
             if rel == "hooks/run-with-flags.js" and i + 2 < len(words):
                 out.append("hooks/" + words[i + 2])
+            elif rel == "hooks/bin/hov-hooks.js" and i + 1 < len(words) and words[i + 1] == "bash-all":
+                out.extend(bash_all_scripts())
     return out
 
 
 def script_names(command):
-    """Basenames of the scripts a command runs, for double-registration checks. The launcher
-    and the run-with-flags wrapper are plumbing, not the hook."""
+    """Basenames of the scripts a command runs, for double-registration checks. The launcher,
+    the run-with-flags wrapper, and the hov-hooks multiplexer are plumbing, not the hook."""
     names = []
     for rel in claude_paths(command):
-        if rel in ("hooks/run-with-flags.js", "hooks/bin/node-hook"):
+        if rel in ("hooks/run-with-flags.js", "hooks/bin/node-hook", "hooks/bin/hov-hooks.js"):
             continue
         if rel.endswith(SCRIPT_SUFFIXES):
             names.append(Path(rel).name)
@@ -403,6 +417,16 @@ class HookRegistrations(unittest.TestCase):
         self.assertTrue(any(p.startswith("b.js is registered by settings.json") for p in problems))
         self.assertTrue(any(p.startswith("c.js was registered by the template") for p in problems))
         self.assertTrue(any("gone.js" in p for p in problems))
+
+    def test_planted_bash_all_double_registration_is_reported(self):
+        head = {"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command",
+                "command": '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/bin/hov-hooks.js" "bash-all"'}]},
+            {"matcher": "Bash", "hooks": [{"type": "command",
+                "command": '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/PreToolUse/git-guard.js"'}]},
+        ]}}
+        problems = double_registrations(head, [], {}, {})
+        self.assertTrue(any("git-guard.js 2 times" in p for p in problems), problems)
 
     def test_planted_missing_plugin_module_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:

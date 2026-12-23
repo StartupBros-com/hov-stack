@@ -49,6 +49,12 @@ case "$cmd" in
     [ -s "$FIX/prs.json" ] || { printf 'HTTP 502\n' >&2; exit 1; }
     emit < "$FIX/prs.json" ;;
   'pr view') emit < "$FIX/files-$num.json" ;;
+  'api repos/acme/market/releases/42') emit < "$FIX/prior.json" ;;
+  'pr create')
+    if [ ! -e "$FIX/interrupted" ]; then touch "$FIX/interrupted"; exit 1; fi
+    git ls-remote --heads origin 'refs/heads/versions/*' | jq -Rs '
+      split("\t") | [{number:88, headRefOid:.[0], headRefName:(.[1]|rtrimstr("\n")|ltrimstr("refs/heads/")),
+      baseRefName:"main",author:{login:"app/startupbros-hov-marketplace-bot",is_bot:true},isCrossRepository:false,autoMergeRequest:null}]' > "$FIX/prs.json" ;;
   'api repos/acme/market/contents/.claude-plugin/marketplace.json?ref='*)
     printf '{"sha":"%s"}\n' "$(cat "$FIX/blob")" | emit ;;
   'api repos/acme/market/contents/tools/pins.sh?ref='*)
@@ -418,5 +424,69 @@ rm "$FIX/update-fails"
 grep -q 'could not merge main into #10' "$TMP/err" || die "the failed refresh was not named: $(cat "$TMP/err")"
 pass 'a refresh GitHub refuses fails the run'
 passing_checks
+
+# A release changes several files. Prove the exact base-to-head delta, not
+# just the file list, even after unrelated main commits or an interrupted run.
+(
+  git init -q -b main "$TMP/release"; cd "$TMP/release"
+  git remote add origin "$TMP/release"
+  commit() { git add -A; git -c user.name=t -c user.email=t@example.invalid commit -qm fixture; }
+  printf 'prior\n' >VERSION; printf 'body\n' >pending; commit
+  base=$(git rev-parse HEAD)
+  git switch -qc generated
+  printf 'next\n' >VERSION; mv pending notes; commit
+  HEAD_SHA=$(git rev-parse HEAD)
+  tree=$(git rev-parse 'HEAD^{tree}')
+  git switch -q main
+  printf 'unrelated\n' >other; commit
+  passing_checks
+  release_pr() {
+    { pr 77 versions/alpha/auto-new "$BOT" false false; pr 78 versions/beta/auto-old "$BOT" false false; } | jq -s . > "$FIX/prs.json"
+    run_land BRANCH_PREFIX=versions/alpha/auto- DESIRED_BRANCH=versions/alpha/auto-new EXPECTED_DELTA="$delta"
+  }
+  delta=$(git diff-tree --no-renames --raw --no-abbrev -r -z "$base" "$tree" | git hash-object --stdin)
+  release_pr || die "refused exact multi-file release: $(cat "$TMP/err")"
+  [ "$(cat "$CALLS")" = "merge 77 $HEAD_SHA" ] || die 'wrong head or crossed release families'
+  git switch -q generated
+  printf 'unreviewed\n' >notes; commit
+  HEAD_SHA=$(git rev-parse HEAD); git switch -q main
+  if release_pr; then die 'queued an altered release'; fi
+  [ ! -s "$CALLS" ] || die 'wrote before proving release bytes'
+  grep -Fq 'release delta' "$TMP/err" || die 'missing delta mismatch'
+) || exit 1
+pass 'version PRs require the exact generated delta including removals; unrelated changes do not replace them'
+
+# Exercise the writer against a local bare Git remote. Only GitHub responses
+# are substituted; the branch push, blob proof and retry are real.
+(
+  git init -q -b main "$TMP/writer"; cd "$TMP/writer"
+  export PATH="$TMP/bin:$PATH" REPO=acme/market GITHUB_REPOSITORY=acme/market BOT_SLUG="$SLUG" RUNNER_TEMP="$TMP"
+  export GIT_ALLOW_PROTOCOL=file
+  mkdir -p plugins/a/.claude-plugin plugins/a/docs/release-notes/pending .claude-plugin
+  ln -s "$ROOT/tools" tools; ln -s "$ROOT/release" release
+  printf '1.0.0\n' >plugins/a/VERSION
+  printf '{"name":"a","version":"1.0.0"}\n' >plugins/a/.claude-plugin/plugin.json
+  git add -A; git -c user.name=t -c user.email=t@example.invalid commit -qm initial
+  jq -n --arg sha "$(git rev-parse HEAD)" --arg url "$TMP/local.git" \
+    '{plugins:[{name:"a",metadata:{version:"1.0.0",releaseId:42,releaseTag:"a--v1.0.0"},source:{source:"git-subdir",url:$url,path:"plugins/a",sha:$sha}}]}' >.claude-plugin/marketplace.json
+  printf '## Highlights\n- Find saved notes in your sidebar.\n' >plugins/a/docs/release-notes/pending/sidebar.patch.md
+  git add -A; git -c user.name=t -c user.email=t@example.invalid commit -qm feature
+  git clone --bare -q . "$TMP/local.git"; git remote add origin "$TMP/local.git"
+  printf '[]\n' >"$FIX/prs.json"; : >"$CALLS"
+  writer="$ROOT/release/scripts/allocate-versions.sh"
+  bash "$writer" --list >"$TMP/release-plugins"
+  grep -qx a "$TMP/release-plugins" || die 'missing pending plugin'
+  printf '{"draft":true,"tag_name":"a--v1.0.0","prerelease":false}\n' >"$FIX/prior.json"
+  bash "$writer" || die 'pinned draft should wait'
+  [ -z "$(git ls-remote --heads origin 'refs/heads/versions/*')" ] || die 'overtook unpublished draft'
+  printf '{"draft":false,"tag_name":"a--v1.0.0","prerelease":false}\n' >"$FIX/prior.json"
+  if bash "$writer"; then die 'lost interrupted PR creation'; fi
+  branch=$(git ls-remote --heads origin 'refs/heads/versions/*')
+  [ -n "$branch" ] || die 'missing pushed release'
+  bash "$writer" || die 'failed to recover the pushed branch'
+  [ "$(cat "$CALLS")" = "merge 88 ${branch%%$'\t'*}" ] || die 'did not queue recovered commit'
+  [ "$(git ls-remote --heads origin 'refs/heads/versions/*')" = "$branch" ] || die 'replaced prior commit'
+)
+pass 'wait for publication, then recover a failed PR create with the same commit'
 
 printf '%s repin land checks passed\n' "$PASS"

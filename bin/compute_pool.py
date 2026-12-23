@@ -1,0 +1,1885 @@
+#!/usr/bin/env python3
+"""compute-pool -- one read-only view of every compute venue the fleet can spend on.
+
+Renting stays in each venue's own tool (`vastai`, the host's Nebius helper, `az` run
+as the agents' identity). This command answers the questions an agent has before and
+after a rental:
+
+  status           every venue the host knows: whether an agent can use it today,
+                   the tool that rents there, credit left and when it expires (live
+                   where the venue has a read, else the hand-entered figure with its
+                   as-of date), allowed use, and the human steps still missing
+  ls               every billable machine, disk or job on the wired venues, with the
+                   owner and expiry written on it at create time; UNLABELLED and
+                   EXPIRED rows are flagged
+  prices           the cheapest live single-GPU offers on the wired venues (vast.ai
+                   on-demand and interruptible floor, Nebius preemptible spot, Azure
+                   Spot and pay-as-you-go list prices per GPU, with the vCPUs each size
+                   takes from quota), beside the credit held at each venue and the
+                   credit not yet spendable
+  stamp            the labels to add when creating a machine, for each venue:
+                   compute-pool stamp --owner <campaign> --ttl 3h
+  label            write owner and expiry onto a machine that was created without them
+  sweep            list the labelled resources whose own expiry has passed (by more
+                   than --grace, default 0); with --apply, destroy them through the
+                   venue's tool. Unlabelled resources are reported, never destroyed
+
+The venue list is the host's own (amounts, expiry dates, tool paths), so it lives in
+the overlay, never in this tree: COMPUTE_POOL_FILE, then $HOV_STACK_OVERLAY/
+compute-pool.json, then ${XDG_CONFIG_HOME:-~/.config}/hov-stack/compute-pool.json.
+Shape: config/compute-pool.example.json.
+
+Labels. vast.ai takes one free-text label per instance; compute-pool writes
+"owner=<owner>;expires=<unix seconds>;.s-<session>". Nebius takes key=value labels on
+instances, disks and jobs; compute-pool writes pool-owner=<owner>, pool-expires=<unix
+seconds> and pool-session=<session>. Azure carries the same three as tags, on a
+resource group made for the rental ("pool-<owner>-<expires>", listed and swept as one
+row with everything in it) or on a VM, disk, snapshot or public IP outside such a
+group. An owner is lowercase letters, digits and "-" (a
+campaign slug, or a session id). The session is the first 8 hex characters of the
+renting agent session's id (CLAUDE_CODE_SESSION_ID, else CODEX_COMPANION_SESSION_ID),
+left out when neither is set; `label` keeps the one already on the machine. Other tools
+read these keys and the trailing ".s-" token, so changing the format is a breaking change.
+
+Exit status: 0 ok; 1 a venue read failed (the rows that did read are still printed);
+2 usage or a bad venue file. --json on every read verb.
+
+Guide: harness/data-source-clis.md, "compute-pool".
+"""
+
+import argparse
+import contextlib
+import decimal
+import fcntl
+import importlib.util
+import json
+import math
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+UTC = timezone.utc  # datetime.UTC needs Python 3.11; a host's python3 may be 3.9
+
+
+def _load_colab_runner():
+    mod_path = Path(__file__).resolve().parent / "colab_runner.py"
+    spec = importlib.util.spec_from_file_location("compute_pool_colab_runner", mod_path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["compute_pool_colab_runner"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+colab_runner = _load_colab_runner()
+colab_storage = colab_runner.colab_storage
+
+POOL_NAME = "compute-pool.json"
+POOL_ENV = "COMPUTE_POOL_FILE"
+OWNER = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
+TTL = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?$")
+VAST_LABEL = re.compile(r"(?:^|[;,\s])owner=([a-z0-9-]+)\b.*?(?:^|[;,\s])expires=(\d{9,11})\b|"
+                        r"(?:^|[;,\s])expires=(\d{9,11})\b.*?(?:^|[;,\s])owner=([a-z0-9-]+)\b")
+VAST_SESSION = re.compile(r"\.s-([0-9a-f]{8})\Z")
+SESSION_HEX = re.compile(r"[0-9a-f]{8}")
+SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CODEX_COMPANION_SESSION_ID")
+NEBIUS_OWNER = "pool-owner"
+NEBIUS_EXPIRES = "pool-expires"
+NEBIUS_SESSION = "pool-session"
+ADAPTERS = ("vast", "nebius", "azure", "colab")
+STATES = ("wired", "granted", "applied", "paid", "off")
+SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([kmgt]?)(i?b)?$", re.IGNORECASE)
+SIZE_UNITS = {"": 1, "k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40}
+CALL_TIMEOUT = int(os.environ.get("COMPUTE_POOL_CALL_TIMEOUT", "180"))
+LOCK_WAIT = float(os.environ.get("COMPUTE_POOL_LOCK_WAIT", "120"))
+VAST_PASSES = max(1, int(os.environ.get("COMPUTE_POOL_VAST_PASSES", "6")))
+SOON_DAYS = 14
+
+
+class UsageError(Exception):
+    pass
+
+
+
+def pool_file():
+    override = os.environ.get(POOL_ENV)
+    if override:
+        return Path(override)
+    overlay = os.environ.get("HOV_STACK_OVERLAY")
+    if overlay:
+        return Path(overlay) / POOL_NAME
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "hov-stack" / POOL_NAME
+
+
+def load_pool():
+    """The host's venue list. A missing file is an empty list (status says where to
+    put one); a malformed one is a usage error naming the file and the bad field."""
+    path = pool_file()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return path, []
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"cannot read the venue file {path}: {exc} (shape: config/compute-pool.example.json)")
+    venues = data.get("venues") if isinstance(data, dict) else None
+    if not isinstance(venues, list):
+        raise UsageError(f'{path}: expected {{"venues": [...]}} (shape: config/compute-pool.example.json)')
+    seen = set()
+    for i, v in enumerate(venues):
+        where = f"{path}: venues[{i}]"
+        if not isinstance(v, dict) or not isinstance(v.get("name"), str) or not v["name"]:
+            raise UsageError(f"{where}: each venue needs a non-empty \"name\"")
+        if v["name"] in seen:
+            raise UsageError(f"{where}: duplicate venue {v['name']!r}")
+        seen.add(v["name"])
+        if v.get("state", "wired") not in STATES:
+            raise UsageError(f"{where}: state must be one of {', '.join(STATES)}")
+        adapter = v.get("adapter")
+        if adapter is not None and adapter not in ADAPTERS:
+            raise UsageError(f"{where}: adapter must be one of {', '.join(ADAPTERS)} or null")
+        if adapter and not isinstance(v.get("tool"), str):
+            raise UsageError(f"{where}: an adapter venue needs \"tool\" (the command that rents there)")
+        adc_path = v.get("adc_path")
+        if adc_path is not None and not (isinstance(adc_path, str) and adc_path.strip()):
+            raise UsageError(f"{where}: \"adc_path\" must be a non-empty path string or null")
+        regions = v.get("regions")
+        if regions is not None and not (isinstance(regions, list) and all(isinstance(r, str) and r for r in regions)):
+            raise UsageError(f"{where}: \"regions\" is a list of region names, e.g. [\"eastus\"]")
+        for c in v.get("credit", []) or []:
+            if not isinstance(c, dict):
+                raise UsageError(f"{where}: credit entries are objects")
+            for key in ("expires", "as_of"):
+                if c.get(key) is not None and not _is_date(c[key]):
+                    raise UsageError(f"{where}: credit {key} must be YYYY-MM-DD or null")
+    if data.get("storage") is not None:
+        try:
+            colab_storage.validate_storage_config(data["storage"], where=f"{path}: storage")
+        except colab_storage.StorageRefused as exc:
+            raise UsageError(str(exc)) from exc
+    return path, venues
+
+
+def load_storage_config(required=False):
+    """Return validated top-level `storage` config from compute-pool.json, or None."""
+    path = pool_file()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if required:
+            raise UsageError(f"missing venue file {path}; configure top-level 'storage' first")
+        return None
+    except (OSError, ValueError) as exc:
+        raise UsageError(f"cannot read the venue file {path}: {exc}")
+    raw = data.get("storage") if isinstance(data, dict) else None
+    if raw is None:
+        if required:
+            raise UsageError(
+                f"{path}: no top-level 'storage' section configured "
+                "(shape: config/compute-pool.example.json)"
+            )
+        return None
+    try:
+        return colab_storage.validate_storage_config(raw, where=f"{path}: storage")
+    except colab_storage.StorageRefused as exc:
+        raise UsageError(str(exc)) from exc
+
+
+def _is_date(value):
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def tool_argv(venue):
+    """The venue's tool as argv. A bare name is looked up on PATH; a path is used as is."""
+    parts = shlex.split(venue["tool"])
+    if not parts:
+        raise UsageError(f"venue {venue['name']}: empty tool")
+    return parts
+
+
+
+def now():
+    override = os.environ.get("COMPUTE_POOL_NOW")  # tests pin the clock
+    return int(override) if override else int(time.time())
+
+
+def duration(text, flag):
+    m = TTL.fullmatch(text or "")
+    if not m or not any(m.groups()):
+        raise UsageError(f"bad {flag} {text!r}: use forms like 45m, 3h, 1h30m, 2d")
+    d, h, mi = (int(g or 0) for g in m.groups())
+    return d * 86400 + h * 3600 + mi * 60
+
+
+def parse_ttl(text):
+    seconds = duration(text, "--ttl")
+    if seconds <= 0:
+        raise UsageError("--ttl must be more than zero")
+    return seconds
+
+
+def parse_grace(text):
+    """How long past its own expiry `sweep` leaves a resource alone: 0, or a --ttl form."""
+    return 0 if text == "0" else duration(text, "--grace")
+
+
+def check_owner(owner):
+    if not OWNER.fullmatch(owner or ""):
+        raise UsageError(f"bad --owner {owner!r}: lowercase letters, digits and '-', at most 40, "
+                         "starting with a letter or digit (a campaign slug or a session id)")
+    return owner
+
+
+def session_token():
+    """The first 8 hex characters of this agent session's id; None outside an agent shell."""
+    for name in SESSION_ENVS:
+        head = (os.environ.get(name) or "")[:8]
+        if SESSION_HEX.fullmatch(head):
+            return head
+    return None
+
+
+def vast_label(owner, expires, session=None):
+    return f"owner={owner};expires={expires}" + (f";.s-{session}" if session else "")
+
+
+def parse_vast_session(label):
+    m = VAST_SESSION.search(label) if isinstance(label, str) else None
+    return m.group(1) if m else None
+
+
+def nebius_label_value(owner, expires, session=None):
+    return f"{NEBIUS_OWNER}={owner},{NEBIUS_EXPIRES}={expires}" + (f",{NEBIUS_SESSION}={session}" if session else "")
+
+
+def _reading(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def idle_now(status, gpu_util, cpu_util, cores):
+    """True when a running vast rental reads GPU 0% and CPU under half of one of its cores.
+
+    cpu_util is a percentage of the rental's own effective cores, not the host's: a rental
+    of 3 cores read 0.24 idle, 33.6 with one busy process and 66.7 with two (2026-12-06).
+    None when the rental is not running or a reading is missing or unusable.
+    """
+    if status != "running" or not _reading(gpu_util) or gpu_util < 0:
+        return None
+    if gpu_util > 0:
+        return False
+    if not _reading(cpu_util) or cpu_util < 0 or not _reading(cores) or cores <= 0:
+        return None
+    return cpu_util < 50.0 / cores
+
+
+def parse_vast_label(label):
+    m = VAST_LABEL.search(label or "")
+    if not m:
+        return None, None
+    if m.group(1):
+        return m.group(1), int(m.group(2))
+    return m.group(4), int(m.group(3))
+
+
+def parse_nebius_labels(labels):
+    labels = labels or {}
+    owner = labels.get(NEBIUS_OWNER)
+    exp = labels.get(NEBIUS_EXPIRES)
+    try:
+        exp = int(exp) if exp is not None else None
+    except ValueError:
+        exp = None
+    return owner, exp
+
+
+def parse_nebius_session(labels):
+    value = (labels or {}).get(NEBIUS_SESSION)
+    return value if isinstance(value, str) and SESSION_HEX.fullmatch(value) else None
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%MZ")
+
+
+def span(seconds):
+    seconds = abs(int(seconds))
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m = rem // 60
+    if d:
+        return f"{d}d{h}h"
+    if h:
+        return f"{h}h{m:02d}m"
+    return f"{m}m"
+
+
+
+def run(argv, timeout=CALL_TIMEOUT):
+    """Run a venue tool; return (rc, stdout, stderr). Never raises on a tool failure."""
+    try:
+        proc = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return 127, "", f"{argv[0]}: not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{argv[0]}: timed out after {timeout}s"
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def last_line(text):
+    lines = [ln for ln in (text or "").strip().splitlines() if ln.strip()]
+    # the vastai wrapper closes with its own note ("vastai: the vendor reported an API error and
+    # exited 0; exiting 1 instead."); the vendor's message, e.g. the 429, is the line before it
+    if len(lines) > 1 and lines[-1].startswith("vastai: the vendor reported"):
+        lines.pop()
+    return lines[-1][:300] if lines else ""
+
+
+def parse_json(text):
+    """The JSON value in a tool's stdout. vastai --raw prints one value; tolerate a
+    leading non-JSON line (a vendor notice) by starting at the first [ or {."""
+    text = (text or "").strip()
+    for i, ch in enumerate(text):
+        if ch in "[{":
+            return json.loads(text[i:])
+    raise ValueError("no JSON in output")
+
+
+
+def vast_balance(venue):
+    rc, out, err = run(tool_argv(venue) + ["show", "user", "--raw"])
+    if rc != 0:
+        return None, last_line(err) or f"exit {rc}"
+    try:
+        user = parse_json(out)
+        return float(user["credit"]), None
+    except (ValueError, KeyError, TypeError) as exc:
+        return None, f"unexpected show user output ({exc.__class__.__name__})"
+
+
+def vast_resources(venue):
+    rc, out, err = run(tool_argv(venue) + ["show", "instances", "--raw"])
+    if rc != 0:
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        rows = parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected show instances output ({exc})")
+    if isinstance(rows, dict):
+        rows = rows.get("instances", [])
+    found = []
+    for r in rows or []:
+        owner, expires = parse_vast_label(r.get("label"))
+        gpus = r.get("num_gpus")
+        gpu = f"{gpus}x {r.get('gpu_name')}" if gpus and r.get("gpu_name") else (r.get("gpu_name") or "cpu")
+        state = r.get("actual_status") or r.get("cur_state") or "?"
+        gpu_util, cpu_util, cores = (r.get(k) if _reading(r.get(k)) else None
+                                     for k in ("gpu_util", "cpu_util", "cpu_cores_effective"))
+        found.append({
+            "venue": venue["name"], "kind": "instance", "id": str(r.get("id")),
+            "where": r.get("geolocation") or "",
+            "what": gpu + (" interruptible" if r.get("is_bid") else ""),
+            "state": state,
+            "usd_per_hour": _float(r.get("dph_total")),
+            "started": _int(r.get("start_date")),
+            "owner": owner, "expires": expires, "label": r.get("label"),
+            "session": parse_vast_session(r.get("label")),
+            "idle_now": idle_now(r.get("actual_status"), gpu_util, cpu_util, cores),
+            "gpu_util": gpu_util, "cpu_util": cpu_util, "cpu_cores_effective": cores,
+        })
+    return found
+
+
+def vast_current(venue, res):
+    """(owner, expires) as vast holds the instance's label now; None when it is gone."""
+    inst = vast_show(venue, res["id"])
+    return None if inst is None else parse_vast_label(inst.get("label"))
+
+
+def vast_show(venue, res_id):
+    """The instance as vast holds it now; None when it is gone."""
+    rc, out, err = run(tool_argv(venue) + ["show", "instance", res_id, "--raw"])
+    if rc != 0:
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        data = parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected show instance output ({exc})")
+    inst = data.get("instances") if isinstance(data, dict) and "instances" in data else data
+    if not inst:
+        return None
+    if isinstance(inst, dict):
+        return inst
+    raise RuntimeError("unexpected show instance output (not one instance)")
+
+
+def vast_destroy(venue, res):
+    return run(tool_argv(venue) + ["destroy", "instance", res["id"], "-y"])
+
+
+def vast_label_cmd(venue, res_id, owner, expires, session=None):
+    return tool_argv(venue) + ["label", "instance", res_id, vast_label(owner, expires, session)]
+
+
+
+def nebius_projects(venue):
+    rc, out, err = run(tool_argv(venue) + ["--projects"])
+    if rc != 0:
+        raise RuntimeError(last_line(err) or f"--projects exit {rc}")
+    projects = []
+    for line in out.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) >= 2 and parts[0] and not parts[0].startswith("#"):
+            projects.append((parts[0], parts[1]))
+    if not projects:
+        raise RuntimeError("--projects listed no projects")
+    return projects
+
+
+def nebius_dump(projects_json):
+    """Runs inside `<tool> --exec`, with an authenticated `nebius` on PATH: one sign-in
+    for the whole listing instead of one per call."""
+    projects = json.loads(projects_json)
+    out = {"items": [], "errors": []}
+    listings = (("instance", ["compute", "instance", "list"]),
+                ("disk", ["compute", "disk", "list"]),
+                ("job", ["ai", "job", "list"]))
+    for region, project in projects:
+        for kind, args in listings:
+            rc, stdout, stderr = run(["nebius", "--format", "json"] + args + ["--parent-id", project, "--page-size", "999"],
+                                     timeout=90)
+            if rc != 0:
+                out["errors"].append(f"{region} {kind}: {last_line(stderr) or f'exit {rc}'}")
+                continue
+            try:
+                items = (json.loads(stdout or "{}") or {}).get("items") or []
+            except ValueError:
+                out["errors"].append(f"{region} {kind}: unreadable JSON")
+                continue
+            for item in items:
+                out["items"].append({"region": region, "kind": kind, "item": item})
+    print(json.dumps(out))
+    return 0
+
+
+def nebius_resources(venue):
+    projects = nebius_projects(venue)
+    argv = tool_argv(venue) + ["--exec", sys.executable, str(Path(__file__).resolve()),
+                               "_nebius-dump", json.dumps(projects)]
+    rc, out, err = run(argv, timeout=max(CALL_TIMEOUT, 60 * len(projects)))
+    if rc != 0:
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        dump = parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected listing ({exc})")
+    found = []
+    for entry in dump.get("items", []):
+        item, kind = entry["item"], entry["kind"]
+        meta, spec, status = item.get("metadata") or {}, item.get("spec") or {}, item.get("status") or {}
+        owner, expires = parse_nebius_labels(meta.get("labels"))
+        if kind == "instance":
+            res = spec.get("resources") or {}
+            what = f"{res.get('platform', '?')} {res.get('preset', '')}".strip()
+            if spec.get("preemptible") is not None:
+                what += " preemptible"
+        elif kind == "disk":
+            what = f"disk {spec.get('size_gibibytes') or spec.get('size_bytes') or '?'}" + (
+                " GiB" if spec.get("size_gibibytes") else "")
+        else:
+            what = f"job {spec.get('platform', '')} {spec.get('preset', '')}".strip()
+        found.append({
+            "venue": venue["name"], "kind": kind, "id": meta.get("id") or "?",
+            "where": entry["region"], "what": what,
+            "state": status.get("state") or "?", "usd_per_hour": None,
+            "started": _iso_to_ts(meta.get("created_at")),
+            "owner": owner, "expires": expires, "label": meta.get("name"),
+            "session": parse_nebius_session(meta.get("labels")), "idle_now": None,
+            "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
+        })
+    errors = dump.get("errors") or []
+    return found, errors
+
+
+NEBIUS_NOUNS = {"instance": ["compute", "instance"], "disk": ["compute", "disk"], "job": ["ai", "job"]}
+
+
+def nebius_current(venue, res):
+    """(owner, expires) as Nebius holds the resource's labels now; None when it is gone."""
+    rc, out, err = run(tool_argv(venue) + NEBIUS_NOUNS[res["kind"]] + ["get", "--id", res["id"], "--format", "json"])
+    if rc != 0:
+        if "ResourceNotFound" in (err or "") or "ResourceNotFound" in (out or ""):
+            return None
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        item = parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected get output ({exc})")
+    return parse_nebius_labels(((item or {}).get("metadata") or {}).get("labels"))
+
+
+def nebius_destroy(venue, res):
+    return run(tool_argv(venue) + NEBIUS_NOUNS[res["kind"]] + ["delete", "--id", res["id"]])
+
+
+def nebius_label_cmd(venue, res_id, owner, expires, kind="instance"):
+    noun = {"instance": ["compute", "instance"], "disk": ["compute", "disk"]}[kind]
+    # --labels-add touches only the keys it names, so a pool-session already there stays
+    return tool_argv(venue) + noun + ["update", "--id", res_id, "--labels-add", nebius_label_value(owner, expires)]
+
+
+# Azure: the venue's tool runs `az` as the agents' identity and takes `--exec CMD...` to run
+# CMD with `az` signed in. Owner, expiry and session are tags with the Nebius keys. A rental
+# goes in a resource group of its own carrying those tags (see `stamp`): deleting the group
+# takes the VM, its disks, NIC and public IP with it, which deleting the VM alone does not.
+AZURE_KINDS = {
+    "microsoft.compute/virtualmachines": "vm",
+    "microsoft.compute/virtualmachinescalesets": "vmss",
+    "microsoft.compute/disks": "disk",
+    "microsoft.compute/snapshots": "snapshot",
+    "microsoft.network/publicipaddresses": "ip",
+}
+
+
+def azure_dump():
+    """Runs inside `<tool> --exec`, with a signed-in `az` on PATH: one sign-in for the listing."""
+    out = {"errors": [], "read": []}
+    for key, args in (("groups", ["group", "list"]), ("resources", ["resource", "list"]),
+                      ("vms", ["vm", "list", "-d"]), ("disks", ["disk", "list"])):
+        rc, stdout, stderr = run(["az"] + args + ["-o", "json", "--only-show-errors"], timeout=120)
+        if rc != 0:
+            out["errors"].append(f"{' '.join(args)}: {last_line(stderr) or f'exit {rc}'}")
+            out[key] = []
+            continue
+        try:
+            out[key] = json.loads(stdout or "[]") or []
+        except ValueError:
+            out["errors"].append(f"{' '.join(args)}: unreadable JSON")
+            out[key] = []
+            continue
+        out["read"].append(key)
+    print(json.dumps(out))
+    return 0
+
+
+def _by_id(items):
+    # Azure spells one id in more than one case (resource group names come back upper-cased)
+    return {(i.get("id") or "").lower(): i for i in items or []}
+
+
+def _pool_tagged(tags):
+    tags = tags or {}
+    return NEBIUS_OWNER in tags or NEBIUS_EXPIRES in tags
+
+
+def _azure_what(kind, item, vm, disk):
+    if kind in ("vm", "vmss"):
+        size = ((vm or {}).get("hardwareProfile") or {}).get("vmSize") or (item.get("sku") or {}).get("name") or "?"
+        prio = (vm or {}).get("priority")
+        return f"{kind} {size}" + (f" {prio}" if prio and prio != "Regular" else "")
+    if kind == "disk":
+        size = (disk or {}).get("diskSizeGB")
+        return f"disk {size} GiB" if size else "disk"
+    return {"snapshot": "snapshot", "ip": "public IP"}.get(kind, kind)
+
+
+def azure_resources(venue):
+    argv = tool_argv(venue) + ["--exec", sys.executable, str(Path(__file__).resolve()), "_azure-dump"]
+    rc, out, err = run(argv)
+    if rc != 0:
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        dump = parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected listing ({exc})")
+    vms, disks = _by_id(dump.get("vms")), _by_id(dump.get("disks"))
+    errors = list(dump.get("errors") or [])
+    pool_groups = {(g.get("name") or "").lower(): g for g in dump.get("groups") or [] if _pool_tagged(g.get("tags"))}
+    inside = {name: [] for name in pool_groups}
+    found = []
+    resources = dump.get("resources") or []
+    if "groups" not in (dump.get("read") or []) and resources:
+        # Without the group list a VM inside a renewed rental group would read as a loose
+        # resource with its own (stale) tags, and sweep would delete it: list none of them.
+        errors.append(f"{len(resources)} resources not listed: without the group list, a resource "
+                      "inside a rental group cannot be told from a loose one")
+        resources = []
+    for item in resources:
+        kind = AZURE_KINDS.get((item.get("type") or "").lower())
+        if not kind:
+            continue  # networks, NICs, security groups: no charge of their own
+        rid = item.get("id") or "?"
+        vm, disk = vms.get(rid.lower()), disks.get(rid.lower())
+        what = _azure_what(kind, item, vm, disk)
+        group = (item.get("resourceGroup") or "").lower()
+        if group in inside:
+            inside[group].append(what)
+            continue
+        state = ((vm or {}).get("powerState") or (disk or {}).get("diskState")
+                 or (item.get("provisioningState")) or "?")
+        owner, expires = parse_nebius_labels(item.get("tags"))
+        found.append({
+            "venue": venue["name"], "kind": kind, "id": rid, "where": item.get("location") or "?",
+            "what": what, "state": state, "usd_per_hour": None,
+            "started": _iso_to_ts((vm or disk or {}).get("timeCreated")),
+            "owner": owner, "expires": expires, "label": item.get("name"),
+            "session": parse_nebius_session(item.get("tags")), "idle_now": None,
+            "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
+        })
+    for name, g in pool_groups.items():
+        owner, expires = parse_nebius_labels(g.get("tags"))
+        held = inside[name]
+        found.append({
+            "venue": venue["name"], "kind": "group", "id": g.get("id") or name, "where": g.get("location") or "?",
+            "what": "resource group: " + (", ".join(held) if held else "nothing billable"),
+            "state": ((g.get("properties") or {}).get("provisioningState")) or "?", "usd_per_hour": None,
+            "started": None, "owner": owner, "expires": expires, "label": g.get("name"),
+            "session": parse_nebius_session(g.get("tags")), "idle_now": None,
+            "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
+        })
+    return found, errors
+
+
+class KeepResource(Exception):
+    """The re-check found a reason to keep a resource that is not a failure (sweep: `kept:`)."""
+
+
+def _azure_tags_now(venue, rid):
+    """The tags Azure holds on `rid` now; None when it is gone."""
+    rc, out, err = run(tool_argv(venue) + ["tag", "list", "--resource-id", rid, "-o", "json"])
+    if rc != 0:
+        text = f"{err or ''}{out or ''}"
+        if "ResourceNotFound" in text or "ResourceGroupNotFound" in text:
+            return None
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        item = parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected tag output ({exc})")
+    return ((item or {}).get("properties") or {}).get("tags") or {}
+
+
+def _azure_group_id(rid):
+    """The resource group id a resource id sits in; None for a group id itself."""
+    head, sep, _ = rid.partition("/providers/")
+    return head if sep and "/resourcegroups/" in head.lower() else None
+
+
+def azure_current(venue, res):
+    """(owner, expires) as Azure holds the tags now; None when the group or resource is gone.
+    A loose resource found inside a rental group is kept: the group's tags rule it."""
+    group_id = _azure_group_id(res["id"]) if res["kind"] != "group" else None
+    if group_id:
+        group_tags = _azure_tags_now(venue, group_id)
+        if group_tags is None:
+            return None
+        if _pool_tagged(group_tags):
+            raise KeepResource(f"inside the rental group {group_id}, which its own tags govern")
+    tags = _azure_tags_now(venue, res["id"])
+    return None if tags is None else parse_nebius_labels(tags)
+
+
+def azure_destroy(venue, res):
+    if res["kind"] == "group":
+        # the group's contents go with it; --no-wait: a GPU VM takes minutes to delete
+        return run(tool_argv(venue) + ["group", "delete", "--name", res["label"], "--yes", "--no-wait"])
+    # waits, so a disk listed after its VM is detached by the time its own delete runs
+    return run(tool_argv(venue) + ["resource", "delete", "--ids", res["id"]], timeout=max(CALL_TIMEOUT, 900))
+
+
+def azure_tags(owner, expires, session=None):
+    tags = [f"{NEBIUS_OWNER}={owner}", f"{NEBIUS_EXPIRES}={expires}"]
+    return tags + ([f"{NEBIUS_SESSION}={session}"] if session else [])
+
+
+def azure_label_cmd(venue, res_id, owner, expires):
+    # Merge touches only the tags it names, so a pool-session already there stays
+    return tool_argv(venue) + ["tag", "update", "--resource-id", res_id, "--operation", "Merge",
+                               "--tags"] + azure_tags(owner, expires)
+
+
+def colab_resources(venue):
+    try:
+        return colab_runner.list_resources(venue)
+    except colab_runner.ColabError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def colab_current(venue, res):
+    try:
+        return colab_runner.current_lease(venue, res["id"])
+    except colab_runner.ColabError as exc:
+        raise RuntimeError(str(exc)) from exc
+
+
+def colab_destroy(venue, res):
+    return colab_runner.destroy_runtime(venue, res["id"])
+
+
+def colab_balance_credits(venue, t):
+    try:
+        info = colab_runner.usage_summary(venue)
+    except colab_runner.ColabError as exc:
+        return [{"what": "Colab compute units", "error": str(exc)}], True
+    bal = info.get("balance_cu")
+    rate = info.get("usage_rate_per_hr")
+    active = info.get("active_assignments")
+    parts = [f"{bal:.2f} CU" if bal is not None else "balance unknown"]
+    if rate is not None:
+        parts.append(f"rate {rate:.2f}/hr")
+    if active is not None:
+        parts.append(f"{active} active")
+    return [{
+        "what": "Colab compute units",
+        "amount": ", ".join(parts),
+        "balance_cu": bal,
+        "usage_rate_per_hr": rate,
+        "active_assignments": active,
+        "billing_surface": "colab_compute_units",
+        "as_of": datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%d"),
+        "observed_at": info.get("observed_at"),
+        "source": "live: colab usage",
+    }], False
+
+
+def vast_balance_credits(venue, t):
+    bal, err = vast_balance(venue)
+    if err:
+        return [{"what": "prepaid balance", "error": err}], True
+    return [{
+        "what": "prepaid balance",
+        "usd": round(bal, 2),
+        "as_of": datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%d"),
+        "source": "live: show user",
+    }], False
+
+
+def _dispatch(table, adapter, action):
+    fn = table.get(adapter)
+    if fn is None:
+        raise UsageError(f"unsupported adapter {adapter!r} for {action}")
+    return fn
+
+
+def parse_size(text):
+    m = SIZE_RE.match((text or "").strip())
+    if not m or (not m.group(2) and not m.group(3)):
+        raise UsageError(f"{text!r} is not a size: use a number with K, M, G or T (binary), e.g. 8G or 512M")
+    return int(float(m.group(1)) * SIZE_UNITS[m.group(2).lower()])
+
+
+
+# GPU families the fleet has rented, as vast.ai spells them in `search offers`
+# (spaces become "_" in a query). Anything else passes through as one vast name.
+VAST_FAMILIES = {
+    "h100": ["H100_SXM", "H100_PCIE", "H100_NVL"],
+    "h200": ["H200", "H200_NVL"],
+    "b200": ["B200"],
+    "a100": ["A100_SXM4", "A100_PCIE"],
+    "l40s": ["L40S"],
+    "rtx4090": ["RTX_4090"],
+    "rtx5090": ["RTX_5090"],
+}
+NEBIUS_SPOT_URL = "https://api.nebius.cloud/billing/v1alpha1/spot-price"
+
+
+def gpu_family(text):
+    key = re.sub(r"[\s_-]", "", (text or "").lower())
+    if not key:
+        raise UsageError("--gpu is empty: use a family such as H100, H200, B200, A100, L40S, RTX4090")
+    names = VAST_FAMILIES.get(key) or [re.sub(r"\s+", "_", text.strip())]
+    # Nebius platforms read like gpu-h100-sxm: match on the model token (h100, l40s)
+    if key in VAST_FAMILIES:
+        token = re.sub(r"^rtx", "", key)
+    else:
+        m = re.match(r"[a-z]*\d+", re.sub(r"^rtx", "", key))
+        token = m.group(0) if m else key
+    return key, names, token
+
+
+def vast_prices(venue, names, limit):
+    query = f"gpu_name in [{','.join(names)}] num_gpus=1 verified=true rentable=true reliability>0.98"
+    rows, errors = [], []
+    for tier, extra in (("on-demand", []), ("interruptible", ["--type", "bid"])):
+        # vast answers each search with a different subset of the matching machines
+        # (2026-12-08, RTX 4090: 55 per search, 135 across six), so one search shows the
+        # cheapest of a sample. Merge several; each misses a given machine about 60% of the time.
+        # A burst of searches draws HTTP 429; the vendor retries it, but by default for only ~0.4 s
+        # (3 tries). --retry 8 backs off ~5 s: 36 of 36 searches in three back-to-back reads, vs 28.
+        argv = tool_argv(venue) + ["--retry", "8", "search", "offers", "--raw", "--limit", "1000",
+                                   "-o", "dph_total"] + extra + [query]
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            results = list(workers.map(run, [argv] * VAST_PASSES))
+        # one row per machine, at its cheapest offer: a machine shows up under several offer ids
+        # (one per GPU slot; 182 ids for 135 machines), which would fill the top N with one host
+        best, failures, answered = {}, [], 0
+        for rc, out, err in results:
+            if rc != 0:
+                failures.append(last_line(err) or f"exit {rc}")
+                continue
+            try:
+                found = parse_json(out) or []
+            except ValueError as exc:
+                failures.append(f"unexpected search output ({exc})")
+                continue
+            answered += 1
+            for o in found:
+                price = _float(o.get("min_bid") if tier == "interruptible" else o.get("dph_total"))
+                if price is None:
+                    continue
+                key = o.get("machine_id") or ("offer", o.get("id"))
+                if key not in best or price < best[key][0]:
+                    best[key] = (price, o)
+        if not answered:
+            errors.append(f"{venue['name']} {tier}: {failures[0]}")
+            continue
+        searches, machines = f"{answered} of {VAST_PASSES}", len(best)
+        priced = sorted(best.values(), key=lambda p: p[0])
+        basis = ("min_bid: the machine's floor; bid above it, an outbid instance is stopped"
+                 if tier == "interruptible" else "dph_total: GPU plus the offer's default disk")
+        for price, o in priced[:limit]:
+            rows.append({
+                "venue": venue["name"], "tier": tier, "usd_per_gpu_hour": price,
+                "gpu": o.get("gpu_name"), "where": o.get("geolocation") or "",
+                "offer": str(o.get("id")), "reliability": _float(o.get("reliability2") or o.get("reliability")),
+                "searches": answered, "searches_tried": VAST_PASSES, "machines_seen": machines,
+                "basis": f"{basis}; {searches} searches merged, {machines} machines seen",
+            })
+    return rows, errors
+
+
+def nebius_prices(venue, token, limit):
+    url = os.environ.get("COMPUTE_POOL_NEBIUS_SPOT_URL", NEBIUS_SPOT_URL)
+    try:
+        # The endpoint answers urllib's default User-Agent with 403 (seen live 2026-12-08)
+        req = urllib.request.Request(url, headers={"User-Agent": "compute-pool/1", "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], [f"{venue['name']} spot-price: {exc}"]
+    picked = []
+    for item in data.get("items") or []:
+        platform = ((item.get("computeInstance") or {}).get("platform") or "")
+        if token not in platform.lower().split("-"):
+            continue
+        price = _float((item.get("price") or {}).get("value"))
+        if price is None:
+            continue
+        picked.append({
+            "venue": venue["name"], "tier": "preemptible", "usd_per_gpu_hour": price,
+            "gpu": platform, "where": item.get("region") or "", "offer": None, "reliability": None,
+            "basis": f"spot price per GPU hour since {item.get('effectiveTime') or '?'}; disk extra; "
+                     "set a max-price policy at or above it",
+        })
+    picked.sort(key=lambda r: r["usd_per_gpu_hour"])
+    return picked[:limit], []
+
+
+# Azure GPU sizes: armSkuName -> (GPU model token, GPUs, vCPUs, GPU memory per GPU in GB),
+# from the Learn size pages (2026-12-08). Whole-GPU sizes only; the vCPUs are what the size
+# takes from the region's Spot (or family) quota, so a quota below that cannot start it.
+AZURE_SIZES = {
+    "Standard_NC24ads_A100_v4": ("a100", 1, 24, 80),
+    "Standard_NC48ads_A100_v4": ("a100", 2, 48, 80),
+    "Standard_NC96ads_A100_v4": ("a100", 4, 96, 80),
+    "Standard_ND96asr_v4": ("a100", 8, 96, 40),
+    "Standard_ND96amsr_A100_v4": ("a100", 8, 96, 80),
+    "Standard_NC40ads_H100_v5": ("h100", 1, 40, 94),
+    "Standard_NC80adis_H100_v5": ("h100", 2, 80, 94),
+    "Standard_ND96isr_H100_v5": ("h100", 8, 96, 80),
+    "Standard_ND96isr_H200_v5": ("h200", 8, 96, 141),
+    "Standard_ND96isr_MI300X_v5": ("mi300x", 8, 96, 192),
+    "Standard_NV36ads_A10_v5": ("a10", 1, 36, 24),
+    "Standard_NV72ads_A10_v5": ("a10", 2, 72, 24),
+    "Standard_NC4as_T4_v3": ("t4", 1, 4, 16),
+    "Standard_NC8as_T4_v3": ("t4", 1, 8, 16),
+    "Standard_NC16as_T4_v3": ("t4", 1, 16, 16),
+    "Standard_NC64as_T4_v3": ("t4", 4, 64, 16),
+    "Standard_NC6s_v3": ("v100", 1, 6, 16),
+    "Standard_NC12s_v3": ("v100", 2, 12, 16),
+    "Standard_NC24s_v3": ("v100", 4, 24, 16),
+}
+AZURE_PRICES_URL = "https://prices.azure.com/api/retail/prices"
+AZURE_PRICE_PAGES = 5
+
+
+def azure_sizes_for(key, token):
+    return sorted(s for s, (model, *_rest) in AZURE_SIZES.items() if model in (key, token))
+
+
+def azure_prices_url(sizes, regions):
+    """One filtered query per family: the Retail Prices API allows a handful of requests a
+    minute (x-ms-ratelimit-remaining-retailprices-requests read 9 on 2026-12-08)."""
+    clauses = ["serviceName eq 'Virtual Machines'", "priceType eq 'Consumption'",
+               "(" + " or ".join(f"armSkuName eq '{s}'" for s in sizes) + ")"]
+    if regions:
+        clauses.append("(" + " or ".join(f"armRegionName eq '{r}'" for r in regions) + ")")
+    return AZURE_PRICES_URL + "?" + urllib.parse.urlencode({"$filter": " and ".join(clauses)})
+
+
+def azure_prices(venue, key, token, limit):
+    sizes = azure_sizes_for(key, token)
+    if not sizes:
+        return [], []
+    regions = venue.get("regions") or []
+    url = os.environ.get("COMPUTE_POOL_AZURE_PRICES_URL") or azure_prices_url(sizes, regions)
+    items = []
+    for _ in range(AZURE_PRICE_PAGES):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "compute-pool/1", "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            wait = exc.headers.get("x-ms-ratelimit-retailprices-retry-after") if exc.headers else None
+            return [], [f"{venue['name']} retail prices: HTTP {exc.code}"
+                        + (f", retry after {wait} s" if wait else "")]
+        except (OSError, ValueError) as exc:
+            return [], [f"{venue['name']} retail prices: {exc}"]
+        items += data.get("Items") or []
+        url = data.get("NextPageLink")
+        if not url:
+            break
+    else:
+        narrow = "set the venue's \"regions\" to narrow the query"
+        return [], [f"{venue['name']} retail prices: more than {AZURE_PRICE_PAGES} pages; {narrow}"]
+    best = {}
+    for item in items:
+        size, sku = item.get("armSkuName"), item.get("skuName") or ""
+        if size not in sizes or "Windows" in (item.get("productName") or "") or sku.endswith("Low Priority"):
+            continue
+        if regions and item.get("armRegionName") not in regions:
+            continue
+        try:
+            price = float(item.get("retailPrice"))  # unrounded: it is divided by the GPU count next
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        model, gpus, vcpus, mem = AZURE_SIZES[size]
+        tier = "spot" if sku.endswith(" Spot") else "on-demand"
+        row = {
+            "venue": venue["name"], "tier": tier, "usd_per_gpu_hour": round(price / gpus, 4),
+            "gpu": f"{size} ({gpus}x {model.upper()} {mem}GB, {vcpus} vCPU)", "where": item.get("armRegionName") or "",
+            "offer": None, "reliability": None, "vcpus": vcpus, "usd_per_vm_hour": price,
+            # the lowest --max-price Azure takes at today's price: it allows five decimals and
+            # refuses a ceiling under the current price, so round up, never to nearest
+            "max_price": (float(decimal.Decimal(str(price)).quantize(decimal.Decimal("0.00001"), decimal.ROUND_CEILING))
+                          if tier == "spot" else None),
+            "basis": ("list price per GPU hour, whole VM / GPUs; Linux; disk extra. "
+                      + ("Spot: needs the size's vCPUs free in the region's Spot quota (az vm list-usage); "
+                         "--max-price at or above the row's max_price (--json)" if tier == "spot" else
+                         "on-demand: needs the size's vCPUs free in its family quota")),
+        }
+        k = (tier, size, row["where"])
+        if k not in best or price < best[k]["usd_per_vm_hour"]:
+            best[k] = row
+    picked = []
+    for tier in ("spot", "on-demand"):
+        # at one price per GPU, the size that takes fewer vCPUs of quota first
+        rows = sorted((r for r in best.values() if r["tier"] == tier), key=lambda r: (r["usd_per_gpu_hour"], r["vcpus"]))
+        picked += rows[:limit]
+    return picked, []
+
+
+def credit_on_file(venue):
+    out = []
+    for c in venue.get("credit", []) or []:
+        if isinstance(c.get("usd"), (int, float)):
+            out.append(f"${c['usd']:,.2f} {c.get('what', 'credit')}"
+                       + (f", expires {c['expires']}" if c.get("expires") else "")
+                       + (f" (as of {c['as_of']})" if c.get("as_of") else ""))
+        elif c.get("amount"):
+            out.append(f"{c['amount']} {c.get('what', 'credit')}")
+    return out
+
+
+def _vast_prices_dispatch(venue, key, names, token, limit):
+    return vast_prices(venue, names, limit), []
+
+
+def _nebius_prices_dispatch(venue, key, names, token, limit):
+    return nebius_prices(venue, token, limit), []
+
+
+def _azure_prices_dispatch(venue, key, names, token, limit):
+    return azure_prices(venue, key, token, limit), []
+
+
+def _colab_prices_dispatch(venue, key, names, token, limit):
+    opts = colab_runner.colab_prices_for(key, token)
+    for row in opts:
+        row["venue"] = venue["name"]
+    return ([], []), opts
+
+
+PRICE_ADAPTERS = {
+    "vast": _vast_prices_dispatch,
+    "nebius": _nebius_prices_dispatch,
+    "azure": _azure_prices_dispatch,
+    "colab": _colab_prices_dispatch,
+}
+
+
+def cmd_prices(args):
+    _, venues = load_pool()
+    key, names, token = gpu_family(args.gpu)
+    rows, errors, sub_opts = [], [], []
+    for v in adapter_venues(venues, args.venue):
+        fn = _dispatch(PRICE_ADAPTERS, v["adapter"], "prices")
+        (r, e), s_opts = fn(v, key, names, token, args.limit)
+        rows += r
+        errors += e
+        sub_opts += s_opts
+    wired = {v["name"] for v in adapter_venues(venues)}
+    idle = [{"venue": v["name"], "state": v.get("state", "wired"), "credit": credit_on_file(v),
+             "missing": v.get("missing") or []}
+            for v in venues if v["name"] not in wired and credit_on_file(v)
+            and v.get("state", "wired") in ("granted", "wired")]
+    credit = {v["name"]: credit_on_file(v) for v in venues if v["name"] in wired}
+    floors = {}
+    for r in rows:
+        k = (r["venue"], r["tier"])
+        floors[k] = min(floors.get(k, r["usd_per_gpu_hour"]), r["usd_per_gpu_hour"])
+    od, bid = floors.get(("vast", "on-demand")), floors.get(("vast", "interruptible"))
+    under = round((1 - bid / od) * 100) if od and bid is not None and bid < od else None
+    if args.json:
+        payload = {"gpu": key, "vast_names": names, "rows": rows, "credit_on_file": credit,
+                   "credit_not_wired": idle, "vast_interruptible_pct_under_on_demand": under,
+                   "errors": errors}
+        if sub_opts:
+            payload["subscription_options"] = sub_opts
+        print(json.dumps(payload, indent=1))
+        return 1 if errors else 0
+    print(f"{args.gpu}, one GPU, cheapest per venue and tier, read {iso(now())}:")
+    if not rows and not sub_opts and not errors:
+        print("  no offers matched")
+    for r in sorted(rows, key=lambda r: r["usd_per_gpu_hour"]):
+        rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
+        offer = f"  offer {r['offer']}" if r["offer"] else ""
+        print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}")
+    seen = set()
+    for r in rows:
+        if (r["venue"], r["tier"]) not in seen:
+            seen.add((r["venue"], r["tier"]))
+            print(f"  ({r['venue']} {r['tier']}: {r['basis']})")
+    if sub_opts:
+        print("Subscription compute-unit options (not USD; verify live balance with `compute-pool status`):")
+        for s in sub_opts:
+            cc = f", cc {s['compute_cap']}" if s.get("compute_cap") else ""
+            print(f"  ~{s['cu_per_hour_ref']:5.2f} CU/h  {s['venue']:<8} {s['shape']:<10} "
+                  f"{s['vram_gb']}GB VRAM, {s['ram_gb']}GB RAM{cc}  (no Docker; no deepfake/proxy serving)")
+    for name, entries in sorted(credit.items()):
+        if entries:
+            print(f"credit on file at {name}: " + "; ".join(entries))
+    for i in idle:
+        print(f"credit not spendable yet at {i['venue']} [{i['state']}]: " + "; ".join(i["credit"])
+              + (f" -- missing: {'; '.join(i['missing'])}" if i["missing"] else ""))
+    if under is not None:
+        # 2026-12-08: all seven H100/RTX 4090 jobs of 12-05/06 were rented on-demand, and each
+        # wrote results per tile, arm, fit or source, so an outbid stop would have cost one unit
+        print(f"vast interruptible floor is {under}% under on-demand. Bid when the job saves its "
+              "results per unit or checkpoints and can be relaunched to resume: an outbid instance "
+              "stops with its disk kept (and billing). On-demand only for one long run that cannot resume.")
+    print("Offer ids churn within minutes: search again right before `create instance`.")
+    for e in errors:
+        print(f"READ FAILED  {e}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+
+def _float(v):
+    try:
+        return round(float(v), 4) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _int(v):
+    try:
+        return int(float(v)) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _iso_to_ts(text):
+    if not text:
+        return None
+    s = str(text).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    # before Python 3.11, fromisoformat takes no "Z" and at most six fraction digits
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    try:
+        return int(datetime.fromisoformat(s).timestamp())
+    except ValueError:
+        return None
+
+
+def lock_path():
+    explicit = os.environ.get("COMPUTE_POOL_LOCK")
+    if explicit:
+        return Path(explicit)
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()) / f"compute-pool-{os.getuid()}.lock"
+
+
+@contextlib.contextmanager
+def label_lock():
+    """Held by `label` and around each re-check and delete in `sweep --apply`, so a
+    relabel through this tool cannot land between the check and the delete."""
+    path = lock_path()
+    with open(path, "a", encoding="utf-8") as fh:
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise UsageError(f"another compute-pool label or sweep still holds {path}; try again")
+                time.sleep(0.2)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def adapter_venues(venues, only=None):
+    picked = [v for v in venues if v.get("adapter") and v.get("state", "wired") == "wired"]
+    if only:
+        names = {v["name"] for v in picked}
+        if only not in names:
+            raise UsageError(f"{only!r} is not a wired venue with a listing adapter; wired: {', '.join(sorted(names)) or 'none'}")
+        picked = [v for v in picked if v["name"] == only]
+    return picked
+
+
+def _vast_resources_dispatch(venue):
+    return vast_resources(venue), []
+
+
+RESOURCE_ADAPTERS = {
+    "vast": _vast_resources_dispatch,
+    "nebius": nebius_resources,
+    "azure": azure_resources,
+    "colab": colab_resources,
+}
+
+BALANCE_ADAPTERS = {
+    "vast": vast_balance_credits,
+    "colab": colab_balance_credits,
+}
+
+
+def gather(venues, only=None):
+    """Every resource on the wired venues, plus per-venue read errors."""
+    rows, errors = [], []
+    for v in adapter_venues(venues, only):
+        fn = _dispatch(RESOURCE_ADAPTERS, v["adapter"], "ls/sweep")
+        try:
+            found, errs = fn(v)
+            rows += found
+            errors += [f"{v['name']}: {e}" for e in errs]
+        except RuntimeError as exc:
+            errors.append(f"{v['name']}: {exc}")
+    t = now()
+    for r in rows:
+        r["flag"] = ("UNLABELLED" if r["owner"] is None or r["expires"] is None
+                     else "EXPIRED" if r["expires"] <= t else "")
+    return rows, errors
+
+
+
+def cmd_status(args):
+    path, venues = load_pool()
+    t = now()
+    rc = 0
+    out = []
+    for v in venues:
+        row = {k: v.get(k) for k in ("name", "state", "adapter", "tool", "rents", "allowed", "missing", "notes")}
+        row["state"] = v.get("state", "wired")
+        row["tool_found"] = None
+        if v.get("tool"):
+            row["tool_found"] = bool(shutil.which(tool_argv(v)[0]))
+        credits = []
+        for c in v.get("credit", []) or []:
+            c = dict(c)
+            if c.get("expires"):
+                left = (datetime.strptime(c["expires"], "%Y-%m-%d").replace(tzinfo=UTC).timestamp() - t) / 86400
+                c["days_left"] = int(left // 1)
+            credits.append(c)
+        bal_fn = BALANCE_ADAPTERS.get(v.get("adapter"))
+        if bal_fn and row["state"] == "wired" and not args.offline:
+            live_credits, failed = bal_fn(v, t)
+            if failed:
+                rc = 1
+            credits = live_credits + credits
+        row["credit"] = credits
+        out.append(row)
+    if args.json:
+        print(json.dumps({"file": str(path), "venues": out}, indent=1))
+        return rc
+    if not venues:
+        print(f"No venues configured: {path} is missing or empty (shape: config/compute-pool.example.json).")
+        return 0
+    order = {s: i for i, s in enumerate(STATES)}
+    for row in sorted(out, key=lambda r: (order.get(r["state"], 9), r["name"])):
+        tool = row["tool"] or "-"
+        if row["tool_found"] is False:
+            tool += " (NOT FOUND)"
+        print(f"{row['name']}  [{row['state']}]  tool: {tool}")
+        if row.get("rents"):
+            print(f"  rents:   {row['rents']}")
+        for c in row["credit"]:
+            if c.get("error"):
+                print(f"  credit:  {c['what']}: read failed: {c['error']}")
+                continue
+            amount = f"${c['usd']:,.2f}" if isinstance(c.get("usd"), (int, float)) else (c.get("amount") or "amount unknown")
+            exp = ""
+            if c.get("expires"):
+                dl = c.get("days_left")
+                exp = f", expires {c['expires']}" + (" (EXPIRED)" if dl is not None and dl < 0
+                                                     else f" ({dl}d left{', USE SOON' if dl is not None and dl <= SOON_DAYS else ''})")
+            src = f"; {c['source']}" if c.get("source") else ""
+            asof = f"; as of {c['as_of']}" if c.get("as_of") else ""
+            print(f"  credit:  {c.get('what', 'credit')}: {amount}{exp}{asof}{src}")
+        if row.get("allowed"):
+            print(f"  allowed: {row['allowed']}")
+        for step in row.get("missing") or []:
+            print(f"  missing: {step}")
+        if row.get("notes"):
+            print(f"  notes:   {row['notes']}")
+    return rc
+
+
+def cmd_ls(args):
+    _, venues = load_pool()
+    rows, errors = gather(venues, args.venue)
+    if args.json:
+        print(json.dumps({"resources": rows, "errors": errors}, indent=1))
+        return 1 if errors else 0
+    t = now()
+    if not rows:
+        print("Nothing billable on " + ", ".join(v["name"] for v in adapter_venues(venues, args.venue)) + ".")
+    burn = idle_burn = 0.0
+    idle = 0
+    for r in sorted(rows, key=lambda r: (r["flag"] != "EXPIRED", r["flag"] != "UNLABELLED", r["venue"], r["id"])):
+        if r["usd_per_hour"]:
+            burn += r["usd_per_hour"]
+        if r["idle_now"]:
+            idle += 1
+            idle_burn += r["usd_per_hour"] or 0.0
+        rate = f"${r['usd_per_hour']:.3f}/h" if r["usd_per_hour"] is not None else "rate n/a"
+        age = f"up {span(t - r['started'])}" if r["started"] else ""
+        if r["expires"] is not None:
+            when = (f"expired {span(t - r['expires'])} ago" if r["expires"] <= t
+                    else f"expires in {span(r['expires'] - t)}")
+        else:
+            when = "no expiry label"
+        owner = r["owner"] or "no owner label"
+        session = f", session {r['session']}" if r["session"] else ""
+        flag = f"{r['flag']}  " if r["flag"] else ""
+        busy = {True: "  IDLE NOW", False: "  busy"}.get(r["idle_now"], "")
+        print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
+              f"owner {owner}{session}, {when}")
+    if burn:
+        print(f"Known burn: ${burn:.2f}/h across rows with a rate (Nebius and Azure rows carry no rate).")
+    if idle:
+        print(f"Idle now: {idle} running vast rental(s) billing ${idle_burn:.2f}/h read GPU 0% and CPU under half "
+              "of one core; vast's readings trail the machine by 20 to 150 s.")
+    for e in errors:
+        print(f"READ FAILED  {e}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+def cmd_stamp(args):
+    owner = check_owner(args.owner)
+    expires = now() + parse_ttl(args.ttl)
+    session = session_token()
+    _, venues = load_pool()
+    lines = {"owner": owner, "expires": expires, "expires_utc": iso(expires), "session": session,
+             "vast": f"--label '{vast_label(owner, expires, session)}'",
+             "nebius": f"--labels {nebius_label_value(owner, expires, session)}",
+             "nebius_boot_disk": f"--boot-disk-managed-disk-labels {nebius_label_value(owner, expires, session)}",
+             # random suffix: sessions share an owner, so two stamps can land in the same second,
+             # and Azure's group create is create-or-update; the tags, not the name, carry meaning
+             "azure_group": f"pool-{owner}-{expires}-{secrets.token_hex(3)}",
+             "azure_tags": "--tags " + " ".join(azure_tags(owner, expires, session))}
+    if args.json:
+        print(json.dumps(lines, indent=1))
+        return 0
+    print(f"owner {owner}, expires {iso(expires)} ({expires}), "
+          + (f"session {session}" if session else "no session (no agent session id in the environment)"))
+    print(f"vastai create instance ... {lines['vast']}")
+    print(f"nebius compute instance create ... {lines['nebius']} {lines['nebius_boot_disk']}")
+    print(f"nebius ai job create ... {lines['nebius']}   (also pass --timeout {args.ttl})")
+    group = lines["azure_group"]
+    print(f"az group create --name {group} --location <region> {lines['azure_tags']}")
+    print(f"az vm create --resource-group {group} ... {lines['azure_tags']} --priority Spot --eviction-policy Delete "
+          "--max-price <USD/h ceiling> --os-disk-delete-option Delete --nic-delete-option Delete")
+    print(f"  when the job ends: az group delete --name {group} --yes --no-wait   (sweep deletes the group once expired)")
+    if not adapter_venues(venues):
+        print("(no wired venues in the venue file; the flags above are still valid)")
+    return 0
+
+
+def _label_vast(venue, args, owner, expires):
+    # vast keeps one label, so carry the session token already on it: a renewal by
+    # another session must not change who rented the machine
+    try:
+        inst = vast_show(venue, args.id)
+    except RuntimeError as exc:
+        return 1, None, f"label failed: could not read the current label, so nothing was written: {exc}"
+    if inst is None:
+        return 1, None, f"label failed: {venue['name']} has no instance {args.id}"
+    session = parse_vast_session(inst.get("label"))
+    rc, out, err = run(vast_label_cmd(venue, args.id, owner, expires, session))
+    if rc != 0:
+        return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
+    return 0, session, None
+
+
+def _label_nebius(venue, args, owner, expires):
+    rc, out, err = run(nebius_label_cmd(venue, args.id, owner, expires, args.kind))
+    if rc != 0:
+        return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
+    return 0, None, None
+
+
+def _label_azure(venue, args, owner, expires):
+    # sweep reads only a rental group's tags, so tags on a resource inside one would
+    # report a renewal that protects nothing: renew the group instead
+    group_id = _azure_group_id(args.id)
+    try:
+        group_tags = _azure_tags_now(venue, group_id) if group_id else {}
+    except RuntimeError as exc:
+        return 1, None, f"label failed: could not read the resource's group, so nothing was written: {exc}"
+    if group_tags is None:
+        return 1, None, f"label failed: {venue['name']} has no group {group_id}"
+    if _pool_tagged(group_tags):
+        return 2, None, (
+            f"label refused: {args.id} is inside the rental group {group_id}, and sweep goes by the "
+            f"group's tags; renew the group: compute-pool label {venue['name']} {group_id} "
+            f"--owner {owner} --ttl {args.ttl}"
+        )
+    rc, out, err = run(azure_label_cmd(venue, args.id, owner, expires))
+    if rc != 0:
+        return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
+    return 0, None, None
+
+
+def _label_colab(venue, args, owner, expires):
+    try:
+        ok, msg, session = colab_runner.label_runtime(venue, args.id, owner, expires, session_token())
+    except colab_runner.ColabError as exc:
+        return 1, None, f"label failed: {exc}"
+    if not ok:
+        return 1, None, f"label failed: {msg}"
+    return 0, session, None
+
+
+LABEL_ADAPTERS = {
+    "vast": _label_vast,
+    "nebius": _label_nebius,
+    "azure": _label_azure,
+    "colab": _label_colab,
+}
+
+
+def cmd_label(args):
+    owner = check_owner(args.owner)
+    expires = now() + parse_ttl(args.ttl)
+    _, venues = load_pool()
+    venue = adapter_venues(venues, args.venue)[0]
+    fn = _dispatch(LABEL_ADAPTERS, venue["adapter"], "label")
+    with label_lock():
+        rc, session, err_msg = fn(venue, args, owner, expires)
+    if rc != 0:
+        print(err_msg, file=sys.stderr)
+        return rc
+    kept = f", session {session} kept" if session else ""
+    print(f"labelled {venue['name']} {args.id}: owner {owner}, expires {iso(expires)}{kept}")
+    return 0
+
+
+CURRENT_ADAPTERS = {
+    "vast": vast_current,
+    "nebius": nebius_current,
+    "azure": azure_current,
+    "colab": colab_current,
+}
+
+DESTROY_ADAPTERS = {
+    "vast": vast_destroy,
+    "nebius": nebius_destroy,
+    "azure": azure_destroy,
+    "colab": colab_destroy,
+}
+
+
+def cmd_sweep(args):
+    grace = parse_grace(args.grace)
+    _, venues = load_pool()
+    rows, errors = gather(venues, args.venue)
+    by_name = {v["name"]: v for v in venues}
+    t = now()
+    # A job that overran its own expiry gets `grace` to finish or be renewed with `label`.
+    in_grace = [r for r in rows if r["flag"] == "EXPIRED" and r["expires"] + grace > t]
+    expired = [r for r in rows if r["flag"] == "EXPIRED" and r["expires"] + grace <= t]
+    # machines, jobs and Azure groups before disks, snapshots and IPs: a disk or IP still
+    # attached to its machine cannot go first
+    expired.sort(key=lambda r: (r["kind"] in ("disk", "snapshot", "ip"), r["venue"], r["id"]))
+    unlabelled = [r for r in rows if r["flag"] == "UNLABELLED"]
+    report = {"expired": expired, "in_grace": in_grace, "grace_seconds": grace, "unlabelled": unlabelled,
+              "errors": errors, "destroyed": [], "skipped": [], "failed": []}
+    if args.apply:
+        for r in expired:
+            v = by_name[r["venue"]]
+            cur_fn = _dispatch(CURRENT_ADAPTERS, v["adapter"], "sweep current")
+            del_fn = _dispatch(DESTROY_ADAPTERS, v["adapter"], "sweep destroy")
+            # The listing can be minutes old: delete only what is still labelled as listed
+            # and still past its expiry and grace, read again under the lock `label` takes.
+            with label_lock():
+                try:
+                    current = cur_fn(v, r)
+                except KeepResource as exc:
+                    report["skipped"].append({**r, "result": str(exc)})
+                    continue
+                except RuntimeError as exc:
+                    report["failed"].append({**r, "result": f"re-check failed, not destroyed: {exc}"})
+                    continue
+                if current is None:
+                    report["skipped"].append({**r, "result": "gone before the delete"})
+                    continue
+                if current != (r["owner"], r["expires"]) or current[1] + grace > now():
+                    report["skipped"].append({**r, "result": "relabelled since the listing: owner "
+                                              f"{current[0]}, expires {iso(current[1]) if current[1] else 'none'}"})
+                    continue
+                rc, out, err = del_fn(v, r)
+            (report["destroyed"] if rc == 0 else report["failed"]).append(
+                {**r, "result": "ok" if rc == 0 else (last_line(err) or last_line(out) or f"exit {rc}")})
+    if args.json:
+        print(json.dumps(report, indent=1))
+    else:
+        if not expired and not in_grace:
+            print("No labelled resource is past its expiry.")
+        for r in expired:
+            verb = "would destroy" if not args.apply else "destroying"
+            print(f"{verb}: {r['venue']} {r['kind']} {r['id']} ({r['what']}, owner {r['owner']}, "
+                  f"expired {iso(r['expires'])})")
+        for r in in_grace:
+            print(f"inside the {args.grace} grace, left for now: {r['venue']} {r['kind']} {r['id']} ({r['what']}, "
+                  f"owner {r['owner']}, expired {iso(r['expires'])}, destroyable from {iso(r['expires'] + grace)})")
+        for r in report["destroyed"]:
+            print(f"destroyed: {r['venue']} {r['kind']} {r['id']}")
+        for r in report["skipped"]:
+            print(f"kept: {r['venue']} {r['kind']} {r['id']}: {r['result']}")
+        for r in report["failed"]:
+            print(f"FAILED to destroy {r['venue']} {r['kind']} {r['id']}: {r['result']}", file=sys.stderr)
+        for r in unlabelled:
+            print(f"left alone, no owner/expiry label: {r['venue']} {r['kind']} {r['id']} ({r['what']}, {r['state']}); "
+                  f"label it with `compute-pool label` or destroy it by hand")
+        if expired and not args.apply:
+            print("Dry run. Re-run with --apply to destroy the rows above.")
+        for e in errors:
+            print(f"READ FAILED  {e}", file=sys.stderr)
+    return 1 if errors or report["failed"] else 0
+
+
+def _colab_venue(only=None):
+    _, venues = load_pool()
+    target = only or "colab"
+    picked = [v for v in venues if v["name"] == target and v.get("adapter") == "colab" and v.get("state", "wired") == "wired"]
+    if not picked:
+        raise UsageError(f"venue {target!r} is not a wired colab venue in {pool_file()}")
+    return picked[0]
+
+
+JOB_EXIT_CODES = {
+    "succeeded": 0,
+    "starting": 0,
+    "running": 0,
+    "refused": 4,
+    "busy": 5,
+    "failed": 6,
+    "timeout": 7,
+    "cancelled": 7,
+    "incomplete": 7,
+    "unknown": 7,
+}
+
+
+def _emit_job(doc, as_json, verb="run"):
+    if as_json:
+        print(json.dumps(doc, indent=1))
+    else:
+        if "jobs" in doc:
+            for row in doc["jobs"]:
+                print(f"{iso(row.get('created') or 0)}  {row.get('id')}  {row.get('venue', 'colab')}  {row.get('attempt')}")
+        else:
+            print(f"{doc.get('id', '')}  {doc.get('venue', 'colab')}  {doc.get('state')}  "
+                  f"cleanup={doc.get('cleanup_status', '?')}  {doc.get('reason') or ''}".rstrip())
+            if doc.get("stdout"):
+                sys.stdout.write(doc["stdout"])
+            if doc.get("stderr"):
+                sys.stderr.write(doc["stderr"])
+    state = doc.get("state")
+    if verb in ("job-status", "job-logs", "job-cancel", "jobs") and state not in ("unknown", "refused"):
+        return 0
+    if verb == "job-result" and state in colab_runner.ACTIVE_STATES:
+        return 7
+    return JOB_EXIT_CODES.get(state, 0)
+
+
+def cmd_run(args):
+    venue = _colab_venue(args.venue)
+    cmd = list(args.command or [])
+    if cmd[:1] == ["--"]:
+        cmd = cmd[1:]
+    if not cmd:
+        raise UsageError("run requires a command after --")
+    spec = {
+        "key": args.key,
+        "argv": cmd,
+        "accelerator": args.accelerator,
+        "high_mem": args.high_mem,
+        "gpu": args.gpu,
+        "gpu_mem_bytes": parse_size(args.gpu_mem) if args.gpu_mem else 0,
+        "mem_bytes": parse_size(args.mem) if args.mem else 0,
+        "cores": args.cores or 1,
+        "platform": args.platform,
+        "needs": list(args.needs or []),
+        "inputs": list(args.input or []),
+        "outputs": list(args.output or []),
+        "datasets": list(args.dataset or []),
+        "checkpoint_id": args.checkpoint_id,
+        "checkpoint_gen": args.checkpoint_gen,
+        "timeout": args.timeout,
+        "transfer": parse_size(args.transfer) if args.transfer else colab_runner.DEFAULT_TRANSFER_BYTES,
+        "owner": check_owner(args.owner) if args.owner else "colab-job",
+        "ttl_seconds": parse_ttl(args.ttl) if args.ttl else None,
+        "session": session_token(),
+        "detach": args.detach,
+    }
+    storage = load_storage_config(required=False)
+    try:
+        doc = colab_runner.submit_job(venue, spec, storage=storage)
+    except colab_runner.ColabRefused as exc:
+        doc = {"id": args.key or "", "venue": venue["name"], "state": "refused", "reason": str(exc)}
+    return _emit_job(doc, args.json, "run")
+
+
+def cmd_jobs(args):
+    _ = _colab_venue(args.venue)
+    return _emit_job({"jobs": colab_runner.list_jobs()}, args.json, "jobs")
+
+
+def cmd_job_status(args):
+    venue = _colab_venue(args.venue)
+    return _emit_job(colab_runner.job_status(venue, args.key), args.json, "job-status")
+
+
+def cmd_job_logs(args):
+    venue = _colab_venue(args.venue)
+    return _emit_job(colab_runner.job_logs(venue, args.key), args.json, "job-logs")
+
+
+def cmd_job_result(args):
+    venue = _colab_venue(args.venue)
+    try:
+        doc = colab_runner.job_result(venue, args.key, args.into)
+    except (FileExistsError, ValueError) as exc:
+        doc = {"id": args.key, "venue": venue["name"], "state": "refused", "reason": str(exc)}
+    return _emit_job(doc, args.json, "job-result")
+
+
+def cmd_job_cancel(args):
+    venue = _colab_venue(args.venue)
+    return _emit_job(colab_runner.job_cancel(venue, args.key), args.json, "job-cancel")
+
+
+def cmd_dataset_put(args):
+    storage = load_storage_config(required=True)
+    try:
+        res = colab_storage.dataset_put(
+            storage,
+            args.name,
+            args.path,
+            gzip_compress=args.gzip,
+            replace=args.replace,
+            note=args.note,
+        )
+    except colab_storage.StorageRefused as exc:
+        raise UsageError(str(exc)) from exc
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=1))
+    else:
+        tag = " (deduplicated)" if res.get("deduplicated") else ""
+        print(f"{res['name']}  sha256={res['digest'][:16]}  bytes={res['size_bytes']}  files={res['file_count']}{tag}")
+    return 0
+
+
+def cmd_dataset_ls(args):
+    storage = load_storage_config(required=True)
+    try:
+        items = colab_storage.dataset_ls(storage)
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"bucket": storage["bucket"], "datasets": items}, indent=1))
+    else:
+        if not items:
+            print(f"no staged datasets in gs://{storage['bucket']}")
+        for ds in items:
+            print(f"{ds.get('name')}  sha256={str(ds.get('digest') or '')[:16]}  "
+                  f"bytes={ds.get('size_bytes')}  files={ds.get('file_count')}  {ds.get('created_at') or ''}")
+    return 0
+
+
+def cmd_dataset_show(args):
+    storage = load_storage_config(required=True)
+    try:
+        res = colab_storage.dataset_show(storage, args.name)
+    except colab_storage.StorageRefused as exc:
+        raise UsageError(str(exc)) from exc
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=1))
+    else:
+        print(f"{res['name']}  sha256={res['digest']}  bytes={res['size_bytes']}  files={res['file_count']}  {res.get('gcs_uri', '')}")
+    return 0
+
+
+def cmd_checkpoint_ls(args):
+    storage = load_storage_config(required=True)
+    try:
+        items = colab_storage.checkpoint_ls(storage)
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"bucket": storage["bucket"], "checkpoints": items}, indent=1))
+    else:
+        if not items:
+            print(f"no checkpoints in gs://{storage['bucket']}")
+        for ck in items:
+            gens = ck.get("generations") or []
+            print(f"{ck.get('checkpoint_id')}  latest={ck.get('latest_generation')}  "
+                  f"generations={len(gens)}  updated={ck.get('updated_at') or ''}")
+    return 0
+
+
+def cmd_checkpoint_show(args):
+    storage = load_storage_config(required=True)
+    try:
+        res = colab_storage.checkpoint_show(storage, args.checkpoint_id)
+    except colab_storage.StorageRefused as exc:
+        raise UsageError(str(exc)) from exc
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if res is None:
+        raise UsageError(f"checkpoint {args.checkpoint_id!r} not found in gs://{storage['bucket']}")
+    if args.json:
+        print(json.dumps(res, indent=1))
+    else:
+        print(f"{res['checkpoint_id']}  latest={res.get('latest_generation')}")
+        for g in res.get("generations") or []:
+            print(f"  {g['generation']}  sha256={g['sha256'][:16]}  bytes={g['size_bytes']}  "
+                  f"files={g['file_count']}  job={g.get('job_id')}  {g.get('committed_at', '')}")
+    return 0
+
+
+def cmd_checkpoint_pull(args):
+    storage = load_storage_config(required=True)
+    try:
+        res = colab_storage.checkpoint_pull(storage, args.checkpoint_id, args.into, generation=args.gen)
+    except (colab_storage.StorageRefused, FileExistsError) as exc:
+        raise UsageError(str(exc)) from exc
+    except colab_storage.StorageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res, indent=1))
+    else:
+        print(f"{res['checkpoint_id']}@{res['generation']} -> {res['directory']} "
+              f"(sha256={res['sha256'][:16]}, files={res['file_count']})")
+    return 0
+
+
+def _colab_rpc():
+    req = json.loads(sys.stdin.read() or "{}")
+    try:
+        venue = _colab_venue(req.get("venue_name"))
+        storage = load_storage_config(required=False)
+        res = colab_runner.rpc_dispatch(venue, req["op"], req.get("payload") or {}, storage=storage)
+    except (UsageError, colab_runner.ColabRefused, FileExistsError, ValueError) as exc:
+        print(json.dumps({"state": "refused", "reason": str(exc)}))
+        return 0
+    except colab_runner.ColabError as exc:
+        print(json.dumps({"state": "unknown", "reason": str(exc)}))
+        return 0
+    print(json.dumps(res))
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="compute-pool", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="Guide: harness/data-source-clis.md, section compute-pool.")
+    sub = p.add_subparsers(dest="verb", required=True)
+    s = sub.add_parser("status", help="every venue: usable today?, tool, credit and expiry, allowed use, missing steps")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--offline", action="store_true", help="skip live balance reads")
+    s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("ls", help="every billable machine, disk or job on the wired venues")
+    s.add_argument("--venue")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_ls)
+    s = sub.add_parser("prices", help="cheapest live offers for one GPU on the wired venues, beside the credit held")
+    s.add_argument("--gpu", required=True, help="H100, H200, B200, A100, L40S, RTX4090, RTX5090, G4, L4, T4, or one vast gpu_name "
+                   "(Azure also reads T4, A10, V100, MI300X)")
+    s.add_argument("--venue")
+    s.add_argument("--limit", type=int, default=3, help="offers per venue and tier (default 3)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_prices)
+    s = sub.add_parser("stamp", help="the owner/expiry labels to pass when creating a machine")
+    s.add_argument("--owner", required=True)
+    s.add_argument("--ttl", required=True, help="45m, 3h, 1h30m, 2d")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_stamp)
+    s = sub.add_parser("label", help="write owner/expiry onto an existing machine")
+    s.add_argument("venue")
+    s.add_argument("id")
+    s.add_argument("--owner", required=True)
+    s.add_argument("--ttl", required=True)
+    s.add_argument("--kind", choices=("instance", "disk"), default="instance",
+                   help="Nebius only; an Azure id (group or resource) names its own kind")
+    s.set_defaults(fn=cmd_label)
+    s = sub.add_parser("sweep", help="resources past their own expiry label; --apply destroys them")
+    s.add_argument("--venue")
+    s.add_argument("--apply", action="store_true")
+    s.add_argument("--grace", default="0", help="leave a resource alone until this long past its expiry "
+                   "(30m, 1h; default 0), so an overrunning job can finish or be renewed with `label`")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_sweep)
+    s = sub.add_parser("run", help="run a bounded job on an external venue (currently colab) with verified artifacts and cleanup")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--key")
+    s.add_argument("--accelerator", help="explicit Colab accelerator: H100, G4, A100, L4, T4, V5E1, V6E1, CPU")
+    s.add_argument("--high-mem", action="store_true")
+    s.add_argument("--gpu", help="cuda or tpu")
+    s.add_argument("--gpu-mem", dest="gpu_mem")
+    s.add_argument("--mem")
+    s.add_argument("--cores", type=int)
+    s.add_argument("--platform")
+    s.add_argument("--needs", action="append", default=[])
+    s.add_argument("--input", action="append", default=[])
+    s.add_argument("--output", action="append", default=[])
+    s.add_argument("--dataset", action="append", default=[],
+                   help="staged immutable dataset NAME or NAME@SHA_PREFIX streamed via curl into $HOV_DATASETS_DIR/<NAME>")
+    s.add_argument("--checkpoint-id", dest="checkpoint_id",
+                   help="checkpoint family id; restores latest generation into $HOV_CHECKPOINT_IN and commits $HOV_CHECKPOINT_OUT")
+    s.add_argument("--checkpoint-gen", dest="checkpoint_gen",
+                   help="pin a specific prior generation to restore (requires --checkpoint-id)")
+    s.add_argument("--timeout", type=int, default=600)
+    s.add_argument("--transfer")
+    s.add_argument("--owner")
+    s.add_argument("--ttl")
+    s.add_argument("--detach", action="store_true")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("command", nargs=argparse.REMAINDER)
+    s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("jobs", help="list bounded jobs recorded for an external venue")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_jobs)
+    s = sub.add_parser("job-status", help="status and receipt for one bounded job")
+    s.add_argument("key")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_job_status)
+    s = sub.add_parser("job-logs", help="stdout/stderr for one bounded job")
+    s.add_argument("key")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_job_logs)
+    s = sub.add_parser("job-result", help="collect SHA-256-verified outputs for one succeeded job")
+    s.add_argument("key")
+    s.add_argument("--into")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_job_result)
+    s = sub.add_parser("job-cancel", help="cancel one bounded job and verify runtime release")
+    s.add_argument("key")
+    s.add_argument("--venue", default="colab")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_job_cancel)
+    s = sub.add_parser("dataset-put", help="package and upload an immutable content-addressed dataset to staging storage")
+    s.add_argument("name")
+    s.add_argument("path")
+    s.add_argument("--gzip", action="store_true", help="compress archive with gzip (default uncompressed tar for fast streaming)")
+    s.add_argument("--replace", action="store_true", help="update manifest when name exists with a different digest (old blob stays intact)")
+    s.add_argument("--note", help="provenance note stored in the dataset manifest")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_dataset_put)
+    s = sub.add_parser("dataset-ls", help="list immutable staged datasets")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_dataset_ls)
+    s = sub.add_parser("dataset-show", help="show manifest for one staged dataset")
+    s.add_argument("name")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_dataset_show)
+    s = sub.add_parser("checkpoint-ls", help="list generation-manifest checkpoint families")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_checkpoint_ls)
+    s = sub.add_parser("checkpoint-show", help="show all committed generations for one checkpoint family")
+    s.add_argument("checkpoint_id")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_checkpoint_show)
+    s = sub.add_parser("checkpoint-pull", help="download and SHA-256-verify a committed checkpoint generation into a new directory")
+    s.add_argument("checkpoint_id")
+    s.add_argument("--into", required=True)
+    s.add_argument("--gen", help="specific generation id (default: latest committed generation)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_checkpoint_pull)
+    return p
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["_nebius-dump"]:
+        return nebius_dump(argv[1])
+    if argv[:1] == ["_azure-dump"]:
+        return azure_dump()
+    if argv[:1] == ["_colab-rpc"]:
+        return _colab_rpc()
+    args = build_parser().parse_args(argv)
+    try:
+        return args.fn(args)
+    except UsageError as exc:
+        print(f"compute-pool: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

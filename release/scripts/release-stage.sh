@@ -23,7 +23,7 @@ manifest_name="$(plugin_manifest_name "$dir")" || fail "$tag cannot read manifes
 notes="$dir/docs/release-notes/v$version.md"
 [ -f "$notes" ] || fail "$tag requires release notes $notes"
 "$SCRIPT_DIR/check-release-notes.sh" "$notes" || fail "$tag release notes failed: $notes"
-# A plugin that ships files beyond its source (pro-gate's runtime tarball) builds them with
+# A plugin that ships files beyond its source (none today; pro-gate had a runtime tarball) builds them with
 # release/stage-assets.sh <outdir>. The reconciler publishes a draft whether or not it has
 # assets, so a hook that fails, builds nothing, or loses an upload must stop the stage here.
 hook="$dir/release/stage-assets.sh"; assets=(); expected=''

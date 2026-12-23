@@ -72,9 +72,15 @@ class RealReadme(unittest.TestCase):
         self.assertEqual(problems(served=json.loads(MANIFEST.read_text(encoding="utf-8"))), [])
 
     def test_a_hook_registered_through_run_with_flags_is_counted(self):
-        # git-guard is registered only as run-with-flags.js's argument; dcg runs nothing under hooks/.
+        # auto-format is registered only through run-with-flags.js; git-guard and the other
+        # 5 Bash-only guards are registered through bin/hov-hooks.js bash-all; dcg runs nothing under hooks/.
         self.assertIn("git-guard", FACTS["pre_tool_names"])
+        self.assertIn("hov-guard", FACTS["pre_tool_names"])
+        self.assertIn("runner-guard", FACTS["pre_tool_names"])
+        self.assertIn("pgrep-self-match-guard", FACTS["pre_tool_names"])
         self.assertNotIn("dcg", FACTS["pre_tool_names"])
+        self.assertEqual(FACTS["pre_tool"], 10)
+        self.assertEqual(FACTS["hook_scripts"], 17)
 
 
 class PlantedFailures(unittest.TestCase):
@@ -177,8 +183,8 @@ class PlantedFailures(unittest.TestCase):
         self.assertNamed(problems({"README.md": readme}), "paths", "'.wslconfig'", "under 'windows/'")
 
     def test_a_hook_that_does_not_run_before_a_tool_call_fails(self):
-        readme = self.changed("`loop-guard`", "`verify-on-stop`")
-        self.assertNamed(problems({"README.md": readme}), "hooks", "verify-on-stop")
+        readme = self.changed("`loop-guard`", "`skill-mention-resolver`")
+        self.assertNamed(problems({"README.md": readme}), "hooks", "skill-mention-resolver")
 
     def test_a_number_no_count_recomputes_fails(self):
         for added, named in (("in five places", "'five'"), ("in 12-15 places", "'12'"), ("3x faster", "'3'"),

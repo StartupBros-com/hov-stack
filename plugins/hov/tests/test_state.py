@@ -6,11 +6,14 @@ Run: python3 -m unittest discover -s plugins/hov/tests -v
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import gc
 import importlib.util
 import io
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -24,6 +27,7 @@ from unittest import mock
 from test_hov import HOV, SID_A, HovFixture
 
 FTS5_MISSING = "hov needs an SQLite with FTS5"
+OLD_PYTHON = shutil.which("python3.8")
 
 
 def mode(p: Path) -> int:
@@ -124,6 +128,7 @@ class StateModes(HovFixture):
         os.chmod(self.box / "mail.db", 0o644)
         mod = load_hov("hov_under_test_chmod_refused")
         refused = PermissionError(1, "Operation not permitted")
+        gc.collect()  # as in `RequirementErrors.run_main`
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, self.default_env, clear=True), \
                 mock.patch.object(mod.os, "chmod", side_effect=refused), \
@@ -146,6 +151,9 @@ class RequirementErrors(HovFixture):
         self.addCleanup(patcher.stop)
 
     def run_main(self, argv: list[str], stdin: str = "") -> tuple[int, str, str]:
+        # Python 3.13 and later warn on stderr when a database connection an earlier test left open is collected.
+        # Collect those now, so the stderr captured below is only what this call wrote.
+        gc.collect()
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(sys, "stdin", io.StringIO(stdin)), contextlib.redirect_stdout(out), \
                 contextlib.redirect_stderr(err):
@@ -184,6 +192,59 @@ class RequirementErrors(HovFixture):
             rc, _, err = self.run_main(["inbox", "--as", "alpha"])
             self.assertEqual((rc, err), (1, "hov: database error: database is locked\n"))
 
+    def test_only_a_query_fts5_cannot_read_is_searched_another_way(self):
+        """0.1.22 searches a query FTS5 cannot read another way: with only its unreadable words in quotes, then with
+        every word in quotes. Any other database error on any of those searches (a locked mailbox) is raised as it
+        is: searching again would hide it behind an empty result. When no reading can be searched, what FTS5 said
+        about the query as typed is what is raised. And FTS5 answering "syntax error" is FTS5 being there, not the
+        missing module 0.1.21 took it for."""
+        class Con:
+            def __init__(self, *booms):
+                self.booms, self.queries = list(booms), []
+
+            def execute(self, _sql, params):
+                self.queries.append(params[0])
+                boom = self.booms.pop(0) if self.booms else None
+                if boom is not None:
+                    raise boom
+                return mock.Mock(fetchall=lambda: ["row"])
+
+        def unread(said="fts5: syntax error near \"x\""):
+            return sqlite3.OperationalError(said)
+
+        requoted, words = self.mod.REQUOTED_NOTE, self.mod.WORDS_NOTE
+        locked = Con(sqlite3.OperationalError("database is locked"))
+        with self.assertRaises(sqlite3.OperationalError):
+            self.mod.search_rows(locked, "fix-venue", 5)
+        self.assertEqual(locked.queries, ["fix-venue"])
+        for said in ("no such column: venue", 'fts5: syntax error near ""', "unterminated string", "unknown special query: x"):
+            con = Con(unread(said))
+            self.assertEqual(self.mod.search_rows(con, "fix-venue T-1* OR x", 5), (["row"], requoted + '"fix-venue" "T-1"* OR x'), said)
+            self.assertEqual(con.queries, ["fix-venue T-1* OR x", '"fix-venue" "T-1"* OR x'], said)
+        con = Con(unread(), unread())  # the first reading is unreadable too (OR with nothing after it): every word, then
+        self.assertEqual(self.mod.search_rows(con, "fix-venue OR", 5), (["row"], words + '"fix-venue" "OR"'))
+        self.assertEqual(con.queries, ["fix-venue OR", '"fix-venue" OR', '"fix-venue" "OR"'])
+        con = Con(unread())  # a quote left open: no telling what the phrase was, so straight to every word
+        self.assertEqual(self.mod.search_rows(con, 'fix-venue "a', 5), (["row"], words + '"fix-venue" """a"'))
+        self.assertEqual(con.queries, ['fix-venue "a', '"fix-venue" """a"'])
+        con = Con(unread(), sqlite3.OperationalError("database is locked"))
+        with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+            self.mod.search_rows(con, "fix-venue", 5)
+        self.assertEqual(con.queries, ["fix-venue", '"fix-venue"'])
+        con = Con(unread("no such column: venue"), unread(), unread())  # no reading can be searched: the first answer stands
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such column: venue"):
+            self.mod.search_rows(con, "fix-venue OR", 5)
+        self.assertEqual(len(con.queries), 3)
+        con = Con(unread('fts5: syntax error near ""'))  # no letter or digit: nothing to search for, so no second search
+        with self.assertRaisesRegex(sqlite3.OperationalError, "syntax error"):
+            self.mod.search_rows(con, "- * (", 5)
+        self.assertEqual(con.queries, ["- * ("])
+        # the note shows the query that ran through the display filter: a control character in it is not echoed
+        con = Con(unread())
+        self.assertEqual(self.mod.search_rows(con, "fix-venue\x1b[31m", 5)[1], requoted + '"fix-venue?[31m"')
+        self.assertIsNone(self.mod.sqlite_problem(sqlite3.OperationalError('fts5: syntax error near ""')))
+        self.assertIn("needs an SQLite with FTS5", self.mod.sqlite_problem(sqlite3.OperationalError("no such module: fts5")))
+
     def test_a_python_older_than_3_9_is_named(self):
         self.assertIsNone(self.mod.python_problem())
         self.assertIsNone(self.mod.python_problem((3, 9, 6)))
@@ -194,6 +255,66 @@ class RequirementErrors(HovFixture):
             rc, out, err = self.run_main(["hook", "SessionStart"], json.dumps(self.session_start_payload(SID_A, "alpha")))
             self.assertEqual((rc, out, err), (1, "", why + "\n"))
             self.assertEqual(self.run_main(["hook", "PostToolUse"], prompt_payload("PostToolUse")), (0, "", ""))
+
+    def test_importing_the_script_evaluates_nothing_a_python_older_than_3_9_refuses(self):
+        """`python_problem` can name an old Python only if the file imports on it. An annotation is never evaluated
+        (`from __future__ import annotations`), but a module-level statement, a class body, a decorator and a default
+        value are: `TypeVar(..., dict[str, str])` there raised TypeError on 3.8 before main() ran (0.1.19), so every
+        command and every hook showed a traceback in place of the one line."""
+        def evaluated_at_import(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                for part in [*getattr(node, "decorator_list", []), *node.args.defaults, *filter(None, node.args.kw_defaults)]:
+                    yield from evaluated_at_import(part)
+            elif isinstance(node, ast.AnnAssign):
+                if node.value is not None:
+                    yield from evaluated_at_import(node.value)
+            else:
+                yield node
+                for child in ast.iter_child_nodes(node):
+                    yield from evaluated_at_import(child)
+
+        builtin_generics = {"dict", "list", "tuple", "set", "frozenset", "type"}
+        lines = [n.lineno for n in evaluated_at_import(ast.parse(HOV.read_text()))
+                 if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id in builtin_generics]
+        self.assertEqual(lines, [], "these lines subscript a builtin type when the script is imported")
+
+    @unittest.skipUnless(OLD_PYTHON, "no python3.8 on PATH")
+    def test_a_real_python_3_8_gets_the_one_line_and_quiet_hooks(self):
+        """The same paths as the simulated case above, on a real 3.8 where the host has one."""
+        def run(*args: str, stdin: str = "") -> tuple[int, str, str]:
+            res = subprocess.run([OLD_PYTHON, "-I", str(HOV), *args], input=stdin, capture_output=True, text=True,
+                                 env=self.env, timeout=30, check=False)
+            return res.returncode, res.stdout, res.stderr
+
+        for args, stdin in ((("whoami",), ""),
+                            (("hook", "SessionStart"), json.dumps(self.session_start_payload(SID_A, "alpha")))):
+            with self.subTest(args=args):
+                rc, out, err = run(*args, stdin=stdin)
+                self.assertEqual((rc, out), (1, ""), err)
+                self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertTrue(err.startswith("hov needs Python 3.9 or newer"), err)
+                self.assertIn("is 3.8", err)
+        self.assertEqual(run("hook", "PostToolUse", stdin=prompt_payload("PostToolUse")), (0, "", ""))
+        self.assertEqual(run("wake"), (0, "", ""))
+
+    def test_a_server_bug_in_an_mcp_call_logs_what_was_raised_and_tells_the_client_nothing(self):
+        """The log line names the exception, its message (0.1.19 dropped the message) and where it was raised; the
+        client gets `internal error` and no detail."""
+        class Stdio:
+            def __init__(self, data: bytes = b""):
+                self.buffer = io.BytesIO(data)
+
+        request = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}) + "\n"
+        stdout = Stdio()
+        with mock.patch.object(self.mod.McpServer, "handle", side_effect=KeyError("boom-detail")), \
+                mock.patch.object(sys, "stdin", Stdio(request.encode())), mock.patch.object(sys, "stdout", stdout):
+            rc = self.mod.main(["mcp", "--as", "omp"])
+        self.assertEqual(rc, 0)
+        reply = json.loads(stdout.buffer.getvalue())
+        self.assertEqual(reply["error"], {"code": -32603, "message": "internal error"})
+        logged = [line for line in (self.state / "hov.log").read_text().splitlines() if "mcp error" in line]
+        self.assertEqual(len(logged), 1, logged)
+        self.assertIn("mcp error method=ping err=KeyError: 'boom-detail' at=", logged[0])
 
     def test_the_stop_hooks_watcher_exits_0_with_nothing_on_stderr_whatever_cannot_run(self):
         """`hov wake` is the `Stop` hook's watcher (0.1.7). An old Python, an SQLite without FTS5 and an ordinary
@@ -227,9 +348,11 @@ class HookCommandsWithoutPython(unittest.TestCase):
         self.tmp = Path(tmp.name)
         hooks = json.loads((self.ROOT / "hooks" / "hooks.json").read_text())["hooks"]
         self.commands = {ev: hooks[ev][0]["hooks"][0]["command"] for ev in self.EVENTS}
+        self.commands["checks"] = hooks["PostToolUseFailure"][0]["hooks"][0]["command"]
 
     def run_hook(self, event: str, path: Path, stdin: str = "") -> subprocess.CompletedProcess:
-        env = {"PATH": str(path), "CLAUDE_PLUGIN_ROOT": str(self.ROOT)}
+        env = {"PATH": str(path), "CLAUDE_PLUGIN_ROOT": str(self.ROOT), "HOV_BIN_LINK": "",  # SessionStart runs follow_install
+               "HOV_OBSERVE_OTLP_ENDPOINT": "http://127.0.0.1:9/v1/traces"}
         return subprocess.run(["/bin/sh", "-c", self.commands[event]], input=stdin, capture_output=True, text=True,
                               env=env, timeout=10)
 
@@ -243,7 +366,7 @@ class HookCommandsWithoutPython(unittest.TestCase):
         self.assertTrue(lines[0].startswith("hov needs Python 3.9 or newer"), res.stderr)
         self.assertIn("python3", lines[0])
         self.assertIn("PATH", lines[0])
-        for event in ("UserPromptSubmit", "PostToolUse"):
+        for event in ("UserPromptSubmit", "PostToolUse", "checks"):
             with self.subTest(event=event):
                 res = self.run_hook(event, empty)
                 self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))

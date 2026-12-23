@@ -49,10 +49,8 @@ case "$*" in
   "repo set-default --view") printf '%s' "${STUB_GH_DEFAULT:-}" ;;
   "repo view https://github.com/$R.git --json nameWithOwner") printf '{"nameWithOwner":"%s"}\n' "$R" >"$FIX/repo.json"; serve "$FIX/repo.json" ;;
   "pr list --repo $R --head pr-land --state all --json number,state") serve "$FIX/list.json" ;;
-  "pr view $P --repo $R --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit")
+  "pr view $P --repo $R --json state,isDraft,baseRefName,headRefName,headRefOid,mergeStateStatus,mergeCommit,isCrossRepository")
     jq --arg h "$(head_now)" '.headRefOid = $h' "$FIX/pr.json" >"$FIX/pr.now.json"; serve "$FIX/pr.now.json" ;;
-  "api --paginate repos/$R/pulls/$P/files?per_page=100") serve "$FIX/files.json" ;;
-  "api --paginate repos/$R/pulls/$P/commits?per_page=100") serve "$FIX/commits.json" ;;
   "api repos/$R/commits/$(head_now)") serve "$FIX/cutoff.json" ;;
   "api --paginate repos/$R/issues/$P/comments?per_page=100") serve "$FIX/issue.json" ;;
   "api --paginate repos/$R/pulls/$P/reviews?per_page=100") serve "$FIX/review.json" ;;
@@ -77,15 +75,10 @@ case "$*" in
     n=$(count checks); f="$FIX/checks.json"; [ -f "$FIX/checks.$n.json" ] && f="$FIX/checks.$n.json"
     h=$(head_now); [ "${STUB_HEAD_MOVED:-0}" = 0 ] || h=$H2
     jq --arg h "$h" '.headRefOid = $h' "$f" >"$FIX/checks.now.json"; serve "$FIX/checks.now.json" ;;
-  "pr view $P --repo $R --json headRefOid,baseRefOid")
-    n=$(count identity)
-    b=$(cat "$FIX/base")
-    if [ "${STUB_BASE_MOVED:-0}" = 1 ] && [ "$n" -gt 1 ]; then b=$H2; fi
-    jq -n --arg h "$(head_now)" --arg b "$b" '{headRefOid:$h,baseRefOid:$b}' >"$FIX/identity.json"
-    serve "$FIX/identity.json" ;;
   "pr view $P --repo $R --json body,closingIssuesReferences")
     [ "${STUB_CLOSES_FAIL:-0}" = 0 ] || { echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1; }
     n=$(count closes); f="$FIX/closes.json"; [ -f "$FIX/closes.$n.json" ] && f="$FIX/closes.$n.json"; serve "$f" ;;
+  "api repos/$R/actions/runs?branch=main&event=push&status=completed&per_page=100") serve "$FIX/base-runs.json" ;;
   "api repos/$R/actions/runs?head_sha="*"&per_page=100")
     n=$(count runs); f="$FIX/runs.json"; [ -f "$FIX/runs.$n.json" ] && f="$FIX/runs.$n.json"; serve "$f" ;;
   "pr merge $P --repo $R --squash --match-head-commit "*)
@@ -102,7 +95,8 @@ case "$*" in
     elif [ -f "$FIX/behind.seen" ]; then rm -f "$FIX/behind.seen"; printf '{"state":"OPEN","mergeStateStatus":"BEHIND"}\n' >"$FIX/mstate.json"
     else printf '{"state":"OPEN","mergeStateStatus":"%s"}\n' "${STUB_MERGE_STATE:-BLOCKED}" >"$FIX/mstate.json"; fi
     serve "$FIX/mstate.json" ;;
-  "pr update-branch $P --repo $R") echo "$H2" >"$FIX/head"; echo 'branch updated' ;;
+  # STUB_UPDATE_STUCK: the update is accepted and the head never moves.
+  "pr update-branch $P --repo $R") [ -n "${STUB_UPDATE_STUCK:-}" ] || echo "$H2" >"$FIX/head"; echo 'branch updated' ;;
   "pr view $P --repo $R --json headRefOid")
     printf '{"headRefOid":"%s"}\n' "$(head_now)" >"$FIX/headonly.json"; serve "$FIX/headonly.json" ;;
   "api graphql -f owner=${R%/*} -f name=${R#*/} -F number=$P -f query="*)
@@ -132,11 +126,17 @@ cat >"$TMP/bin/git" <<'STUB'
 printf '%s\n' "$*" >>"$GIT_LOG"
 case "$*" in
   "rev-parse --abbrev-ref HEAD") echo "${STUB_GIT_BRANCH:-main}" ;;
-  "remote get-url origin") echo "https://github.com/$R.git" ;;
-  "rev-parse HEAD") echo "${STUB_GIT_TIP:-$H}" ;;
+  "symbolic-ref --quiet HEAD") printf 'refs/heads/%s\n' "${STUB_GIT_BRANCH:-pr-land}" ;;
+  "remote get-url origin") echo "${STUB_GIT_ORIGIN:-https://github.com/$R.git}" ;;
+  # The local tip moves only when a fast-forward runs (STUB_GIT_FF_STUCK: it exits 0 and stays).
+  "rev-parse HEAD") if [ -f "$FIX/git-tip" ]; then cat "$FIX/git-tip"; else echo "${STUB_GIT_TIP:-$H}"; fi ;;
   "rev-parse --show-toplevel") echo "$FIX/checkout" ;;
-  "fetch -q origin refs/pull/7/head") exit 0 ;;
-  "merge -q --ff-only --no-autostash FETCH_HEAD") exit "${STUB_GIT_FF_RC:-0}" ;;
+  "fetch -q origin refs/pull/7/head") exit "${STUB_GIT_FETCH_RC:-0}" ;;
+  # STUB_GIT_OBJ_RC: the fetch succeeded but did not bring the head (a trailing refs/pull/N/head).
+  "cat-file -e "[0-9a-f]*"^{commit}") exit "${STUB_GIT_OBJ_RC:-0}" ;;
+  "merge -q --ff-only --no-autostash --no-overwrite-ignore "[0-9a-f]*)
+    [ "${STUB_GIT_FF_RC:-0}" = 0 ] || exit "$STUB_GIT_FF_RC"
+    all="$*"; [ "${STUB_GIT_FF_STUCK:-0}" = 1 ] || echo "${all##* }" >"$FIX/git-tip" ;;
   *) echo "unexpected git call: $*" >&2; exit 92 ;;
 esac
 STUB
@@ -148,11 +148,12 @@ exit "${STUB_WTDONE_RC:-0}"
 STUB
 # sleep sleeps as usual; with STUB_THAW_AFTER=N it first removes every merge freeze once the
 # checks have been read N times, so a case can end a freeze while pr-land waits on it.
-printf '#!/usr/bin/env bash\nif [ -n "${STUB_THAW_AFTER:-}" ] && [ "$(cat "$FIX/checks.count" 2>/dev/null || echo 0)" -ge "$STUB_THAW_AFTER" ]; then rm -f "$MERGE_FREEZE_DIR"/*.json; fi\nexec %q "$@"\n' \
+# STUB_NO_SLEEP=1 returns at once, for a case that runs a whole retry loop out.
+printf '#!/usr/bin/env bash\n[ "${STUB_NO_SLEEP:-}" != 1 ] || exit 0\nif [ -n "${STUB_THAW_AFTER:-}" ] && [ "$(cat "$FIX/checks.count" 2>/dev/null || echo 0)" -ge "$STUB_THAW_AFTER" ]; then rm -f "$MERGE_FREEZE_DIR"/*.json; fi\nexec %q "$@"\n' \
   "$(command -v sleep)" >"$TMP/bin/sleep"
 chmod +x "$TMP/bin/gh" "$TMP/bin/git" "$TMP/bin/wt-done" "$TMP/bin/sleep"
 # Closed PATH: only the tools the script and the stubs use.
-for name in bash jq mktemp rm cat touch grep tr cut dirname date python3 sha256sum wc mkdir awk; do
+for name in bash jq mktemp rm cat head touch grep tr cut dirname date wc awk; do
   ln -s "$(command -v "$name")" "$TMP/bin/$name"
 done
 cp "$SCRIPT_SRC" "$TMP/pr-land.sh"
@@ -176,27 +177,22 @@ green() {
 }
 
 reset_case() {
-  export H=1111111111111111111111111111111111111111 R=StartupBros-com/hov-stack P=7
-  unset STUB_BASE_MOVED PRO_GATE_HOME STUB_PRO_PREPARE_FAIL STUB_PRO_QUERY_FAIL
-  SCRIPT="$TMP/pr-land.sh"
-  cp "$ROOT/scripts/pr-land-review-substitutions.json" "$TMP/pr-land-review-substitutions.json"
   rm -rf "$FIX"; mkdir -p "$FIX"; : >"$GH_LOG"; : >"$GIT_LOG"; : >"$WT_LOG"
   unset STUB_RULES STUB_CLASSIC STUB_HEAD_MOVED STUB_MERGE_RC STUB_MERGE_LANDED STUB_MERGE_STATE STUB_QUEUE_READS STUB_QUEUE_THEN
-  unset STUB_GIT_BRANCH STUB_GIT_TIP STUB_GIT_FF_RC STUB_WTDONE_RC STUB_CLOSES_FAIL CLAUDE_LOOP_GUARD STUB_THAW_AFTER
-  export PR_LAND_POLL_SECONDS=0 PR_LAND_WT_DONE="$TMP/bin/wt-done" PRO_GATE_ROUNDS_DIR="$FIX/rounds"
+  unset STUB_GIT_BRANCH STUB_GIT_TIP STUB_GIT_FF_RC STUB_GIT_FF_STUCK STUB_GIT_FETCH_RC STUB_GIT_OBJ_RC STUB_GIT_ORIGIN STUB_UPDATE_STUCK STUB_NO_SLEEP STUB_WTDONE_RC STUB_CLOSES_FAIL CLAUDE_LOOP_GUARD STUB_THAW_AFTER
+  export PR_LAND_POLL_SECONDS=0 PR_LAND_WT_DONE="$TMP/bin/wt-done"
   # Merge freezes live under the case's own folder, never the operator's, and this run is one session.
   export MERGE_FREEZE_DIR="$FIX/freeze" CLAUDE_CODE_SESSION_ID=pr-land-test-self
-  mkdir -p "$FIX/rounds"
   echo "$H" >"$FIX/head"
   jq -n '{state: "OPEN", isDraft: false, baseRefName: "main", headRefName: "pr-land", headRefOid: "x",
-    mergeStateStatus: "CLEAN", mergeCommit: null}' >"$FIX/pr.json"
-  echo '[{"filename":"scripts/pr-land.sh"},{"filename":"tests/pr-land.test.sh"}]' >"$FIX/files.json"
+    mergeStateStatus: "CLEAN", mergeCommit: null, isCrossRepository: false}' >"$FIX/pr.json"
   jq -n '[{type: "deletion"}, {type: "required_status_checks", parameters: {strict_required_status_checks_policy: false,
     required_status_checks: [{context: "Trusted syntax and policy"}, {context: "Pinned sources"}]}}]' >"$FIX/rules.json"
   printf '%s\n' '{"commit":{"committer":{"date":"2026-11-19T10:00:00Z"}}}' >"$FIX/cutoff.json"
   for page in issue review inline; do echo '[]' >"$FIX/$page.json"; done
   green >"$FIX/checks.json"
   runs_done >"$FIX/runs.json"
+  echo '{"workflow_runs":[]}' >"$FIX/base-runs.json"
   closes 'Adds a guard.' >"$FIX/closes.json"
 }
 closes() {   # body [owner/name#N ...]: the PR body, and each issue GitHub lists as closing
@@ -235,120 +231,6 @@ refused() {  # name rc reason [args...]: that exit, the reason on stdout, no mer
   check "$name: one stdout line" one_line
   check "$name: no merge call" test "$(merges)" = 0
 }
-
-# Expired round summaries must not discard an authenticated, applicable review.
-# A fixture runtime emits decisions through the real shared reducer/validator.
-durable_case() {
-  reset_case
-  export PRO_GATE_HOME="$FIX/runtime" PG_TEST_DECISION="$FIX/decision.json"
-  SCRIPT="$FIX/scripts/pr-land.sh"
-  local plugin="$FIX/plugins/pro-gate"
-  mkdir -p "$PRO_GATE_HOME" "$FIX/scripts/lib" "$plugin/.claude-plugin" "$plugin/skills/pro-gate/scripts"
-  cp "$SCRIPT_SRC" "$SCRIPT"
-  cp "$ROOT/scripts/merge-freeze.sh" "$ROOT/scripts/pr-land-review-substitutions.json" "$FIX/scripts/"
-  cp "$ROOT/scripts/lib/gh-repo-helpers.sh" "$FIX/scripts/lib/"
-  cp "$ROOT/plugins/pro-gate/.claude-plugin/plugin.json" "$plugin/.claude-plugin/"
-  cp "$ROOT/plugins/pro-gate/skills/pro-gate/review-decision-v1.json" "$plugin/skills/pro-gate/"
-  cp "$ROOT/plugins/pro-gate/skills/pro-gate/scripts/resolve-identity.sh" "$plugin/skills/pro-gate/scripts/"
-  cp "$ROOT/plugins/pro-gate/lib/pro-gate-lib.sh" "$PRO_GATE_HOME/lib.sh"
-  cp "$ROOT/plugins/pro-gate/skills/pro-gate/review-decision-v1.json" "$PRO_GATE_HOME/review-decision-v1.json"
-  jq -r .version "$ROOT/plugins/pro-gate/.claude-plugin/plugin.json" >"$PRO_GATE_HOME/VERSION"
-  cat >"$PRO_GATE_HOME/oracle-review.sh" <<'STUB'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$FIX/pro.calls"
-case "$1" in
-  --prepare-review-evidence)
-    [ "${STUB_PRO_PREPARE_FAIL:-0}" = 0 ] || exit 1
-    mkdir "$2" || exit 1
-    printf 'fixture patch\n' >"$2/endpoint.patch"
-    jq -n --arg h "$H" --arg b "$M" '{metadata:{target:{head_oid:$h,base_oid:$b}}}' >"$2/pr-evidence.json"
-    ;;
-  --review-decision)
-    [ "${STUB_PRO_QUERY_FAIL:-0}" = 0 ] || exit 1
-    [ -f "$PRO_GATE_REVIEW_ENDPOINT_PATCH" ] && [ -f "$PRO_GATE_REVIEW_PR_EVIDENCE" ] || exit 1
-    cat "$PG_TEST_DECISION"
-    ;;
-  *) exit 99 ;;
-esac
-STUB
-  chmod +x "$PRO_GATE_HOME/oracle-review.sh"
-  jq --slurpfile identity "$PRO_GATE_HOME/review-decision-v1.json" --arg h "$H" --arg r "$R" --argjson p "$P" '
-    .base_facts * (.cases[] | select(.expected.reason == "current-ship-is-merge-eligible") | .patch)
-    | .contract = $identity[0]
-    | .target = {host:"github.com",owner:($r|split("/")[0]),repo:($r|split("/")[1]),pr:$p,head_oid:$h}
-    | .open_blocking = 0
-  ' "$ROOT/plugins/pro-gate/tests/fixtures/review-decision/v1/corpus.json" >"$FIX/facts.json"
-  ( . "$PRO_GATE_HOME/lib.sh"; pg_review_decision_reduce "$(cat "$FIX/facts.json")" ) >"$PG_TEST_DECISION"
-  echo "$M" >"$FIX/base"
-}
-
-durable_case
-run 7 --repo "$R" --pro
-landed 'expired summary with applicable retained SHIP'
-check 'retained review never recreates summary' test ! -e "$FIX/rounds/StartupBros-com-hov-stack-7.last"
-check 'retained review queried twice, including after CI' test "$(grep -c -F -- --review-decision "$FIX/pro.calls")" = 2
-check 'retained review never requests an effect' bash -c '! grep -q -F -- --review-decision-effect "$1"' _ "$FIX/pro.calls"
-check 'retained review uses full PR URL' grep -q -F -- "--pr https://github.com/$R/pull/$P" "$FIX/pro.calls"
-
-durable_case
-mkdir -p "$FIX/installed"
-ln -s "$FIX/scripts" "$FIX/installed/scripts"
-SCRIPT="$FIX/installed/scripts/pr-land.sh"
-run 7 --repo "$R" --pro
-landed 'retained review through installed scripts symlink'
-
-mutate_decision() { jq "$1" "$PG_TEST_DECISION" >"$FIX/mutated" && mv "$FIX/mutated" "$PG_TEST_DECISION"; }
-regenerate_decision() { ( . "$PRO_GATE_HOME/lib.sh"; pg_review_decision_reduce "$(cat "$FIX/facts.json")" ) >"$PG_TEST_DECISION"; }
-mutate_facts() { jq "$1" "$FIX/facts.json" >"$FIX/mutated" && mv "$FIX/mutated" "$FIX/facts.json"; regenerate_decision; }
-
-durable_case; export STUB_PRO_PREPARE_FAIL=1
-refused 'retained review: proof failure' 1 'could not be prepared' 7 --repo "$R" --pro
-durable_case; export STUB_PRO_QUERY_FAIL=1
-refused 'retained review: query failure' 1 'could not be read' 7 --repo "$R" --pro
-durable_case; export STUB_GIT_TIP="$H2"
-refused 'retained review: wrong local head' 1 'must run from PR' 7 --repo "$R" --pro
-durable_case; echo invalid >"$PG_TEST_DECISION"
-refused 'retained review: malformed output' 1 'invalid or incompatible' 7 --repo "$R" --pro
-durable_case; cp "$PG_TEST_DECISION" "$FIX/another"; cat "$FIX/another" >>"$PG_TEST_DECISION"
-refused 'retained review: multiple JSON documents' 1 'invalid or incompatible' 7 --repo "$R" --pro
-durable_case; mutate_decision '.contract.contract_digest = "bad"'
-refused 'retained review: incompatible contract' 1 'invalid or incompatible' 7 --repo "$R" --pro
-durable_case; echo 0.0.0 >"$PRO_GATE_HOME/VERSION"
-refused 'retained review: runtime version mismatch' 1 'runtime version differs' 7 --repo "$R" --pro
-durable_case; echo '{}' >"$PRO_GATE_HOME/review-decision-v1.json"
-refused 'retained review: runtime identity mismatch' 1 'runtime identity differs' 7 --repo "$R" --pro
-durable_case; mutate_facts '.target.pr = 8'
-refused 'retained review: valid decision for another PR' 1 'does not authorize' 7 --repo "$R" --pro
-durable_case; mutate_facts '.target.repo = "other"'
-refused 'retained review: valid decision for another repository' 1 'does not authorize' 7 --repo "$R" --pro
-durable_case; mutate_facts '.target.head_oid = "6666666666666666666666666666666666666666"'
-refused 'retained review: valid decision for another head' 1 'does not authorize' 7 --repo "$R" --pro
-durable_case; mutate_facts '.prior_review.applicable = false | .governor.granted = false'
-refused 'retained review: typed stop' 1 'does not authorize' 7 --repo "$R" --pro
-durable_case; mutate_facts '.prior_review.verdict = "FIX-FIRST" | .open_blocking = 1'
-refused 'retained review: open blocker' 1 'does not authorize' 7 --repo "$R" --pro-fixed --pro
-durable_case; mutate_facts '.prior_review.verdict = "FIX-FIRST" | .open_blocking = 1'
-mutate_decision '.action = "allow-existing-merge-workflow" | .effect_request.action = .action | .effect_request.effect = .action | .effect_request.execution_class = "report-only"'
-refused 'retained review: fabricated outer allow fails reducer replay' 1 'invalid or incompatible' 7 --repo "$R" --pro
-durable_case; export STUB_BASE_MOVED=1
-refused 'retained review: base changes before merge' 1 'target changed' 7 --repo "$R" --pro
-durable_case; export STUB_HEAD_MOVED=1
-refused 'retained review: head changes during CI' 2 'head moved' 7 --repo "$R" --pro
-durable_case; check_run 'Trusted syntax and policy' COMPLETED FAILURE | rollup >"$FIX/checks.json"
-refused 'retained review: red CI remains red' 1 'red:' 7 --repo "$R" --pro
-durable_case; closes 'still not closed: #12' "$R#12" >"$FIX/closes.json"
-refused 'retained review: prose-close guard remains' 1 'would close' 7 --repo "$R" --pro
-durable_case; export CLAUDE_LOOP_GUARD=1
-refused 'retained review: loop remains fenced' 1 'CLAUDE_LOOP_GUARD=1' 7 --repo "$R" --pro
-durable_case; export STUB_QUEUE_READS=2
-jq '. + [{type:"merge_queue"}]' "$FIX/rules.json" >"$FIX/new"; mv "$FIX/new" "$FIX/rules.json"
-run 7 --repo "$R" --pro
-landed 'retained review preserves ordinary merge queue support'
-durable_case; mutate_facts '.prior_review.verdict = "FIX-FIRST" | .deferred_count = 1 | .deferred_findings = [{severity:"P2",text:"Optional follow-up"}]'
-run 7 --repo "$R" --pro
-landed 'retained FIX-FIRST with proven zero blockers and only deferred findings'
-durable_case; mutate_facts '.open_blocking = null'
-refused 'retained review: unavailable blocker count is not zero' 1 'does not authorize' 7 --repo "$R" --pro
 
 # --- Landing cases.
 reset_case; run 7 --repo "$R"
@@ -391,6 +273,29 @@ for source in cutoff issue review inline; do
   check "missing $source: wt-done still ran once" test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
 done
 
+# Each argument is one push run on the base branch: id, workflow, conclusion, minute.
+base_runs() {
+  printf '%s\n' "$@" | jq -R -s '{workflow_runs: [split("\n")[] | select(length > 0) | split(" ")
+    | {id: (.[0] | tonumber), workflow_id: .[1], name: .[1], conclusion: .[2], created_at: "2026-12-22T04:\(.[3]):00Z"}]}' \
+    >"$FIX/base-runs.json"
+}
+reset_case; base_runs '1 CI success 10' '2 CI failure 20' '3 Deploy success 20'; run 7 --repo "$R"
+landed 'main is red'
+check 'main is red: names the workflow and its run' has "$OUT" "; main is red: CI https://github.com/$R/actions/runs/2; comments"
+reset_case; base_runs '2 CI failure 20' '3 CI cancelled 30'; run 7 --repo "$R"
+landed 'main is red under a cancelled run'
+check 'a cancelled run does not hide the failure' has "$OUT" 'main is red: CI'
+reset_case; base_runs '2 CI timed_out 20' '3 Deploy startup_failure 20'; run 7 --repo "$R"
+landed 'two workflows are red'
+check 'two red workflows: both named' has "$OUT" "main is red: CI https://github.com/$R/actions/runs/2, Deploy https://github.com/$R/actions/runs/3; comments"
+reset_case; base_runs '4 CI success 30' '2 CI failure 20'; run 7 --repo "$R"
+landed 'main is green again'
+check 'main is green again: not mentioned' test "$OUT" = "${OUT//main/}"
+reset_case; rm "$FIX/base-runs.json"; export STUB_GIT_BRANCH=pr-land; run 7 --repo "$R"
+landed 'main unreadable'
+check 'main unreadable: says so, does not read as green' has "$OUT" "main's own runs unavailable"
+check 'main unreadable: wt-done still ran' test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
+
 reset_case; export STUB_GIT_BRANCH=pr-land; run 7 --repo "$R"
 landed 'from its worktree'
 check 'worktree: wt-done ran once with DRY_RUN=0' test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
@@ -399,13 +304,48 @@ check 'worktree: tip already the head, no fetch' bash -c '! grep -q -F fetch "$1
 
 reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2; run 7 --repo "$R"
 landed 'worktree tip behind the merged head'
-check 'tip behind: fast-forwarded to the PR head' grep -q -F 'merge -q --ff-only --no-autostash FETCH_HEAD' "$GIT_LOG"
+check 'tip behind: fast-forwarded to the PR head' grep -q -x -F "merge -q --ff-only --no-autostash --no-overwrite-ignore $H" "$GIT_LOG"
 check 'tip behind: then wt-done' test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
 
 reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2 STUB_GIT_FF_RC=1; run 7 --repo "$R"
 check 'tip cannot fast-forward: exit 4' test "$RC" -eq 4
 check 'tip cannot fast-forward: still says merged' has "$OUT" "merged $M"
 check 'tip cannot fast-forward: wt-done not run' test ! -s "$WT_LOG"
+
+# A tip past the merged head: the fast-forward says "already up to date" and exits 0.
+reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2 STUB_GIT_FF_STUCK=1; run 7 --repo "$R"
+check 'tip past the head: exit 4' test "$RC" -eq 4
+check 'tip past the head: still says merged' has "$OUT" "merged $M"
+check 'tip past the head: says why' has "$ERR" 'is past PR #7'"'"'s merged head'
+check 'tip past the head: wt-done not run' test ! -s "$WT_LOG"
+
+# The fetch failed, or did not bring the head: the tip never moves and wt-done never runs.
+ff_calls() { grep -c -F -- 'merge -q --ff-only' "$GIT_LOG" || true; }
+for miss in STUB_GIT_FETCH_RC STUB_GIT_OBJ_RC; do
+  reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2 "$miss=1"; run 7 --repo "$R"
+  check "head not fetched ($miss): exit 4" test "$RC" -eq 4
+  check "head not fetched ($miss): still says merged" has "$OUT" "merged $M"
+  check "head not fetched ($miss): never fast-forwarded" test "$(ff_calls)" = 0
+  check "head not fetched ($miss): wt-done not run" test ! -s "$WT_LOG"
+done
+
+# PLANTED NEGATIVE: a checkout on a branch named like the PR's head is not the PR's worktree when
+# the PR comes from a fork, when GitHub did not say whether it does, or when origin is another
+# repo. The merge stands, and the checkout is neither fast-forwarded nor closed out.
+not_its_worktree() {   # name
+  run 7 --repo "$R"
+  landed "$1"
+  check "$1: says closeout skipped" has "$ERR" 'closeout skipped'
+  check "$1: never fast-forwarded" test "$(ff_calls)" = 0
+  check "$1: wt-done not run" test ! -s "$WT_LOG"
+}
+for edit in '.isCrossRepository = true' 'del(.isCrossRepository)'; do
+  reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2
+  jq "$edit" "$FIX/pr.json" >"$FIX/p.json" && mv "$FIX/p.json" "$FIX/pr.json"
+  not_its_worktree "fork PR ($edit)"
+done
+reset_case; export STUB_GIT_BRANCH=pr-land STUB_GIT_TIP=$H2 STUB_GIT_ORIGIN=https://github.com/example-org/other.git
+not_its_worktree 'origin is another repo'
 
 reset_case; export STUB_GIT_BRANCH=pr-land STUB_WTDONE_RC=3; run 7 --repo "$R"
 check 'wt-done fails: exit 4' test "$RC" -eq 4
@@ -437,6 +377,12 @@ run 7 --repo "$R"
 landed 'behind on a strict base' "$H2"
 check 'behind: never merged the old head' test "$(merges_at "$H")" = 0
 check 'behind: one branch update' test "$(grep -c -F 'pr update-branch' "$GH_LOG")" = 1
+
+# The update is accepted but the head never moves: retry later, never merge the old head.
+reset_case; export STUB_UPDATE_STUCK=1 STUB_NO_SLEEP=1
+jq '.[1].parameters.strict_required_status_checks_policy = true' "$FIX/rules.json" >"$FIX/r.json" && mv "$FIX/r.json" "$FIX/rules.json"
+jq '.mergeStateStatus = "BEHIND"' "$FIX/pr.json" >"$FIX/p.json" && mv "$FIX/p.json" "$FIX/pr.json"
+refused 'behind: head did not move after the update' 2 'did not move after the branch update' 7 --repo "$R"
 
 # GitHub says BEHIND only at the merge: update, re-wait, merge the new head.
 reset_case; touch "$FIX/behind"; run 7 --repo "$R"
@@ -504,20 +450,23 @@ check 'fork checkout: never asked the upstream' bash -c '! grep -q -F "Upstream-
 check 'fork checkout: the PR lookup named origin' grep -q -F "pr list --repo $R --head pr-land --state all --json number,state --jq" "$GH_LOG"
 unset STUB_GH_GUESS
 
-# Pro round due (.github/) and finished clean.
-reset_case; echo '[{"filename":".github/workflows/ci.yml"}]' >"$FIX/files.json"
-printf '1795000000\t0\t0\n' >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
-run 7 --repo "$R"
-landed 'Pro due, last round clean'
-
-# Pro round left a P1; the fix was pushed after it; --pro-fixed lands it, never as a Pro pass.
-reset_case; echo '[{"filename":".github/workflows/ci.yml"}]' >"$FIX/files.json"
-printf '1795000000\t0\t1\n' >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
-echo '[{"parents":[{}],"commit":{"committer":{"date":"2026-11-18T00:00:00Z"}}},
-       {"parents":[{}],"commit":{"committer":{"date":"2026-11-19T12:00:00Z"}}}]' >"$FIX/commits.json"
-run 7 --repo "$R" --pro-fixed
-landed 'Pro P1 fixed and pushed, --pro-fixed'
-check '--pro-fixed: verdict says not a Pro pass' has "$OUT" 'not a Pro pass'
+# The retired pro-gate review (#1553). Its flags still arrive from sessions that hold the old rule:
+# each is named and ignored, and what lands is still the exact green head.
+reset_case; run 7 --repo "$R" --pro --pro-fixed --review-team codex,claude
+landed 'retired review flags are ignored'
+for flag in --pro --pro-fixed --review-team; do
+  check "retired flag named: $flag" has "$ERR" "$flag ignored"
+done
+check 'retired flags: the changed files are not read' bash -c '! grep -q -F "/files" "$1"' _ "$GH_LOG"
+# PLANTED NEGATIVE: an ignored flag waives nothing.
+reset_case; { check_run 'Trusted syntax and policy' COMPLETED FAILURE; check_run 'Pinned sources' COMPLETED SUCCESS; } | rollup >"$FIX/checks.json"
+refused 'retired flags do not waive a red check' 1 'red: Trusted syntax and policy' 7 --repo "$R" --pro --review-team codex,claude
+reset_case; run 7 --repo "$R" --review-team
+check 'retired --review-team without its value: exit 64' test "$RC" -eq 64
+reset_case; run 7 --repo "$R" --review-team --no-closeout
+check 'retired --review-team never swallows the next flag: exit 64' test "$RC" -eq 64
+reset_case; run --repo "$R" --review-team 7
+check 'retired --review-team never swallows the PR number: exit 64' test "$RC" -eq 64
 
 # Closing references (#821): read right before the merge, printed, and passed only when a
 # body line starting with a closing keyword names each one.
@@ -604,22 +553,6 @@ refused 'late red check after one green read' 1 'red: late gate' 7 --repo "$R"
 reset_case; export CLAUDE_LOOP_GUARD=1
 refused 'CLAUDE_LOOP_GUARD=1' 1 'CLAUDE_LOOP_GUARD=1' 7 --repo "$R"
 check 'CLAUDE_LOOP_GUARD=1: zero gh calls' test "$(gh_calls)" = 0
-reset_case; echo '[{"filename":".github/workflows/ci.yml"}]' >"$FIX/files.json"
-refused 'Pro due, no round finished' 1 'a Pro round is due (.github/)' 7 --repo "$R"
-reset_case; echo '[{"filename":"db/migrations/0042_add.sql"}]' >"$FIX/files.json"
-refused 'Pro due by a migrations path' 1 'a migrations directory' 7 --repo "$R"
-reset_case
-refused 'Pro due by --pro' 1 '(--pro)' 7 --repo "$R" --pro
-reset_case; echo '[{"filename":".github/workflows/ci.yml"}]' >"$FIX/files.json"
-printf '1795000000\t0\t1\n' >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
-refused 'Pro left a P1, no --pro-fixed' 1 'left 0 open P0 and 1 open P1' 7 --repo "$R"
-# --pro-fixed with nothing newer than the round, or only a base merge newer: refused.
-echo '[{"parents":[{}],"commit":{"committer":{"date":"2026-11-18T00:00:00Z"}}},
-       {"parents":[{},{}],"commit":{"committer":{"date":"2026-11-19T12:00:00Z"}}}]' >"$FIX/commits.json"
-refused '--pro-fixed, only a base merge after the round' 1 'no commit newer than its Pro round' 7 --repo "$R" --pro-fixed
-reset_case; echo '[{"filename":".github/x.yml"}]' >"$FIX/files.json"
-printf 'garbage\n' >"$FIX/rounds/StartupBros-com-hov-stack-7.last"
-refused 'Pro record unreadable' 1 'unreadable' 7 --repo "$R"
 reset_case; jq '.isDraft = true' "$FIX/pr.json" >"$FIX/p.json" && mv "$FIX/p.json" "$FIX/pr.json"
 refused 'draft PR' 1 'is a draft' 7 --repo "$R"
 reset_case; jq '.state = "CLOSED"' "$FIX/pr.json" >"$FIX/p.json" && mv "$FIX/p.json" "$FIX/pr.json"
@@ -705,113 +638,6 @@ check 'freeze ended: checks re-read after the wait' test "$(reads checks)" = 4
 reset_case; mkdir -p "$FIX/freeze"; echo 'not json' >"$(frozen_file "$R")"
 refused 'a freeze file that does not parse holds the merge' 2 'does not parse' 7 --repo "$R"
 check 'unparseable freeze: says how to clear it' has "$OUT" 'release --repo startupbros-com/hov-stack --force'
-
-historical_router_case() {
-  reset_case
-  export R=StartupBros-com/hov-router P=1060 H=fc70f3b3f9b37929739bce780b35cf213f90a34a
-  echo "$H" >"$FIX/head"
-  echo 6370cc6a40147a5e7a7af23e44886e7988373b53 >"$FIX/base"
-  echo '[{"filename":".github/workflows/ci.yml"}]' >"$FIX/files.json"
-}
-
-# The shipped policy must no longer grant the completed PR its former exception.
-# reset_case copies the real production policy; no test grant is installed here.
-historical_router_case
-check 'production policy has no active substitutions' jq -e '.version == 1 and .substitutions == []' "$TMP/pr-land-review-substitutions.json"
-refused 'retired grant: historical tuple still requires Pro' 1 'no usable retained review' "$P" --repo "$R"
-check 'retired grant: no CE decision reported' test "${OUT#*operator-approved CE substitution}" = "$OUT"
-historical_router_case
-printf '1795000000\t0\t0\n' >"$FIX/rounds/StartupBros-com-hov-router-1060.last"
-run "$P" --repo "$R" --no-closeout
-landed 'retired grant: historical tuple may use normal completed Pro'
-check 'retired grant: normal Pro decision used' has "$ERR" 'last completed round left 0 open P0/P1'
-check 'retired grant: normal Pro does not report CE' test "${OUT#*operator-approved CE substitution}" = "$OUT"
-
-# Exercise future explicitly approved entries without keeping one in live policy.
-substitution_case() {
-  historical_router_case
-  cp "$ROOT/tests/fixtures/pr-land-review-substitutions.json" "$TMP/pr-land-review-substitutions.json"
-}
-substitution_case; run "$P" --repo "$R" --no-closeout
-landed 'approved CE substitution'
-check 'substitution: named honestly' has "$OUT" 'operator-approved CE substitution; not a Pro pass'
-check 'substitution: did not manufacture a Pro record' test ! -e "$FIX/rounds/StartupBros-com-hov-router-1060.last"
-substitution_case; export P=1061
-refused 'substitution: wrong PR' 1 'no usable retained review' "$P" --repo "$R"
-substitution_case; export R=example-org/hov-router
-refused 'substitution: wrong repo' 1 'no usable retained review' "$P" --repo "$R"
-substitution_case; echo "$H2" >"$FIX/head"
-refused 'substitution: wrong head' 1 'no usable retained review' "$P" --repo "$R"
-substitution_case; echo "$H2" >"$FIX/base"
-refused 'substitution: wrong base without Pro' 1 'no usable retained review' "$P" --repo "$R"
-substitution_case; echo "$H2" >"$FIX/base"
-printf '1795000000\t0\t0\n' >"$FIX/rounds/StartupBros-com-hov-router-1060.last"
-run "$P" --repo "$R" --no-closeout
-landed 'substitution: wrong base falls back to valid Pro'
-check 'wrong base: normal Pro decision used' has "$ERR" 'last completed round left 0 open P0/P1'
-check 'wrong base: no CE grant reported' bash -c '[[ "$1" != *"operator-approved CE substitution"* ]]' _ "$OUT"
-substitution_case; export STUB_BASE_MOVED=1
-refused 'substitution: base moved before merge' 1 'substitution identity' "$P" --repo "$R"
-substitution_case; export STUB_HEAD_MOVED=1
-refused 'substitution: head moved during checks' 2 'head moved' "$P" --repo "$R"
-substitution_case; touch "$FIX/behind"; run "$P" --repo "$R"
-check 'substitution: branch update refuses' test "$RC" -eq 1
-check 'substitution: branch update names invalid identity' has "$OUT" 'substitution identity'
-check 'substitution: never merges updated head' test "$(merges_at "$H2")" = 0
-substitution_case; rm "$TMP/pr-land-review-substitutions.json"
-refused 'substitution: missing table' 1 'no usable retained review' "$P" --repo "$R"
-substitution_case; echo '{' >"$TMP/pr-land-review-substitutions.json"
-refused 'substitution: malformed table' 1 'substitutions are invalid' "$P" --repo "$R"
-substitution_case
-jq 'del(.substitutions[0].evidence)' "$TMP/pr-land-review-substitutions.json" >"$FIX/table"
-cp "$FIX/table" "$TMP/pr-land-review-substitutions.json"
-refused 'substitution: missing evidence' 1 'substitutions are invalid' "$P" --repo "$R"
-substitution_case
-jq '.substitutions[0].evidence = "https://github.com/"' "$TMP/pr-land-review-substitutions.json" >"$FIX/table"
-cp "$FIX/table" "$TMP/pr-land-review-substitutions.json"
-refused 'substitution: malformed evidence' 1 'substitutions are invalid' "$P" --repo "$R"
-substitution_case
-jq 'del(.substitutions[0].authorization)' "$TMP/pr-land-review-substitutions.json" >"$FIX/table"
-cp "$FIX/table" "$TMP/pr-land-review-substitutions.json"
-refused 'substitution: missing authorization evidence' 1 'substitutions are invalid' "$P" --repo "$R"
-substitution_case; check_run 'Trusted syntax and policy' COMPLETED FAILURE | rollup >"$FIX/checks.json"
-refused 'substitution: red CI remains red' 1 'red:' "$P" --repo "$R"
-substitution_case; check_run 'Trusted syntax and policy' COMPLETED SUCCESS | rollup >"$FIX/checks.json"
-refused 'substitution: missing required check' 2 'Pinned sources' "$P" --repo "$R" --wait 0
-substitution_case
-jq '.[1].parameters.strict_required_status_checks_policy = true' "$FIX/rules.json" >"$FIX/rules.new"
-cp "$FIX/rules.new" "$FIX/rules.json"
-jq '.mergeStateStatus = "BEHIND"' "$FIX/pr.json" >"$FIX/pr.new"
-cp "$FIX/pr.new" "$FIX/pr.json"
-refused 'substitution: strict behind branch cannot change grant' 1 'substitution identity' "$P" --repo "$R"
-check 'substitution: no implicit branch update' bash -c '! grep -q -F "pr update-branch" "$1"' _ "$GH_LOG"
-substitution_case; freeze "$R"
-refused 'substitution: freeze still holds' 2 'frozen until' "$P" --repo "$R" --wait 0
-substitution_case; export CLAUDE_LOOP_GUARD=1
-refused 'substitution: loop still cannot merge' 1 'CLAUDE_LOOP_GUARD=1' "$P" --repo "$R"
-substitution_case; closes 'still not closed: #12' "$R#12" >"$FIX/closes.json"
-refused 'substitution: prose closing still refused' 1 'would close' "$P" --repo "$R"
-
-substitution_case
-jq 'del(.substitutions[0].evidence)' "$TMP/pr-land-review-substitutions.json" >"$FIX/table"
-printf '\n{"version":1,"substitutions":[]}\n' >>"$FIX/table"
-cp "$FIX/table" "$TMP/pr-land-review-substitutions.json"
-refused 'substitution: multiple JSON documents cannot hide invalid decision' 1 'substitutions are invalid' "$P" --repo "$R"
-substitution_case
-printf '\n{"version":1,"substitutions":[]}\n' >>"$TMP/pr-land-review-substitutions.json"
-refused 'substitution: multiple valid JSON documents refused' 1 'substitutions are invalid' "$P" --repo "$R"
-substitution_case
-jq '.substitutions[0].evidence = "https://github.com/StartupBros-com/hov-router/pull/1060#issuecomment-invalid#issuecomment-123"' "$TMP/pr-land-review-substitutions.json" >"$FIX/table"
-cp "$FIX/table" "$TMP/pr-land-review-substitutions.json"
-refused 'substitution: evidence has malformed middle' 1 'substitutions are invalid' "$P" --repo "$R"
-substitution_case
-jq '.substitutions[0].authorization = "https://github.com/StartupBros-com/hov-router/issues/invalid/issues/1056#issuecomment-123"' "$TMP/pr-land-review-substitutions.json" >"$FIX/table"
-cp "$FIX/table" "$TMP/pr-land-review-substitutions.json"
-refused 'substitution: authorization has malformed middle' 1 'substitutions are invalid' "$P" --repo "$R"
-substitution_case
-jq '. + [{type:"merge_queue"}]' "$FIX/rules.json" >"$FIX/rules.new"
-cp "$FIX/rules.new" "$FIX/rules.json"
-refused 'substitution: merge queue cannot use fresh-read base pin' 1 'CE substitution cannot use a merge queue' "$P" --repo "$R"
 
 printf 'pr-land: %s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

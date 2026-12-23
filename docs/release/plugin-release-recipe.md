@@ -16,6 +16,144 @@ lost that race by seconds and skipped, and the recovery re-fires collided with
 the announce service's global verification gate (issue #56). Draft-first
 dissolves the race: a draft release has an id but fires no announce.
 
+## Prepare a routine bump
+
+**For a listed plugin, include one note in the feature PR, not a version.**
+For example, add `plugins/hov/docs/release-notes/pending/1569-resume.patch.md`.
+Choose a unique slug (issue plus a short name works) and use `.minor.md` for
+a minor release. No version title or front matter:
+
+```markdown
+## Highlights
+
+- When you resume a session, earlier replies no longer count as a model switch.
+
+## Upgrade
+
+Read `requested_model` for the model you asked for. A null `model` means
+there was no new reply with reliable model information.
+```
+
+Keep Highlights first. Use inline links: reference definitions are shared
+across a combined document. Omit Upgrade if nothing needs doing; include Details
+when useful. Compare the note with the whole PR diff before merging. One note
+counts for the whole squash commit: if a PR adds a command and changes an
+existing JSON field, describe both and include the migration. The allocator
+can't infer missing guidance from the code. Check the note with
+`release/scripts/check-release-notes.sh PATH_TO_NOTE`. Internal work that
+needs no release needs no note. Don't queue work that isn't ready to go out.
+
+Plugin CI fails a PR that changes files a listed plugin ships and adds no note,
+and prints the file to add. That includes `docs` PRs: the instructions a plugin
+ships are its behavior, and without a note they reach nobody until something else
+in the plugin is released. Editing another PR's queued note doesn't count; a
+version bump in the PR does. If nothing changes for whoever uses the plugin, or
+the work must wait, title the PR `chore`, `refactor`, `test`, `ci`, `build` or
+`style`, then push: a rerun still sees the old title. The merge queue applies the
+same rule to the squashed commit. Run it on committed work with
+`python3 -IB tools/hov-guard/allocate_release.py require-note NAME --base origin/main --title 'PR TITLE'`.
+
+After merge, **Repin reconcile → versions** reads current `main` and opens
+one generated PR per plugin. It waits for the previous version's marketplace
+pin **and publication**. A minor request wins over patches. Notes sort by filename; identical
+Highlights appear once. Only the first three appear on the card; all bullets,
+Upgrade and Details sections stay in the versioned notes. The PR consumes
+those pending files and updates the same version mirrors as manual preparation.
+The queue checks the generated plugin against its actual base. A later note
+invalidates a stale bump, not the feature PR. Only merging the bump starts tagging.
+
+- `python3 -IB tools/hov-guard/allocate_release.py plan hov` prints the version
+  and Git tree for committed `HEAD` without changing files or running a plugin.
+  Inspect it with `git diff HEAD TREE -- plugins/hov`. This is not CI proof.
+- If an earlier `feat`, `fix` or `perf` on still-changed runtime files has no
+  note, the bot stops for that plugin. Review the diff and add the missing
+  note using the full commit ID as its slug, as printed by the delivery report.
+  This detects omissions, not inaccurate prose or arbitrary commit titles.
+- To retry after a failed run, dispatch **Repin reconcile** on main without
+  inputs. The same release diff reuses its PR; unrelated merges don't reset it.
+
+### Explicit versions and major releases
+
+With no pending notes, the explicit path still works. For an already listed plugin, start in a clean, trusted Linux worktree with
+its changes committed. Check the diff from the pin, choose a compatible version
+and write the Markdown once, outside the checkout. For example:
+
+```sh
+python3 -IB scripts/plugin-delivery-report.py --ref HEAD --plugin hov
+git rev-parse HEAD
+python3 -IB tools/hov-guard/prepare_release.py hov 0.1.32 --base FULL_COMMIT_ID --notes-file NOTES.md --output-dir PRIVATE_DIR
+```
+
+Use the actual next version and the full commit you inspected. `PRIVATE_DIR`
+must already exist, owned by you and mode 0700. The helper updates the
+version mirrors, carries forward pending Highlights, and runs the plugin's
+checks **including its code** in a temporary repository. A small release can
+use `--highlight 'One reader-facing sentence.'` instead of a file. Use
+`--notes-file` for Details, Upgrade instructions or a longer list; the card
+shows only the first three bullets. Put any still-required migrations from
+an unpublished version in the new Upgrade section too.
+
+Review the emitted patch, confirm that `HEAD` still equals the checked parent,
+apply with `git apply --index PATCH` and compare `git write-tree` to the checked
+tree before committing. If they differ, reconcile and retest. Preparation
+neither reserves the version nor publishes anything. See the [helper's
+instructions](../../tools/hov-guard/README.md#prepare-a-plugin-release-patch-local-linux)
+for dependencies, the supported mirrors and how to retain the exact tested commit.
+
+If the change is ready to ship, include the bump in the **same PR**. For a PR
+that changes several plugins, prepare and commit each patch in turn, using
+the new `HEAD` as the next checked parent. A single merge can trigger several
+releases. CI tests every changed plugin, but auto-release selects only the
+ones whose `VERSION` changed. Leave a version alone to hold that plugin back.
+
+## Trace delivery
+
+`python3 -IB scripts/plugin-delivery-report.py` compares with `origin/main`
+as of the last fetch (otherwise `HEAD`). It exits 0 for matching shipped
+files, 1 for differences, 2 for unknown. `--json` includes full commit IDs.
+
+- `--change MERGE_SHA` limits the comparison to the plugins changed by that
+  merge. Closeout uses `--age-hours 0` so the agent can review the diff and
+  prepare a release immediately. The range includes earlier unprepared work
+  on that plugin, even if its author is gone. Ancestry tells you whether the
+  pin includes the merge, not whether later edits preserved it or anyone installed it.
+- A matching version and plugin manifest at a bump indicate a pending pin,
+  **not** successful CI. Check the release run if the pin stalls. The report
+  compares again from that bump so a later fix doesn't disappear behind it.
+- The on-demand weekly report groups unprepared `feat`, `fix` and `perf`
+  changes on files still different into one patch suggestion per plugin when
+  the oldest qualifying commit is at least 24 hours old. `--age-hours 0`
+  shows immediate suggestions. Age tracks a file until it matches the pin or
+  prepared version again. A rewrite can replace the original fix without
+  restoring the file, so inspect the final diff before describing the change.
+  The report never runs a suite or opens a PR.
+- `--history OLD NEW` shows first-parent checkout changes except routine
+  repin-only commits. Add `--plugin NAME` to use that card's **source pins**
+  at the two revisions instead. Both queries require local history.
+
+When **Release pins refresh** finishes, the separate, read-only **Plugin release
+previews** workflow checks the default branch. Each eligible plugin gets its own
+35-minute preparation step, including a **10-minute limit on validation** inside
+the helper. A failed or slow suite cannot cancel another plugin, hold the pins
+lock, or block release staging. Download `plugin-previews-PLUGIN-ATTEMPT`
+from the previews run within seven days. Each patch names the checked parent and
+tree. If nothing qualifies, there is no artifact. No preview opens a PR, reserves
+a version, or goes to the release or announcement jobs.
+
+For an urgent change, run the same checks now in a trusted worktree:
+
+```sh
+python3 -IB release/scripts/prepare-overdue.py --plugin hov --age-hours 0 --output-dir PRIVATE_DIR
+```
+
+Previews describe files and link changes by commit ID. **Don't ship a preview
+as written.** Review the full diff for held work and breaking changes, then
+use the routine bump above with the intended version and editorial notes.
+Always rerun preparation on the final input, especially if main has advanced.
+
+Reconciliation shares one complete paginated release list per source repository
+within a single planning run. Publication still checks live state separately.
+
 ## The chain
 
 Merging the version bump is the ship moment. No step after it is a human step;
@@ -58,7 +196,7 @@ ruling covers bumps of plugins already listed; a first listing is outside it.
    workflow. Then it creates a **draft** release titled `<name> v<version>`
    from the notes file, with the workflow's own `GITHUB_TOKEN`: a draft
    fires no event, so no App identity is needed here. A plugin that ships
-   built files (pro-gate's runtime tarball) keeps an executable
+   built files (none today; pro-gate had a runtime tarball) keeps an executable
    `plugins/<name>/release/stage-assets.sh`, which stage runs with
    `RELEASE_TAG` and `RELEASE_VERSION` set and an empty output directory as
    its argument, before the gate. Every file it writes there is uploaded with
@@ -268,6 +406,66 @@ not buy headroom, trimming descriptions does. Before adding plugin N+1, either
 re-check a Codex install or accept that the one distribution lane already proven
 to work outside Claude Code degrades a little further. Keep descriptions lean.
 
+## Retiring a plugin
+
+Deleting the code is the small part. When pro-gate was retired on 2026-12-21
+(#1553, #1659), it was also advertised in six public places outside this
+repository, held this repository's Latest badge, and was still where another
+repository's automation sent its work. None of that goes away when the code does.
+
+1. **Search by what other systems call it, not only by its name.** List the
+   labels, commands, service names, environment variables and file paths other
+   code used to reach the plugin, then search every repository in the
+   organization for each one. The dependency workflow in `shared-workflows`
+   never said `pro-gate`: it applied the `pro-review` label that pro-gate's
+   daemon watched for, so the next stuck pull request would have been reported as
+   handed over with nothing left to pick it up (shared-workflows#58).
+2. **Publish how to remove it, before the code goes, somewhere that stays.** Use
+   the plugin's own old repository or a page under `docs/`, not its README here,
+   which step 3 deletes. Once the marketplace refreshes, new sessions stop loading
+   the plugin, but nothing stops the services, timers or files it left on the
+   machine, so write those steps out, starting with
+   `claude plugin uninstall <name>@hov`. pro-gate's are in its
+   [archived repository](https://github.com/StartupBros-com/pro-gate#removing-it).
+   Keep any release tag that page links to.
+3. **Remove it in one PR.**
+   - Delete `plugins/<name>/` and its marketplace entry, and add `"<name>": null`
+     to the manifest's `renames`, which tells Claude Code the plugin was retired
+     rather than lost. CI refuses the removal without that entry, and refuses
+     dropping the entry later.
+   - Take the name out of `lib/default-plugins.txt`, the `/hov-setup` offers,
+     `setup`, `sync.sh`, `settings.json`, the README and the approved names in
+     `release/scripts/validate-marketplace.sh`, then search for the rest.
+   - Link the README to the removal steps. A link to another repository also needs
+     that repository in `RELATED` in `scripts/check-readme-counts.py`.
+   - Changing `/hov-setup` needs a pending note for `hov-stack`: until that
+     releases, setup keeps offering a plugin that is gone.
+   - Until this PR merges, a version PR or draft already open for the plugin still
+     ships, as pro-gate v0.70.0 did; "Holding a release back" above has the
+     levers.
+4. **Clear the places the PR cannot reach**, and read each one back live:
+   - its page in the members area: deleting the page's source file leaves the page
+     up, so unpublish the page itself;
+   - the plugin list on the website;
+   - the Discord tools post;
+   - the #tool-drops topic and pinned post;
+   - the tool list in the `house-of-vibe` repository's README;
+   - the plugin's own old repository, if it had one: say it is retired in the
+     README and description, then archive it. Never delete it or make it private
+     while the removal steps live there.
+5. **Move the Latest badge** if the plugin holds it. Every publish here passes
+   `make_latest=false`, and when no release claims the badge GitHub gives it to
+   the highest version number, whichever plugin that is. Give it to the newest
+   published `hov-stack` release, where it stays until someone moves it again:
+
+   ```bash
+   gh release edit hov-stack--v<version> --repo StartupBros-com/hov-stack --latest
+   ```
+
+6. **Close what is left open:** issues labeled `plugin:<name>` here, and issues
+   about it in other repositories. Leave old release posts, changelogs and dated
+   plans as history.
+
 ## Optional: gate a release on the plugin's eval suite
 
 A plugin that ships an `evals/` directory (`claude plugin eval`, Claude Code
@@ -342,8 +540,9 @@ reconciler's card PR, then, if the reconciler has not published it (it cannot
 see drafts without the release App), publish from your own identity with
 `gh release edit <name>--v<version> --draft=false --latest=false`;
 `publish-staged-release.yml` refuses without an identity for the reason above.
-Never pass a bare `--latest`: every plugin's releases share one list, and the
-badge belongs to none of them. Branch names must never be tag-shaped (a branch
+Never pass a bare `--latest` when publishing: every plugin's releases share one
+list, and a plugin's publish must not take the badge (moving it by hand: "Retiring
+a plugin"). Branch names must never be tag-shaped (a branch
 named like a tag collides with it in `actions/checkout` ref resolution, issue
 #49).
 

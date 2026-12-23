@@ -55,7 +55,22 @@ cat >"$FAKE" <<'EOF'
 printf '%s\n' "$@" >"$FAKE_ARGV"
 printf 'DBUS_SESSION_BUS_ADDRESS=%s\nXDG_RUNTIME_DIR=%s\n' "${DBUS_SESSION_BUS_ADDRESS-}" "${XDG_RUNTIME_DIR-}" >"$FAKE_ENV"
 moved="0::/user.slice/user-1000.slice/user@1000.service/app.slice/$9"
+dir=$HOV_STACK_TOOL_SCOPE_TEST_CGROUP_ROOT${moved#0::}
+mkdir -p "$dir"
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+  case ${args[i]} in
+    MemoryMax) printf '%s\n' "${args[i+2]}" >"$dir/memory.max" ;;
+    MemorySwapMax) printf '%s\n' "${args[i+2]}" >"$dir/memory.swap.max" ;;
+  esac
+done
 case ${FAKE_MODE-move} in
+  wrong-scope) printf '%s-other\n' "$moved" >"$FAKE_PROC" ;;
+  empty-read) : >"$FAKE_PROC" ;;
+  wrong-ram) echo max >"$dir/memory.max"; printf '%s\n' "$moved" >"$FAKE_PROC" ;;
+  wrong-swap) echo max >"$dir/memory.swap.max"; printf '%s\n' "$moved" >"$FAKE_PROC" ;;
+  disconnected) echo 'Failed to connect to bus: Connection refused' >&2; exit 1 ;;
+  lost-reply) printf '%s\n' "$moved" >"$FAKE_PROC"; echo 'Call failed: Connection timed out' >&2; exit 1 ;;
   move) echo 'o "/org/freedesktop/systemd1/job/42"'; printf '%s\n' "$moved" >"$FAKE_PROC" ;;
   late) { sleep 0.03; printf '%s\n' "$moved" >"$FAKE_PROC"; } </dev/null >/dev/null 2>&1 & ;;
   stay) echo 'o "/org/freedesktop/systemd1/job/42"' ;;
@@ -114,7 +129,7 @@ pid=$(out)
 is_eq "$RC:$(err)" "0:" "re-scope: the command runs and nothing reaches stderr"
 is_eq "$(called)" yes "re-scope: an uncapped /init.scope shell with a size limit asks for a scope"
 is_eq "$(head -n 8 "$ARGV" | paste -sd'|' -)" \
-  "--user|--timeout=2|call|org.freedesktop.systemd1|/org/freedesktop/systemd1|org.freedesktop.systemd1.Manager|StartTransientUnit|ssa(sv)a(sa(sv))" \
+  "--user|--timeout=1|call|org.freedesktop.systemd1|/org/freedesktop/systemd1|org.freedesktop.systemd1.Manager|StartTransientUnit|ssa(sv)a(sa(sv))" \
   "re-scope: one bounded StartTransientUnit call on the user bus"
 unit=$(sed -n 9p "$ARGV")
 case $unit in
@@ -163,7 +178,7 @@ t0=${EPOCHREALTIME/[.,]/}
 src bash : 'echo after' "$LIMIT4G" FAKE_MODE=stay
 waited=$(((${EPOCHREALTIME/[.,]/} - t0) / 1000))
 is_eq "$(out)" after "re-scope: a move that never lands still runs the command"
-has "$(err)" "did not take this shell within 250 ms" "re-scope: a move that never lands is reported"
+has "$(err)" "cap unverified" "re-scope: a move that never lands is reported"
 if [ "$waited" -ge 200 ] && [ "$waited" -lt 3000 ]; then ok; else bad "re-scope: the wait is bounded near 250 ms (took ${waited} ms)"; fi
 
 fresh /init.scope
@@ -174,6 +189,29 @@ has "$(err)" "busctl: Failed to start transient scope unit: Access denied" "re-s
 fresh /init.scope
 src bash 'set -euo pipefail' 'echo after' "$LIMIT4G" FAKE_MODE=fail
 is_eq "$RC:$(out)" "0:after" "re-scope: a failed busctl call under set -e still runs the command"
+
+# Provide a private socket and a tripwire helper: an explicit denial or an already
+# verified lost reply must not trigger a second submission. A transport failure must.
+mkdir -p "$RT/systemd" "$TMP/home/.claude/scripts"
+ln -s "$RT/bus" "$RT/systemd/private"
+printf 'import sys\nprint(sys.argv[2], file=open(sys.argv[1] + ".called", "w"))\n' >"$TMP/home/.claude/scripts/tool-scope-peer.py"
+fresh /init.scope
+src bash : 'echo after' "$LIMIT4G" FAKE_MODE=fail
+if [ ! -e "$RT/systemd/private.called" ]; then ok; else bad 'manager denial retried on private socket'; fi
+for mode in wrong-scope empty-read wrong-ram wrong-swap; do
+  fresh /init.scope
+  src bash : 'echo after' "$LIMIT4G" "FAKE_MODE=$mode"
+  is_eq "$RC:$(out)" '0:after' "placement $mode: fail open"
+  has "$(err)" 'unverified' "placement $mode: never confirm an unverified cap"
+done
+fresh /init.scope
+src bash : 'echo after' "$LIMIT4G" FAKE_MODE=lost-reply
+is_eq "$RC:$(out):$(err)" '0:after:' 'lost reply: confirm the existing scope, do not report failure'
+if [ ! -e "$RT/systemd/private.called" ]; then ok; else bad 'verified move was retried'; fi
+fresh /init.scope
+src bash : 'echo after' "$LIMIT4G" FAKE_MODE=disconnected
+is_eq "$(cat "$RT/systemd/private.called")" "$(sed -n 9p "$ARGV")" 'transport failure: retry exactly the same scope name'
+has "$(err)" 'cap unverified' 'a successful peer reply alone is not proof'
 
 # -- /init.scope: every reason not to move -------------------------------------------------
 noop() { # noop MESSAGE [NAME=value...]: the shell is left where it is, silently
@@ -193,8 +231,11 @@ for word in off 0 NO false none; do
 done
 src bash : 'echo after' "$LIMIT4G" HOV_STACK_TOOL_RESCOPE=on
 is_eq "$(called)" yes "re-scope: HOV_STACK_TOOL_RESCOPE=on is not an off word"
-noop "no move: busctl is not installed" "$LIMIT4G" "HOV_STACK_TOOL_SCOPE_TEST_BUSCTL=$TMP/bin/nope"
-noop "no move: no bus socket" "$LIMIT4G" "XDG_RUNTIME_DIR=$TMP/rt-nobus"
+for unavailable in "HOV_STACK_TOOL_SCOPE_TEST_BUSCTL=$TMP/bin/nope" "XDG_RUNTIME_DIR=$TMP/rt-nobus"; do
+  src bash : 'echo after' "$LIMIT4G" "$unavailable"
+  is_eq "$RC:$(called):$(out)" '0:no:after' 'no usable transport: preserve command behavior'
+  has "$(err)" 'cap unverified' 'no usable transport: report an unconfirmed cap'
+done
 printf '8589934592\n' >"$ROOT/init.scope/memory.max"
 noop "no move: init.scope already has a finite memory.max" "$LIMIT4G"
 rm "$ROOT/init.scope/memory.max"
@@ -502,6 +543,8 @@ case " $deleg " in
     ;;
   *) skip "live pool: no user manager that delegates the memory controller" ;;
 esac
+
+bash "$REPO/tests/claude-env-peer-scope-live.sh" || bad 'live manager peer fallback'
 
 if [ "$fail" -eq 0 ]; then
   echo "ok — claude-env tool scope: $pass/$((pass + fail)) assertions passed, $skipped skipped"

@@ -7,6 +7,8 @@ const path = require('node:path');
 const { mkTmp, rmTmp } = require('./lib/harness');
 const {
   permissionRuleMayApply,
+  bashRulesMayApply,
+  loadDenyRules,
   settingsFiles,
   commandWords,
 } = require('../lib/permission-rule-overlap');
@@ -249,4 +251,50 @@ test('commandWords lists command positions, not arguments', () => {
   assert.ok(!words.has('format'));
   assert.ok(!words.has('push'));
   assert.ok(!words.has('out.txt'));
+});
+
+// loadDenyRules and bashRulesMayApply back omp's deny floor (omp/extension/lib/deny-floor.ts).
+
+function denyRulesOf(settings) {
+  const fx = fixture(settings);
+  try {
+    return loadDenyRules(settingsFiles({ cwd: fx.wt, env: fx.env }));
+  } finally {
+    fx.cleanup();
+  }
+}
+
+test('loadDenyRules reads every deny rule from every settings file, by tool', () => {
+  const { rules, unreadable } = denyRulesOf({
+    user: deny('Bash(dd:*)', 'mcp__x__delete_users_bookmark', 'EnterPlanMode'),
+    managed: deny('Bash(sudo rm:*)', 'Read(./secrets/**)'),
+  });
+  assert.deepStrictEqual(unreadable, []);
+  const byRule = Object.fromEntries(rules.map(r => [r.rule, r]));
+  assert.strictEqual(byRule['Bash(dd:*)'].tool, 'Bash');
+  assert.strictEqual(byRule['Bash(dd:*)'].pattern, 'dd:*');
+  assert.strictEqual(byRule['mcp__x__delete_users_bookmark'].spec, null);
+  assert.strictEqual(byRule.EnterPlanMode.tool, 'EnterPlanMode');
+  assert.strictEqual(byRule['Read(./secrets/**)'].tool, 'Read');
+  assert.strictEqual(byRule['Read(./secrets/**)'].spec, './secrets/**');
+  assert.match(byRule['Bash(sudo rm:*)'].file, /managed-settings\.json$/);
+  assert.ok(!('pattern' in byRule.EnterPlanMode));
+});
+
+test('loadDenyRules counts a malformed deny list as unreadable, and ignores ask rules', () => {
+  assert.strictEqual(denyRulesOf({ user: { permissions: { deny: 'Bash(dd:*)' } } }).unreadable.length, 1);
+  assert.strictEqual(denyRulesOf({ user: { permissions: { deny: [42] } } }).unreadable.length, 1);
+  assert.strictEqual(denyRulesOf({ user: '{ nope' }).unreadable.length, 1);
+  assert.deepStrictEqual(denyRulesOf({ user: ask('Bash(dd:*)') }).rules, []);
+});
+
+test('bashRulesMayApply matches subcommands, wrappers and quoted shell text', () => {
+  const { rules } = denyRulesOf({ user: deny('Bash(dd:*)', 'Bash(git push --mirror:*)') });
+  const bash = rules.filter(r => r.tool === 'Bash');
+  assert.strictEqual(bashRulesMayApply('cd /tmp && dd if=/dev/zero of=x', bash).applies, true);
+  assert.strictEqual(bashRulesMayApply("sh -c 'dd if=a of=b'", bash).applies, true);
+  assert.strictEqual(bashRulesMayApply('git push --mirror origin', bash).rule.rule, 'Bash(git push --mirror:*)');
+  assert.strictEqual(bashRulesMayApply('ls -la && git status', bash).applies, false);
+  assert.strictEqual(bashRulesMayApply('dd if=a of=b', []).applies, false);
+  assert.strictEqual(bashRulesMayApply('ls; dd x', bash, { deadline: Date.now() - 1 }).applies, true);
 });

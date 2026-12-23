@@ -322,7 +322,9 @@ anchor_pr() {
     echo "      !! anchored $ref, but $left commit(s) are still outside remote refs"
     return 1
   fi
-  echo "      ok: anchored $ref -> ${oid:0:12} (0 commits outside remote refs; Agent View can close it)"
+  # Shipped, not closable: remove_worktree says whether the worktree can close,
+  # since only it knows about a container hold (hov-stack#1413).
+  echo "      ok: anchored $ref -> ${oid:0:12} (0 commits outside remote refs)"
   return 0
 }
 
@@ -338,7 +340,9 @@ still_proven() {
   local wt="$1" br="$2" tip="$3" now_br now
   now_br=$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null)
   now=$(git -C "$wt" rev-parse -q --verify HEAD 2>/dev/null)
-  if [ "$now_br" != "$br" ] || [ "$now" != "$tip" ] || [ -n "$(git -C "$wt" status --porcelain 2>/dev/null)" ]; then
+  local changes
+  if [ "$now_br" != "$br" ] || [ "$now" != "$tip" ] || ! changes=$(git -C "$wt" status --porcelain --untracked-files=normal) ||
+     [ -n "$changes" ] || ! wt_skipped_clean "$wt" reconcile; then
     echo "      => REFUSE (worktree changed during closeout: ${tip:0:12} on $br was proven, now ${now:0:12} on ${now_br:-detached}, or it has local changes)"
     return 1
   fi
@@ -346,6 +350,18 @@ still_proven() {
 
 # Proof A and C leave the pointer where it is (see close_one); B moves it.
 pointer_kept() { case "$1" in head|contained) return 0 ;; esac; return 1; }
+
+# The dry-run line for the removal step. Only an inside run reaches it with a
+# container hold, and remove_worktree then keeps the worktree.
+plan_removal() {
+  if [ "$module_hold" = 1 ]; then
+    echo "      would: keep worktree + branch $1 (populated submodule)"
+  elif [ -n "${CONTAINER_HOLD:-}" ]; then
+    echo "      would: keep worktree + branch $1 (containers bind-mount it)"
+  else
+    echo "      would: remove worktree + delete branch $1"
+  fi
+}
 
 close_one() {
   local wt="$1" repo cdir br porc unp def prline pr mc head_oid tip proof orig unreach=0 cmp_said=""
@@ -370,10 +386,19 @@ close_one() {
   # Refuse on ANY local modification. A merged PR says nothing about files
   # written after the merge, and this script must never be the reason an edit
   # disappears. wt-sweep's WIP-commit path exists for that case; this one stops.
-  porc=$(git -C "$wt" status --porcelain 2>/dev/null)
-  if [ -n "$porc" ]; then
+  local module_hold=0
+  if ! porc=$(git -C "$wt" status --porcelain --untracked-files=normal) || [ -n "$porc" ]; then
     echo "      => REFUSE (worktree has local changes; wt-done never discards)"
     return 1
+  fi
+  if ! wt_skipped_clean "$wt"; then
+    # A populated module prevents disposal, not a pointer-only reconciliation.
+    if { [ "$RECONCILE_ONLY" = 1 ] || run_from_inside "$wt"; } && wt_skipped_clean "$wt" reconcile; then
+      module_hold=1
+    else
+      echo "      => REFUSE (hidden edits, populated submodule or index check failed; worktree kept)"
+      return 1
+    fi
   fi
 
   # Run from outside, this moves the worktree's branch and then removes it, so a
@@ -390,6 +415,26 @@ close_one() {
       esac
     fi
     [ -n "$hold" ] && while IFS= read -r l; do echo "      ~ $l"; done <<<"$hold"
+  fi
+
+  # A Docker container that bind-mounts the worktree breaks at its next start once
+  # the worktree is gone (hov-stack#1413: Kong exited 127 on 2026-12-14). Run from
+  # outside this is a removal, so it refuses before any mutation. From inside,
+  # nothing is removed here; the warning goes out now, because a dry run and the
+  # anchor paths print their own plan or result before remove_worktree runs, and
+  # nothing after may call the worktree closable. --reconcile-only never removes
+  # anything, so it is not asked.
+  CONTAINER_HOLD=""
+  if [ "$RECONCILE_ONLY" != 1 ] && CONTAINER_HOLD=$(wt_container_hold "$wt"); then
+    if ! run_from_inside "$wt"; then
+      echo "      => REFUSE ($CONTAINER_HOLD)"
+      echo "         Removing it breaks them at their next start; wt-sweep keeps it while they exist (\`supabase stop\` keeps a Supabase stack's data)."
+      return 1
+    fi
+    echo "      !! not safe to close yet: $CONTAINER_HOLD."
+    echo "         Closing it breaks them at their next start; wt-sweep keeps it while they exist."
+  else
+    CONTAINER_HOLD=""
   fi
 
   # A lock left by a killed git probe (a 0-byte index.lock, a ref lock) would
@@ -544,7 +589,7 @@ close_one() {
     fi
     activate "$repo" "$mc"
     if [ "$DRY_RUN" = 1 ]; then
-      echo "      would: remove worktree + delete branch $br"
+      plan_removal "$br"
       return 0
     fi
     still_proven "$wt" "$br" "$tip" || return 1
@@ -557,7 +602,7 @@ close_one() {
 
   if [ "$DRY_RUN" = 1 ]; then
     echo "      would: git -C '$wt' reset --soft $mc"
-    [ "$RECONCILE_ONLY" = 1 ] || echo "      would: remove worktree + delete branch $br"
+    [ "$RECONCILE_ONLY" = 1 ] || plan_removal "$br"
     [ "$RECONCILE_ONLY" = 1 ] || activate "$repo" "$mc"
     return 0
   fi
@@ -570,10 +615,15 @@ close_one() {
   # Verify, then roll back on any surprise. --soft cannot lose a file, so a
   # non-empty status here means the equality proof was wrong and the honest move
   # is to put the pointer back and refuse rather than to remove anything.
-  porc=$(git -C "$wt" status --porcelain 2>/dev/null)
-  unp=$(git -C "$wt" rev-list --count HEAD --not --remotes 2>/dev/null); unp="${unp:-0}"
-  if [ -n "$porc" ] || [ "$unp" != 0 ]; then
-    echo "      !! post-reset check failed (dirty:$([ -n "$porc" ] && echo yes || echo no) unpushed:$unp) — rolling back to $orig"
+  local dirty=no
+  if ! porc=$(git -C "$wt" status --porcelain --untracked-files=normal) || ! wt_skipped_clean "$wt" reconcile; then
+    dirty=unverified
+  elif [ -n "$porc" ]; then
+    dirty=yes
+  fi
+  unp=$(git -C "$wt" rev-list --count HEAD --not --remotes) || unp=unknown
+  if [ "$dirty" != no ] || [ "$unp" != 0 ]; then
+    echo "      !! post-reset check failed (dirty:$dirty unpushed:$unp) — rolling back to $orig"
     git -C "$wt" reset --soft "$orig" >/dev/null 2>&1
     return 1
   fi
@@ -665,7 +715,7 @@ settings_activation() {
 # its unapply until jsm has written, so a closeout during an upgrade waits and layers
 # onto the new version. A failed `sources` is reported, never read as "not a source".
 skills_activation() {
-  local repo=$1 cfg localize real srcs src hit="" out rc first problems n
+  local repo=$1 cfg localize real srcs src hit="" out rc first problems n hs_line hs_compiled hs_unchanged
   cfg=${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
   localize=${WT_DONE_SKILLS_LOCALIZE:-$cfg/scripts/skills-localize.sh}
   [ -x "$localize" ] || return 0
@@ -689,16 +739,152 @@ skills_activation() {
   fi
   out=$(timeout --kill-after=5 "${WT_DONE_SKILLS_TIMEOUT:-240}" "$localize" apply 2>&1); rc=$?
   if [ "$rc" != 0 ]; then
-    first=$(printf '%s\n' "$out" | grep -m1 '^ERROR:')
+    first=$(printf '%s\n' "$out" | grep -m1 -E '^[[:space:]]*(ERROR:|ANCHOR ERROR:)')
     echo "      !! activation: skills apply failed (rc=$rc; 124 means timeout)${first:+: $first}; $localize --dry-run shows why"
     return 0
   fi
-  problems=$(printf '%s\n' "$out" | grep -E '^(ERROR:|DRIFT:|WARN:|conflict \()')
+  problems=$(printf '%s\n' "$out" | grep -E '^[[:space:]]*(ERROR:|ANCHOR ERROR:|DRIFT:|WARN:|COLLISION:|MERGE CONFLICT|conflict \()')
   if [ -n "$problems" ]; then
     n=$(printf '%s\n' "$problems" | wc -l | tr -d ' ')
     echo "      !! activation: skills applied, but $n problem line(s) remain (first: ${problems%%$'\n'*}); $localize --dry-run shows them"
+  elif grep -qF 'hov-skills compile (' <<<"$out"; then
+    hs_line=$(printf '%s\n' "$out" | grep -m1 -F 'hov-skills compile (')
+    hs_compiled=$(printf '%s\n' "$hs_line" | sed -nE 's/.*compiled=([0-9]+).*/\1/p')
+    hs_unchanged=$(printf '%s\n' "$hs_line" | sed -nE 's/.*unchanged=([0-9]+).*/\1/p')
+    echo "      activation: skills applied (hov-skills: ${hs_compiled:-0} compiled, ${hs_unchanged:-0} unchanged, $(printf '%s\n' "$out" | grep -c '^deployed ') fork(s) synced)"
   else
     echo "      activation: skills applied ($(printf '%s\n' "$out" | grep -c -E '^(localized|restored|removed|retired|dropped) ') change(s), $(printf '%s\n' "$out" | grep -c '^deployed ') fork(s) synced)"
+  fi
+  return 0
+}
+
+# Native ScriptC binaries (issue #1251): when this checkout is the live
+# hov-stack checkout and native binaries (or cached scriptc) are already
+# installed on this host, refresh any stale target idempotently (`--if-stale
+# --best-effort`) right after freshening so merged hook/statusline edits never
+# silently rot back onto Node.js fallback. Never fails closeout and never makes
+# network calls unless scriptc is already cached.
+native_activation() {
+  local repo=$1 cfg bin_dir tools_dir has_native=0 out rc summary
+  [ "${WT_DONE_SKIP_NATIVE:-0}" = 1 ] && return 0
+  cfg=${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+  [ -f "$repo/scripts/build-native.mjs" ] && [ -f "$repo/lib/native-targets.js" ] || return 0
+  [ "$(readlink -f "$cfg/hooks" 2>/dev/null)" = "$(readlink -f "$repo/hooks" 2>/dev/null)" ] || return 0
+  command -v node >/dev/null 2>&1 || return 0
+  bin_dir=${HOV_NATIVE_BIN_DIR:-$cfg/.hov-stack/bin}
+  tools_dir=$cfg/.hov-stack/tools
+  if compgen -G "$bin_dir/*.current" >/dev/null 2>&1 || compgen -G "$tools_dir/scriptc-*/bin/scriptc" >/dev/null 2>&1; then
+    has_native=1
+  fi
+  [ "$has_native" = 1 ] || return 0
+  # Budget for a competing builder and a full refresh (hooks alone took 218s).
+  local budget=${WT_DONE_NATIVE_TIMEOUT:-600}
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "      would: timeout --kill-after=5 $budget node '$repo/scripts/build-native.mjs' --if-stale --best-effort"
+    return 0
+  fi
+  out=$(CLAUDE_CONFIG_DIR="$cfg" timeout --kill-after=5 "$budget" \
+    node "$repo/scripts/build-native.mjs" --if-stale --best-effort 2>&1 < /dev/null); rc=$?
+  summary=${out//$'\n'/; }
+  if [ "$rc" != 0 ]; then
+    echo "      !! activation: native rebuild failed (rc=$rc; 124 means timeout): ${summary:-see build-native.mjs}"
+  elif [[ $out == *'native: skipped ('* ]]; then
+    echo "      !! activation: $summary"
+  else
+    echo "      activation: native (${summary:-ok})"
+  fi
+  return 0
+}
+
+# Compiled Rust hov-search binary (issue #1356): when this checkout is the live
+# hov-stack checkout and ~/.local/bin/hov-search is already installed, refresh it
+# idempotently (`--if-stale --best-effort`) right after freshening so merged
+# tools/hov-search changes never leave the live binary stale.
+hov_search_activation() {
+  local repo=$1 cfg hs_bin out rc summary
+  [ "${WT_DONE_SKIP_HOV_SEARCH:-0}" = 1 ] && return 0
+  cfg=${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+  [ -f "$repo/scripts/install-hov-search.sh" ] && [ -f "$repo/tools/hov-search/Cargo.toml" ] || return 0
+  [ "$(readlink -f "$cfg/hooks" 2>/dev/null)" = "$(readlink -f "$repo/hooks" 2>/dev/null)" ] || return 0
+  hs_bin=${HOV_SEARCH_BIN:-$HOME/.local/bin/hov-search}
+  if [ ! -x "$hs_bin" ] && [ "${HOV_SEARCH_AUTO_BUILD:-0}" != 1 ]; then
+    return 0
+  fi
+  local budget=${WT_DONE_HOV_SEARCH_TIMEOUT:-600}
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "      would: timeout --kill-after=5 $budget bash '$repo/scripts/install-hov-search.sh' --if-stale --best-effort --bin '$hs_bin'"
+    return 0
+  fi
+  out=$(timeout --kill-after=5 "$budget" \
+    bash "$repo/scripts/install-hov-search.sh" --if-stale --best-effort --bin "$hs_bin" 2>&1 < /dev/null); rc=$?
+  summary=${out//$'\n'/; }
+  if [ "$rc" != 0 ]; then
+    echo "      !! activation: hov-search rebuild failed (rc=$rc; 124 means timeout): ${summary:-see install-hov-search.sh}"
+  elif [[ $out == *'hov-search: skipped ('* ]]; then
+    echo "      !! activation: $summary"
+  else
+    echo "      activation: hov-search (${summary:-ok})"
+  fi
+  return 0
+}
+
+# hov-guard's rm and git stand-ins (issue #1594): when this checkout is the live
+# hov-stack checkout and rm's is already installed, rebuild them after freshening, so
+# a merged change to them is the one that runs. Installing them the first time and
+# switching them on stay with the operator (tools/hov-guard/README.md).
+hov_guard_rm_activation() {
+  local repo=$1 cfg dir out rc summary budget
+  [ "${WT_DONE_SKIP_HOV_GUARD_RM:-0}" = 1 ] && return 0
+  cfg=${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+  [ -f "$repo/scripts/install-hov-guard-rm.sh" ] || return 0
+  [ "$(readlink -f "$cfg/hooks" 2>/dev/null)" = "$(readlink -f "$repo/hooks" 2>/dev/null)" ] || return 0
+  dir=${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}
+  [ -x "$dir/rm" ] || return 0
+  budget=${WT_DONE_HOV_GUARD_RM_TIMEOUT:-300}
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "      would: timeout --kill-after=5 $budget bash '$repo/scripts/install-hov-guard-rm.sh' --if-stale --best-effort --dir '$dir'"
+    return 0
+  fi
+  out=$(timeout --kill-after=5 "$budget" \
+    bash "$repo/scripts/install-hov-guard-rm.sh" --if-stale --best-effort --dir "$dir" 2>&1 < /dev/null); rc=$?
+  summary=${out//$'\n'/; }
+  if [ "$rc" != 0 ]; then
+    echo "      !! activation: hov-guard rm rebuild failed (rc=$rc; 124 means timeout): ${summary:-see install-hov-guard-rm.sh}"
+  elif [[ $out == *'hov-guard rm: skipped ('* ]]; then
+    echo "      !! activation: $summary"
+  else
+    echo "      activation: hov-guard rm (${summary:-ok})"
+  fi
+  return 0
+}
+
+# Compiled Rust hov-skills binary (issue #1394): refresh idempotently when
+# ~/.local/bin/hov-skills is installed so merged tools/hov-skills edits take
+# effect before skills_activation or the nightly jsm unit runs.
+hov_skills_activation() {
+  local repo=$1 cfg hs_bin out rc summary
+  [ "${WT_DONE_SKIP_HOV_SKILLS:-0}" = 1 ] && return 0
+  cfg=${CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+  [ -f "$repo/scripts/install-hov-skills.sh" ] && [ -f "$repo/tools/hov-skills/Cargo.toml" ] || return 0
+  [ "$(readlink -f "$cfg/hooks" 2>/dev/null)" = "$(readlink -f "$repo/hooks" 2>/dev/null)" ] || return 0
+  hs_bin=${HOV_SKILLS_BIN:-$HOME/.local/bin/hov-skills}
+  if [ ! -x "$hs_bin" ] && [ "${HOV_SKILLS_AUTO_BUILD:-0}" != 1 ]; then
+    return 0
+  fi
+  local budget=${WT_DONE_HOV_SKILLS_TIMEOUT:-600}
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "      would: timeout --kill-after=5 $budget bash '$repo/scripts/install-hov-skills.sh' --if-stale --best-effort --bin '$hs_bin'"
+    return 0
+  fi
+  out=$(timeout --kill-after=5 "$budget" \
+    bash "$repo/scripts/install-hov-skills.sh" --if-stale --best-effort --bin "$hs_bin" 2>&1 < /dev/null); rc=$?
+  summary=${out//$'\n'/; }
+  if [ "$rc" != 0 ]; then
+    echo "      !! activation: hov-skills rebuild failed (rc=$rc; 124 means timeout): ${summary:-see install-hov-skills.sh}"
+  elif [[ $out == *'hov-skills: skipped ('* ]]; then
+    echo "      !! activation: $summary"
+  else
+    echo "      activation: hov-skills (${summary:-ok})"
   fi
   return 0
 }
@@ -707,7 +893,11 @@ skills_activation() {
 # prints its own activation line and never fails the closeout.
 deploy_activation() {
   settings_activation "$1"
+  hov_skills_activation "$1"
   skills_activation "$1"
+  native_activation "$1"
+  hov_search_activation "$1"
+  hov_guard_rm_activation "$1"
 }
 
 activate_checkout() {
@@ -751,12 +941,18 @@ activate_checkout() {
 
 activate() {
   local repo="$1" mc="$2"
-  [ -n "${_activated[$repo]:-}" ] && return 0
-  _activated[$repo]=1
-  # Said once per repo rather than left silent: the closing session is told to report
-  # the activation line, and its absence read as a skipped step (seven papercuts
-  # from five repos, 2026-09).
-  activate_checkout "$repo" "$mc"
+  if [ -z "${_activated[$repo]:-}" ]; then
+    _activated[$repo]=1
+    activate_checkout "$repo" "$mc"
+  fi
+  # Use the installed reader, not executable code from the repo being closed.
+  # Compare with the fetched main even when freshening the checkout failed.
+  local reader="${_lib%/lib/*}/plugin-delivery-report.py" rc=0
+  if [ "$DRY_RUN" != 1 ] && [ -f "$repo/.claude-plugin/marketplace.json" ] &&
+    [ -f "$repo/scripts/plugin-delivery-report.py" ] && [ -f "$reader" ]; then
+    timeout --kill-after=2 10 python3 -IB "$reader" --repo "$repo" --ref origin/main --age-hours 0 --change "$mc" || rc=$?
+    if [ "$rc" -gt 2 ]; then echo "      plugin delivery: unavailable (rc=$rc)"; fi
+  fi
   return 0
 }
 
@@ -816,6 +1012,16 @@ run_from_inside() {
 remove_worktree() {
   local repo="$1" wt="$2" br="$3" def="$4" proof="${5:-}" tip="${6:-}"
   if run_from_inside "$wt"; then
+    if [ "$module_hold" = 1 ] || ! wt_skipped_clean "$wt"; then
+      echo "      => shipped; kept open (populated submodule or unverified index)"
+      return 0
+    fi
+    # close_one found containers that bind-mount it and has said so (hov-stack#1413):
+    # wt-sweep keeps it while they exist, and Agent View must not be told it can close it.
+    if [ -n "${CONTAINER_HOLD:-}" ]; then
+      echo "      => shipped; kept open while those containers exist"
+      return 0
+    fi
     # Under proof A/C the pointer was deliberately NOT moved. With the pr-merged anchor
     # in place Agent View / `claude rm` can close the worktree; if the anchor could not
     # be written (offline) they still refuse on their unpushed-commit count, and
@@ -840,6 +1046,12 @@ remove_worktree() {
   # .claude/deliverables/ is ignored: copy those out first (hov-stack#384).
   if ! wt_rescue_deliverables "$repo" "$wt" "$DRY_RUN" "$(date +%Y%m%d)"; then
     echo "      => REFUSE (ignored deliverables could not be copied out; worktree kept)"
+    return 1
+  fi
+  # Copying ignored deliverables may take time. Git's own removal check
+  # cannot see a flagged edit made since still_proven.
+  if ! wt_skipped_clean "$wt"; then
+    echo "      => REFUSE (hidden edits or index check failed; worktree kept)"
     return 1
   fi
   run "git -C '$repo' worktree remove '$wt'" || return 1

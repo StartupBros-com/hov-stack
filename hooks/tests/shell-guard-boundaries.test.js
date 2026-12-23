@@ -64,7 +64,7 @@ test('phase lexer keeps one -c word and queues each already-scanned substitution
   );
 });
 
-test('public tokenizer preserves the shape-rewrite legacy substitution contract', () => {
+test('public tokenizer preserves the substitution contract', () => {
   assert.deepEqual(shellTokens('FOO=$(date) pnpm typecheck'), [
     'FOO=',
     { type: 'command-substitution', payload: 'date' },

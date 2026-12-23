@@ -17,8 +17,8 @@
 #                           the evidence it is a launch pad.
 #
 # Heal safety, ALL required before a switch:
-#   - no tracked modifications (untracked files never block: git itself aborts
-#     a switch or ff-merge on any collision, so they are safe to carry)
+#   - no tracked modifications (Git checks untracked collisions at switch
+#     and fast-forward time; --no-overwrite-ignore includes ignored files)
 #   - no in-progress git state (rebase / merge / cherry-pick / bisect)
 #   - HEAD is reachable from some remote ref, OR the tip is older than 24h,
 #     so an actively-working agent's checkout is never yanked mid-task
@@ -176,11 +176,19 @@ process_repo() {
       return
     fi
     if [ "$DRY" = "1" ]; then
+      local collision target="refs/heads/$def"
+      git -C "$repo" show-ref --verify --quiet "$target" || target="refs/remotes/origin/$def"
+      if declare -F repo_ignored_collisions >/dev/null &&
+        IFS= read -r -d '' collision < <(repo_ignored_collisions "$repo" "$target"); then
+        printf 'launchpad %s: would REFUSE switch to %s: ignored path %q (DRY_RUN)\n' "$name" "$def" "${collision:-unknown}"
+        return
+      fi
       echo "launchpad $name: would heal (switch '$state' -> $def) (DRY_RUN)"
       return
     fi
-    if ! git -C "$repo" switch -q "$def" 2>/dev/null; then
-      echo "WARN launchpad $name: cannot switch to $def (another worktree may hold it: git worktree list), not healed"
+    if ! mergeerr=$(git -C "$repo" switch -q --no-overwrite-ignore "$def" 2>&1); then
+      echo "WARN launchpad $name: cannot switch to $def, not healed"
+      printf '%s\n' "$mergeerr" | sed -n '1,5p'
       return
     fi
     echo "launchpad $name: healed, switched '$state' -> $def (branch left intact)"
@@ -246,7 +254,7 @@ process_repo() {
     fi
     return
   fi
-  if mergeerr=$(git -C "$repo" -c merge.autostash=false merge --ff-only --quiet "origin/$def" 2>&1); then
+  if mergeerr=$(git -C "$repo" -c merge.autostash=false merge --ff-only --no-overwrite-ignore --quiet "origin/$def" 2>&1); then
     if [ "$tracked" -gt 0 ]; then
       echo "launchpad $name: fast-forwarded $behind commit(s), carried $tracked unrelated local edit(s)"
     else

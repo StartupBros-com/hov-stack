@@ -70,8 +70,8 @@ ok() { pass=$((pass + 1)); echo "ok $pass - $*"; }
 # The data commands setup links into ~/.local/bin (DATA_CLIS), from the file setup reads.
 # shellcheck source=lib/manifest.sh
 . "$ROOT/lib/manifest.sh"
-[ "${#HELPER_CLIS[@]}" -eq 2 ] && [[ " ${HELPER_CLIS[*]} " == *" papercut|papercut.py "* ]] && [[ " ${HELPER_CLIS[*]} " == *" open-deliverable|open-deliverable "* ]] \
-  || fail "lib/manifest.sh's HELPER_CLIS lost papercut or open-deliverable: ${HELPER_CLIS[*]}"
+[ "${#HELPER_CLIS[@]}" -eq 3 ] && [[ " ${HELPER_CLIS[*]} " == *" papercut|papercut.py "* ]] && [[ " ${HELPER_CLIS[*]} " == *" open-deliverable|open-deliverable "* ]] && [[ " ${HELPER_CLIS[*]} " == *" hov-advise|hov-advise "* ]] \
+  || fail "lib/manifest.sh's HELPER_CLIS lost papercut, open-deliverable, or hov-advise: ${HELPER_CLIS[*]}"
 [ "${#DATA_CLIS[@]}" -ge 13 ] && [[ " ${DATA_CLIS[*]} " == *" gsc "* ]] && [[ " ${DATA_CLIS[*]} " == *" vastai "* ]] \
   || fail "lib/manifest.sh's DATA_CLIS lost the data commands: ${DATA_CLIS[*]}"
 # stray_local <home> <checkout>: anything under <home>/.local but bin/ and the data commands'
@@ -380,8 +380,16 @@ node -e '
   const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   for (const groups of Object.values(s.hooks)) for (const g of groups) for (const h of g.hooks)
     if (/\/dcg\b/.test(h.command)) { console.log(h.command); process.exit(1); }
-' "$S" || fail "dcg hook kept although dcg is not installed"
-ok "settings.json parses and carries no machine-bound keys"
+  if (s.env?.CLAUDE_CODE_DISABLE_ADVISOR_TOOL !== "1") {
+    console.log("CLAUDE_CODE_DISABLE_ADVISOR_TOOL:", s.env?.CLAUDE_CODE_DISABLE_ADVISOR_TOOL);
+    process.exit(1);
+  }
+  if ("advisorModel" in s) {
+    console.log("unexpected advisorModel:", s.advisorModel);
+    process.exit(1);
+  }
+' "$S" || fail "dcg hook kept or advisor settings drifted in member seed"
+ok "settings.json parses, carries no machine-bound keys, and disables advisor tool"
 # No overlay (both variables are cleared above, and this HOME has no ~/.config): the seed is
 # exactly lib/settings-seed.js's without one, and no rules file is written.
 node "$ROOT/lib/settings-seed.js" "$ROOT/settings.json" "$WORK/seed-direct.json" "$HOME/.claude" "$HOME" "" > /dev/null
@@ -407,11 +415,18 @@ node -e '
 # What a hook prints when a file it needs is gone: node's own error, a shell's, or
 # hooks/run-with-flags.js's, which exits 0 after it.
 MISSING='Cannot find module|ENOENT|No such file|\[Hook\] Script not found|\[Hook\] Path traversal rejected'
+# Both runs set HOV_UPDATE=off. On this HOME, which has setup's record, settings-apply's
+# SessionStart trigger would otherwise start `./setup --sync` detached
+# (hooks/SessionStart/settings-apply.js). That sync outlives the hook and races forget_base and
+# the second run below: when its settings merge reads the record just before forget_base, it
+# writes a settings-apply-* backup (and can merge into the customized settings.json) after the
+# backup count, and "second run created a backup" fails at random (#753). The trigger has its
+# own test in hooks/tests/settings-apply.test.js; these runs only check that each hook loads.
 n_cmds=0
 while IFS= read -r cmd; do
   n_cmds=$((n_cmds + 1))
   set +e
-  out=$(cd "$HOME" && echo '{}' | bash -c "$cmd" 2>&1)
+  out=$(cd "$HOME" && echo '{}' | HOV_UPDATE=off bash -c "$cmd" 2>&1)
   rc=$?
   set -e
   if grep -q -E "$MISSING" <<<"$out"; then
@@ -422,9 +437,10 @@ done < "$WORK/cmds"
 ok "$n_cmds hook commands run on a clean HOME (no missing module or file)"
 
 # The `{}` run above does not start node for a gated hook: loop-guard skips unless
-# CLAUDE_LOOP_GUARD=1 (env gate), settings-guard and auto-format skip unless stdin holds one of
-# their literals or a JSON \uXXXX escape prefix of them (hooks/bin/node-hook). A missing module in
-# those hooks would pass unseen. So run every command again ARMED: CLAUDE_LOOP_GUARD=1 and a
+# CLAUDE_LOOP_GUARD=1 (env gate), outside-read-deliver skips unless its state dir exists, and
+# settings-guard and auto-format skip unless stdin holds one of their literals or a JSON \uXXXX
+# escape prefix of them (hooks/bin/node-hook). A missing module in those hooks would pass unseen.
+# So run every command again ARMED: CLAUDE_LOOP_GUARD=1, an existing CLAUDE_OUTSIDE_READ_DIR, and a
 # payload that opens every stdin gate (it holds \u002 and \u006, valid JSON, no file_path), with a
 # counting `node` first on PATH, and require that every node hook really started node. A future
 # gate this payload does not open turns this red instead of silently dropping the module check.
@@ -433,7 +449,7 @@ armed_payload="{\"a\":\"${bs}u0020${bs}u0061\"}"
 [ "$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0, "utf8")).a)' <<<"$armed_payload")" = " a" ] \
   || fail "the armed payload is not the JSON it should be: $armed_payload"
 real_node=$(command -v node)
-mkdir -p "$WORK/countbin"
+mkdir -p "$WORK/countbin" "$WORK/armed-outside-read"
 printf '#!/bin/sh\necho start >> "%s"\nexec "%s" "$@"\n' "$WORK/node-starts" "$real_node" > "$WORK/countbin/node"
 chmod +x "$WORK/countbin/node"
 : > "$WORK/node-starts"
@@ -444,7 +460,7 @@ while IFS= read -r cmd; do
   n_armed=$((n_armed + 1))
   starts_before=$(wc -l < "$WORK/node-starts")
   set +e
-  out=$(cd "$HOME" && printf '%s' "$armed_payload" | PATH="$WORK/countbin:$PATH" CLAUDE_LOOP_GUARD=1 timeout 120 bash -c "$cmd" 2>&1)
+  out=$(cd "$HOME" && printf '%s' "$armed_payload" | PATH="$WORK/countbin:$PATH" CLAUDE_LOOP_GUARD=1 CLAUDE_OUTSIDE_READ_DIR="$WORK/armed-outside-read" HOV_UPDATE=off timeout 120 bash -c "$cmd" 2>&1)
   rc=$?
   set -e
   if grep -q -E "$MISSING" <<<"$out"; then
@@ -463,6 +479,11 @@ done < "$WORK/cmds"
   || fail "node hook(s) never started node on the armed payload (a gate the payload does not open hides its module check):$unstarted"
 [ "$n_armed_node" -ge 1 ] || fail "armed run found no node hook command"
 ok "$n_armed_node of $n_armed hook commands are node hooks; each started node on the armed payload with no missing module or file"
+# Only the detached trigger writes sync-started, so its absence shows neither run left a sync
+# behind to race the runs below.
+[ ! -e "$HOME/.claude/.hov-stack/sync-started" ] \
+  || fail "a hook run started a background ./setup --sync, which races the second run below (#753)"
+ok "the hook runs started no background ./setup --sync"
 
 # Second run against a settings.json the user customized: it must survive byte-for-byte,
 # with the seed written beside it, and nothing moved to a backup. Setup has no record of
@@ -470,9 +491,20 @@ ok "$n_armed_node of $n_armed hook commands are node hooks; each started node on
 forget_base "$HOME"
 printf '{\n  "permissions": {"allow": ["Bash(echo theirs)"]},\n  "theirOwnKey": true\n}\n' > "$S"
 theirs_before=$(sha256sum < "$S")
-n_backups=$(ls -d "$HOME"/.hov-stack-backups/*/ | wc -l)
+LC_ALL=C ls -d "$HOME"/.hov-stack-backups/*/ > "$WORK/backup-dirs.before"
+n_backups=$(wc -l < "$WORK/backup-dirs.before")
 bash "$ROOT/setup" > "$WORK/run2.log" 2>&1 || { cat "$WORK/run2.log"; fail "second setup run exited non-zero"; }
-[ "$(ls -d "$HOME"/.hov-stack-backups/*/ | wc -l)" = "$n_backups" ] || fail "second run created a backup"
+LC_ALL=C ls -d "$HOME"/.hov-stack-backups/*/ > "$WORK/backup-dirs.after"
+if [ "$(wc -l < "$WORK/backup-dirs.after")" != "$n_backups" ]; then
+  # Print paths, not backup contents or unrelated setup output.
+  printf '%s\n' 'Second setup backup messages:' >&2
+  grep -F 'backed up ' "$WORK/run2.log" | sed -n '1,40p' >&2 || true
+  while IFS= read -r backup; do
+    printf 'New backup: %s\n' "${backup#"$HOME"/}" >&2
+    (cd "$backup" && find . -mindepth 1 -print) | sed -n '1,40p' >&2 || true
+  done < <(LC_ALL=C comm -13 "$WORK/backup-dirs.before" "$WORK/backup-dirs.after")
+  fail "second run created a backup"
+fi
 grep -q "settings.json already exists" "$WORK/run2.log" || fail "second run did not notice the existing settings.json"
 [ "$(sha256sum < "$S")" = "$theirs_before" ] || fail "customized settings.json was modified"
 W=$HOME/.claude/settings.hov-stack.json
@@ -534,7 +566,7 @@ grep -q -E "^  commands +failed +could not make ~/\.local/bin, so no data comman
 [ "$(cat "$HCF/.local/bin")" = "not a directory" ] || fail "the file at ~/.local/bin was changed"
 [ -L "$HCF/.claude/hooks" ] || fail "a failed commands step stopped the other links"
 ok "a ~/.local/bin that is a file fails the commands row and the run, is left as it was, and the other steps still run"
-# The helper commands (HELPER_CLIS): papercut is bin/papercut.py, open-deliverable is bin/open-deliverable.
+# The helper commands (HELPER_CLIS): papercut is bin/papercut.py, open-deliverable is bin/open-deliverable, hov-advise is bin/hov-advise.
 for hc in "${HELPER_CLIS[@]}"; do
   hname=${hc%%|*}; hfile=${hc#*|}
   [ -L "$HOME/.local/bin/$hname" ] && [ "$(readlink "$HOME/.local/bin/$hname")" = "$ROOT/bin/$hfile" ] \
@@ -542,11 +574,11 @@ for hc in "${HELPER_CLIS[@]}"; do
   [ -x "$ROOT/bin/$hfile" ] || fail "$ROOT/bin/$hfile is not executable, so the link would not run"
 done
 for log in run1 run2; do
-  grep -q -E "^  helpers +ok +2 helper commands linked into ~/\.local/bin; ~/\.local/bin is not on this shell's PATH" "$WORK/$log.log" \
+  grep -q -E "^  helpers +ok +3 helper commands linked into ~/\.local/bin; ~/\.local/bin is not on this shell's PATH" "$WORK/$log.log" \
     || { cat "$WORK/$log.log"; fail "$log has no 'helpers ok' row with the PATH note"; }
 done
-ok "papercut and open-deliverable are linked into ~/.local/bin to bin/papercut.py and bin/open-deliverable, and a rerun replaces nothing"
-# A foreign open-deliverable file and a papercut link of the user's own are left alone.
+ok "papercut, open-deliverable and hov-advise are linked into ~/.local/bin, and a rerun replaces nothing"
+# A foreign open-deliverable file and a papercut link of the user's own are left alone while hov-advise still links.
 HHL=$WORK/home-helpers
 mkdir -p "$HHL/.local/bin" "$HHL/elsewhere"
 printf '#!/bin/sh\necho my-own-open-deliverable\n' > "$HHL/.local/bin/open-deliverable"
@@ -557,9 +589,10 @@ HOME=$HHL PATH=$HHL/.local/bin:$PATH bash "$ROOT/setup" --no-dcg > "$WORK/run-he
 [ -f "$HHL/.local/bin/open-deliverable" ] && [ ! -L "$HHL/.local/bin/open-deliverable" ] && [ "$(sha256sum < "$HHL/.local/bin/open-deliverable")" = "$od_before" ] \
   || fail "the user's own open-deliverable was moved or changed"
 [ "$(readlink "$HHL/.local/bin/papercut")" = "$HHL/elsewhere/papercut" ] || fail "the user's own papercut link was replaced"
-grep -q -x -E "  helpers +ok +0 of 2 helper commands linked into ~/\.local/bin; left alone, not hov-stack's: papercut, open-deliverable \(ours runs as ~/\.claude/bin/<name>\)" "$WORK/run-helpers.log" \
+[ "$(readlink "$HHL/.local/bin/hov-advise")" = "$ROOT/bin/hov-advise" ] || fail "hov-advise was not linked beside foreign helpers"
+grep -q -x -E "  helpers +ok +1 of 3 helper commands linked into ~/\.local/bin; left alone, not hov-stack's: papercut, open-deliverable \(ours runs as ~/\.claude/bin/<name>\)" "$WORK/run-helpers.log" \
   || { cat "$WORK/run-helpers.log"; fail "the helpers row does not name papercut and open-deliverable as left alone"; }
-# A papercut link to nothing is replaced, and --check on a never-run HOME names both missing.
+# A papercut link to nothing is replaced, and --check on a never-run HOME names all helpers missing.
 HHB=$WORK/home-helpers-broken
 mkdir -p "$HHB/.local/bin"
 ln -s "$HHB/gone/papercut" "$HHB/.local/bin/papercut"
@@ -568,10 +601,10 @@ HOME=$HHB bash "$ROOT/setup" --no-dcg > "$WORK/run-helpers-broken.log" 2>&1 || {
 grep -q -x -F "  ~/.local/bin/papercut pointed at $HHB/gone/papercut, which is gone; it now runs hov-stack's" "$WORK/run-helpers-broken.log" \
   || { cat "$WORK/run-helpers-broken.log"; fail "the replaced papercut link's old target was not shown"; }
 rc=0; HOME=$WORK/home-helpers-never bash "$ROOT/setup" --check --no-dcg > "$WORK/check-helpers-never.log" 2>&1 || rc=$?
-grep -q -E "^  helpers +missing +0 of 2 helper commands linked into ~/\.local/bin; not linked: papercut open-deliverable; run \./setup" "$WORK/check-helpers-never.log" \
-  || { cat "$WORK/check-helpers-never.log"; fail "--check on a never-run HOME did not name both helper commands missing"; }
+grep -q -E "^  helpers +missing +0 of 3 helper commands linked into ~/\.local/bin; not linked: papercut open-deliverable hov-advise; run \./setup" "$WORK/check-helpers-never.log" \
+  || { cat "$WORK/check-helpers-never.log"; fail "--check on a never-run HOME did not name all helper commands missing"; }
 [ ! -e "$WORK/home-helpers-never/.local" ] || fail "--check made ~/.local"
-ok "a foreign open-deliverable file and a papercut link of the user's own are left alone and named; a papercut link to nothing is replaced; --check names both helpers missing without writing"
+ok "a foreign open-deliverable file and a papercut link of the user's own are left alone and named; hov-advise still links; a papercut link to nothing is replaced; --check names all helpers missing without writing"
 
 # The command line: --help prints the header and an unknown option is refused, both
 # before anything is made.
@@ -820,36 +853,36 @@ new_fake "$FK" 2.1.310
 cp "$ROOT/lib/default-plugin-skills.txt" "$copy/lib/default-plugin-skills.txt"
 HF=$WORK/home-fake
 mkdir -p "$WORK/tool-bin"
-printf '#!/bin/sh\nexit 0\n' > "$WORK/tool-bin/cass"
-chmod +x "$WORK/tool-bin/cass"
-# cass on PATH, and no extra install dirs, for these runs only: a tool off PATH gets no line.
+printf '#!/bin/sh\nexit 0\n' > "$WORK/tool-bin/hov-search"
+chmod +x "$WORK/tool-bin/hov-search"
+# hov-search on PATH, and no extra install dirs, for these runs only: a tool off PATH gets no line.
 tools_setup() { HOV_SETUP_EXTRA_BIN_DIRS='' PATH=$WORK/tool-bin:$PATH fake_setup "$@"; }
 tools_setup "$FK" "$HF" "$WORK/run-fake.log" --no-dcg || { cat "$WORK/run-fake.log"; fail "setup with a fake claude exited non-zero"; }
 TOOLS=$HF/.claude/rules/hov-stack-tools.md
 [ -f "$TOOLS" ] && [ ! -L "$TOOLS" ] || fail "no regular generated tool rules file"
-grep -q -F 'Search past agent sessions with' "$TOOLS" || fail "installed cass has no instruction"
-grep -q -E '^  instructions +ok +rules/hov-stack-tools.md updated; mentions .*cass' "$WORK/run-fake.log" || fail "the instructions row does not say the file was written for cass"
+grep -q -F 'Search past agent sessions with' "$TOOLS" || fail "installed hov-search has no instruction"
+grep -q -E '^  instructions +ok +rules/hov-stack-tools.md updated; mentions .*hov-search' "$WORK/run-fake.log" || fail "the instructions row does not say the file was written for hov-search"
 tools_before=$(sha256sum < "$TOOLS")
 tools_mtime=$(stat -c %y "$TOOLS")
 tools_setup "$FK" "$HF" "$WORK/tools-rerun.log" --no-dcg || fail "tool rules rerun exited non-zero"
 ! grep -q 'backed up' "$WORK/tools-rerun.log" || fail "tool rules rerun moved something"
 [ "$(sha256sum < "$TOOLS")" = "$tools_before" ] && [ "$(stat -c %y "$TOOLS")" = "$tools_mtime" ] || fail "tool rules rerun changed bytes or mtime"
 tools_setup "$FK" "$HF" "$WORK/tools-check.log" --check --no-dcg || fail "tool rules check is not green"
-rm "$WORK/tool-bin/cass"
+rm "$WORK/tool-bin/hov-search"
 rc=0; tools_setup "$FK" "$HF" "$WORK/tools-stale.log" --check --no-dcg || rc=$?
 [ "$rc" = 1 ] || fail "removed tool did not fail check"
 grep -q -E '^  instructions +stale +rules/hov-stack-tools.md ' "$WORK/tools-stale.log" || fail "check did not name stale tool rules"
 [ "$(sha256sum < "$TOOLS")" = "$tools_before" ] && [ "$(stat -c %y "$TOOLS")" = "$tools_mtime" ] || fail "stale check wrote tool rules"
 tools_setup "$FK" "$HF" "$WORK/tools-refresh.log" --no-dcg || fail "tool rules refresh exited non-zero"
 ! grep -q -F 'Search past agent sessions with' "$TOOLS" 2>/dev/null || fail "the refresh kept the removed tool's line"
-printf '#!/bin/sh\nexit 0\n' > "$WORK/tool-bin/cass"
-chmod +x "$WORK/tool-bin/cass"
+printf '#!/bin/sh\nexit 0\n' > "$WORK/tool-bin/hov-search"
+chmod +x "$WORK/tool-bin/hov-search"
 rm -f "$TOOLS"
 rc=0; tools_setup "$FK" "$HF" "$WORK/tools-missing.log" --check --no-dcg || rc=$?
 [ "$rc" = 1 ] || fail "a missing tool rules file did not fail check"
 grep -q -E '^  instructions +missing +rules/hov-stack-tools.md is not written yet' "$WORK/tools-missing.log" || fail "check did not name the missing tool rules"
 [ ! -e "$TOOLS" ] || fail "the missing check wrote tool rules"
-rm "$WORK/tool-bin/cass"
+rm "$WORK/tool-bin/hov-search"
 ok "tool rules follow installed tools, reruns move nothing, and check reports stale and missing without writing"
 # The data commands those runs linked into ~/.local/bin get one line once it is on PATH (#440).
 HOV_SETUP_EXTRA_BIN_DIRS='' PATH=$HF/.local/bin:$PATH fake_setup "$FK" "$HF" "$WORK/tools-data.log" --no-dcg \
@@ -1412,7 +1445,10 @@ cat > "$OV/settings.json" <<'EOF'
   "autoCompactWindow": 123456,
   "env": { "MY_OVERLAY_DIR": "$HOME/.local/state/mine", "API_TIMEOUT_MS": "1" },
   "permissions": { "allow": ["Bash(overlay-tool:*)"] },
-  "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "sh $HOME/.claude/hooks/overlay-stop.sh" } ] } ] },
+  "hooks": {
+    "PreCompact": [ { "hooks": [ { "type": "command", "command": "sh $HOME/.claude/hooks/overlay-precompact.sh" } ] } ],
+    "Stop": [ { "hooks": [ { "type": "command", "command": "sh $HOME/.claude/hooks/overlay-stop.sh" } ] } ]
+  },
   "sandbox": null
 }
 EOF
@@ -1439,8 +1475,11 @@ node -e '
   want(got.env.API_TIMEOUT_MS === "1", "a kept env var did not take the overlay value");
   want(got.permissions.allow.length === base.permissions.allow.length + 1 && got.permissions.allow.at(-1) === "Bash(overlay-tool:*)",
     "permissions.allow is not the template list plus the overlay rule");
-  want(got.hooks.Stop.length === base.hooks.Stop.length + 1 && got.hooks.Stop.at(-1).hooks[0].command === "sh " + cfg + "/hooks/overlay-stop.sh",
-    "hooks.Stop is not the template hooks plus the overlay hook rendered to the config dir");
+  want(got.hooks.PreCompact.length === base.hooks.PreCompact.length + 1 && got.hooks.PreCompact.at(-1).hooks[0].command === "sh " + cfg + "/hooks/overlay-precompact.sh",
+    "hooks.PreCompact is not the template hooks plus the overlay hook rendered to the config dir");
+  // The template registers no Stop hook, so this is an event only the overlay names.
+  want(!("Stop" in base.hooks) && got.hooks.Stop.length === 1 && got.hooks.Stop[0].hooks[0].command === "sh " + cfg + "/hooks/overlay-stop.sh",
+    "hooks.Stop is not the overlay hook alone, rendered to the config dir");
   want("sandbox" in base && !("sandbox" in got), "a null in the overlay did not remove sandbox");
   want(!JSON.stringify(got).includes("$HOME/"), "an unrendered $HOME/ survived");
   // With what the overlay touched put back, the seed is the no-overlay seed.
@@ -1448,7 +1487,7 @@ node -e '
     : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v;
   const g = structuredClone(got), b = structuredClone(base);
   delete g.model; g.autoCompactWindow = b.autoCompactWindow; delete g.env.MY_OVERLAY_DIR; g.env.API_TIMEOUT_MS = b.env.API_TIMEOUT_MS;
-  g.permissions.allow.pop(); g.hooks.Stop.pop(); delete b.sandbox;
+  g.permissions.allow.pop(); g.hooks.PreCompact.pop(); delete g.hooks.Stop; delete b.sandbox;
   // The two keys Claude Code writes (by the fake claude add and installs) do not come from the overlay:
   // they hold what those wrote, plus the auto-update setup turns on in its own seed (#395).
   const hovEntry = { hov: { source: { source: "github", repo: "StartupBros-com/hov-stack" }, autoUpdate: true } };
@@ -1461,7 +1500,7 @@ node -e '
   if (bad.length) { console.log(bad.join("\n")); process.exit(1); }
 ' "$WORK/seed-ov-base.json" "$HO/.claude/settings.json" "$HO/.claude" "$HO" || fail "the overlay seed is wrong (above)"
 ok "an overlay's keys win, its lists add to the template's, a null removes a key, its \$HOME/ paths render, and nothing else changes"
-grep -q -x -F "    from the overlay $OV/settings.json: model, autoCompactWindow, env.MY_OVERLAY_DIR, env.API_TIMEOUT_MS, permissions.allow +1, hooks.Stop +1, sandbox removed" "$WORK/run-ov.log" \
+grep -q -x -F "    from the overlay $OV/settings.json: model, autoCompactWindow, env.MY_OVERLAY_DIR, env.API_TIMEOUT_MS, permissions.allow +1, hooks.PreCompact +1, hooks.Stop, sandbox removed" "$WORK/run-ov.log" \
   || { cat "$WORK/run-ov.log"; fail "the seed report does not name what the overlay set"; }
 ov_row=$(grep -E '^  overlay +ok +' "$WORK/run-ov.log") || { cat "$WORK/run-ov.log"; fail "no 'overlay ok' row"; }
 for part in "$OV: " "settings.json merged into the seed at $HO/.claude/settings.json" 'CLAUDE.md imported by rules/hov-stack-overlay.md' 'env read before each Bash call'; do
@@ -1995,19 +2034,19 @@ mk_release() {
   fi
   printf '%s|%s|linux-x86_64|file://%s|%s|%s\n' "$t" "$v" "$UP/rel/$t-$v.tar.gz" "$(sha256sum < "$UP/rel/$t-$v.tar.gz" | cut -d' ' -f1)" "$t"
 }
-T_SEED=$(mk_release gh 1.0.0; mk_release uv 1.0.0; mk_release jsm 1.0.0)
-T_NEW=$(mk_release gh 2.0.0; mk_release uv 1.0.0; mk_release cass 2.0.0; mk_release jsm 1.0.0)
+T_SEED=$(mk_release gh 1.0.0; mk_release uv 1.0.0)
+T_NEW=$(mk_release gh 2.0.0; mk_release uv 1.0.0; mk_release jsm 2.0.0)
 # The same, but gh 2.0.0 has a wrong pinned checksum: install-release.sh exits 1 for it.
 BAD_SHA=$(printf '0%.0s' $(seq 64))
-T_BADGH=$(printf 'gh|2.0.0|linux-x86_64|file://%s|%s|gh\n' "$UP/rel/gh-2.0.0.tar.gz" "$BAD_SHA"; mk_release uv 1.0.0; mk_release cass 2.0.0; mk_release jsm 1.0.0)
-seed_programs() {  # seed_programs <home>: gh, uv and jsm 1.0.0 installed by install-release.sh, cass placed by hand
+T_BADGH=$(printf 'gh|2.0.0|linux-x86_64|file://%s|%s|gh\n' "$UP/rel/gh-2.0.0.tar.gz" "$BAD_SHA"; mk_release uv 1.0.0; mk_release jsm 2.0.0)
+seed_programs() {  # seed_programs <home>: gh and uv 1.0.0 installed by install-release.sh, jsm placed by hand
   local t
-  for t in gh uv jsm; do
+  for t in gh uv; do
     HOME=$1 HOV_SETUP_PLATFORM=linux-x86_64 HOV_SETUP_RELEASE_TABLE=$T_SEED PATH=$WORK/file-curl:$PATH bash "$IRS" "$t" > /dev/null \
       || fail "could not seed $t 1.0.0 into $1"
   done
-  printf '#!/bin/sh\necho by-hand\n' > "$1/.local/bin/cass"
-  chmod +x "$1/.local/bin/cass"
+  printf '#!/bin/sh\necho by-hand\n' > "$1/.local/bin/jsm"
+  chmod +x "$1/.local/bin/jsm"
 }
 
 # The offered git-tag uv tool, read from offers.json so the pin can move without this test.
@@ -2057,13 +2096,39 @@ expected_update_calls() {  # the only update calls a full run may make, sorted
     default_names | while read -r p; do echo "plugin update $p@hov --scope user"; done
   } | LC_ALL=C sort
 }
+# This adapter only changes the fake's installed inventory. Its update text is
+# deliberately unchanged, so a report based on command output cannot pass.
+mkdir -p "$UP/upgrade-claude"
+cat > "$UP/upgrade-claude/claude" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  'plugin update sign-it@hov --scope user')
+    "$UPD_BASE_CLAUDE" "$@"
+    if [ -f "$FAKE/upgrade-sign-it" ]; then
+      sed 's/^sign-it@hov 0\.2\.0 user$/sign-it@hov 0.2.2 user/' "$FAKE/plugins" > "$FAKE/plugins.next"
+      mv "$FAKE/plugins.next" "$FAKE/plugins"
+    fi
+    if [ -f "$FAKE/lose-version-list" ]; then touch "$FAKE/after-update"; fi
+    ;;
+  'plugin list --json')
+    if [ -f "$FAKE/after-update" ]; then
+      echo 'fake: install inventory unavailable' >&2
+      exit 1
+    fi
+    exec "$UPD_BASE_CLAUDE" "$@" ;;
+  *) exec "$UPD_BASE_CLAUDE" "$@" ;;
+esac
+EOF
+chmod +x "$UP/upgrade-claude/claude"
 UPD_TABLE=
 UPD_PATH=
 upd_run() {  # upd_run <checkout> <home> <claude state dir> <uv state dir> <log> [setup args]: the checkout's setup --update
   local c=$1 h=$2 f=$3 u=$4 log=$5
   shift 5
   FAKE=$f FAKE_UV=$u HOME=$h HOV_SETUP_PLATFORM=${UPD_PLATFORM-linux-x86_64} HOV_SETUP_RELEASE_TABLE=$UPD_TABLE \
-    PATH=${UPD_PATH:+$UPD_PATH:}$WORK/file-curl:$WORK/fake-bin:$PATH bash "$c/setup" --update --no-dcg "$@" > "$log" 2>&1
+    UPD_BASE_CLAUDE=$WORK/fake-bin/claude PATH=${UPD_PATH:+$UPD_PATH:}$WORK/file-curl:$UP/upgrade-claude:$WORK/fake-bin:$PATH \
+    bash "$c/setup" --update --no-dcg "$@" > "$log" 2>&1
 }
 
 # --update and --check together are a usage error and change nothing.
@@ -2082,6 +2147,19 @@ mkdir -p "$SEED"
 (cd "$ROOT" && git ls-files -z | grep -z -v -E '^(tests|docs|release)/' | tar --null -T - -cf -) | tar -xf - -C "$SEED"
 git init -q "$SEED"
 git -C "$SEED" symbolic-ref HEAD refs/heads/main
+[ -f "$SEED/scripts/plugin-upgrades.py" ] || cp "$ROOT/scripts/plugin-upgrades.py" "$SEED/scripts/plugin-upgrades.py"
+fixture_sign_it_pin() {
+  node -e '
+    const fs = require("fs");
+    const [path, version] = process.argv.slice(1);
+    const manifest = JSON.parse(fs.readFileSync(path, "utf8"));
+    const row = manifest.plugins.find(r => r.name === "sign-it");
+    row.metadata = {version};
+    row.source = "./plugins/sign-it";
+    fs.writeFileSync(path, JSON.stringify(manifest));
+  ' "$SEED/.claude-plugin/marketplace.json" "$1"
+}
+fixture_sign_it_pin 0.2.0
 gitc -C "$SEED" add -A
 gitc -C "$SEED" commit -q -m seed
 git -C "$SEED" remote add origin "$UPSTREAM"
@@ -2095,17 +2173,22 @@ git clone -q --depth 1 "file://$UPSTREAM" "$UP/clone-sh"
 awk '{ print } /^set -euo pipefail$/ && !d { print "echo NEWER-SETUP-MARKER"; d = 1 }' "$SEED/setup" > "$SEED/setup.new"
 mv "$SEED/setup.new" "$SEED/setup"
 chmod +x "$SEED/setup"
-gitc -C "$SEED" commit -q -am "newer setup"
+fixture_sign_it_pin 0.2.1
+mkdir -p "$SEED/plugins/sign-it/docs/release-notes"
+printf '## Upgrade\n\nMove the old fixture config.\n' > "$SEED/plugins/sign-it/docs/release-notes/v0.2.1.md"
+gitc -C "$SEED" add -A
+gitc -C "$SEED" commit -q -m "newer setup"
 git -C "$SEED" push -q origin main
 C1=$(git -C "$SEED" rev-parse HEAD)
 [ "$C0" != "$C1" ] || fail "the upstream did not move"
 
-# 1. Fast-forward, then the new setup runs the rest: gh, uv, cass and jsm through
+# 1. Fast-forward, then the new setup runs the rest: gh, uv and jsm through
 #    install-release.sh, the uv tools, the marketplaces and the plugins.
 HA=$UP/home-a
 FA=$UP/fake-a
 UA=$UP/uv-a
 new_update_fake "$FA"
+touch "$FA/upgrade-sign-it"
 new_uvstate "$UA" old-rev
 mkdir -p "$HA/.local/bin"
 seed_programs "$HA"
@@ -2125,17 +2208,21 @@ got=$(grep -E '^plugin (marketplace )?update ' "$FA/calls" | LC_ALL=C sort)
 ! grep -q -E ' -y|--accept-command|-y$' "$FA/calls" || fail "a claude call carried -y or --accept-command"
 ! grep -q -x -E 'plugin marketplace update' "$FA/calls" || fail "the bare marketplace update was called"
 grep -q -x -F 'plugin install papercut@hov --scope user' "$FA/calls" || fail "the normal steps did not run under --update"
-grep -q -E '^  refresh +ok +refreshed 3 marketplaces, updated 6 plugins$' "$WORK/upd-a.log" || fail "no refresh row naming 3 marketplaces and 6 plugins"
-grep -q -x -F 'hov-stack: Claude Code sessions started from now on load the new plugin versions.' "$WORK/upd-a.log" || fail "the ending does not say new sessions load the new plugin versions"
+grep -q -E '^  refresh +ok +refreshed 3 marketplaces, 6 plugin update commands completed$' "$WORK/upd-a.log" || fail "no refresh row naming 3 marketplaces and 6 plugin commands"
+grep -q -F -- "--history $C0 $C1" "$WORK/upd-a.log" || fail "no checkout-only comparison command"
+grep -q -x -F '  Installed sign-it@hov: 0.2.0 -> 0.2.2' "$WORK/upd-a.log" || fail "report did not use observed installed versions"
+grep -q -x -F '  0.2.1: Move the old fixture config.' "$WORK/upd-a.log" || fail "missing migration from an intermediate pin"
+grep -q -x -F '  New Claude Code sessions can load the installed plugin changes above.' "$WORK/upd-a.log" || fail "no restart guidance for a verified install change"
+grep -q -F 'No local marketplace pin evidence for 0.2.2' "$WORK/upd-a.log" || fail "missing warning about the differing installed target"
+! grep -q -F -- '-> 0.2.1' "$WORK/upd-a.log" || fail "the checkout pin was presented as installed"
 ok "marketplace and plugin updates are exactly hov, the two offered marketplaces that are added (not the user's own, not compound-engineering) and the 6 installed offered plugins, with no -y"
 grep -q -E '^  gh +ok +gh: 1\.0\.0 -> 2\.0\.0$' "$WORK/upd-a.log" || fail "gh was not updated 1.0.0 -> 2.0.0"
 [ "$("$HA/.local/bin/gh")" = "gh 2.0.0" ] || fail "the gh at ~/.local/bin is not 2.0.0"
 grep -q -E '^  uv +ok +uv: 1\.0\.0, current$' "$WORK/upd-a.log" || fail "uv at the pin was not reported current"
-grep -q -E '^  jsm +ok +jsm: 1\.0\.0, current$' "$WORK/upd-a.log" || fail "jsm at the pin was not reported current"
-grep -q -E "^  cass +skipped +cass: $HA/\.local/bin/cass has no hov-stack install record" "$WORK/upd-a.log" || fail "a cass nobody recorded was not left alone with its reason"
-[ "$("$HA/.local/bin/cass")" = by-hand ] || fail "the hand-placed cass was replaced"
+grep -q -E "^  jsm +skipped +jsm: $HA/\.local/bin/jsm has no hov-stack install record" "$WORK/upd-a.log" || fail "a jsm nobody recorded was not left alone with its reason"
+[ "$("$HA/.local/bin/jsm")" = by-hand ] || fail "the hand-placed jsm was replaced"
 ! grep -q -E 'steps? above (is|are) not finished' "$WORK/upd-a.log" || fail "a program left alone counted as an unfinished step"
-ok "gh moves 1.0.0 -> 2.0.0, uv and jsm are current, a cass hov-stack never installed is left alone, and none of that makes setup exit non-zero"
+ok "gh moves 1.0.0 -> 2.0.0, uv is current, a jsm hov-stack never installed is left alone, and none of that makes setup exit non-zero"
 want_uv=$(printf '%s\n' 'tool upgrade ast-grep-cli' 'tool upgrade synthetic-panel' "$OFFER_LINE" | LC_ALL=C sort)
 got_uv=$(grep -v -x -E 'tool (list|dir)' "$UA/calls" | LC_ALL=C sort)
 [ "$got_uv" = "$want_uv" ] || { diff <(printf '%s\n' "$want_uv") <(printf '%s\n' "$got_uv") || true; fail "uv was not asked for exactly the two upgrades and the offer's own line"; }
@@ -2151,6 +2238,7 @@ rc=0; upd_run "$UP/clone-a" "$HA" "$FA" "$UA" "$WORK/upd-a2.log" || rc=$?
 grep -q -E "^  checkout +ok +up to date at ${C1:0:7}\$" "$WORK/upd-a2.log" || { cat "$WORK/upd-a2.log"; fail "a second run did not report the checkout up to date"; }
 grep -q -E '^  gh +ok +gh: 2\.0\.0, current$' "$WORK/upd-a2.log" || fail "a second run did not find gh current"
 ! grep -q '^tool install ' "$UA/calls" || fail "a second run re-installed a uv tool that is at the offer's tag"
+! grep -q -E 'Installed (plugin version comparison|[^ ]+@)|Move the old fixture config|New Claude Code sessions|Checkout changes:' "$WORK/upd-a2.log" || fail "a no-op update reported a change or unavailable data"
 ok "a second --update finds the checkout up to date, gh current and the uv tool at its tag, and installs nothing"
 
 # 1b. A shallow clone (the README's `git clone --depth 1`) fast-forwards the same way.
@@ -2189,7 +2277,7 @@ if [ ! -e /usr/local/bin/uv ] && [ ! -e /opt/homebrew/bin/uv ]; then
   grep -q -E '^  uvtools +skipped +uv is not installed here' "$WORK/upd-s1.log" || fail "with no uv, there was no skip row for the uv tools"
   [ ! -s "$UP/uv-s1/calls" ] || fail "uv was called although none was installed"
 fi
-for t in gh uv cass jsm; do
+for t in gh uv jsm; do
   grep -q -E "^  $t +skipped +$t: not installed here; nothing to update\$" "$WORK/upd-s1.log" || fail "$t, not installed, was not reported as nothing to update"
 done
 ! grep -q 'jsm upgrade' "$WORK/upd-s1.log" || fail "the jsm upgrade line was printed with no jsm on PATH"
@@ -2233,8 +2321,12 @@ git init -q "$UP/outer"
 mkdir -p "$UP/outer/inner"
 cp -R "$SEED/." "$UP/outer/inner/"
 rm -rf "$UP/outer/inner/.git"
+touch "$UP/fake-ng/lose-version-list"
 UPD_TABLE=$T_NEW UPD_PATH='' upd_run "$UP/outer/inner" "$UP/home-ng2" "$UP/fake-ng" "$UP/uv-ng" "$WORK/upd-ng2.log" || { cat "$WORK/upd-ng2.log"; fail "setup --update inside another repository exited non-zero"; }
 grep -q -E "^  checkout +skipped +$UP/outer/inner is not the top of a git checkout" "$WORK/upd-ng2.log" || { cat "$WORK/upd-ng2.log"; fail "a copy inside another repository would pull that repository"; }
+grep -q -F 'fake: install inventory unavailable' "$WORK/upd-ng2.log" || fail "did not attempt the after inventory"
+grep -q -x -F '  Installed plugin version comparison unavailable: could not compare Claude Code lists.' "$WORK/upd-ng2.log" || fail "no fail-soft inventory warning"
+! grep -q -F 'New Claude Code sessions can load' "$WORK/upd-ng2.log" || fail "claimed new versions without an after inventory"
 ok "a directory that is not a git checkout, or sits inside another repository, is a skip row (setup never pulls the wrong repository)"
 
 # 4. A refusal by Claude Code is relayed and the other updates go on; a program that fails is
@@ -2244,6 +2336,7 @@ FF=$UP/fake-f
 UF=$UP/uv-f
 HFX=$UP/home-f
 new_update_fake "$FF"
+touch "$FF/upgrade-sign-it"
 echo 'papercut@hov' > "$FF/update-refuse"
 new_uvstate "$UF" same-rev
 mkdir -p "$HFX/.local/bin"
@@ -2253,11 +2346,13 @@ rc=0; UPD_TABLE=$T_BADGH UPD_PATH=$HFX/.local/bin upd_run "$UP/clone-f" "$HFX" "
 grep -q -E '^  gh +failed +install-release\.sh gh --update exited 1: ' "$WORK/upd-f.log" || fail "no failed row for gh"
 grep -q -F 'checksum mismatch for gh-2.0.0.tar.gz' "$WORK/upd-f.log" || fail "the checksum failure was not relayed"
 [ "$("$HFX/.local/bin/gh")" = "gh 1.0.0" ] || fail "a failed update changed the gh you had"
-for t in uv cass jsm; do grep -q -E "^  $t +(ok|skipped) " "$WORK/upd-f.log" || fail "$t's row is missing after gh failed"; done
+for t in uv jsm; do grep -q -E "^  $t +(ok|skipped) " "$WORK/upd-f.log" || fail "$t's row is missing after gh failed"; done
 grep -q -E '^  uvtools ' "$WORK/upd-f.log" || fail "the uv tools did not run after gh failed"
 ok "a program whose update fails is a failed row and exit 1, the copy you had is untouched, and the rest still runs"
 grep -q -F 'Error: papercut@hov declares a command and needs --accept-command to update' "$WORK/upd-f.log" || { cat "$WORK/upd-f.log"; fail "Claude Code's refusal was not relayed"; }
-grep -q -E '^  refresh +skipped +refreshed 3 marketplaces, updated 5 plugins; 0 marketplace and 1 plugin commands did not finish' "$WORK/upd-f.log" || { cat "$WORK/upd-f.log"; fail "the refresh row does not count the refused update"; }
+grep -q -E '^  refresh +skipped +refreshed 3 marketplaces, 5 plugin update commands completed; 0 marketplace and 1 plugin commands did not finish' "$WORK/upd-f.log" || { cat "$WORK/upd-f.log"; fail "the refresh row does not count the refused update"; }
+grep -q -F '0.2.1: Move the old fixture config.' "$WORK/upd-f.log" || fail "a refusal hid guidance for a successful upgrade"
+! grep -q -F 'Installed papercut@hov:' "$WORK/upd-f.log" || fail "reported a refused update as an installed change"
 [ "$(grep -c -x -E 'plugin update .* --scope user' "$FF/calls")" = 6 ] || { cat "$FF/calls"; fail "the updates after the refused one did not go on"; }
 ! grep -q -E ' -y|--accept-command' "$FF/calls" || fail "setup retried a refused update with -y or --accept-command"
 ok "a plugin update Claude Code refuses is relayed, never forced with -y, and the other 5 updates go on"

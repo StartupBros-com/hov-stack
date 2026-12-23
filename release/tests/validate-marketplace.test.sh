@@ -93,21 +93,21 @@ make_plugin() {
 }
 
 TOKEN_SHA="$(make_plugin token-eater 1.2.3 v1.2.3)"
-PRO_SHA="$(make_plugin pro-gate 2.0.0 v2.0.0)"
+RENT_SHA="$(make_plugin rent-check 2.0.0 v2.0.0)"
 OPTIMIZER_SHA="$(make_plugin harness-optimizer 0.2.0 v0.2.0)"
 
 write_manifest() {
-  local token_sha="$1" pro_sha="$2" token_id="$3" token_name="${4:-token-eater}" token_version="${5:-1.2.3}" token_tag="${6:-v1.2.3}"
+  local token_sha="$1" rent_sha="$2" token_id="$3" token_name="${4:-token-eater}" token_version="${5:-1.2.3}" token_tag="${6:-v1.2.3}"
   jq -n \
     --arg token_name "$token_name" --arg token_sha "$token_sha" --arg token_version "$token_version" --arg token_tag "$token_tag" --argjson token_id "$token_id" \
-    --arg pro_sha "$pro_sha" \
+    --arg rent_sha "$rent_sha" \
     '{
       name: "hov",
       owner: {name: "House of Vibe", url: "https://houseofvibe.ai"},
       metadata: {description: "Tools for builders.", version: "1.0.0"},
       plugins: [
         {name: $token_name, source: {source: "url", url: "https://github.com/StartupBros-com/token-eater.git", sha: $token_sha}, description: "Token eater.", metadata: {version: $token_version, releaseId: $token_id, releaseTag: $token_tag}},
-        {name: "pro-gate", source: {source: "url", url: "https://github.com/StartupBros-com/pro-gate.git", sha: $pro_sha}, description: "Pro gate.", metadata: {version: "2.0.0", releaseId: 20, releaseTag: "v2.0.0"}}
+        {name: "rent-check", source: {source: "url", url: "https://github.com/StartupBros-com/rent-check.git", sha: $rent_sha}, description: "Rent check.", metadata: {version: "2.0.0", releaseId: 20, releaseTag: "v2.0.0"}}
       ]
     }' >"$WORK/.claude-plugin/marketplace.json"
 }
@@ -133,7 +133,7 @@ validate() {
   (cd "$WORK" && MARKETPLACE_TEST_REMOTE_ROOT="$REMOTE_ROOT" ALLOW_LOCAL_FILE_REMOTES=1 "$VALIDATOR" "$@")
 }
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 expect_pass "valid syntax" validate syntax
 expect_pass "valid full fixture and U7 expectations" env EXPECTED_PLUGIN_NAME=token-eater EXPECTED_PLUGIN_VERSION=1.2.3 EXPECTED_RELEASE_ID=10 EXPECTED_RELEASE_TAG=v1.2.3 EXPECTED_SHA="$TOKEN_SHA" EXPECTED_PAYLOAD_PATHS=.claude-plugin/plugin.json,skills/token-eater/SKILL.md bash -c 'cd "$1" && MARKETPLACE_TEST_REMOTE_ROOT="$2" ALLOW_LOCAL_FILE_REMOTES=1 "$3" full' _ "$WORK" "$REMOTE_ROOT" "$VALIDATOR"
 
@@ -148,7 +148,7 @@ expect_fail "harness-optimizer cannot change repository owner" validate syntax
 # on these fixtures so the failure is the contract itself, never tag resolution.
 write_unreleased_manifest() {
   local sha="$1"
-  write_manifest "$sha" "$PRO_SHA" 10
+  write_manifest "$sha" "$RENT_SHA" 10
   jq 'del(.plugins[0].metadata)' "$WORK/.claude-plugin/marketplace.json" >"$TMP/unreleased.json"
   mv "$TMP/unreleased.json" "$WORK/.claude-plugin/marketplace.json"
 }
@@ -226,7 +226,7 @@ printf -- '---\ntype: regex\npattern: hi\n---\n' >"$TMP/token-eater/evals/smoke/
 jq '. + {experimental: {evals: "evals"}}' "$TMP/token-eater/.claude-plugin/plugin.json" >"$TMP/evals-manifest.json"
 mv "$TMP/evals-manifest.json" "$TMP/token-eater/.claude-plugin/plugin.json"
 publish_fixture_commit 'ship a plugin eval suite'
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 expect_pass "default branch carrying evals/ and experimental.evals accepted" validate full
 rm -rf "$TMP/token-eater/evals"
 
@@ -270,73 +270,73 @@ expect_pass "restored default branch announcement contract" validate full
 printf '{broken\n' >"$WORK/.claude-plugin/marketplace.json"
 expect_fail "malformed JSON" validate syntax
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 expect_pass "private sources stay syntax-only and network-free" env MARKETPLACE_MANIFEST="$WORK/.claude-plugin/marketplace.json" "$VALIDATOR" syntax
 expect_fail "local file remotes require explicit override" env MARKETPLACE_MANIFEST="$WORK/.claude-plugin/marketplace.json" MARKETPLACE_TEST_REMOTE_ROOT="$REMOTE_ROOT" "$VALIDATOR" full
 
 BAD_SHA="0000000000000000000000000000000000000000"
-write_manifest "$BAD_SHA" "$PRO_SHA" 10
+write_manifest "$BAD_SHA" "$RENT_SHA" 10
 expect_fail "unreachable SHA" validate full
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 (cd "$WORK" && git init -q && git config user.name Fixture && git config user.email fixture@example.com && git add .claude-plugin/marketplace.json && git commit -qm base)
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 9
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 9
 expect_fail "release metadata rollback" env BASE_REF=HEAD MARKETPLACE_MANIFEST=.claude-plugin/marketplace.json MARKETPLACE_TEST_REMOTE_ROOT="$REMOTE_ROOT" ALLOW_LOCAL_FILE_REMOTES=1 bash -c 'cd "$1" && "$2" syntax' _ "$WORK" "$VALIDATOR"
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 11 token-eater 1.2.2 v1.2.2
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 11 token-eater 1.2.2 v1.2.2
 expect_fail "newer release id cannot downgrade semver" env BASE_REF=HEAD MARKETPLACE_MANIFEST=.claude-plugin/marketplace.json bash -c 'cd "$1" && "$2" syntax' _ "$WORK" "$VALIDATOR"
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 11 token-eater 1.2.3 v1.2.3
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 11 token-eater 1.2.3 v1.2.3
 expect_fail "newer release id requires semver increase" env BASE_REF=HEAD MARKETPLACE_MANIFEST=.claude-plugin/marketplace.json bash -c 'cd "$1" && "$2" syntax' _ "$WORK" "$VALIDATOR"
 
-write_manifest "$PRO_SHA" "$PRO_SHA" 10
+write_manifest "$RENT_SHA" "$RENT_SHA" 10
 expect_fail "equal release id cannot change source" env BASE_REF=HEAD MARKETPLACE_MANIFEST=.claude-plugin/marketplace.json bash -c 'cd "$1" && "$2" syntax' _ "$WORK" "$VALIDATOR"
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 jq '(.plugins[] | select(.name == "token-eater") | .source.url) = "https://github.com/attacker/token-eater.git"' "$WORK/.claude-plugin/marketplace.json" > "$TMP/wrong-source.json"
 mv "$TMP/wrong-source.json" "$WORK/.claude-plugin/marketplace.json"
 expect_fail "approved plugin cannot change repository owner" validate syntax
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10 wrong-name
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10 wrong-name
 expect_fail "pinned manifest name mismatch" validate full
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10 token-eater 1.2.4 v1.2.4
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10 token-eater 1.2.4 v1.2.4
 expect_fail "pinned manifest version mismatch" validate full
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10 token-eater 1.2.3 v9.9.9
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10 token-eater 1.2.3 v9.9.9
 expect_fail "release tag mismatch" validate syntax
 
-write_manifest "${TOKEN_SHA^^}" "$PRO_SHA" 10
+write_manifest "${TOKEN_SHA^^}" "$RENT_SHA" 10
 expect_fail "uppercase SHA rejected" validate syntax
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 jq '.plugins += [.plugins[0]]' "$WORK/.claude-plugin/marketplace.json" >"$TMP/duplicate.json"
 mv "$TMP/duplicate.json" "$WORK/.claude-plugin/marketplace.json"
 expect_fail "duplicate plugin names" validate syntax
 
 # --- card block (Tool Drop copy lives in the manifest; shape-gated here) ---
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 jq '.plugins[0].card = {rows: ["one", "two", "three"], run: "Then run it"}' "$WORK/.claude-plugin/marketplace.json" >"$TMP/card-ok.json"
 mv "$TMP/card-ok.json" "$WORK/.claude-plugin/marketplace.json"
 expect_pass "valid card block accepted" validate syntax
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 jq '.plugins[0].card = {rows: ["one", "two"], run: "Then run it"}' "$WORK/.claude-plugin/marketplace.json" >"$TMP/card-tworows.json"
 mv "$TMP/card-tworows.json" "$WORK/.claude-plugin/marketplace.json"
 expect_fail "card must carry exactly three rows" validate syntax
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 jq --arg long "$(printf 'x%.0s' $(seq 1 181))" '.plugins[0].card = {rows: [$long, "two", "three"], run: "Then run it"}' "$WORK/.claude-plugin/marketplace.json" >"$TMP/card-longrow.json"
 mv "$TMP/card-longrow.json" "$WORK/.claude-plugin/marketplace.json"
 expect_fail "card row over 180 chars rejected" validate syntax
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 jq '.plugins[0].card = {rows: ["one", "two", "three"], run: "Then run it", banner: "nope"}' "$WORK/.claude-plugin/marketplace.json" >"$TMP/card-unknown.json"
 mv "$TMP/card-unknown.json" "$WORK/.claude-plugin/marketplace.json"
 expect_fail "unknown card key rejected" validate syntax
 
-write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
 jq '.plugins[0].card = {rows: ["one", "two", "three"]}' "$WORK/.claude-plugin/marketplace.json" >"$TMP/card-norun.json"
 mv "$TMP/card-norun.json" "$WORK/.claude-plugin/marketplace.json"
 expect_fail "card without run line rejected" validate syntax
@@ -401,11 +401,11 @@ add_pack_plugin() {
 
 SIGN_SHA="$(add_subdir_plugin sign-it 0.5.0)"
 PACK_SHA="$(add_pack_plugin 0.1.0)"
-PRO_SUBDIR_SHA="$(add_subdir_plugin pro-gate 2.1.0)"
+RENT_SUBDIR_SHA="$(add_subdir_plugin rent-check 2.1.0)"
 
-# The url fixtures (token-eater 10, pro-gate 20) plus two git-subdir entries.
+# The url fixtures (token-eater 10, rent-check 20) plus two git-subdir entries.
 write_mixed_manifest() {
-  write_manifest "$TOKEN_SHA" "$PRO_SHA" 10
+  write_manifest "$TOKEN_SHA" "$RENT_SHA" 10
   jq --arg url "$MONOREPO_URL" --arg sign_sha "$SIGN_SHA" --arg pack_sha "$PACK_SHA" '.plugins += [
     {name: "sign-it", source: {source: "git-subdir", url: $url, path: "plugins/sign-it", sha: $sign_sha}, description: "Sign it.", metadata: {version: "0.5.0", releaseId: 40, releaseTag: "sign-it--v0.5.0"}},
     {name: "hov-stack", source: {source: "git-subdir", url: $url, path: "plugins/hov-stack", sha: $pack_sha}, description: "The stack.", metadata: {version: "0.1.0", releaseId: 50, releaseTag: "hov-stack--v0.1.0"}}
@@ -579,18 +579,44 @@ write_mixed_manifest
 mutate_manifest '(.plugins[] | select(.name == "sign-it")) |= (.name = "hov" | .source = {source: "url", url: "https://github.com/StartupBros-com/hov-stack.git", sha: .source.sha} | .metadata.releaseTag = "v0.5.0")'
 expect_fail_reason "hov is admitted only as a git-subdir entry" "plugin hov is not approved for this marketplace" validate syntax
 
+# A retired plugin leaves the list and stays in renames, which is how Claude Code
+# tells an installed copy that it is gone rather than missing.
+write_mixed_manifest
+mutate_manifest '.plugins |= map(select(.name != "rent-check")) | .renames = {"rent-check": null}'
+expect_pass "a retired plugin recorded in renames passes" validate syntax
+mutate_manifest '.renames = {"rent-check": "sign-it"}'
+expect_pass "a rename to a listed plugin passes" validate syntax
+mutate_manifest '.renames = {"rent-check": "nowhere"}'
+expect_fail_reason "a rename to an unlisted plugin rejected" "renames must map an unlisted plugin name to null or to a listed plugin: rent-check" validate syntax
+mutate_manifest '.renames = {"sign-it": null}'
+expect_fail_reason "a listed plugin recorded as retired rejected" "renames must map an unlisted plugin name to null or to a listed plugin: sign-it" validate syntax
+mutate_manifest '.renames = ["rent-check"]'
+expect_fail_reason "renames that is not an object rejected" "marketplace manifest has an invalid shape" validate syntax
+
+# Against a base: a plugin that disappears without a renames entry, or a
+# retired name dropped from renames, would leave an installed copy failing to load.
+write_mixed_manifest
+(cd "$WORK" && git add .claude-plugin/marketplace.json && git commit -qm 'base that lists rent-check')
+mutate_manifest '.plugins |= map(select(.name != "rent-check"))'
+expect_fail_reason "a plugin removed without a renames entry rejected" 'neither listed nor in renames: rent-check (docs/release/plugin-release-recipe.md, "Retiring a plugin")' validate_against_base
+mutate_manifest '.renames = {"rent-check": null}'
+expect_pass "a plugin removed with a renames entry passes against its base" validate_against_base
+(cd "$WORK" && git add .claude-plugin/marketplace.json && git commit -qm 'base that retired rent-check')
+mutate_manifest 'del(.renames)'
+expect_fail_reason "a retired name dropped from renames rejected" "neither listed nor in renames: rent-check" validate_against_base
+
 # Transition cases against a committed mixed base: the only permitted shape
 # change is url to git-subdir with a new release id and the prefixed tag.
 write_mixed_manifest
 (cd "$WORK" && git add .claude-plugin/marketplace.json && git commit -qm 'mixed base')
 
 write_mixed_manifest
-mutate_manifest --arg url "$MONOREPO_URL" --arg sha "$PRO_SUBDIR_SHA" '(.plugins[] | select(.name == "pro-gate")) |= (.source = {source: "git-subdir", url: $url, path: "plugins/pro-gate", sha: $sha} | .metadata = {version: "2.1.0", releaseId: 21, releaseTag: "pro-gate--v2.1.0"})'
+mutate_manifest --arg url "$MONOREPO_URL" --arg sha "$RENT_SUBDIR_SHA" '(.plugins[] | select(.name == "rent-check")) |= (.source = {source: "git-subdir", url: $url, path: "plugins/rent-check", sha: $sha} | .metadata = {version: "2.1.0", releaseId: 21, releaseTag: "rent-check--v2.1.0"})'
 expect_pass "url to git-subdir with a new release id and the prefixed tag passes" validate_against_base
 
 write_mixed_manifest
-mutate_manifest --arg url "$MONOREPO_URL" --arg sha "$PRO_SUBDIR_SHA" '(.plugins[] | select(.name == "pro-gate")) |= (.source = {source: "git-subdir", url: $url, path: "plugins/pro-gate", sha: $sha} | .metadata = {version: "2.0.0", releaseId: 20, releaseTag: "pro-gate--v2.0.0"})'
-expect_fail_reason "same-id shape change rejected" "plugin pro-gate changed immutable metadata for releaseId 20" validate_against_base
+mutate_manifest --arg url "$MONOREPO_URL" --arg sha "$RENT_SUBDIR_SHA" '(.plugins[] | select(.name == "rent-check")) |= (.source = {source: "git-subdir", url: $url, path: "plugins/rent-check", sha: $sha} | .metadata = {version: "2.0.0", releaseId: 20, releaseTag: "rent-check--v2.0.0"})'
+expect_fail_reason "same-id shape change rejected" "plugin rent-check changed immutable metadata for releaseId 20" validate_against_base
 
 write_mixed_manifest
 mutate_manifest '(.plugins[] | select(.name == "sign-it") | .source.path) = "plugins/sign-it-old"'
@@ -599,12 +625,12 @@ mutate_manifest '(.plugins[] | select(.name == "sign-it") | .source.path) = "plu
 expect_fail_reason "same-id path change rejected" "plugin sign-it git-subdir entry path must be plugins/sign-it" validate_against_base
 
 write_mixed_manifest
-mutate_manifest --arg url "$MONOREPO_URL" --arg sha "$PRO_SUBDIR_SHA" '(.plugins[] | select(.name == "pro-gate")) |= (.source = {source: "git-subdir", url: $url, path: "plugins/pro-gate", sha: $sha} | .metadata = {version: "2.1.0", releaseId: 21, releaseTag: "v2.1.0"})'
-expect_fail_reason "new-id shape change with a v-tag rejected" "plugin pro-gate metadata.releaseTag does not match metadata.version for a git-subdir entry" validate_against_base
+mutate_manifest --arg url "$MONOREPO_URL" --arg sha "$RENT_SUBDIR_SHA" '(.plugins[] | select(.name == "rent-check")) |= (.source = {source: "git-subdir", url: $url, path: "plugins/rent-check", sha: $sha} | .metadata = {version: "2.1.0", releaseId: 21, releaseTag: "v2.1.0"})'
+expect_fail_reason "new-id shape change with a v-tag rejected" "plugin rent-check metadata.releaseTag does not match metadata.version for a git-subdir entry" validate_against_base
 
 write_mixed_manifest
-mutate_manifest --arg url "$MONOREPO_URL" --arg sha "$PRO_SUBDIR_SHA" '(.plugins[] | select(.name == "pro-gate")) |= (.source = {source: "git-subdir", url: $url, path: "plugins/pro-gate-old", sha: $sha} | .metadata = {version: "2.1.0", releaseId: 21, releaseTag: "pro-gate--v2.1.0"})'
-expect_fail_reason "new-id shape change with the wrong path rejected" "plugin pro-gate git-subdir entry path must be plugins/pro-gate" validate_against_base
+mutate_manifest --arg url "$MONOREPO_URL" --arg sha "$RENT_SUBDIR_SHA" '(.plugins[] | select(.name == "rent-check")) |= (.source = {source: "git-subdir", url: $url, path: "plugins/rent-check-old", sha: $sha} | .metadata = {version: "2.1.0", releaseId: 21, releaseTag: "rent-check--v2.1.0"})'
+expect_fail_reason "new-id shape change with the wrong path rejected" "plugin rent-check git-subdir entry path must be plugins/rent-check" validate_against_base
 
 write_mixed_manifest
 mutate_manifest --arg sha "$TOKEN_SHA" '(.plugins[] | select(.name == "sign-it")) |= (.source = {source: "url", url: "https://github.com/StartupBros-com/sign-it.git", sha: $sha} | .metadata = {version: "0.5.1", releaseId: 41, releaseTag: "v0.5.1"})'

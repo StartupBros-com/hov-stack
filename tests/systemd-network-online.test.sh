@@ -69,7 +69,6 @@ SYSD=systemd
 USERD=systemd/user
 SCRIPT=scripts/net-ready.sh
 UNITS=(
-  cass-release-promote
   codex-auto-update
   dcg-auto-update
   mcp-servers-update
@@ -407,7 +406,7 @@ if command -v systemd-analyze >/dev/null 2>&1; then
            -e 's|^ExecCondition=.*|ExecCondition=/bin/true|' "$f"
   done
   if systemd-analyze verify "${verify_args[@]}" "$TMP/verify/harness-unit-failure-alert@.service" 2>"$TMP/verify.err"; then
-    ok "5: systemd-analyze verify accepts the six services and their timers"
+    ok "5: systemd-analyze verify accepts the five services and their timers"
   else
     bad "5: systemd-analyze verify rejected a unit: $(cat "$TMP/verify.err")"
   fi

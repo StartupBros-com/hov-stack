@@ -10,9 +10,29 @@
 #   - commits on a detached HEAD, which sit on no ref once the worktree's reflog
 #     goes with it.
 #
+# And one thing a removal breaks: a Docker container that bind-mounts the
+# worktree (hov-stack#1413; wt_container_hold below).
+#
 # Sourced, never executed. Callers must fail closed if this file is missing.
 
 WT_PRESERVE_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+
+# Neither status nor a WIP commit vouches for edits hidden by assume-unchanged
+# or skip-worktree. Share hov-rm's byte check; an incomplete listing, missing
+# helper or timeout must never be mistaken for an empty list.
+wt_skipped_clean() (
+  set -o pipefail
+  # WT_SWEEP_LIB can point at a separate copy of scripts/lib. Resolve the
+  # checker alongside the calling script, never relative to the target tree.
+  local caller
+  caller=$(readlink -f -- "${BASH_SOURCE[1]}") || return 1
+  unset "${!GIT_@}"
+  export GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1
+  local timer=timeout
+  command -v timeout >/dev/null || timer=gtimeout
+  "$timer" 5 git --no-optional-locks -c core.fsmonitor=false -C "$1" ls-files -v --stage -z |
+    "$timer" 5 python3 -I -S "${caller%/*}/../tools/hov-guard/redirects/keep/skipped.py" "$@"
+)
 
 # Prints why a Claude Code session holds worktree $1 and returns 0, or prints any
 # `resumable:` notes and returns 1. $2, when set, is a session id that never counts
@@ -42,6 +62,28 @@ wt_session_hold() {
        esac
        return 0 ;;
     *) printf 'session check unavailable (exit %s); treating as held' "$rc"; return 0 ;;
+  esac
+}
+
+# Prints why worktree $1 is held by Docker ("bind-mounted by docker container(s):
+# name (state), ...") and returns 0; returns 1 when no container bind-mounts it
+# (hov-stack#1413). A
+# container runs as root in its own mount namespace, so alive()'s procfs walk
+# never sees it. On 2026-12-14 wt-sweep removed a project's worktree under a running
+# Supabase stack: the stack ran on the deleted inodes until its next start, when
+# docker re-created each source as an empty root-owned directory and Kong exited
+# 127. Docker not installed or no daemon reads as none; any other failure reads as
+# held, like alive(). WT_DOCKER_BIN names the docker CLI (tests).
+wt_container_hold() {
+  local out rc
+  out=$(python3 "$WT_PRESERVE_DIR/docker_mounts.py" --docker "${WT_DOCKER_BIN:-docker}" -- "$1" 2>&1); rc=$?
+  case $rc in
+    0) printf 'bind-mounted by docker container(s): '
+       printf '%s\n' "$out" | awk '{print $1 " " $2}' | sort -u | paste -sd, - | sed 's/,/, /g' | tr -d '\n'
+       return 0 ;;
+    1) return 1 ;;
+    *) printf 'docker check unavailable (exit %s: %s); treating as held' "$rc" "$(printf '%s' "$out" | tail -n1)"
+       return 0 ;;
   esac
 }
 
@@ -94,8 +136,8 @@ wt_cache_only() {
 # overwritten), and verifies each copy byte for byte. A .context/ file lands under
 # dot-context/ there. $3 is DRY_RUN, $4 the date stamp. Returns 0 when there is
 # nothing to copy or every copy verified; otherwise the caller must keep the
-# worktree. Two places are rescued: .claude/deliverables/, where the global
-# CLAUDE.md sends files the operator reads, and .context/, where compound-
+# worktree. Two places are rescued: .claude/deliverables/, for files the
+# operator reads (harness/deliverable-locations.md), and .context/, where compound-
 # engineering skills keep state meant to outlive a run (experiment logs, specs,
 # digests), which their own docs say no commit, branch or push preserves. Other
 # ignored files (caches, builds, node_modules) are regenerable and still go with

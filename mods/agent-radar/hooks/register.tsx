@@ -2,7 +2,7 @@
 //   The band above the prompt has one live line per running subagent: status, time, tool
 //   count and what it is doing right now; a finished one shows a check for 30 s. A toast
 //   says when each finishes. /radar opens a pane with every agent and its messages.
-//   Delegated work this session started outside itself (Codex, a Pro review, CE's peer, a
+//   Delegated work this session started outside itself (Codex, CE's peer, a
 //   headless Claude) gets a line too, and a toast when its process ends: ./delegates.ts.
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'

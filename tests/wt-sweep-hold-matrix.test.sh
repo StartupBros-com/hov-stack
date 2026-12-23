@@ -249,7 +249,7 @@ sweep(){ # $1 index cache dir  [$2 IDLE_RELEASE_HOURS]
     IDLE_RELEASE_HOURS="${2:-24}" bash "$SCRIPT" 2>&1
 }
 # The worktree path each plan removal names, one per line, sorted.
-removals(){ grep -o "worktree remove --force '[^']*'" <<<"$1" | sed "s/.*--force '//; s/'\$//" | sort; }
+removals(){ grep -Eo "worktree remove( --force)? '[^']*'" <<<"$1" | sed "s/^[^']*'//; s/'\$//" | sort; }
 # Strip `ts` from every index entry in $1, as an older helper writes them; print how many had one.
 strip_ts(){ python3 - "$1" <<'PY'
 import glob, json, sys

@@ -17,6 +17,10 @@ shows nothing (the session env carries `BROWSER=true`).
 That is the whole per-skill text. Everything below is the reasoning and the edge cases;
 skills do not restate it.
 
+A page for the operator can be written as Markdown from ready-made parts (big numbers, bars, a
+trend line, steps, side-by-side panels, a fold): `open-deliverable --kit` lists them, and the
+opener renders such a page to designed HTML ("Page blocks and the measured line" below).
+
 ## Tiers
 
 | Tier | Path | Tracked | Deletion | Consumer |
@@ -43,8 +47,8 @@ app repo, twenty background sessions had a report write refused this way between
 and 2026-11-14: ten then wrote the report inside a worktree, five in
 `~/.claude/deliverables/`, one in the main checkout after all, one only in its job's temp
 directory, and three left no report file that their transcripts show. A worktree made only
-to hold a report is a branch with neither an issue nor a PR, which `CLAUDE.md` calls
-invisible work. A job already in a worktree writes in that worktree, as below.
+to hold a report is a branch with neither an issue nor a PR, which nobody
+sees. A job already in a worktree writes in that worktree, as below.
 
 Choosing a tier: if the file exists so the operator can look at it once, it is Reviewable.
 If it exists so a future reader of the repo finds it, it is Durable and goes through a PR.
@@ -75,8 +79,8 @@ and a handoff task wrote Markdown.
 ## Format
 
 A page the operator reads (a report, an explainer, an audit) is designed HTML. A file an agent
-reads next (a plan, a handoff, notes) is Markdown. `CLAUDE.md` says so in one sentence, and the
-wording of that sentence is measured: change it only with a new run.
+reads next (a plan, a handoff, notes) is Markdown. Where a host's rules say so in one sentence,
+the wording of that sentence is measured: change it only with a new run.
 
 Before 2026-11-26 the sentence named the folder and the opener but no format, and reports for
 the operator came out as Markdown (383 Markdown opens against 221 HTML between 2026-10-19 and
@@ -180,7 +184,7 @@ described below.
 
 | Host | Route | Verified |
 |---|---|---|
-| WSL2 | Brave's own executable under the Windows user's AppData (or Program Files), launched detached with `file://wsl.localhost/<distro>/<abs path>`; without Brave, `cmd.exe /c start` on the Windows path (the default browser, Edge on this host) | 2026-09-03: window titled with the test page in the operator's daily Brave |
+| WSL2 | Brave's own executable under the Windows user's AppData (or Program Files), launched detached with `file://wsl.localhost/<distro>/<abs path>`; without Brave, `cmd.exe /c start` on the Windows path (the default browser, Edge on this host). Before either it reads the binfmt_misc table: when Windows programs cannot start (WSLInterop missing or off, dotfiles #1646) it prints `not shown:` with the reason and the restore command and exits 3 instead of a false `launched:` | 2026-09-03: window titled with the test page in the operator's daily Brave; 2026-12-04: same with the check in place, and the refusal against a fake table |
 | macOS | `open -a "Brave Browser"` when installed, else `open` | untested |
 | Linux desktop | `brave-browser`, `brave`, `google-chrome`, `chromium`, `chromium-browser`, or `firefox` on PATH, else `xdg-open` with `BROWSER` unset | untested |
 | Headless or SSH | prints the path and URL, exits 3; the skill reports the path | by design |
@@ -221,7 +225,7 @@ each total. `trend lines` puts up to four named lines on one scale. These varian
 header row rather than guessing whether the first row is data. `range` shows values and bounds,
 with an optional named reference line. `meter` shows a count out of a whole, a percentage or a
 rank; `timeline` shows dated events rather than undated steps. `table` adds status chips and row
-tones without counting as a picture or escaping the table limits. Multi-series charts include
+tones without counting as a picture. Multi-series charts include
 an expandable data table. The kit gives their syntax; [the fictional data-page example](../docs/examples/deliverable-data.md)
 can be opened with `open-deliverable docs/examples/deliverable-data.md` from the checkout.
 
@@ -240,57 +244,50 @@ separation, normal-vision separation and 3:1 mark contrast. Labels stay in text 
 on fills use a contrasting light or dark ink. This checks colour, not layout or comprehension.
 
 **The count.** `open-deliverable --measure <page.md|page.html>` opens nothing and prints one
-line, `page: 412 words, 3 pictures, 22 words before the first one (within budget)`, then one
-`over:` line for each limit the page is past and two lines on how to fix it. The limits are
-`LIMITS` in `lib/deliverable-render.js`:
+line of facts, `page: 412 words, 3 pictures, 22 words before the first one`, then one `fix:`
+line for each part that could not be drawn as written: a `trend` with one point, an `svg` with
+no drawing, a cell a part has no place for. It passes no verdict on length, because a page has
+no word budget. From 2026-12-01 to 2026-12-04 it had one (700 words showing, the answer within
+the first 60, a picture once past 350 words, tables of at most 5 columns and 12 rows), and the
+operator had it removed: "The one line: why it was on, and why it went" below.
 
-| Limit | Value |
-|---|---|
-| Words showing (text in a fold is counted apart) | 700 |
-| Words before the first picture or section | 60 |
-| Words a page may reach with no picture | 350 |
-| Table size | 5 columns, 12 rows |
-| Characters in a `stats` big number | 12 |
+The numbers left in the renderer say how a part is drawn, not how long a page may be:
 
-The first four are the operator's reading target, a page read in about two minutes with the
-answer first and pictures over paragraphs, made countable. They are not thresholds learned from
-which pages a reader liked. The fifth is where a big number stops fitting its card.
+| Bound | Value | Past it |
+|---|---|---|
+| Characters in a `stats` big number | 12 | still drawn, but every number in its block shrinks to fit the longest; `--measure` names it |
+| A `graph` | 12 nodes, 18 edges | not drawn: its source shows as text; `--measure` names it |
+| Series in one chart | 4 | the rest are left out (the four colours were checked as a set); `--measure` names it |
 
-The count measures length and where the answer sits. It does not measure whether a page is
-clear, and no reader has compared a page within the limits with one past them.
+The page itself carries no note, so a plain open of such a page shows only the source or the
+four series: measure before opening.
+
+A graph label has no length limit: it wraps 18 characters to a line and its box grows taller.
+The 72-character limit it had until 2026-12-04 refused labels the layout could already draw.
+The node and edge limits stay because every box sits in one row or column: 12 boxes are
+already 2,666 pixels wide, so a bigger graph needs a layout that wraps into rows, not a
+higher number.
+
+The count measures length and where the answer sits, not whether a page worked for its reader.
 
 On a Markdown page the title is not counted and headings and block text are. A hand-written
 HTML page is counted from its text, with `<details>` as the fold. Its pictures are `svg`, `img`
 and `canvas` elements, a `<figure>`, and any element marked `role="img"`. A chart drawn from
 styled boxes with neither mark is not seen, and the count then says the page has no picture.
 
-**The one line after an open.** An open of a local page that is past a limit, or that has a
-block needing a fix, prints one line after the launch line. An open of any other page prints
-nothing more. For a page past two limits:
-
-```
-over the page budget: 2305 words on the page (budget 700); no picture. It is open as it is. `open-deliverable --measure <path>` says how to fix it; `open-deliverable --kit` lists ready-made parts.
-```
-
-It names each limit the page is past, without the advice. A block that reported a problem is
-named too, apart from the limits, since a broken block is not a matter of budget: a page within
-every limit gets `a stats block needs a fix. It is open as it is. ...`, and a page past one gets
-`over the page budget: ... . Also, a stats block needs a fix. ...`.
-
-The page is already open when the line is worked out, and a caller may wait only seconds for
-the command to return, so three kinds of file are opened and left unmeasured, with no line: a
-file over 20 MB, a page that takes more than a second and a half to measure (the time does not
-follow the size: 2.8 MB of unclosed `<table>` tags took 39 seconds), and anything that is not
-a regular file, such as a named pipe. The size and time limits belong to the one line only.
-`--measure` has neither, and nor does `DELIVERABLE_MEASURE=1`: with it set, an open of that
-2.8 MB page waits the 39 seconds and then prints the count.
-
-`DELIVERABLE_MEASURE=0` turns the line off. `DELIVERABLE_MEASURE=1` prints the whole count
-after every open instead; that stays opt-in, for the reason the test below gives. Why the one
-line is on, what has not been shown about it, and the rule that decides whether it stays:
-"The one line: why it is on, and when it goes" below.
+**After an open.** An open prints its launch line and nothing more. `DELIVERABLE_MEASURE=1`
+prints the count after every open of a local page as well; `DELIVERABLE_MEASURE=0`, which
+turned the one line off while it was on, is still accepted and changes nothing. The opt-in count
+reads only regular files, so a named pipe with a page's name is not waited on; it has no size or
+time limit of its own. The page that took 39 seconds to measure on 2026-12-01 (2.8 MB of
+unclosed `<table>` tags) was slow in the table-size count, which went with the budget; it now
+measures in 0.07 seconds, and a 20 MB page in 0.55 (2026-12-04). `tests/deliverable-blocks.test.sh`
+holds the first under 5 seconds.
 
 ### The test, and what it does not show
+
+This run used the page budget that was removed on 2026-12-04: "within the limits" below means
+within that budget.
 
 A first run on 2026-11-30 was not valid. One stand-in script played every version of the
 opener, all six report sessions read its source, and so every group saw the same advice. It was
@@ -371,14 +368,15 @@ not been run past an agent:
   neighbours', and a longer number was drawn smaller than the rest of its row. The cards of a
   row now share their lines, and every number in a block is drawn at one size.
 
-Why the count is kept although it is advisory: its consumer is the agent about to open a page.
-It gates nothing. The defect it names is a page for the operator that runs long and puts the
-answer late, which is what the opener before this change produced in 4 of 4 runs here. It goes
-when the operator changes the reading target (edit `LIMITS`) or a later run shows that agents
-which measure write pages no closer to it. `tests/deliverable-blocks.test.sh` holds the blocks,
-the counting, the limits stated in the help text and the SVG filter in place.
+Why the count is kept: its consumer is an agent that wants to know what a reader faces before
+it opens a page (`/show-me` runs it), and its fix lines catch a part that did not draw. It gates
+nothing and judges no length. It goes when nothing runs `--measure` or `DELIVERABLE_MEASURE=1`.
+`tests/deliverable-blocks.test.sh` holds the blocks, the counting, the drawing bounds stated in
+the parts list, the absence of a budget and the SVG filter in place.
 
-### The one line: why it is on, and when it goes
+### The one line: why it was on, and why it went
+
+The line was on from 2026-12-01 to 2026-12-04; what ended it is at the end of this section.
 
 The test above left one case unseen: a session that opens a long page without having read the
 help. The reference host then showed that case in real use. In the eight hours after the blocks
@@ -425,13 +423,43 @@ The rule that decides whether it stays, declared on 2026-12-01 before the line w
 - Otherwise the default goes back to silent, and `DELIVERABLE_MEASURE=1` remains for a session
   that wants the count.
 
+**Result, 2026-12-04: stopped at 7 of 10, and the budget removed.** The count stopped at 7
+qualifying pages, measured with the renderer at `f22d2c4` by `over_line_judge.py`, a read-only
+script outside the repo, deleted on 2026-12-04 once this result was recorded. Its first version missed one open; the fix was recorded on #1042.
+
+- 1 of 7 ended within the limits; 7 of 7 were opened no more than twice.
+- The six pages past a limit belonged to sessions no longer running, so at most 4 of 10 could
+  end within. The line could not stay, and on the operator's go the count stopped at 7 with the
+  outcome the rule gives: the default back to silent.
+- Separately, asked what the limits were, the operator said "I am not sure we want hardcoded
+  character limits or anything like that". So the budget went with the line instead of staying
+  behind `DELIVERABLE_MEASURE=1`, and `--measure` reports facts only.
+
+What the seven show, observations rather than tests:
+
+- 4 of the 7 had no edit, measure or reopen of the page after the line. 3 were edited: one was
+  reopened within the limits, one cut from 1,462 words to 611, one stayed at 2,804.
+- 4 of the 7 were plans (a `ce-plan` folder or a `-plan` name): files for the next agent, which
+  the page budget was never meant for. The opener cannot tell them from a page.
+- What the operator typed next, over 15 pages opened from 2026-12-01 to 2026-12-04 (these seven
+  and nine from sessions started after the parts shipped, one page in both): a go-ahead on 6
+  pages of 503 to 2,804 words, a question, pushback or new direction on 6 of 814 to 5,432, and
+  nothing about the page on 3 (two with no reply at all, one with only "any movement on any of
+  our issues/problems?" 17 hours later). Word counts are the files as they stand on 2026-12-04. Each of the first two
+  groups held one page built from parts. The questions asked for a missing fact or the main
+  number ("what number is most important in the table?"). His reply also answers the session's
+  chat message, so this cannot isolate the page.
+- The line also named a part that needed a fix ("a stats block needs a fix"). The rule never
+  counted that half. It went with the line; `--measure` and `DELIVERABLE_MEASURE=1` still print
+  it.
+
 ## Deliberately not built
 
 Nothing counts what agents open. The tests above run in CI and catch the renderer or the count
 breaking; they cannot catch agents drifting, as they did from HTML to Markdown in October 2026.
 A line logged per open and a weekly count of the mix would, and is not built because nothing
-reads such a log yet. The opener does not hold a page back when it is past a limit either: it
-opens every page, and the one line and the count only report.
+reads such a log yet. The opener does not hold a page back either: it opens every page, and
+the count only reports.
 
 No PreToolUse hook rewriting Write destinations. Hooks do already match the Write tool
 (`settings-guard.js` guards settings files, `auto-format.js` formats after edits), so the
@@ -472,7 +500,24 @@ rule from the always-on sentence in CLAUDE.md and get fixed when they actually d
 
 ## The measurement
 
-Rerun the 2026-09-02 scan in thirty days: `find ~ -maxdepth 3 -name '*.html' -mtime -30` plus
-an untracked-file pass over `~/SITES/*` for HTML and report files outside
-`.claude/deliverables/`, `docs/`, or a named external workspace. Baseline fourteen.
-Success is zero net-new strays and no writes to `~/reports/` in eli5 or show-me transcripts.
+The scan: `find ~ -maxdepth 3 -name '*.html'` plus `git ls-files --others --exclude-standard`
+in every `~/SITES/*` checkout and worktree, keeping HTML, PDF and report-named Markdown outside
+`.claude/deliverables/`, `docs/`, or a named external workspace, then judging each hit by hand.
+An untracked page under `docs/` still counts. Baseline: fourteen strays on 2026-09-02.
+The success line was zero net-new strays, and no writes to `~/reports/` from eli5 or show-me.
+
+Re-run on 2026-12-04, two months late (it was due 2026-10-02):
+
+- Last 30 days: zero strays. The one hit was a downloaded documentation page left in a repo
+  root, which is scratch rather than a page for the operator.
+- Since the baseline: two net-new strays, both in September. One is a Markdown checklist written
+  to `~/reports/` on 2026-09-03; no transcript shows who wrote it, so the eli5/show-me half of
+  the success line is unconfirmed for that file. The other is a recovery report folder written
+  loose in `~` on 2026-09-15 and 16, dated by its own files. None since mid-September.
+- Limits: modified time is not creation time. The 2026-10-28 restore reset the dates of the
+  files it brought back, and two candidates dated that day turned out to be older pages.
+  Gitignored folders are invisible to the untracked pass. Three worktrees whose git link points
+  at a Windows path could not be read.
+
+The rule has held since mid-September, so no further re-run is scheduled. Run the same scan
+again when a stray turns up.

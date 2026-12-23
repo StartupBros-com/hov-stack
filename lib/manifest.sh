@@ -131,6 +131,8 @@ DATA_CLIS=(
   firecrawl-cli
   vastai
   vast-ssh
+  compute-pool
+  deep-think
 )
 for _data_cli in "${DATA_CLIS[@]}"; do
   DOTFILES_LINKS+=("bin/$_data_cli|.local/bin/$_data_cli")
@@ -145,6 +147,7 @@ unset _data_cli
 HELPER_CLIS=(
   "papercut|papercut.py"
   "open-deliverable|open-deliverable"
+  "hov-advise|hov-advise"
 )
 for _helper in "${HELPER_CLIS[@]}"; do
   DOTFILES_LINKS+=("bin/${_helper#*|}|.local/bin/${_helper%%|*}")
@@ -165,6 +168,7 @@ DOTFILES_MODES=(
 # machine, so each machine keeps its own.
 DOTFILES_COPIES=(
   "windows/wezterm.lua|.wezterm.lua"
+  "windows/bin/wezterm-clip2path.ps1|.local/bin/wezterm-clip2path.ps1"
   # vast.ai hops for native Windows shells: each execs the WSL wrapper through
   # `wsl.exe -e`; the venv, credential chain and guards stay in WSL. The sh
   # twins serve Git Bash (Claude Code's Bash tool), the .cmd twins cmd/PowerShell.
@@ -217,12 +221,14 @@ DOTFILES_HARNESS=(
   workflows
 )
 
-# Top-level directories that own their own installer: dcg/ has dcg/install.sh, and
-# harnesses/ now holds only codex/skills, which scripts/skills-localize.sh installs.
-# Named here only so manifest_check can count them as covered.
+# Top-level directories that own their own installer: agy/ has agy/sync.sh, dcg/ has
+# dcg/install.sh, omp/ has omp/link.sh, and harnesses/ holds codex/skills (installed by
+# scripts/skills-localize.sh). Named here only so manifest_check can count them as covered.
 DOTFILES_TOPICS=(
+  agy
   dcg
   harnesses
+  omp
   windows
 )
 
@@ -262,4 +268,5 @@ DOTFILES_UNLINKED=(
                    # and sync.sh check reports a live tree with neither.
   lib
   setup            # the public installer: links the harness tree into ~/.claude; run by hand
+  tools            # standalone compiled tools built on demand (e.g. tools/hov-search); read in place
 )

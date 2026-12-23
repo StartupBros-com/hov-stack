@@ -49,9 +49,10 @@ MANIFEST = Path(".claude-plugin/marketplace.json")
 DOCS = ("README.md", "CONTRIBUTING.md", "SECURITY.md")
 OWNER = "StartupBros-com"
 REPO_NAME = "hov-stack"
-# Public tools the README's "Related" line links to. Each is on .public-safety-repos too; a
+# Public repositories the README links to: the tools on its "Related" line, and the archived
+# pro-gate, whose README holds the removal steps. Each is on .public-safety-repos too; a
 # private repository is never added here.
-RELATED = ("StartupBros-com/hov-router", "StartupBros-com/synthetic-panel")
+RELATED = ("StartupBros-com/hov-router", "StartupBros-com/pro-gate", "StartupBros-com/synthetic-panel")
 # The public owner and the private one; the docs may name only OWNER/REPO_NAME under either.
 OWNERS = r"(?i)\b(startupbros(?:-com)?)/([A-Za-z0-9._-]+)"
 PACK = "hov-stack"
@@ -76,6 +77,8 @@ OVERLAY_FILES = {
     "stripe-accounts.json": "an overlay file; config/stripe-accounts.example.json shows its shape",
     "supabase-projects.json": "an overlay file; config/supabase-projects.example.json shows its shape",
     "migration-targets.json": "an overlay file; config/migration-targets.example.json shows its shape",
+    "vastai-bws-bindings.json": "an overlay file; config/vastai-bws-bindings.example.json shows its shape",
+    "compute-pool.json": "an overlay file; config/compute-pool.example.json shows its shape",
     "repo-routes.json": "an overlay file that replaces the tracked placeholder",
 }
 # A backticked name with no slash that reads as a file: a dotfile or a name with an extension.
@@ -104,11 +107,21 @@ def ticked(names: list[str], last: str = ", ") -> str:
     return ", ".join(quoted[:-1]) + last + quoted[-1]
 
 
+def bash_all_scripts(root: Path) -> list[str]:
+    """Read BASH_ALL_SCRIPTS from hooks/bin/hov-hooks.js so counts never drift."""
+    src = (root / "hooks" / "bin" / "hov-hooks.js").read_text(encoding="utf-8")
+    match = re.search(r"const\s+BASH_ALL_SCRIPTS\s*=\s*\[([^\]]*)\]", src, flags=re.S)
+    if not match:
+        raise ValueError("hooks/bin/hov-hooks.js: missing BASH_ALL_SCRIPTS")
+    return re.findall(r"['\"]([^'\"]+)['\"]", match.group(1))
+
+
 def hook_scripts(settings: dict, root: Path) -> dict[str, set[str]]:
     """Map each hook event to the in-tree scripts settings.json registers for it.
 
-    A command names its script directly (node "$HOME/.claude/hooks/Event/x.js") or
-    through run-with-flags.js, whose second argument is the script under hooks/.
+    A command names its script directly (node "$HOME/.claude/hooks/Event/x.js"),
+    through run-with-flags.js (whose second argument is the script under hooks/),
+    or through bin/hov-hooks.js bash-all (which multiplexes BASH_ALL_SCRIPTS).
     Commands that run nothing under hooks/, like dcg, are not counted here.
     """
     events: dict[str, set[str]] = {}
@@ -121,6 +134,9 @@ def hook_scripts(settings: dict, root: Path) -> dict[str, set[str]]:
                     if word.endswith("/hooks/run-with-flags.js"):
                         if i + 2 < len(words_):
                             scripts.add(words_[i + 2])
+                        break
+                    if word.endswith("/hooks/bin/hov-hooks.js") and i + 1 < len(words_) and words_[i + 1] == "bash-all":
+                        scripts.update(bash_all_scripts(root))
                         break
                     _, found, rel = word.partition("/.claude/hooks/")
                     if found and rel.endswith(".js"):

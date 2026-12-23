@@ -162,6 +162,21 @@ function findStdoutCallSites(src) {
 // the entry, don't just carry it forward.
 const ALLOWLIST = [
   {
+    file: 'agy/agy-guard.js',
+    text: "writeSync(1, JSON.stringify(obj) + '\\n')",
+    reason: 'agy decision protocol: agy needs a decision object on every call (no-op silence is not allowed), never raw input',
+  },
+  {
+    file: 'agy/agy-auto-format.js',
+    text: "process.stdout.write(run(data) + '\\n')",
+    reason: 'agy PostToolUse protojson protocol: emits only literal "{}" (never raw input)',
+  },
+  {
+    file: 'agy/agy-papercut-log.js',
+    text: "process.stdout.write(run(data) + '\\n')",
+    reason: 'agy PostToolUse protojson protocol: emits only literal "{}" (never raw input)',
+  },
+  {
     file: 'run-with-flags.js',
     text: 'process.stdout.write(result.stdout)',
     reason: 'legacy spawnSync relay of a child hook whose own entry already routes through writeHookOutput',
@@ -170,6 +185,11 @@ const ALLOWLIST = [
     file: 'PreCompact/compact-preserve.js',
     text: "process.stdout.write(PRESERVE_LIST + '\\n')",
     reason: 'deliberate injected text, never raw input',
+  },
+  {
+    file: 'PreCompact/compact-preserve.js',
+    text: "process.stdout.write(anchorsBlock + '\\n')",
+    reason: 'deliberate injected text: sanitized, secret-filtered, bounded mechanical anchors and verbatim human directives from lib/compact-anchors.js; never raw stdin',
   },
   {
     file: 'PreCompact/compact-preserve.js',
@@ -207,6 +227,16 @@ const ALLOWLIST = [
       + 'the SessionStart path returns its text through launchpad-advisory.js',
   },
   {
+    file: 'lib/heavy-job-headroom.js',
+    text: 'process.stdout.write(`${limit}\\n`)',
+    reason: 'CLI output (--normalize-memory-limit), not a hook entry; invoked by hooks/lib/heavy-job-admission-run.sh and scripts/heavy-job-headroom.js',
+  },
+  {
+    file: 'lib/heavy-job-headroom.js',
+    text: 'process.stdout.write(`${swap}\\n`)',
+    reason: 'CLI output (--normalize-swap-limit), not a hook entry; invoked by hooks/lib/heavy-job-admission-run.sh and scripts/heavy-job-headroom.js',
+  },
+  {
     file: 'lib/workspace-trust.js',
     text: 'process.stdout.write(`untrusted: ${key}\\n`)',
     reason: 'CLI output (--check by hand), not a hook entry; the SessionStart path calls seed() and prints nothing',
@@ -215,6 +245,26 @@ const ALLOWLIST = [
     file: 'lib/workspace-trust.js',
     text: 'process.stdout.write(`trusted: ${key}\\n`)',
     reason: 'CLI output (--seed by hand), not a hook entry; the SessionStart path calls seed() and prints nothing',
+  },
+  {
+    file: 'bin/hov-hooks.js',
+    text: 'process.stdout.write(`hov-hooks 1 (${runtime})\\n`)',
+    reason: 'CLI introspection (--version), not a hook execution; hook dispatch routes through writeHookOutput',
+  },
+  {
+    file: 'bin/hov-hooks.js',
+    text: "process.stdout.write(`${SUBCOMMANDS.join('\\n')}\\n`)",
+    reason: 'CLI introspection (--list), not a hook execution; hook dispatch routes through writeHookOutput',
+  },
+  {
+    file: 'bin/hov-hooks.js',
+    text: 'process.stdout.write(`${getAgyPapercutLog().run(raw)}\\n`)',
+    reason: 'agy PostToolUse protojson protocol (mirrors agy/agy-papercut-log.js): emits only literal "{}" (never raw input)',
+  },
+  {
+    file: 'bin/hov-hooks.js',
+    text: 'process.stdout.write(`${getAgyAutoFormat().run(raw)}\\n`)',
+    reason: 'agy PostToolUse protojson protocol (mirrors agy/agy-auto-format.js): emits only literal "{}" (never raw input)',
   },
   {
     file: 'lib/utils.js',

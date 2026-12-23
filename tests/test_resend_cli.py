@@ -569,6 +569,34 @@ class AccountTests(Base):
             self.assertEqual(argv[1:], ["webhooks", "list", "--json"], args)
             self.assertEqual(env["RESEND_API_KEY"], KEY, args)
 
+    def stderr_of(self, *args, joined=False):
+        """main()'s stderr; `joined` stands in for stderr sharing stdout's pipe, which the
+        real check reads from this process's own descriptors."""
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+                mock.patch.object(cli, "stderr_joins_a_pipe", return_value=joined):
+            code = cli.main(list(args))
+        return code, err.getvalue()
+
+    def test_no_default_account_notice_when_stderr_joins_the_stdout_pipe(self):
+        code, err = self.stderr_of("webhooks", "list", joined=True)
+        self.assertEqual((code, err), (0, ""))
+
+    def test_falling_back_to_the_default_names_the_other_bound_accounts(self):
+        code, err = self.stderr_of("webhooks", "list")
+        self.assertEqual(code, 0)
+        self.assertIn("resend-cli: as account alpha (the default); also bound: second.", err)
+        self.assertIn("--account <name>", err)
+        self.execs.clear()
+        code, err = self.stderr_of("--account", "alpha", "webhooks", "list")
+        self.assertEqual((code, err), (0, ""))
+        # An account named in the map but not bound is not offered.
+        self.bind({cli.RECORD_NAME: {"id": RECORD_ID, "key": cli.RECORD_NAME}},
+                  extra={"accounts": ACCOUNTS, "default_account": "alpha"})
+        self.execs.clear()
+        code, err = self.stderr_of("webhooks", "list")
+        self.assertEqual((code, err), (0, ""))
+
     def test_builtin_account_is_main_without_an_accounts_object(self):
         self.bind({cli.RECORD_NAME: {"id": RECORD_ID, "key": cli.RECORD_NAME}})
         code, _ = self.main("--account", "main", "webhooks", "list")

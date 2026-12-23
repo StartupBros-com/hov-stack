@@ -135,6 +135,55 @@ fixture_adds() {
   echo "$c"
 }
 
+# Ignored files must never enter automatic mirror recovery, even within
+# its prefix. A mixed collision must not quietly advance on the retry.
+C=$(fixture_adds ignored memory/draft memory/report)
+printf '/memory/draft\n' >>"$C/.git/info/exclude"
+mkdir -p "$C/memory"
+printf 'PRIVATE\n' >"$C/memory/draft"
+printf 'LOCAL\n' >"$C/memory/report"
+before=$(git -C "$C" rev-parse HEAD)
+rc=0
+REPO_FF_SNAPSHOT_DIR=$TMP/ignored-snap repo_ff_update "$C" memory/ >"$TMP/ignored.out" || rc=$?
+[ "$rc" = 1 ] && ok || bad "ignored collision: expected hard refusal, got $rc"
+[ -z "$REPO_FF_RECOVERY_ATTEMPTED" ] && ok || bad 'ignored collision entered mirror recovery'
+[ "$(git -C "$C" rev-parse HEAD)" = "$before" ] && ok || bad 'ignored collision moved HEAD'
+[ "$(cat "$C/memory/draft")" = PRIVATE ] && ok || bad 'ignored draft lost'
+[ "$(cat "$C/memory/report")" = LOCAL ] && ok || bad 'other local work lost'
+grep -Fq 'memory/draft' "$TMP/ignored.out" && ok || bad 'ignored path not named'
+
+# Git also refuses file/directory swaps. Name each obstruction once; an
+# empty directory or an ignored sibling must not block the update.
+C=$(fixture_adds ignored-types parent/a parent/b link/child folder empty spare/added)
+printf '%s\n' /parent /link '*.draft' /empty /spare >>"$C/.git/info/exclude"
+printf 'KEEP\n' >"$C/parent"
+ln -s nowhere "$C/link"
+mkdir -p "$C/folder" "$C/empty/sub" "$C/spare"
+printf 'KEEP\n' >"$C/folder/private.draft"
+printf 'KEEP\n' >"$C/spare/local"
+git_q "$C" fetch -q origin
+mapfile -d '' -t blocks < <(repo_ff_blockers "$C" main)
+[ "${#blocks[@]}" = 3 ] && ok || bad "wrong ignored blockers: ${blocks[*]}"
+block_list=$(printf '%s\n' "${blocks[@]}")
+for name in parent link folder; do
+  grep -Fxq $'ignored\t'"$name" <<<"$block_list" && ok || bad "ignored obstruction not named: $name"
+done
+
+# Even when staging a matching edit would normally clear the way, the
+# second merge must protect a colliding ignored file and undo the stage.
+C=$(fixture_adds ignored-retry saved)
+printf 'v2\n' >"$C.seed/tracked"
+git_q "$C.seed" commit -qam change
+git_q "$C.seed" push -q origin main
+printf 'v2\n' >"$C/tracked"
+printf '/saved\n' >>"$C/.git/info/exclude"
+printf 'KEEP\n' >"$C/saved"
+before=$(git -C "$C" rev-parse HEAD)
+if repo_ff_update "$C" >"$TMP/retry.out"; then bad 'retry overwrote ignored file'; else ok; fi
+[ "$(git -C "$C" rev-parse HEAD)" = "$before" ] && ok || bad 'retry moved HEAD'
+[ "$(cat "$C/saved")" = KEEP ] && ok || bad 'retry lost saved work'
+git -C "$C" diff --cached --quiet && ok || bad 'retry left the edit staged'
+
 # ── 7. untracked file IDENTICAL to the incoming blob ─────────────────────────────────────
 C=$(fixture_adds untracked-same a.txt)
 printf 'INCOMING a.txt\n' >"$C/a.txt"

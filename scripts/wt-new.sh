@@ -42,6 +42,9 @@
 #
 # Env: ROOT=<dir> pins repo lookup to one base (default: ~/SITES, then $HOME's
 #      direct children — see lib/wt-roots.sh).
+#      WT_NEW_MIN_FREE_GIB=<n> sets the free-space floor below which a new
+#      worktree is refused (default 20; 0 skips the check for one run). --adopt
+#      creates nothing and is never refused. See lib/wt-free-space.sh.
 #
 # Exit codes: 0 success, 1 precondition failure (including a
 # broken git-credential path or a failed push -- see the pre-flight probe and
@@ -54,6 +57,7 @@ HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # that tool can later sweep. ROOT is intentionally left undefaulted — wt-roots.sh
 # owns the default (issue #511).
 . "$HERE/lib/wt-roots.sh"
+. "$HERE/lib/wt-free-space.sh"
 
 usage() {
   echo 'usage: wt-new.sh <repo> <slug> [--issue N | --new-issue "Title"] [--body-file F] [--blocked-by N[,M...]] [--branch NAME] [--base BRANCH] [--refs-only] [--json] [--no-pr]' >&2
@@ -138,6 +142,12 @@ if [ -n "$CALLER_COMMON" ] && [ "$(basename "$CALLER_COMMON")" = ".git" ]; then
       REPO="$CALLER_TOP"
     fi
   fi
+fi
+# Free-space floor (lib/wt-free-space.sh), on the final $REPO and before any
+# GitHub write, so a full disk never leaves an orphan issue behind. --adopt
+# creates nothing, so it is exempt.
+if [ -z "$ADOPT" ]; then
+  wt_free_space_check "$REPO" || exit 1
 fi
 # Authority routing is deliberately before owner_repo_of, --adopt validation,
 # ls-remote, fetch, GitHub, and creation. It is local-only: a malformed

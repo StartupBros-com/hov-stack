@@ -150,7 +150,7 @@ A trusted, numbered PR marker comment containing the reviewed head, stable three
 
 ### Freeze verdict
 
-`FROZEN` is the fourth PR review verdict when two consecutive scored rounds have positive, non-decreasing live P1+P2 counts **and** non-shrinking three-dot changed-line sizes. It names residual P1/P2 classes by file and preserves the underlying verdict. It stops further adversarial rounds, not required CE/security/CI/Pro review or the operator's prevalence decision; a PR-disclosed, operator-authorized boolean override admits only one invocation. An admission stop at an existing freeze creates no new round. See [evidence regime §8](harness/evidence-regime.md#8-review-round-evidence-and-freeze).
+`FROZEN` is the fourth PR review verdict when two consecutive scored rounds have positive, non-decreasing live P1+P2 counts **and** non-shrinking three-dot changed-line sizes. It names residual P1/P2 classes by file and preserves the underlying verdict. It stops further adversarial rounds, not required CE/security/CI review or the operator's prevalence decision; a PR-disclosed, operator-authorized boolean override admits only one invocation. An admission stop at an existing freeze creates no new round. See [evidence regime §8](harness/evidence-regime.md#8-review-round-evidence-and-freeze).
 
 ## Outcome taxonomy
 
@@ -237,7 +237,7 @@ The vocabulary for finishing a PR after its author stops. Settled by the 2026-10
 The rule that the session which authored a PR also finishes it: it opens the PR ready for review, waits for CI, merges once the checks are green, and ends by reporting the merge commit, or leaves the PR open with the reason when CI stays red or the merge is refused.
 *Replaced:* Owned PR, Parked PR
 
-Only a diff touching billing, auth, migrations or CI, or code that moves real money or paid credits or deletes or overwrites user or operator data, gets a terminal review, one round, whose P0 and P1 findings are fixed before the merge; every other diff merges on CI alone. A red check the diff did not cause gets one retrigger before it counts as blocking: a merge of main into the branch when main has moved, since a rerun replays the branch's own workflow, else a failed-only rerun. Nothing runs after the session ends, so a PR left open is ordinary work for the next session.
+A change in behaviour gets one fresh code review before its first push, and every diff merges on green CI. A red check the diff did not cause gets one retrigger before it counts as blocking: a merge of main into the branch when main has moved, since a rerun replays the branch's own workflow, else a failed-only rerun. Nothing runs after the session ends, so a PR left open is ordinary work for the next session.
 
 ### Owned PR
 
@@ -289,7 +289,7 @@ The vocabulary for the always-on work dispatcher. Settled by the 2026-08-21 Alwa
 
 ### Disposition
 
-The merge-or-close act on an autonomous PR by an actor other than the run that produced it — the keep-rate's only input. Until 2026-10-06 that actor was the operator. Since the operator's ruling that day (#1652), an unfenced agent session dispositions `loop-run` PRs, merging under merge-and-end (after CI, with one `/pro-gate` review only on the diffs the Merge-and-end entry names); the producing run stays fenced from ready and merge (`CLAUDE_LOOP_GUARD=1`). Merging marks the run `kept`; closing unmerged marks it `waste`. Closing a bad autonomous PR is therefore a metric act that teaches the system what not to attempt, not cleanup.
+The merge-or-close act on an autonomous PR by an actor other than the run that produced it — the keep-rate's only input. Until 2026-10-06 that actor was the operator. Since the operator's ruling that day (#1652), an unfenced agent session dispositions `loop-run` PRs, merging under merge-and-end; the producing run stays fenced from ready and merge (`CLAUDE_LOOP_GUARD=1`). Merging marks the run `kept`; closing unmerged marks it `waste`. Closing a bad autonomous PR is therefore a metric act that teaches the system what not to attempt, not cleanup.
 
 ### Keep-rate
 
@@ -416,6 +416,12 @@ The check that stops a launcher-run session once its context size reaches the la
 
 It runs only in launcher-dispatched sessions, never in interactive ones. Context size is one request's input as the session's own transcript records it: fresh, cache-written and cache-read tokens together. For a response whose main model ran several passes around a server-side tool, it is the last main-model pass, never the sum across passes. When a reading is incomplete the fence counts more rather than less, and when the transcript cannot be read at all it lets the session continue. A trip first tells the session to write its handoff and stop. A session that keeps calling tools is stopped, and the handoff is written for it.
 
+### Pinned session anchor
+
+A bounded piece of evidence drawn from the workspace or transcript and supplied to the summarizer, unlike a **Pinned anchor** used by a structural test.
+
+Pinning describes the input, not guaranteed retention in the summary. An earlier approval may have been withdrawn, and a tool reporting success does not establish that a test passed.
+
 ### Compaction floor
 
 The context size a session comes back to on its first request after an automatic compaction. It holds the compaction summary, the cached system and tool prefix, and a remainder that has not yet been broken down, so it sits well above the summary's own size.
@@ -468,6 +474,31 @@ The dedicated browser profile wsl-cdp launches for agents, run as its own instan
 *Avoid:* "the user's real browser", which reads as the daily window
 
 A human signs it into each site once, and it keeps those sessions across restarts and reboots but never saved passwords, which every launch scrubs. It should hold only the logins agents need, because anything that can reach its debug port can act as it. It stays bound to the browser vendor that first launched it.
+
+### Tab record
+
+What the bridge keeps for a tab an agent session opened in the **Agent profile**: the owning session, the address it was opened on, when it was last used, and markers for what has happened in it. A tab with no record belongs to a person, or to a tool that knows nothing of the records, and the bridge never touches it.
+*Avoid:* tracked tab, owned tab
+
+The markers only accumulate (read, driven, held), so no call can undo another's, and a tab that was driven is never reloaded, because it may hold something that exists nowhere else. The record is keyed on the browser's own identifier for the tab, and that identifier does not last as long as the tab: when the browser discards a background tab to save memory, the tab stays in the strip under a new identifier. Each **Tab sweep** therefore keeps a look, the address and title of every page it saw and did not close, and moves a record whose identifier has gone to a new one only when its tab was the only page gone at that address and exactly one new tab there does not answer. Anything less certain leaves the record unmoved, which costs a tab the sweep cannot reach rather than a record moved onto a tab nobody recorded.
+
+### Held tab
+
+A tab with a **Tab record** that no idle rule closes, because what it shows may exist nowhere else, such as a chat reply nobody has read.
+
+A tab is held by an explicit hold, by any call that finds it on a conversation page, or while its page or the address it was opened on matches a configured hold pattern, except while the page is a sign-in page, since nothing it was opened for is there. A **Tab sweep** closes a held tab only once it is a **Released tab**, or, where the operator has turned on save-then-close, after saving its text first and keeping the tab when the save fails; a held tab the sweep followed from a discard, and that nobody has used since, then closes with only a note of its address and title, because none of its page is in memory to save. Without save-then-close, a held tab whose session has ended is counted and left for a person.
+
+### Released tab
+
+A tab someone has declared saved elsewhere, which lets a **Tab sweep** close it even when it is a **Held tab**.
+
+It closes once it has sat unused for the time given with the release, or, if it is also held, once its session has released a set number of newer held tabs and this one has sat unused a while. Release is the one marker that can be taken away: a later drive or hold in the tab withdraws it, so losing it can only keep a tab open, never close one.
+
+### Tab sweep
+
+The bridge's pass over the **Agent profile**'s tabs that drops the **Tab record** of each tab that is gone and closes recorded tabs that are safe to close: one only read and left idle on the page it was opened on, one its session has replaced with a newer tab at the same address, one whose session has ended, one nobody has used for long, one left behind by a read that was interrupted, a **Released tab**, an idle sign-in page, or, with save-then-close on, a **Held tab** whose text it saved first.
+
+It never touches a tab without a record, a held tab that is not released (save-then-close aside), a tab showing in a browser window, or the browser's last tab. It starts in the background behind almost any bridge call, at most once per interval, never on a timer, so tabs can sit past their limits while no agent uses the browser.
 
 ## Config sync
 
@@ -555,7 +586,7 @@ Moving a card to a newer release is a *repin*. The release train opens and lands
 
 The announcement members see when a plugin release publishes; its "What's new" lines are the first three bullets of the release's Highlights, shown after the card drops links and mentions, deletes markup characters and cuts each line to a length limit.
 
-The release train posts it with no human step once the release publishes, so merging the version bump is when its copy is sent. The release-notes checker applies the same cut and character strip to those three bullets and fails a release whose lines the card would cut, strip characters from or skip, so the notes file in the bump is the place to fix the wording.
+The release train posts it with no human step once the release publishes. For a routine release the version bump merges by itself too, so merging the change that carries the release note is the last step a person takes: finish the copy before it. The release-notes checker applies the same cut and character strip to those three bullets and fails a release whose lines the card would cut, strip characters from or skip, so the note is the place to fix the wording.
 
 ## Flagged ambiguities
 
@@ -569,6 +600,6 @@ The release train posts it with no human step once the release publishes, so mer
 - A *Merge anchor* (a reference recording a proven-merged tip so worktree closers treat it as shipped) and a *Pinned anchor* (a string a structural test locates in source) share only the word. The older name "merge-anchored closeout", like the sweep's "merge-anchored reconcile" line, is a third sense: shipment proven from the PR's merge record, whichever proof held, not the reference.
 - A *Reconciler* (the host sync step that merges one repo entry into a Volatile file) and the release train's repin reconciler (the job that keeps each *Marketplace card* on its plugin's newest release) share only the word.
 - A *Pin bump* (one vendor version pin in the leaderboard submission fleet) and a *repin* (a *Marketplace card* moved to a newer release) are different changes with different gates.
-- A *staged draft* (a release the train built and holds unpublished only until the *Marketplace card* that pins it merges, after which the train publishes it with no human step) and a *Review-ready draft* (a PR state) are different objects, and neither implies the code behind it was reviewed: a merged, tagged and staged version can still carry defects that only a review finds, and since nothing after the version-bump merge waits for a person, that merge is when it ships. See `docs/solutions/best-practices/merging-a-plugin-version-bump-is-the-ship-moment.md`.
+- A *staged draft* (a release the train built and holds unpublished only until the *Marketplace card* that pins it merges, after which the train publishes it with no human step) and a *Review-ready draft* (a PR state) are different objects, and neither implies the code behind it was reviewed: a merged, tagged and staged version can still carry defects that only a review finds, and since nothing waits for a person once a change with a release note merges, that merge is when it ships. See `docs/solutions/best-practices/merging-a-plugin-version-bump-is-the-ship-moment.md`.
 - "Card" names two things in a plugin release. The *Marketplace card* is the manifest entry, whose hand-written rows have the manifest validator's own limits. The *Tool Drop card* is the member announcement the release train posts when a release publishes, built from the release's Highlights. See `docs/solutions/best-practices/merging-a-plugin-version-bump-is-the-ship-moment.md`.
 - A *reap* of a Claim (the claim reaper retiring an expired tracking unit), Claude Code's *pressure reap* (the client itself stopping a session's running background command when host memory pressure coincides with a long stretch without human input) and the *memory watchdog* (the harness process that removes orphaned and oversized processes) share only the verb; an earlier learning attributed the second to the third. See `docs/solutions/best-practices/poll-long-waits-from-a-monitor-running-a-script-file-not-a-sleeping-background-shell.md`.

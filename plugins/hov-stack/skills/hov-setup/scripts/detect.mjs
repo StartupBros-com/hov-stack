@@ -74,8 +74,15 @@ const NOT_WSL = "WSL2 only; on macOS or native Windows, use the Claude in Chrome
 
 class ReadError extends Error {}
 
+// HOV_SETUP_CLAUDE_TIMEOUT_MS bounds each claude call (./setup --sync sets it, since it holds the
+// sync lock; there may be no `timeout` command on macOS). spawnSync stops claude itself at the
+// limit and reports ETIMEDOUT. Unset, a call waits as long as claude takes.
 function readClaudeJson(args) {
-  const r = spawnSync("claude", args, { encoding: "utf8" });
+  const limit = Number(process.env.HOV_SETUP_CLAUDE_TIMEOUT_MS);
+  const r = spawnSync("claude", args, {
+    encoding: "utf8",
+    ...(limit > 0 ? { timeout: limit, killSignal: "SIGKILL" } : {}),
+  });
   const cmd = `claude ${args.join(" ")}`;
   if (r.error) throw new ReadError(`could not run '${cmd}': ${r.error.message}`);
   if (r.status !== 0) {
@@ -201,8 +208,14 @@ function autoUpdateOf(name, files, added) {
   return out;
 }
 
-function fill(line, uvPath) {
-  return line.split("<skill-dir>").join(SKILL_DIR).split("<uv>").join(uvPath);
+function fill(line, uvPath, cfg) {
+  return line
+    .split("<skill-dir>")
+    .join(SKILL_DIR)
+    .split("<uv>")
+    .join(uvPath)
+    .split("<config-dir>")
+    .join(cfg);
 }
 
 // The folder of the Python environment a hov-stack command runs from: the path in its
@@ -214,8 +227,9 @@ function venvDir(v) {
 
 // Shared by tools, paid-skills and helpers: where the program is and what to run if it is not.
 // A hov-stack command with a venv is ready only once that environment is built, and is not
-// applicable where ./setup has not linked it.
-function toolFields(o, platform, search, uvPath) {
+// applicable where ./setup has not linked it. A tool with checkoutScript builds from a
+// hov-stack checkout (linked into <config-dir>) and is not applicable without that script.
+function toolFields(o, platform, search, uvPath, cfg) {
   const keys = Object.keys(o.install);
   if (!keys.includes(platform)) {
     return {
@@ -240,8 +254,24 @@ function toolFields(o, platform, search, uvPath) {
       onPath: found.onPath,
       venv: dir,
       state: built ? "installed" : "absent",
-      next: built ? null : fill(o.install[platform], uvPath),
+      next: built ? null : fill(o.install[platform], uvPath, cfg),
     };
+  }
+  if (!found.path && o.checkoutScript) {
+    let hasScript = false;
+    try {
+      hasScript = statSync(join(cfg, o.checkoutScript)).isFile();
+    } catch {}
+    if (!hasScript) {
+      return {
+        bin: o.bin,
+        path: null,
+        onPath: false,
+        venv: null,
+        state: "not-applicable",
+        next: `comes with a hov-stack checkout: its ${o.checkoutScript} builds it into ~/.local/bin`,
+      };
+    }
   }
   return {
     bin: o.bin,
@@ -249,7 +279,7 @@ function toolFields(o, platform, search, uvPath) {
     onPath: found.onPath,
     venv: null,
     state: found.path ? "installed" : "absent",
-    next: found.path ? null : fill(o.install[platform], uvPath),
+    next: found.path ? null : fill(o.install[platform], uvPath, cfg),
   };
 }
 
@@ -259,14 +289,15 @@ export function detect() {
   const wsl = onWsl();
   const platform = platformName();
   const search = searchDirs();
-  const files = readFiles(configDir());
+  const cfg = configDir();
+  const files = readFiles(cfg);
 
   // <uv> in an install line is the uv the detector found, else plain `uv`.
   const uvHelper = HELPERS.find((h) => h.name === "uv");
   const uvFound = uvHelper ? findBin(uvHelper.bin, search) : { path: null };
   const uvPath = uvFound.path || "uv";
   const helpers = HELPERS.map((h) => {
-    const f = toolFields(h, platform, search, uvPath);
+    const f = toolFields(h, platform, search, uvPath, cfg);
     return { name: h.name, publisher: h.publisher, what: h.what, bin: f.bin, path: f.path, onPath: f.onPath, state: f.state, next: f.next };
   });
 
@@ -314,7 +345,7 @@ export function detect() {
       };
     }
     // tool and paid-skills
-    const f = toolFields(o, platform, search, uvPath);
+    const f = toolFields(o, platform, search, uvPath, cfg);
     const needs = (o.needs || []).map((n) => {
       const h = helpers.find((x) => x.name === n);
       return { name: n, path: h ? h.path : null, onPath: h ? h.onPath : false, next: h ? h.next : null };

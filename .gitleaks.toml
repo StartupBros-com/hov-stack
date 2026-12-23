@@ -36,8 +36,8 @@ paths = [
   '''tests/vastai\.test\.sh''',
   '''tests/supabase-migration-list\.test\.sh''',
 ]
-# Matched against the secret, not the file. pro-gate's engine test keys its scratch review
-# homes by fake round keys like acme-exhausted-96 in *_KEY= variables, which the
+# Matched against the secret, not the file. The scan reads the whole history, which still holds
+# the retired pro-gate plugin: its engine test keyed scratch review homes by fake round keys like acme-exhausted-96 in *_KEY= variables, which the
 # generic-api-key rule reads as a credential. Anchored to that exact shape so the rest of
 # the file stays scanned; a whole-file path entry would hide a real secret there too.
 regexes = [

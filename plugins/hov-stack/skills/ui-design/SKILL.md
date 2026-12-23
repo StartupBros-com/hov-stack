@@ -3,9 +3,9 @@ name: ui-design
 description: >-
   Design rules and review method for front-end UI work. Use when building a
   screen or component from a design image, Figma link or spec; reviewing a
-  page, prototype, flow or UI change for problems; or polishing or tidying
-  how a page looks, however small the change: spacing, colour, type, layout,
-  accessibility or motion.
+  page, prototype, flow or UI change for problems; fixing a visual problem
+  someone reported; or polishing or tidying how a page looks, however small
+  the change: spacing, colour, type, layout, accessibility or motion.
 ---
 
 # UI design
@@ -54,3 +54,9 @@ Build from the image without waiting, and say in the reply that the Figma file, 
 Map every value onto the project's own tokens and components, using only the steps its theme defines. Read the theme file for them: a project that resets the scale keeps none of the framework's defaults. Each estimate goes to its nearest defined step, the sizes and insets of a control you build locally included, and the reply lists the rounding. The estimate belongs in the reply and the step in the code. When the design needs a component or variant the project lacks, build it locally from those steps and the existing tokens, leave the shared components unchanged and name the gap.
 
 The reply lists every value with no exact token: the estimate, written as "about 24px", and the step the build used. From an image they are estimates at the scale you stated, so write each one as an estimate beside its token; "matches" and "exact" are for values you read from a Figma file. Say the build was not compared with the design unless you rendered both and looked.
+
+## Fixing a visual problem someone reported
+
+Check the fix at the viewport in their screenshot, with at least as much content as it shows. A page that looks right with six rows says nothing about the one they sent with fourteen.
+
+Then give a fresh agent only the new screenshots and what the person asked for, not your fix or what you expect, and ask what looks wrong. Fix what it finds before you call the problem fixed.

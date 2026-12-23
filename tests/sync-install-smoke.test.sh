@@ -609,10 +609,11 @@ fresh_out=$(CLAUDE_HOME="$fresh_runtime_home" "$SYNC" reconcile-runtime-env 2>&1
 if [ "$fresh_status" -eq 0 ]; then ok; else bad "fresh reconcile-runtime-env exited $fresh_status:"$'\n'"$fresh_out"; fi
 if jq -e --arg home "$fresh_runtime_home" --arg repo "$REPO" --arg realhome "$HOME" '
     .env.CLAUDE_CODE_TOOL_MEMORY_LIMIT == "4G"
+    and .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "1"
     and .env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP == "1"
+    and (has("advisorModel") | not)
     and .env.CLAUDE_ENV_FILE == ($home + "/claude-env.sh")
     and .env.WACLI_STORE_DIR == ($realhome + "/.local/state/wacli")
-    and .env.PRO_GATE_ROUND_GUARD == "1"
     and .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS == "50000"
     and .env.CLAUDE_CODE_PLUGIN_DIRS == ($home + "/mods/loop-breaker:" + $home + "/mods/agent-radar:" + $home + "/mods/read-ceiling-pager:" + $home + "/mods/x-mcp-budget:" + $home + "/mods/idle-compact")
     and .permissions.disableAutoMode == "disable"
@@ -855,8 +856,8 @@ sn_reset
 sn_edit '(.hooks.PreToolUse[0].hooks[0].command) |= . + " --planted"'
 sn_expect_drift "a changed hook command" hooks
 sn_reset
-sn_edit '.advisorModel = "planted-model"'
-sn_expect_drift "a changed live advisorModel" advisorModel
+sn_edit '.effortLevel = "planted-effort"'
+sn_expect_drift "a changed live effortLevel" effortLevel
 sn_reset
 sn_bad_ov=$TMP/settings-normal-bad-overlay
 mkdir -p "$sn_bad_ov"
@@ -1091,21 +1092,22 @@ else
   bad "canonical settings without the EnterPlanMode deny broke reconcile or still changed live deny:"$'\n'"$removed_out"
 fi
 
-# -- a canonical file that loses the reap opt-out fails closed ---------------
-# reconcile_runtime_env projects the key and validates it as a non-empty
-# string, so a canonical copy that dropped it must refuse to touch live
-# (dotfiles#1442). Same contract as PRO_GATE_ROUND_GUARD; this is the first
-# fixture that exercises that branch for any of the portable env keys.
-jq 'del(.env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP)' "$TMP/canonical-settings-with-plan-deny.json" >"$REPO/settings.json"
-noreap_home=$(plan_mode_home noreap '{"env":{"SYNC_SMOKE_KEEP":"present"},"permissions":{"deny":["Bash(a:*)"]}}')
-cp "$noreap_home/settings.json" "$TMP/noreap-before.json"
-noreap_out=$(CLAUDE_HOME="$noreap_home" "$SYNC" reconcile-runtime-env 2>&1); noreap_status=$?
-cp "$TMP/canonical-settings-with-plan-deny.json" "$REPO/settings.json"
-if [ "$noreap_status" -ne 0 ] && cmp -s "$noreap_home/settings.json" "$TMP/noreap-before.json"; then
-  ok
-else
-  bad "canonical settings without CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP did not fail closed (status $noreap_status):"$'\n'"$noreap_out"
-fi
+# -- a canonical file that loses a required portable env opt-out fails closed -
+# reconcile_runtime_env projects these keys and validates each as a non-empty
+# string, so a canonical copy that dropped one must refuse to touch live
+# (dotfiles#1442, #1588). Same contract as CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS.
+for required_env_key in CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP CLAUDE_CODE_DISABLE_ADVISOR_TOOL; do
+  jq --arg k "$required_env_key" 'del(.env[$k])' "$TMP/canonical-settings-with-plan-deny.json" >"$REPO/settings.json"
+  missing_env_home=$(plan_mode_home "missing-$required_env_key" '{"env":{"SYNC_SMOKE_KEEP":"present"},"permissions":{"deny":["Bash(a:*)"]}}')
+  cp "$missing_env_home/settings.json" "$TMP/missing-$required_env_key-before.json"
+  missing_env_out=$(CLAUDE_HOME="$missing_env_home" "$SYNC" reconcile-runtime-env 2>&1); missing_env_status=$?
+  cp "$TMP/canonical-settings-with-plan-deny.json" "$REPO/settings.json"
+  if [ "$missing_env_status" -ne 0 ] && cmp -s "$missing_env_home/settings.json" "$TMP/missing-$required_env_key-before.json"; then
+    ok
+  else
+    bad "canonical settings without $required_env_key did not fail closed (status $missing_env_status):"$'\n'"$missing_env_out"
+  fi
+done
 
 # -- Windows break-glass settings carry the same EnterPlanMode deny ----------
 # Auto mode already off must not short-circuit the deny union; Windows-local
@@ -1202,10 +1204,10 @@ fresh_whatsapp_root=$TMP/whatsapp-hook-runtime
 mkdir -p "$fresh_whatsapp_root/.claude"
 ln -s "$REPO/hooks" "$fresh_whatsapp_root/.claude/hooks"
 fresh_whatsapp_command=$(jq -r '
-  [.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("whatsapp-guard.js")) | .command]
+  [.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("hov-hooks.js") and contains("bash-all")) | .command]
   | if length == 1 then .[0] else empty end
 ' "$REPO/settings.json")
-if [ -n "$fresh_whatsapp_command" ]; then ok; else bad "the tracked settings.json does not register the WhatsApp guard exactly once"; fi
+if [ -n "$fresh_whatsapp_command" ]; then ok; else bad "the tracked settings.json does not register the consolidated Bash/WhatsApp guard (hov-hooks.js bash-all) exactly once"; fi
 # A non-wacli Bash call is a no-op for this guard: quiet pass-through means
 # exit 0 and empty stdout (issue #1339), not an echo of the probe input --
 # exit 0 with a crashed/MODULE_NOT_FOUND hook's empty stdout would otherwise
@@ -1250,18 +1252,6 @@ if [ "$fresh_chunk_probe_status" -eq 0 ] && [ -z "$fresh_chunk_probe_out" ]; the
   ok
 else
   bad "read-ceiling-chunk rewrote a first attempt with no recorded failure (status $fresh_chunk_probe_status):"$'\n'"$fresh_chunk_probe_out"
-fi
-
-# -- Shape rewrite passes a non-isolated call through ---------------------------
-# A non-isolated call (cwd carries no .claude/worktrees/ segment) is outside
-# what this hook ever rewrites, so it must quietly pass through (empty
-# stdout, exit 0 -- issue #1339; no longer a byte-for-byte echo).
-fresh_shape_probe='{"tool_name":"Bash","tool_input":{"command":"echo hi"},"session_id":"s-fresh0000","cwd":"/tmp"}'
-fresh_shape_probe_out=$(printf '%s' "$fresh_shape_probe" | PAPERCUT_STORE="$TMP/shape-empty-store" node "$REPO/hooks/PreToolUse/shape-rewrite.js"); fresh_shape_probe_status=$?
-if [ "$fresh_shape_probe_status" -eq 0 ] && [ -z "$fresh_shape_probe_out" ]; then
-  ok
-else
-  bad "shape-rewrite rewrote a non-isolated call with no worktree cwd (status $fresh_shape_probe_status):"$'\n'"$fresh_shape_probe_out"
 fi
 
 # Pulled from sync.sh so the suite follows its unit list.
@@ -1894,10 +1884,11 @@ fi
 # -- Claude Bash OOM defenses are present in the seeded volatile config ------
 if jq -e --arg home "$CLAUDE_HOME" --arg realhome "$HOME" '
     .env.CLAUDE_CODE_TOOL_MEMORY_LIMIT == "4G"
+    and .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "1"
     and .env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP == "1"
+    and (has("advisorModel") | not)
     and .env.CLAUDE_ENV_FILE == ($home + "/claude-env.sh")
     and .env.WACLI_STORE_DIR == ($realhome + "/.local/state/wacli")
-    and .env.PRO_GATE_ROUND_GUARD == "1"
     and .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS == "50000"
     and .env.CLAUDE_CODE_PLUGIN_DIRS == ($home + "/mods/loop-breaker:" + $home + "/mods/agent-radar:" + $home + "/mods/read-ceiling-pager:" + $home + "/mods/x-mcp-budget:" + $home + "/mods/idle-compact")
     and .permissions.disableAutoMode == "disable"
@@ -1922,27 +1913,21 @@ if jq -e --arg realhome "$HOME" --arg home "$CLAUDE_HOME" '
     .hooks.PreToolUse as $groups
     | ([ $groups[] | .hooks[]? | .command
         | (. == "$HOME/.local/bin/dcg" or (startswith($realhome + "/.local/") and test("/\\.local/(lib/dcg/v[0-9]+\\.[0-9]+\\.[0-9]+|bin)/dcg$"))) ] | index(true)) as $dcg
-    | ([ $groups[] | .hooks[]? | .command ] | index("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/grep-cost-guard.js\"")) as $guard
-    | ([ $groups[] | .hooks[]? | .command ] | index("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/heavy-job-admission.js\"")) as $heavy
-    | ([ $groups[] | .hooks[]? | .command ] | index("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/whatsapp-guard.js\"")) as $whatsapp
-    | $dcg != null and $guard == ($dcg + 1) and $heavy == ($guard + 1) and $whatsapp == ($heavy + 1)
+    | ([ $groups[] | .hooks[]? | .command ] | index("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/bin/hov-hooks.js\" \"bash-all\"")) as $bash_all
+    | $dcg != null and $bash_all == ($dcg + 1)
   ' "$CLAUDE_HOME/settings.json" >/dev/null; then
   ok
 else
-  bad "settings.json: grep-cost/heavy-job/WhatsApp guards are not registered immediately after DCG in order"
+  bad "settings.json: consolidated bash-all guard is not registered immediately after DCG"
 fi
 if jq -e --arg home "$CLAUDE_HOME" '
     ([.hooks.PreToolUse[]?.hooks[]? | select(
-      .command == ("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/grep-cost-guard.js\"")
-      or .command == ("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/heavy-job-admission.js\"")
-    )] | length == 2 and all(.[]; has("timeout") | not))
-    and ([.hooks.PreToolUse[]?.hooks[]? | select(
-      .command == ("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/PreToolUse/whatsapp-guard.js\"")
-    )] | length == 1 and all(.[]; .timeout == 5))
+      .command == ("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/bin/hov-hooks.js\" \"bash-all\"")
+    )] | length == 1 and all(.[]; has("timeout") | not))
   ' "$CLAUDE_HOME/settings.json" >/dev/null; then
   ok
 else
-  bad "settings.json: resource/WhatsApp hook timing is wrong"
+  bad "settings.json: consolidated bash-all hook timing is wrong"
 fi
 
 # -- installed CLAUDE_ENV_FILE behavior -------------------------------------
@@ -1966,9 +1951,10 @@ unset -f sync_smoke_unrelated
 live_settings="$CLAUDE_HOME/settings.json"
 settings_tmp="$TMP/settings-test.tmp"
 jq '
-  del(.env.CLAUDE_CODE_TOOL_MEMORY_LIMIT, .env.CLAUDE_ENV_FILE, .env.WACLI_STORE_DIR, .env.PRO_GATE_ROUND_GUARD, .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS, .env.CLAUDE_CODE_PLUGIN_DIRS, .permissions.disableAutoMode)
+  del(.env.CLAUDE_CODE_TOOL_MEMORY_LIMIT, .env.CLAUDE_ENV_FILE, .env.WACLI_STORE_DIR, .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS, .env.CLAUDE_CODE_PLUGIN_DIRS, .permissions.disableAutoMode)
   # Present but wrong, not absent: a merge that only fills missing keys would leave the
-  # reap enabled and pass every other assertion here (dotfiles#1442 planted negative).
+  # reap/advisor enabled and pass every other assertion here (dotfiles#1442, #1588 planted negatives).
+  | .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL = "0"
   | .env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = "0"
   | .permissions.deny = (
       [.permissions.deny[] | select(. != "EnterPlanMode")] as $deny
@@ -1993,10 +1979,10 @@ if [ "$env_status" -eq 0 ]; then ok; else bad "reconcile-runtime-env exited $env
 if jq -e --arg home "$CLAUDE_HOME" --arg realhome "$HOME" '
     .env.SYNC_SMOKE_KEEP == "present"
     and .env.CLAUDE_CODE_TOOL_MEMORY_LIMIT == "4G"
+    and .env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL == "1"
     and .env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP == "1"
     and .env.CLAUDE_ENV_FILE == ($home + "/claude-env.sh")
     and .env.WACLI_STORE_DIR == ($realhome + "/.local/state/wacli")
-    and .env.PRO_GATE_ROUND_GUARD == "1"
     and .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS == "50000"
     and .env.CLAUDE_CODE_PLUGIN_DIRS == ($home + "/mods/loop-breaker:" + $home + "/mods/agent-radar:" + $home + "/mods/read-ceiling-pager:" + $home + "/mods/x-mcp-budget:" + $home + "/mods/idle-compact")
     and .enabledPlugins["typescript-lsp@claude-plugins-official"] == false
@@ -2099,7 +2085,8 @@ fi
 route_hooks=$(jq '[.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("canonical-worktree-route-guard.js"))] | length' "$REPO/settings.json")
 if [ "$route_hooks" = 1 ]; then ok; else bad "canonical settings must contain exactly one repo-route guard"; fi
 # Existing unrelated hook groups remain present in the canonical config.
-if jq -e '.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("git-guard.js"))' "$REPO/settings.json" >/dev/null; then ok; else bad "unrelated PreToolUse hooks disappeared"; fi
+if jq -e '.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("hov-hooks.js") and contains("bash-all"))' "$REPO/settings.json" >/dev/null \
+  && jq -e '.hooks.PreToolUse[]?.hooks[]? | select(.command | contains("settings-guard.js"))' "$REPO/settings.json" >/dev/null; then ok; else bad "unrelated PreToolUse hooks disappeared"; fi
 
 # -- UNITS deploy loop (#370/#373) ------------------------------------------
 # Every unit is covered the same way: no per-unit special case, because each
@@ -2458,11 +2445,11 @@ if [ "$global_controls_status" -eq 0 ] && jq -e '
   ' "$CLAUDE_HOME/settings.json" >/dev/null; then ok; else bad "global reconciliation changed pins/disable controls or persisted caller overrides:"$'\n'"$global_controls"; fi
 # Non-null malformed values stay visible, even false (jq // would replace it).
 for malformed_global in '50000' '2000000' '"300k"' '300000.5' 'false' '{}' '[]'; do
-  jq --argjson value "$malformed_global" '.autoCompactWindow = $value | del(.env.PRO_GATE_ROUND_GUARD)' \
+  jq --argjson value "$malformed_global" '.autoCompactWindow = $value | del(.env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS)' \
     "$TMP/global-live-baseline.json" >"$CLAUDE_HOME/settings.json"
   global_bad_out=$("$SYNC" reconcile-runtime-env 2>&1); global_bad_status=$?
   if [ "$global_bad_status" -eq 0 ] && jq -e --argjson value "$malformed_global" '
-      .autoCompactWindow == $value and .env.PRO_GATE_ROUND_GUARD == "1"
+      .autoCompactWindow == $value and .env.CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS == "50000"
     ' "$CLAUDE_HOME/settings.json" >/dev/null; then ok; else bad "malformed global was replaced or blocked unrelated reconciliation: $malformed_global"$'\n'"$global_bad_out"; fi
   global_bad_check=$("$SYNC" check 2>&1); global_bad_check_status=$?
   if [ "$global_bad_check_status" -ne 0 ] && grep -Fq 'DRIFT: settings.json' <<<"$global_bad_check"; then ok; else bad "check accepted malformed global: $malformed_global"; fi
@@ -2844,7 +2831,7 @@ done
 # PLANTED NEGATIVE 1 — the exact #454 shape. Re-register a guard at the
 # unversioned staging path this floor exists to catch; it must be reported.
 hookreg_neg=$TMP/hookreg-negative.json
-jq '.hooks.PreToolUse += [{"matcher":"Bash","hooks":[{"command":"node \"$HOME/.claude/emergency-oom-guard/hooks/PreToolUse/grep-cost-guard.js\""}]}]' \
+jq '.hooks.PreToolUse += [{"matcher":"Bash","hooks":[{"command":"node \"$HOME/.claude/emergency-oom-guard/hooks/PreToolUse/git-guard.js\""}]}]' \
   "$hookreg_settings" >"$hookreg_neg"
 if untracked_hook_targets "$hookreg_neg" 2>/dev/null | grep -q 'emergency-oom-guard'; then
   ok

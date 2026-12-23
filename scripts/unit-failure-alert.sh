@@ -79,6 +79,34 @@ case "$COOLDOWN_SECONDS" in
     ;;
 esac
 
+# ONE PAGE PER FAILURE STREAK, PLUS A REMINDER (#1339). The cooldown alone
+# re-paged a unit that stayed broken once an hour for as long as it stayed
+# broken: in one week an hourly unit failing on a cause nobody had fixed yet
+# sent 44 identical pages, and three units together sent 66 of 74. A streak is
+# the run of failures with no successful run in between. Past the cooldown, a
+# failure pages when the unit succeeded at least once since its last page (a
+# new streak), and otherwise only as a reminder once UNIT_ALERT_REPEAT has
+# passed since that page. The default is 20 h, under a day on purpose: a daily
+# job that fails every night still pages every night (the backup-harness case
+# this alerter exists for, #476), even when its timer fires a little early.
+# 0 turns the streak rule off and leaves only the cooldown.
+#
+# The proof is the user manager's own journal records, never the unit's output.
+# The rule suppresses only when the same read also shows the failure it is
+# being asked about; a journal it cannot read, or one that does not show that
+# failure yet, pages.
+REPEAT_SECONDS="${UNIT_ALERT_REPEAT:-72000}"
+case "$REPEAT_SECONDS" in
+  ''|*[!0-9]*)
+    log "ignoring unusable UNIT_ALERT_REPEAT='$REPEAT_SECONDS'; falling back to 72000s"
+    REPEAT_SECONDS=72000
+    ;;
+esac
+# systemd's catalog ids: "Finished/Started <unit>" (a start job's result, with
+# JOB_RESULT=done when it succeeded) and "<unit>: Failed with result '...'".
+MSG_JOB_DONE=39f53479d3a045ac8e11786248231fbf
+MSG_UNIT_FAILED=d9b373ed55a64feb8242e02dbe79a49c
+
 # Stamp dir must be private. The old ${TMPDIR:-/tmp} tail put a predictable
 # name in a world-writable parent, where any other local account could plant a
 # stamp and mute this alerter. XDG_RUNTIME_DIR (/run/user/$UID, mode 0700) is
@@ -167,8 +195,9 @@ if [ -n "$STAMP_DIR" ]; then
   STAMP="$STAMP_DIR/${stamp_name}${stamp_hash:+.$stamp_hash}"
 fi
 
-if [ "$COOLDOWN_SECONDS" -gt 0 ] && [ -n "$STAMP" ] && [ -f "$STAMP" ]; then
-  now=$(date +%s)
+now=$(date +%s)
+last=0
+if [ -n "$STAMP" ] && [ -f "$STAMP" ]; then
   last=$(cat "$STAMP" 2>/dev/null) || last=0
   case "$last" in
     ''|*[!0-9]*) last=0 ;;
@@ -192,9 +221,62 @@ if [ "$COOLDOWN_SECONDS" -gt 0 ] && [ -n "$STAMP" ] && [ -f "$STAMP" ]; then
   # A stamp dated in the future can only come from clock skew or a planted file;
   # either way it must not be able to mute an unbounded window.
   [ "$last" -gt "$now" ] && last=0
-  if [ $((now - last)) -lt "$COOLDOWN_SECONDS" ]; then
-    log "suppressed: already alerted for $UNIT $((now - last))s ago (cooldown ${COOLDOWN_SECONDS}s)"
+fi
+if [ "$COOLDOWN_SECONDS" -gt 0 ] && [ "$last" -gt 0 ] && [ $((now - last)) -lt "$COOLDOWN_SECONDS" ]; then
+  log "suppressed: already alerted for $UNIT $((now - last))s ago (cooldown ${COOLDOWN_SECONDS}s)"
+  exit 0
+fi
+
+JOURNAL_TIMEOUT="${UNIT_ALERT_JOURNAL_TIMEOUT:-10}"
+
+# streak_counts: ONE bounded read of this unit's manager records since the last
+# page (journald ORs the two MESSAGE_ID matches). Prints "<successful runs>
+# <TAB> <failed runs>"; returns non-zero when the journal could not be read or
+# parsed, so the caller pages. Only the catalog id and job result are read,
+# never content.
+#
+# Time budget: the unit's TimeoutStartSec is 60 s and the notifier's curl takes
+# up to 15 s, so the streak rule makes at most two reads (the second only after
+# a read that worked but did not show this failure yet), and a read that fails
+# or hangs pages at once. Worst case before the send at the defaults: two reads
+# of JOURNAL_TIMEOUT+1 s, the 1 s pause and the 10 s tail read, about 33 s,
+# which leaves the send its 15 s inside the 60.
+streak_counts() {
+  local out
+  out=$(group_timeout --kill-after=1 "$JOURNAL_TIMEOUT" journalctl --user "USER_UNIT=$UNIT" \
+    "MESSAGE_ID=$MSG_JOB_DONE" "MESSAGE_ID=$MSG_UNIT_FAILED" --since "@$last" -n 5000 \
+    -o json --output-fields=MESSAGE_ID,JOB_RESULT --no-pager 2>/dev/null) || return 1
+  printf '%s\n' "$out" | jq -sr --arg ok_id "$MSG_JOB_DONE" --arg failed_id "$MSG_UNIT_FAILED" '
+    [(map(select(.MESSAGE_ID == $ok_id and .JOB_RESULT == "done")) | length),
+     (map(select(.MESSAGE_ID == $failed_id)) | length)] | @tsv' 2>/dev/null
+}
+
+# The streak rule (#1339, header above the cooldown). It needs a previous page
+# to compare against, and it never reads the journal for a unit whose privacy
+# policy forbids journal reads (UNIT_ALERT_JOURNAL_LINES=0): that unit keeps
+# the cooldown alone.
+STREAK_NOTE=""
+if [ "$REPEAT_SECONDS" -gt 0 ] && [ "$last" -gt 0 ] && [ "$JOURNAL_LINES" -ne 0 ]; then
+  counts_re=$'^[0-9]+\t[0-9]+$'
+  counts=$(streak_counts) || counts=""
+  [[ "$counts" =~ $counts_re ]] || counts=""
+  if [ -n "$counts" ] && [ "${counts#*$'\t'}" -eq 0 ]; then
+    # journald can still be ingesting the manager's record of this failure.
+    sleep 1
+    counts=$(streak_counts) || counts=""
+    [[ "$counts" =~ $counts_re ]] || counts=""
+  fi
+  ok_runs=${counts%%$'\t'*} failed_runs=${counts#*$'\t'}
+  last_page=$(date -d "@$last" -Is 2>/dev/null) || last_page="epoch $last"
+  if [ -z "$counts" ] || [ "$failed_runs" -eq 0 ]; then
+    log "cannot tell from the journal whether $UNIT is in the failure streak paged at $last_page; paging"
+  elif [ "$ok_runs" -gt 0 ]; then
+    log "$UNIT succeeded $ok_runs time(s) since the page at $last_page; a new failure streak pages"
+  elif [ $((now - last)) -lt "$REPEAT_SECONDS" ]; then
+    log "suppressed: $UNIT has failed $failed_runs time(s) with no successful run since the page at $last_page; reminder after ${REPEAT_SECONDS}s"
     exit 0
+  else
+    STREAK_NOTE="Still failing: $failed_runs failed run(s) and no successful run since the last alert at $last_page."
   fi
 fi
 
@@ -225,8 +307,8 @@ fi
 
 # Bounded on three axes: -n caps lines, the cut caps characters, and `timeout`
 # caps wall time. A journal read that hangs would otherwise burn the unit's
-# whole TimeoutStartSec and the page would never be sent.
-JOURNAL_TIMEOUT="${UNIT_ALERT_JOURNAL_TIMEOUT:-10}"
+# whole TimeoutStartSec and the page would never be sent. JOURNAL_TIMEOUT is
+# set above the streak check, which uses it too.
 read_journal() {
   if command -v timeout >/dev/null 2>&1; then
     group_timeout "$JOURNAL_TIMEOUT" journalctl "${JOURNAL_ARGS[@]}" -n "$JOURNAL_LINES" --no-pager -o cat 2>/dev/null | tail -c 1200
@@ -329,6 +411,10 @@ MESSAGE=$(printf '%s failed on %s\nResult=%s ExecMainStatus=%s at %s\n\n%s [%s]:
   "$BACKTICK$BACKTICK$BACKTICK" "$TAIL" "$BACKTICK$BACKTICK$BACKTICK" "$UNIT")
 if [ "$UNIT" = jsm-auto-update.service ] && [[ "$INVOCATION" =~ ^[a-f0-9]{32}$ ]]; then
   MESSAGE+=$'\n'"Journal: journalctl --user _SYSTEMD_INVOCATION_ID=$INVOCATION --no-pager"
+fi
+# A reminder says so on its second line, under the line naming the unit.
+if [ -n "$STREAK_NOTE" ]; then
+  MESSAGE="${MESSAGE%%$'\n'*}"$'\n'"$STREAK_NOTE"$'\n'"${MESSAGE#*$'\n'}"
 fi
 
 printf '%s' "$MESSAGE" | PATH=/usr/bin:/bin "$NOTIFY" --title "harness unit FAILED" -

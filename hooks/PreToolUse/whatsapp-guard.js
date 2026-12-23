@@ -30,7 +30,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { allow, ask, deny, setDenyContext } = require('../lib/pretooluse-decision');
 const { writeHookOutput } = require('../lib/hook-output');
-const { executedPieces, NestingTooDeep } = require('../lib/heredoc-scan');
+const { executedPieces, NestingTooDeep, hasTokenSpan } = require('../lib/heredoc-scan');
 
 const TRUTHY = new Set(['1', 'true', 'yes', 'on']);
 // Paths follow the home directory of the account running the hook, never a
@@ -173,7 +173,9 @@ function reviewedExecutable(shape) {
  * preserve quoted `sh -c` payloads without treating quoted prose as commands. */
 function lex(script) {
   const tokens = [];
-  let value = '';
+  const parts = [];
+  let runStart = -1;
+  let hasVal = false;
   let quote = null;
   let quoted = false;
   let singleQuoted = false;
@@ -183,19 +185,57 @@ function lex(script) {
   let ansiC = false;
   let wordStart = -1;
 
-  const push = () => {
-    if (value !== '' || quoted) {
+  const flushRun = (end) => {
+    if (runStart >= 0) {
+      if (end > runStart) {
+        parts.push(script.slice(runStart, end));
+        hasVal = true;
+      }
+      runStart = -1;
+    }
+  };
+
+  const addStr = (s) => {
+    if (s.length > 0) {
+      parts.push(s);
+      hasVal = true;
+    }
+  };
+
+  const materialize = (end) => {
+    flushRun(end);
+    if (!hasVal) return '';
+    return parts.length === 1 ? parts[0] : parts.join('');
+  };
+
+  const resetVal = () => {
+    parts.length = 0;
+    runStart = -1;
+    hasVal = false;
+  };
+
+  const lastChar = (i) => {
+    if (runStart >= 0 && i > runStart) return script[i - 1];
+    if (parts.length > 0) {
+      const last = parts[parts.length - 1];
+      return last[last.length - 1];
+    }
+    return '';
+  };
+
+  const pushVal = (val) => {
+    if (val !== '' || quoted) {
       tokens.push({
         type: 'word',
         start: wordStart,
-        value,
+        value: val,
         quoted,
         singleOnly: singleQuoted && !doubleQuoted && !hadUnquoted,
         shellExpanded,
         ansiC,
       });
     }
-    value = '';
+    resetVal();
     quoted = false;
     singleQuoted = false;
     doubleQuoted = false;
@@ -205,12 +245,18 @@ function lex(script) {
     wordStart = -1;
   };
 
+  const push = (end) => pushVal(materialize(end));
+
   for (let i = 0; i < script.length; i += 1) {
     const char = script[i];
     if (quote === null && wordStart < 0 && !/\s/.test(char)) wordStart = i;
     if (quote === "'") {
-      if (char === "'") quote = null;
-      else value += char;
+      if (char === "'") {
+        flushRun(i);
+        quote = null;
+      } else if (runStart < 0) {
+        runStart = i;
+      }
       continue;
     }
     if (quote === "$'") {
@@ -218,27 +264,32 @@ function lex(script) {
       // ends the word. Every other escape stays raw (decoding `\x64`-style
       // escapes that hide a CLI name is #1626).
       if (char === "'") {
+        flushRun(i);
         quote = null;
       } else if (char === '\\' && ANSI_C_QUOTE_ESCAPES.has(script[i + 1])) {
-        value += script[i + 1];
+        flushRun(i);
+        addStr(script[i + 1]);
         i += 1;
-      } else {
-        value += char;
+      } else if (runStart < 0) {
+        runStart = i;
       }
       continue;
     }
     if (quote === '"') {
       if (char === '"') {
+        flushRun(i);
         quote = null;
       } else if (char === '\\' && i + 1 < script.length) {
-        value += script[i + 1];
+        flushRun(i);
+        addStr(script[i + 1]);
         i += 1;
-      } else {
-        value += char;
+      } else if (runStart < 0) {
+        runStart = i;
       }
       continue;
     }
     if (char === "'" || char === '"') {
+      flushRun(i);
       quote = char;
       quoted = true;
       if (char === "'") singleQuoted = true;
@@ -248,7 +299,8 @@ function lex(script) {
     if (char === '$' && script[i + 1] === "'") {
       // Keep the `$` as the ANSI-C marker (`$'wacli'` -> `$wacli`) that
       // valueContainsWacliToken and hasRawShellExpansion already key on.
-      value += char;
+      flushRun(i);
+      addStr(char);
       hadUnquoted = true;
       ansiC = true;
       quote = "$'";
@@ -258,7 +310,8 @@ function lex(script) {
       continue;
     }
     if (char === '\\' && i + 1 < script.length) {
-      if (script[i + 1] !== '\n') value += script[i + 1];
+      flushRun(i);
+      if (script[i + 1] !== '\n') addStr(script[i + 1]);
       i += 1;
       continue;
     }
@@ -267,12 +320,13 @@ function lex(script) {
     // tokens so commandShape can skip them without turning a pipeline boundary
     // into a new command segment. Quoted < and > remain ordinary data.
     if (char === '<' || char === '>' || (char === '&' && script[i + 1] === '>')) {
+      const curVal = materialize(i);
       let prefix = '';
       let operatorStart = i;
-      if ((char === '<' || char === '>') && /^\d+$/.test(value)) {
-        prefix = value;
+      if ((char === '<' || char === '>') && /^\d+$/.test(curVal)) {
+        prefix = curVal;
         operatorStart = wordStart;
-        value = '';
+        resetVal();
         quoted = false;
         singleQuoted = false;
         doubleQuoted = false;
@@ -280,7 +334,7 @@ function lex(script) {
         shellExpanded = false;
         ansiC = false;
       } else {
-        push();
+        pushVal(curVal);
       }
 
       let operator = char;
@@ -310,7 +364,7 @@ function lex(script) {
       continue;
     }
     if (char === '\n' || /[;&|(){}]/.test(char)) {
-      push();
+      push(i);
       let operator = char;
       if ((char === '&' || char === '|') && script[i + 1] === char) {
         operator += char;
@@ -320,15 +374,17 @@ function lex(script) {
       continue;
     }
     if (/\s/.test(char)) {
-      push();
+      push(i);
       continue;
     }
-    if (['*', '?', '['].includes(char)
-        || (char === '~' && (value === '' || /[=:]$/.test(value)))) shellExpanded = true;
-    value += char;
+    if (char === '*' || char === '?' || char === '['
+        || (char === '~' && ((!hasVal && runStart < 0) || lastChar(i) === '=' || lastChar(i) === ':'))) {
+      shellExpanded = true;
+    }
+    if (runStart < 0) runStart = i;
     hadUnquoted = true;
   }
-  push();
+  push(script.length);
   return tokens;
 }
 
@@ -471,31 +527,39 @@ function contextEnd(script, open, opener) {
  * the next newline is read as a plain character: this lexer does not read
  * heredoc bodies, so a quote in one must not hide the commands after it. */
 function withoutSingleQuotedLiterals(script, { withinLine = false } = {}) {
-  let output = '';
+  const parts = [];
+  let copyFrom = 0;
   for (let index = 0; index < script.length; index += 1) {
     const char = script[index];
     if (char === '\\' && index + 1 < script.length) {
-      output += char + script[index + 1];
       index += 1;
       continue;
     }
     const opener = char === '$' && script[index + 1] === "'" ? "$'" : char;
     if (opener !== "'" && opener !== "$'" && opener !== '"') {
-      output += char;
       continue;
     }
     const end = contextEnd(script, index, opener);
     const closed = end < script.length;
-    if (withinLine && (!closed || script.slice(index, end).includes('\n'))) {
-      output += opener;
-      index += opener.length - 1;
+    if (withinLine) {
+      const nl = script.indexOf('\n', index);
+      if (!closed || (nl !== -1 && nl < end)) {
+        index += opener.length - 1;
+        continue;
+      }
+    }
+    if (opener === '"') {
+      index = end;
       continue;
     }
-    if (opener === '"') output += script.slice(index, end + 1);
-    else output += opener + (closed ? "'" : '');
+    if (index > copyFrom) parts.push(script.slice(copyFrom, index));
+    parts.push(opener + (closed ? "'" : ''));
+    copyFrom = end + 1;
     index = end;
   }
-  return output;
+  if (parts.length === 0) return script;
+  if (copyFrom < script.length) parts.push(script.slice(copyFrom));
+  return parts.join('');
 }
 
 function hasSynthesizedWacliExecutable(script) {
@@ -506,26 +570,36 @@ function hasSynthesizedWacliExecutable(script) {
 }
 
 function hasDynamicSensitiveAssignment(script) {
+  // Longest anchored match is `WACLI_STORE_DIR+=` (17 chars), so tracking a
+  // bounded 20-char prefix plus emptiness and lastChar is exact in O(1) memory.
   const sensitivePrefix = /^(?:PATH|BASH_ENV|ENV|ZDOTDIR|WACLI_STORE_DIR|WACLI_READONLY)\+?=/;
-  let current = '';
+  let prefix = '';
+  let empty = true;
+  let lastChar = '';
   let quote = null;
   let assignmentEligible = true;
+
+  const pushChar = (ch) => {
+    if (prefix.length < 20) prefix += ch;
+    empty = false;
+    lastChar = ch;
+  };
 
   for (let index = 0; index < script.length; index += 1) {
     const char = script[index];
     if (quote === "'") {
       if (char === "'") quote = null;
-      else current += char;
+      else pushChar(char);
       continue;
     }
     if (quote === "$'") {
       if (char === "'") {
         quote = null;
       } else if (char === '\\' && ANSI_C_QUOTE_ESCAPES.has(script[index + 1])) {
-        current += script[index + 1];
+        pushChar(script[index + 1]);
         index += 1;
       } else {
-        current += char;
+        pushChar(char);
       }
       continue;
     }
@@ -533,44 +607,46 @@ function hasDynamicSensitiveAssignment(script) {
       if (char === '"') {
         quote = null;
       } else if (char === '\\' && index + 1 < script.length) {
-        current += script[index + 1];
+        pushChar(script[index + 1]);
         index += 1;
       } else {
         if ((char === '$' || char === '`')
-            && assignmentEligible && sensitivePrefix.test(current)) return true;
-        current += char;
+            && assignmentEligible && sensitivePrefix.test(prefix)) return true;
+        pushChar(char);
       }
       continue;
     }
     if (char === '\\' && index + 1 < script.length) {
-      current += script[index + 1];
+      pushChar(script[index + 1]);
       index += 1;
       continue;
     }
     if (char === '$' && script[index + 1] === "'") {
       // ANSI-C quoting is literal, as the `$` check below already assumes.
-      current += char;
+      pushChar(char);
       quote = "$'";
       index += 1;
       continue;
     }
     if (char === "'" || char === '"') {
-      if (current === '') assignmentEligible = false;
+      if (empty) assignmentEligible = false;
       quote = char;
       continue;
     }
     if (/\s/.test(char) || /[;&|(){}]/.test(char)) {
-      current = '';
+      prefix = '';
+      empty = true;
+      lastChar = '';
       assignmentEligible = true;
       continue;
     }
-    if (assignmentEligible && sensitivePrefix.test(current)) {
+    if (assignmentEligible && sensitivePrefix.test(prefix)) {
       if (char === '$' && script[index + 1] !== "'") return true;
       if (char === '`') return true;
       if ((char === '<' || char === '>' || char === '=') && script[index + 1] === '(') return true;
-      if (char === '~' && current.endsWith('=')) return true;
+      if (char === '~' && lastChar === '=') return true;
     }
-    current += char;
+    pushChar(char);
   }
   return false;
 }
@@ -620,6 +696,29 @@ function segments(script) {
   if (statement.length) closeStatement(script.length);
   return out;
 }
+
+const SHELL_KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!']);
+const TIME_VALUE_OPTIONS = new Set(['-f', '--format', '-o', '--output']);
+const SHELL_EXECUTABLES = new Set(['sh', 'bash', 'zsh', 'dash']);
+const SOURCE_BUILTINS = new Set(['source', '.']);
+const TRUSTED_SHELL_TARGETS = {
+  bash: new Set(['/usr/bin/bash']),
+  sh: new Set(['/usr/bin/dash']),
+  dash: new Set(['/usr/bin/dash']),
+  zsh: new Set(['/usr/bin/zsh']),
+};
+const SENSITIVE_MUTATION_NAMES = new Set([...EXECUTION_ENV_VARS, 'WACLI_READONLY', 'WACLI_STORE_DIR']);
+const DECLARATION_BUILTINS = new Set(['export', 'readonly', 'typeset', 'declare', 'unset']);
+const DYNAMIC_WACLI_PREFIX = String.raw`(?:^|[;&|\n]\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+)\s+)*`;
+const DOLLAR_WACLI_CMD_RE = new RegExp(
+  DYNAMIC_WACLI_PREFIX + String.raw`\$\([^\n)]*\bwacli\b[^\n)]*\)(?=\s|$)`
+);
+const PARAM_WACLI_CMD_RE = new RegExp(
+  DYNAMIC_WACLI_PREFIX + String.raw`\$\{[^}\n]*\bwacli\b[^}\n]*\}(?=\s|$)`
+);
+const BACKTICK_WACLI_CMD_RE = new RegExp(
+  DYNAMIC_WACLI_PREFIX + '`[^`\\n]*\\bwacli\\b[^`\\n]*`(?=\\s|$)'
+);
 
 function assignment(token) {
   const match = /^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$/.exec(token);
@@ -777,7 +876,7 @@ function commandShape(words, inherited = {}) {
       continue;
     }
 
-    if (new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!']).has(wrapper)) {
+    if (SHELL_KEYWORDS.has(wrapper)) {
       index += 1;
       continue;
     }
@@ -796,7 +895,7 @@ function commandShape(words, inherited = {}) {
     }
 
     if (wrapper === 'time') {
-      const valueOptions = new Set(['-f', '--format', '-o', '--output']);
+      const valueOptions = TIME_VALUE_OPTIONS;
       index += 1;
       while (index < words.length && words[index].value.startsWith('-')) {
         const option = words[index].value;
@@ -1040,19 +1139,14 @@ function safeInvocation(shape) {
 function trustedNestedShell(shape) {
   if (shape.privileged || !shape.trustedLookup) return false;
   const shell = basename(shape.executable);
-  const trustedTargets = {
-    bash: new Set(['/usr/bin/bash']),
-    sh: new Set(['/usr/bin/dash']),
-    dash: new Set(['/usr/bin/dash']),
-    zsh: new Set(['/usr/bin/zsh']),
-  };
-  if (!trustedTargets[shell]) return false;
+  const targets = TRUSTED_SHELL_TARGETS[shell];
+  if (!targets) return false;
   const candidate = shape.executable === shell
     ? firstPathExecutable(shell)
     : path.resolve(shape.executable);
   if (!candidate) return false;
   try {
-    return trustedTargets[shell].has(fs.realpathSync(candidate));
+    return targets.has(fs.realpathSync(candidate));
   } catch {
     return false;
   }
@@ -1060,7 +1154,7 @@ function trustedNestedShell(shape) {
 
 function shellPayload(shape) {
   const shell = basename(shape.executable);
-  if (!new Set(['sh', 'bash', 'zsh', 'dash']).has(shell)) return null;
+  if (!SHELL_EXECUTABLES.has(shell)) return null;
   for (let index = 0; index < shape.args.length - 1; index += 1) {
     if (/^-[^-]*c[^-]*$/.test(shape.args[index]) || shape.args[index] === '--command') {
       const next = shape.args[index + 1] === '--' ? index + 2 : index + 1;
@@ -1093,8 +1187,8 @@ function childExecutionContext(shape) {
 function crossSegmentWacliEnvMutation(parsedSegments) {
   let priorMutation = false;
   let dynamic = false;
-  const names = new Set([...EXECUTION_ENV_VARS, 'WACLI_READONLY', 'WACLI_STORE_DIR']);
-  const declarations = new Set(['export', 'readonly', 'typeset', 'declare', 'unset']);
+  const names = SENSITIVE_MUTATION_NAMES;
+  const declarations = DECLARATION_BUILTINS;
 
   for (const words of parsedSegments) {
     const mentionsWacli = words.some((word) => /\bwacli\b/.test(word.value));
@@ -1156,17 +1250,9 @@ function hasDynamicWacliExecutable(script, parsedSegments, inherited) {
   // Command substitution can synthesize argv[0] before our lexer sees a literal
   // executable. Restrict this to shell-command boundaries so an ordinary echo
   // argument containing `$(printf wacli)` remains data.
-  const prefix = String.raw`(?:^|[;&|\n]\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+)\s+)*`;
-  const dollarCommand = new RegExp(
-    prefix + String.raw`\$\([^\n)]*\bwacli\b[^\n)]*\)(?=\s|$)`
-  );
-  const parameterCommand = new RegExp(
-    prefix + String.raw`\$\{[^}\n]*\bwacli\b[^}\n]*\}(?=\s|$)`
-  );
-  const backtickCommand = new RegExp(
-    prefix + "`[^`\\n]*\\bwacli\\b[^`\\n]*`(?=\\s|$)"
-  );
-  return dollarCommand.test(script) || parameterCommand.test(script) || backtickCommand.test(script);
+  return DOLLAR_WACLI_CMD_RE.test(script)
+    || PARAM_WACLI_CMD_RE.test(script)
+    || BACKTICK_WACLI_CMD_RE.test(script);
 }
 
 function isInspection(shape, executable) {
@@ -1227,8 +1313,8 @@ function classify(script, depth = 0, inherited = {}) {
     }
 
     const nested = shellPayload(shape);
-    const shellExecutable = new Set(['sh', 'bash', 'zsh', 'dash']).has(executable);
-    const shellInputLoader = shellExecutable || new Set(['source', '.']).has(executable);
+    const shellExecutable = SHELL_EXECUTABLES.has(executable);
+    const shellInputLoader = shellExecutable || SOURCE_BUILTINS.has(executable);
     if (shellInputLoader && !nested) {
       const literalSignal = words.some((word) => /\bwacli\b/.test(word.value));
       const processSubstitutionSignal = /[<>=]\([\s\S]*\bwacli\b/.test(script);
@@ -1353,8 +1439,8 @@ function classify(script, depth = 0, inherited = {}) {
  * (deny > ask > none); pieces are never joined. A command with several
  * pieces is also read whole, so a variable, alias or PATH set before a body
  * that runs still reaches it. Throws NestingTooDeep. */
-function classifyCommand(command) {
-  const pieces = executedPieces(command);
+function classifyCommand(command, ctx) {
+  const pieces = ctx && ctx.getExecutedPieces ? ctx.getExecutedPieces() : executedPieces(command);
   const results = pieces.map((piece) => classify(piece.text));
   if (pieces.length > 1) results.push(classify(command));
   const merged = { seen: false, unsafe: false, dynamic: false, exclusive: true };
@@ -1385,10 +1471,10 @@ const DISCORD_WRITE_RE = new RegExp(String.raw`\b(?:discord-cli|discord_cli\.py)
 // --where, --version, --help and a bare call stay quiet.
 const RESEND_COMMAND_RE = /\b(?:resend-cli|resend_cli(?:\.py)?)['"]?(?:\s+(?:--confirm-\S+|--json|-q|--quiet|--account(?:=\S*|\s+\S+)))*\s+["']?[^\s"'-]/;
 
-function run(rawInput) {
+function run(rawInput, ctx) {
   try {
-    const input = JSON.parse(rawInput);
-    if (input.tool_name && input.tool_name !== 'Bash') return rawInput;
+    const input = ctx ? ctx.input : JSON.parse(rawInput);
+    if (!input || (input.tool_name && input.tool_name !== 'Bash')) return rawInput;
     const command = input.tool_input?.command;
     if (typeof command !== 'string') return rawInput;
 
@@ -1405,30 +1491,44 @@ function run(rawInput) {
     // Decided before the wacli classifier so an exception there cannot skip it;
     // a wacli deny still wins below. Lazy require avoids the import cycle.
     let discordDecision = null;
-    try {
-      discordDecision = require('./discord-write-guard').evaluate(input);
-    } catch {
-      // Classifier unavailable: never deny, but a literal named write still asks.
-      if (DISCORD_WRITE_RE.test(command)) {
-        discordDecision = ask('This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call) and the Discord classifier is unavailable. Human approval is required for the exact Bash command.');
+    if (hasTokenSpan(command, 'discord')) {
+      try {
+        discordDecision = require('./discord-write-guard').evaluate(input, ctx);
+      } catch {
+        // Classifier unavailable: never deny, but a literal named write still asks.
+        if (DISCORD_WRITE_RE.test(command)) {
+          discordDecision = ask('This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call) and the Discord classifier is unavailable. Human approval is required for the exact Bash command.');
+        }
       }
     }
     // Same ask floor for Resend sends, writes and deletes, keyed on the command
     // path rather than the --confirm-* text the settings rules match, so a
     // flag held in a variable, quoted, escaped or inside `bash -c` still asks.
     let resendDecision = null;
-    try {
-      resendDecision = require('./resend-write-guard').evaluate(input);
-    } catch {
-      if (RESEND_COMMAND_RE.test(command)) {
-        resendDecision = ask('This Resend CLI call runs a command and the Resend classifier is unavailable. Human approval is required for the exact Bash command.');
+    if (hasTokenSpan(command, 'resend')) {
+      try {
+        resendDecision = require('./resend-write-guard').evaluate(input, ctx);
+      } catch {
+        if (RESEND_COMMAND_RE.test(command)) {
+          resendDecision = ask('This Resend CLI call runs a command and the Resend classifier is unavailable. Human approval is required for the exact Bash command.');
+        }
       }
     }
     const askDecision = discordDecision || resendDecision;
 
+    // Sound necessary condition: classifyCommand() can only return seen/unsafe
+    // when the command mentions `wacli` OR uses `env -S` / `env --split-string`
+    // (which sets shape.opaque=true even without naming wacli).
+    const mayTouchWacli = hasTokenSpan(command, 'wacli')
+      || (hasTokenSpan(command, 'env')
+        && (hasTokenSpan(command, '-S') || hasTokenSpan(command, '--split-string')));
+    if (!mayTouchWacli) {
+      return askDecision || rawInput;
+    }
+
     let result;
     try {
-      result = classifyCommand(command);
+      result = classifyCommand(command, ctx);
     } catch (err) {
       // Nesting past the heredoc scanner's limit cannot be read: a command
       // that names wacli asks rather than passing unread.

@@ -1270,9 +1270,9 @@ def inventory_sessions(
         }:
             raise ControllerError("writer_inventory_invalid")
         agent = session["agent"]
-        if agent not in {"claude_code", "cass"}:
+        if agent not in {"claude_code", "hov_search", "cass"}:
             raise ControllerError("writer_inventory_invalid")
-        if agent == "cass" and workspace is None:
+        if agent in {"hov_search", "cass"} and workspace is None:
             raise ControllerError("writer_inventory_invalid")
         raw_source = session["path"]
         if not isinstance(raw_source, str):
