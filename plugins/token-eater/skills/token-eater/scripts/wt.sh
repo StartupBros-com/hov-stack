@@ -15,8 +15,8 @@
 #   create  <repo> <run-id> <chore-slug> [base-ref]   -> prints the new worktree path
 #   cleanup <repo> <worktree> keep|drop                -> remove worktree; keep or drop the branch
 #   sweep   <repo>                                      -> remove orphaned te worktrees (DRY_RUN=1 default)
-# Both keep a worktree that holds uncommitted changes, commits on no branch or another worktree,
-# and list them; cleanup then exits 1.
+# Both keep a worktree that holds uncommitted changes, a .env, commits on no branch or another
+# worktree, and list them; cleanup then exits 1.
 set -euo pipefail
 
 WORKTREE_SUBDIR=".claude/worktrees"          # the user's on-disk convention
@@ -83,11 +83,12 @@ cmd_create() {
 }
 
 # Remove a worktree only when nothing in it would be lost. Never --force: another session may have
-# worked there since the run. Files git ignores go with it, as with git's own `worktree remove`.
+# worked there since the run. Files git ignores go with it, as with git's own `worktree remove`,
+# except a .env: nobody can rebuild that one, and `create` never puts one there.
 remove_wt() {  # <repo> <worktree>
   local left
   [ -d "$2" ] || return 0
-  if left="$(git -C "$2" status --porcelain --untracked-files=normal \
+  if left="$(git -C "$2" status --porcelain --untracked-files=all --ignored=matching | awk '!/^!! / || /[ \/"]\.env[^\/]*$/' \
       && git -C "$2" log --format='commit on no branch: %h %s' HEAD --not --branches --tags --remotes \
       && git -C "$1" worktree list --porcelain | awk -v p="worktree $2/" 'index($0, p) == 1 { print "another " $0 }')" \
     && [ -z "$left" ]; then

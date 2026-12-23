@@ -55,9 +55,9 @@ planned fix.
 
 - On chore completion: `wt.sh cleanup <repo> <wt> keep` (gate passed -> branch is the PR) or
   `... drop` (rolled back -> remove the branch too).
-- **A worktree with unsaved work is never removed**: uncommitted changes, commits on no branch,
-  or another worktree inside it. `cleanup` and `sweep` keep it, list what is there and say how
-  to remove it on purpose. `cleanup` then exits 1. Files git ignores go with the worktree.
+- **A worktree with unsaved work is never removed**: uncommitted changes, a `.env`, commits on no
+  branch, or another worktree inside it. `cleanup` and `sweep` keep it, list what is there and
+  say how to remove it on purpose. `cleanup` then exits 1. Other files git ignores go with it.
 - **Removing a worktree never deletes commits**; a kept branch persists in the repo.
 - **A branch holding >= 2 unpushed commits is never force-deleted** — `cleanup drop` keeps
   it and warns instead.

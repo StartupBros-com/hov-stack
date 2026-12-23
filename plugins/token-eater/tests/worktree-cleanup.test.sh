@@ -49,9 +49,15 @@ ok "a commit on no branch counts" '[ $rc = 1 ] && [ -f "$wt/b" ] && grep -q "on 
 run outer; git worktree add -q -b inner "$wt/.claude/worktrees/inner"; echo new > "$wt/.claude/worktrees/inner/new.txt"
 call cleanup "$TMP/app" "$wt" drop
 ok "a worktree inside it counts" '[ $rc = 1 ] && [ -f "$wt/.claude/worktrees/inner/new.txt" ]'
-run ignored; echo '*.log' > "$TMP/ignore"; git config core.excludesFile "$TMP/ignore"; echo x > "$wt/x.log"
+printf '*.log\ndist\n.env*\n' > "$TMP/ignore"; git config core.excludesFile "$TMP/ignore"
+run ignored; mkdir "$wt/dist"; echo x > "$wt/dist/x"; echo x > "$wt/my.env.log"
 call cleanup "$TMP/app" "$wt" keep
-ok "a file git ignores does not count" '[ $rc = 0 ] && [ ! -e "$wt" ]'
+ok "build output git ignores does not count" '[ $rc = 0 ] && [ ! -e "$wt" ]'
+for env in .env .env.local "sub dir/.env"; do
+  run "env-${#env}"; mkdir -p "$(dirname "$wt/$env")"; echo K=1 > "$wt/$env"
+  call cleanup "$TMP/app" "$wt" keep
+  ok "an ignored $env counts" '[ $rc = 1 ] && [ -f "$wt/$env" ] && grep -q "\.env" <<<"$out"'
+done
 git config --unset core.excludesFile
 
 run old-clean; old_clean="$wt"; run old-edited; echo later >> "$wt/a"
