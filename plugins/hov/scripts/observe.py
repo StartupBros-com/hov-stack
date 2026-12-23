@@ -261,6 +261,8 @@ def failure(name: str, fields: dict) -> str | None:
         return 'terminal error' if terminal == 'error' else None
     if name in LOCAL:
         return f"exit {fields['exit']}" if fields['exit'] != 0 else None
+    if name == 'hov.check':
+        return 'check failed' if fields['hov.result'] == 'failed' else None
     return 'success=false' if fields.get('success') is False else None
 
 
@@ -315,6 +317,18 @@ def export(view: dict) -> dict:
         spans.append(s)
     return {'resourceSpans': [{'resource': {'attributes': attributes({'service.name': 'hov-observe'})},
                                'scopeSpans': [{'scope': {'name': 'hov.observe', 'version': '1'}, 'spans': spans}]}]}
+
+
+def observed(results: dict[str, str], call: dict, end: int) -> dict:
+    """One hov.check span for each check that checks.py read out of an ordinary Bash call."""
+    trace, parent = current_span()
+    known = {'session.id': call.get('session_id'), 'agent_id': call.get('agent_id'), 'tool_use_id': call.get('tool_use_id')}
+    fields = {key: value for key, value in known.items() if isinstance(value, str) and LABEL.fullmatch(value)}
+    took = call.get('duration_ms')
+    start = end - int(took * 1_000_000) if isinstance(took, (int, float)) and 0 <= took < 86_400_000 else end
+    return export({'trace': trace, 'spans': [
+        {'id': secrets.token_hex(8), 'parent': parent, 'name': 'hov.check', 'start_ns': start, 'end_ns': end,
+         'fields': {**fields, 'hov.check': label, 'hov.result': result}} for label, result in results.items()]})
 
 
 def note(text: str) -> None:
