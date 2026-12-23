@@ -3,14 +3,14 @@
 Stops an agent before a git command that is hard to take back, and tells it what to run instead.
 
 ```text
-> commit this and push it
+$ git commit -m "fix the login page"      (typed by an agent, on main)
 
 Blocked: git commit on main. Doctrine: never commit or push directly to main/master —
 work in a worktree/branch and ship via PR. If this is genuinely intended, prefix the
 command with ALLOW_MAIN_COMMIT=1.
 ```
 
-The agent then makes a branch and pushes that. The refusal comes from a hook, not from a model, so it works in every permission mode, `bypassPermissions` included.
+The agent then makes a branch and commits there. Current versions of Claude Code usually make a branch before they get this far; the guard is for the times they do not. The refusal comes from a hook, not from a model, so it works in every permission mode, `bypassPermissions` included.
 
 The guard stops what you did not ask for. If you tell the agent to push to main, it can put the override in front of the command itself. In the default permission mode Claude Code still asks you first; with `bypassPermissions` it does not.
 
