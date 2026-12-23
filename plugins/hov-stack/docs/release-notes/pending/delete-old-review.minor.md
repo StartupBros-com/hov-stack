@@ -4,7 +4,7 @@
 
 ## Upgrade
 
-`./setup --update` is enough. If `~/.claude/skills/review-adversarial-first` is left behind as a broken link, delete it (`skills-localize.sh apply` also does).
+Run `./setup --update`. It leaves `~/.claude/skills/review-adversarial-first` behind as a broken link: delete it (`skills-localize.sh apply` also does).
 
 ## Details
 
