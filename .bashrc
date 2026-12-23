@@ -336,7 +336,7 @@ claude() {
     # nonzero on a good answer: read the status it printed, not its exit code.
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-filesize 1 --max-time "${HOV_ROUTER_PROBE_TIMEOUT:-3}" \
         -K <(printf 'header = "%s"\n' "${auth_hdr:-x-api-key: unset}") \
-        "$base_url/v1/models?client_version=hov-launcher" 2>/dev/null)
+        "$base_url/v1/models?client_version=hov-launcher" 2>/dev/null) || :
     case "${code:=000}" in
         # 404: the key was accepted, but the router has just started and has no catalog yet.
         200|404)

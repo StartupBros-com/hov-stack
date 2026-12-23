@@ -187,6 +187,15 @@ run_claude 404 0 --continue
 grep -q "ANTHROPIC_BASE_URL=https://" "$RECORD" && [ "$(log_lines)" = 0 ] && ok \
   || bad "404: a valid key on a freshly started router did not launch through it: $(cat "$TMP/stderr")"
 
+# ---- 1c. set -e in the shell: curl's nonzero exit must not end it -----------
+for code in 200 000; do
+  : > "$RECORD"
+  (set -e; HOV_ROUTER_TEST_HTTP_CODE=$code; HOV_ROUTER_TEST_CURL_EXIT=0; [ $code = 200 ] || HOV_ROUTER_TEST_CURL_EXIT=7
+   export HOV_ROUTER_TEST_HTTP_CODE HOV_ROUTER_TEST_CURL_EXIT; claude --continue) 2> "$TMP/stderr"
+  grep -q 'argv: ' "$RECORD" && ok || bad "set -e, probe $code: claude never ran"
+done
+rm -f "$LOG"
+
 # ---- 2. probe 401: key-invalid fallback, neutralized both layers -----------
 run_claude 401 0
 grep -q 'key-invalid' "$TMP/stderr" && ok || bad "401: no key-invalid notice: $(cat "$TMP/stderr")"
