@@ -828,10 +828,10 @@ hov_search_activation() {
   return 0
 }
 
-# hov-guard's rm stand-in (issue #1594): when this checkout is the live hov-stack
-# checkout and the stand-in is already installed, rebuild it after freshening, so a
-# merged change to the removal check is the one that runs. Installing it the first
-# time and switching it on stay with the operator (tools/hov-guard/README.md).
+# hov-guard's rm and git stand-ins (issue #1594): when this checkout is the live
+# hov-stack checkout and rm's is already installed, rebuild them after freshening, so
+# a merged change to them is the one that runs. Installing them the first time and
+# switching them on stay with the operator (tools/hov-guard/README.md).
 hov_guard_rm_activation() {
   local repo=$1 cfg dir out rc summary budget
   [ "${WT_DONE_SKIP_HOV_GUARD_RM:-0}" = 1 ] && return 0

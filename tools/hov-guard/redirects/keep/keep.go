@@ -168,6 +168,9 @@ func (w Where) scratch(path string) bool {
 	return false
 }
 
+// Temporary reports a path this package takes for scratch.
+func (w Where) Temporary(path string) bool { return w.scratch(path) }
+
 // What a folder is to Git.
 const (
 	plain  = iota // nothing, or a .git this check does not take for a repository

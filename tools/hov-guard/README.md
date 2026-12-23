@@ -1,6 +1,6 @@
 # hov-guard: offline decisions and experiments
 
-Nothing here grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories. Two parts can act on a live command, and only after they are installed and switched on: [the rm stand-in](#the-rm-stand-in-linux-off-by-default), which judges a removal while it runs, and [the command check](#the-command-check-linux-off-by-default), which the `bash-all` hook asks before a command runs.
+Nothing here grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories. Three parts can act on a live command, and only after they are installed and switched on: [the rm stand-in](#the-rm-stand-in-linux-off-by-default), which judges a removal while it runs, [the git stand-in](#the-git-stand-in-linux-off-by-default), which copies uncommitted work before a command discards it, and [the command check](#the-command-check-linux-off-by-default), which the `bash-all` hook asks before a command runs.
 
 ## The rm stand-in (Linux, off by default)
 
@@ -47,8 +47,8 @@ rm: To remove it on purpose, set HOV_GUARD_REMOVE=/home/user/SITES/repo-a on the
 **Install and switch on.** Both steps are the operator's. Neither `./setup` nor a merge does them; once the stand-in is installed, `./setup --update` and `wt-done` rebuild it when its source changes.
 
 ```sh
-bash scripts/install-hov-guard-rm.sh          # builds with Go, installs ~/.local/lib/hov-guard/bin/rm and, beside that folder, the command check's decide
-bash scripts/install-hov-guard-rm.sh --check  # exit 1 when either is missing or built from other source
+bash scripts/install-hov-guard-rm.sh          # builds with Go, installs rm and git in ~/.local/lib/hov-guard/bin and, beside that folder, the command check's decide
+bash scripts/install-hov-guard-rm.sh --check  # exit 1 when any is missing or built from other source
 ```
 
 `claude-env.sh` puts that folder first on the `PATH` of a Claude Code tool shell when `HOV_GUARD_RM=on`, so a line `HOV_GUARD_RM=on` in the overlay's `env` file switches it on for every new tool call on the machine, and removing the line switches it off. `HOV_GUARD_RM_DIR` names another folder for both the installer and the switch; it must be an absolute path. Claude Code ships an `rm` stand-in of its own (`~/.claude/rm-guard/<id>/rm`) and puts it ahead; the two chain, and each call passes through both. Its stand-in starts the first `rm` behind the last `PATH` entry that holds itself. A session started from another session's tool shell inherits such an entry, which would end up behind this folder and send `rm` straight to the system's (traced on Claude Code 2.1.355). So `claude-env.sh` drops the inherited entries before it puts this folder first, and Claude Code adds the new session's own afterwards. For one command, `HOV_GUARD_RM=off` hands the call straight on.
@@ -85,6 +85,42 @@ Among the calls that do reach it, these go through:
 **Refusal record.** Each refusal appends one line (time, reason, resolved path, whether the call named everything in it, working directory) to `${XDG_STATE_HOME:-~/.local/state}/hov-guard/rm-refusals.jsonl`. A refusal two scripts down is often printed where nobody reads it; this file is how the operator counts what the switch stopped before deciding whether to keep it on. A removal let through by `HOV_GUARD_REMOVE` adds a line too (`reason: "override"`, with the reason it cleared), because a check whose refusals are overridden as a matter of course is friction and not protection. `via` says which part wrote the line: `rm` for the stand-in, `hook` for the command check. Nothing reads it back, and deleting it loses only that count.
 
 **Tests.** `go test ./...` in `tools/hov-guard/redirects`. `TestIncidentInAThrowawayRoot` builds an empty root with bubblewrap, makes an invented home with real checkouts and worktrees in it, and runs 26 destructive commands and 10 routine ones against the stand-in, once first on `PATH` and once behind another stand-in. Each destructive command is run twice: with the check on it must leave the files and print the refusal, and with `HOV_GUARD_RM=off` the same command must destroy them, so a case that would have been harmless anyway fails. The second run is left out for one case, the removal of `/`, which GNU `rm` refuses by itself. Without bubblewrap the test is skipped and says so; `HOV_GUARD_TEST_NEEDS_ROOT=1`, which CI sets, makes that a failure. The script it runs, `cmd/hov-rm/testdata/incident.sh`, deletes for real and refuses to start outside that root.
+
+## The git stand-in (Linux, off by default)
+
+`redirects/cmd/hov-git` takes `git`'s place on `PATH`, in the same folder as the `rm` stand-in. It is for the edit that a script throws away: `git reset --hard` three scripts below the command an agent ran, on a checkout where another agent saved a file a second earlier. No commit holds that edit, the ten-minute [work copies](../../scripts/work-copies.py) may not have seen it yet, and a check that reads command text never sees the call.
+
+Before a command that can discard such changes, it runs `work-copies.py save --worktree` on that checkout and prints one line on standard error:
+
+```text
+work-copies: copied 3 changed files first. To get them back: <path>/work-copies.py restore <id> <new empty folder>
+```
+
+Then git runs with the arguments it was given. The stand-in refuses nothing. When the copy fails, or takes more than 20 seconds, it says so and git runs all the same.
+
+It copies before:
+
+- `reset --hard` and `--merge`; `checkout` of a path, or with `-f`; `restore`, unless only `--staged`; `switch -f` and `--discard-changes`;
+- `clean`, unless `-n`; `rm -f`, unless `--cached`; `read-tree --reset`; `checkout-index -f`;
+- `--abort` and `--skip` of a merge, rebase, cherry-pick, revert or `am`;
+- `worktree remove`, of the worktree it names.
+
+An alias is read as what it stands for, and `-C`, `--git-dir` and `--work-tree` are followed. The copy holds modified, staged and untracked files. Ignored files are in it only for `clean -x`, `clean -X` and `worktree remove`, which take them too, and then not the ones inside an ignored folder such as `node_modules`.
+
+**Install and switch on.** The installer above builds both stand-ins, and whatever puts the folder on `PATH` for `rm` puts `git` there too. `HOV_GUARD_GIT=off` in the environment turns this one off by itself. It needs a store that `work-copies.timer` or one `work-copies.py save` has made; without one it does nothing. `HOV_GUARD_SAVER` names another `work-copies.py`.
+
+**What it costs.** About 2 ms on every `git` call (medians of 40 calls on one busy workstation: `rev-parse` 3.3 ms against 1.5 ms, `status` 8.7 ms against 7.0 ms), and about 0.1 s more on a call that discards something. The first copy of a checkout with 978 changed files took 1.4 s, and the next one 0.25 s.
+
+**What it does not see.**
+
+- A program that calls `/usr/bin/git` by full path, uses a Git library, or overwrites a file itself. It runs only where the folder is on `PATH`, as [above](#the-rm-stand-in-linux-off-by-default).
+- A script that git itself starts: a hook, an alias that begins with `!`, `rebase --exec`. Git puts its own program folder first on `PATH` for those.
+- Files over 5 MB, ignored files past the first 1,000, and submodules, which the store leaves out. The line it prints counts the files it left out.
+- A checkout in a temporary folder, which it does not copy.
+- A stash that is dropped. Its commit stays in the repository until `git gc` removes it.
+- The loss of the disk. The store is on this machine.
+
+**Tests.** `go test ./cmd/hov-git` in `tools/hov-guard/redirects`. Script files write changes in a throwaway checkout and discard them with the built program first on `PATH` and the real git behind it; each test then runs the command that was printed and compares the files.
 
 ## The command check (Linux, off by default)
 
