@@ -154,13 +154,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/rent-check",
-        "sha": "f493769446754036bd13dfad0e50e4cf4e73068f"
+        "sha": "9b941724ac4262d48b11d37707ca062e1b6f46a1"
       },
       "description": "Every always-loaded line pays rent or gets cut. /rent-check audits CLAUDE.md, AGENTS.md, rules dirs and the always-loaded surface around them: load-class costing, enforcement-backing analysis (which rules are just words), reality drift against the live repo, and evidence-tiered verdicts with folklore labeled as folklore \u2014 report-first, verified draft diffs, never auto-applied.",
       "metadata": {
-        "version": "0.3.2",
-        "releaseId": 430072506,
-        "releaseTag": "rent-check--v0.3.2"
+        "version": "0.3.3",
+        "releaseId": 495181660,
+        "releaseTag": "rent-check--v0.3.3"
       },
       "card": {
         "rows": [
@@ -177,13 +177,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/papercut",
-        "sha": "4e1415b7cd87194cd28e51ffa7a6a4b27507513f"
+        "sha": "da4bf2f7e8ae292b9454c21fc6056690b9e4d9bf"
       },
       "description": "Friction your agents route around silently, captured automatically and mined into ranked, verified fixes. A PostToolUseFailure hook logs every hard tool failure; a stdlib-only CLI ranks by distinct sessions hit, folds duplicates into causal families, and refuses to call a fix verified on silence alone.",
       "metadata": {
-        "version": "0.1.28",
-        "releaseId": 494552164,
-        "releaseTag": "papercut--v0.1.28"
+        "version": "0.1.29",
+        "releaseId": 495197877,
+        "releaseTag": "papercut--v0.1.29"
       },
       "card": {
         "rows": [
@@ -294,13 +294,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "10bab3c6b34b61c7b6f72246e5ec63966c06a1f3"
+        "sha": "3f9b8b25929af1d5e07e69ad19bbd35be4a47e5c"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.16.1",
-        "releaseId": 495127185,
-        "releaseTag": "hov-stack--v0.16.1"
+        "version": "0.17.0",
+        "releaseId": 495212542,
+        "releaseTag": "hov-stack--v0.17.0"
       },
       "card": {
         "rows": [
@@ -326,11 +326,11 @@
         "releaseTag": "git-guard--v0.1.0"
       },
       "card": {
-        "tagline": "Claude Code plugin · one hook · needs Node.js 18+ · auto-updates",
+        "tagline": "Claude Code plugin \u00b7 one hook \u00b7 needs Node.js 18+ \u00b7 auto-updates",
         "rows": [
-          "🛑 **A push to main gets stopped** · Claude Code usually makes a branch by itself; this is for the time it doesn't",
-          "♻️ **Your `.env` survives a clean-up** · force pushes, hard resets and cleans that delete ignored files are refused, with the safer command named",
-          "🔧 **You can still say yes** · one setting turns it off for a project, and branch protection stays your real lock"
+          "\ud83d\uded1 **A push to main gets stopped** \u00b7 Claude Code usually makes a branch by itself; this is for the time it doesn't",
+          "\u267b\ufe0f **Your `.env` survives a clean-up** \u00b7 force pushes, hard resets and cleans that delete ignored files are refused, with the safer command named",
+          "\ud83d\udd27 **You can still say yes** \u00b7 one setting turns it off for a project, and branch protection stays your real lock"
         ],
         "run": "Then keep working. It speaks up only before a git command that is hard to take back"
       }
