@@ -789,7 +789,7 @@ test('a git command is seen behind a bracket, a shell keyword, a wrapper program
       `(${reset})`, `true || { ${reset}; }`, `if true; then ${reset}; fi`, `for d in a b; do ${reset}; done`, `! ${reset}`,
       `env A=1 ${reset}`, `timeout 60 ${reset}`, `nice -n 10 ${reset}`, `sudo -u me ${reset}`, `/usr/bin/${reset}`,
       `git fetch & ${reset}`, `${reset}&`, `# don't\n${reset}\necho 'x'`, `echo "it's"; ${reset}; echo "it's"`, `cat <<EOF > f && ${reset}\nx\nEOF`, `ls # see \\\n${reset}`,
-      `x="$(git log -1 --grep="fix #12")"; ${reset}`, `git commit -m "$(echo "fix (#12)")" && ${reset}`, `[[ $l =~ ^(#|x) ]] && ${reset}`, 'git -P reset --hard', 'git reset \\\n  --hard', 'git reset "--hard"',
+      `x="$(git log -1 --grep="fix #12")"; ${reset}`, `git commit -m "$(echo "fix (#12)")" && ${reset}`, `echo "$(a "$(b "x #1")")"; ${reset}`, `echo "$(a" ; ${reset}`, `[[ $l =~ ^(#|x) ]] && ${reset}`, 'git -P reset --hard', 'git reset \\\n  --hard', 'git reset "--hard"',
     ];
     for (const c of led) {
       assert.strictEqual(decisionOf(await runHook(HOOK, cmd(c), { cwd: repo })), 'block', c);
@@ -800,6 +800,19 @@ test('a git command is seen behind a bracket, a shell keyword, a wrapper program
     }
     for (const c of [`echo "(${reset})"`, `# then ${reset}`, `# run tests; then ${reset}`, `git status # (x) & ${reset}`, `git commit -F - <<\\EOF\n(${reset}) is refused\nEOF`, `git log --grep "(${reset})"`, 'git fetch >log 2>&1 && git status &>log', 'if git diff --quiet; then echo same; fi']) {
       assertQuietPassThrough(await runHook(HOOK, cmd(c), { cwd: repo }));
+    }
+  } finally {
+    rmTmp(repo);
+  }
+});
+
+test('a quote that never ends does not slow the guard down', async () => {
+  const repo = tmpRepoOnBranch();
+  try {
+    for (const c of ['"' + '$()'.repeat(5000), '"$('.repeat(5000), `"$('`.repeat(5000), '"$(a) '.repeat(5000)]) {
+      const started = Date.now();
+      await runHook(HOOK, cmd(`${c}; git status`), { cwd: repo });
+      assert.ok(Date.now() - started < 5000, c.slice(0, 12));
     }
   } finally {
     rmTmp(repo);

@@ -638,18 +638,57 @@ function aiAttributionTrailer(cmd) {
 // `quote` says what stands for a quoted span. What follows `<<EOF` on its own line is
 // still command text.
 const HEREDOC_RE = /<<-?\s*\\?(['"]?)([A-Za-z_]\w*)\1([^\n]*)(?:\n[\s\S]*?)?\n[ \t]*\2\b/g;
-// A double-quoted span holds a whole `$( )`, the quotes in it included.
-const SPAN_RE =
-  /\\[\s\S]|'[^']*'|"(?:\\[\s\S]|\$\((?:\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|[^()"'\\])*\)|[^"\\])*"|(?:^|[\s;])#[^\n]*/g;
+const SPAN_RE = /\\[\s\S]|'[^']*'|"|(?:^|[\s;])#[^\n]*/g;
+// The index after the double quote that ends the span opened at `start`, or 0 when
+// nothing ends it. With `nested`, a `$( )` in the span is held whole, the quotes in it
+// included. A loop and not a pattern: a pattern for this backtracks without end.
+function spanEnd(text, start, nested) {
+  const within = [];
+  for (let i = start + 1; i < text.length; i++) {
+    const c = text[i];
+    const inCommand = within[within.length - 1] === '(';
+    if (c === '\\') i++;
+    else if (c === '"') {
+      if (inCommand) within.push(c);
+      else if (!within.length) return i + 1;
+      else within.pop();
+    } else if (inCommand && c === "'") {
+      i = text.indexOf(c, i + 1);
+      if (i === -1) return 0;
+    } else if (inCommand ? c === '(' : nested && c === '$' && text[i + 1] === '(') {
+      within.push('(');
+      if (c === '$') i++;
+    } else if (inCommand && c === ')') within.pop();
+  }
+  return 0;
+}
 function scanSpans(command, quote) {
-  return command
-    .replace(HEREDOC_RE, (_, q, name, rest) => ' ' + rest)
-    .replace(SPAN_RE, (span) => {
-      const first = span[0];
-      if (first === '\\') return span === '\\\n' ? ' ' : span;
-      if (first === "'" || first === '"') return quote(span);
-      return first === '#' ? '' : first;
-    });
+  const text = command.replace(HEREDOC_RE, (_, q, name, rest) => ' ' + rest);
+  let out = '';
+  let from = 0;
+  // Once a `$( )` in quotes does not end, the rest is read quote by quote.
+  let nested = true;
+  SPAN_RE.lastIndex = 0;
+  for (let m = SPAN_RE.exec(text); m; m = SPAN_RE.exec(text)) {
+    let span = m[0];
+    const first = span[0];
+    if (first === '"') {
+      let end = nested ? spanEnd(text, m.index, true) : 0;
+      if (!end) {
+        nested = false;
+        end = spanEnd(text, m.index, false);
+      }
+      if (!end) continue;
+      span = text.slice(m.index, end);
+      SPAN_RE.lastIndex = end;
+    }
+    out += text.slice(from, m.index);
+    from = m.index + span.length;
+    if (first === '\\') out += span === '\\\n' ? ' ' : span;
+    else if (first === "'" || first === '"') out += quote(span);
+    else if (first !== '#') out += first;
+  }
+  return out + text.slice(from);
 }
 // The lighter form of gitCommands()'s scrub, for yes/no checks only.
 function scrubTextSpans(command) {
