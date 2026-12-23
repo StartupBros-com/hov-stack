@@ -10,38 +10,14 @@ SOUND_TYPE="${2:-default}"  # "input", "complete", "default", or "none"
 # stages pops a real Windows balloon. dcg's suite did it at 1am (issue #1211,
 # fixed per suite in PR #1212), and cass-release-promote's suite did it again on
 # 2026-09-28 ("cass candidate ... REJECTED, staying on 0.6.24"). Eight scripts
-# call this file, so the guard lives here instead of in each suite: walk this
-# process's ancestors (pid 1 included) and stop at any argv element that names a
-# test runner. The forms are a tests path, a *.test.sh/.js/.mjs or
-# test_*.py file (harness-doctor.sh runs each suite as a bare `bash x.test.sh`
-# from inside tests/), a claude.tests module, and unittest or pytest. Elements
-# containing whitespace are skipped, so a prompt or a `bash -c` string that only
-# mentions one does not count. The guard applies only on the real interop path;
-# a caller that set NOTIFY_POWERSHELL_BIN chose its own stub. A notifying process
-# reparented away from its suite (a double fork, systemd-run) escapes the walk
-# and still needs its own stub. Best effort: an unreadable /proc entry ends the
-# walk, and the toast goes out.
-if [ -z "${NOTIFY_POWERSHELL_BIN:-}" ]; then
-    pid=$PPID depth=0
-    while [ "${pid:-0}" -ge 1 ] && [ "$depth" -lt 64 ]; do
-        argv=()
-        mapfile -d '' -t argv 2>/dev/null < "/proc/$pid/cmdline"
-        for arg in "${argv[@]}"; do
-            case $arg in
-                *[[:space:]]*) ;;
-                tests|tests/*|*/tests|*/tests/*|\
-                *.test.sh|*.test.js|*.test.mjs|test_*.py|*/test_*.py|\
-                claude.tests.*|unittest|pytest|*/pytest)
-                    printf 'notify.sh: suppressed under a test suite (%s): %s\n' "$arg" "$MESSAGE" >&2
-                    exit 0 ;;
-            esac
-        done
-        ppid=""
-        while read -r key val; do
-            [ "$key" = "PPid:" ] && { ppid=$val; break; }
-        done 2>/dev/null < "/proc/$pid/status"
-        pid=$ppid depth=$((depth + 1))
-    done
+# call this file, so the guard lives here instead of in each suite. It applies
+# only on the real interop path; a caller that set NOTIFY_POWERSHELL_BIN chose its
+# own stub.
+if [ -z "${NOTIFY_POWERSHELL_BIN:-}" ] \
+   && . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/test-ancestor.sh" \
+   && runner=$(under_test_suite); then
+    printf 'notify.sh: suppressed under a test suite (%s): %s\n' "$runner" "$MESSAGE" >&2
+    exit 0
 fi
 
 # Detect repo name from git

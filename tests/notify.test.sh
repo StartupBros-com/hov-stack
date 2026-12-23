@@ -237,7 +237,7 @@ orphan() {
 #     naming that form, and no launch. notify.test.sh is harness-doctor.sh's
 #     bare-basename launch; unittest and test_*.py are its Python launch.
 n=0
-for form in "$HERE/tests/notify.test.sh" notify.test.sh tests/notify.test.sh tests \
+for form in "$HERE/tests/notify.test.sh" notify.test.sh tests/notify.test.sh tests/run.sh tests \
             claude.tests.test_notify unittest pytest test_notify.py; do
   n=$((n + 1)); out="$TMP/g$n"
   orphan "g$n" "$form"
@@ -257,6 +257,14 @@ if grep -qF "$REAL_PS" "$TMP/control.log" && ! grep -qF 'suppressed' "$TMP/contr
   ok
 else
   bad "an orphan with no runner form did not reach the interop launch, so case 10 proves nothing :: rc=$(cat "$TMP/control.rc" 2>/dev/null) err=$(cat "$TMP/control.err" 2>/dev/null)"
+fi
+
+# 11b. claude-loop.sh takes a branch name, so a branch called tests/x is not a runner.
+orphan branch tests/flaky-login
+if grep -qF "$REAL_PS" "$TMP/branch.log" && ! grep -qF 'suppressed' "$TMP/branch.err" 2>/dev/null; then
+  ok
+else
+  bad "a branch named tests/flaky-login silenced a real alert :: rc=$(cat "$TMP/branch.rc" 2>/dev/null) err=$(cat "$TMP/branch.err" 2>/dev/null)"
 fi
 
 # 12. A caller that sets NOTIFY_POWERSHELL_BIN keeps its stub, even under a runner.
