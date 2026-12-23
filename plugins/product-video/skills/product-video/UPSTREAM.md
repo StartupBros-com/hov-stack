@@ -10,6 +10,16 @@ This skill is locally authored. It does not fetch or update instructions at runt
 | [video-shotcraft](https://github.com/Vincentwei1021/video-shotcraft)    | `c30d78438ef2e8c9cb2b620f19fecff13d982bd3`                         | Apache-2.0                                                                                                                                                                                                                                                                                                                                                                                                             | Real product captures, product-derived visual language, one idea per shot, rest frames, beat-aware pacing, fresh-context final review |
 | [Hyperframes](https://github.com/heygen-com/hyperframes)                | `v0.8.20` / `724796e2f03bad42fb3f698aff91179051b20609`             | Apache-2.0; not installed because its skills self-update at runtime                                                                                                                                                                                                                                                                                                                                                    | Durable brief/storyboard artifacts, source-traceable assets, midpoint and cut-adjacent contact-sheet inspection                       |
 
+## Vendored text
+
+`references/launch/` holds text copied from [dzhng/skills](https://github.com/dzhng/skills) at `2902c019c540835420f1b15ff36a5ca7143d36b6` (MIT, [LICENSE](references/launch/LICENSE)). It is a frozen copy, not tracked.
+
+- `cinematic.md`: `skills/graphics/cinematic-shot/SKILL.md`. Front matter and the pointer to its landing-page brief removed, links adjusted, first line added.
+- `look.md` and `shot-list-example.md`: its reference files, reformatted only.
+- `motion-graphics.md`: `skills/graphics/launch-video/SKILL.md`. Front matter removed, first line added, step 5 (reveal in Finder, commit the project) replaced with a local hand-over.
+
+`references/launch-film.md` is ours and settles where they conflict with this skill.
+
 ## Local adaptations
 
 - Use pnpm and the repository's pinned Node toolchain.
