@@ -102,7 +102,19 @@ test('the registered hook asks for the risky form, stays quiet for the ordinary 
     assertQuietPassThrough(await runHook(HOOK, input));
   }
   const { permissions } = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../settings.json'), 'utf8'));
-  for (const list of ['ask', 'allow']) assert.deepStrictEqual(permissions[list].filter((rule) => /docker (?:container )?run/.test(rule)), [], list);
+  const rules = (list) => permissions[list].filter((rule) => /docker (?:container )?run/.test(rule));
+  assert.deepStrictEqual(rules('allow'), []);
+  assert.deepStrictEqual(rules('ask'), ['Bash(docker run *--privileged*)', 'Bash(docker run *docker.sock*)', 'Bash(docker run * /:/*)']);
+});
+
+test('any docker run asks while this guard cannot load', () => {
+  const wrapper = path.resolve(__dirname, '../PreToolUse/whatsapp-guard.js');
+  const run = (command) => {
+    const source = `const Module = require('node:module'); const load = Module._load; Module._load = function (request, ...rest) { if (request === './docker-run-guard') throw new Error('fixture'); return load.call(this, request, ...rest); }; process.stdout.write(require(${JSON.stringify(wrapper)}).run(${JSON.stringify(JSON.stringify(bash(command)))}));`;
+    return spawnSync(process.execPath, ['-e', source], { encoding: 'utf8' }).stdout;
+  };
+  assert.match(run('docker run --rm alpine true'), /"permissionDecision":"ask"/);
+  assert.doesNotMatch(run('docker ps'), /permissionDecision/);
 });
 
 // A valueless option read as taking a value would swallow the word after it.

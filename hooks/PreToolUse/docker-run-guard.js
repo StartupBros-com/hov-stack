@@ -9,6 +9,8 @@
  * - a folder in the home folder that holds logins, shell startup files or
  *   agent settings.
  * It replaced a `Bash(docker run:*)` ask rule that stopped every container.
+ * Three ask rules in settings.json (--privileged, docker.sock, a mount of /)
+ * stay as the net for a session whose hooks cannot run at all.
  *
  * $NAME, $(pwd), ~ and a leading `cd` are followed when the same command (or
  * the hook's environment) sets them to plain text. When an option or a mount

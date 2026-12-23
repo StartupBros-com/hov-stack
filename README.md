@@ -227,6 +227,7 @@ from the overlay too, each adding to this repository's. An overlay
   - `vastai-bws-bindings.json`, optional: it lets `vastai` read its key with one exact `bws secret get`, and without it `vastai` lists the bws project (shape in `config/vastai-bws-bindings.example.json`);
   - `compute-pool.json`, optional: the compute venues `compute-pool` shows, with each one's state, credit, expiry and missing steps; without it the command lists no venues (shape in `config/compute-pool.example.json`);
   - `repo-routes.json`, which replaces the tracked placeholder;
+  - `discord-no-ask-channels`, optional: Discord channel IDs, one per line (`#` comments ignored), where `discord-cli send` and `edit` run without an approval prompt, for a private channel you use to review drafts. Without it every write asks; deletes and other API writes always ask;
   - `reclaim-sweep-keep`, paths `reclaim-sweep` never removes, one absolute glob per line (`systemd/README.md`). Without it there is no keep list; one that cannot be read or parsed makes the sweep refuse to plan or apply.
 
   Without one of the others, its consumer fails closed and names it. `./setup` also reads these, each optional, and does nothing without them:

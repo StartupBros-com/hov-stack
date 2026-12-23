@@ -18,7 +18,7 @@
 #   docker compose -f /tmp/arbitrary.yml up -d  ALLOWED
 #   chmod 777 / a+rwx / 0777 / 1777             ALLOWED (settings deny covers these)
 #   psql -c "DELETE FROM t"  (no WHERE)         ALLOWED
-# `docker run` and `docker compose` therefore remain permission-prompted.
+# The first two ask through hooks/PreToolUse/docker-run-guard.js instead.
 
 [general]
 color = "auto"
