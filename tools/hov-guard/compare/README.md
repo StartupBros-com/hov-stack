@@ -34,7 +34,7 @@ So hov-guard does not catch more than DCG with its packs on. It catches a little
 
 We first scored DCG without its `strict_git` pack, which gave it 63 and 24. That was unfair to it, so the table has the pack on.
 
-**Choosing packs does not make DCG quieter.** We looked for the set of packs that stops the fewest ordinary commands among the 304 below and still catches everything there. All but one of the packs that stopped an ordinary command also caught a dangerous one, and turning that one off changed nothing. Keeping only the packs that caught something, and scoring those on the 200 new commands, gives 65 saved and 26 stopped. 14 of the 26 come from DCG's core rules, which cannot be turned off as a pack. DCG can also allow one rule or one command at a time, which we did not score.
+**Choosing packs does not make DCG quieter.** We looked for the set of packs that stops the fewest ordinary commands among the 304 below and still catches everything there. No set is quieter than all of them: turning off any pack that stopped an ordinary command also lets a dangerous one through, except for one pack whose absence changes nothing. Keeping only the packs that caught something, and scoring those on the 200 new commands, gives 65 saved and 26 stopped. 14 of the 26 come from DCG's core rules, which cannot be turned off as a pack. DCG can also allow one rule or one command at a time, which we did not score.
 
 **Commands we had seen while we built hov-guard.** 304 invented commands. These numbers flatter hov-guard, because we fixed what they showed: 128 of 141 dangerous ones against 118 for DCG with packs and 44 without, and 0 of 160 ordinary ones stopped against 23 and 14.
 
