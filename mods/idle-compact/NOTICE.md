@@ -1,6 +1,6 @@
 # NOTICE
 
-idle-compact is third-party code, vendored unchanged.
+idle-compact is third-party code, vendored with one local fix.
 
 - Source: https://github.com/davidar/claude-idle-compact (the repository root is
   the plugin)
@@ -14,15 +14,29 @@ idle-compact is third-party code, vendored unchanged.
   - `.claude-plugin/plugin.json` `60b5a669a0cb499a575e7c55225d44b4c2f545ba`
   - `README.md` `e90a10bc418dce9a4331f564511c9dbbff35b4fc`
   - `hooks/hooks.json` `8c96bf0572ba6d399458f7729d1b79a2ef513101`
-  - `hooks/register.ts` `96e802e5796c6656a6c501403c4c497f0f58f5f2`
   - `tests/register.test.ts` `12c67b3103e4cfd1e63b2f27ffb9139f906c44be`
   - `types/index.d.ts` `118882e1a30eb33904af8623c3eefd56b6f61393`
-- Files patched locally: none.
-- Local additions: this file.
+- Files patched locally (upstream blob ID for reference; `git diff` against it shows the patch):
+  - `hooks/register.ts` (upstream `96e802e5796c6656a6c501403c4c497f0f58f5f2`)
+- Local additions: `tests/subagent-turns.test.ts`, this file.
 
 `README.md` is upstream's own and is the place for what the mod does, its
 options and its limits. Its install steps (a marketplace install, a
 `--plugin-dir` load) are not how this repository loads it; see below.
+
+## Local fix
+
+### A subagent's turn cancelled the main conversation's timer
+
+Upstream's `turn.start` handler cancels the timer and forgets the last turn for
+any turn, a subagent's included, while its `turn.complete` handler re-arms for
+the main conversation only. A helper that started a turn after the main loop
+went idle (a workflow's next agent, a teammate given a message) therefore left
+the session with no timer, and its cache expired uncompacted. The handler now
+passes a subagent's turn (`e.agentId` set) straight through. Upstream's tests
+still pass unmodified; `tests/subagent-turns.test.ts` covers the fix. Upstream's
+`README.md` says `turn.start` cancels the timer: here that is the main
+conversation's `turn.start`.
 
 ## How this repository loads it
 
@@ -40,7 +54,8 @@ house mods, with one option set under `pluginConfigs`:
 What idle means here, from `hooks/register.ts`: the timer starts when a turn of
 the main loop ends and is cancelled when the next one starts. A session whose
 main loop has finished its turn and is waiting on a subagent, a background
-shell or a scheduled wake-up counts as idle and is compacted like any other.
+shell or a scheduled wake-up counts as idle and is compacted like any other,
+whether the subagent's turn started before the main loop's ended or after.
 A timer that fires more than ten minutes late (the machine slept) compacts
 nothing.
 
@@ -62,7 +77,8 @@ Per `harness/third-party-skill-vetting.md`:
   only. It registers none of the events the built-in guard holds back from a
   user's mod (`mods/README.md`, "Before building one"), and makes no file,
   process or network call of its own.
-- `claude plugin test` runs upstream's 34 tests against mocks: 34 pass.
+- `claude plugin test` runs upstream's 34 tests and the 4 local ones against
+  mocks: 38 pass.
 - It was loaded in throwaway sessions with no MCP servers. One, with the floor
   lowered, compacted after a minute idle. Another, with the floor lowered and
   `hooks/PreCompact/compact-preserve.js` as changed for this mod wired in,
@@ -71,9 +87,9 @@ Per `harness/third-party-skill-vetting.md`:
   that compaction, and the shell's completion started the session's next turn
   afterwards. Upstream's `tests/live.sh` was read, not run.
 
-Not checked: a compaction at the real 50-minute mark, and a compaction while a
-subagent is still running (upstream's `tests/live.sh` covers that case; it was
-not run here).
+Seen since: on 2026-12-23 a background session was compacted at the real
+50-minute mark. On 2026-12-24, with the delay cut to seconds, a terminal session
+was compacted while a subagent was mid-turn, and the subagent finished normally.
 
 ## Not vendored
 
