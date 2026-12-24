@@ -55,7 +55,6 @@ LOGGED = (  # noqa: SIM905
 ).split()
 
 
-# ---------------------------------------------------------------- in the sandbox
 
 
 def sh(script: str, cwd: str = "/", **env: str) -> str:
@@ -250,7 +249,6 @@ def inside() -> None:
     print(json.dumps(took))
 
 
-# ---------------------------------------------------------------- outside it
 
 # Notes the call. A question gets an answer, so that what is piped into the next command has a name in it.
 SHIM = """#!/bin/sh
