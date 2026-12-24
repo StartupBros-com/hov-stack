@@ -275,7 +275,8 @@ unset -f _hov_tool_scope _hov_tool_size _hov_tool_limit_matches _hov_tool_placem
 
 # When the host runs short of memory, agent commands go first and the biggest of them goes
 # before the rest (harness/wsl-memory-bounds.md, "Which process goes first"). Everything the
-# command starts inherits this. A command that must outlast its peers can write 0 back itself.
+# command starts inherits this, a server left running too. A command that must outlast its
+# peers can write a lower rank back: 0, or 100 in a session that a user service started.
 _hov_oom=
 { read -r _hov_oom </proc/self/oom_score_adj; } 2>/dev/null || :
 case $_hov_oom in

@@ -306,18 +306,24 @@ against the previous prelude.
 The caps above bound one command. When all of them together empty the host,
 earlyoom picks the victim by `/proc/PID/oom_score`, about
 `(1000 + oom_score_adj + memory in thousandths of RAM and swap) * 2/3`. systemd
-gives every user service `oom_score_adj` 200, and agent commands ran at 0. On this
-host 200 outweighs about 12 GB, so services of 2 to 150 MB went before a command
-holding gigabytes. On 2026-12-23 at 18:25 it sent 266 kill signals in 132 s,
-none of them to a process over 350 MB, and stopped the session index, the
-mail link and the failure alerts on the way.
+gives every user service `oom_score_adj` 200, and a terminal session's commands
+ran at 0. On this host 200 outweighs about 12 GB, so services of 2 to 150 MB went
+before a command holding gigabytes (earlyoom's issue 261 reports the same). On
+2026-12-23 at 18:25 it sent 266 kill signals in 132 s, none of them to a process
+over 350 MB, and stopped the session index, the mail link and the failure alerts
+on the way.
 
 `claude-env.sh` therefore starts every command at 300, and whatever the command
 starts inherits it. 300 is the value Chrome gives its own page processes, so size
 decides among agent work. At 500 a 3 MB `git` would go before a 300 MB page.
-Claude Code itself and the MCP servers stay at 0, behind the services. A nested
-`claude -p` inherits 300, as part of the command that started it. A command that
-must outlast its peers can run `echo 0 >/proc/self/oom_score_adj` first.
+Claude Code itself and its MCP servers keep the rank they started with, 0 in a
+terminal session and so behind the services. A nested `claude -p` inherits 300, as
+part of the command that started it, and so does any server a command leaves
+running, a tmux server included. Background sessions do not: Claude Code's daemon
+starts them, and it ran at 0 on 2026-12-24.
+
+A command that must outlast its peers can run `echo 0 >/proc/self/oom_score_adj`
+first. In a session that a user service started, 100 is the lowest it may write.
 
 This changes who goes, not how often a shortage happens.
 

@@ -341,7 +341,7 @@ else
   skip "pool: the read-only case needs a non-root user"
 fi
 
-# -- which process goes first when the host runs short of memory ------------------------------
+# Which process goes first when the host runs short of memory.
 # rank START SHELL PRE: the rank a command and its child get when the shell started at START.
 rank() {
   fresh /docker.slice
