@@ -519,6 +519,11 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(out["vast_interruptible_pct_under_on_demand"], 62)  # 1 - 0.653 / 1.735
         text = self.run_cli("prices", "--gpu", "H100").stdout
         self.assertIn("vast interruptible floor is 62% under on-demand. Bid when the job saves", text)
+        lines = text.splitlines()
+        held = lines.index("Spend credit before cash: nebius holds $25.00 promo code (as of 2027-01-10)")
+        self.assertLess(held, next(i for i, line in enumerate(lines) if "/h  " in line))
+        self.assertEqual([line.split()[2] for line in lines if line.endswith("CREDIT ON FILE")], ["nebius"])
+        self.assertEqual(text.count("$25.00 promo code"), 1)
 
     def test_prices_for_cpu_work_rank_by_thread_hour_and_mark_unverified_hosts(self):
         def offer(oid, threads, dph, verification="verified", **more):

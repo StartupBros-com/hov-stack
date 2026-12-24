@@ -1177,6 +1177,10 @@ def cmd_prices(args):
     own = own_machines("--gpu cuda --gpu-mem SIZE")
     if own:
         print(own)
+    # 2026-12-15 and -16: this credit was printed under the prices, and two H200 jobs it covered went on the card
+    paid = [n for n in sorted(credit) if credit[n] and any(r["venue"] == n for r in rows)]
+    for name in paid:
+        print(f"Spend credit before cash: {name} holds " + "; ".join(credit[name]))
     print(f"{args.gpu}, one GPU, cheapest per venue and tier, read {iso(now())}:")
     if not rows and not sub_opts and not errors:
         print("  no offers matched")
@@ -1184,7 +1188,7 @@ def cmd_prices(args):
         rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
         offer = f"  offer {r['offer']}" if r["offer"] else ""
         print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}"
-              + _down_cost(r))
+              + _down_cost(r) + ("  CREDIT ON FILE" if r["venue"] in paid else ""))
     seen = set()
     for r in rows:
         if (r["venue"], r["tier"]) not in seen:
@@ -1197,7 +1201,7 @@ def cmd_prices(args):
             print(f"  ~{s['cu_per_hour_ref']:5.2f} CU/h  {s['venue']:<8} {s['shape']:<10} "
                   f"{s['vram_gb']}GB VRAM, {s['ram_gb']}GB RAM{cc}  (no Docker; no deepfake/proxy serving)")
     for name, entries in sorted(credit.items()):
-        if entries:
+        if entries and name not in paid:
             print(f"credit on file at {name}: " + "; ".join(entries))
     for i in idle:
         print(f"credit not spendable yet at {i['venue']} [{i['state']}]: " + "; ".join(i["credit"])
