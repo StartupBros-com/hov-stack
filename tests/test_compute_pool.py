@@ -2407,9 +2407,13 @@ FAKE_AZ_JOBS = textwrap.dedent('''\
         f.write(json.dumps(["az"] + a) + "\\n")
     path = d / "azure.json"
     st = json.loads(path.read_text()) if path.exists() else {"groups": {}, "env": None, "jobs": {}, "used": 0}
+    was = json.dumps(st)
     opt = lambda name: a[a.index(name) + 1]
     def done(value=None, code=0, err=""):
-        path.write_text(json.dumps(st))
+        if json.dumps(st) != was:  # several reads run at once, and none may meet a half-written file
+            new = path.with_name(f"azure.json.{os.getpid()}")
+            new.write_text(json.dumps(st))
+            new.replace(path)
         if err:
             print("ERROR: " + err, file=sys.stderr)
         elif value is not None:
