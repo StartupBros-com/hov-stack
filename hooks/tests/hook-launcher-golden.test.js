@@ -365,18 +365,16 @@ const REAL_NODE = process.execPath;
  * Otherwise it is a directory of symlinks to the checkout's hooks/ entries except bin/,
  * which is `launcherDir` (the planted-negative stub).
  */
-function makeWorld({ stubLauncher = null, countNode = false } = {}) {
+function makeWorld({ stubLauncher = null } = {}) {
   const base = mkTmp('golden-world-');
   const shims = path.join(base, 'mise', 'shims');
   const real = path.join(base, 'real');
   fs.mkdirSync(shims, { recursive: true });
   fs.mkdirSync(real, { recursive: true });
   fs.writeFileSync(path.join(shims, 'node'), `#!/bin/sh\necho hit >> "$SHIM_LOG"\nexec ${JSON.stringify(REAL_NODE)} "$@"\n`, { mode: 0o755 });
-  if (countNode) {
-    // Pass 5: count every node the launcher starts (the shim wrapper only counts the OLD form), so a
-    // case with no seam beat to look at can still prove "the gate skipped" / "the gate ran node".
-    fs.writeFileSync(path.join(real, 'node'), `#!/bin/sh\necho hit >> "$NODE_LOG"\nexec ${JSON.stringify(REAL_NODE)} "$@"\n`, { mode: 0o755 });
-  } else fs.symlinkSync(REAL_NODE, path.join(real, 'node'));
+  // Count every node the launcher starts (the shim wrapper only counts the OLD form): this is what
+  // proves "the gate skipped" / "the gate ran node".
+  fs.writeFileSync(path.join(real, 'node'), `#!/bin/sh\necho hit >> "$NODE_LOG"\nexec ${JSON.stringify(REAL_NODE)} "$@"\n`, { mode: 0o755 });
   let overlay = null;
   if (stubLauncher !== null) {
     overlay = path.join(base, 'hooks-overlay');
@@ -420,7 +418,6 @@ function runOne(world, command, spec, fx) {
       PATH: world.path,
       SHIM_LOG: path.join(home, 'shim.log'),
       NODE_LOG: path.join(home, 'node.log'),
-      CLAUDE_SEAM_DIR: path.join(home, 'seam'),
       STRAY_DOT_GIT_FS_ROOT: path.join(home, 'fs-root'),
       ...caseEnv,
     });
@@ -461,8 +458,7 @@ function runOne(world, command, spec, fx) {
       const rawOut = Buffer.concat(outChunks).toString('utf8');
       const rawErr = Buffer.concat(errChunks).toString('utf8');
       // Everything a run legitimately varies on: the throwaway HOME and fixture paths (and the
-      // fixture's random basename, which papercut file names slug), timestamps, the seam
-      // heartbeat's hashed file name and ppid.
+      // fixture's random basename, which papercut file names slug), timestamps and ppid.
       const norm = (s) => String(s || '')
         .split(home).join('<HOME>')
         .split(fx.root).join('<FX>')
@@ -485,7 +481,8 @@ function runOne(world, command, spec, fx) {
       let nodeHits = 0;
       try { nodeHits = fs.readFileSync(path.join(home, 'node.log'), 'utf8').split('\n').filter(Boolean).length; } catch { /* none */ }
       rmTmp(home);
-      resolve({ nodeHits, status, signal, error: procError ? String(procError) : null, stdout: norm(rawOut), stderr: norm(rawErr), files, shimHits });
+      // The OLD form starts node through the shim, the launcher starts it directly.
+      resolve({ nodeHits, nodeStarts: shimHits + nodeHits, status, signal, error: procError ? String(procError) : null, stdout: norm(rawOut), stderr: norm(rawErr), files, shimHits });
     });
   });
 }
@@ -510,20 +507,23 @@ function kindOf(r) {
  */
 /**
  * The loop-guard env gate (pass 2) skips node for loop-guard.js unless CLAUDE_LOOP_GUARD is
- * exactly `1`. The ONE observable the skip drops is the seam heartbeat file that the hook's
- * module load used to write (docs: hooks/bin/node-hook, scripts/hook-seam-check.py). For
- * those cases the OLD run must have left a beat, the NEW run none, and everything else
- * (stdout, exit code, every other file) must still be identical.
+ * exactly `1`. For those cases the OLD run must have started node once, the NEW run never, and
+ * everything observable (stdout, exit code, every file) must still be identical.
  */
-const SEAM_RE = /^seam\//;
 const isLoopGuardCase = (spec) => spec.hook === 'PreToolUse/loop-guard.js';
 const gateSkips = (spec) => {
   const e = typeof spec.env === 'object' && spec.env ? spec.env : {};
   // `spec.skips` is hand-declared on settings-guard cases (pass 4): the payload cannot name a settings file.
   return (isLoopGuardCase(spec) && e.CLAUDE_LOOP_GUARD !== '1') || spec.skips === true;
 };
-const withoutSeam = (files) => Object.fromEntries(Object.entries(files).filter(([k]) => !SEAM_RE.test(k)));
-const seamCount = (files) => Object.keys(files).filter((k) => SEAM_RE.test(k)).length;
+/** OLD always starts node once; NEW starts it once, or not at all where the gate skips. */
+const nodeStartDiff = (refR, newR, skips) => {
+  const want = skips ? 0 : 1;
+  return refR.nodeStarts === 1 && newR.nodeStarts === want ? [] : [`node starts old=${refR.nodeStarts} new=${newR.nodeStarts} (want 1/${want})`];
+};
+
+/** A guard that answers nothing looks the same as one that never ran, so its node starts are counted. */
+const countsNodeStarts = (spec) => spec.hook.startsWith('PreToolUse/') || BASH_ALL_MEMBERS.has(spec.hook);
 
 async function compareAll({ oldWorld, newWorld }) {
   const hooks = seedHooks();
@@ -538,10 +538,8 @@ async function compareAll({ oldWorld, newWorld }) {
       const diffs = [];
       if (oldR.stdout !== newR.stdout) diffs.push('stdout');
       if (oldR.status !== newR.status || oldR.signal !== newR.signal) diffs.push(`exit ${oldR.status}/${oldR.signal} vs ${newR.status}/${newR.signal}`);
-      if (gateSkips(spec)) {
-        if (JSON.stringify(withoutSeam(oldR.files)) !== JSON.stringify(withoutSeam(newR.files))) diffs.push('files');
-        if (seamCount(oldR.files) !== 1 || seamCount(newR.files) !== 0) diffs.push(`gate: seam beats old=${seamCount(oldR.files)} new=${seamCount(newR.files)} (want 1/0)`);
-      } else if (JSON.stringify(oldR.files) !== JSON.stringify(newR.files)) diffs.push('files');
+      if (JSON.stringify(oldR.files) !== JSON.stringify(newR.files)) diffs.push('files');
+      if (countsNodeStarts(spec)) diffs.push(...nodeStartDiff(oldR, newR, gateSkips(spec)));
       return { spec, reg, oldR, newR, diffs, kind: kindOf(oldR), stderrDiffers: oldR.stderr !== newR.stderr };
     } finally {
       rmTmp(fxOld.root);
@@ -665,8 +663,8 @@ test('PLANTED NEGATIVE: a launcher that exits 0 without exec-ing node turns the 
   try {
     const records = await compareAll({ oldWorld: real, newWorld: stub });
     const red = records.filter((r) => r.diffs.length);
-    // Every case whose OLD answer carried a decision must be caught: the planted launcher loses it.
-    const decisive = records.filter((r) => !['quiet'].includes(r.kind));
+    // Caught: every case whose OLD answer carried a decision, and every quiet guard case that should start node.
+    const decisive = records.filter((r) => r.kind !== 'quiet' || (countsNodeStarts(r.spec) && !gateSkips(r.spec)));
     const missed = decisive.filter((r) => !r.diffs.length).map((r) => r.spec.name);
     assert.deepStrictEqual(missed, [], 'a decisive case did not notice that node never ran');
     assert.ok(red.length >= decisive.length && decisive.length >= 20, `planted launcher flagged ${red.length}, decisive ${decisive.length}`);
@@ -771,13 +769,8 @@ async function compareGate(refWorld, newWorld) {
       if (refR.status !== newR.status || refR.signal !== newR.signal) diffs.push(`exit ${refR.status}/${refR.signal} vs ${newR.status}/${newR.signal}`);
       if (refR.error !== newR.error) diffs.push(`spawn error ${refR.error} vs ${newR.error}`);
       if (refR.stderr !== newR.stderr) diffs.push('stderr');
-      if (spec.armed) {
-        if (JSON.stringify(refR.files) !== JSON.stringify(newR.files)) diffs.push('files');
-      } else {
-        if (JSON.stringify(withoutSeam(refR.files)) !== JSON.stringify(withoutSeam(newR.files))) diffs.push('files');
-        // The skip path starts no node at all: no beat. The ungated reference still beats once.
-        if (seamCount(refR.files) !== 1 || seamCount(newR.files) !== 0) diffs.push(`seam beats ref=${seamCount(refR.files)} new=${seamCount(newR.files)} (want 1/0)`);
-      }
+      if (JSON.stringify(refR.files) !== JSON.stringify(newR.files)) diffs.push('files');
+      diffs.push(...nodeStartDiff(refR, newR, !spec.armed));
       return { spec, refR, newR, diffs, kind: kindOf(refR) };
     } finally { rmTmp(fxA.root); rmTmp(fxB.root); }
   });
@@ -812,7 +805,7 @@ test('gate: pinned kinds (armed cases still deny, every unarmed case is quiet), 
   assert.ok(records.length >= 150, `gate corpus shrank: ${records.length}`);
 });
 
-test('gate: ungated vs gated launcher agree on stdout, exit, stderr and files for every env x payload; only the skipped seam beat differs', async (t) => {
+test('gate: ungated vs gated launcher agree on stdout, exit, stderr and files for every env x payload; an unarmed case starts no node', async (t) => {
   const { records } = await gateComparison();
   const bad = records.filter((r) => r.diffs.length).map((r) => `${r.spec.name}: ${r.diffs.join(', ')}`);
   const skipped = records.filter((r) => !r.spec.armed).length;
@@ -846,7 +839,7 @@ test('PLANTED NEGATIVE 3: a gate that skips when CLAUDE_LOOP_GUARD=1 (inverted p
   } finally { rmTmp(ref.base); rmTmp(stub.base); }
 });
 
-test('PLANTED NEGATIVE 4: a gate with a looser predicate (skips only when the var is empty/unset) is caught by the beat contract', async (t) => {
+test('PLANTED NEGATIVE 4: a gate with a looser predicate (skips only when the var is empty/unset) is caught by the node-start count', async (t) => {
   const loose = LAUNCHER_SRC.replace('[ "$CLAUDE_LOOP_GUARD" != 1 ]', '[ -z "$CLAUDE_LOOP_GUARD" ]');
   assert.notStrictEqual(loose, LAUNCHER_SRC);
   const ref = makeWorld({ stubLauncher: UNGATED_LAUNCHER });
@@ -879,11 +872,9 @@ test('PLANTED NEGATIVE 5: a gate that skips without draining stdin (reported, se
 // settings-guard stdin gate (pass 4): reference = the OLD registered form (`node settings-guard.js`
 // through the mise shim). Compared on stdout, exit code, stderr and every file under the sandboxed
 // HOME. The gate may skip node only when the raw bytes cannot decode to a file_path whose basename is
-// GUARDED; a \uXXXX spelling of any character of a GUARDED name must still reach node. The ONE
-// observable the skip drops is the seam beat the hook's module load wrote: a case declares `skips`
-// (written by hand from the payload, never derived from the launcher), and then the OLD run must
-// have left exactly one beat and the NEW run none, everything else identical. Every other case
-// must match including the beat.
+// GUARDED; a \uXXXX spelling of any character of a GUARDED name must still reach node. A case
+// declares `skips` (written by hand from the payload, never derived from the launcher): NEW must
+// then start no node, and otherwise exactly one. Everything compared must match in both.
 // ---------------------------------------------------------------------------
 
 const SGG = 'PreToolUse/settings-guard.js';
@@ -1019,10 +1010,8 @@ async function sgCompare(newWorld) {
     if (oldR.status !== newR.status || oldR.signal !== newR.signal) diffs.push(`exit ${oldR.status}/${oldR.signal} vs ${newR.status}/${newR.signal}`);
     if (oldR.error !== newR.error) diffs.push('spawn error');
     if (oldR.stderr !== newR.stderr) diffs.push('stderr');
-    if (spec.skips) {
-      if (JSON.stringify(withoutSeam(oldR.files)) !== JSON.stringify(withoutSeam(newR.files))) diffs.push('files');
-      if (seamCount(oldR.files) !== 1 || seamCount(newR.files) !== 0) diffs.push(`seam beats old=${seamCount(oldR.files)} new=${seamCount(newR.files)} (want 1/0)`);
-    } else if (JSON.stringify(oldR.files) !== JSON.stringify(newR.files)) diffs.push('files');
+    if (JSON.stringify(oldR.files) !== JSON.stringify(newR.files)) diffs.push('files');
+    diffs.push(...nodeStartDiff(oldR, newR, spec.skips));
     return { spec, oldR, newR, diffs, kind: kindOf(oldR) };
   });
 }
@@ -1037,14 +1026,14 @@ const sgCurrent = async () => {
   return sgCur;
 };
 
-test('settings-guard gate: the OLD form pins the corpus (kind per case, one seam beat per run, exit 0, empty stderr)', async () => {
+test('settings-guard gate: the OLD form pins the corpus (kind per case, one node start per run, exit 0, empty stderr)', async () => {
   await sgCurrent();
   const bad = [];
   SG_CASES.forEach((spec, i) => {
     const r = sgOldCache[i];
     if (kindOf(r) !== spec.expect) bad.push(`${spec.name}: expected ${spec.expect}, OLD gave ${kindOf(r)}`);
     if (r.status !== 0 || r.stderr !== '') bad.push(`${spec.name}: OLD exit/stderr not clean: ${r.status} ${JSON.stringify(r.stderr.slice(0, 80))}`);
-    if (seamCount(r.files) !== 1) bad.push(`${spec.name}: OLD left ${seamCount(r.files)} seam beat(s), want 1`);
+    if (r.nodeStarts !== 1) bad.push(`${spec.name}: OLD started ${r.nodeStarts} node(s), want 1`);
   });
   assert.deepStrictEqual(bad, []);
   const asks = SG_CASES.filter((c) => c.expect === 'ask').length;
@@ -1055,7 +1044,7 @@ test('settings-guard gate: the OLD form pins the corpus (kind per case, one seam
   for (const n of SG_NAMES) for (const tool of SG_TOOLS) assert.ok(SG_CASES.some((c) => c.expect === 'ask' && c.name === `${tool} of ${n} asks`));
 });
 
-test('settings-guard gate: OLD vs NEW identical stdout, exit, stderr and files; only the skipped path\'s seam beat differs', async (t) => {
+test('settings-guard gate: OLD vs NEW identical stdout, exit, stderr and files; a skipped case starts no node', async (t) => {
   const { records } = await sgCurrent();
   const bad = records.filter((r) => r.diffs.length).map((r) => `${r.spec.name}: ${r.diffs.join(', ')}`);
   const skipped = records.filter((r) => r.spec.skips).length;
@@ -1122,7 +1111,7 @@ test('PLANTED NEGATIVE 13: a gate keyed to the single name settings.json is red 
     (spec) => /settings\.local\.json asks$/.test(spec.name) && sgRawText(spec).includes('settings.local.json'));
 });
 
-test('PLANTED NEGATIVE 14: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', async (t) => {
+test('PLANTED NEGATIVE 14: a gate that never skips is red on every skip case (they must start no node)', async (t) => {
   await sgPlanted(t, 'never-skipping gate',
     (s) => s.replace(SG_LITERALS_RE, "*) _hn_stdin=1"),
     (spec) => spec.skips);
@@ -1311,7 +1300,7 @@ async function afCompare(newWorld) {
 let afCur = null;
 const afCurrent = async () => {
   if (!afCur) {
-    const w = makeWorld({ countNode: true });
+    const w = makeWorld();
     afCur = { w, records: await afCompare(w) };
     process.on('exit', () => rmTmp(w.base));
   }
@@ -1373,7 +1362,7 @@ const AF_PATS_RE = /\*'\.js"'\* \| \*'\.jsx"'\* \| \*'\.ts"'\* \| \*'\.tsx"'\* \
 async function afPlanted(t, label, mutate, mustBeRed) {
   const src = mutate(LAUNCHER_SRC);
   assert.notStrictEqual(src, LAUNCHER_SRC, `${label}: mutation did not apply`);
-  const stub = makeWorld({ stubLauncher: src, countNode: true });
+  const stub = makeWorld({ stubLauncher: src });
   try {
     const records = await afCompare(stub);
     const red = records.filter((r) => r.diffs.length);
@@ -1440,10 +1429,8 @@ test('PLANTED NEGATIVE 20: dropping the script-exists check is red nowhere in th
 // Bash-guard stdin gates (pass 6 and #810). Reference = the OLD registered form
 // (`node <guard>.js` through the mise shim). Compared on stdout, exit code, stderr and every file under the
 // sandboxed HOME. A gate may skip node only when the raw stdin cannot decode to a command the guard acts on;
-// the ONE observable the skip drops is the seam beat the guard's module load wrote. A case declares `skips`
-// by hand from the payload (never derived from the launcher): then the OLD run must have left exactly one
-// beat and the NEW run none and started no node, everything else identical. Every other case must match
-// including the beat.
+// a case declares `skips` by hand from the payload (never derived from the launcher): NEW must then start
+// no node, and otherwise exactly one. Everything compared must match in both.
 // ---------------------------------------------------------------------------
 
 const BASH_HEAD = '{"session_id":"golden-bg-0001","transcript_path":"/home/u/.claude/projects/-tmp/golden-bg-0001.jsonl","cwd":"/tmp/golden","permission_mode":"bypassPermissions","hook_event_name":"PreToolUse"';
@@ -1481,10 +1468,8 @@ function bashGateSection({ hook, label, cases }) {
       if (oldR.status !== newR.status || oldR.signal !== newR.signal) diffs.push(`exit ${oldR.status}/${oldR.signal} vs ${newR.status}/${newR.signal}`);
       if (oldR.error !== newR.error) diffs.push('spawn error');
       if (oldR.stderr !== newR.stderr) diffs.push('stderr');
-      if (spec.skips) {
-        if (JSON.stringify(withoutSeam(oldR.files)) !== JSON.stringify(withoutSeam(newR.files))) diffs.push('files');
-        if (seamCount(oldR.files) !== 1 || seamCount(newR.files) !== 0) diffs.push(`seam beats old=${seamCount(oldR.files)} new=${seamCount(newR.files)} (want 1/0)`);
-      } else if (JSON.stringify(oldR.files) !== JSON.stringify(newR.files)) diffs.push('files');
+      if (JSON.stringify(oldR.files) !== JSON.stringify(newR.files)) diffs.push('files');
+      diffs.push(...nodeStartDiff(oldR, newR, spec.skips));
       return { spec, oldR, newR, diffs, kind: kindOf(oldR) };
     });
   }
@@ -1519,7 +1504,7 @@ function bashGateSection({ hook, label, cases }) {
 /** Assertions every gate section shares. */
 function bashGateTests(sec, { minCases, minDecisive, minSkips, decisive }) {
   const L = sec.label;
-  test(`${L} gate: the OLD form pins the corpus (kind per case, one seam beat per run, exit 0, empty stderr)`, async () => {
+  test(`${L} gate: the OLD form pins the corpus (kind per case, one node start per run, exit 0, empty stderr)`, async () => {
     await sec.current();
     const runs = await sec.oldRuns();
     const bad = [];
@@ -1527,7 +1512,7 @@ function bashGateTests(sec, { minCases, minDecisive, minSkips, decisive }) {
       const r = runs[i];
       if (kindOf(r) !== spec.expect) bad.push(`${spec.name}: expected ${spec.expect}, OLD gave ${kindOf(r)} (${r.stdout.slice(0, 120)})`);
       if (r.status !== 0 || r.stderr !== '') bad.push(`${spec.name}: OLD exit/stderr not clean: ${r.status} ${JSON.stringify(r.stderr.slice(0, 80))}`);
-      if (seamCount(r.files) !== 1) bad.push(`${spec.name}: OLD left ${seamCount(r.files)} seam beat(s), want 1`);
+      if (r.nodeStarts !== 1) bad.push(`${spec.name}: OLD started ${r.nodeStarts} node(s), want 1`);
     });
     assert.deepStrictEqual(bad, []);
     const dec = sec.cases.filter((c) => decisive.has(c.expect)).length;
@@ -1537,7 +1522,7 @@ function bashGateTests(sec, { minCases, minDecisive, minSkips, decisive }) {
     assert.strictEqual(new Set(names).size, names.length, `${L} case names are unique`);
   });
 
-  test(`${L} gate: OLD vs NEW identical stdout, exit, stderr and files; only the skipped path's seam beat differs`, async (t) => {
+  test(`${L} gate: OLD vs NEW identical stdout, exit, stderr and files; a skipped case starts no node`, async (t) => {
     const { records } = await sec.current();
     const bad = records.filter((r) => r.diffs.length).map((r) => `${r.spec.name}: ${r.diffs.join(', ')}`);
     const kinds = {};
@@ -1731,7 +1716,7 @@ test('PLANTED NEGATIVE RG-10: a gate that truncates stdin to 40 bytes before nod
     (spec) => BG_DECISIVE.has(spec.expect) && !spec.skips, 70);
 });
 
-test('PLANTED NEGATIVE RG-7: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', async (t) => {
+test('PLANTED NEGATIVE RG-7: a gate that never skips is red on every skip case (they must start no node)', async (t) => {
   await rgSec.planted(t, 'never-skipping gate', rgMutate(['*']), (spec) => spec.skips, 25);
 });
 
@@ -1865,7 +1850,7 @@ test('PLANTED NEGATIVE PLG-8: a gate that drops stdin before node is red on ever
     (spec) => BG_DECISIVE.has(spec.expect) && !spec.skips, 40);
 });
 
-test('PLANTED NEGATIVE PLG-9: a gate that never skips cannot hide behind the seam exclusion (skip cases must see 0 beats)', async (t) => {
+test('PLANTED NEGATIVE PLG-9: a gate that never skips is red on every skip case (they must start no node)', async (t) => {
   await plgSec.planted(t, 'never-skipping gate', plgMutate(['*']), (spec) => spec.skips, 30);
 });
 
@@ -1881,8 +1866,8 @@ test('PLANTED NEGATIVE PLG-11: a gate that tests `hov send` (one space) instead 
 // ---------------------------------------------------------------------------
 // Fail open (#414 items 1 and 3), real hooks and real node. With fd 0 closed, and with a PATH that
 // holds node but no tr or cat, no gate can run, so each gated registration must answer exactly as
-// its OLD form: stdout, exit code, signal, spawn error, stderr and every file under HOME, seam beat
-// included, and node must start once in both. node-hook.test.js covers the same two cases under
+// its OLD form: stdout, exit code, signal, spawn error, stderr and every file under HOME, and node
+// must start once in both. node-hook.test.js covers the same two cases under
 // /bin/sh and `bash --posix` with a fake node; this section runs the launcher by its shebang, the
 // way Claude Code does.
 // ---------------------------------------------------------------------------
@@ -1905,7 +1890,7 @@ const FO_CASES = [
 /** mode 'closed': fd 0 closed, full PATH minus the shim. mode 'node-only': PATH is the counting node's dir alone. */
 async function foCompare(mode) {
   const hooks = seedHooks();
-  const w = makeWorld({ countNode: true });
+  const w = makeWorld();
   // No shim dir on PATH in either mode, so OLD and NEW both start the counting wrapper.
   const world = { ...w, path: mode === 'node-only' ? w.real : `${w.real}:${process.env.PATH || ''}` };
   const wrap = (cmd) => (mode === 'closed' ? `exec <&-; ${cmd}` : cmd);

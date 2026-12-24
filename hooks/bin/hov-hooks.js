@@ -9,7 +9,7 @@
  * Usage:
  *   hov-hooks <subcommand> [args...]
  *
- * Introspection (no stdin read, no seam beat):
+ * Introspection (no stdin read):
  *   hov-hooks --version
  *   hov-hooks --list
  *
@@ -19,9 +19,6 @@
  */
 
 'use strict';
-
-const { beat, setAutoBeatEnabled } = require('../lib/seam-heartbeat');
-if (require.main === module) setAutoBeatEnabled(false);
 
 const { readStdinCapped, DEFAULT_MAX_STDIN_CHARS } = require('../lib/stdin-read');
 const { writeHookOutput } = require('../lib/hook-output');
@@ -198,41 +195,33 @@ function runBashAll(raw) {
  * (`hooks/tests/native-engine.test.js` enforces exact bijection).
  *
  * Route shapes:
- *   - `{ run(raw), beat? }` — standard stdin -> `writeHookOutput` hook route.
+ *   - `{ run(raw) }` — standard stdin -> `writeHookOutput` hook route.
  *   - `{ exec() }`          — custom CLI/protocol route (no writeHookOutput).
  */
 const ROUTES = {
   'git-guard': {
     run: (raw) => (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' }) ? gitGuard.run(raw) : raw),
-    beat: () => (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' }) ? 'run-with-flags' : null),
   },
   'git-guard-raw': {
     run: (raw) => gitGuard.run(raw),
-    beat: 'git-guard',
   },
   'hov-guard': {
     run: (raw) => hovGuard.runAlone(raw),
-    beat: 'hov-guard',
   },
   'whatsapp-guard': {
     run: (raw) => whatsappGuard.run(raw),
-    beat: 'whatsapp-guard',
   },
   'discord-write-guard': {
     run: (raw) => getDiscordWriteGuard().run(raw),
-    beat: 'discord-write-guard',
   },
   'resend-write-guard': {
     run: (raw) => getResendWriteGuard().run(raw),
-    beat: 'resend-write-guard',
   },
   'docker-run-guard': {
     run: (raw) => getDockerRunGuard().run(raw),
-    beat: 'docker-run-guard',
   },
   'runner-guard': {
     run: (raw) => getRunnerGuard().run(raw),
-    beat: 'runner-guard',
   },
   'read-ceiling-chunk': {
     run: (raw) => getReadCeilingChunk().run(raw),
@@ -242,19 +231,15 @@ const ROUTES = {
   },
   'canonical-worktree-route-guard': {
     run: (raw) => getCanonicalWorktreeRouteGuard().run(raw),
-    beat: 'canonical-worktree-route-guard',
   },
   'settings-guard': {
     run: (raw) => getSettingsGuard().run(raw),
-    beat: 'settings-guard',
   },
   'peer-loop-guard': {
     run: (raw) => getPeerLoopGuard().run(raw),
-    beat: 'peer-loop-guard',
   },
   'loop-guard': {
     run: (raw) => getLoopGuard().run(raw),
-    beat: 'loop-guard',
   },
   'auto-format': {
     run: (raw) => (isHookEnabled('post:edit:format', { profiles: 'standard,strict' }) ? getAutoFormat().run(raw) : raw),
@@ -327,7 +312,6 @@ const ROUTES = {
   },
   'bash-all': {
     run: (raw) => runBashAll(raw),
-    beat: 'bash-all',
   },
 };
 
@@ -345,12 +329,6 @@ function dispatch(subcmd, raw) {
   const route = getRoute(subcmd);
   if (!route || typeof route.run !== 'function') return null;
   return route.run(raw);
-}
-
-function emitBeatForRoute(route) {
-  if (!route || !route.beat) return;
-  const label = typeof route.beat === 'function' ? route.beat() : route.beat;
-  if (label) beat(undefined, label);
 }
 
 if (require.main === module) {
@@ -371,7 +349,6 @@ if (require.main === module) {
       route.exec();
     } else {
       const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
-      emitBeatForRoute(route);
       writeHookOutput(route.run(raw), raw);
     }
   }

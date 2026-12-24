@@ -831,7 +831,7 @@ function probeGuard(guardCmd, env) {
   if (!tokens || !tokens.length) {
     return { ok: false, reason: `the ${GUARD_GROUP} command cannot be parsed: ${guardCmd}` };
   }
-  const probeEnv = { ...env, CLAUDE_SEAM_HEARTBEAT: '0', PAPERCUT_STORE: '/dev/null' };
+  const probeEnv = { ...env, PAPERCUT_STORE: '/dev/null' };
   const allowProbe = runGuardProbeCase(
     tokens,
     probeEnv,

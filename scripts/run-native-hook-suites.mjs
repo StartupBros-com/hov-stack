@@ -69,9 +69,7 @@ const dispatchMapJson = JSON.stringify(dispatchMap);
 function runSuite(suite, index) {
   return new Promise((resolve) => {
     const suiteDir = path.join(sandboxRoot, `s-${index}`);
-    const seamDir = path.join(suiteDir, 'seam');
     const fsRoot = path.join(suiteDir, 'fs-root');
-    fs.mkdirSync(seamDir, { recursive: true });
     fs.mkdirSync(fsRoot, { recursive: true });
 
     const env = {
@@ -79,7 +77,6 @@ function runSuite(suite, index) {
       HOME: suiteDir,
       USERPROFILE: suiteDir,
       TMPDIR: '/tmp',
-      CLAUDE_SEAM_DIR: seamDir,
       STRAY_DOT_GIT_FS_ROOT: fsRoot,
       HOV_HOOKS_DIR: path.join(REPO_ROOT, 'hooks'),
       HOV_NODE_BIN: process.execPath,

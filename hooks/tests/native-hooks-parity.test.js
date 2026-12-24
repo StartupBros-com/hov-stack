@@ -17,7 +17,7 @@
  * and local native verification), ALSO runs:
  *   4. Full byte-for-byte subprocess differential matrix (Node vs compiled binary)
  *      across the guard routes + `bash-all`, comparing stdout, stderr, exit code,
- *      seam heartbeat guard labels, and papercut records.
+ *      and papercut records.
  *   5. End-to-end `hooks/bin/node-hook` -> compiled binary verification proving
  *      0 Node/shim starts and byte-identical output vs `HOV_NATIVE_HOOKS=0`.
  */
@@ -928,7 +928,6 @@ test('compiled native binary: byte-identical differential matrix across the guar
           USERPROFILE: homeNode,
           // Each runtime must create its own exclusive rewrite script, even outside jobs.
           CLAUDE_JOB_DIR: homeNode,
-          CLAUDE_SEAM_DIR: path.join(homeNode, 'seam'),
           PAPERCUT_STORE: path.join(homeNode, 'papercuts.jsonl'),
           TMPDIR: '/tmp',
           ...(c.env || {}),
@@ -937,7 +936,6 @@ test('compiled native binary: byte-identical differential matrix across the guar
           HOME: homeNative,
           USERPROFILE: homeNative,
           CLAUDE_JOB_DIR: homeNative,
-          CLAUDE_SEAM_DIR: path.join(homeNative, 'seam'),
           PAPERCUT_STORE: path.join(homeNative, 'papercuts.jsonl'),
           HOV_HOOKS_DIR: HOOKS_DIR,
           HOV_NODE_BIN: REAL_NODE,
@@ -976,7 +974,7 @@ test('compiled native binary: byte-identical differential matrix across the guar
           assert.strictEqual(rNode.stdout.includes('"permissionDecision":"deny"'), c.refused, `${c.name}: ${rNode.stdout}`);
         }
 
-        // Compare seam heartbeat guard name & papercut records written under HOME
+        // Compare every file written under HOME (papercut records)
         const nodeFiles = readTreeRaw(homeNode);
         const natFiles = readTreeRaw(homeNative);
         assert.deepStrictEqual(
@@ -985,17 +983,11 @@ test('compiled native binary: byte-identical differential matrix across the guar
           `${c.name}: side-effect file list mismatch`,
         );
         for (const rel of Object.keys(nodeFiles)) {
-          if (rel.startsWith('seam/')) {
-            const jNode = JSON.parse(nodeFiles[rel]);
-            const jNat = JSON.parse(natFiles[rel]);
-            assert.strictEqual(jNat.guard, jNode.guard, `${c.name}: seam guard mismatch`);
-          } else {
-            assert.strictEqual(
-              normalizeDynamic(natFiles[rel], homeNative),
-              normalizeDynamic(nodeFiles[rel], homeNode),
-              `${c.name}: file ${rel} mismatch`,
-            );
-          }
+          assert.strictEqual(
+            normalizeDynamic(natFiles[rel], homeNative),
+            normalizeDynamic(nodeFiles[rel], homeNode),
+            `${c.name}: file ${rel} mismatch`,
+          );
         }
       } finally {
         rmTmp(homeNode);
@@ -1110,7 +1102,6 @@ test('compiled native binary: end-to-end node-hook dispatch matches HOV_NATIVE_H
         PATH: `${shimsDir}:${realNodeDir}:/usr/bin:/bin`,
         SHIM_LOG: shimLog,
         NODE_LOG: nodeLog,
-        CLAUDE_SEAM_DIR: path.join(base, 'seam'),
         PAPERCUT_STORE: path.join(base, 'papercuts.jsonl'),
       });
 
@@ -1274,7 +1265,7 @@ test('agy-guard.sh native dispatch & fallback: symlink, kill switches, mtime sta
   }
 });
 
-test('compiled native binary: agy-guard differential parity, deadlines, seam beats, and agy-guard.sh E2E', { skip: !NATIVE_BIN }, async () => {
+test('compiled native binary: agy-guard differential parity, deadlines, and agy-guard.sh E2E', { skip: !NATIVE_BIN }, async () => {
   const base = mkTmp('agy-native-parity-');
   try {
     const ws = path.join(base, 'ws');
@@ -1292,13 +1283,13 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
     });
 
     const agyCases = [
-      ['read_file fast path (0 seam beats)', call('read_file', { Path: path.join(outside, 'x') }), {}],
-      ['write_file inside ws (0 seam beats)', call('write_file', { Path: path.join(ws, 'a.txt'), Content: 'x' }), { HOV_AGY_ADAPTER: '1' }],
+      ['read_file fast path', call('read_file', { Path: path.join(outside, 'x') }), {}],
+      ['write_file inside ws', call('write_file', { Path: path.join(ws, 'a.txt'), Content: 'x' }), { HOV_AGY_ADAPTER: '1' }],
       ['write_file outside ws (direct allow)', call('write_file', { Path: path.join(outside, 'a.txt'), Content: 'x' }), {}],
       ['write_file outside ws (adapter allow)', call('write_file', { Path: path.join(outside, 'a.txt'), Content: 'x' }), { HOV_AGY_ADAPTER: '1' }],
       ['write_file protected hooks.json (direct ask)', call('write_file', { Path: '~/.gemini/config/hooks.json', Content: '{}' }), {}],
       ['write_file protected hooks.json (adapter deny)', call('write_file', { Path: '~/.gemini/config/hooks.json', Content: '{}' }), { HOV_AGY_ADAPTER: '1' }],
-      ['run_command allow ls (beats agy-guard)', call('run_command', { CommandLine: 'ls -la' }), {}],
+      ['run_command allow ls', call('run_command', { CommandLine: 'ls -la' }), {}],
       ['run_command git deny', call('run_command', { CommandLine: 'git push --force origin main' }), {}],
       ['run_command discord send (direct ask)', call('run_command', { CommandLine: 'discord-cli send 123 --content-file /tmp/m.txt --confirm-write' }), {}],
       ['run_command discord send (adapter deny)', call('run_command', { CommandLine: 'discord-cli send 123 --content-file /tmp/m.txt --confirm-write' }), { HOV_AGY_ADAPTER: '1' }],
@@ -1321,7 +1312,6 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
             HOME: home,
             USERPROFILE: home,
             TMPDIR: '/tmp',
-            CLAUDE_SEAM_DIR: path.join(home, 'seam'),
             PAPERCUT_STORE: path.join(home, 'papercuts.jsonl'),
             ...extra,
           });
@@ -1343,15 +1333,9 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
         );
         assert.strictEqual(rNat.stderr, rNode.stderr, `${label}: stderr mismatch`);
 
-        // Seam beat parity: run_command beats guard='agy-guard'; reads/writes emit 0 beats
         const nodeFiles = readTreeRaw(homeNode);
         const natFiles = readTreeRaw(homeNat);
         assert.deepStrictEqual(Object.keys(natFiles).sort(), Object.keys(nodeFiles).sort(), `${label}: side-effect files mismatch`);
-        for (const rel of Object.keys(nodeFiles)) {
-          if (rel.startsWith('seam/')) {
-            assert.strictEqual(JSON.parse(natFiles[rel]).guard, JSON.parse(nodeFiles[rel]).guard, `${label}: seam guard mismatch`);
-          }
-        }
       } finally {
         rmTmp(homeNode);
         rmTmp(homeNat);
@@ -1442,7 +1426,6 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
         PATH: `${wrapNodeDir}:/usr/bin:/bin`,
         NODE_LOG: nodeLog,
         HOV_AGY_ADAPTER: '1',
-        CLAUDE_SEAM_DIR: path.join(base, 'e2e-seam'),
         PAPERCUT_STORE: path.join(base, 'e2e-papercuts.jsonl'),
       });
       const rNat = spawnSync('/bin/sh', [linkSh], { env: e2eEnv, input: payload, encoding: 'utf8' });
@@ -1631,7 +1614,6 @@ test('compiled hov-hooks: differential parity for expanded PreToolUse/PostToolUs
           HOME: h,
           USERPROFILE: h,
           CLAUDE_CONFIG_DIR: path.join(h, '.claude'),
-          CLAUDE_SEAM_DIR: path.join(h, 'seam'),
           PAPERCUT_STORE: path.join(h, 'papercuts'),
           HOV_HOOKS_DIR: HOOKS_DIR,
           SCRIPTC_DEFERRED_REPORT: 'all',
@@ -1679,7 +1661,6 @@ test('compiled hov-hooks: differential parity for expanded PreToolUse/PostToolUs
       HOME: home,
       USERPROFILE: home,
       CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
-      CLAUDE_SEAM_DIR: path.join(home, 'seam'),
       PATH: `${wrapNodeDir}:/usr/bin:/bin`,
       SCRIPTC_DEFERRED_REPORT: 'all',
     });

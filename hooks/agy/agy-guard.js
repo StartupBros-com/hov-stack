@@ -455,12 +455,6 @@ function loadBashGuard(name) {
  * the operator's own sessions and deny in adapter runs, where nobody is at agy's prompt.
  */
 function bashGuardVerdict(command, cwd, sessionId) {
-  try {
-    const seam = require('../lib/seam-heartbeat');
-    if (!seam.isAutoBeatEnabled()) seam.beat(undefined, 'agy-guard');
-  } catch (_) {
-    /* enforcement never depends on telemetry */
-  }
   const { setDenyContext } = require('../lib/pretooluse-decision');
   const input = {
     hook_event_name: 'PreToolUse',
