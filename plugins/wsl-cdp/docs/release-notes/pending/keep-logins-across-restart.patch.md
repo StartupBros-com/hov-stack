@@ -9,4 +9,4 @@ Nothing to do. The next `wsl-cdp up` that starts the browser uses the new launch
 ## Details
 
 - `up` now launches with `--restore-last-session`, and with Brave's `BraveCleanupSessionCookiesOnSessionRestore` feature off, because Brave deletes those cookies even when it reopens the last session.
-- Chrome and Edge now reopen the last tabs after a restart, as Brave already did. Reopened tabs have no record, so `wsl-cdp` never closes them automatically; `wsl-cdp tabs --long` lists them.
+- Chrome and Edge now reopen the last tabs after a restart, as Brave already did. A reopened tab that loads has no record, so `wsl-cdp` never closes it automatically. One the browser leaves unloaded can keep the record of the tab it was, and then closes under the usual rules.

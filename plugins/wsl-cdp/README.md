@@ -111,7 +111,7 @@ Every agent session on the machine drives the same browser, so a tab nobody clos
 - **Finding out.** Each automatic close, reuse and relink is one line in `~/.local/state/wsl-cdp/tabs.log`. A command given the id of a tab the pass closed says so, with the reason, where its text was saved if it was, and the address to open again. `tabs --long` and `gc` say on stderr what the tabs with no record are and point at `chrome://discards`, which shows which tabs the browser discarded.
 - **Is the session still running?** A session's tabs close 6 hours after its process is gone. From 0.7.0 a session whose process changed, as on a resume, still counts as running while Claude Code's registry (`~/.claude/sessions/<pid>.json`, or `WSL_CDP_SESSIONS_DIR`) names it under a running process.
 
-Tabs restored by a browser restart come back under new ids, so they have no record and are never closed automatically.
+Tabs restored by a browser restart come back under new ids. One that loads has no record and is never closed automatically. One the browser leaves unloaded until a person shows it looks like a discarded tab, so it can keep the record it had before the restart (see above) and then closes under the usual rules; a tab a person opened never had one.
 
 **Exit codes:** `0` ok · `1` chain/forwarder down (or a CDP call failed after the chain proved healthy) · `2` usage error / invalid argument / unknown flag · `3` end-to-end check failed. Unknown flags and stray arguments are rejected loudly rather than ignored, so a wrong guess never returns a false success.
 

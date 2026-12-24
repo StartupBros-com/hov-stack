@@ -78,7 +78,11 @@ async function start(profile, switches) {
     } catch {
       return null;
     }
-  }, 30000, "Chrome's DevToolsActivePort");
+  }, 30000, "Chrome's DevToolsActivePort").catch((e) => {
+    // Left running, it would keep the whole test run from ending.
+    child.kill("SIGKILL");
+    throw e;
+  });
   const base = `http://127.0.0.1:${port}`;
   return {
     child,
@@ -121,6 +125,9 @@ async function cookiesAfterRestart(root, name, switches) {
     browser = await start(profile, switches);
     await browser.visit(`${at}/account`);
     await waitFor(() => "/account" in seen, 15000, "the account page to be asked for");
+    // Closed, not killed: a killed Chrome's helpers go on writing to the
+    // profile while it is being deleted, and leave part of it behind.
+    await browser.close();
     return seen["/account"].split("; ").sort();
   } finally {
     if (browser) browser.child.kill("SIGKILL");
@@ -136,7 +143,10 @@ test("a login held in a cookie with no expiry date survives a restart", { skip }
     const switches = launchSwitches(root);
     const without = switches.filter((a) => !/^--(restore-last-session|disable-features=)/.test(a));
     assert.ok(without.length < switches.length, "the switches under test are in the launch line");
-    const [kept, control] = await Promise.all([cookiesAfterRestart(root, "kept", switches), cookiesAfterRestart(root, "control", without)]);
+    // Both are over before the folder goes, even when one fails.
+    const runs = await Promise.allSettled([cookiesAfterRestart(root, "kept", switches), cookiesAfterRestart(root, "control", without)]);
+    for (const r of runs) if (r.status === "rejected") throw r.reason;
+    const [kept, control] = runs.map((r) => r.value);
     assert.deepStrictEqual(control, ["dated=1"], "control: without the switches the login is gone");
     assert.deepStrictEqual(kept, ["dated=1", "login=1"], "with them it is still there");
   } finally {

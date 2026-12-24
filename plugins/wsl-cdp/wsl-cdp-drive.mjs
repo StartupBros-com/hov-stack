@@ -804,7 +804,7 @@ function startSweep({ onlyIfStore = false } = {}) {
 // one, and on 2026-12-05 most of them were tabs the browser had discarded
 // before this release followed discarded tabs to their new ids.
 const UNRECORDED_HINT =
-  "wsl-cdp: a tab with no record is never closed automatically. Tabs a person opened, tabs restored by a browser restart, " +
+  "wsl-cdp: a tab with no record is never closed automatically. Tabs a person opened, most tabs restored by a browser restart, " +
   "and tabs the browser discarded before wsl-cdp 0.7.0 have none; chrome://discards shows which were discarded (Loading state 'unloaded'). " +
   "Close the ones nobody needs with wsl-cdp close ID";
 
