@@ -3,19 +3,13 @@
 /**
  * PreCompact Hook: compaction preserve-list (summary steering)
  *
- * On exit 0, PreCompact stdout is appended to the compaction request as custom
- * compact instructions. That contract is NOT on the docs reference page (which
- * documents PreCompact as allow/block-only) — it comes from the 2.1.224
- * binary's own hook help text ("Exit code 0 - stdout appended as custom
- * compact instructions") and its aggregation path (hook stdout collects into
- * `newCustomInstructions`, consumed by the compactor). Behaviorally verified
- * 2026-08-11: a scratch-project PreCompact hook demanding a marker string put
- * XYZZY-MARKER-7734 into the compact summary verbatim, while a codename seeded
- * early in the same conversation (BLUE-GIRAFFE-17) was dropped by the default
- * summary — steering works, and unsteered compaction really does lose exactly
- * the kind of state this hook pins. If an upgrade breaks the contract, the
- * failure mode is a silently ignored instruction, not an error — re-run the
- * marker test after major CC bumps.
+ * On exit 0, PreCompact stdout becomes instructions for the compaction summary,
+ * cut at 10,000 characters per hook (code.claude.com/docs/en/hooks.md,
+ * "PreCompact output"). The list and the anchor block below came to 4,000 at
+ * most on 40 recent sessions (2026-12-24). Marker test, 2026-08-11: a
+ * scratch-project hook demanding a marker string put it in the summary
+ * verbatim, while a codename seeded early in the same conversation was dropped,
+ * so unsteered compaction does lose the kind of state this hook pins.
  *
  * consumer    — the compaction summarizer: hook stdout rides into the compact
  *               request; the summary is what the next window reads.
@@ -111,35 +105,12 @@
  *               content harmless — a crafted summary read by the NEXT,
  *               fully-tooled turn is exactly the consent bug this seam's
  *               memory-dream fix patches.
- * delete-when — the contract dies in a CC upgrade and
- *               the ledger shows no category losses without steering; or CC
- *               ships documented compaction-instruction config (upstream
- *               anthropics/claude-code#55905).
- * verified-at — 2.1.346 (re-run the marker test and bump this stamp after a
- *               version change). 2.1.346 (2026-12-11):
- *               live in a scratch git repo with this hook + lib/compact-anchors.js
- *               registered through the launcher, a `claude -p` turn then `/compact`;
- *               the real compact-summary record carried forward all 7 checks
- *               (git branch anchor, dirty file, marker, user constraint, issue ref,
- *               transcript recovery pointer, and Item 6 heading). Both contract
- *               and deny strings remain in the binary. 2.1.332 (2026-11-30):
- *               live in a scratch project with this hook registered through
- *               the launcher, a `claude -p` turn then `/compact`; the last
- *               line this hook printed (the outside-read line as it stood
- *               that day, before its closing sentence was reworded) reached
- *               the compact-summary record word for word, and the next turn
- *               opened the file it names. The deny message is still in the
- *               binary. 2.1.328 (2026-11-19):
- *               marker test re-run live in a scratch project, `claude -p` turn
- *               then `/compact`; XYZZY-MARKER-7734 appeared twice in the
- *               compact-summary record, which itself carries version 2.1.328.
- *               The contract string and both deny strings are in the binary.
- *               2.1.322: marker test
- *               re-run live (XYZZY-MARKER-7734 reached the compact-summary record
- *               itself, not just the hook's echoed output); the hook-help string
- *               and the deny message/reason strings are still in the binary.
- *               2.1.321 passed the same test. The deny wiring itself is not
- *               re-derived from the bundle.
+ * delete-when — the ledger shows no category losses without steering, or
+ *               Claude Code can put live session facts (branch, uncommitted
+ *               files, PR numbers) in the summary itself. A "# Compact
+ *               instructions" section in CLAUDE.md (docs: costs.md) does not
+ *               replace this: it is fixed text, and every session would carry
+ *               it all the time.
  *
  * WHY: compaction is the one place session state is rewritten by a model with
  * no standing guidance from this harness. The summarizer guesses what matters;
