@@ -321,10 +321,12 @@ var mayMoveRm = regexp.MustCompile(`\b(PATH|BASH_CMDS|BASH_ALIASES|hash|alias|en
 
 var (
 	namesRm = regexp.MustCompile(`\brm\b`)
-	rmFile  = regexp.MustCompile(`/rm\b`)
-	// Commands of the shell itself that can do so with what they are given.
-	ownCommands = set("hash alias enable command builtin exec eval . source trap export declare typeset local readonly read printf mapfile readarray unset getopts set shopt")
-	setsNamed   = set("read mapfile readarray unset getopts")
+	rmFile  = regexp.MustCompile(`/rm\b|(?:\b(?:which|whence|type)|\s-\w+)\s+rm\b`) // cp "$(command -v rm)" there
+	// The commands of bash and zsh themselves, less the ones that only read or print.
+	ownCommands = set(`hash alias enable command builtin exec eval . source trap export declare typeset local readonly read printf mapfile
+		readarray unset getopts set shopt let wait jobs fc bind history compgen complete compopt autoload emulate functions noglob nocorrect
+		print private float integer rehash repeat setopt unalias unfunction unhash unsetopt vared zle zmodload zparseopts zstyle sched`)
+	setsNamed = set("read mapfile readarray unset getopts")
 )
 
 // movesRm reports a command that may do so. Any mention counts, except where the parsed
@@ -349,19 +351,40 @@ func movesRm(command string) bool {
 			case *syntax.ParamExp, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.ArithmExp, *syntax.ExtGlob, *syntax.BraceExp:
 				plain = false
 			}
+			single, _ := node.(*syntax.SglQuoted)
+			double, _ := node.(*syntax.DblQuoted)
+			plain = plain && (single == nil || !single.Dollar) && (double == nil || !double.Dollar) // $'\x65xport'
 			return plain
 		})
 		text := bare(word)
 		return plain && (text == "[" || !strings.ContainsAny(text, "{*?[~"))
 	}
+	// aFile reports a name in quotes with a / in it, "$BIN/tool": no command of the shell.
+	aFile := func(word *syntax.Word) bool {
+		quoted, ok := word.Parts[0].(*syntax.DblQuoted)
+		return ok && len(word.Parts) == 1 && !quoted.Dollar && slices.ContainsFunc(quoted.Parts, func(part syntax.WordPart) bool {
+			text, ok := part.(*syntax.Lit)
+			return ok && strings.Contains(text.Value, "/")
+		})
+	}
 	functions := map[string]bool{}
-	hidden := false // the shell reads a text as commands, or sets a variable, that this does not see
+	hidden := false  // the shell runs a text, or sets a variable, that is not written out here
+	ownHome := false // the command sets HOME
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch x := node.(type) {
 		case *syntax.FuncDecl:
 			functions[x.Name.Value] = true
 		case *syntax.Assign:
 			hidden = hidden || x.Name == nil && x.Value != nil && !fixed(x.Value) // export "$x"
+			ownHome = ownHome || x.Name != nil && x.Name.Value == "HOME"
+		case *syntax.DeclClause:
+			for _, arg := range x.Args {
+				option := ""
+				if arg.Name == nil && arg.Value != nil {
+					option = bare(arg.Value)
+				}
+				hidden = hidden || strings.HasPrefix(option, "-") && strings.Contains(option, "n") // declare -n p=PATH
+			}
 		case *syntax.CallExpr:
 			args := x.Args
 			for len(args) > 1 && (bare(args[0]) == "command" || bare(args[0]) == "builtin" || strings.HasPrefix(bare(args[0]), "-")) {
@@ -372,9 +395,9 @@ func movesRm(command string) bool {
 			}
 			name, rest := bare(args[0]), args[1:]
 			filled := slices.ContainsFunc(rest, func(word *syntax.Word) bool { return !fixed(word) })
-			hidden = hidden || name == "eval" || name == "source" || name == "." || setsNamed[name] && filled ||
-				name == "printf" && filled && len(rest) > 1 && (bare(rest[0]) == "-v" || !fixed(rest[0])) && !fixed(rest[1]) ||
-				!fixed(args[0]) && slices.ContainsFunc(rest, func(word *syntax.Word) bool { return namesRm.MatchString(bare(word)) })
+			hidden = hidden || name == "eval" || name == "source" || name == "." || (setsNamed[name] || name == "trap") && filled ||
+				name == "printf" && len(rest) > 1 && !fixed(rest[1]) && (bare(rest[0]) == "-v" || !fixed(rest[0])) ||
+				!fixed(args[0]) && !aFile(args[0])
 		}
 		return !hidden
 	})
@@ -382,20 +405,28 @@ func movesRm(command string) bool {
 		return true
 	}
 	left := []byte(command)
+	scoped := map[*syntax.Assign]bool{}
 	drop := func(node syntax.Node) {
 		for i := node.Pos().Offset(); i < node.End().Offset(); i++ {
 			left[i] = ' '
 		}
 	}
-	runs := func(word *syntax.Word) (inner bool) {
-		syntax.Walk(word, func(node syntax.Node) bool {
-			switch node.(type) {
+	// dropWord leaves what a substitution in the word runs.
+	var dropWord func(parts []syntax.WordPart)
+	dropWord = func(parts []syntax.WordPart) {
+		for _, part := range parts {
+			switch x := part.(type) {
 			case *syntax.CmdSubst, *syntax.ProcSubst:
-				inner = true
+			case *syntax.DblQuoted:
+				dropWord(x.Parts)
+			case *syntax.Lit, *syntax.SglQuoted:
+				drop(x)
+			case *syntax.ParamExp:
+				if x.Exp == nil && x.Index == nil && x.Slice == nil && x.Repl == nil { // $PATH, only read
+					drop(x)
+				}
 			}
-			return !inner
-		})
-		return inner
+		}
 	}
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch x := node.(type) {
@@ -405,22 +436,37 @@ func movesRm(command string) bool {
 			if x.Param != nil && x.Param.Value != "PATH" && !strings.HasPrefix(x.Param.Value, "BASH_") {
 				drop(x.Param)
 			}
+		case *syntax.DeclClause:
+			for _, arg := range x.Args {
+				scoped[arg] = x.Variant.Value != "export" // local PATH starts from nothing
+			}
+		case *syntax.TestClause:
+			syntax.Walk(x, func(node syntax.Node) bool {
+				if word, ok := node.(*syntax.Word); ok {
+					dropWord(word.Parts)
+				}
+				return true
+			})
+		case *syntax.CaseItem:
+			for _, word := range x.Patterns {
+				dropWord(word.Parts)
+			}
 		case *syntax.Assign:
 			switch {
 			case x.Name == nil:
 			case x.Name.Value != "PATH" && !strings.HasPrefix(x.Name.Value, "BASH_"): // hash=1
 				drop(x.Name)
-			case x.Name.Value == "PATH" && (x.Append || x.Naked || keepsPath(x.Value) && !rmFile.MatchString(command)):
+			case x.Name.Value == "PATH" && !scoped[x] && (x.Append || x.Naked || keepsPath(x.Value) && !ownHome && !rmFile.MatchString(command)):
 				drop(x)
 			}
 		case *syntax.Stmt:
 			var given []*syntax.Word // what the program this starts is handed
 			call, ok := x.Cmd.(*syntax.CallExpr)
-			started := ok && len(call.Args) > 0 && fixed(call.Args[0]) && !functions[bare(call.Args[0])]
+			started := ok && len(call.Args) > 0 && (fixed(call.Args[0]) || aFile(call.Args[0])) && !functions[bare(call.Args[0])]
 			if started {
 				name := bare(call.Args[0])
 				given = call.Args[1:]
-				started = !ownCommands[name] || name == "printf" && len(given) > 0 && !strings.HasPrefix(bare(given[0]), "-") && !strings.HasPrefix(bare(given[0]), "$")
+				started = !ownCommands[name] || name == "printf" && len(given) > 0 && fixed(given[0]) && !strings.HasPrefix(bare(given[0]), "-")
 			}
 			for _, r := range x.Redirs {
 				switch {
@@ -428,16 +474,14 @@ func movesRm(command string) bool {
 					given = append(slices.Clip(given), r.Hdoc)
 				case r.Op == syntax.WordHdoc:
 					given = append(slices.Clip(given), r.Word)
-				case r.Word != nil && !runs(r.Word):
-					drop(r.Word)
+				case r.Word != nil:
+					dropWord(r.Word.Parts)
 				}
 			}
 			// With an rm in it, it may be a script that moves the name and then uses it.
 			if started && !slices.ContainsFunc(given, func(word *syntax.Word) bool { return namesRm.MatchString(bare(word)) }) {
 				for _, word := range given {
-					if !runs(word) {
-						drop(word)
-					}
+					dropWord(word.Parts)
 				}
 			}
 		}
