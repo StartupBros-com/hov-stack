@@ -89,6 +89,13 @@ call cleanup "$TMP/app" "$wt" keep
 ok "a .env in a clone git ignores counts" '[ $rc = 1 ] && [ -f "$wt/build/dep/.env" ]'
 git config --unset core.excludesFile
 
+printf 'build/\n' > "$TMP/ignore"; git config core.excludesFile "$TMP/ignore"
+run renamed; git worktree add -q -b renamed "$wt/build/inner"; echo new > "$wt/build/inner/new.txt"
+mv "$wt/build/inner" "$wt/build/renamed"
+call cleanup "$TMP/app" "$wt" keep
+ok "a worktree inside it counts after its folder was renamed" '[ $rc = 1 ] && [ -f "$wt/build/renamed/new.txt" ]'
+git config --unset core.excludesFile
+
 git clone -q -b main "$TMP/origin.git" "$TMP/moved"; git -C "$TMP/moved" config user.name t
 git -C "$TMP/moved" config user.email t@example.invalid
 mwt="$(bash "$WT" create "$TMP/moved" r m origin/main)"

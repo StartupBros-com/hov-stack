@@ -89,7 +89,7 @@ ignored_env() {  # <worktree>
       ':(exclude,glob)**/node_modules/**' ':(exclude,glob)**/.venv/**' ':(exclude,glob)**/venv/**' |
   while IFS= read -r f; do
     case "$f" in  # a folder here is a repository of its own, which git does not look into
-      */) find "$1/$f" -name '.env*' ! -type d ! -path '*/node_modules/*' ;;
+      */) find "$1/$f" -name '.env*' ! -type d ! -path '*/node_modules/*' || exit 1 ;;
       *) echo "$f" ;;
     esac
   done
@@ -99,7 +99,8 @@ ignored_env() {  # <worktree>
 # through a symlink, and the caller may have typed one.
 inside() {  # <repo> <worktree>
   git -C "$1" worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r w; do
-    p="$(cd -P -- "$w" 2>/dev/null && pwd -P)" || continue
+    # A listed folder that is gone may have been renamed by hand, with its files: go by git's record.
+    p="$(cd -P -- "$w" 2>/dev/null && pwd -P)" || p="$w"
     while p="${p%/*}" && [ -n "$p" ]; do
       if [ "$p" -ef "$2" ]; then echo "another worktree $w"; break; fi
     done
