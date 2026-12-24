@@ -855,7 +855,7 @@ const SIGNIN_FN = `(stage, want) => {
   const OUT = /\\b(sign|log)[\\s_-]*(out|off)\\b|\\b(signout|logout|logoff)\\b/i;
   const IN_PATH = /^(sign[-_]?in|log[-_]?in|log[-_]?on|sso)(\\.\\w+)?$/i;
   const OTHER = /\\bsign[\\s_-]*up\\b|\\b(signup|create|register|registration|join|subscribe|newsletter|search|filter|delete|remove|pay|buy|order|checkout|save|update|change|reset|recover|invite|transfer|settings)\\b/i;
-  const ELSEWHERE = /google|github|gitlab|apple|microsoft|facebook|linkedin|orcid|passkey|\\bsso\\b|single sign|saml|\\b(show|hide|forgot|cancel|back|options|help|trouble)\\b/i;
+  const ELSEWHERE = /google|github|gitlab|apple|microsoft|facebook|linkedin|orcid|passkey|\\bsso\\b|single sign|saml|\\b(show|hide|forgot|cancel|back|options|another|other ways|help|trouble)\\b/i;
   const GO = /\\b(continue|next|submit|verify|confirm|go)\\b/i;
   const NEW = /\\b(new|choose|create|set|repeat|confirm|re-?enter)[\\s_-]*((a|an|your|the|new|strong)[\\s_-]+)*pass/i;
   const SETUP = /\\b(enable|activate|turn on|set[\\s-]*up|enrol+|delete|remove|pay|payment|transfer)\\b/i;
@@ -874,6 +874,9 @@ const SIGNIN_FN = `(stage, want) => {
   const isCode = (e) => e.autocomplete === "one-time-code" || /\\b(otp|totp|2fa|mfa)\\b|one.?time|(verification|authentication|security|authenticator|6.digit).?code|app_totp/i.test(hint(e));
   const isUser = (e) => (e.type === "email" || /user|e-?mail|login|identifier|account/i.test(hint(e))) && !/search|filter|newsletter|subscribe|invite|friend/i.test(hint(e));
 
+  // The page says so in as many words; not "locks after 5 incorrect attempts".
+  const wrong = document.body.innerText.split(/[.!?\\n]+/).some((t) => !/\\b(if|when|after|attempts?|tries)\\b/i.test(t) && /\\b(password|credentials?|user ?name|log-?in|e-?mail)\\b.{0,40}\\b(wrong|incorrect|invalid|not correct)\\b|\\b(wrong|incorrect|invalid) ([a-z-]+ (or|and) )?(password|credentials?|user ?name|log-?in|e-?mail)\\b/i.test(t));
+
   // The form a field is in, or the nearest box around it that has a button.
   const scope = (e) => {
     if (e.form) return e.form;
@@ -886,7 +889,7 @@ const SIGNIN_FN = `(stage, want) => {
     const form = root.tagName === "FORM";
     const found = all("button, input[type=submit], input[type=image], [role=button]", root).filter((b) => !ELSEWHERE.test(says(b)));
     const sends = form ? found.filter((b) => b.type === "submit" || b.type === "image") : [];
-    return sends.find((b) => IN.test(says(b))) || sends.find((b) => GO.test(says(b))) || found.find((b) => IN.test(says(b))) || sends[0] || found.find((b) => GO.test(says(b))) || null;
+    return found.find((b) => IN.test(says(b))) || sends.find((b) => GO.test(says(b))) || sends[0] || found.find((b) => GO.test(says(b))) || null;
   };
   const cards = all(TEXT).some((e) => /^cc-/.test(e.autocomplete) || /card.?(number|no\\b)|\\b(cvv|cvc|csc)\\b/i.test(hint(e)));
   const outs = Array.from(document.querySelectorAll("a, button, input[type=submit], [role=button], [role=menuitem], form[action]")).filter((e) => OUT.test(e.tagName === "FORM" ? path(e.getAttribute("action")).join(" ") : (e.textContent || e.value || "").slice(0, 80) + " " + (e.getAttribute("aria-label") || "") + " " + path(e.getAttribute("href")).join(" ")));
@@ -916,7 +919,7 @@ const SIGNIN_FN = `(stage, want) => {
     if (words && !IN.test(words) && !GO.test(words)) return "does not say that it signs you in";
     // Once the user name is in, the next page need not say it again, and nor
     // does one that asks for the password again because it was wrong.
-    if (stage) return stage === 2 && outs.length ? "is on a page that shows you signed in already" : "";
+    if (stage === 1 || (stage === 2 && wrong && field.type === "password" && !outs.length)) return "";
     // A user name alone could be a newsletter or a search box, also on a page
     // whose address says login, so there the form itself has to say it.
     const own = IN.test(words) || titles.some((h) => IN.test(h) && h.length < 60) || (root.tagName === "FORM" && root.hasAttribute("action") && action.some((s) => IN_PATH.test(s)));
@@ -975,10 +978,12 @@ const SIGNIN_FN = `(stage, want) => {
     step, robot,
     // Seen, not only somewhere in the page: many keep a hidden menu ready.
     signed: outs.some(seen) && !code && !NOT_YET.test(document.body.innerText),
-    // Enough once "Stay signed in?" was answered: many account pages keep their
-    // way out in a closed menu.
+    // Enough once "Stay signed in?" was answered, or when no password was asked
+    // for: many account pages keep their way out in a closed menu.
     out: outs.length > 0 && step === "none" && !code && !NOT_YET.test(document.body.innerText),
-    wrong: /\\b(password|credentials?|user ?name|log-?in|e-?mail)\\b[^.!?\\n]{0,40}\\b(wrong|incorrect|invalid|not correct)\\b|\\b(wrong|incorrect|invalid) ([a-z-]+ (or|and) )?(password|credentials?|user ?name|log-?in|e-?mail)\\b/i.test(document.body.innerText),
+    wrong,
+    // A page to sign in from, whatever else it shows.
+    asksIn: all("a, button, input[type=submit], [role=button], [role=link]").some((e) => IN.test(label(e))),
     label: step === "link" || step === "stay" ? label(link || stay) : "",
     why: step === "other" ? why(passwords[0] || users[0]) : "",
     button: !!(root && button(root)),
@@ -1171,8 +1176,13 @@ async function login(cdp, t, { retry }) {
         if (stage === 2) {
           throw new Error(`the saved login went to ${[...hosts].join(" and ")} and its form is gone, but nothing on the page shows that you are signed in. Read it before you go on or ask anyone (wsl-cdp text ${t.id})`);
         }
+        // Signed in already: the user name was enough.
+        if (stage === 1 && step === "none" && (page.signed || page.out) && !page.asksIn) return page;
+        if (stage === 1 && step === "none") {
+          throw new Error(`${host} showed no password field after the user name. It may have let you in without one, or want something else: read it before you go on or ask anyone (wsl-cdp text ${t.id})`);
+        }
         if (step === "other") throw handOver(`the form showing ${page.why}, so login leaves it alone`);
-        throw handOver(stage ? `${host} showed no password field after the user name` : "no sign-in form is showing in the top page (it may be a Sign in button to click first, a form inside a frame, or already signed in)");
+        throw handOver("no sign-in form is showing in the top page (it may be a Sign in button to click first, a form inside a frame, or already signed in)");
       }
       if (step === "link" || step === "stay") {
         const el = sent.has(page.label) ? null : await field(step);
@@ -1629,7 +1639,7 @@ try {
     if (!process.env.WSL_CDP_LOGIN_CMD) throw new Error("no saved logins are set up on this machine (WSL_CDP_LOGIN_CMD is not set). Ask the person to sign in in that tab");
     await withCdp(a2, "drive", hinted(async (cdp, t) => {
       const page = await login(cdp, t, { retry: a1 === "retry" });
-      console.log(`signed in: tab ${t.id} is now at ${page.where} and ${page.signed ? "offers to sign out" : "was told to stay signed in"}`);
+      console.log(`signed in: tab ${t.id} is now at ${page.where} and ${page.signed ? "offers to sign out" : "has a sign-out in its menu"}`);
     }), { draw: true });
     startSweep({ onlyIfStore: true });
   } else if (cmd === "upload") {

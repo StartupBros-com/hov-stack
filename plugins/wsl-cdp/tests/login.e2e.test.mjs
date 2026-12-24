@@ -75,6 +75,13 @@ const SITES = {
   noget: { "/login": form(USER + PW, "Sign in", ""), next: { "/login": "/home" } },
   noget2: { "/login": page(`<form>${USER}${PW}<button type="button" onclick="this.form.submit()">Sign in</button></form>`), next: { "/login": "/home" } },
   noget3: { "/login": page(`<form onsubmit="event.stopPropagation()">${USER}${PW}<button formmethod="get">Sign in</button></form>`), next: { "/login": "/home" } },
+  // Signed in already, so the user name is enough; and a page that only looks so.
+  already: { "/login": form('<h1>Sign in</h1><input type="email" name="email">', "Next"), "/account": page('<h1>Your account</h1><a href="/logout" style="display:none">Sign out</a>'), next: { "/login": "/account" } },
+  already2: { "/login": form('<h1>Sign in</h1><input type="email" name="email">', "Next"), "/land": page('<h1>Welcome</h1><a href="/login">Sign in</a><a href="/logout" style="display:none">Sign out</a>'), next: { "/login": "/land" } },
+  guest: { "/start": page(`<form method="post" action="/guest">${USER}${PW}<button type="button" onclick="this.form.action = '/in'; this.form.submit()">Log in</button><button>Continue as guest</button></form>`), next: { "/in": "/home" } },
+  // The code box comes up beside the password, on an address that says nothing.
+  beside: { "/start": app("if (f.otp) location = '/home'; else { f.insertAdjacentHTML('beforeend', '<input name=otp autocomplete=one-time-code>'); f.querySelector('button').innerText = 'Verify'; }", { button: "Log in" }) },
+  notice: { "/login": app("f.insertAdjacentHTML('afterend', '<p>Signing you in. Your password locks after 5 incorrect attempts.</p>'); await wait(3000); location = '/home';") },
   // Microsoft's way: a code offered first, the password two clicks away, then a
   // question, and an account page whose sign-out is inside a closed menu.
   asks: {
@@ -96,6 +103,8 @@ const SITES = {
   },
   asks3: { "/login": form(USER + PW), "/keep": page('<form method="post"><h1>Delete old files?</h1><button>Yes</button></form>'), next: { "/login": "/keep" } },
   stuck: { "/login": form(`<h1>Sign in</h1>${USER}`, "Next"), "/first": page('<button type="button">Use your password</button>'), next: { "/login": "/first" } },
+  receipts: { "/login": form(USER + PW), "/more": page('<h1>Where should receipts go?</h1><form method="post"><input type="email" name="email"><button>Continue</button></form>'), next: { "/login": "/more" } },
+  vault: { "/login": form(USER + PW), "/more": page(`<h1>Unlock your vault</h1><form method="post">${PW}<button>Continue</button></form>`), next: { "/login": "/more" } },
   // Refusals, in the shapes sites give them.
   // Microsoft's: "Sign-in options" beside Next, then a password page that never
   // says "sign in", and answers on the spot.
@@ -292,10 +301,25 @@ const CASES = {
   async "a code offered first, the password two clicks away, then Stay signed in?"() {
     const r = await login("asks");
     assert.strictEqual(r.code, 0, r.err);
-    assert.match(r.out, /\/account and was told to stay signed in/);
+    assert.match(r.out, /\/account and has a sign-out in its menu/);
     assert.deepStrictEqual(posts("asks"), [["/login", { loginfmt: both.user }], ["/password", { pw: PASSWORD }], ["/stay", { keep: "Yes" }]]);
     assert.deepStrictEqual(outcomes("asks"), ["sent", "accepted", "signed-in"]);
   },
+  "signed in already, so the user name is enough": async () => {
+    const r = await login("already");
+    assert.strictEqual(r.code, 0, r.err);
+    assert.deepStrictEqual([posts("already"), outcomes("already")], [[["/login", { email: both.user }]], []]);
+  },
+  "no password asked for, on a page that still offers to sign in": async () => {
+    const r = await login("already2");
+    assert.strictEqual(r.code, 1, r.out);
+    assert.match(r.err, /no password field after the user name\. It may have let you in without one/);
+  },
+  "its own Log in button, not a submit button for guests": signsIn("guest", [["/in", both]]),
+  "a code box that comes up beside the password": signsIn("beside", [["/api", both], ["/api", { ...both, otp: CODE }]]),
+  "a notice about wrong passwords while it signs in": signsIn("notice", [["/api", both]]),
+  "a question about something else after the password": onceOnly("receipts", /nothing on the page shows that you are signed in/, ["sent"]),
+  "a second password for something else": onceOnly("vault", /nothing on the page shows that you are signed in/, ["sent"]),
   "an approval still to give after Stay signed in?": notIn("asks2"),
   "more asked for after Stay signed in?, with a sign-out in a closed menu": notIn("asks4"),
   "an error after Stay signed in?": notIn("asks5"),
