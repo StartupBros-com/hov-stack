@@ -1000,7 +1000,11 @@ class AzureAdapter(unittest.TestCase):
                           for o in got], [("Standard_D64als_v6", "centralindia", 64, 1.664, 200, 120.2)])
         text = self.run_cli("prices", "--cores", "64", "--mem", "200G", env=env).stdout
         self.assertIn("Free while the credit lasts: azure, 64 threads (Standard_D64as_v6 in centralindia, AMD EPYC 9004, "
-                      "256 GB) use $1.88 an hour of the $200.00 on file, about 106.7 h", text)
+                      "256 GB) use $1.88 an hour of the $200.00 on file (read 2027-01-10; use since then is not counted), "
+                      "about 106.7 h", text)
+        # a job short on memory at its own thread count gets the next size up
+        got = json.loads(self.run_cli("prices", "--cores", "8", "--mem", "200G", "--json", env=env).stdout)
+        self.assertEqual([(o["size"], o["mem_gb"]) for o in got["free_credit_options"]], [("Standard_D64as_v6", 256)])
 
     def test_cpu_prices_read_nothing_when_azure_cannot_cover_the_job(self):
         self.cpu_venue()
@@ -1012,12 +1016,25 @@ class AzureAdapter(unittest.TestCase):
         self.cpu_venue(credit=[])
         self.assertEqual(self.run_cli("prices", "--cores", "64", env=absent).returncode, 0)
 
+    def test_a_machine_the_general_list_does_not_show_yet_is_still_listed(self):
+        # `az resource list` lags a new VM by minutes; `az vm list` does not
+        everything = json.loads((self.d / "az_resources.json").read_text())
+        self.write("az_resources.json", [r for r in everything if "Network" in r["type"]])
+        self.write("az_vms.json", [{"id": self.vm, "name": "gpu1", "location": "eastus", "resourceGroup": self.rental.upper(),
+                                    "hardwareProfile": {"vmSize": "Standard_D64als_v6"}, "powerState": "VM running"}])
+        rows = json.loads(self.run_cli("ls", "--json").stdout)["resources"]
+        self.assertEqual([r["what"] for r in rows if r["label"] == self.rental],
+                         ["resource group: vm Standard_D64als_v6"])
+        self.assertFalse([r for r in rows if r["id"] == self.vm], "listed a second time, outside its group")
+
     def test_a_cpu_only_venue_prices_no_gpu_and_says_what_is_missing(self):
         self.cpu_venue()
         p = self.run_cli("prices", "--gpu", "H100", env={"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "absent.json").as_uri()})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("credit not spendable on GPUs yet at azure [wired]: $200.00 sponsorship", p.stdout)
         self.assertIn("missing: GPU quota", p.stdout)
+        self.cpu_venue(credit=[])
+        self.assertIn("no GPUs yet at azure [wired] -- missing: GPU quota", self.run_cli("prices", "--gpu", "H100").stdout)
         self.cpu_venue(cpu_only="yes")
         self.assertEqual(self.run_cli("status").returncode, 2)
 
@@ -1054,9 +1071,14 @@ FAKE_MODAL = textwrap.dedent('''\
         f.write(json.dumps(["modal"] + a) + "\\n")
     if a[:2] == ["app", "stop"]:
         print("stopped"); sys.exit(0)
+    if a[:2] == ["environment", "list"]:
+        print(json.dumps([{"name": "main"}, {"name": "dev"}])); sys.exit(0)
     name = {"rates": "rates", "summary": "summary", "list": "apps"}[a[1]]
     if os.environ.get("FAKE_MODAL_FAIL") == name:
         print("Error: token refused", file=sys.stderr); sys.exit(1)
+    if name == "apps" and a[a.index("--env") + 1] == "dev":
+        dev = d / "modal_dev.json"
+        print(dev.read_text() if dev.exists() else "[]"); sys.exit(0)
     seen = d / f"modal_{name}.seen"
     later = d / f"modal_{name}_later.json"
     print((later if later.exists() and seen.exists() else d / f"modal_{name}.json").read_text())
@@ -1124,7 +1146,7 @@ class ModalAdapter(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("Spend credit before cash: modal holds $27.50 free credit left this month, of $30", p.stdout)
         self.assertIn("$  4.290/h  modal    serverless    H100  any region  CREDIT ON FILE", p.stdout)
-        for gpu, want in (("A100", [2.19, 2.69]), ("A10", [0.99]), ("H200", [])):
+        for gpu, want in (("A100", [2.19, 2.69]), ("A10", [0.99]), ("RTX PRO 6000", [3.39]), ("H200", [])):
             rows = json.loads(self.run_cli("prices", "--gpu", gpu, "--json").stdout)["rows"]
             self.assertEqual([r["usd_per_gpu_hour"] for r in rows], want, gpu)
 
@@ -1134,6 +1156,25 @@ class ModalAdapter(unittest.TestCase):
         self.assertNotIn("CREDIT ON FILE", out)
         self.assertIn("this month's free credit is used up", out)
         self.assertEqual(json.loads(self.run_cli("prices", "--cores", "64", "--json").stdout)["free_credit_options"], [])
+
+    def test_a_typed_grant_counts_beside_the_monthly_credit(self):
+        grant = {"what": "startup grant", "usd": 500, "as_of": "2027-01-02"}
+        self.venue(credit=[grant])
+        self.assertIn("modal holds $27.50 free credit left this month, of $30 (as of 2027-01-15); $500.00 startup grant",
+                      self.run_cli("prices", "--gpu", "H100").stdout)
+        self.assertIn("of the $527.50 on file (read 2027-01-02; use since then is not counted), about",
+                      self.run_cli("prices", "--cores", "64").stdout)
+        self.use(credits=-30)
+        out = self.run_cli("prices", "--gpu", "H100").stdout
+        self.assertIn("modal holds $500.00 startup grant", out)
+        self.assertNotIn("used up", out)
+
+    def test_renamed_rates_are_an_error_not_an_empty_answer(self):
+        self.write("modal_rates.json", {"core_cost": "0.0473", "h100_cost": "4.29"})
+        for args in (("--gpu", "H100"), ("--cores", "64")):
+            p = self.run_cli("prices", *args)
+            self.assertEqual(p.returncode, 1, args)
+            self.assertIn("modal billing rates: no GPU, CPU or memory price", p.stderr)
 
     def test_a_failed_read_is_exit_1_with_the_rest_printed(self):
         p = self.run_cli("prices", "--gpu", "H100", "--json", env={"FAKE_MODAL_FAIL": "summary"})
@@ -1166,6 +1207,13 @@ class ModalAdapter(unittest.TestCase):
         self.assertEqual([c for c in self.calls() if c[1:3] == ["app", "stop"]],
                          [["modal", "app", "stop", "ap-old", "--yes"]])
 
+    def test_sweep_finds_an_expired_app_that_is_idle_or_in_another_environment(self):
+        # one with a schedule or a web address wakes again, however long after its expiry
+        self.write("modal_apps.json", [self.app("ap-sleeper", self.expired, state="deployed", tasks="0")])
+        self.write("modal_dev.json", [self.app("ap-dev", self.expired)])
+        self.assertEqual(self.run_cli("sweep", "--apply").returncode, 0)
+        self.assertEqual(sorted(c[3] for c in self.calls() if c[1:3] == ["app", "stop"]), ["ap-dev", "ap-sleeper"])
+
     def test_sweep_leaves_an_app_that_stopped_since_the_listing(self):
         self.write("modal_apps_later.json", [self.app("ap-old", self.expired, state="stopped", tasks="0")])
         self.assertEqual(self.run_cli("sweep", "--apply").returncode, 0)
@@ -1186,7 +1234,7 @@ class ModalAdapter(unittest.TestCase):
             name = pool.modal_name("a" * n, NOW, "abcdef12")
             self.assertLessEqual(len(name), 64)
             self.assertEqual(pool.parse_modal_name(name), ("a" * n, NOW, "abcdef12" if n == 38 else None))
-        for other in ("pool-check", "pool-camp-a", "pool-Camp-1798094824", "", None):
+        for other in ("pool-check", "pool-camp-a", "pool-Camp-1798094824", "pool-nightly-202612240", "", None):
             self.assertEqual(pool.parse_modal_name(other), (None, None, None))
 
 

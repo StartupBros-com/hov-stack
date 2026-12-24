@@ -99,7 +99,7 @@ SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CODEX_COMPANION_SESSION_ID", "ANTIGRA
 NEBIUS_OWNER = "pool-owner"
 NEBIUS_EXPIRES = "pool-expires"
 NEBIUS_SESSION = "pool-session"
-MODAL_NAME = re.compile(r"pool-(.+)-(\d{9,11})(?:-s([0-9a-f]{8}))?")
+MODAL_NAME = re.compile(r"pool-(.+)-(\d{10})(?:-s([0-9a-f]{8}))?")  # 10 digits: a date in a hand-made name is no expiry
 MODAL_MAX_CORES = 64  # physical cores one CPU container may ask for (docs, guide/resources, 2026-12-24)
 ADAPTERS = ("vast", "nebius", "azure", "colab", "modal")
 STATES = ("wired", "granted", "applied", "paid", "off")
@@ -633,7 +633,11 @@ def azure_resources(venue):
     pool_groups = {(g.get("name") or "").lower(): g for g in dump.get("groups") or [] if _pool_tagged(g.get("tags"))}
     inside = {name: [] for name in pool_groups}
     found = []
-    resources = dump.get("resources") or []
+    resources = list(dump.get("resources") or [])
+    # `resource list` runs minutes behind: a 64-thread VM already taking ssh was not in it (2026-12-24)
+    listed = _by_id(resources)
+    for kind, items in (("Microsoft.Compute/virtualMachines", vms), ("Microsoft.Compute/disks", disks)):
+        resources += [{**item, "type": kind} for rid, item in items.items() if rid and rid not in listed]
     if "groups" not in (dump.get("read") or []) and resources:
         # Without the group list a VM inside a renewed rental group would read as a loose
         # resource with its own (stale) tags, and sweep would delete it: list none of them.
@@ -812,14 +816,24 @@ MODAL_READS = {"rates": ["billing", "rates"], "summary": ["billing", "summary"],
 
 def modal_dump(names):
     """Runs inside `<tool> --exec`, with `modal` signed in: one key read for several answers."""
-    def read(name):
-        rc, stdout, stderr = run(["modal", *MODAL_READS[name], "--json"], timeout=90)
+    def ask(*argv):
+        rc, stdout, stderr = run(["modal", *argv, "--json"], timeout=90)
         if rc != 0:
-            return name, None, last_line(stderr) or last_line(stdout) or f"exit {rc}"
+            raise RuntimeError(last_line(stderr) or last_line(stdout) or f"exit {rc}")
         try:
-            return name, parse_json(stdout), None
+            return parse_json(stdout)
         except ValueError:
-            return name, None, "unreadable JSON"
+            raise RuntimeError("unreadable JSON")
+
+    def read(name):
+        try:
+            if name != "apps":
+                return name, ask(*MODAL_READS[name]), None
+            # `app list` names one environment's apps and says nothing about the others
+            envs = [e["name"] for e in ask("environment", "list")]
+            return name, [app for env in envs for app in ask(*MODAL_READS[name], "--env", env)], None
+        except RuntimeError as exc:
+            return name, None, str(exc)
     out = {"errors": {}}
     with ThreadPoolExecutor(max_workers=len(names)) as ex:
         for name, data, err in ex.map(read, names):
@@ -853,9 +867,9 @@ def modal_resources(venue):
     found = []
     for app in modal_apps(venue):
         tasks, state = _int(app.get("tasks")) or 0, app.get("state") or "?"
-        if state == "deployed" and not tasks:
-            continue  # waiting for a call: nothing runs and nothing bills
         owner, expires, session = parse_modal_name(app.get("description"))
+        if state == "deployed" and not tasks and expires is None:
+            continue  # someone's service waiting for a call: nothing bills. One of ours can still wake after its expiry
         found.append({
             "venue": venue["name"], "kind": "app", "id": app.get("app_id") or "?", "where": "modal",
             "what": f"{app.get('description') or 'unnamed'}, {tasks} container" + ("" if tasks == 1 else "s"),
@@ -911,10 +925,14 @@ def modal_rates(venue):
         try:
             row = modal_credit(venue, dump["summary"], now())
             left = row.get("usd")
-            venue["credit"] = [row] if left else []
+            venue["credit"] = ([row] if left else []) + (venue.get("credit") or [])
         except RuntimeError as exc:
             errors.append(f"{venue['name']}: {exc}")
-    return dump.get("rates") or {}, left, errors
+    rates = dump.get("rates") or {}
+    if "rates" in dump and not (rates.get("cpu_hour_cost") and rates.get("mem_gib_hour_cost")
+                                and any(k.startswith("gpu_hour_cost_") for k in rates)):
+        errors.append(f"{venue['name']} billing rates: no GPU, CPU or memory price under the names this reads")
+    return rates, left, errors
 
 
 def modal_prices(venue, key, token, limit):
@@ -925,13 +943,14 @@ def modal_prices(venue, key, token, limit):
     for name, value in rates.items():
         model = name.removeprefix("gpu_hour_cost_")
         base, price = model.split("_")[0], _float(value)
-        if model == name or not price or not ({base, base.removeprefix("rtx"), base.removesuffix("g")} & {key, token}):
+        spellings = {key, token, key.replace("pro", "")}  # Modal's rtx6000 is the RTX PRO 6000
+        if model == name or not price or not ({base, base.removeprefix("rtx"), base.removesuffix("g")} & spellings):
             continue
         rows.append({
             "venue": venue["name"], "tier": "serverless", "usd_per_gpu_hour": price,
             "gpu": model.upper().replace("_", " "), "where": "any region", "offer": None, "reliability": None,
             "basis": f"GPU alone, by the second, {extra}; may be restarted, so save as you go"
-                     + ("; this month's free credit is used up" if left == 0 else ""),
+                     + ("; this month's free credit is used up" if left == 0 and not live_credit(venue) else ""),
         })
     rows.sort(key=lambda r: r["usd_per_gpu_hour"])
     return rows[:limit], errors
@@ -943,13 +962,14 @@ def modal_cpu_option(venue, threads, mem_gb):
     cores = (threads + 1) // 2  # Modal counts physical cores, two threads each
     if cores > MODAL_MAX_CORES:
         return None, []
-    rates, left, errors = modal_rates(venue)
+    rates, _, errors = modal_rates(venue)
     cpu, mem = _float(rates.get("cpu_hour_cost")), _float(rates.get("mem_gib_hour_cost"))
+    left, as_of = credit_total(venue)
     if not left or not cpu or mem is None:
         return None, errors
     per_hour = round(cores * cpu + mem_gb * mem, 3)
     return {"venue": venue["name"], "threads": cores * 2, "mem_gb": mem_gb, "usd_per_hour": per_hour,
-            "credit_left_usd": left, "hours_left": round(left / per_hour, 1),
+            "credit_left_usd": left, "credit_as_of": as_of, "hours_left": round(left / per_hour, 1),
             "run_as": f"cpu={cores}" + (f", memory={mem_gb * 1024:.0f}" if mem_gb else ", memory extra")}, errors
 
 
@@ -1190,13 +1210,13 @@ def azure_retail_items(venue, sizes, regions):
 def azure_cpu_option(venue, threads, mem_gb):
     """The credit on file as CPU time for a job of this size: (option or None, errors). Not a rental
     row: past the credit a thread costs about seven times vast's (2026-12-24)."""
-    left = round(sum(c["usd"] for c in live_credit(venue)), 2)
-    size = next((n for n in AZURE_CPU_THREADS if n >= threads), None)
-    if not left or not size:
-        return None, []
-    fits = {f"Standard_D{size}{series}": (cpu, size * gb) for series, (cpu, gb) in AZURE_CPU_SERIES.items()
-            if size * gb >= mem_gb}
-    if not fits:
+    left, as_of = credit_total(venue)
+    fits = {}
+    for series, (cpu, gb) in AZURE_CPU_SERIES.items():
+        size = next((n for n in AZURE_CPU_THREADS if n >= threads and n * gb >= mem_gb), None)
+        if size:
+            fits[f"Standard_D{size}{series}"] = (cpu, size, size * gb)
+    if not left or not fits:
         return None, []
     regions = venue.get("cpu_regions") or venue.get("regions") or []
     items, errors = azure_retail_items(venue, sorted(fits), regions)
@@ -1211,9 +1231,9 @@ def azure_cpu_option(venue, threads, mem_gb):
     if not found:
         return None, errors
     price, _, name, region = min(found)
-    cpu, ram = fits[name]
+    cpu, size, ram = fits[name]
     return {"venue": venue["name"], "threads": size, "mem_gb": ram, "usd_per_hour": price, "credit_left_usd": left,
-            "hours_left": round(left / price, 1), "run_as": f"{name} in {region}, {cpu}, {ram} GB",
+            "credit_as_of": as_of, "hours_left": round(left / price, 1), "run_as": f"{name} in {region}, {cpu}, {ram} GB",
             "size": name, "region": region}, errors
 
 
@@ -1268,6 +1288,12 @@ def live_credit(venue):
     """The venue's credit entries in dollars that have not expired."""
     today = datetime.fromtimestamp(now(), UTC).strftime("%Y-%m-%d")
     return [c for c in venue.get("credit") or [] if _reading(c.get("usd")) and (c.get("expires") or today) >= today]
+
+
+def credit_total(venue):
+    """(dollars left, date of the oldest reading in it). A typed figure does not fall as we spend."""
+    held = live_credit(venue)
+    return round(sum(c["usd"] for c in held), 2), min((c["as_of"] for c in held if c.get("as_of")), default=None)
 
 
 def credit_on_file(venue):
@@ -1341,9 +1367,12 @@ def cmd_cpu_prices(args):
     for s in sub_opts[:2]:
         print(f"Paid for already: {s['venue']}, {s['cores']} threads, {s['ram_gb']} GB, {s['cu_per_hour_ref']} CU/h: "
               f"compute-pool run --venue {s['venue']} {s['run_flags']} ...")
+    today = datetime.fromtimestamp(now(), UTC).strftime("%Y-%m-%d")
     for f in free:
         print(f"Free while the credit lasts: {f['venue']}, {f['threads']} threads ({f['run_as']}) use "
-              f"${f['usd_per_hour']:.2f} an hour of the ${f['credit_left_usd']:.2f} on file, about {f['hours_left']:g} h")
+              f"${f['usd_per_hour']:.2f} an hour of the ${f['credit_left_usd']:.2f} on file"
+              + (f" (read {f['credit_as_of']}; use since then is not counted)" if f["credit_as_of"] and f["credit_as_of"] != today else "")
+              + f", about {f['hours_left']:g} h")
     print(f"Rentals with {args.cores} threads or more, cheapest per thread-hour first, read {iso(now())}:")
     if not rows and not errors:
         print("  no offers matched")
@@ -1390,7 +1419,7 @@ def cmd_prices(args):
     wired = {v["name"] for v in adapter_venues(venues) if not v.get("cpu_only")}
     idle = [{"venue": v["name"], "state": v.get("state", "wired"), "credit": credit_on_file(v),
              "missing": v.get("missing") or []}
-            for v in venues if v["name"] not in wired and credit_on_file(v)
+            for v in venues if v["name"] not in wired and (credit_on_file(v) or v.get("cpu_only"))
             and v.get("state", "wired") in ("granted", "wired")]
     credit = {v["name"]: credit_on_file(v) for v in venues if v["name"] in wired}
     floors = {}
@@ -1437,7 +1466,8 @@ def cmd_prices(args):
         if entries and name not in paid:
             print(f"credit on file at {name}: " + "; ".join(entries))
     for i in idle:
-        print(f"credit not spendable on GPUs yet at {i['venue']} [{i['state']}]: " + "; ".join(i["credit"])
+        print((f"credit not spendable on GPUs yet at {i['venue']} [{i['state']}]: " + "; ".join(i["credit"])
+               if i["credit"] else f"no GPUs yet at {i['venue']} [{i['state']}]")
               + (f" -- missing: {'; '.join(i['missing'])}" if i["missing"] else ""))
     if under is not None:
         # 2026-12-08: all seven H100/RTX 4090 jobs of 12-05/06 were rented on-demand, and each
