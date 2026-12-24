@@ -65,6 +65,51 @@ describe('agent-radar adopted agents', () => {
     await ui.unmount()
   })
 
+  test('each engine state is shown as what it is: only failed and killed agents read as failed', async ($, on) => {
+    const states = ['pending', 'running', 'waiting', 'idle', 'completed', 'failed', 'killed']
+    engine(on, states.map(status => ({ id: status, description: status, type: 't', status })))
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
+    expect((await $.command.run({ command: 'radar', args: '' } as any)).text).toBe('3 running, 4 finished')
+
+    const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', ...PANE } as any)
+    const icons: Record<string, string> = {}
+    for (const status of states) {
+      await ui.press({ key: `agent-${status}` })
+      for (const icon of ['●', '✓', '✗']) {
+        if (await ui.find({ type: 'Text', text: new RegExp(`^${icon} ${status}`) })) icons[status] = icon
+      }
+      await ui.press({ key: 'back' })
+    }
+    expect(icons).toEqual({ pending: '●', running: '●', waiting: '●', idle: '✓', completed: '✓', failed: '✗', killed: '✗' })
+
+    // An agent with work left is not finished, so clearing the finished ones keeps it.
+    await ui.press({ key: 'clear' })
+    for (const status of states) {
+      const row = await ui.find({ key: `agent-${status}` })
+      expect([status, row !== undefined]).toEqual([status, icons[status] === '●'])
+    }
+    await ui.unmount()
+  })
+
+  test('a finished agent that a message wakes is running again until its turn ends', async ($, on) => {
+    engine(on, [])
+    on('agent.spawn', () => ({ model: 'sonnet', agentId: 'a1' }))
+    on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+    on('turn.complete', () => ({ text: '' }))
+    const radar = async () => (await $.command.run({ command: 'radar', args: '' } as any)).text
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
+    await $.agent.spawn({ prompt: 'run it', description: 'sweep runner' } as any)
+    await $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, agentId: 'a1' } as any)
+    expect(await radar()).toBe('0 running, 1 finished')
+
+    await $.turn.start({ text: 'main turn', turnId: 't1' } as any) // the main loop's own turn wakes nobody
+    expect(await radar()).toBe('0 running, 1 finished')
+    await $.turn.start({ text: 'one more thing', turnId: 't2', agentId: 'a1' } as any)
+    expect(await radar()).toBe('1 running, 0 finished')
+    await $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, agentId: 'a1' } as any)
+    expect(await radar()).toBe('0 running, 1 finished')
+  })
+
   test('Clear finished stays cleared: the next /radar does not import those agents again', async ($, on) => {
     // The engine's list also carries the agent this session spawns, finished, as it would.
     engine(on, [...BEFORE, { id: 'a1', description: 'sweep runner', type: 'general-purpose', status: 'completed' }])

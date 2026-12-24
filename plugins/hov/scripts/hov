@@ -3690,12 +3690,21 @@ def restart_session(r: dict, mids: list[str]) -> tuple[bool, str]:
         # Claude Code found the session running after all and started a copy under a new id. The copy holds the same
         # name and none of this mail, so it is stopped; its conversation stays on disk.
         copy = started.group(1)
+        unstopped = ""
         try:
-            subprocess.run([*cmd, "stop", copy], stdin=subprocess.DEVNULL, capture_output=True, timeout=RESTART_TIMEOUT_S, check=False)
-        except (OSError, subprocess.SubprocessError):
-            pass
-        log(f"restart-copy session={sid} copy={copy}")
-        return False, f"Claude Code started a copy ({copy}) instead of continuing it, and hov stopped the copy"
+            stop = subprocess.run([*cmd, "stop", copy], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  errors="replace", timeout=RESTART_TIMEOUT_S, check=False)
+            if stop.returncode != 0:
+                said = shown(((stop.stderr or stop.stdout or "").strip().splitlines() or [""])[0], 200)
+                unstopped = f"exit {stop.returncode}: {said}"
+        except (OSError, subprocess.SubprocessError) as e:
+            unstopped = type(e).__name__
+        log(f"restart-copy session={sid} copy={copy} stopped={'no' if unstopped else 'yes'}")
+        what = f"Claude Code started a copy ({copy}) instead of continuing it, and hov "
+        if unstopped:
+            return False, (f"{what}could not confirm that it stopped the copy ({unstopped}). It may still be running: "
+                           f"`claude stop {copy}` stops it")
+        return False, f"{what}stopped the copy"
     said = shown(((res.stderr or res.stdout or "").strip().splitlines() or [""])[0], 200)
     log(f"restart-failed session={sid} rc={res.returncode}")
     return False, f"Claude Code refused (exit {res.returncode}: {said})"

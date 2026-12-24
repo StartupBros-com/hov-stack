@@ -5,7 +5,7 @@
 //   Delegated work this session started outside itself (Codex, CE's peer, a
 //   headless Claude) gets a line too, and a toast when its process ends: ./delegates.ts.
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { AgentStatus, EngineInterface, Register } from 'claude-code'
 
 import type { RadarAgent } from '../types'
 import { MAX_PS_MS, PS, grepArgv, grepPatterns, judge, ours, parsePs, rowFor, stillRuns, triage, type Delegate, type Proc, type Verdicts } from './delegates'
@@ -15,6 +15,18 @@ const SHOW_DONE_MS = 30_000 // a finished agent stays in the band this long
 const BAND_ROWS = 4
 const HISTORY = 30 // finished agents kept in the list; a running one is never dropped
 const LOOK_MS = 5_000 // how often the radar looks for delegated work, while anyone watches
+
+// Each state the engine lists an agent in, as the radar shows it. A pending or waiting agent has
+// work left. An idle one has finished its turn, which is when the radar calls an agent it watched done.
+const SHOWN_AS: Record<AgentStatus, 'running' | 'done' | 'failed'> = {
+  pending: 'running',
+  running: 'running',
+  waiting: 'running',
+  idle: 'done',
+  completed: 'done',
+  failed: 'failed',
+  killed: 'failed',
+}
 
 // Held by the host, so the radar survives a hot reload of this file.
 const agents = atom({ plugin: 'agent-radar', key: 'agents' } as const, [] as RadarAgent[])
@@ -59,6 +71,15 @@ export const register: Register = on => {
       await update($, agents, list => keep([one, ...list.filter(a => a.id !== id)]))
     }
     return r
+  })
+
+  // A message can wake an agent that had finished, under the same id: it runs again until that turn ends.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId) {
+      const id = e.agentId
+      await update($, agents, list => list.map(a => (a.id === id && a.status !== 'running' ? { ...a, status: 'running', endedAt: undefined, last: 'woken by a message' } : a)))
+    }
+    return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
@@ -218,7 +239,7 @@ async function adopt($: EngineInterface) {
       id: a.id,
       description: a.description,
       type: a.type,
-      status: a.status === 'running' ? 'running' : a.status === 'completed' ? 'done' : 'failed',
+      status: SHOWN_AS[a.status] ?? 'running', // a state this map does not know is never called a failure
       startedAt: Date.now(),
       tools: 0,
       last: a.status === 'running' ? 'running (started before the radar)' : a.status,
