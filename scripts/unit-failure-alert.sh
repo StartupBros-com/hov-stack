@@ -235,12 +235,12 @@ JOURNAL_TIMEOUT="${UNIT_ALERT_JOURNAL_TIMEOUT:-10}"
 # parsed, so the caller pages. Only the catalog id and job result are read,
 # never content.
 #
-# Time budget: the unit's TimeoutStartSec is 60 s and the notifier's curl takes
-# up to 15 s, so the streak rule makes at most two reads (the second only after
-# a read that worked but did not show this failure yet), and a read that fails
-# or hangs pages at once. Worst case before the send at the defaults: two reads
+# Time budget: the unit's TimeoutStartSec is 120 s and a send can take 60 s (two
+# tries of up to 15 s, 30 s apart), so the streak rule makes at most two reads
+# (the second only after a read that worked but did not show this failure yet),
+# and a read that fails or hangs pages at once. Worst case before the send at the defaults: two reads
 # of JOURNAL_TIMEOUT+1 s, the 1 s pause and the 10 s tail read, about 33 s,
-# which leaves the send its 15 s inside the 60.
+# which leaves the send its 60 s inside the 120.
 streak_counts() {
   local out
   out=$(group_timeout --kill-after=1 "$JOURNAL_TIMEOUT" journalctl --user "USER_UNIT=$UNIT" \
@@ -422,17 +422,20 @@ send_page() {
 }
 send_page
 rc=$?
-if [ "$rc" -eq 1 ]; then
-  # What broke the unit can break the send: on 2026-12-23 at 18:27 the memory
-  # guard killed two jobs and, seconds later, the sends reporting them. Nothing
-  # else pages for a job that then recovers, so wait it out and try once more.
+if [ "$rc" -eq 1 ] || [ "$rc" -gt 128 ]; then
+  # What broke the unit can break the send: on 2026-12-23 at 18:27 two jobs were
+  # killed and, seconds later, so were the sends reporting them. Nothing else
+  # pages for a job that then recovers, so wait it out and try once more. Above
+  # 128 the notifier itself was killed.
   log "send failed for $UNIT; trying once more in ${RETRY_WAIT}s"
   sleep "$RETRY_WAIT"
   send_page
   rc=$?
 fi
 if [ "$rc" -eq 0 ]; then
-  [ -n "$STAMP" ] && { date +%s >"$STAMP" 2>/dev/null || true; }
+  # The start time, not now: a run that succeeds while a send is retried must
+  # count as after this page, or the streak rule hides the next failure.
+  [ -n "$STAMP" ] && { printf '%s\n' "$now" >"$STAMP" 2>/dev/null || true; }
   log "alerted for $UNIT (Result=$RESULT ExecMainStatus=$STATUS)"
 else
   # Do not stamp a failed send: the next failure must be free to retry, or a

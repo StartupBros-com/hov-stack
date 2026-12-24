@@ -236,6 +236,9 @@ reset
 reset
 ( export TEST_NOTIFY_RC=3; run backup-harness.service >/dev/null 2>&1 ) || true
 [ "$(pages)" -eq 1 ] && ok "6g: a missing webhook is not tried again" || bad "6g: $(pages) sends, expected 1"
+reset
+( export TEST_NOTIFY_RC=143; run backup-harness.service >/dev/null 2>&1 ) || true
+[ "$(pages)" -eq 2 ] && ok "6h: a killed notifier is tried again" || bad "6h: $(pages) sends, expected 2"
 
 # ── 7. usage and a missing notifier fail loudly, never silently ──────────────
 rc=0; PATH="$TMP/bin:$PATH" UNIT_ALERT_TEST_MODE=1 UNIT_ALERT_STAMP_DIR="$TMP/stamps" \
