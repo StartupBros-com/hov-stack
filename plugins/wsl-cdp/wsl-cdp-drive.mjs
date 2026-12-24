@@ -20,6 +20,8 @@
 //                             after what it holds, or replacing it
 //   key <key> <tabId>         one trusted key press (Enter, Tab, Escape, ...,
 //                             optionally Shift+/Control+/Alt+/Meta+)
+//   login <once|retry> <tabId> sign in with the login saved for the tab's host
+//                             (see WSL_CDP_LOGIN_CMD below)
 //                             The input verbs need a tab id. With none, eval,
 //                             text, screenshot and upload use the caller's own
 //                             newest tab (see defaultTab).
@@ -39,8 +41,8 @@
 //
 // Tab selection for eval, text, screenshot and upload: explicit tabId, else the
 // first "page" target. click, type and key take only an explicit tabId.
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as tabs from "./wsl-cdp-tabs.mjs";
@@ -661,14 +663,20 @@ async function locate(cdp, selector, { quiet = false } = {}) {
     throw new UsageError(`not a CSS selector the page accepts: ${selector} (${e.message}); nothing was sent`);
   }
   if (!nodeId) throw new Error(`no element matches selector: ${selector}; nothing was sent`);
+  return aim(cdp, { nodeId }, selector, { quiet });
+}
+
+// The second half of locate, for an element already in hand: ref is its
+// { nodeId } or { objectId }, and selector is what messages call it.
+async function aim(cdp, ref, selector, { quiet = false } = {}) {
   try {
-    await cdp.send("DOM.scrollIntoViewIfNeeded", { nodeId });
+    await cdp.send("DOM.scrollIntoViewIfNeeded", ref);
   } catch {
     // No layout object (display:none): the box check below reports it.
   }
   let quads = [];
   try {
-    ({ quads } = await cdp.send("DOM.getContentQuads", { nodeId }));
+    ({ quads } = await cdp.send("DOM.getContentQuads", ref));
   } catch {
     quads = [];
   }
@@ -691,13 +699,13 @@ async function locate(cdp, selector, { quiet = false } = {}) {
   }
   const x = Math.round((x0 + x1) / 2);
   const y = Math.round((y0 + y1) / 2);
-  const { object } = await cdp.send("DOM.resolveNode", { nodeId });
-  const look = (await callOn(cdp, object.objectId, LOOK_FN, [x, y, quiet])) || {};
+  const objectId = ref.objectId || (await cdp.send("DOM.resolveNode", ref)).object.objectId;
+  const look = (await callOn(cdp, objectId, LOOK_FN, [x, y, quiet])) || {};
   const desc = cleanText(look.desc || selector).slice(0, 120);
   if (look.covered) {
     throw new Error(`${selector} (${desc}) is covered at (${x},${y}) by ${cleanText(look.covered).slice(0, 120)}, which a click there would hit instead; nothing was sent`);
   }
-  return { objectId: object.objectId, x, y, desc, field: typeof look.field === "string" ? look.field : "" };
+  return { objectId, x, y, desc, field: typeof look.field === "string" ? look.field : "" };
 }
 
 // A left click at (x, y): move, press, release. Once the press has gone out
@@ -720,6 +728,38 @@ async function clickAt(cdp, x, y) {
   await release.catch((e) => {
     throw inputError(e);
   });
+}
+
+// Click into the field el (from locate or aim) and put text in it: after what
+// it holds, or instead of it with mode "replace". Returns what the field held
+// before and whether the text landed, as counts and yes or no answers only.
+async function typeInto(cdp, el, text, mode, name) {
+  // Refused before the click: a click on a checkbox, a button or a link
+  // would act on the page, and no text could go into it anyway.
+  if (el.field) throw new Error(`${name} (${el.desc}) is ${cleanText(el.field)}; nothing was sent`);
+  await clickAt(cdp, el.x, el.y);
+  const caret = (await callOn(cdp, el.objectId, CARET_FN, [mode])) || {};
+  if (!caret.focused) {
+    throw new Error(`clicking ${name} (${el.desc}) did not put focus on it (focus is on ${cleanText(caret.active)}); nothing was typed`);
+  }
+  if (!caret.editable) {
+    throw new Error(`${name} (${el.desc}) is not a text field (focus is on ${cleanText(caret.active)}); nothing was typed`);
+  }
+  const before = await keepIn(cdp, el.objectId, SNAP_FN).catch(() => null);
+  // A field that keeps no caret position (type=email, number): End puts the
+  // caret last, and Control+A selects what it holds.
+  if (caret.needEnd) await pressKey(cdp, parseKey("End"));
+  if (caret.needSelectAll) await pressKey(cdp, { key: "a", code: "KeyA", keyCode: 65, modifiers: MODIFIERS.control });
+  if (text === "") {
+    if (caret.had > 0) await pressKey(cdp, parseKey("Backspace"));
+  } else {
+    await cdp.send("Input.insertText", { text }, INPUT_MS).catch((e) => {
+      throw inputError(e);
+    });
+  }
+  const landed = await callOn(cdp, el.objectId, LANDED_FN, [text, mode, { handle: before }]).catch(() => null);
+  if (before) await cdp.send("Runtime.releaseObject", { objectId: before }).catch(() => {});
+  return { had: caret.had || 0, landed: landed && typeof landed.len === "number" ? landed : null };
 }
 
 function tabWhere(t) {
@@ -780,6 +820,193 @@ async function loadAndSettle(cdp, start, { loadMs, settleMs }) {
   const fired = await loaded;
   const settled = await settle(cdp, requests, settleMs);
   return { fired: fired !== null, settled };
+}
+
+// ---- login: sign in with a login the person saved for agents ----------------
+//
+// Off unless WSL_CDP_LOGIN_CMD names a program on this machine. It is run as
+// `PROGRAM get HOST` and prints {"username","password","totp"} as JSON (totp,
+// the current code, is optional), or exits 3 when nothing is saved for HOST.
+// Which hosts a login may be used on is its decision; HOST is what the browser
+// says the tab's top page is, never what the page says. What it prints goes
+// into the page's own fields and nowhere else: not to stdout or stderr, not
+// into an error, not into the log.
+//
+// Each step (name, password, code) is sent once. A site that asks for the
+// password again has refused it, and login then stops for that host until the
+// person says to go on, so many sessions cannot lock an account by trying.
+const LOGIN_FORM_MS = 8000;
+const LOGIN_STEP_MS = 15000;
+const LOGIN_STEADY_MS = 1200;
+const LOGIN_CMD_MS = 30000;
+
+// Runs in the page. With no argument: which sign-in step is showing. With one:
+// the element for it. Only what a person could see counts, because sign-in
+// pages keep hidden password fields around.
+const SIGNIN_FN = `(want) => {
+  const seen = (e) => {
+    const r = e.getBoundingClientRect();
+    return r.width > 4 && r.height > 4 && !e.disabled && !e.readOnly && !e.closest("[aria-hidden=true], [inert]") &&
+      e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+  };
+  const all = (q, root = document) => Array.from(root.querySelectorAll(q)).filter(seen);
+  const hint = (e) => [e.name, e.id, e.autocomplete, e.placeholder, e.getAttribute("aria-label"), e.labels && e.labels[0] && e.labels[0].innerText].join(" ");
+  const passwords = all("input[type=password]");
+  const texts = all("input:not([type]), input[type=text], input[type=email], input[type=tel], input[type=number]");
+  const code = texts.concat(passwords).find((e) => e.autocomplete === "one-time-code" || /\\b(otp|totp|2fa|mfa)\\b|one.?time|(verification|authentication|security|authenticator|6.digit).?code|app_totp/i.test(hint(e)));
+  const password = passwords.find((e) => e !== code);
+  const named = (e) => /user|e-?mail|login|identifier|account/i.test(hint(e)) || e.type === "email";
+  const root = password && password.form ? password.form : document;
+  const before = password ? all("input", root).filter((e) => texts.includes(e) && e !== code && (password.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_PRECEDING)) : [];
+  const username = password ? before.filter(named).pop() || before.pop() : texts.find((e) => e !== code && named(e));
+  const remember = all("input[type=checkbox]", root).find((e) => !e.checked && /remember|stay.{0,8}(signed|logged)|keep.{0,8}(signed|logged)/i.test(hint(e)));
+  if (want) return { code, password, username, remember }[want] || null;
+  const fresh = passwords.filter((e) => e !== code).length > 1 || passwords.some((e) => e.autocomplete === "new-password");
+  const robot = all("iframe").some((e) => /recaptcha|hcaptcha|turnstile|challenges\\.cloudflare|arkoselabs/i.test(e.src) && e.getBoundingClientRect().height > 40);
+  return { step: fresh ? "signup" : password ? "password" : code ? "code" : username ? "username" : "none", robot, ready: document.readyState !== "loading" };
+}`;
+
+// Where the tab's top page is, from the browser. A page over plain http gets no
+// password, except on this machine's own loopback address.
+async function topPage(cdp) {
+  const { frameTree } = await cdp.send("Page.getFrameTree");
+  const u = new URL(frameTree.frame.url);
+  const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname);
+  return { host: u.hostname, where: /^https?:$/.test(u.protocol) ? u.origin + u.pathname : u.protocol, doc: frameTree.frame.loaderId, safe: u.protocol === "https:" || (u.protocol === "http:" && local) };
+}
+
+// The page once it has shown the same step for a moment, with `was` over: a
+// different step, or a new document. Null when that does not happen in time.
+async function signinStep(cdp, was, budgetMs) {
+  const end = Date.now() + budgetMs;
+  let held = null;
+  let since = 0;
+  while (Date.now() < end) {
+    // Asked for in the middle of a navigation, the page has no answer yet.
+    const now = await topPage(cdp).then(async (page) => ({ ...page, ...(await evaluate(cdp, `(${SIGNIN_FN})()`)) })).catch(() => null);
+    const over = now && now.ready && (was ? now.step !== was.step || now.doc !== was.doc : now.step !== "none");
+    if (!over) held = null;
+    else if (!held || held.step !== now.step || held.doc !== now.doc) [held, since] = [now, Date.now()];
+    else if (Date.now() - since >= LOGIN_STEADY_MS) return now;
+    await new Promise((r) => setTimeout(r, SAMPLE_MS));
+  }
+  return null;
+}
+
+function savedLogin(host) {
+  const r = spawnSync(process.env.WSL_CDP_LOGIN_CMD, ["get", host], { encoding: "utf8", timeout: LOGIN_CMD_MS, stdio: ["ignore", "pipe", "inherit"] });
+  if (r.status === 3) return null;
+  // The program's output is never quoted: it may hold part of a login.
+  if (r.error || r.status !== 0) throw new Error(`the login program (WSL_CDP_LOGIN_CMD) failed (${r.error ? r.error.code : r.signal || `exit ${r.status}`}); nothing was typed`);
+  let got = null;
+  try {
+    got = JSON.parse(r.stdout);
+  } catch {
+    // Reported below, without the text.
+  }
+  if (!got || typeof got.password !== "string" || !got.password) throw new Error("the login program (WSL_CDP_LOGIN_CMD) printed no usable login; nothing was typed");
+  return got;
+}
+
+// One line per attempt: when, where, who and how it ended.
+const LOGIN_LOG = () => join(tabs.stateRoot(), "logins.log");
+function noteLogin(host, outcome) {
+  mkdirSync(tabs.stateRoot(), { recursive: true, mode: 0o700 });
+  appendFileSync(LOGIN_LOG(), `${JSON.stringify({ at: new Date().toISOString(), host, outcome, owner: ME ? ME.owner : null })}\n`, { mode: 0o600 });
+}
+function lastLogin(host) {
+  let lines = [];
+  try {
+    lines = readFileSync(LOGIN_LOG(), "utf8").trim().split("\n");
+  } catch {
+    return null;
+  }
+  for (const line of lines.reverse()) {
+    try {
+      const rec = JSON.parse(line);
+      if (rec.host === host) return rec;
+    } catch {
+      // a line cut short
+    }
+  }
+  return null;
+}
+
+async function login(cdp, t, { retry }) {
+  await cdp.send("Page.enable");
+  const handOver = (why) => new Error(`${why}. Ask the person to finish it in ${tabWhere(t)}`);
+  const field = async (want) => {
+    const r = await cdp.send("Runtime.evaluate", { expression: `(${SIGNIN_FN})(${JSON.stringify(want)})`, returnByValue: false });
+    return r.result?.objectId ? aim(cdp, { objectId: r.result.objectId }, `the ${want} field`, { quiet: true }) : null;
+  };
+  // The page may have moved on since it was looked at, so the browser is asked
+  // again right before anything is typed.
+  const put = async (want, text, on) => {
+    const el = await field(want);
+    if (!el) throw handOver(`the ${want} field went away`);
+    const now = await topPage(cdp);
+    if (now.host !== on.host || now.doc !== on.doc) throw handOver("the page changed while signing in");
+    return typeInto(cdp, el, text, "replace", `the ${want} field`);
+  };
+
+  const sent = new Set();
+  let page = await signinStep(cdp, null, LOGIN_FORM_MS);
+  if (!page) throw handOver("no sign-in form is showing in the top page (it may be a Sign in button to click first, a form inside a frame, or already signed in)");
+  const hosts = new Set();
+  for (;;) {
+    if (page.step === "none") {
+      for (const host of hosts) noteLogin(host, "signed-in");
+      return page;
+    }
+    if (page.step === "signup") throw handOver("this form makes an account or changes a password, which login never does");
+    if (sent.has(page.step)) {
+      if (page.step === "password") {
+        noteLogin(page.host, "refused");
+        throw handOver(`${page.host} did not take the saved password`);
+      }
+      throw handOver(`${page.host} asked for the ${page.step} a second time`);
+    }
+    if (!page.safe) throw handOver(`${page.where} is not an https page, so nothing was typed`);
+    const last = lastLogin(page.host);
+    if (last && last.outcome === "refused" && !retry) throw handOver(`${page.host} refused the saved password at ${last.at}, so it was not tried again (once it is fixed: wsl-cdp login --retry ${t.id})`);
+    // Asked again at every step: the host may have changed, and a code expires.
+    const saved = savedLogin(page.host);
+    if (!saved) throw handOver(`no login is saved for ${page.host}`);
+    if (page.step === "code") {
+      if (!saved.totp) throw handOver(`${page.host} wants a code, and none is saved with this login`);
+      const { landed } = await put("code", String(saved.totp).slice(0, 1), page);
+      if (!landed) throw handOver("the code did not go into its field");
+      // One digit at a time: a row of one-digit boxes moves the focus itself.
+      for (const digit of String(saved.totp).slice(1)) await cdp.send("Input.insertText", { text: digit }, INPUT_MS);
+    } else {
+      if (page.step === "username" || (saved.username && (await field("username")))) {
+        if (!saved.username) throw handOver(`${page.host} wants a user name, and none is saved with this login`);
+        await put("username", saved.username, page);
+      }
+      if (page.step === "password") {
+        const box = await field("remember").catch(() => null);
+        if (box) await clickAt(cdp, box.x, box.y).catch(() => {});
+        const { landed } = await put("password", saved.password, page);
+        if (!landed || !landed.exact) throw handOver("the password did not go into its field whole");
+      }
+    }
+    sent.add(page.step);
+    hosts.add(page.host);
+    // Many code pages send themselves at the last digit.
+    const moved = page.step === "code" ? await signinStep(cdp, page, 2500) : null;
+    if (!moved) await pressKey(cdp, parseKey("Enter")).catch(() => {});
+    const next = moved || (await signinStep(cdp, page, LOGIN_STEP_MS));
+    if (!next) {
+      const { robot } = await evaluate(cdp, `(${SIGNIN_FN})()`).catch(() => ({}));
+      if (page.step === "password") {
+        const el = await field("password").catch(() => null);
+        if (el) await typeInto(cdp, el, "", "replace", "the password field").catch(() => {});
+        if (!robot) noteLogin(page.host, "refused");
+      }
+      throw handOver(robot ? `${page.host} wants proof that a person is there` : `${page.host} did not go on after the ${page.step}`);
+    }
+    page = next;
+  }
 }
 
 // The automatic sweep runs as its own detached process with no stdio, so the
@@ -1115,36 +1342,11 @@ try {
     if (text === "" && mode !== "replace") throw new UsageError("nothing to type: TEXT is empty (to empty a field: wsl-cdp type --replace SELECTOR '' TAB_ID)");
     await withCdp(tabId, "drive", hinted(async (cdp, t) => {
       const el = await locate(cdp, selector, { quiet: true });
-      // Refused before the click: a click on a checkbox, a button or a link
-      // would act on the page, and no text could go into it anyway.
-      if (el.field) throw new Error(`${selector} (${el.desc}) is ${cleanText(el.field)}; nothing was sent`);
-      await clickAt(cdp, el.x, el.y);
-      const caret = (await callOn(cdp, el.objectId, CARET_FN, [mode])) || {};
-      if (!caret.focused) {
-        throw new Error(`clicking ${selector} (${el.desc}) did not put focus on it (focus is on ${cleanText(caret.active)}); nothing was typed`);
-      }
-      if (!caret.editable) {
-        throw new Error(`${selector} (${el.desc}) is not a text field (focus is on ${cleanText(caret.active)}); nothing was typed`);
-      }
-      const before = await keepIn(cdp, el.objectId, SNAP_FN).catch(() => null);
-      // A field that keeps no caret position (type=email, number): End puts the
-      // caret last, and Control+A selects what it holds.
-      if (caret.needEnd) await pressKey(cdp, parseKey("End"));
-      if (caret.needSelectAll) await pressKey(cdp, { key: "a", code: "KeyA", keyCode: 65, modifiers: MODIFIERS.control });
-      if (text === "") {
-        if (caret.had > 0) await pressKey(cdp, parseKey("Backspace"));
-      } else {
-        await cdp.send("Input.insertText", { text }, INPUT_MS).catch((e) => {
-          throw inputError(e);
-        });
-      }
-      const landed = await callOn(cdp, el.objectId, LANDED_FN, [text, mode, { handle: before }]).catch(() => null);
-      if (before) await cdp.send("Runtime.releaseObject", { objectId: before }).catch(() => {});
+      const { had, landed } = await typeInto(cdp, el, text, mode, selector);
       const n = [...text].length;
-      const had = caret.had || 0;
       const chars = (k) => `${k} char${k === 1 ? "" : "s"}`;
       const how = mode === "replace" ? `, replacing the ${chars(had)} it held` : had ? `, after the ${chars(had)} it held` : "";
-      const ok = landed && typeof landed.len === "number";
+      const ok = !!landed;
       if (ok && !landed.exact && landed.same) {
         throw new Error(`the text did not go into ${el.desc}: it still holds ${chars(had)} (the page dropped it: a field script controls, or one at its maxlength); the click went in, no text did`);
       }
@@ -1165,6 +1367,16 @@ try {
       const on = await evaluate(cdp, `(${LOOK_FN}).call(document.activeElement || document.body, -1, -1, true).desc`).catch(() => null);
       await pressKey(cdp, k);
       console.log(`pressed ${k.label} in ${tabWhere(t)}${on ? ` with focus on ${cleanText(on).slice(0, 120)}` : ""}`);
+    }), { draw: true });
+    startSweep({ onlyIfStore: true });
+  } else if (cmd === "login") {
+    // From the CLI: login <once|retry> TAB_ID.
+    const usage = "usage: wsl-cdp login [--retry] TAB_ID";
+    requireTab(a2, usage);
+    if (!process.env.WSL_CDP_LOGIN_CMD) throw new Error("no saved logins are set up on this machine (WSL_CDP_LOGIN_CMD is not set). Ask the person to sign in in that tab");
+    await withCdp(a2, "drive", hinted(async (cdp, t) => {
+      const page = await login(cdp, t, { retry: a1 === "retry" });
+      console.log(`no sign-in form is left in tab ${t.id}, now at ${page.where}: read it to confirm you are signed in (wsl-cdp text ${t.id})`);
     }), { draw: true });
     startSweep({ onlyIfStore: true });
   } else if (cmd === "upload") {
@@ -1540,7 +1752,7 @@ try {
       }
     }
   } else {
-    console.error("usage: wsl-cdp <eval|text|screenshot|upload|click|type|key|open|read|tabs|hold|release|gc> ...");
+    console.error("usage: wsl-cdp <eval|text|screenshot|upload|click|type|key|login|open|read|tabs|hold|release|gc> ...");
     process.exit(2);
   }
   process.exit(0);
