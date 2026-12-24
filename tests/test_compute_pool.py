@@ -5,6 +5,7 @@ No vendor account, key or network is used. The fakes record every argv they get,
 a sweep that destroyed an unlabelled machine, or a dry run that destroyed anything,
 fails here.
 """
+import concurrent.futures
 import contextlib
 import hashlib
 import http.server
@@ -2369,7 +2370,10 @@ FAKE_AZ_JOBS = textwrap.dedent('''\
         if a[1:4] == ["account", "keys", "list"]:
             done([{"value": "KEY-SECRET"}])
         if a[1:3] == ["blob", "upload"]:
-            shutil.copyfile(opt("-f"), blobs / opt("-n")); done({})
+            shutil.copyfile(opt("-f"), blobs / opt("-n"))
+            if opt("-n") == "stop" and not os.environ.get("FAKE_AZ_DEAF"):  # the container reads the note and ends
+                (d / "run.json").write_text(json.dumps({"status": "Failed", "startTime": "2027-01-15T08:00:00+00:00"}))
+            done({})
         if a[1:3] == ["blob", "download"]:
             if not (blobs / opt("-n")).exists():
                 done(code=3, err="The specified blob does not exist. ErrorCode:BlobNotFound")
@@ -2387,12 +2391,16 @@ FAKE_AZ_JOBS = textwrap.dedent('''\
     if url.endswith("/usages"):
         done({"value": [{"name": {"value": "ManagedEnvironmentConsumptionNCA100Gpus"}, "currentValue": st["used"], "limit": 2}]})
     if "/managedEnvironments/" in url:
-        if method == "put":
-            st["env"] = body
+        if method in ("put", "patch"):
+            if method == "put":
+                assert len(body["properties"]["workloadProfiles"]) == 1, "GPU types at creation take 15 minutes"
+                st["env"] = body
+            else:
+                st["env"]["properties"].update(body["properties"])
             if os.environ.get("FAKE_AZ_ENV_BUSY"):
                 done(code=1, err='Conflict({"error":{"code":"ManagedEnvironmentOperationInProgress"}})')
             done(body)
-        done({"properties": {"provisioningState": "Succeeded"}}) if st["env"] else done(code=3, err="Not Found(ResourceNotFound)")
+        done({"properties": {**st["env"]["properties"], "provisioningState": "Succeeded"}}) if st["env"] else done(code=3, err="Not Found(ResourceNotFound)")
     if url.endswith("/executions"):
         if group not in st["jobs"]:
             done(code=3, err="Not Found(ResourceNotFound)")
@@ -2443,16 +2451,16 @@ class AzureJobs(unittest.TestCase):
         return json.loads((self.d / "azure.json").read_text())
 
     def receipt(self, tar=None, **more):
-        """What the container left: a receipt, a log and, given files, their tar."""
+        """What the container left: a receipt, a log and, given files, the tar of its one output."""
         (self.d / "blobs").mkdir(exist_ok=True)
-        r = {"final": True, "exit_code": 0, "saved_at": NOW, "gpu": "NVIDIA A100 80GB PCIe", "missing": [], **more}
+        r = {"final": True, "exit_code": 0, "saved_at": NOW, "gpu": "NVIDIA A100 80GB PCIe", "missing": [], "outputs": {}, **more}
         if tar:
-            with tarfile.open(self.d / "blobs/out-1.tar", "w") as t:
+            with tarfile.open(self.d / "blobs/out-0-1.tar", "w") as t:
                 for name, text in tar.items():
                     m = tarfile.TarInfo(name)
                     m.size = len(text)
                     t.addfile(m, io.BytesIO(text.encode()))
-            r.update(tar="out-1.tar", sha256=hashlib.sha256((self.d / "blobs/out-1.tar").read_bytes()).hexdigest())
+            r["outputs"]["out"] = {"tar": "out-0-1.tar", "sha256": hashlib.sha256((self.d / "blobs/out-0-1.tar").read_bytes()).hexdigest()}
         self.write("blobs/receipt.json", r)
         (self.d / "blobs/log.txt").write_text("the log\n")
 
@@ -2466,15 +2474,15 @@ class AzureJobs(unittest.TestCase):
                          "--output", "out", *more, "--json", "--", *cmd, env=env)
         return p.returncode, json.loads(p.stdout)
 
-    def verb(self, verb, *more, key="fit-1"):
-        p = self.run_cli(verb, key, "--venue", "azure", *more, "--json")
+    def verb(self, verb, *more, key="fit-1", env=None):
+        p = self.run_cli(verb, key, "--venue", "azure", *more, "--json", env=env)
         return p.returncode, json.loads(p.stdout)
 
     def test_run_starts_one_labelled_job_in_the_standing_environment(self):
         (self.d / "data").mkdir()
         (self.d / "data/x.txt").write_text("7")
         rc, doc = self.start("--input", str(self.d / "data"), "--owner", "camp-a")
-        self.assertEqual((rc, doc["state"], doc["usd_per_hour"], doc["usd_at_most"]), (0, "starting", 2.596, 2.6), doc)
+        self.assertEqual((rc, doc["state"], doc["usd_per_hour"], doc["usd_at_most"]), (0, "starting", 2.596, 3.9), doc)  # an hour, and half of one to start
         az = self.azure()
         (name, group), = az["groups"].items()
         expires = NOW + 3600 + 1800 + DAY  # the longest it can run, then a day to collect it
@@ -2483,6 +2491,9 @@ class AzureJobs(unittest.TestCase):
                          {"pool-owner": "camp-a", "pool-expires": str(expires), "pool-job": "fit-1", "pool-gpu": "A100"})
         body = az["jobs"][name]["body"]["properties"]
         self.assertTrue(body["environmentId"].endswith("/resourceGroups/home-rg/providers/Microsoft.App/managedEnvironments/gpu-jobs-eastus"))
+        self.assertEqual({w["name"] for w in az["env"]["properties"]["workloadProfiles"]}, {"Consumption", "a100", "t4"})
+        job_url, = [c[c.index("--url") + 1] for c in self.calls() if "/jobs/" in str(c) and "/start" in str(c)]
+        self.assertIn(f"/jobs/job-{name[-6:]}/start", job_url, "one environment takes a job name once, whatever the group")
         self.assertEqual((body["workloadProfileName"], body["configuration"]["replicaTimeout"], body["configuration"]["replicaRetryLimit"]),
                          ("a100", 5400, 0))
         self.assertEqual(body["template"]["containers"][0]["resources"], {"cpu": 4, "memory": "32Gi"})
@@ -2509,18 +2520,55 @@ class AzureJobs(unittest.TestCase):
         self.assertFalse([c for c in self.calls() if c[:3] == ["az", "group", "create"]])
 
     def test_run_refuses_what_the_credit_left_cannot_cover(self):
-        rc, doc = self.start(env={"FAKE_COST": "197.5"})  # $2.00 left, up to $2.60 asked
+        rc, doc = self.start(env={"FAKE_COST": "186"})  # $13.50 left, $10 of it kept back, up to $3.90 asked
         self.assertEqual((rc, doc["state"]), (4, "refused"))
-        self.assertIn("azure has $2.00 of credit left", doc["reason"])
+        self.assertIn("can cost up to $3.90. Of the $13.50 of credit left, $10.00 is kept back", doc["reason"])
         shutil.rmtree(self.d / ".cache")
-        self.assertEqual(self.start(env={"FAKE_COST": "190"})[0], 0)
+        self.assertEqual(self.start(env={"FAKE_COST": "182.5"})[0], 0)  # $17.00 left
+        # the first job's cost is in no report yet, so it is held against the second
+        rc, doc = self.start(key="fit-2")
+        self.assertEqual((rc, doc["state"], len(self.azure()["groups"])), (4, "refused", 1))
+        self.assertIn("other jobs may still use $3.90 (fit-1)", doc["reason"])
+
+    def test_run_needs_a_reading_of_the_credit_no_older_than_a_day(self):
+        kept = {"since": "2027-01-02", "used": 5}
+        (self.d / "sitecustomize.py").write_text("import time; time.sleep = lambda s: None\n")  # its waits between tries
+        for at, rc in ((None, 4), (NOW - 86401, 4), (NOW - 7200, 0)):
+            if at:
+                (self.d / ".cache/compute-pool").mkdir(parents=True, exist_ok=True)
+                self.write(".cache/compute-pool/azure-used.json", {**kept, "at": at})
+            got, doc = self.start(env={"FAKE_COST": "fail", "PYTHONPATH": str(self.d)})
+            self.assertEqual(got, rc, (at, doc))
+            self.assertIn("" if rc == 0 else "no reading of the credit left, so nothing was started", doc.get("reason") or "")
+        self.venue(credit=[{"what": "sponsorship", "usd": 200, "as_of": "2027-01-10"}])
+        rc, doc = self.start(key="fit-3")
+        self.assertEqual(rc, 4)
+        self.assertIn('says when it began ("since")', doc["reason"])
+
+    def test_one_start_at_a_time_takes_the_key_and_the_credit(self):
+        import fcntl
+        with open(f"{self.d / 'lock'}.azure-start", "a") as f, concurrent.futures.ThreadPoolExecutor(1) as other:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            begun = other.submit(self.start, env={"COMPUTE_POOL_LOCK": str(self.d / "lock")})
+            time.sleep(2)
+            self.assertNotIn("create", str(self.calls()), "it went ahead while another start was deciding")
+            fcntl.flock(f, fcntl.LOCK_UN)
+            self.assertEqual(begun.result(60)[0], 0)
+
+    def test_run_without_a_price_starts_nothing(self):
+        rc, doc = self.start(env={"COMPUTE_POOL_AZURE_JOB_PRICES_URL": (self.d / "absent.json").as_uri()})
+        self.assertEqual((rc, doc["state"]), (4, "refused"))
+        self.assertIn("no price, so nothing was started", doc["reason"])
 
     def test_run_says_busy_when_every_gpu_is_taken(self):
         self.start()
         self.write("azure.json", {**self.azure(), "used": 2})
         rc, doc = self.start(key="fit-2")
         self.assertEqual((rc, doc["state"], len(self.azure()["groups"])), (5, "busy", 1))
-        self.assertIn("2 of 2 A100 in use, so nothing was started; jobs: fit-1", doc["reason"])
+        self.assertIn("2 of 2 A100 in use, so nothing was started; held by fit-1", doc["reason"])
+        self.run_state("Succeeded")  # ended and not yet collected: it holds no GPU
+        self.receipt()
+        self.assertNotIn("held by", self.start(key="fit-2")[1]["reason"])
 
     def test_a_start_that_fails_leaves_no_group_and_a_cut_off_one_is_replaced(self):
         rc, doc = self.start(env={"FAKE_AZ_FAIL_AT": "/start"})
@@ -2552,6 +2600,9 @@ class AzureJobs(unittest.TestCase):
                 ("Failed", {"exit_code": 3}, "failed", "exited 3"),
                 ("Failed", {"exit_code": -15, "timed_out": True, "ran_seconds": 3600}, "timeout", "--timeout"),
                 ("Failed", {"final": False, "exit_code": None, "tar": {"out": "x"}}, "incomplete", "last save"),
+                ("Failed", {"exit_code": None, "error": "the command did not start: x"}, "failed", "did not start"),
+                ("Succeeded", {"gone": ["out"], "left_out": ["a", "b", "c", "d"], "left_out_count": 9}, "succeeded",
+                 "gone by the end, so you get its save before that: out; left out: a, b, c and 6 more"),
                 ("Stopped", {"stopped": True}, "cancelled", "nothing was saved")):
             self.run_state(status)
             if receipt is not None:
@@ -2578,24 +2629,57 @@ class AzureJobs(unittest.TestCase):
         self.start()
         self.run_state("Succeeded")
         into = self.d / "got"
-        for name, spoil in (("damaged", lambda: self.write("blobs/receipt.json", {**json.loads(
-                (self.d / "blobs/receipt.json").read_text()), "sha256": "0" * 64})),
+        mine = self.d / "mine.txt"
+        mine.write_text("keep")
+
+        def spoil_row(**row):
+            r = json.loads((self.d / "blobs/receipt.json").read_text())
+            r["outputs"]["out"].update(row)
+            self.write("blobs/receipt.json", r)
+
+        for name, spoil in (("damaged", lambda: spoil_row(sha256="0" * 64)), ("not what its container writes", lambda: spoil_row(tar=str(mine))),
+                            ("not what its container writes", lambda: spoil_row(tar="../../mine.txt")),
                             ("refused '../evil'", lambda: self.receipt(tar={"../evil": "x"}))):
             self.receipt(tar={"out/a.txt": "one"})
             spoil()
             rc, doc = self.verb("job-result", "--into", str(into))
             self.assertEqual((rc, doc["state"], len(self.azure()["groups"]), into.exists()), (7, "unknown", 1, False))
             self.assertIn(name, doc["reason"])
+            self.assertEqual(mine.read_text(), "keep", "a job's receipt reached a file of ours")
         self.receipt(tar={"out/a.txt": "one"})
         into.mkdir()
         self.assertEqual(self.verb("job-result", "--into", str(into))[0], 4, "an existing folder is never written into")
 
-    def test_cancel_stops_the_run_and_keeps_what_it_saved(self):
+    def test_cancel_asks_the_container_to_save_and_a_second_one_ends_it(self):
+        stops = lambda: len([c for c in self.calls() if "/stop?" in str(c)])
         self.start()
         self.receipt(tar={"out/a.txt": "one"}, stopped=True, exit_code=-15)
+        self.write("blobs/started.json", {"started": NOW, "gpu": "A100"})
+        doc = self.verb("job-cancel", env={"FAKE_AZ_DEAF": "1"})[1]
+        self.assertEqual((doc["state"], stops()), ("running", 0))
+        self.assertIn("Cancel it again", doc["reason"])
+        self.assertEqual((self.verb("job-cancel")[1]["state"], stops()), ("cancelled", 1))
+        self.run_state("Running")
+        (self.d / "blobs/stop").unlink()
         rc, doc = self.verb("job-cancel")
-        self.assertEqual((rc, doc["state"], len(self.azure()["groups"])), (0, "cancelled", 1))
+        self.assertEqual((rc, doc["state"], len(self.azure()["groups"]), stops()), (0, "cancelled", 1, 1))
         self.assertIn("what it had written is saved", doc["reason"])
+
+    def test_cancel_before_the_command_began_ends_it_at_once(self):
+        self.start()
+        self.assertEqual(self.verb("job-cancel")[1]["state"], "cancelled")
+        self.assertFalse((self.d / "blobs/stop").exists())
+
+    def test_waiting_rides_out_failed_reads(self):
+        jobs, err = pool.azure_jobs, pool.azure_jobs.JobError("(503) try later")
+        for answers, ends in (([err] * 5 + [{"name": "g"}], True), ([err] * 6, False)):
+            with mock.patch.object(jobs, "POLL", 0), mock.patch.object(jobs, "find", side_effect=answers), \
+                    mock.patch.object(jobs, "describe", return_value={"state": "succeeded"}):
+                if ends:
+                    self.assertEqual(jobs.do_wait({"key": "k", "timeout": 60}), {"state": "succeeded"})
+                else:
+                    with self.assertRaisesRegex(jobs.JobError, "goes on without this command: ask with job-status"):
+                        jobs.do_wait({"key": "k", "timeout": 60})
 
     def test_ls_names_the_job_before_the_resource_list_shows_it(self):
         self.start()
@@ -2615,6 +2699,7 @@ class AzureJobs(unittest.TestCase):
                          {"from": "2027-01-02T00:00:00Z", "to": "2027-01-15T23:59:59Z"})
         text = self.run_cli("prices", "--gpu", "H100").stdout
         self.assertIn("no H100 at azure, but it runs A100 and T4 jobs on the credit", text)
+        self.assertIn("$179.50 sponsorship", text, "the typed figure, with what was used still in it")
         self.assertNotIn("not spendable", text)
 
     def test_the_credit_falls_with_use_and_a_failed_read_says_so(self):
@@ -2677,34 +2762,37 @@ class AzureJobContainer(unittest.TestCase):
                 self.end_headers()
 
             def do_GET(self):
-                self.send_response(200)
+                data = blobs.get(urllib.parse.urlsplit(self.path).path.lstrip("/"))
+                self.send_response(404 if data is None else 200)
                 self.end_headers()
-                self.wfile.write(blobs[urllib.parse.urlsplit(self.path).path.lstrip("/")])
+                self.wfile.write(data or b"")
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Store)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def go(self, script, outputs, stop_when=None, **job):
+    def go(self, script, outputs, stop_when=None, home=None, **job):
         (self.d / "tmp").mkdir(exist_ok=True)
         spec = {"argv": ["sh", "-c", script], "outputs": outputs, "timeout": 30, "save_every": 30, "log_every": 1,
-                "work": str(self.d / "work"), "tmp": str(self.d / "tmp"), **job}
+                "tmp": str(self.d / "tmp"), **job}
         p = subprocess.Popen([sys.executable, "-u", "-c", pool.azure_jobs.WRAPPER], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             env={**os.environ, "HOV_JOB": json.dumps(spec), "HOV_STORE": f"http://127.0.0.1:{self.server.server_port}?sig=x"})
+                             env={**os.environ, **({"HOME": home} if home else {}), "HOV_JOB": json.dumps(spec), "HOV_STORE": f"http://127.0.0.1:{self.server.server_port}?sig=x"})
         if stop_when:
             for _ in range(200):
-                if (self.d / "work" / stop_when).exists():
+                if (self.d / "tmp/work" / stop_when).exists():
                     break
                 time.sleep(0.05)
             p.send_signal(signal.SIGTERM)
         out = p.communicate(timeout=60)[0].decode()
+        if "receipt.json" not in self.blobs:
+            return p.returncode, None, [], out
         r = json.loads(self.blobs["receipt.json"])
         names = []
-        if r.get("tar"):
-            self.assertEqual(hashlib.sha256(self.blobs[r["tar"]]).hexdigest(), r["sha256"])
-            with tarfile.open(fileobj=io.BytesIO(self.blobs[r["tar"]])) as t:
-                names = sorted(t.getnames())
+        for row in r["outputs"].values():
+            self.assertEqual(hashlib.sha256(self.blobs[row["tar"]]).hexdigest(), row["sha256"])
+            with tarfile.open(fileobj=io.BytesIO(self.blobs[row["tar"]])) as t:
+                names += sorted(t.getnames())
         return p.returncode, r, names, out
 
     def test_inputs_arrive_outputs_and_log_leave_and_the_link_stays_hidden(self):
@@ -2724,6 +2812,33 @@ class AzureJobContainer(unittest.TestCase):
         with mock.patch.object(pool.azure_jobs, "WRAPPER", pool.azure_jobs.WRAPPER.replace("p.wait(10)", "p.wait(0.5)")):
             rc, r, names, _ = self.go("trap '' TERM; mkdir r; echo 1 > r/a; touch ready; sleep 60", ["r"], stop_when="ready")
         self.assertEqual((rc, r["stopped"], names), (143, True, ["r", "r/a"]))
+
+    def test_a_cancel_note_ends_the_command_and_saves(self):
+        self.blobs["stop"] = b"job-cancel"
+        rc, r, names, _ = self.go("mkdir r; echo 1 > r/a; sleep 60", ["r"])
+        self.assertEqual((rc, r["stopped"], names), (143, True, ["r", "r/a"]))
+
+    def test_what_cannot_be_saved_is_named_and_the_rest_is_saved(self):
+        rc, r, names, _ = self.go("mkdir -p r/in; echo 1 > r/a; ln -s /nope r/latest; mkfifo r/pipe; ln -s .. r/in/up; ln -s ../a r/in/b", ["r"])
+        self.assertEqual((rc, names), (0, ["r", "r/a", "r/in", "r/in/b"]))
+        self.assertEqual((r["left_out_count"], sorted(x.split(" (")[0] for x in r["left_out"])), (3, ["r/in/up", "r/latest", "r/pipe"]))
+
+    def test_an_output_deleted_at_the_end_keeps_its_earlier_save(self):
+        rc, r, names, _ = self.go("mkdir r s; echo 1 > r/a; echo 1 > s/b; sleep 2; echo 2 > s/b; rm -r r", ["r", "s"], save_every=0.5)
+        self.assertEqual((rc, r["gone"], names), (0, ["r"], ["r", "r/a", "s", "s/b"]))
+        with tarfile.open(fileobj=io.BytesIO(self.blobs[r["outputs"]["s"]["tar"]])) as t:
+            self.assertEqual(t.extractfile("s/b").read(), b"2\n")
+
+    def test_a_home_the_image_s_user_cannot_write_is_replaced(self):
+        rc, _, _, out = self.go('touch "$HOME/x" && echo "$HOME"', [], home="/proc")
+        self.assertEqual((rc, out.strip()), (0, str(self.d / "tmp/home")))
+
+    def test_a_command_that_cannot_start_says_why_in_the_log(self):
+        rc, r, _, _ = self.go("", [], argv=["no-such-program"])
+        self.assertEqual((rc, r["final"]), (70, True))
+        self.assertIn("did not start: FileNotFoundError", r["error"])
+        self.assertIn(r["error"], self.blobs["log.txt"].decode())
+        self.assertNotIn("started.json", self.blobs)
 
     def test_the_command_s_own_failure_is_the_exit_status(self):
         rc, r, names, _ = self.go("exit 3", ["r"])

@@ -1188,6 +1188,8 @@ AZURE_SIZES = {
 AZURE_PRICES_URL = "https://prices.azure.com/api/retail/prices"
 AZURE_PRICE_PAGES = 5
 AZURE_COST_KEEP = 3600
+AZURE_COST_STALE = 86400   # a start is not held against a reading older than this
+AZURE_RESERVE = 0.05       # of a credit, kept from jobs: the cost report trails by up to a day, and machines spend too
 
 
 # Sizes for CPU work: the series, its CPU and its memory per thread in GB. A 64-thread als_v6 started on
@@ -1283,7 +1285,8 @@ def azure_live_credit(venue):
         last = None
 
     def take(used, at):
-        entry.update(what=f"{entry.get('what', 'credit')}: ${entry['usd']:,.2f} less ${used:,.2f} used since {entry['since']}",
+        entry.update(read_at=at, whole=entry["usd"],
+                     what=f"{entry.get('what', 'credit')}: ${entry['usd']:,.2f} less ${used:,.2f} used since {entry['since']}",
                      usd=round(max(0.0, entry["usd"] - used), 2), as_of=datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%d"),
                      source=f"Azure's cost report, read {iso(at)}; it runs up to a day behind")
 
@@ -1458,7 +1461,7 @@ def _azure_prices_dispatch(venue, key, names, token, limit):
     if not venue.get("cpu_only"):
         more, failed = azure_prices(venue, key, token, limit)
         rows, errors = rows + more, errors + failed
-    return (rows, errors + (azure_live_credit(venue) if rows else [])), []
+    return (rows, errors), []
 
 
 def _colab_prices_dispatch(venue, key, names, token, limit):
@@ -1553,6 +1556,8 @@ def cmd_prices(args):
     def no_gpu(v):
         return v.get("cpu_only") and not (v.get("gpu_jobs") and {key, token} & {g.lower() for g in azure_jobs.GPUS})
 
+    for v in adapter_venues(venues):  # every venue's credit is printed, whichever has the GPU
+        errors += azure_live_credit(v) if v["adapter"] == "azure" else []
     for v in adapter_venues(venues, args.venue):
         if no_gpu(v):
             continue
@@ -2115,7 +2120,8 @@ def _emit_job(doc, as_json, verb="run"):
             print(f"{doc.get('id', '')}  {doc.get('venue', 'colab')}  {doc.get('state')}  "
                   f"cleanup={doc.get('cleanup_status', '?')}  {doc.get('reason') or ''}".rstrip())
             if doc.get("usd_at_most"):
-                print(f"  ${doc['usd_per_hour']:.2f} an hour, at most ${doc['usd_at_most']:,.2f} for this --timeout")
+                print(f"  ${doc['usd_per_hour']:.2f} an hour, at most ${doc['usd_at_most']:,.2f}: its --timeout, plus up to "
+                      f"{azure_jobs.START_GRACE // 60} minutes to start and to save")
             if doc.get("into"):
                 print(f"  outputs: {doc['into']}")
             if doc.get("stdout"):
@@ -2172,11 +2178,14 @@ def azure_run(venue, args, cmd):
         rates, errors = azure_job_rates(venue)
         price = azure_jobs.hourly(rates, accelerator, cores, mem)
         errors += azure_live_credit(venue)
-        left = credit_total(venue)[0]
-        most = round(price * args.timeout / 3600, 2) if price else None
-        if most is not None and most > left:
-            raise azure_jobs.JobRefused(f"up to ${most:,.2f} for --timeout {args.timeout}, and {venue['name']} has ${left:,.2f} of credit "
-                                        "left: use past it is charged to the card. Give it less time, or use another venue")
+        read = next((c for c in live_credit(venue) if c.get("since")), None)
+        if not read:
+            raise azure_jobs.JobRefused(f"no credit in {pool_file()} says when it began (\"since\"), so what is left of it cannot be "
+                                        "read, and use past it is charged to the card")
+        if price is None or now() - read.get("read_at", 0) > AZURE_COST_STALE:
+            raise azure_jobs.JobRefused(f"no {'price' if price is None else 'reading of the credit left'}, so nothing was started: use past "
+                                        "the credit is charged to the card. Try again in a minute. " + "; ".join(errors))
+        most = math.ceil(price * longest / 36) / 100
         if errors:
             print(f"compute-pool: READ FAILED  {'; '.join(errors)}", file=sys.stderr)
         owner, expires = check_owner(args.owner) if args.owner else "azure-job", now() + ttl
@@ -2184,7 +2193,9 @@ def azure_run(venue, args, cmd):
         doc = azure_jobs.submit(tool_argv(venue), {
             "key": key, "argv": cmd, "accelerator": accelerator, "cores": cores, "mem_gb": mem, "image": args.image,
             "inputs": list(args.input or []), "outputs": list(args.output or []), "timeout": args.timeout,
-            "save_every": args.save_every, "region": venue["gpu_jobs"]["region"], "env_group": venue["gpu_jobs"]["group"],
+            "save_every": args.save_every, "usd_at_most": most, "credit_left": read["usd"],
+            "credit_reserve": round(read["whole"] * AZURE_RESERVE, 2), "lock": f"{lock_path()}.azure-start",
+            "region": venue["gpu_jobs"]["region"], "env_group": venue["gpu_jobs"]["group"],
             "group": f"pool-{owner}-{expires}-{secrets.token_hex(3)}",
             "tags": dict(t.split("=", 1) for t in azure_tags(owner, expires, session))}, wait=not args.detach)
         return {**doc, "usd_per_hour": price, "usd_at_most": most}
