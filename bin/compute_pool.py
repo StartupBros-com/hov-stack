@@ -16,7 +16,8 @@ after a rental:
                    on-demand and interruptible floor, Nebius preemptible spot, Azure
                    Spot and pay-as-you-go list prices per GPU, with the vCPUs each size
                    takes from quota), beside the credit held at each venue and the
-                   credit not yet spendable
+                   credit not yet spendable. prices --cores N ranks machines for CPU
+                   work by price per thread-hour instead
   stamp            the labels to add when creating a machine, for each venue:
                    compute-pool stamp --owner <campaign> --ttl 3h
   label            write owner and expiry onto a machine that was created without them
@@ -37,8 +38,8 @@ resource group made for the rental ("pool-<owner>-<expires>", listed and swept a
 row with everything in it) or on a VM, disk, snapshot or public IP outside such a
 group. An owner is lowercase letters, digits and "-" (a
 campaign slug, or a session id). The session is the first 8 hex characters of the
-renting agent session's id (CLAUDE_CODE_SESSION_ID, else CODEX_COMPANION_SESSION_ID),
-left out when neither is set; `label` keeps the one already on the machine. Other tools
+renting agent session's id (CLAUDE_CODE_SESSION_ID, else CODEX_COMPANION_SESSION_ID, else
+ANTIGRAVITY_CONVERSATION_ID), left out when none is set; `label` keeps the one already on the machine. Other tools
 read these keys and the trailing ".s-" token, so changing the format is a breaking change.
 
 Exit status: 0 ok; 1 a venue read failed (the rows that did read are still printed);
@@ -93,7 +94,7 @@ VAST_LABEL = re.compile(r"(?:^|[;,\s])owner=([a-z0-9-]+)\b.*?(?:^|[;,\s])expires
                         r"(?:^|[;,\s])expires=(\d{9,11})\b.*?(?:^|[;,\s])owner=([a-z0-9-]+)\b")
 VAST_SESSION = re.compile(r"\.s-([0-9a-f]{8})\Z")
 SESSION_HEX = re.compile(r"[0-9a-f]{8}")
-SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CODEX_COMPANION_SESSION_ID")
+SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CODEX_COMPANION_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")
 NEBIUS_OWNER = "pool-owner"
 NEBIUS_EXPIRES = "pool-expires"
 NEBIUS_SESSION = "pool-session"
@@ -270,6 +271,15 @@ def _reading(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def load_unreported(status, mem_limit):
+    """True when vast sends zeros for a running rental because it has no readings.
+
+    Every one of 14 rentals with real readings, idle ones included, reported its memory
+    limit (23 to 528 GB); a host that reported 0.0 for it read 0% CPU at load 384 (2026-12-24).
+    """
+    return status == "running" and _reading(mem_limit) and mem_limit == 0
+
+
 def idle_now(status, gpu_util, cpu_util, cores):
     """True when a running vast rental reads GPU 0% and CPU under half of one of its cores.
 
@@ -389,6 +399,9 @@ def vast_resources(venue):
         state = r.get("actual_status") or r.get("cur_state") or "?"
         gpu_util, cpu_util, cores = (r.get(k) if _reading(r.get(k)) else None
                                      for k in ("gpu_util", "cpu_util", "cpu_cores_effective"))
+        unreported = load_unreported(r.get("actual_status"), r.get("mem_limit"))
+        if unreported:
+            gpu_util = cpu_util = None
         found.append({
             "venue": venue["name"], "kind": "instance", "id": str(r.get("id")),
             "where": r.get("geolocation") or "",
@@ -399,6 +412,7 @@ def vast_resources(venue):
             "owner": owner, "expires": expires, "label": r.get("label"),
             "session": parse_vast_session(r.get("label")),
             "idle_now": idle_now(r.get("actual_status"), gpu_util, cpu_util, cores),
+            "load_unreported": unreported,
             "gpu_util": gpu_util, "cpu_util": cpu_util, "cpu_cores_effective": cores,
         })
     return found
@@ -752,7 +766,7 @@ def colab_balance_credits(venue, t):
         "billing_surface": "colab_compute_units",
         "as_of": datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%d"),
         "observed_at": info.get("observed_at"),
-        "source": "live: colab usage",
+        "source": "live: compute-pool status",
     }], False
 
 
@@ -811,21 +825,26 @@ def gpu_family(text):
     return key, names, token
 
 
-def vast_prices(venue, names, limit):
-    query = f"gpu_name in [{','.join(names)}] num_gpus=1 verified=true rentable=true reliability>0.98"
-    rows, errors = [], []
+def _vast_machine(offer):
+    return offer.get("machine_id") or ("offer", offer.get("id"))
+
+
+def vast_search(venue, query, size="num_gpus"):
+    """Merged searches of each vast tier: (tier, [(price, offer), cheapest first], searches answered),
+    plus the errors of a tier that never answered. One entry per machine and `size` on offer."""
+    tiers, errors = [], []
     for tier, extra in (("on-demand", []), ("interruptible", ["--type", "bid"])):
         # vast answers each search with a different subset of the matching machines
         # (2026-12-08, RTX 4090: 55 per search, 135 across six), so one search shows the
         # cheapest of a sample. Merge several; each misses a given machine about 60% of the time.
         # A burst of searches draws HTTP 429; the vendor retries it, but by default for only ~0.4 s
         # (3 tries). --retry 8 backs off ~5 s: 36 of 36 searches in three back-to-back reads, vs 28.
-        argv = tool_argv(venue) + ["--retry", "8", "search", "offers", "--raw", "--limit", "1000",
+        argv = tool_argv(venue) + ["--retry", "8", "search", "offers", "--raw", "--limit", "5000",
                                    "-o", "dph_total"] + extra + [query]
         with ThreadPoolExecutor(max_workers=3) as workers:
             results = list(workers.map(run, [argv] * VAST_PASSES))
-        # one row per machine, at its cheapest offer: a machine shows up under several offer ids
-        # (one per GPU slot; 182 ids for 135 machines), which would fill the top N with one host
+        # one entry per machine and size, at its cheapest offer: a machine shows up under several offer
+        # ids (one per GPU slot; 182 ids for 135 machines), which would fill the top N with one host
         best, failures, answered = {}, [], 0
         for rc, out, err in results:
             if rc != 0:
@@ -841,24 +860,61 @@ def vast_prices(venue, names, limit):
                 price = _float(o.get("min_bid") if tier == "interruptible" else o.get("dph_total"))
                 if price is None:
                     continue
-                key = o.get("machine_id") or ("offer", o.get("id"))
+                key = (_vast_machine(o), o.get(size))
                 if key not in best or price < best[key][0]:
                     best[key] = (price, o)
         if not answered:
             errors.append(f"{venue['name']} {tier}: {failures[0]}")
             continue
-        searches, machines = f"{answered} of {VAST_PASSES}", len(best)
-        priced = sorted(best.values(), key=lambda p: p[0])
-        basis = ("min_bid: the machine's floor; bid above it, an outbid instance is stopped"
-                 if tier == "interruptible" else "dph_total: GPU plus the offer's default disk")
-        for price, o in priced[:limit]:
-            rows.append({
-                "venue": venue["name"], "tier": tier, "usd_per_gpu_hour": price,
-                "gpu": o.get("gpu_name"), "where": o.get("geolocation") or "",
-                "offer": str(o.get("id")), "reliability": _float(o.get("reliability2") or o.get("reliability")),
-                "searches": answered, "searches_tried": VAST_PASSES, "machines_seen": machines,
-                "basis": f"{basis}; {searches} searches merged, {machines} machines seen",
+        tiers.append((tier, sorted(best.values(), key=lambda p: p[0]), answered))
+    return tiers, errors
+
+
+def _vast_offer_row(venue, tier, o, answered, machines):
+    basis = ("min_bid: the machine's floor; bid above it, an outbid instance is stopped"
+             if tier == "interruptible" else "dph_total: GPU plus the offer's default disk")
+    return {
+        "venue": venue["name"], "tier": tier, "where": o.get("geolocation") or "",
+        "offer": str(o.get("id")), "reliability": _float(o.get("reliability2") or o.get("reliability")),
+        "usd_per_gb_down": _float(o.get("inet_down_cost")),
+        "searches": answered, "searches_tried": VAST_PASSES, "machines_seen": machines,
+        "basis": f"{basis}; {answered} of {VAST_PASSES} searches merged, {machines} machines seen",
+    }
+
+
+def vast_prices(venue, names, limit):
+    query = f"gpu_name in [{','.join(names)}] num_gpus=1 verified=true rentable=true reliability>0.98"
+    tiers, errors = vast_search(venue, query)
+    return [{**_vast_offer_row(venue, tier, o, answered, len(priced)), "usd_per_gpu_hour": price, "gpu": o.get("gpu_name")}
+            for tier, priced, answered in tiers for price, o in priced[:limit]], errors
+
+
+def vast_cpu_prices(venue, cores, mem_gb, limit):
+    """Machines with at least this many threads, the GPU ignored: each at its cheapest size per
+    thread-hour, and the cheapest offer per hour when the first `limit` leave it out. A host rents
+    itself whole or in parts, and the whole is often cheaper per thread. Unverified hosts are marked."""
+    query = f"cpu_cores_effective>={cores} cpu_ram>={mem_gb:g} verified=any rentable=true reliability>0.95"
+    tiers, errors = vast_search(venue, query, size="cpu_cores_effective")
+    rows = []
+    for tier, priced, answered in tiers:
+        found, machines = [], len({_vast_machine(o) for _, o in priced})
+        for price, o in priced:
+            threads = _float(o.get("cpu_cores_effective"))
+            if not threads:
+                continue
+            found.append({
+                **_vast_offer_row(venue, tier, o, answered, machines), "usd_per_hour": price,
+                "machine": o.get("machine_id"),
+                "threads": int(threads), "usd_per_thread_hour": round(price / threads, 5),
+                "cpu": " ".join((o.get("cpu_name") or "CPU not named").split()), "ghz": _float(o.get("cpu_ghz")),
+                "ram_gb": round((_float(o.get("cpu_ram")) or 0) / 1024),
+                "verified": o.get("verification") == "verified",
             })
+        best = {}
+        for r in sorted(found, key=lambda r: r["usd_per_thread_hour"]):
+            best.setdefault(r["machine"] or r["offer"], r)
+        picked = list(best.values())[:limit]
+        rows += picked + [r for r in found[:1] if r not in picked]
     return rows, errors
 
 
@@ -1034,7 +1090,61 @@ PRICE_ADAPTERS = {
 }
 
 
+def cmd_cpu_prices(args):
+    _, venues = load_pool()
+    rows, errors, sub_opts = [], [], []
+    chosen = adapter_venues(venues, args.venue)
+    if args.venue and not any(v["adapter"] in ("vast", "colab") for v in chosen):
+        raise UsageError(f"no CPU prices for {args.venue}: --cores reads vast and colab")
+    for v in chosen:
+        if v["adapter"] == "vast":
+            r, e = vast_cpu_prices(v, args.cores, args.mem, args.limit)
+            rows += r
+            errors += e
+        elif v["adapter"] == "colab":
+            sub_opts += [{**o, "venue": v["name"]} for o in colab_runner.colab_shapes_with_cores(args.cores, args.mem)]
+    if args.json:
+        print(json.dumps({"cores": args.cores, "mem_gb": args.mem, "rows": rows,
+                          "subscription_options": sub_opts, "errors": errors}, indent=1))
+        return 1 if errors else 0
+    own = own_machines(f"--cores {args.cores}" + (f" --mem {args.mem:g}G" if args.mem else ""))
+    if own:
+        print(own)
+    for s in sub_opts[:2]:
+        print(f"Paid for already: {s['venue']}, {s['cores']} threads, {s['ram_gb']} GB, {s['cu_per_hour_ref']} CU/h: "
+              f"compute-pool run --venue {s['venue']} {s['run_flags']} ...")
+    print(f"Rentals with {args.cores} threads or more, cheapest per thread-hour first, read {iso(now())}:")
+    if not rows and not errors:
+        print("  no offers matched")
+    for r in sorted(rows, key=lambda r: r["usd_per_thread_hour"]):
+        rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
+        ghz = f" {r['ghz']:.1f} GHz" if r["ghz"] else ""
+        print(f"  ${r['usd_per_thread_hour']:.4f}/thread-h  ${r['usd_per_hour']:6.3f}/h  {r['threads']:>3} threads  "
+              f"{r['tier']:<13} {r['cpu']}{ghz}, {r['ram_gb']} GB  {r['where']}  offer {r['offer']}{rel}"
+              + _down_cost(r) + ("" if r["verified"] else "  UNVERIFIED host"))
+    if rows:
+        print("Threads differ by CPU: EPYC 9xxx and Xeon Scalable have AVX-512, EPYC 7xxx does not, and a Xeon Phi splits "
+              "each slow 1.5 GHz core in four. Time a short piece of the job on ours, then size the rental from that.")
+        print("Have a long run save each finished piece: one that saves nothing is lost whole at its time limit (8 h and "
+              "$15 on 2026-12-23) and needs on-demand; one that resumes can bid, and survives being outbid.")
+        print("Offer ids churn within minutes: search again right before `create instance`.")
+    for e in errors:
+        print(f"READ FAILED  {e}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+def _down_cost(row):
+    """Vast hosts bill downloads apart from the hourly price, $0 to $0.04 per GB: 58 GB of weights
+    cost $2.26 of a $4.91 rental (2026-12-15)."""
+    down = row.get("usd_per_gb_down")
+    return f"  download ${down:.3f}/GB" if down is not None and down >= 0.005 else ""
+
+
 def cmd_prices(args):
+    if args.cores:
+        return cmd_cpu_prices(args)
+    if args.mem:
+        raise UsageError("--mem goes with --cores; a GPU offer is picked by --gpu alone")
     _, venues = load_pool()
     key, names, token = gpu_family(args.gpu)
     rows, errors, sub_opts = [], [], []
@@ -1064,13 +1174,21 @@ def cmd_prices(args):
             payload["subscription_options"] = sub_opts
         print(json.dumps(payload, indent=1))
         return 1 if errors else 0
+    own = own_machines("--gpu cuda --gpu-mem SIZE")
+    if own:
+        print(own)
+    # 2026-12-15 and -16: this credit was printed under the prices, and two H200 jobs it covered went on the card
+    paid = [n for n in sorted(credit) if credit[n] and any(r["venue"] == n for r in rows)]
+    for name in paid:
+        print(f"Spend credit before cash: {name} holds " + "; ".join(credit[name]))
     print(f"{args.gpu}, one GPU, cheapest per venue and tier, read {iso(now())}:")
     if not rows and not sub_opts and not errors:
         print("  no offers matched")
     for r in sorted(rows, key=lambda r: r["usd_per_gpu_hour"]):
         rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
         offer = f"  offer {r['offer']}" if r["offer"] else ""
-        print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}")
+        print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}"
+              + _down_cost(r) + ("  CREDIT ON FILE" if r["venue"] in paid else ""))
     seen = set()
     for r in rows:
         if (r["venue"], r["tier"]) not in seen:
@@ -1083,7 +1201,7 @@ def cmd_prices(args):
             print(f"  ~{s['cu_per_hour_ref']:5.2f} CU/h  {s['venue']:<8} {s['shape']:<10} "
                   f"{s['vram_gb']}GB VRAM, {s['ram_gb']}GB RAM{cc}  (no Docker; no deepfake/proxy serving)")
     for name, entries in sorted(credit.items()):
-        if entries:
+        if entries and name not in paid:
             print(f"credit on file at {name}: " + "; ".join(entries))
     for i in idle:
         print(f"credit not spendable yet at {i['venue']} [{i['state']}]: " + "; ".join(i["credit"])
@@ -1099,6 +1217,19 @@ def cmd_prices(args):
         print(f"READ FAILED  {e}", file=sys.stderr)
     return 1 if errors else 0
 
+
+
+def _positive_int(text):
+    if not text.isdigit() or int(text) == 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number above 0")
+    return int(text)
+
+
+def _positive_float(text):
+    value = _float(text.lower().removesuffix("gb").removesuffix("g"))
+    if value is None or not 0 < value < math.inf:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a size in GB")
+    return value
 
 
 def _float(v):
@@ -1203,6 +1334,11 @@ def gather(venues, only=None):
 
 
 
+def own_machines(need):
+    """The line that comes before any price, on a host that has `fleet`; else nothing."""
+    return f"Our own machines cost nothing: `fleet {need}` says which can take the job now." if shutil.which("fleet") else ""
+
+
 def cmd_status(args):
     path, venues = load_pool()
     t = now()
@@ -1235,6 +1371,11 @@ def cmd_status(args):
     if not venues:
         print(f"No venues configured: {path} is missing or empty (shape: config/compute-pool.example.json).")
         return 0
+    # Here because this is the step sessions take: from 2026-12-08 to 12-23 they ran `status` 11 times
+    # and `prices` twice, and 7 of the 8 that searched vast saw only its on-demand price
+    print(" ".join(filter(None, [
+        "Before a rental:", own_machines("--cores N --mem SIZE"),
+        "`compute-pool prices --gpu H100` (or `--cores 64`) sets vast on-demand and bids beside Nebius, Azure and Colab."])))
     order = {s: i for i, s in enumerate(STATES)}
     for row in sorted(out, key=lambda r: (order.get(r["state"], 9), r["name"])):
         tool = row["tool"] or "-"
@@ -1276,6 +1417,7 @@ def cmd_ls(args):
         print("Nothing billable on " + ", ".join(v["name"] for v in adapter_venues(venues, args.venue)) + ".")
     burn = idle_burn = 0.0
     idle = 0
+    blind = []
     for r in sorted(rows, key=lambda r: (r["flag"] != "EXPIRED", r["flag"] != "UNLABELLED", r["venue"], r["id"])):
         if r["usd_per_hour"]:
             burn += r["usd_per_hour"]
@@ -1293,6 +1435,9 @@ def cmd_ls(args):
         session = f", session {r['session']}" if r["session"] else ""
         flag = f"{r['flag']}  " if r["flag"] else ""
         busy = {True: "  IDLE NOW", False: "  busy"}.get(r["idle_now"], "")
+        if r.get("load_unreported"):
+            busy = "  load not reported"
+            blind.append(r["id"])
         print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
               f"owner {owner}{session}, {when}")
     if burn:
@@ -1300,6 +1445,8 @@ def cmd_ls(args):
     if idle:
         print(f"Idle now: {idle} running vast rental(s) billing ${idle_burn:.2f}/h read GPU 0% and CPU under half "
               "of one core; vast's readings trail the machine by 20 to 150 s.")
+    for rid in blind:
+        print(f"vast sends no load readings for {rid}, so it may be busy or idle: vast-ssh {rid} -- uptime")
     for e in errors:
         print(f"READ FAILED  {e}", file=sys.stderr)
     return 1 if errors else 0
@@ -1318,6 +1465,10 @@ def cmd_stamp(args):
              # and Azure's group create is create-or-update; the tags, not the name, carry meaning
              "azure_group": f"pool-{owner}-{expires}-{secrets.token_hex(3)}",
              "azure_tags": "--tags " + " ".join(azure_tags(owner, expires, session))}
+    if args.venue:
+        # the label and nothing else, for --label "$(...)": pasting the whole report as a label cost a second rental
+        print(vast_label(owner, expires, session) if args.venue == "vast" else nebius_label_value(owner, expires, session))
+        return 0
     if args.json:
         print(json.dumps(lines, indent=1))
         return 0
@@ -1755,8 +1906,12 @@ def build_parser():
     s.add_argument("--venue")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_ls)
-    s = sub.add_parser("prices", help="cheapest live offers for one GPU on the wired venues, beside the credit held")
-    s.add_argument("--gpu", required=True, help="H100, H200, B200, A100, L40S, RTX4090, RTX5090, G4, L4, T4, or one vast gpu_name "
+    s = sub.add_parser("prices", help="cheapest live offers for one GPU, or for a number of CPU threads, beside the credit held")
+    what = s.add_mutually_exclusive_group(required=True)
+    what.add_argument("--cores", type=_positive_int, metavar="N",
+                      help="CPU work: machines with N threads or more, by price per thread-hour")
+    s.add_argument("--mem", type=_positive_float, default=0, metavar="GB", help="with --cores: at least this much memory")
+    what.add_argument("--gpu", help="H100, H200, B200, A100, L40S, RTX4090, RTX5090, G4, L4, T4, or one vast gpu_name "
                    "(Azure also reads T4, A10, V100, MI300X)")
     s.add_argument("--venue")
     s.add_argument("--limit", type=int, default=3, help="offers per venue and tier (default 3)")
@@ -1765,7 +1920,9 @@ def build_parser():
     s = sub.add_parser("stamp", help="the owner/expiry labels to pass when creating a machine")
     s.add_argument("--owner", required=True)
     s.add_argument("--ttl", required=True, help="45m, 3h, 1h30m, 2d")
-    s.add_argument("--json", action="store_true")
+    form = s.add_mutually_exclusive_group()
+    form.add_argument("--venue", choices=("vast", "nebius"), help="print only that venue's label, for --label \"$(...)\"")
+    form.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_stamp)
     s = sub.add_parser("label", help="write owner/expiry onto an existing machine")
     s.add_argument("venue")
