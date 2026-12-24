@@ -61,13 +61,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/wsl-cdp",
-        "sha": "4d5ce12635aadf39d83feae74ff7eeb2422d9f2f"
+        "sha": "414b7f083ff935726b34b7466a74d3104aa05a5d"
       },
       "description": "Drive your real, logged-in Windows browser (Chrome, Edge, or Brave) from Claude Code inside WSL2 over the Chrome DevTools Protocol. Read authenticated dashboards, take real screenshots, and run a guided one-time setup; sends native-Windows users to the official extension instead.",
       "metadata": {
-        "version": "0.11.0",
-        "releaseId": 495745676,
-        "releaseTag": "wsl-cdp--v0.11.0"
+        "version": "0.11.1",
+        "releaseId": 495889862,
+        "releaseTag": "wsl-cdp--v0.11.1"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 WSL2 only \u00b7 2-min setup \u00b7 auto-updates",
@@ -350,11 +350,11 @@
         "releaseTag": "hov-guard--v0.1.0"
       },
       "card": {
-        "tagline": "Claude Code plugin · Linux, macOS, WSL · nothing else to install",
+        "tagline": "Claude Code plugin \u00b7 Linux, macOS, WSL \u00b7 nothing else to install",
         "rows": [
-          "🛑 **It stops the commands you can't take back** · a `terraform destroy` is refused, and so is an `rm -rf` that would take your home folder, also when a script runs it",
-          "♻️ **A lost `.env` can come back** · small files git doesn't hold are copied as you work; if one is deleted or wiped, the agent is told how to restore it",
-          "🏃 **Clean-up goes straight through** · it stopped none of our 357 ordinary test cases, clearing build folders included"
+          "\ud83d\uded1 **It stops the commands you can't take back** \u00b7 a `terraform destroy` is refused, and so is an `rm -rf` that would take your home folder, also when a script runs it",
+          "\u267b\ufe0f **A lost `.env` can come back** \u00b7 small files git doesn't hold are copied as you work; if one is deleted or wiped, the agent is told how to restore it",
+          "\ud83c\udfc3 **Clean-up goes straight through** \u00b7 it stopped none of our 357 ordinary test cases, clearing build folders included"
         ],
         "run": "Then keep working. It speaks up when it refuses a command, or when a command lost a file"
       }
