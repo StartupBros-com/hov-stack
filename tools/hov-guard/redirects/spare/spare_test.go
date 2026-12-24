@@ -727,7 +727,7 @@ func TestScratch(t *testing.T) {
 		t.Skip("no home folder")
 	}
 	for path, want := range map[string][2]bool{
-		"/var/tmp/x": {true, true}, home + "/.cache/x/y": {true, true}, home + "/.cache": {true, true}, home + "/Library/Caches": {true, true}, home + "/jobs/1/tmp/clone": {true, false}, home + "/code/app": {false, false},
+		"/tmp": {true, true}, "/var/tmp/x": {true, true}, home + "/.cache/x/y": {true, true}, home + "/.cache": {true, true}, home + "/Library/Caches": {true, true}, home + "/jobs/1/tmp/clone": {true, false}, home + "/code/app": {false, false},
 	} {
 		if is, idle := scratch(path); [2]bool{is, idle} != want {
 			t.Errorf("%s: %v %v", path, is, idle)
