@@ -4,7 +4,7 @@
  * through python -m discord_cli, a wrapper, a shell, or eval of a held string)
  * with a write verb (send, edit, delete), an api call whose method is not a
  * literal GET, or a verb or method that cannot be read statically. It denies
- * only where ask() does (bypass mode, a command that also writes a file);
+ * only where askShell() does (bypass mode, a command that also writes a file);
  * every other command passes through, and so do a write verb's --help
  * and a send or edit in a channel the operator listed in the private overlay's
  * `discord-no-ask-channels` (one ID per line; delete and api still ask there).
@@ -38,7 +38,8 @@ const {
   segments, commandShape, shellPayload, lex, withoutSingleQuotedLiterals,
   DISCORD_WRITE_TAIL: WRITE_TAIL, DISCORD_WRITE_RE: WRITE_RE,
 } = require('./whatsapp-guard');
-const { ask, setDenyContext } = require('../lib/pretooluse-decision');
+const { setDenyContext } = require('../lib/pretooluse-decision');
+const { askShell } = require('../lib/bypass-ask');
 const { executedPieces, NestingTooDeep, hasTokenSpan } = require('../lib/heredoc-scan');
 const { writeHookOutput } = require('../lib/hook-output');
 
@@ -494,7 +495,7 @@ function evaluate(event, ctx) {
     writes = (err instanceof NestingTooDeep && /\bdiscord[-_]cli\b/.test(command)) || WRITE_RE.test(command);
   }
   if (!writes) return null;
-  return ask(
+  return askShell(
     'This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call), or its verb, method or channel cannot be read statically. ' +
     'Human approval is required for the exact Bash command even with --confirm-write and bypassPermissions.',
     event

@@ -3,7 +3,7 @@
  * WhatsApp guard. Asks only when a command executes resend-cli / resend_cli.py
  * (directly, through python -m resend_cli, a wrapper, a shell, or eval of a
  * held string) with a command path whose tier is send, write or destructive,
- * or a path that cannot be read statically. It denies only where ask() does
+ * or a path that cannot be read statically. It denies only where askShell() does
  * (bypass mode, a command that also writes a file); every other command
  * passes through. The decision is keyed on the command path (`emails send`,
  * `broadcasts delete`), never on the --confirm-* flag: the wrapper only checks
@@ -27,7 +27,8 @@ const path = require('node:path');
 const {
   segments, commandShape, shellPayload, lex, withoutSingleQuotedLiterals,
 } = require('./whatsapp-guard');
-const { ask, setDenyContext } = require('../lib/pretooluse-decision');
+const { setDenyContext } = require('../lib/pretooluse-decision');
+const { askShell } = require('../lib/bypass-ask');
 const { executedPieces, NestingTooDeep, hasTokenSpan } = require('../lib/heredoc-scan');
 const { writeHookOutput } = require('../lib/hook-output');
 
@@ -852,7 +853,7 @@ function evaluate(event, ctx) {
   const command = event.tool_input?.command;
   if (typeof command !== 'string') return null;
   if (!hasTokenSpan(command, 'resend')) return null;
-  if (command.length > MAX_READ && NAME_RE.test(command)) return ask(UNREAD, event);
+  if (command.length > MAX_READ && NAME_RE.test(command)) return askShell(UNREAD, event);
   let writes;
   try {
     // Heredoc bodies and comments out of the shell text, each runnable body
@@ -867,7 +868,7 @@ function evaluate(event, ctx) {
       || getWriteRe().test(command);
   }
   if (!writes) return null;
-  return ask(
+  return askShell(
     'This Resend CLI call sends email, writes or deletes Resend data (or its command path cannot be read statically). ' +
     'Human approval is required for the exact Bash command even with --confirm-send/--confirm-write/--confirm-destructive and bypassPermissions.',
     event

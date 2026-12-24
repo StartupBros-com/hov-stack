@@ -464,7 +464,8 @@ shell wrapper, `eval` of a held string, a method xargs supplies, an expansion
 among the options before it). `python -m discord_cli` and abbreviated options
 such as `--time 5` count the same. Two forms of a write verb do not prompt: its
 `--help`, and a `send` or `edit` whose channel id is written out and listed in
-the overlay's `discord-no-ask-channels`; a `delete` always prompts. It passes
+the overlay's `discord-no-ask-channels`; a `delete` is asked about (or refused,
+as above) in every channel. It passes
 reads, `api GET`, unknown verbs, file operations, searches,
 git and commit messages that only name the CLI. Renamed copies, `python -c`, a script read from stdin and raw
 authenticated API calls are outside that recognizable-command boundary.

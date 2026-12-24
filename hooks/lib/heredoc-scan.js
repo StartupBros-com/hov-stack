@@ -1158,7 +1158,7 @@ function describe(frame, seg) {
   const args = values.slice(w + 1);
   if (name === 'tee') for (const a of args) if (!a.startsWith('-') && !a.startsWith('>(')) writes.push(a);
   const data = isDataConsumer(name, args, assigns, optioned);
-  const d = { name, word, at, args, data, assigns, roles, writes, reads, procsubOut };
+  const d = { name, word, at, args, data, assigns, roles, writes, reads, procsubOut, optioned };
   frame.described.set(seg.start, d);
   return d;
 }
@@ -1635,6 +1635,71 @@ function executedPieces(command, { maxDepth = DEFAULT_MAX_DEPTH } = {}) {
   return pieces;
 }
 
+// What Claude Code counts as writing a file when it skips a hook's `ask`
+// (hooks/lib/bypass-ask.js): these commands, and any output redirect.
+const FILE_COMMANDS = new Set(['mkdir', 'touch', 'cp', 'mv', 'rm', 'rmdir', 'sed', 'tee']);
+const SED_IN_PLACE = /^(?:-[nErsuz]*i|--in)/;
+
+function fileCommand(d) {
+  const words = [d.name, ...d.args];
+  // Past a wrapper option describe() cannot place (`nice -n 5 touch`), the
+  // command may be any later word.
+  for (let k = 0; k < (d.optioned ? words.length : 1); k += 1) {
+    const name = basename(words[k]);
+    if (!FILE_COMMANDS.has(name)) continue;
+    if (name !== 'sed') return name;
+    if (words.slice(k + 1).some((a) => SED_IN_PLACE.test(a))) return 'sed -i';
+  }
+  return null;
+}
+
+// The redirect at tokens[k] when it can write a file: any target but /dev/null
+// and a descriptor copy (`2>&1`, `>&-`).
+function fileRedirect(tokens, k) {
+  const { type, value } = tokens[k];
+  if (type !== 'op' || !(OUTPUT_REDIRECTS.has(value) || value === '>&')) return null;
+  const target = tokens[k + 1];
+  if (target?.type !== 'word') return value;
+  if (target.value === '/dev/null' || (value === '>&' && /^(?:\d+-?|-)$/.test(target.value))) return null;
+  return `${value} ${target.raw.slice(0, 80)}`;
+}
+
+/**
+ * The first part of `command` that writes a file, as short text (`> out.json`,
+ * `rm`), or null. Reads the command and the substitutions in its words and
+ * heredoc bodies; quoted text and comments write nothing, and neither does a
+ * string or body handed to another shell. What cannot be read counts.
+ */
+function fileWrite(command, depth = 0) {
+  const unread = 'a part nested too deep or too odd to read';
+  if (depth > DEFAULT_MAX_DEPTH) return unread;
+  try {
+    const { cmdFrames, heredocs } = scanCore(command, false);
+    for (const frame of cmdFrames) {
+      const { tokens } = frame;
+      for (let k = 0; k < tokens.length; k += 1) {
+        const found = fileRedirect(tokens, k);
+        if (found) return found;
+      }
+      for (let k = 0; k < tokens.length; k += 1) {
+        const seg = segmentAt(frame, k);
+        const found = seg.end > seg.start && fileCommand(describe(frame, seg));
+        if (found) return found;
+        k = seg.end;
+      }
+    }
+    for (const h of heredocs) {
+      for (const inner of h.quoted ? [] : bodySubstitutions(joinContinuations(h.body))) {
+        const found = fileWrite(inner, depth + 1);
+        if (found) return found;
+      }
+    }
+    return null;
+  } catch {
+    return unread;
+  }
+}
+
 /**
  * True iff `needle` appears in `str` with only shell quote/escape glue
  * (`'`, `"`, `\`, `$`, `\n`) allowed between consecutive characters of `needle`.
@@ -1671,6 +1736,7 @@ function hasTokenSpan(str, needle) {
 module.exports = {
   executedPieces,
   scanHeredocs,
+  fileWrite,
   NestingTooDeep,
   MAX_NESTING,
   DATA_COMMANDS,
