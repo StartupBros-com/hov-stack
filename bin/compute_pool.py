@@ -1595,8 +1595,10 @@ def cmd_prices(args):
             and v.get("state", "wired") in ("granted", "wired")]
     credit = {v["name"]: credit_on_file(v) for v in venues if v["name"] in wired}
     for r in rows:
-        usd = sum(c["usd"] for v in venues if v["name"] == r["venue"] for c in live_credit(v) if c.get("gpu") is not False)
-        r["credit_hours"] = round(usd / r["usd_per_gpu_hour"], 1) if usd > 0 and r["usd_per_gpu_hour"] else None
+        held = [c for v in venues if v["name"] == r["venue"] for c in live_credit(v) if c.get("gpu") is not False and c["usd"] > 0]
+        # `run` keeps a share of an Azure credit back, so the hours are of what it will spend
+        usd = max(0.0, sum(c["usd"] - (c.get("whole") or 0) * AZURE_RESERVE for c in held))
+        r["credit_hours"] = round(usd / r["usd_per_gpu_hour"], 1) if held and r["usd_per_gpu_hour"] else None
     # Credit first: on 2026-12-24 a session read "spend credit before cash" above a list sorted by price,
     # then rented the cheapest line in it, an H100 for cash
     rows.sort(key=lambda r: (r["credit_hours"] is None or r["credit_hours"] < 1, r["usd_per_gpu_hour"]))
@@ -2164,18 +2166,21 @@ def _colab_venue(only=None):
     return venue
 
 
+LOOKUP = float(os.environ.get("COMPUTE_POOL_LOOKUP") or 60)  # seconds one venue gets to say whether it has a job, before the others answer without it
+
+
 def _job_home(args):
-    """(the venue this job is on, None), or (None, a document saying why none was picked). An agent that left out
-    --venue used to hear that its paid Azure job did not exist, because only Colab was asked."""
+    """(the venue this job is on, None), or (None, a document that answers or says why no venue was picked). An agent
+    that left out --venue used to hear that its paid Azure job did not exist, because only Colab was asked."""
     venues = _job_venues(args.venue)
     if len(venues) == 1:
         return venues[0], None
     here = next((v for v in venues if v["adapter"] == "colab" and colab_runner.has_job(args.key)), None)
-    found, unread = [], []
+    found, unread, read = [], [], {}
     for v in venues:
         if v["adapter"] == "azure":
             try:
-                doc = azure_jobs.status(tool_argv(v), args.key)
+                doc = read[v["name"]] = azure_jobs.status(tool_argv(v), args.key, LOOKUP)
                 found += [(v, doc["state"])] if doc["state"] != "unknown" else []
             except azure_jobs.JobRefused:  # no Azure job can have this name
                 pass
@@ -2188,10 +2193,18 @@ def _job_home(args):
     if len(found) > 1:
         raise UsageError(f"{len(found)} jobs are called {args.key}; say which:\n" + "\n".join(
             f"  compute-pool {args.verb} {args.key} --venue {v['name']}    ({state})" for v, state in found))
+    if found and unread and (args.verb in ("job-cancel", "job-result") or found[0][1] == "refused"):
+        # the unread venue may have a paid job of this name: a cancel that went to the one found would leave it running
+        v, state = found[0]
+        return None, {"id": args.key, "venue": "-", "state": "unknown", "next": f"compute-pool {args.verb} {args.key} --venue {v['name']}, if you mean that one",
+                      "reason": "; ".join([f"nothing done: {v['name']} has a job of this name ({state})", *unread])}
     if found:
         for e in unread:
             print(f"compute-pool: READ FAILED  {e}", file=sys.stderr)
-        return found[0][0], None
+        v = found[0][0]
+        if args.verb == "job-status" and v["name"] in read:
+            return None, {**read[v["name"]], "venue": v["name"]}
+        return v, None
     names = " or ".join(v["name"] for v in venues if not any(e.startswith(v["name"]) for e in unread))
     return None, {"id": args.key, "venue": "-", "state": "unknown",
                   "reason": "; ".join([f"no job called {args.key} on {names}", *unread])}
@@ -2227,7 +2240,7 @@ def _next_step(doc, verb):
         if state in ("succeeded", "failed", "timeout", "cancelled", "incomplete") and doc.get("group") and not doc.get("into"):
             return f"compute-pool job-result {at} --into {key}-out"
         return None
-    if state == "succeeded" and doc.get("outputs") and not doc.get("directory"):
+    if state == "succeeded" and doc.get("outputs") and not doc.get("directory") and not os.path.isdir(doc.get("collected_into") or ""):
         return f"compute-pool job-result {at} --into {key}-out"
     if state in ("failed", "timeout"):
         return f"compute-pool job-logs {at}"
@@ -2243,7 +2256,7 @@ def _next_step(doc, verb):
 
 
 def _emit_job(doc, as_json, verb="run"):
-    step = None if "jobs" in doc else _next_step(doc, verb)
+    step = None if "jobs" in doc else doc.get("next") or _next_step(doc, verb)
     if step:
         doc = {**doc, "next": step}
     if as_json:
@@ -2270,8 +2283,9 @@ def _emit_job(doc, as_json, verb="run"):
             elif doc.get("usd_at_most"):
                 print(f"  ${doc['usd_per_hour']:.2f} an hour, at most ${doc['usd_at_most']:,.2f}: its --timeout, plus up to "
                       f"{azure_jobs.START_GRACE // 60} minutes to start and to save")
-            if doc.get("into") or doc.get("directory"):
-                print(f"  outputs: {doc.get('into') or doc['directory']}")
+            home = doc.get("into") or doc.get("directory") or doc.get("collected_into")
+            if home:
+                print(f"  outputs: {home}")
             if doc.get("stdout"):
                 sys.stdout.write(doc["stdout"] if doc["stdout"].endswith("\n") else doc["stdout"] + "\n")
             if doc.get("stderr"):
@@ -2279,7 +2293,9 @@ def _emit_job(doc, as_json, verb="run"):
             if step:
                 print(f"  next: {step}")
     state = doc.get("state")
-    if verb in ("job-status", "job-logs", "job-cancel", "jobs") and state not in ("unknown", "refused"):
+    if verb == "jobs":
+        return 1 if state == "unknown" else 0
+    if verb in ("job-status", "job-logs", "job-cancel") and state not in ("unknown", "refused"):
         return 0
     if verb == "job-result" and state in colab_runner.ACTIVE_STATES:
         return 7
@@ -2354,9 +2370,6 @@ def azure_run(venue, args, cmd):
     return _azure_job(venue, start, args.key)
 
 
-RUN_ONLY_FLAGS = ("--venue", "--key", "--accelerator", "--detach", "--save-every", "--ttl", "--owner")
-
-
 def _read_gpu(args):
     """`--gpu A100`, as `prices` takes it, means `--accelerator A100` here; `--gpu cuda` says no more than a card does."""
     if not args.gpu:
@@ -2376,10 +2389,12 @@ def cmd_run(args):
         cmd = cmd[1:]
     if not cmd:
         raise UsageError(f"run needs the command to run, after --. For example:\n  {EXAMPLES['run'][0]}")
-    late = [w for w in cmd if w.split("=")[0] in RUN_ONLY_FLAGS] if (args.command or [])[:1] != ["--"] else []
-    if late:
+    late = [w for w in cmd if w.split("=")[0] in args.own_flags] if (args.command or [])[:1] != ["--"] else []
+    if late:  # `run ... train.py --timeout 2h --output r` once started a paid job with 10 minutes and nothing to save
+        typed = list(Parser.typed)
         raise UsageError(f"{', '.join(late)} came after the command, so it would go to {cmd[0]} and not to compute-pool. "
-                         f"Put compute-pool's flags first, then --, then the command:\n  {EXAMPLES['run'][0]}")
+                         f"Put compute-pool's flags first, then --, then the command:\n  {EXAMPLES['run'][0]}\n"
+                         f"or, if {cmd[0]} is meant to get it:\n  compute-pool {shlex.join([*typed[:len(typed) - len(cmd)], '--', *cmd])}")
     venue = _job_venues(args.venue)[0]
     _read_gpu(args)
     if venue["adapter"] == "azure":
@@ -2609,9 +2624,23 @@ class Parser(argparse.ArgumentParser):
     """argparse, with errors that end in the command to type. Its own print every flag and no example."""
 
     typed = ()
+    trying = False
+
+    @staticmethod
+    def works(words):
+        """Whether these words are a command this takes."""
+        Parser.trying = True
+        try:
+            return not build_parser().parse_known_args(words)[1]
+        except SystemExit:
+            return False
+        finally:
+            Parser.trying = False
 
     def error(self, message, meant=None):
-        """`meant` is what was typed with the slip corrected; without one, a whole example is shown."""
+        """`meant` is what was typed with the slip corrected; without one that works, a whole example is shown."""
+        if Parser.trying:
+            raise SystemExit(2)
         verb, typed = self.prog.split()[-1] if " " in self.prog else None, list(Parser.typed)
         says = f"{self.prog}: {message}"
         wrong = re.match(r"argument verb: invalid choice: '([^']*)'", message)
@@ -2619,8 +2648,14 @@ class Parser(argparse.ArgumentParser):
             verbs = list(self._subparsers._group_actions[0].choices)
             verb = MEANT.get(wrong[1]) or next(iter(difflib.get_close_matches(wrong[1], verbs, 1, 0.6)), None)
             says = f"compute-pool: there is no {wrong[1]!r}" + ("" if verb else f". It has: {', '.join(verbs)}")
-            if verb and typed.count(wrong[1]) == 1:
+            real = next((w for w in typed if w in verbs), None)
+            if typed[0].startswith("-") and real:  # `--venue azure jobs`: the flag's value was read as the verb
+                at, verb, says = typed.index(real), real, "compute-pool: flags go after the verb"
+                meant = [real, *typed[:at], *typed[at + 1:]]
+            elif verb and typed.count(wrong[1]) == 1:
                 meant = [verb if w == wrong[1] else w for w in typed]
+            if verb == "job-cancel":
+                says += "; a job ends with job-cancel and its name, a machine you rented with its venue's own tool"
         elif message.startswith("the following arguments are required: verb"):
             says = f"compute-pool needs one of: {', '.join(self._subparsers._group_actions[0].choices)}"
         elif message.startswith("the following arguments are required: key"):
@@ -2629,6 +2664,7 @@ class Parser(argparse.ArgumentParser):
             says = f"{self.prog} needs --gpu NAME, or --cores N for CPU work"
             if len(typed) == 2 and not typed[1].startswith("-"):
                 meant = ["prices", "--cores" if typed[1].isdigit() else "--gpu", typed[1]]
+        meant = meant if meant and meant != typed and Parser.works(meant) else None
         lines = [says] + ([f"  did you mean: compute-pool {shlex.join(meant)}"] if meant else [
             f"  for example: {e}" for e in EXAMPLES.get(verb, [])[:2 if verb == "prices" else 1]])
         lines.append(f"  every flag: compute-pool {verb + ' ' if verb else ''}--help")
@@ -2641,11 +2677,16 @@ class Parser(argparse.ArgumentParser):
         if extra:
             verb = self._subparsers._group_actions[0].choices[found.verb]
             flags = [f for f in verb._option_string_actions if f.startswith("--")]
-            near = {w: next(iter(difflib.get_close_matches(w.split("=")[0], flags, 1, 0.7)), None) for w in extra if w.startswith("-")}
+            # never the opposite of what was typed, and never the flag that destroys: that one is typed in full or not at all
+            near = {w: None if re.match("--(no|not|dont|without)-", w) else next((
+                f for f in difflib.get_close_matches(w.split("=")[0], flags, 1, 0.7) if f != "--apply"), None) for w in extra if w.startswith("-")}
             fixed = list(args)
             for w, flag in near.items():
                 fixed[fixed.index(w)] = (flag or "") + w[len(w.split("=")[0]):]  # the first one: a later one is the command's own
-            verb.error(f"does not take {' '.join(extra)}", fixed if near and all(near.values()) else None)
+            at = args.index(found.verb)
+            fixed = [found.verb, *fixed[:at], *fixed[at + 1:]]  # flags go after the verb
+            verb.error(f"does not take {' '.join(extra)}" + (" before the verb" if set(extra) <= set(args[:at]) else ""),
+                       fixed if near and all(near.values()) else None)
         return found
 
 
@@ -2765,7 +2806,7 @@ guide: harness/data-source-clis.md, section compute-pool""")
                    help="pin a specific prior generation to restore (requires --checkpoint-id)")
     g.add_argument("--transfer", metavar="SIZE", help="refuse more --input than this (default and most: 64M)")
     s.add_argument("command", nargs=argparse.REMAINDER, help="after --: the command and its arguments")
-    s.set_defaults(fn=cmd_run)
+    s.set_defaults(fn=cmd_run, own_flags=tuple(f for f in s._option_string_actions if f.startswith("--") and f != "--help"))
     s = sub.add_parser("jobs", help="every job of `run`, on every venue, newest first")
     s.add_argument("--venue", help="colab or azure; without it, both")
     s.add_argument("--json", action="store_true")

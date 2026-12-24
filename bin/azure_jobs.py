@@ -286,7 +286,7 @@ def _inner(tool, op, payload, timeout=600):
         except FileNotFoundError:
             raise JobError(f"{tool[0]}: not found")
         except subprocess.TimeoutExpired:
-            raise JobError(f"no answer after {timeout} s; ask again with `compute-pool job-status`")
+            raise JobError(f"no answer after {timeout:g} s; ask again with `compute-pool job-status`")
     try:
         doc = json.loads((p.stdout or "").strip().splitlines()[-1])
     except (IndexError, ValueError):
@@ -372,8 +372,8 @@ def submit(tool, spec, wait=True):
                   timeout=spec["timeout"] + START_GRACE + 300)
 
 
-def status(tool, key):
-    return _inner(tool, "status", {"key": check_key(key)})
+def status(tool, key, timeout=600):
+    return _inner(tool, "status", {"key": check_key(key)}, timeout)
 
 
 def logs(tool, key):
@@ -846,8 +846,8 @@ def do_jobs(_):
     def row(g):
         try:
             doc = describe(g)
-        except (JobError, subprocess.TimeoutExpired) as exc:
-            doc = {"state": "unknown", "reason": f"could not be read: {str(exc)[:200]}"}
+        except (JobError, OSError, LookupError, ValueError, TypeError, AttributeError, subprocess.SubprocessError) as exc:  # one job with a damaged file must not hide the others, which may be billing
+            doc = {"state": "unknown", "reason": f"could not be read: {str(exc)[:200] or type(exc).__name__}"}
         return {"id": _tag(g, TAG_JOB), "venue": "azure", "attempt": g["name"], "accelerator": _tag(g, TAG_GPU),
                 "usd_at_most": float(_tag(g, TAG_USD) or 0), "created": int(_tag(g, TAG_MADE) or 0),
                 "expires": int(_tag(g, "pool-expires") or 0), "state": doc["state"], "reason": doc.get("reason")}

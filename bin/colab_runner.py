@@ -1549,6 +1549,9 @@ def job_result(venue: dict[str, Any], key: str, into: str | None = None) -> dict
             os.link(src, dest / name)
         except OSError:
             shutil.copy2(src, dest / name)
+    kept = _read_receipt(attempt)
+    if kept and not _worker_alive(kept):  # so that job-status stops saying to collect it
+        _write_receipt(attempt, {**kept, "collected_into": str(dest.resolve())})
     res = dict(doc)
     res["directory"] = str(dest)
     return res

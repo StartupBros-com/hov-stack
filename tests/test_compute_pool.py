@@ -566,10 +566,15 @@ class ComputePoolCLI(unittest.TestCase):
         for typed, meant in ((["logs", "fit-1", "--json"], "job-logs fit-1 --json"), (["prcies", "--gpu", "H100"], "prices --gpu H100"),
                              (["prices", "H100"], "prices --gpu H100"), (["prices", "64"], "prices --cores 64"),
                              (["prices", "--gpu", "H100", "--jsno"], "prices --gpu H100 --json"),
+                             (["--json", "prices", "--gpu", "H100"], "prices --json --gpu H100"), (["--venue", "azure", "jobs"], "jobs --venue azure"),
                              (["run", "--venue", "azure", "--gpus", "A100", "--", "x", "--gpus", "3"], "run --venue azure --gpu A100 -- x --gpus 3")):
             p = self.run_cli(*typed)
             self.assertEqual((p.returncode, p.stdout), (2, ""), typed)
             self.assertIn(f"did you mean: compute-pool {meant}\n", p.stderr)
+        for typed in (["sweep", "--no-apply"], ["sweep", "--aply"], ["run", "--key", "k", "--no-detach", "--", "x"], ["stop", "vast", "123"]):
+            p = self.run_cli(*typed)
+            self.assertEqual((p.returncode, "did you mean" in p.stderr), (2, False), (typed, p.stderr))
+        self.assertIn("a machine you rented with its venue's own tool", p.stderr)
         for typed, says in ((["frob"], "It has: status, ls, prices"), ([], "needs one of: status, ls, prices"),
                             (["job-status"], "needs the job's name (its --key); `compute-pool jobs` lists them\n  for example: compute-pool job-status train-1"),
                             (["run", "--zebra", "--", "x"], "does not take --zebra\n  for example: compute-pool run --venue azure --key"),
@@ -1729,6 +1734,11 @@ class ComputePoolColab(unittest.TestCase):
         p_res = self.run_cli("job-result", "hopper-1", "--into", str(out_dest), "--json")
         self.assertEqual(p_res.returncode, 0, p_res.stderr)
         self.assertEqual((out_dest / "report.txt").read_text(encoding="utf-8"), "result for report.txt\n")
+        p = self.run_cli("job-status", "hopper-1", "--venue", "colab")
+        self.assertIn(f"outputs: {out_dest}", p.stdout)
+        self.assertNotIn("next:", p.stdout, "it is home already")
+        shutil.rmtree(out_dest)
+        self.assertIn("next: compute-pool job-result hopper-1", self.run_cli("job-status", "hopper-1", "--venue", "colab").stdout)
 
     def test_run_hardware_mismatch_refuses_and_releases(self):
         p = self.run_cli(
@@ -2719,8 +2729,39 @@ class AzureJobs(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout.split()[:3]), (0, ["old-1", "colab", "succeeded"]))
         self.assertIn("READ FAILED  azure could not be read", p.stderr)
         p = self.run_cli("jobs")
-        self.assertEqual((p.returncode, p.stdout.split()[:3]), (7, ["old-1", "colab", "succeeded"]))
+        self.assertEqual((p.returncode, p.stdout.split()[:3]), (1, ["old-1", "colab", "succeeded"]))
         self.assertIn("READ FAILED  could not read azure", p.stderr)
+
+    def test_nothing_is_cancelled_or_collected_while_a_venue_cannot_be_read(self):
+        self.with_colab(gone={"state": "refused", "reason": "Colab gave no machine"}, live={"state": "running", "supervisor_pid": os.getpid()},
+                        done={"state": "succeeded", "outputs": {"m.pt": "x"}})
+        (self.d / "azure-helper").write_text("#!/bin/sh\necho 'azure-agent: could not sign in' >&2; exit 4\n")
+        for ask in (("job-cancel", "live"), ("job-cancel", "gone"), ("job-result", "done", "--into", str(self.d / "x")), ("job-status", "gone")):
+            p = self.run_cli(*ask)
+            self.assertEqual(p.returncode, 7, ask)
+            self.assertIn("nothing done: colab has a job of this name", p.stdout)
+            self.assertIn(f"azure could not be read (azure-agent: could not sign in), so the job may be there\n"
+                          f"  next: compute-pool {ask[0]} {ask[1]} --venue colab, if you mean that one", p.stdout)
+        self.assertEqual((list(self.d.rglob("cancel.flag")), (self.d / "x").exists()), ([], False))
+
+    def test_a_venue_that_hangs_is_given_up_on(self):
+        self.with_colab(old_1={"state": "succeeded"})
+        (self.d / "azure-helper").write_text("#!/bin/sh\nexec sleep 30\n")
+        began = time.monotonic()
+        p = self.run_cli("job-status", "old-1", env={"COMPUTE_POOL_LOOKUP": "1"})
+        self.assertLess(time.monotonic() - began, 20)
+        self.assertEqual((p.returncode, p.stdout.split()[:3]), (0, ["old-1", "colab", "succeeded"]), p.stderr)
+        self.assertIn("azure could not be read (no answer after 1 s", p.stderr)
+
+    def test_one_damaged_job_does_not_hide_the_others(self):
+        self.start()
+        self.run_state("Running")
+        for bad in ("not json{", "[1]"):
+            (self.d / "blobs").mkdir(exist_ok=True)
+            (self.d / "blobs/started.json").write_text(bad)
+            p = self.run_cli("jobs", "--venue", "azure")
+            self.assertEqual((p.returncode, p.stdout.split()[:3]), (0, ["fit-1", "azure", "unknown"]), p.stdout + p.stderr)
+            self.assertIn("could not be read", p.stdout)
 
     def test_a_first_guess_at_run_works_or_is_told_what_to_type(self):
         self.with_colab()
@@ -2744,6 +2785,12 @@ class AzureJobs(unittest.TestCase):
         p = self.run_cli("run", "python3", "fit.py", "--venue", "azure", "--key", "k")
         self.assertEqual(p.returncode, 2)
         self.assertIn("--venue, --key came after the command, so it would go to python3", p.stderr)
+        # each of these started a paid job with 10 minutes and nothing to save
+        before = self.azure()["groups"]
+        p = run("--key", "k", "--accelerator", "A100", "python3", "fit.py", "--timeout", "2h", "--output=r")
+        self.assertEqual((p.returncode, self.azure()["groups"]), (2, before))
+        self.assertIn("--timeout, --output=r came after the command", p.stderr)
+        self.assertIn("  compute-pool run --venue azure --key k --accelerator A100 -- python3 fit.py --timeout 2h --output=r\n", p.stderr)
         self.assertEqual(self.run_cli("run", "--venue", "azure", "--key", "k", "--accelerator", "A100").returncode, 2)
         for venue, says in (("vast", "vast has its own tool, vastai"), ("nowhere", "runs no jobs (azure or colab can)")):
             doc = json.loads((self.d / "pool.json").read_text())
@@ -2901,6 +2948,7 @@ class AzureJobs(unittest.TestCase):
         doc = json.loads(p.stdout)
         self.assertEqual([(r["tier"], r["usd_per_gpu_hour"], r["gpu"], r["where"]) for r in doc["rows"]],
                          [("job", 2.596, "A100 80GB", "eastus")])
+        self.assertEqual(doc["rows"][0]["credit_hours"], 65.3)  # of $179.50 less the $10 that `run` keeps back
         self.assertIn("$179.50 sponsorship: $200.00 less $20.50 used since 2027-01-02", doc["credit_on_file"]["azure"][0])
         self.assertEqual(json.loads((self.d / "cost_query.json").read_text())["timePeriod"],
                          {"from": "2027-01-02T00:00:00Z", "to": "2027-01-15T23:59:59Z"})
