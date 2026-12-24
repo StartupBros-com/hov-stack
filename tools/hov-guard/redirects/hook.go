@@ -12,7 +12,6 @@ import (
 	"maps"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -316,89 +315,135 @@ func tidy(sessions, self string) {
 	}
 }
 
-// Ways a text that cannot be read as a script can stop finding the stand-in under the name
-// rm: changing PATH, or giving the name another meaning.
+// Ways a command can stop finding the stand-in under the name rm: changing PATH, or giving
+// the name another meaning.
 var mayMoveRm = regexp.MustCompile(`\b(PATH|BASH_CMDS|BASH_ALIASES|hash|alias|enable)\b|\brm\s*\(|\bfunction\s+rm\b`)
 
-var namesRm = regexp.MustCompile(`\brm\b`)
+var (
+	namesRm = regexp.MustCompile(`\brm\b`)
+	rmFile  = regexp.MustCompile(`/rm\b`)
+	// Commands of the shell itself that can do so with what they are given.
+	ownCommands = set("hash alias enable command builtin exec eval . source trap export declare typeset local readonly read printf mapfile readarray unset getopts set shopt")
+	setsNamed   = set("read mapfile readarray unset getopts")
+)
 
-// movesRm reports a command that does so in its own shell. A PATH handed to another program
-// (env PATH=/x make) is that program's, and decide reads the rm that env or bash -c runs.
+// movesRm reports a command that may do so. Any mention counts, except where the parsed
+// command shows that it stays a word: in a comment, a file name, the name of a variable,
+// or what another program is given.
 func movesRm(command string) bool {
-	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	if !mayMoveRm.MatchString(joinParts.Replace(command)) {
+		return false
+	}
+	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.KeepComments(true)).Parse(strings.NewReader(command), "")
 	if err != nil {
-		return mayMoveRm.MatchString(joinParts.Replace(command))
+		return true
 	}
 	bare := func(node syntax.Node) string {
 		return joinParts.Replace(command[node.Pos().Offset():node.End().Offset()])
 	}
-	// script reads a word that a shell is given to run.
-	script := func(word *syntax.Word) bool {
-		if len(word.Parts) == 1 {
-			if text, ok := word.Parts[0].(*syntax.SglQuoted); ok && !text.Dollar {
-				return movesRm(text.Value)
+	// fixed reports a word that is what it says, with nothing in it to run or fill in.
+	fixed := func(word *syntax.Word) bool {
+		plain := true
+		syntax.Walk(word, func(node syntax.Node) bool {
+			switch node.(type) {
+			case *syntax.ParamExp, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.ArithmExp, *syntax.ExtGlob, *syntax.BraceExp:
+				plain = false
 			}
-		}
-		return mayMoveRm.MatchString(bare(word))
+			return plain
+		})
+		text := bare(word)
+		return plain && (text == "[" || !strings.ContainsAny(text, "{*?[~"))
 	}
-	moves := false
+	functions := map[string]bool{}
+	hidden := false // the shell reads a text as commands, or sets a variable, that this does not see
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch x := node.(type) {
-		case *syntax.Assign:
-			switch {
-			case x.Name == nil: // export "PATH=/x"
-				moves = moves || x.Value != nil && mayMoveRm.MatchString(bare(x.Value))
-			case x.Name.Value == "PATH":
-				moves = moves || !x.Append && !x.Naked && !keepsPath(x.Value)
-			case x.Name.Value == "BASH_CMDS" || x.Name.Value == "BASH_ALIASES":
-				moves = true
-			case x.Value != nil: // declare -n p=PATH
-				word := bare(x.Value)
-				moves = moves || word == "PATH" || word == "BASH_CMDS" || word == "BASH_ALIASES"
-			}
 		case *syntax.FuncDecl:
-			moves = moves || x.Name != nil && x.Name.Value == "rm"
-		case *syntax.WordIter:
-			moves = moves || x.Name.Value == "PATH"
-		case *syntax.Stmt:
-			call, ok := x.Cmd.(*syntax.CallExpr)
-			if !ok {
+			functions[x.Name.Value] = true
+		case *syntax.Assign:
+			hidden = hidden || x.Name == nil && x.Value != nil && !fixed(x.Value) // export "$x"
+		case *syntax.CallExpr:
+			args := x.Args
+			for len(args) > 1 && (bare(args[0]) == "command" || bare(args[0]) == "builtin" || strings.HasPrefix(bare(args[0]), "-")) {
+				args = args[1:]
+			}
+			if len(args) == 0 {
 				break
 			}
-			name, args := "", call.Args
-			for len(args) > 0 && (name == "" || name == "command" || name == "builtin") {
-				name, args = path.Base(bare(args[0])), args[1:]
+			name, rest := bare(args[0]), args[1:]
+			filled := slices.ContainsFunc(rest, func(word *syntax.Word) bool { return !fixed(word) })
+			hidden = hidden || name == "eval" || name == "source" || name == "." || setsNamed[name] && filled ||
+				name == "printf" && filled && len(rest) > 1 && (bare(rest[0]) == "-v" || !fixed(rest[0])) && !fixed(rest[1]) ||
+				!fixed(args[0]) && slices.ContainsFunc(rest, func(word *syntax.Word) bool { return namesRm.MatchString(bare(word)) })
+		}
+		return !hidden
+	})
+	if hidden {
+		return true
+	}
+	left := []byte(command)
+	drop := func(node syntax.Node) {
+		for i := node.Pos().Offset(); i < node.End().Offset(); i++ {
+			left[i] = ' '
+		}
+	}
+	runs := func(word *syntax.Word) (inner bool) {
+		syntax.Walk(word, func(node syntax.Node) bool {
+			switch node.(type) {
+			case *syntax.CmdSubst, *syntax.ProcSubst:
+				inner = true
 			}
-			child := shells[name]
-			runs := child || name == "source" || name == "."
-			script := func(word *syntax.Word) bool {
-				return (!child || namesRm.MatchString(bare(word))) && script(word)
+			return !inner
+		})
+		return inner
+	}
+	syntax.Walk(file, func(node syntax.Node) bool {
+		switch x := node.(type) {
+		case *syntax.Comment:
+			drop(x)
+		case *syntax.ParamExp: // $hash
+			if x.Param != nil && x.Param.Value != "PATH" && !strings.HasPrefix(x.Param.Value, "BASH_") {
+				drop(x.Param)
 			}
-			if runs {
-				for _, r := range x.Redirs {
-					moves = moves || r.Hdoc != nil && script(r.Hdoc) || r.Op == syntax.WordHdoc && script(r.Word)
+		case *syntax.Assign:
+			switch {
+			case x.Name == nil:
+			case x.Name.Value != "PATH" && !strings.HasPrefix(x.Name.Value, "BASH_"): // hash=1
+				drop(x.Name)
+			case x.Name.Value == "PATH" && (x.Append || x.Naked || keepsPath(x.Value) && !rmFile.MatchString(command)):
+				drop(x)
+			}
+		case *syntax.Stmt:
+			var given []*syntax.Word // what the program this starts is handed
+			call, ok := x.Cmd.(*syntax.CallExpr)
+			started := ok && len(call.Args) > 0 && fixed(call.Args[0]) && !functions[bare(call.Args[0])]
+			if started {
+				name := bare(call.Args[0])
+				given = call.Args[1:]
+				started = !ownCommands[name] || name == "printf" && len(given) > 0 && !strings.HasPrefix(bare(given[0]), "-") && !strings.HasPrefix(bare(given[0]), "$")
+			}
+			for _, r := range x.Redirs {
+				switch {
+				case r.Hdoc != nil:
+					given = append(slices.Clip(given), r.Hdoc)
+				case r.Op == syntax.WordHdoc:
+					given = append(slices.Clip(given), r.Word)
+				case r.Word != nil && !runs(r.Word):
+					drop(r.Word)
 				}
 			}
-			switch name {
-			case "hash", "alias", "enable":
-				moves = true
-			case "eval", "trap":
-				runs = true
-			}
-			for _, arg := range args {
-				word := bare(arg)
-				switch name {
-				case "read", "printf", "unset", "mapfile", "readarray", "getopts":
-					word, _, _ = strings.Cut(word, "[")
-					moves = moves || word == "PATH" || word == "BASH_CMDS" || word == "BASH_ALIASES"
-				default:
-					moves = moves || runs && script(arg) || name != "env" && !child && strings.HasPrefix(word, "PATH=") // command export PATH=/x
+			// With an rm in it, it may be a script that moves the name and then uses it.
+			if started && !slices.ContainsFunc(given, func(word *syntax.Word) bool { return namesRm.MatchString(bare(word)) }) {
+				for _, word := range given {
+					if !runs(word) {
+						drop(word)
+					}
 				}
 			}
 		}
-		return !moves
+		return true
 	})
-	return moves
+	return mayMoveRm.MatchString(joinParts.Replace(string(left)))
 }
 
 // keepsPath reports a new PATH that has the old one, with no folder ahead of it that holds
