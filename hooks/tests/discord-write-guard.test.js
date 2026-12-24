@@ -518,6 +518,38 @@ test('a comment or heredoc body holding an apostrophe does not hide the Discord 
   ]) assert.strictEqual(evaluate(bash(command)), null, command);
 });
 
+// The pieces executedPieces returns keep each heredoc's opening line but not
+// its body or terminator, so reading a piece as if the body were still there
+// dropped every command after the opener.
+test('a Discord write after a data heredoc asks', async () => {
+  const send = 'discord-cli send 123 --content-file /tmp/m --confirm-write';
+  const commands = [
+    `cat <<'EOF'\nhello\nEOF\n${send}`,
+    `cat <<'EOF'\nhello\nEOF\nls; ${send}`,
+    `cat > /tmp/x/a <<'EOF'\nx\nEOF\ncat > /tmp/x/b <<'EOF'\ny\nEOF\n${send}`,
+    `cat > /tmp/x/a <<-'EOF'\n\thello\n\tEOF\n${send}`,
+    `cat > /tmp/x/a <<'EOF'\nit's here\nEOF\n${send}`,
+    // A later quoted heredoc with the same delimiter must not end the first one.
+    `cat <<'EOF'\nx\nEOF\n${send}\nssh host 'cat <<EOF\ny\nEOF\n'`,
+    // Strings the classifier reads inside a command: cut from a piece they have
+    // no terminator, written out in a shell payload they do.
+    `echo "$(cat <<'EOF'\nx\nEOF\n${send})"`,
+    `echo "$(cat <<'EOF'\nx\nEOF\n${send}\nssh h 'cat <<EOF\ny\nEOF\n')"`,
+    `bash -c "cat <<'EOF'\nit's here\nEOF\n${send}"`,
+    `bash -c "cat <<-'EOF'\n\tx\n\tEOF\n${send}"`,
+    `bash -c "cat <<'EOF'\nit's here\nEOF\nD=discord-cli; \\$D send 1 2"`,
+  ];
+  for (const command of commands) assert.notStrictEqual(evaluate(bash(command)), null, command);
+  await ask(commands[0]);
+  await ask(commands[0], INTEGRATED);
+  for (const command of [
+    "cat > /tmp/x/n.md <<'EOF'\ndiscord-cli send 1 --content-file f\nEOF\nls /tmp/x",
+    "cat <<'EOF'\ndiscord-cli send 1 --content-file f\nEOF\ndiscord-cli channels",
+    // A script heredoc makes the guard read the whole command too; the note is still a note.
+    "python3 - <<'PY'\nprint(1)\nPY\nbash <<'SH'\nls\nSH\ngh issue comment 1 --body \"$(cat <<'EOF'\nD=discord-cli; $D send 1 hi\nEOF\n)\"",
+  ]) assert.strictEqual(evaluate(bash(command)), null, command);
+});
+
 test('a command nested past the heredoc scanner limit that names the Discord CLI asks', () => {
   const nested = `# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}; discord-cli channels`;
   assert.strictEqual(JSON.parse(evaluate(bash(nested))).hookSpecificOutput.permissionDecision, 'ask');
