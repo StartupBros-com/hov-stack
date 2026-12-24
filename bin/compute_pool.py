@@ -1278,8 +1278,8 @@ def azure_job_prices(venue, key, token):
     return [{
         "venue": venue["name"], "tier": "job", "usd_per_gpu_hour": price, "gpu": f"{gpu} {azure_jobs.GPU_GB[gpu]}GB",
         "where": venue["gpu_jobs"]["region"], "offer": None, "reliability": None,
-        "basis": f"with {cores} threads and {mem} GB, by the second; more of either costs more. Start it with "
-                 f"compute-pool run --venue {venue['name']} --accelerator {gpu} --key NAME --timeout 2h --output PATH -- COMMAND",
+        "basis": f"with {cores} threads and {mem} GB, by the second; more of either costs more",
+        "start": f"compute-pool run --venue {venue['name']} --accelerator {gpu} --key NAME --timeout 2h --output PATH -- COMMAND",
     }], errors
 
 
@@ -1635,8 +1635,8 @@ def cmd_prices(args):
         for r in [r for r in paid if r["venue"] == name]:
             show(r, "  CREDIT ON FILE" + (f", {r['credit_hours']:,.0f} h of it" if (r["credit_hours"] or 0) >= 1 else
                                           ", under an hour of it" if r["credit_hours"] is not None else ""))
-        if not any(r["tier"] == "job" for r in paid if r["venue"] == name):  # a job's own line gives its command
-            print(f"  start it with {tools[name]} (skill data-source-clis)")
+        start = next((r["start"] for r in paid if r["venue"] == name and r.get("start")), None)
+        print(f"  start it with {start or tools[name] + ' (skill data-source-clis)'}")
     for i in [i for i in idle if i["gpu_jobs"]]:
         cards = " or ".join(f"{g} ({azure_jobs.GPU_GB[g]} GB)" for g in i["gpu_jobs"])
         print(f"No {args.gpu} at {i['venue']}, but if an {cards} would do" + (f", its credit pays: {'; '.join(i['credit'])}" if i["credit"] else "")
@@ -1655,6 +1655,8 @@ def cmd_prices(args):
         print("  no offers matched")
     for r in cash:
         show(r)
+        if r.get("start"):
+            print(f"  start it with {r['start']}")
     for name, near in like.items():
         print(f"  {name} has no {args.gpu} to rent now"
               + (f". Cards it lists with a name like that: {', '.join(near)} (put one in --gpu)" if near else ""))
@@ -1905,6 +1907,8 @@ def cmd_ls(args):
         session = f", session {r['session']}" if r["session"] else ""
         flag = f"{r['flag']}  " if r["flag"] else ""
         busy = {True: "  IDLE NOW", False: "  busy"}.get(r["idle_now"], "")
+        if r["venue"] == "azure" and r["state"] == "Deleting":
+            busy = " already, nothing to do"
         if r.get("load_unreported"):
             busy = "  load not reported"
             blind.append(r["id"])
@@ -2218,6 +2222,8 @@ def _next_step(doc, verb):
     if verb == "job-logs":  # its output is the log
         return None
     if venue == "azure":
+        if state == "busy":
+            return f"the same command again when one of them ends, or compute-pool prices --gpu {doc.get('accelerator')} for another venue"
         if state in ("succeeded", "failed", "timeout", "cancelled", "incomplete") and doc.get("group") and not doc.get("into"):
             return f"compute-pool job-result {at} --into {key}-out"
         return None
@@ -2257,7 +2263,11 @@ def _emit_job(doc, as_json, verb="run"):
         else:
             print("  ".join(filter(None, [doc.get("id"), doc.get("venue", "colab"), doc.get("state"),
                                           f"cleanup={doc['cleanup_status']}" if doc.get("cleanup_status") else None, doc.get("reason")])))
-            if doc.get("usd_at_most"):
+            used = doc.get("usd_used")
+            if used:
+                print(f"  cost ${used['least']:.2f} to ${used['most']:.2f}: the command ran {used['command_seconds']} s, the whole job "
+                      f"{used['whole_seconds']} s with its start; Azure's own figure comes a day later")
+            elif doc.get("usd_at_most"):
                 print(f"  ${doc['usd_per_hour']:.2f} an hour, at most ${doc['usd_at_most']:,.2f}: its --timeout, plus up to "
                       f"{azure_jobs.START_GRACE // 60} minutes to start and to save")
             if doc.get("into") or doc.get("directory"):
@@ -2335,7 +2345,7 @@ def azure_run(venue, args, cmd):
         doc = azure_jobs.submit(tool_argv(venue), {
             "key": key, "argv": cmd, "accelerator": accelerator, "cores": cores, "mem_gb": mem, "image": args.image,
             "inputs": list(args.input or []), "outputs": list(args.output or []), "timeout": args.timeout,
-            "save_every": args.save_every, "usd_at_most": most, "credit_left": read["usd"],
+            "save_every": args.save_every, "usd_at_most": most, "usd_per_hour": price, "credit_left": read["usd"],
             "credit_reserve": round(read["whole"] * AZURE_RESERVE, 2), "lock": f"{lock_path()}.azure-start",
             "region": venue["gpu_jobs"]["region"], "env_group": venue["gpu_jobs"]["group"],
             "group": f"pool-{owner}-{expires}-{secrets.token_hex(3)}",

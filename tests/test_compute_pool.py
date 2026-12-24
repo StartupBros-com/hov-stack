@@ -2638,9 +2638,17 @@ class AzureJobs(unittest.TestCase):
         rc, doc = self.start(key="fit-2")
         self.assertEqual((rc, doc["state"], len(self.azure()["groups"])), (5, "busy", 1))
         self.assertIn("2 of 2 A100 in use, so nothing was started; held by fit-1", doc["reason"])
+        self.assertIn("compute-pool prices --gpu A100", doc["next"])
         self.run_state("Succeeded")  # ended and not yet collected: it holds no GPU
         self.receipt()
         self.assertNotIn("held by", self.start(key="fit-2")[1]["reason"])
+
+    def test_a_job_azure_holds_back_says_so(self):
+        self.start()
+        for minutes, said in ((1, "fetching the image"), (6, "not started after 6 minutes. Azure holds a job back"), (20, "is the image public")):
+            began = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 60 * minutes))
+            self.write("run.json", {"status": "Running", "startTime": began})
+            self.assertIn(said, self.verb("job-status")[1]["reason"])
 
     def test_a_start_that_fails_leaves_no_group_and_a_cut_off_one_is_replaced(self):
         rc, doc = self.start(env={"FAKE_AZ_FAIL_AT": "/start"})
@@ -2790,6 +2798,22 @@ class AzureJobs(unittest.TestCase):
             self.assertIn(why or "", doc.get("reason") or "")
         self.assertEqual(self.verb("job-logs")[1]["stdout"], "the log\n")
 
+    def test_a_finished_job_says_what_it_cost(self):
+        self.start()
+        self.write("run.json", {"status": "Succeeded", "startTime": "2027-01-15T08:00:00+00:00", "endTime": "2027-01-15T08:10:00+00:00"})
+        self.receipt(ran_seconds=360)
+        self.assertEqual(self.verb("job-status")[1]["usd_used"],
+                         {"least": 0.26, "most": 0.43, "command_seconds": 360, "whole_seconds": 600})  # at $2.596 an hour
+        self.assertIn("cost $0.26 to $0.43: the command ran 360 s", self.run_cli("job-status", "fit-1").stdout)
+
+    def test_ls_says_a_group_azure_is_deleting_needs_nothing(self):
+        self.start()
+        az = self.azure()
+        for g in az["groups"].values():
+            g["properties"]["provisioningState"] = "Deleting"
+        self.write("azure.json", az)
+        self.assertIn("Deleting already, nothing to do", self.run_cli("ls").stdout)
+
     def test_result_brings_the_outputs_home_and_deletes_the_group(self):
         self.start()
         into = self.d / "home/got"
@@ -2797,7 +2821,8 @@ class AzureJobs(unittest.TestCase):
         self.run_state("Failed")
         self.receipt(tar={"out/a.txt": "one", "out/deep/b.txt": "two"}, timed_out=True, exit_code=-15)
         rc, doc = self.verb("job-result", "--into", str(into))
-        self.assertEqual((rc, doc["state"], doc["cleanup_status"], doc["into"]), (7, "timeout", "group deleted", str(into)), doc)
+        self.assertEqual((rc, doc["state"], doc["into"]), (7, "timeout", str(into)), doc)
+        self.assertIn("Azure is deleting it", doc["cleanup_status"])
         self.assertEqual(((into / "out/a.txt").read_text(), (into / "out/deep/b.txt").read_text(), (into / "log.txt").read_text()),
                          ("one", "two", "the log\n"))
         self.assertEqual(self.azure()["groups"], {})
