@@ -70,7 +70,7 @@ Then make it readable at a glance:
 - Solid, lit parts. Thin dark outlines on a dark page look refined up close and disappear at a normal distance.
 - Anything that stands for a person, an agent or a request looks like one without the caption. The product is the part that helps, never the part that does the damage.
 
-It loops without input, answers the pointer, works at 390 px wide, and holds still under reduced motion.
+It loops without input, with a pause button in view, answers the pointer, works at 390 px wide, and holds still under reduced motion.
 
 Capture about once a second through a whole loop and look at every frame, at about 4x where parts crowd. Each one has to hold up as a still: no part covering a label, no caption ahead of its scene, no near-empty frame between two moments. Then show a fresh agent only the captures and ask what the product does. If it cannot tell, change the figure, not the caption.
 
