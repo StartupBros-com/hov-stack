@@ -52,6 +52,11 @@ assert_contains "argv disables browser sync" "$argv" "--disable-sync"
 assert_contains "argv disables background networking" "$argv" "--disable-background-networking"
 assert_contains "argv stretches the component-update interval" "$argv" "--component-update-interval-in-sec="
 assert_contains "argv stretches the staged-update poll" "$argv" "--check-for-update-interval="
+# Logins held in a cookie with no expiry date survive a browser restart only
+# with both of these (restart.e2e.test.mjs shows the first one on a real Chrome;
+# no Brave runs in CI, so the second is only checked for being there).
+assert_contains "argv keeps session logins across a restart" "$argv" "--restore-last-session"
+assert_contains "argv stops Brave deleting them anyway" "$argv" "--disable-features=BraveCleanupSessionCookiesOnSessionRestore"
 
 # --- profile-browser affinity: the browser recorded next to the profile
 #     outranks autodetect (v0.3.1: an autodetect reorder must never reopen an
