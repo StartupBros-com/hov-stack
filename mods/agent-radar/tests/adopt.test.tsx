@@ -246,4 +246,19 @@ describe('agent-radar adopted agents', () => {
     expect(await ui.find({ type: 'Text', text: /duration unknown/ })).toBeUndefined() // the spawned row won, with its real clock
     await ui.unmount()
   })
+
+  test('a resumed agent keeps its tool count', async ($, on) => {
+    const { toasts } = engine(on, [])
+    on('agent.spawn', () => ({ model: 'sonnet', agentId: 'a1' }))
+    on('tool.call', () => ({ result: 'ok' }))
+    on('turn.complete', () => ({ text: '' }))
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
+    await $.agent.spawn({ prompt: 'run it', description: 'sweep runner' } as any)
+    await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'a1' } as any)
+    await $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, agentId: 'a1' } as any)
+
+    await $.agent.spawn({ prompt: 'go on', description: 'sweep runner', resume: { agentId: 'a1' } } as any)
+    await $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, agentId: 'a1' } as any)
+    expect(toasts[1]).toMatch(/· 1 tools\)$/)
+  })
 })

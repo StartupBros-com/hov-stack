@@ -75,10 +75,6 @@ fn is_caveat_or_ignored(line: &str) -> bool {
         || lower.contains("lost capability")
 }
 
-fn is_dual_engine_cass_fallback(text: &str) -> bool {
-    text.contains("hov-search") && text.contains("command -v cass")
-}
-
 fn is_pure_print_line(trimmed: &str) -> bool {
     let starts_print = trimmed.starts_with("echo ")
         || trimmed == "echo"
@@ -661,9 +657,6 @@ pub fn run_doctor(
                                 let Some(ref sre) = tool.script_matcher else {
                                     continue;
                                 };
-                                if tool.id == "cass" && is_dual_engine_cass_fallback(&text) {
-                                    continue;
-                                }
                                 if let Some(hit) = exec_lines.iter().find(|l| {
                                     let guarded = tool
                                         .spec
@@ -739,9 +732,6 @@ pub fn run_doctor(
                 let Some(ref sre) = tool.script_matcher else {
                     continue;
                 };
-                if tool.id == "cass" && is_dual_engine_cass_fallback(&scan_text) {
-                    continue;
-                }
                 if let Some(line) = scan_text.lines().find(|l| {
                     let t = l.trim();
                     !t.starts_with('#') && !is_caveat_or_ignored(t) && sre.is_match(t)

@@ -96,6 +96,7 @@ cat > "$TMP/bin/notify-stub" <<'EOF'
 printf 'ARGS:%s\n' "$*" >>"${TEST_CALLS:?}"
 cat >>"${TEST_CALLS:?}"
 printf '\n===END===\n' >>"${TEST_CALLS:?}"
+[ "${TEST_NOTIFY_FAIL_FIRST:-0}" = 0 ] || [ "$(grep -c '===END===' "$TEST_CALLS")" -gt 1 ] || exit 1
 exit "${TEST_NOTIFY_RC:-0}"
 EOF
 chmod +x "$TMP/bin/systemctl" "$TMP/bin/journalctl" "$TMP/bin/notify-stub"
@@ -225,8 +226,19 @@ reset
   && bad "6a: alerter reported success on a failed send" || ok "6a: failed send exits non-zero"
 [ -z "$(ls -A "$TMP/stamps" 2>/dev/null)" ] \
   && ok "6b: failed send left no cooldown stamp" || bad "6b: failed send stamped, silencing the retry"
+[ "$(pages)" -eq 2 ] && ok "6c: a failed send is tried once more, not in a loop" || bad "6c: $(pages) sends, expected 2"
 run backup-harness.service >/dev/null 2>&1
-[ "$(pages)" -eq 2 ] && ok "6c: retry after a failed send pages" || bad "6c: retry was suppressed"
+[ "$(pages)" -eq 3 ] && ok "6d: the next failure after a failed send pages" || bad "6d: the next failure was suppressed"
+reset
+( export TEST_NOTIFY_FAIL_FIRST=1; run backup-harness.service >/dev/null 2>&1 ) \
+  && ok "6e: a send that fails once still reports the failure" || bad "6e: gave up after one failed send"
+[ -n "$(ls -A "$TMP/stamps" 2>/dev/null)" ] && ok "6f: the second send starts the cooldown" || bad "6f: no stamp"
+reset
+( export TEST_NOTIFY_RC=3; run backup-harness.service >/dev/null 2>&1 ) || true
+[ "$(pages)" -eq 1 ] && ok "6g: a missing webhook is not tried again" || bad "6g: $(pages) sends, expected 1"
+reset
+( export TEST_NOTIFY_RC=143; run backup-harness.service >/dev/null 2>&1 ) || true
+[ "$(pages)" -eq 2 ] && ok "6h: a killed notifier is tried again" || bad "6h: $(pages) sends, expected 2"
 
 # ── 7. usage and a missing notifier fail loudly, never silently ──────────────
 rc=0; PATH="$TMP/bin:$PATH" UNIT_ALERT_TEST_MODE=1 UNIT_ALERT_STAMP_DIR="$TMP/stamps" \
@@ -456,7 +468,7 @@ TEST_NOTIFY_RC=1 run_jsm_alert >/dev/null 2>&1 || rc=$?
 [ -z "$(ls -A "$TMP/stamps")" ] && ok "8l: failed summary send consumes no cooldown" \
   || bad "8l: failed summary send stamped cooldown"
 run_jsm_alert >/dev/null 2>&1 || bad "8l: JSM retry failed"
-[ "$(pages)" -eq 2 ] && ok "8l: failed JSM summary delivery retries" || bad "8l: JSM retry was suppressed"
+[ "$(pages)" -eq 3 ] && ok "8l: failed JSM summary delivery retries" || bad "8l: JSM retry was suppressed"
 
 # OnFailure's context still identifies the failure after a newer successful run.
 reset
@@ -711,7 +723,7 @@ run backup-harness.service >/dev/null 2>&1
   || bad "11j: cooldown path read the journal or paged (pages: $(pages)): $(cat "$TMP/jargs")"
 
 # ── 9. wiring: the units that must page, and the template that pages ─────────
-for u in backup-harness codex-auto-update dcg-auto-update docker-hygiene mcp-servers-update pkg-cache-prune reclaim-sweep session-archive session-search skills-update tools-auto-update wt-sweep; do
+for u in backup-harness codex-auto-update dcg-auto-update docker-hygiene mcp-servers-update pkg-cache-prune reclaim-sweep session-archive session-search skills-update telemetry-archive tools-auto-update wt-sweep; do
   grep -qx 'OnFailure=harness-unit-failure-alert@%n.service' "systemd/$u.service" \
     && ok "9: $u.service is wired to the alert template" \
     || bad "9: $u.service has no OnFailure= handler"
@@ -731,7 +743,7 @@ grep -q 'harness-unit-failure-alert@.service' sync.sh \
 # ExecStart is rewritten to /bin/true on portable copies because systemd-analyze
 # resolves executables on the CURRENT host and CI has no /home/user layout.
 # Unit/OnFailure/template semantics are unchanged by that substitution.
-for u in harness-unit-failure-alert@.service $(printf '%s.service ' backup-harness codex-auto-update dcg-auto-update docker-hygiene mcp-servers-update pkg-cache-prune reclaim-sweep session-archive session-search skills-update tools-auto-update wt-sweep); do
+for u in harness-unit-failure-alert@.service $(printf '%s.service ' backup-harness codex-auto-update dcg-auto-update docker-hygiene mcp-servers-update pkg-cache-prune reclaim-sweep session-archive session-search skills-update telemetry-archive tools-auto-update wt-sweep); do
   cp "systemd/$u" "$TMP/$u"
   # Collapse multi-line ExecStart before replacing it, or continuation lines are
   # parsed as stray directives after the first-line rewrite.
@@ -741,9 +753,9 @@ for u in harness-unit-failure-alert@.service $(printf '%s.service ' backup-harne
          -e 's|^ConditionFileIsExecutable=.*|ConditionFileIsExecutable=/bin/true|' "$TMP/$u"
 done
 verify_args=("$TMP/harness-unit-failure-alert@.service")
-for u in backup-harness codex-auto-update dcg-auto-update docker-hygiene mcp-servers-update pkg-cache-prune reclaim-sweep session-archive session-search skills-update tools-auto-update wt-sweep; do verify_args+=("$TMP/$u.service"); done
+for u in backup-harness codex-auto-update dcg-auto-update docker-hygiene mcp-servers-update pkg-cache-prune reclaim-sweep session-archive session-search skills-update telemetry-archive tools-auto-update wt-sweep; do verify_args+=("$TMP/$u.service"); done
 if systemd-analyze verify "${verify_args[@]}" 2>"$TMP/verify.err"; then
-  ok "10: systemd-analyze verify accepts the template and all twelve wired units"
+  ok "10: systemd-analyze verify accepts the template and all thirteen wired units"
 else
   bad "10: systemd-analyze verify rejected a unit: $(cat "$TMP/verify.err")"
 fi

@@ -1,0 +1,19 @@
+[Unit]
+Description=telemetry-archive: keep the usage records other tools delete
+Documentation=https://github.com/StartupBros-com/hov-stack
+
+# Exits 1 when any one source could not be saved; the others are still saved. The
+# sources keep their records for 14 days or more, so a page leaves time to act.
+OnFailure=harness-unit-failure-alert@%n.service
+
+[Service]
+Type=oneshot
+# A daily run takes seconds. The first saves everything the router still has: 25 minutes for
+# 35 days (5 GB) read cold. Days already saved stay saved when a run is cut short.
+TimeoutStartSec=2h
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/usr/bin/python3 %h/.claude/scripts/telemetry-archive.py capture
+# Bounds this unit's own page cache, as session-archive.service does.
+MemoryHigh=1G
+Nice=10
+IOSchedulingClass=idle

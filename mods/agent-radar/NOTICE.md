@@ -76,6 +76,13 @@ does not stay running for ever. A `turn.start` hook puts a finished agent that a
 message wakes back to running and restarts its clock; upstream left it done. One
 whose row was cleared or evicted first gets a row again at the next `/radar`.
 
+### A resumed agent losing its tool count
+
+Since Claude Code 2.1.299 `agent.spawn` also runs when a finished subagent or a
+killed teammate is resumed, under the same id. Upstream's hook writes a new row
+with `tools: 0` over the old one. The patch carries the old row's count into the
+new one; a row already cleared or evicted still starts at 0.
+
 ## Local additions
 
 ### Delegated work outside the session

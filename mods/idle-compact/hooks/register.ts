@@ -169,6 +169,9 @@ export const register: Register = (on, options) => {
   const state: State = { generation: 0, hasStatus: true }
 
   on('turn.start', async ($, e, next) => {
+    // A subagent's turn doesn't end the main conversation's idle time, and its end doesn't re-arm.
+    // A fork's does read the main cache, so after one the timer can fire early, never late.
+    if (e.agentId !== undefined) return next(e)
     disarm(state)
     clearStatus($, state)
     await forget($)

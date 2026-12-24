@@ -361,6 +361,12 @@ class HookRegistrations(unittest.TestCase):
 
     # Planted defects: each rule must report one.
 
+    def test_command_guard_refuses_when_it_fails(self):
+        """Without onFailure, Claude Code runs the command when the guard crashes or times out."""
+        [hook] = [h for g in self.head["hooks"]["PreToolUse"] for h in g["hooks"] if h["command"].endswith('"bash-all"')]
+        self.assertEqual(hook.get("onFailure"), "block")
+        self.assertEqual(hook.get("timeout"), 30)  # not the 600 s default: a hung guard holds the command that long
+
     def test_planted_missing_path_is_reported(self):
         planted = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command",
             "command": '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/PreToolUse/no-such-guard.js"'}]}]}}

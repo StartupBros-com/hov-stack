@@ -17,7 +17,7 @@
  * and local native verification), ALSO runs:
  *   4. Full byte-for-byte subprocess differential matrix (Node vs compiled binary)
  *      across the guard routes + `bash-all`, comparing stdout, stderr, exit code,
- *      seam heartbeat guard labels, and papercut records.
+ *      and papercut records.
  *   5. End-to-end `hooks/bin/node-hook` -> compiled binary verification proving
  *      0 Node/shim starts and byte-identical output vs `HOV_NATIVE_HOOKS=0`.
  */
@@ -228,13 +228,13 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > pass) an
   assert.strictEqual(rRaw.status, 0);
   assert.strictEqual(hovHooks.classifyOutput(rRaw.stdout, forcePush).rank, 4, 'git-guard-raw ignores hook-flags');
 
-  // BASH_ALL_SCRIPTS lists the 5 Bash-only guards bash-all runs
-  assert.strictEqual(hovHooks.BASH_ALL_SCRIPTS.length, 5);
+  // BASH_ALL_SCRIPTS lists the 4 Bash-only guards bash-all runs
+  assert.strictEqual(hovHooks.BASH_ALL_SCRIPTS.length, 4);
   for (const rel of hovHooks.BASH_ALL_SCRIPTS) {
     assert.ok(manifest.NATIVE_HOOK_SOURCES.includes(rel), `BASH_ALL_SCRIPTS member missing from manifest: ${rel}`);
   }
 
-  // runner-guard & pgrep-self-match-guard are enforced inside bash-all (incl. JSON unicode escapes)
+  // runner-guard is enforced inside bash-all (incl. JSON unicode escapes)
   const rgDeny = hovHooks.runBashAll(mkPayload('kill -9 -1226368'));
   assert.strictEqual(hovHooks.classifyOutput(rgDeny, '').rank, 4, `expected runner-guard deny, got ${rgDeny}`);
   assert.match(rgDeny, /negative PID/);
@@ -250,20 +250,9 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > pass) an
   );
   assert.strictEqual(hovHooks.classifyOutput(denyBeatsRunnerAllow, '').rank, 4, `expected deny > allow, got ${denyBeatsRunnerAllow}`);
 
-  if (process.platform === 'linux') {
-    const psgDeny = hovHooks.runBashAll(mkPayload('until ! pgrep -f zzqq-bashall; do sleep 5; done'));
-    assert.strictEqual(hovHooks.classifyOutput(psgDeny, '').rank, 4, `expected pgrep-self-match-guard deny, got ${psgDeny}`);
-    assert.match(psgDeny, /matches the command that runs it/);
-
-    // A later, stronger verdict replaces an earlier one: runner-guard allows, then this guard denies.
-    const laterDeny = hovHooks.runBashAll(
-      mkPayload('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.r1.service; until ! pgrep -f zzqq-bashall; do sleep 5; done'),
-    );
-    assert.strictEqual(hovHooks.classifyOutput(laterDeny, '').rank, 4, `expected a later deny > an earlier allow, got ${laterDeny}`);
-
-    const psgEscDeny = hovHooks.runBashAll('{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"/tmp","session_id":"bash-all-esc","tool_input":{"command":"until ! \\u0070grep -f zzqq-bashall; do sleep 5; done"}}');
-    assert.strictEqual(hovHooks.classifyOutput(psgEscDeny, '').rank, 4, `expected escaped pgrep deny, got ${psgEscDeny}`);
-  }
+  // A later, stronger verdict replaces an earlier one: whatsapp-guard asks, then runner-guard denies.
+  const laterDeny = hovHooks.runBashAll(mkPayload('wacli send text --to x --message hi; kill -9 -1226368'));
+  assert.strictEqual(hovHooks.classifyOutput(laterDeny, '').rank, 4, `expected a later deny > an earlier ask, got ${laterDeny}`);
 
   const minimalEnv = buildEnv({ HOOK_PROFILE: 'minimal' });
   const rMin = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'git-guard'], { env: minimalEnv, input: forcePush, encoding: 'utf8' });
@@ -867,18 +856,10 @@ test('compiled native binary: byte-identical differential matrix across the guar
     { name: 'runner: allow with ALLOW_RUNNER_CTL=1', sub: 'runner-guard', nodeArgs: ['PreToolUse/runner-guard.js'], stdin: bash('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.host.service') },
     { name: 'runner: malformed json', sub: 'runner-guard', nodeArgs: ['PreToolUse/runner-guard.js'], stdin: '{bad' },
 
-    // --- pgrep-self-match-guard ---
-    { name: 'psg: allow ls', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('ls -la') },
-    { name: 'psg: allow -A', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('pgrep -A -f zzqq-diff') },
-    { name: 'psg: deny self-match wait loop', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('until ! pgrep -f zzqq-diff >/dev/null; do sleep 5; done') },
-    { name: 'psg: allow override', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('ALLOW_PGREP_SELF_MATCH=1 pgrep -f zzqq-diff') },
-    { name: 'psg: malformed json', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: '{bad' },
-
     // --- bash-all (Node hov-hooks.js vs compiled hov-hooks) ---
     { name: 'bash-all: allow ls', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('ls -la') },
     { name: 'bash-all: deny force push', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main') },
     { name: 'bash-all: deny runner kill-group', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('kill -9 -1226368') },
-    { name: 'bash-all: deny pgrep self-match', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('until ! pgrep -f zzqq-diff >/dev/null; do sleep 5; done') },
     { name: 'bash-all: a build passes through', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build') },
     { name: 'bash-all: deny beats ask', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main && discord-cli send --channel 123456 --text hi') },
 
@@ -947,7 +928,6 @@ test('compiled native binary: byte-identical differential matrix across the guar
           USERPROFILE: homeNode,
           // Each runtime must create its own exclusive rewrite script, even outside jobs.
           CLAUDE_JOB_DIR: homeNode,
-          CLAUDE_SEAM_DIR: path.join(homeNode, 'seam'),
           PAPERCUT_STORE: path.join(homeNode, 'papercuts.jsonl'),
           TMPDIR: '/tmp',
           ...(c.env || {}),
@@ -956,7 +936,6 @@ test('compiled native binary: byte-identical differential matrix across the guar
           HOME: homeNative,
           USERPROFILE: homeNative,
           CLAUDE_JOB_DIR: homeNative,
-          CLAUDE_SEAM_DIR: path.join(homeNative, 'seam'),
           PAPERCUT_STORE: path.join(homeNative, 'papercuts.jsonl'),
           HOV_HOOKS_DIR: HOOKS_DIR,
           HOV_NODE_BIN: REAL_NODE,
@@ -995,7 +974,7 @@ test('compiled native binary: byte-identical differential matrix across the guar
           assert.strictEqual(rNode.stdout.includes('"permissionDecision":"deny"'), c.refused, `${c.name}: ${rNode.stdout}`);
         }
 
-        // Compare seam heartbeat guard name & papercut records written under HOME
+        // Compare every file written under HOME (papercut records)
         const nodeFiles = readTreeRaw(homeNode);
         const natFiles = readTreeRaw(homeNative);
         assert.deepStrictEqual(
@@ -1004,17 +983,11 @@ test('compiled native binary: byte-identical differential matrix across the guar
           `${c.name}: side-effect file list mismatch`,
         );
         for (const rel of Object.keys(nodeFiles)) {
-          if (rel.startsWith('seam/')) {
-            const jNode = JSON.parse(nodeFiles[rel]);
-            const jNat = JSON.parse(natFiles[rel]);
-            assert.strictEqual(jNat.guard, jNode.guard, `${c.name}: seam guard mismatch`);
-          } else {
-            assert.strictEqual(
-              normalizeDynamic(natFiles[rel], homeNative),
-              normalizeDynamic(nodeFiles[rel], homeNode),
-              `${c.name}: file ${rel} mismatch`,
-            );
-          }
+          assert.strictEqual(
+            normalizeDynamic(natFiles[rel], homeNative),
+            normalizeDynamic(nodeFiles[rel], homeNode),
+            `${c.name}: file ${rel} mismatch`,
+          );
         }
       } finally {
         rmTmp(homeNode);
@@ -1102,7 +1075,6 @@ test('compiled native binary: end-to-end node-hook dispatch matches HOV_NATIVE_H
       [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'git push --force origin main'],
       [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'pnpm build'],
       [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'kill -9 -1226368'],
-      [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'until ! pgrep -f zzqq-e2e >/dev/null; do sleep 5; done'],
       [[`${linkHooks}/PreToolUse/discord-write-guard.js`], 'discord-cli send --channel 123456 --text hi'],
       [[`${linkHooks}/PreToolUse/discord-write-guard.js`], 'ls -la'],
       [[`${linkHooks}/run-with-flags.js`, 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], 'git push --force origin main'],
@@ -1130,7 +1102,6 @@ test('compiled native binary: end-to-end node-hook dispatch matches HOV_NATIVE_H
         PATH: `${shimsDir}:${realNodeDir}:/usr/bin:/bin`,
         SHIM_LOG: shimLog,
         NODE_LOG: nodeLog,
-        CLAUDE_SEAM_DIR: path.join(base, 'seam'),
         PAPERCUT_STORE: path.join(base, 'papercuts.jsonl'),
       });
 
@@ -1294,7 +1265,7 @@ test('agy-guard.sh native dispatch & fallback: symlink, kill switches, mtime sta
   }
 });
 
-test('compiled native binary: agy-guard differential parity, deadlines, seam beats, and agy-guard.sh E2E', { skip: !NATIVE_BIN }, async () => {
+test('compiled native binary: agy-guard differential parity, deadlines, and agy-guard.sh E2E', { skip: !NATIVE_BIN }, async () => {
   const base = mkTmp('agy-native-parity-');
   try {
     const ws = path.join(base, 'ws');
@@ -1312,13 +1283,13 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
     });
 
     const agyCases = [
-      ['read_file fast path (0 seam beats)', call('read_file', { Path: path.join(outside, 'x') }), {}],
-      ['write_file inside ws (0 seam beats)', call('write_file', { Path: path.join(ws, 'a.txt'), Content: 'x' }), { HOV_AGY_ADAPTER: '1' }],
+      ['read_file fast path', call('read_file', { Path: path.join(outside, 'x') }), {}],
+      ['write_file inside ws', call('write_file', { Path: path.join(ws, 'a.txt'), Content: 'x' }), { HOV_AGY_ADAPTER: '1' }],
       ['write_file outside ws (direct allow)', call('write_file', { Path: path.join(outside, 'a.txt'), Content: 'x' }), {}],
       ['write_file outside ws (adapter allow)', call('write_file', { Path: path.join(outside, 'a.txt'), Content: 'x' }), { HOV_AGY_ADAPTER: '1' }],
       ['write_file protected hooks.json (direct ask)', call('write_file', { Path: '~/.gemini/config/hooks.json', Content: '{}' }), {}],
       ['write_file protected hooks.json (adapter deny)', call('write_file', { Path: '~/.gemini/config/hooks.json', Content: '{}' }), { HOV_AGY_ADAPTER: '1' }],
-      ['run_command allow ls (beats agy-guard)', call('run_command', { CommandLine: 'ls -la' }), {}],
+      ['run_command allow ls', call('run_command', { CommandLine: 'ls -la' }), {}],
       ['run_command git deny', call('run_command', { CommandLine: 'git push --force origin main' }), {}],
       ['run_command discord send (direct ask)', call('run_command', { CommandLine: 'discord-cli send 123 --content-file /tmp/m.txt --confirm-write' }), {}],
       ['run_command discord send (adapter deny)', call('run_command', { CommandLine: 'discord-cli send 123 --content-file /tmp/m.txt --confirm-write' }), { HOV_AGY_ADAPTER: '1' }],
@@ -1341,7 +1312,6 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
             HOME: home,
             USERPROFILE: home,
             TMPDIR: '/tmp',
-            CLAUDE_SEAM_DIR: path.join(home, 'seam'),
             PAPERCUT_STORE: path.join(home, 'papercuts.jsonl'),
             ...extra,
           });
@@ -1363,15 +1333,9 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
         );
         assert.strictEqual(rNat.stderr, rNode.stderr, `${label}: stderr mismatch`);
 
-        // Seam beat parity: run_command beats guard='agy-guard'; reads/writes emit 0 beats
         const nodeFiles = readTreeRaw(homeNode);
         const natFiles = readTreeRaw(homeNat);
         assert.deepStrictEqual(Object.keys(natFiles).sort(), Object.keys(nodeFiles).sort(), `${label}: side-effect files mismatch`);
-        for (const rel of Object.keys(nodeFiles)) {
-          if (rel.startsWith('seam/')) {
-            assert.strictEqual(JSON.parse(natFiles[rel]).guard, JSON.parse(nodeFiles[rel]).guard, `${label}: seam guard mismatch`);
-          }
-        }
       } finally {
         rmTmp(homeNode);
         rmTmp(homeNat);
@@ -1462,7 +1426,6 @@ test('compiled native binary: agy-guard differential parity, deadlines, seam bea
         PATH: `${wrapNodeDir}:/usr/bin:/bin`,
         NODE_LOG: nodeLog,
         HOV_AGY_ADAPTER: '1',
-        CLAUDE_SEAM_DIR: path.join(base, 'e2e-seam'),
         PAPERCUT_STORE: path.join(base, 'e2e-papercuts.jsonl'),
       });
       const rNat = spawnSync('/bin/sh', [linkSh], { env: e2eEnv, input: payload, encoding: 'utf8' });
@@ -1651,7 +1614,6 @@ test('compiled hov-hooks: differential parity for expanded PreToolUse/PostToolUs
           HOME: h,
           USERPROFILE: h,
           CLAUDE_CONFIG_DIR: path.join(h, '.claude'),
-          CLAUDE_SEAM_DIR: path.join(h, 'seam'),
           PAPERCUT_STORE: path.join(h, 'papercuts'),
           HOV_HOOKS_DIR: HOOKS_DIR,
           SCRIPTC_DEFERRED_REPORT: 'all',
@@ -1699,7 +1661,6 @@ test('compiled hov-hooks: differential parity for expanded PreToolUse/PostToolUs
       HOME: home,
       USERPROFILE: home,
       CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
-      CLAUDE_SEAM_DIR: path.join(home, 'seam'),
       PATH: `${wrapNodeDir}:/usr/bin:/bin`,
       SCRIPTC_DEFERRED_REPORT: 'all',
     });

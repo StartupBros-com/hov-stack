@@ -997,8 +997,12 @@ def read_spend(sessions, db, since_ms=None):
         return {"status": "unavailable", "reason": f"no readable hov-router database at {db}"}
     marks = ",".join("?" * len(sessions))
     # Claude Code sends a JSON session header ({"device_id":..., "session_id":...}); older rows hold the bare id.
-    sid = """CASE WHEN json_valid(client_session_id) THEN json_extract(client_session_id, '$.session_id')
-                  ELSE client_session_id END"""
+    # Rows the router wrote before 2026-12-24 hold the JSON cut off after the session id, so it is read as text.
+    mark = """instr(client_session_id, '"session_id":"')"""
+    rest = f"substr(client_session_id, {mark} + 14)"
+    sid = f"""CASE WHEN json_valid(client_session_id) THEN json_extract(client_session_id, '$.session_id')
+                   WHEN {mark} THEN substr({rest}, 1, instr({rest} || '"', '"') - 1)
+                   ELSE client_session_id END"""
 
     def query(bounded):
         sql = f"""

@@ -9,32 +9,6 @@
  * events still use the top-level `decision` field and must NOT use these.)
  */
 
-// ---------------------------------------------------------------------------
-// Seam heartbeat
-//
-// Fires once per guard process, at module load, before any guard logic runs.
-// This is the ONLY integration point needed: every first-party PreToolUse guard
-// already requires this module. loop-guard.js (matcher `*`, opt-in checked inside
-// the function) used to beat on every tool call whether or not it was armed, as a
-// universal canary. Since #369 the launcher (hooks/bin/node-hook) skips its node
-// start unless CLAUDE_LOOP_GUARD=1, so an unarmed session beats only through the
-// tools another guard covers (Bash, EnterWorktree; settings-guard is gated too, pass 4); the
-// checker (scripts/hook-seam-check.py BEAT_COVERED_TOOLS) compares only those.
-//
-// It must be here rather than in setDenyContext(): loop-guard calls that only
-// after its opt-in early-return, and git-guard only once a command parses as
-// git, so neither would witness a plain non-git Bash call.
-//
-// Wrapped and non-throwing by contract — see lib/seam-heartbeat.js. Enforcement
-// never depends on telemetry.
-// ---------------------------------------------------------------------------
-try {
-  // eslint-disable-next-line global-require
-  require('./seam-heartbeat').beat();
-} catch {
-  // A missing or broken heartbeat module must never stop a guard from loading.
-}
-
 function decision(permissionDecision, reason) {
   return JSON.stringify({
     hookSpecificOutput: {
@@ -109,11 +83,8 @@ const allow = (reason) => decision('allow', reason);
  * `hookAskFloor` token, and the docs state bypassPermissions skips prompts
  * "except those forced by explicit ask rules".
  *
- * Added so settings-guard.js could stop hand-rolling this JSON. That mattered
- * for two reasons: it is the whole point of this module (one schema, so a typo
- * cannot silently revert one guard to the deprecated form), and a guard that
- * does not require this module never emits a seam heartbeat — so settings-guard
- * was invisible to hook-seam-check.py while its comments claimed full coverage.
+ * Added so settings-guard.js could stop hand-rolling this JSON: one schema, so a
+ * typo cannot silently revert one guard to the deprecated form.
  */
 const ask = (reason) => decision('ask', reason);
 

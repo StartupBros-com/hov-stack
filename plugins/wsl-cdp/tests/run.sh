@@ -4,7 +4,7 @@
 #
 # SAFETY: every test uses scratch ports and the DOWN paths only. Nothing here
 # starts a Windows browser, writes a firewall/portproxy rule, or touches a live
-# bridge. The two *.e2e.test.mjs files start throwaway headless Chromes on this
+# bridge. The *.e2e.test.mjs files start throwaway headless Chromes on this
 # machine (scratch profile, free port, a page they make) and kill them at the end;
 # they skip when no Chrome or Chromium is installed.
 set -uo pipefail
@@ -40,6 +40,7 @@ if command -v node >/dev/null 2>&1 && [ -f ./drive.test.mjs ]; then
     run "discard.test.mjs" node --test ./discard.test.mjs
     run "input.e2e.test.mjs" node --test ./input.e2e.test.mjs
     run "restart.e2e.test.mjs" node --test ./restart.e2e.test.mjs
+    run "login.e2e.test.mjs" node --test ./login.e2e.test.mjs
   else
     printf '\n(skip drive.test.mjs: node >=22 required, found %s)\n' "${nv:-none}"
   fi

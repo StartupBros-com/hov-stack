@@ -74,7 +74,6 @@ class RealReadme(unittest.TestCase):
         self.assertIn("git-guard", FACTS["pre_tool_names"])
         self.assertIn("hov-guard", FACTS["pre_tool_names"])
         self.assertIn("runner-guard", FACTS["pre_tool_names"])
-        self.assertIn("pgrep-self-match-guard", FACTS["pre_tool_names"])
         self.assertNotIn("dcg", FACTS["pre_tool_names"])
 
 

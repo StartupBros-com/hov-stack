@@ -52,6 +52,10 @@ so agents never need that file, and it closes the headless traps the
                      `jupyter_token` string field is replaced with
                      "[redacted by the vastai wrapper]" on both streams
                      before it reaches the caller
+  search hint        `search offers` prints one stderr line naming
+                     `compute-pool prices`, which ranks this market beside our own
+                     machines and unspent credit. Left out when stderr goes into
+                     the same place as --raw output, and under VASTAI_NO_HINT
   exit 3             venv missing; the recreate commands are printed
   exit 4             no credential in any source
   exit 5             the credential store could not be read (bws failed, timed
@@ -76,6 +80,7 @@ import os
 import random
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -465,6 +470,23 @@ def relay(binary, args, env):
     return rc
 
 
+SEARCH_HINT = ("vastai: one search returns a sample of the machines, at one kind of price. `compute-pool prices --gpu H100` "
+               "(or `--cores 64`) merges six, adds bids, and names our own machines and unspent credit first.")
+
+
+def hint_wanted(words, flags):
+    """10 of the 11 agent threads that searched here from 2026-12-08 to 12-23 had the advice to
+    price first in view, so it is repeated where they search. Never inside JSON someone parses."""
+    if words[:2] != ["search", "offers"] or os.environ.get("VASTAI_NO_HINT") or not shutil.which("compute-pool"):
+        return False
+    if "--raw" not in flags:
+        return True
+    try:
+        return not os.path.sameopenfile(sys.stdout.fileno(), sys.stderr.fileno())
+    except (OSError, ValueError):
+        return False
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
 
@@ -520,6 +542,8 @@ def main(argv=None):
     needs_credential = bool(words) and words[0] != "help" and "-h" not in args and not (NO_CREDENTIAL_FLAGS & flags)
     if needs_credential:
         warn_about_key_files()
+        if hint_wanted(words, flags):
+            print(SEARCH_HINT, file=sys.stderr)
         key, _source = credentials()
         env[ENV_NAME] = key
         if "--raw" not in flags:

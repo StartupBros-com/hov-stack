@@ -55,6 +55,22 @@ const AWS_PAT: &str = concat!(r"(?-u)(", edge!(), r"ASIA)[0-9A-Z]{16}\b");
 const JWT_PAT: &str = concat!(r"(?-u)(", edge!(), r"eyJ[\w-]{6,})\.[\w-]{6,}\.[\w-]{6,}\b");
 const URL_PAT: &str = r"((?-u:[\w+.-]))://([^\s:@/]+):([^\s@/]+)@";
 const URL_TAIL_PAT: &str = r"(://[^\s:@/]+:)([^\s@/]+)\z";
+/// Vendors papercut's table does not name: xAI, Groq, Hugging Face, npm, Supabase, PostHog,
+/// Stripe webhooks, Replicate, Firecrawl, Vercel, Resend.
+macro_rules! vendors {
+    () => {
+        r"(?:xai-|gsk_|hf_|npm_|sbp_|phx_|whsec_|r8_|fc-|vcp_|re_[A-Za-z0-9]{6,12}_)"
+    };
+}
+const VENDOR_TRIGGER: &str = concat!(vendors!(), r"[A-Za-z0-9]{20}");
+/// A Discord bot's token, a Google OAuth client secret, a Tailscale key.
+macro_rules! other_tokens {
+    () => {
+        r"(?:[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{7}|GOCSPX-|tskey-[a-z]+-)[\w-]{20}"
+    };
+}
+const VENDOR_PAT: &str = concat!(r"(?-u)(", edge!(), vendors!(), r")[A-Za-z0-9]{20,}");
+const OTHER_PAT: &str = concat!(r"(?-u)(", edge!(), r")", other_tokens!(), r"[\w-]*");
 const WEBHOOK_PAT: &str = r"(?-u)(discord(?:app)?\.com/api/webhooks/\d+/)[\w-]{20,}";
 
 fn kb_full_pat() -> String {
@@ -83,7 +99,8 @@ fn trigger_re() -> &'static regex::bytes::Regex {
     TRIGGER.get_or_init(|| {
         // No edge before the prefixes: the rules decide where a token may begin.
         let trigger_pat = format!(
-            r"(?-u){KB_TAIL}|://[^\s:@/]+:[^\s@/]+(?:@|\z)|webhooks/[0-9]|{PREFIXES}|eyJ|(?i:bearer\s|authorization(?:\\?[\x22'])?\s*[:=]|{NAME_PAT}(?:\\*[\x22'])?\s*[:=])"
+            r"(?-u){KB_TAIL}|://[^\s:@/]+:[^\s@/]+(?:@|\z)|webhooks/[0-9]|{PREFIXES}|{VENDOR_TRIGGER}|{other}|eyJ|(?i:bearer\s|authorization(?:\\?[\x22'])?\s*[:=]|{NAME_PAT}(?:\\*[\x22'])?\s*[:=])",
+            other = other_tokens!()
         );
         regex::bytes::Regex::new(&trigger_pat).expect("valid trigger regex")
     })
@@ -122,6 +139,8 @@ fn rule_set() -> &'static ByteRegexSet {
             AWS_PAT,
             WEBHOOK_PAT,
             named_esc.as_str(),
+            VENDOR_PAT,
+            OTHER_PAT,
         ])
         .expect("valid redaction RegexSet")
     })
@@ -188,6 +207,15 @@ fn re_webhook() -> &'static Regex {
 fn re_named_esc() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(&named_esc_pat()).expect("valid named_secret_escaped regex"))
+}
+
+fn re_vendor() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(VENDOR_PAT).expect("valid vendor regex"))
+}
+fn re_other() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(OTHER_PAT).expect("valid other tokens regex"))
 }
 
 /// Replace credentials with `<redacted>` in guaranteed O(N) time.
@@ -274,6 +302,12 @@ fn apply_redactions_cow(text: &str) -> Cow<'_, str> {
     if hits.matched(14) {
         s = Cow::Owned(re_named_esc().replace_all(&s, "${1}<redacted>").into_owned());
     }
+    if hits.matched(15) {
+        s = Cow::Owned(re_vendor().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    if hits.matched(16) {
+        s = Cow::Owned(re_other().replace_all(&s, "${1}<redacted>").into_owned());
+    }
     s
 }
 
@@ -344,6 +378,17 @@ mod tests {
             redact(&format!("sts {fake_sts}")),
             "sts ASIA<redacted>"
         );
+        for start in ["xai-", "gsk_", "hf_", "npm_", "sbp_", "phx_", "whsec_", "r8_", "fc-", "vcp_", "re_A1b2C3d4_"] {
+            let shown = format!("use {start}<redacted> here");
+            assert_eq!(redact(&format!("use {start}{} here", "Zq7".repeat(8))), shown);
+        }
+        let bot = format!("M{}.{}.{}", "Tk5".repeat(8), "Gx_1a2", "Vb8".repeat(10));
+        let google = format!("GOCSPX-{}", "a_B-9".repeat(6));
+        let tailscale = format!("tskey-auth-k1A2-{}", "Rt4".repeat(8));
+        for token in [bot, google, tailscale] {
+            assert_eq!(redact(&format!("use {token} here")), "use <redacted> here");
+        }
+        assert!(matches!(redact("hf_hub_download_with_retries re_match_every_thing_here"), Cow::Borrowed(_)));
         // A token after an encoded separator, whose last character is a word character.
         for sep in ["\\n", "\\u000a", "\\x0a", "%0A", "\x1b[31m", "\\u001b[1;31m"] {
             for (secret, shown) in [

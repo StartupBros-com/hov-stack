@@ -143,7 +143,8 @@ before(async () => {
 
 after(() => {
   if (browser) browser.kill("SIGKILL");
-  for (const d of [profile, state]) if (d) fs.rmSync(d, { recursive: true, force: true });
+  // The killed browser may still be writing for a moment.
+  for (const d of [profile, state]) if (d) fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
 test("click: a radio inside a label is checked, by trusted events only", { skip }, () => {

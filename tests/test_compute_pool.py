@@ -5,16 +5,21 @@ No vendor account, key or network is used. The fakes record every argv they get,
 a sweep that destroyed an unlabelled machine, or a dry run that destroyed anything,
 fails here.
 """
+import contextlib
 import importlib.util
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin/compute-pool"
@@ -514,6 +519,98 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(out["vast_interruptible_pct_under_on_demand"], 62)  # 1 - 0.653 / 1.735
         text = self.run_cli("prices", "--gpu", "H100").stdout
         self.assertIn("vast interruptible floor is 62% under on-demand. Bid when the job saves", text)
+        lines = text.splitlines()
+        held = lines.index("Spend credit before cash: nebius holds $25.00 promo code (as of 2027-01-10)")
+        self.assertLess(held, next(i for i, line in enumerate(lines) if "/h  " in line))
+        self.assertEqual([line.split()[2] for line in lines if line.endswith("CREDIT ON FILE")], ["nebius"])
+        self.assertEqual(text.count("$25.00 promo code"), 1)
+
+    def test_prices_for_cpu_work_rank_by_thread_hour_and_mark_unverified_hosts(self):
+        def offer(oid, threads, dph, verification="verified", **more):
+            return {"id": oid, "machine_id": oid, "gpu_name": "RTX 4090", "dph_total": dph, "min_bid": dph / 4,
+                    "cpu_cores_effective": threads, "cpu_name": "AMD EPYC  7K62", "cpu_ghz": 2.6, "cpu_ram": 262144,
+                    "verification": verification, "reliability2": 0.99, "geolocation": "VN", **more}
+        offers = [offer(1, 192.0, 0.60, inet_down_cost=0.039), offer(2, 64.0, 0.30), offer(3, 384.0, 0.96, "unverified"),
+                  offer(4, None, 0.01)]
+        self.write("vast_od.json", offers)
+        self.write("vast_bid.json", offers)
+        p = self.run_cli("prices", "--cores", "64", "--mem", "100G", "--limit", "2", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        query = (self.d / "last_query.txt").read_text()
+        self.assertIn("cpu_cores_effective>=64 cpu_ram>=100 verified=any", query)
+        od = [r for r in json.loads(p.stdout)["rows"] if r["tier"] == "on-demand"]
+        # by price per thread-hour, then the cheapest machine per hour, which the first two leave out
+        self.assertEqual([(r["offer"], r["usd_per_thread_hour"]) for r in od], [("3", 0.0025), ("1", 0.00312), ("2", 0.00469)])
+        self.assertEqual([r["verified"] for r in od], [False, True, True])
+        text = self.run_cli("prices", "--cores", "64").stdout
+        self.assertIn("384 threads  on-demand     AMD EPYC 7K62 2.6 GHz, 256 GB  VN  offer 3  rel 0.990  UNVERIFIED host", text)
+        self.assertIn("offer 1  rel 0.990  download $0.039/GB", text)
+
+    def test_prices_for_cpu_work_keep_a_hosts_whole_machine_beside_its_parts(self):
+        # vast lists one host in several sizes: 90 of 547 machines on 2026-12-24
+        def offer(oid, machine, threads, dph):
+            return {"id": oid, "machine_id": machine, "dph_total": dph, "min_bid": dph, "cpu_cores_effective": threads,
+                    "cpu_ram": 262144, "verification": "verified", "geolocation": "VN"}
+        for tier in ("od", "bid"):
+            self.write(f"vast_{tier}.json", [offer(1, 70, 64.0, 0.40), offer(2, 70, 384.0, 1.20), offer(3, 80, 96.0, 0.50)])
+        p = self.run_cli("prices", "--cores", "64", "--limit", "2", "--json")
+        od = [r for r in json.loads(p.stdout)["rows"] if r["tier"] == "on-demand"]
+        # one row per host in the ranking, then the cheapest offer per hour, here a part of the first host
+        self.assertEqual([(r["offer"], r["threads"]) for r in od], [("2", 384), ("3", 96), ("1", 64)])
+        self.assertEqual(od[0]["machines_seen"], 2)
+
+    def test_our_own_machines_are_named_before_any_price(self):
+        # stand-in PATHs: the interpreter and the fakes, with and without `fleet`
+        bare = self.d / "bare-bin"
+        bare.mkdir()
+        for tool in ("python3", "bash", "env", "dirname", "readlink"):
+            (bare / tool).symlink_to(shutil.which(tool))
+        path = f"{bare}{os.pathsep}{self.d / 'nebius-bin'}"
+        views = (("status", "--offline"), ("prices", "--gpu", "H100"), ("prices", "--cores", "64"))
+        for args in views:
+            self.assertNotIn("fleet", self.run_cli(*args, env={"PATH": path}).stdout, args)
+        (bare / "fleet").write_text("#!/bin/sh\n")
+        (bare / "fleet").chmod(0o755)
+        for args in views:
+            first = self.run_cli(*args, env={"PATH": path}).stdout.splitlines()[0]
+            self.assertIn("Our own machines cost nothing: `fleet --", first, args)
+        self.assertIn("compute-pool prices --gpu H100", self.run_cli("status", "--offline").stdout.splitlines()[0])
+
+    def test_prices_takes_one_kind_of_machine(self):
+        for args in (("--gpu", "H100", "--cores", "64"), (), ("--cores", "0"), ("--cores", "x"),
+                     ("--gpu", "H100", "--mem", "64"), ("--cores", "8", "--mem", "nan"),
+                     ("--cores", "8", "--venue", "nebius")):
+            p = self.run_cli("prices", *args)
+            self.assertEqual(p.returncode, 2, (args, p.stdout, p.stderr))
+            self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_prices_shows_what_a_download_costs(self):
+        self.write("vast_od.json", [{"id": 8, "gpu_name": "H100 SXM", "dph_total": 1.7, "inet_down_cost": 0.039}])
+        text = self.run_cli("prices", "--gpu", "H100", "--venue", "vast").stdout
+        self.assertIn("offer 8  download $0.039/GB", text)
+
+    def test_ls_does_not_call_a_rental_idle_when_vast_has_no_readings(self):
+        # 2026-12-24: a host at load 384 on 384 cores read 0% CPU, 0% GPU and a memory limit of 0
+        zeros = {"gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 384.0, "mem_usage": 0.0}
+        self.write("vast_instances.json", [
+            {**vast_row(301, f"owner=a;expires={NOW + 3600}"), **zeros, "mem_limit": 0.0},
+            {**vast_row(302, f"owner=a;expires={NOW + 3600}"), **zeros, "mem_limit": 63.0}])
+        rows = {r["id"]: r for r in json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]}
+        self.assertEqual([(rows[i]["idle_now"], rows[i]["load_unreported"], rows[i]["cpu_util"]) for i in ("301", "302")],
+                         [(None, True, None), (True, False, 0.0)])
+        text = self.run_cli("ls", "--venue", "vast").stdout
+        self.assertEqual(text.count("IDLE NOW"), 1)
+        self.assertIn("vast-ssh 301 -- uptime", text)
+
+    def test_stamp_for_one_venue_prints_the_label_alone(self):
+        # 2026-12-16: the whole report was passed as --label and vast refused it (over 256 characters)
+        env = {"ANTIGRAVITY_CONVERSATION_ID": "6fcc085b-1111-2222-3333-444444444444"}
+        p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h", "--venue", "vast", env=env)
+        self.assertEqual(p.stdout, f"owner=camp-a;expires={NOW + 3600};.s-6fcc085b\n")
+        self.assertEqual(pool.parse_vast_label(p.stdout.strip()), ("camp-a", NOW + 3600))
+        p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h", "--venue", "nebius")
+        self.assertEqual(p.stdout, f"pool-owner=camp-a,pool-expires={NOW + 3600}\n")
 
     def test_prices_merges_vast_searches_that_return_different_machines(self):
         # vast answers each search with a different subset of machines: here only the fourth
@@ -614,7 +711,15 @@ FAKE_AZ = textwrap.dedent('''\
     name = {"group": "groups", "resource": "resources", "vm": "vms", "disk": "disks"}[a[0]]
     if os.environ.get("FAKE_AZ_FAIL") == name:
         print("ERROR: (AuthorizationFailed) no read access", file=sys.stderr); sys.exit(1)
-    print((d / f"az_{name}.json").read_text())
+    items = json.loads((d / f"az_{name}.json").read_text())
+    if "-g" in a:  # one group's own list is current; the lists over everything may lag it
+        group = a[a.index("-g") + 1].lower()
+        if os.environ.get("FAKE_AZ_GONE", "").lower() == group:
+            print("ERROR: (ResourceGroupNotFound) no such group", file=sys.stderr); sys.exit(3)
+        new = d / f"az_{name}_new.json"
+        items += json.loads(new.read_text()) if new.exists() else []
+        items = [i for i in items if f"/resourcegroups/{group}/" in i["id"].lower()]
+    print(json.dumps(items))
 ''')
 
 SUB = "/subscriptions/00000000-0000-4000-8000-000000000000"
@@ -723,7 +828,9 @@ class AzureAdapter(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         # one sign-in: the helper runs once, with --exec; az then lists four ways inside it
         self.assertEqual([c for c in self.calls() if c[0] == "azure-helper"], [["azure-helper", "--exec"]])
-        self.assertEqual([c[1] for c in self.calls() if c[0] == "az"], ["group", "resource", "vm", "disk"])
+        # the four lists over everything, then each of our own two groups' machines and disks
+        self.assertEqual([c[1] for c in self.calls() if c[0] == "az"],
+                         ["group", "resource", "vm", "disk"] + ["vm", "disk"] * 2)
 
     def test_ls_read_failure_is_exit_1_with_the_rest_printed(self):
         p = self.run_cli("ls", "--json", env={"FAKE_AZ_FAIL": "vms"})
@@ -875,6 +982,75 @@ class AzureAdapter(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(json.loads(p.stdout)["rows"], [])
 
+    def cpu_venue(self, **more):
+        self.write("pool.json", {"venues": [
+            {"name": "azure", "state": "wired", "adapter": "azure", "tool": str(self.d / "azure-helper"),
+             "cpu_only": True, "regions": ["eastus"], "cpu_regions": ["centralindia", "eastus2"],
+             "missing": ["GPU quota"],
+             "credit": [{"what": "sponsorship", "usd": 200, "as_of": "2027-01-10"},
+                        {"what": "lapsed", "usd": 500, "expires": "2027-01-01", "as_of": "2026-12-01"}], **more}]})
+        self.write("cpu.json", {"Items": [
+            az_price("Standard_D64als_v6", "", 2.9, region="eastus2"),
+            az_price("Standard_D64als_v6", "", 1.664, region="centralindia"),
+            az_price("Standard_D64as_v6", "", 1.875, region="centralindia"),
+            az_price("Standard_D64als_v6", " Spot", 0.3, region="centralindia"),
+            az_price("Standard_D64als_v6", " Low Priority", 0.3, region="centralindia"),
+            az_price("Standard_D64als_v6", "", 0.9, region="centralindia", windows=True),
+            az_price("Standard_D64als_v6", "", 0.5, region="mars"),
+        ], "NextPageLink": None})
+        return {"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "cpu.json").as_uri()}
+
+    def test_cpu_prices_offer_the_credit_as_hours_of_the_cheapest_size_that_fits(self):
+        env = self.cpu_venue()
+        p = self.run_cli("prices", "--cores", "50", "--json", env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        got = json.loads(p.stdout)["free_credit_options"]
+        # expired credit is not counted
+        self.assertEqual([(o["size"], o["region"], o["threads"], o["usd_per_hour"], o["credit_left_usd"], o["hours_left"])
+                          for o in got], [("Standard_D64als_v6", "centralindia", 64, 1.664, 200, 120.2)])
+        text = self.run_cli("prices", "--cores", "64", "--mem", "200G", env=env).stdout
+        self.assertIn("Free while the credit lasts: azure, 64 threads (Standard_D64as_v6 in centralindia, AMD EPYC 9004, "
+                      "256 GB) use $1.88 an hour of the $200.00 on file (read 2027-01-10; use since then is not counted), "
+                      "about 106.7 h", text)
+        # a job short on memory at its own thread count gets the next size up
+        got = json.loads(self.run_cli("prices", "--cores", "8", "--mem", "200G", "--json", env=env).stdout)
+        self.assertEqual([(o["size"], o["mem_gb"]) for o in got["free_credit_options"]], [("Standard_D64as_v6", 256)])
+
+    def test_cpu_prices_read_nothing_when_azure_cannot_cover_the_job(self):
+        self.cpu_venue()
+        absent = {"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "absent.json").as_uri()}
+        for need in (["--cores", "96"], ["--cores", "64", "--mem", "300G"]):
+            p = self.run_cli("prices", *need, "--json", env=absent)
+            self.assertEqual((p.returncode, json.loads(p.stdout)["free_credit_options"]), (0, []), p.stderr)
+        self.assertEqual(self.run_cli("prices", "--cores", "64", env=absent).returncode, 1)
+        self.cpu_venue(credit=[])
+        self.assertEqual(self.run_cli("prices", "--cores", "64", env=absent).returncode, 0)
+
+    def test_a_machine_no_general_list_shows_yet_is_still_listed(self):
+        # minutes after a VM starts, only its own group's list has it
+        self.write("az_resources.json", [])
+        self.write("az_vms.json", [])
+        self.write("az_disks.json", [])
+        self.write("az_vms_new.json", [{"id": self.vm, "name": "gpu1", "location": "eastus",
+                                        "resourceGroup": self.rental.upper(), "powerState": "VM running",
+                                        "hardwareProfile": {"vmSize": "Standard_D64als_v6"}}])
+        rows = json.loads(self.run_cli("ls", "--json").stdout)["resources"]
+        self.assertEqual({r["label"]: r["what"] for r in rows},
+                         {self.rental: "resource group: vm Standard_D64als_v6", "pool-camp-b-1": "resource group: nothing billable"})
+        p = self.run_cli("ls", "--json", env={"FAKE_AZ_GONE": self.rental})
+        self.assertEqual((p.returncode, json.loads(p.stdout)["errors"]), (0, []), "a group deleted mid-read is no error")
+
+    def test_a_cpu_only_venue_prices_no_gpu_and_says_what_is_missing(self):
+        self.cpu_venue()
+        p = self.run_cli("prices", "--gpu", "H100", env={"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "absent.json").as_uri()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("credit not spendable on GPUs yet at azure [wired]: $200.00 sponsorship", p.stdout)
+        self.assertIn("missing: GPU quota", p.stdout)
+        self.cpu_venue(credit=[])
+        self.assertIn("no GPUs yet at azure [wired] -- missing: GPU quota", self.run_cli("prices", "--gpu", "H100").stdout)
+        self.cpu_venue(cpu_only="yes")
+        self.assertEqual(self.run_cli("status").returncode, 2)
+
     def test_prices_url_names_every_size_of_the_family_and_each_region(self):
         url = pool.azure_prices_url(pool.azure_sizes_for("a100", "a100"), ["eastus", "westus3"])
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["$filter"][0]
@@ -884,6 +1060,195 @@ class AzureAdapter(unittest.TestCase):
         self.assertNotIn("H100", query)
         self.assertIn("(armRegionName eq 'eastus' or armRegionName eq 'westus3')", query)
         self.assertIn("priceType eq 'Consumption'", query)
+
+
+FAKE_MODAL_HELPER = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    d = Path(os.environ["FAKE_DIR"])
+    a = sys.argv[1:]
+    if a[:1] == ["--exec"]:
+        os.environ["PATH"] = str(d / "modal-bin") + os.pathsep + os.environ["PATH"]
+        os.execvp(a[1], a[1:])
+    os.execv(str(d / "modal-bin/modal"), ["modal", *a])
+''')
+
+FAKE_MODAL = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    d = Path(os.environ["FAKE_DIR"])
+    a = sys.argv[1:]
+    with open(d / "calls.log", "a") as f:
+        f.write(json.dumps(["modal"] + a) + "\\n")
+    if a[:2] == ["app", "stop"]:
+        print("stopped"); sys.exit(0)
+    if a[:2] == ["environment", "list"]:
+        print(json.dumps([{"name": "main"}, {"name": "dev"}])); sys.exit(0)
+    name = {"rates": "rates", "summary": "summary", "list": "apps"}[a[1]]
+    if os.environ.get("FAKE_MODAL_FAIL") == name:
+        print("Error: token refused", file=sys.stderr); sys.exit(1)
+    if name == "apps" and a[a.index("--env") + 1] == "dev":
+        dev = d / "modal_dev.json"
+        print(dev.read_text() if dev.exists() else "[]"); sys.exit(0)
+    seen = d / f"modal_{name}.seen"
+    later = d / f"modal_{name}_later.json"
+    print((later if later.exists() and seen.exists() else d / f"modal_{name}.json").read_text())
+    seen.touch()
+''')
+
+
+class ModalAdapter(unittest.TestCase):
+    write = ComputePoolCLI.write
+    run_cli = ComputePoolCLI.run_cli
+    calls = ComputePoolCLI.calls
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-modal-")
+        self.addCleanup(self.temp.cleanup)
+        self.d = Path(self.temp.name)
+        (self.d / "modal-bin").mkdir()
+        for path, body in ((self.d / "modal-helper", FAKE_MODAL_HELPER), (self.d / "modal-bin/modal", FAKE_MODAL)):
+            path.write_text(body)
+            path.chmod(0o755)
+        self.venue()
+        self.use(credits=-2.5)
+        self.write("modal_rates.json", {
+            "cpu_hour_cost": "0.0473", "mem_gib_hour_cost": "0.008", "gpu_hour_cost_h100": "4.29",
+            "gpu_hour_cost_a100_40gb": "2.19", "gpu_hour_cost_a100_80gb": "2.69", "gpu_hour_cost_rtx6000": "3.39",
+            "gpu_hour_cost_a10g": "0.99"})
+        self.expired = f"pool-camp-a-{NOW - 600}-sabcdef12"
+        self.write("modal_apps.json", [
+            self.app("ap-live", f"pool-camp-b-{NOW + 600}", tasks="2"),
+            self.app("ap-old", self.expired),
+            self.app("ap-free", "my-experiment"),
+            self.app("ap-idle", "a-service", state="deployed", tasks="0"),
+            self.app("ap-serving", "a-service-2", state="deployed"),
+            self.app("ap-done", self.expired, state="stopped", tasks="0"),
+        ])
+
+    def venue(self, **more):
+        self.write("pool.json", {"venues": [
+            {"name": "modal", "state": "wired", "adapter": "modal", "tool": str(self.d / "modal-helper"),
+             "monthly_credit_usd": 30, "credit": [], **more}]})
+
+    def use(self, credits):
+        self.write("modal_summary.json", {"billed_cost": "0.00", "adjustments": {"credits": str(credits)}})
+
+    @staticmethod
+    def app(app_id, name, state="ephemeral (detached)", tasks="1"):
+        return {"app_id": app_id, "description": name, "state": state, "tasks": tasks,
+                "created_at": "2027-01-15T07:00:00+00:00", "stopped_at": None}
+
+    def test_status_reads_what_is_left_of_the_monthly_credit(self):
+        p = self.run_cli("status", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        credit = json.loads(p.stdout)["venues"][0]["credit"]
+        self.assertEqual([(c["what"], c["usd"]) for c in credit], [("free credit left this month, of $30", 27.5)])
+        self.use(credits=-31)
+        self.assertEqual(json.loads(self.run_cli("status", "--json").stdout)["venues"][0]["credit"][0]["usd"], 0)
+        self.venue(monthly_credit_usd=None)
+        self.assertIn("credit used this month: $31.00", self.run_cli("status").stdout)
+        self.assertEqual(self.run_cli("status", env={"FAKE_MODAL_FAIL": "summary"}).returncode, 1)
+        self.venue(monthly_credit_usd="30")
+        self.assertEqual(self.run_cli("status").returncode, 2)
+
+    def test_prices_put_the_live_credit_first_and_match_the_family(self):
+        p = self.run_cli("prices", "--gpu", "H100")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Spend credit before cash: modal holds $27.50 free credit left this month, of $30", p.stdout)
+        self.assertIn("$  4.290/h  modal    serverless    H100  any region  CREDIT ON FILE", p.stdout)
+        for gpu, want in (("A100", [2.19, 2.69]), ("A10", [0.99]), ("RTX PRO 6000", [3.39]), ("H200", [])):
+            rows = json.loads(self.run_cli("prices", "--gpu", gpu, "--json").stdout)["rows"]
+            self.assertEqual([r["usd_per_gpu_hour"] for r in rows], want, gpu)
+
+    def test_prices_with_the_credit_used_up_offer_no_credit(self):
+        self.use(credits=-30)
+        out = self.run_cli("prices", "--gpu", "H100").stdout
+        self.assertNotIn("CREDIT ON FILE", out)
+        self.assertIn("this month's free credit is used up", out)
+        self.assertEqual(json.loads(self.run_cli("prices", "--cores", "64", "--json").stdout)["free_credit_options"], [])
+
+    def test_a_typed_grant_counts_beside_the_monthly_credit(self):
+        grant = {"what": "startup grant", "usd": 500, "as_of": "2027-01-02"}
+        self.venue(credit=[grant])
+        self.assertIn("modal holds $27.50 free credit left this month, of $30 (as of 2027-01-15); $500.00 startup grant",
+                      self.run_cli("prices", "--gpu", "H100").stdout)
+        self.assertIn("of the $527.50 on file (read 2027-01-02; use since then is not counted), about",
+                      self.run_cli("prices", "--cores", "64").stdout)
+        self.use(credits=-30)
+        out = self.run_cli("prices", "--gpu", "H100").stdout
+        self.assertIn("modal holds $500.00 startup grant", out)
+        self.assertNotIn("used up", out)
+
+    def test_renamed_rates_are_an_error_not_an_empty_answer(self):
+        self.write("modal_rates.json", {"core_cost": "0.0473", "h100_cost": "4.29"})
+        for args in (("--gpu", "H100"), ("--cores", "64")):
+            p = self.run_cli("prices", *args)
+            self.assertEqual(p.returncode, 1, args)
+            self.assertIn("modal billing rates: no GPU, CPU or memory price", p.stderr)
+
+    def test_a_failed_read_is_exit_1_with_the_rest_printed(self):
+        p = self.run_cli("prices", "--gpu", "H100", "--json", env={"FAKE_MODAL_FAIL": "summary"})
+        body = json.loads(p.stdout)
+        self.assertEqual((p.returncode, len(body["rows"]), body["errors"]),
+                         (1, 1, ["modal billing summary: Error: token refused"]))
+        for args, name in ((("prices", "--gpu", "H100"), "rates"), (("ls",), "apps")):
+            self.assertEqual(self.run_cli(*args, env={"FAKE_MODAL_FAIL": name}).returncode, 1, args)
+
+    def test_cpu_prices_offer_the_credit_up_to_the_container_limit(self):
+        p = self.run_cli("prices", "--cores", "63", "--mem", "128G")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # 32 physical cores and 128 GiB: 32 * 0.0473 + 128 * 0.008
+        self.assertIn("Free while the credit lasts: modal, 64 threads (cpu=32, memory=131072) use $2.54 an hour of the "
+                      "$27.50 on file, about 10.8 h", p.stdout)
+        got = [len(json.loads(self.run_cli("prices", "--cores", n, "--json").stdout)["free_credit_options"])
+               for n in ("128", "129")]
+        self.assertEqual(got, [1, 0])
+
+    def test_ls_reads_owner_expiry_and_session_from_the_name(self):
+        rows = {r["id"]: r for r in json.loads(self.run_cli("ls", "--json").stdout)["resources"]}
+        self.assertEqual(sorted(rows), ["ap-free", "ap-live", "ap-old", "ap-serving"])
+        self.assertEqual([rows["ap-old"][k] for k in ("owner", "expires", "session")], ["camp-a", NOW - 600, "abcdef12"])
+        self.assertEqual([rows["ap-free"][k] for k in ("owner", "expires", "session")], [None] * 3)
+        self.assertIn("2 containers", rows["ap-live"]["what"])
+
+    def test_sweep_stops_only_an_app_past_its_own_expiry(self):
+        p = self.run_cli("sweep", "--apply")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([c for c in self.calls() if c[1:3] == ["app", "stop"]],
+                         [["modal", "app", "stop", "ap-old", "--yes"]])
+
+    def test_sweep_finds_an_expired_app_that_is_idle_or_in_another_environment(self):
+        # one with a schedule or a web address wakes again, however long after its expiry
+        self.write("modal_apps.json", [self.app("ap-sleeper", self.expired, state="deployed", tasks="0")])
+        self.write("modal_dev.json", [self.app("ap-dev", self.expired)])
+        self.assertEqual(self.run_cli("sweep", "--apply").returncode, 0)
+        self.assertEqual(sorted(c[3] for c in self.calls() if c[1:3] == ["app", "stop"]), ["ap-dev", "ap-sleeper"])
+
+    def test_sweep_leaves_an_app_that_stopped_since_the_listing(self):
+        self.write("modal_apps_later.json", [self.app("ap-old", self.expired, state="stopped", tasks="0")])
+        self.assertEqual(self.run_cli("sweep", "--apply").returncode, 0)
+        self.assertEqual([c for c in self.calls() if c[1:3] == ["app", "stop"]], [])
+
+    def test_label_refuses_and_says_how_to_stop_the_app(self):
+        p = self.run_cli("label", "modal", "ap-old", "--owner", "camp-a", "--ttl", "2h")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("app stop ap-old --yes", p.stdout + p.stderr)
+
+    def test_stamp_prints_a_name_modal_takes_and_ls_reads_back(self):
+        env = {"CLAUDE_CODE_SESSION_ID": "abcdef12-0000-4000-8000-000000000000"}
+        p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "3h", "--venue", "modal", env=env)
+        self.assertEqual(p.stdout, f"pool-camp-a-{NOW + 3 * 3600}-sabcdef12\n")
+        self.assertEqual(pool.parse_modal_name(p.stdout.strip()), ("camp-a", NOW + 3 * 3600, "abcdef12"))
+        # Modal refuses a name over 64 characters, so the longest owners lose the session, never the expiry
+        for n in (38, 39, 40):
+            name = pool.modal_name("a" * n, NOW, "abcdef12")
+            self.assertLessEqual(len(name), 64)
+            self.assertEqual(pool.parse_modal_name(name), ("a" * n, NOW, "abcdef12" if n == 38 else None))
+        for other in ("pool-check", "pool-camp-a", "pool-Camp-1798094824", "pool-nightly-202612240", "", None):
+            self.assertEqual(pool.parse_modal_name(other), (None, None, None))
 
 
 class Helpers(unittest.TestCase):
@@ -953,7 +1318,7 @@ class Helpers(unittest.TestCase):
 
 FAKE_COLAB_SDK = textwrap.dedent('''\
     #!/usr/bin/env python3
-    import hashlib, json, os, sys
+    import hashlib, json, os, sys, time
     from pathlib import Path
 
     d = Path(os.environ["FAKE_COLAB_DIR"])
@@ -962,6 +1327,13 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
     payload = req.get("payload") or {}
     with open(d / "colab_calls.log", "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"op": op, "payload": payload}) + "\\n")
+
+    def save(path, doc):
+        # whole or not at all, as the runner writes it: `job-status` reads this file while a job runs
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc), encoding="utf-8")
+        os.replace(tmp, path)
+
 
     def read_assignments():
         p = d / "assignments.json"
@@ -1011,6 +1383,32 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
             print("simulated crash with user@example.com and https://proxy.example.com/?token=secret", file=sys.stderr)
             sys.exit(1)
         ep = "m-h100-job-1"
+        if mode == "slow_assign":
+            receipt["phase"] = "allocating"
+            save(receipt_path, receipt)
+            (d / "asking").touch()
+            for _ in range(600):
+                if (d / "grant").exists():
+                    break
+                time.sleep(0.05)
+            (d / "granted").touch()
+        if mode == "no_answer":
+            receipt.update({"state": "refused", "phase": "done", "cleanup_status": "not_allocated",
+                            "grant_unsettled": True, "finished_at": "2027-01-15T08:01:00Z", "reason": "HTTP 503"})
+            save(receipt_path, receipt)
+            print(json.dumps({"receipt": receipt}))
+            sys.exit(0)
+        if mode == "running":
+            receipt.update({"runtime_id": ep, "state": "running", "phase": "running", "cleanup_status": "active"})
+            save(receipt_path, receipt)
+            (d / "asking").touch()
+            while not Path(payload["cancel_flag"]).exists():
+                time.sleep(0.05)
+            time.sleep(1.0)
+            receipt.update({"state": "cancelled", "phase": "done", "cleanup_status": "released", "stdout": "42 rows so far"})
+            save(receipt_path, receipt)
+            print(json.dumps({"receipt": receipt}))
+            sys.exit(0)
         if mode == "wrong_hw":
             actual = {"machine": "x86_64", "cpus": 12, "mem_total_bytes": 80 * 2**30,
                       "gpus": [{"name": "NVIDIA A100-SXM4-40GB", "compute_cap": "8.0", "memory_total_mib": 40960}]}
@@ -1024,7 +1422,7 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
                 "finished_at": "2027-01-15T08:01:00Z",
                 "reason": f"hardware verification failed: {reason}",
             })
-            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            save(receipt_path, receipt)
             print(json.dumps({"receipt": receipt}))
             sys.exit(0)
         actual = {"machine": "x86_64", "cpus": 26, "mem_total_bytes": 167 * 2**30,
@@ -1058,7 +1456,7 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
                 "after": {"balance_cu": 2725.00, "usage_rate_per_hr": 0.0, "active_assignments": 0, "observed_at": "2027-01-15T08:02:00Z"},
             },
         })
-        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        save(receipt_path, receipt)
         print(json.dumps({"receipt": receipt}))
     else:
         print(json.dumps({"error": f"unexpected op {op}"}))
@@ -1259,6 +1657,172 @@ class ComputePoolColab(unittest.TestCase):
         self.assertNotIn("user@example.com", doc["reason"])
         self.assertNotIn("token=secret", doc["reason"])
         self.assertEqual(json.loads((self.d / "assignments.json").read_text()), [])
+
+    def start_slow_run(self, key, mode="slow_assign", stdout=subprocess.DEVNULL):
+        """A foreground run whose Colab request is under way; the caller is killed at cleanup."""
+        caller = subprocess.Popen(
+            [str(CLI), "run", "--venue", "colab", "--key", key, "--needs", "sm_90a", "--owner", "camp-a", "--json",
+             "--", "python3", "-c", "print(1)"],
+            stdout=stdout, stderr=subprocess.DEVNULL, start_new_session=True, text=True,
+            env={**self.env, "FAKE_COLAB_MODE": mode})
+        self.addCleanup(caller.wait)
+        self.addCleanup(self.kill_group, caller.pid)
+        self.wait_for(lambda: (self.d / "asking").exists())
+        return caller
+
+    @staticmethod
+    def kill_group(pid):
+        with contextlib.suppress(OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+    def wait_for(self, ready, seconds=20):
+        end = time.monotonic() + seconds
+        while not ready():
+            self.assertLess(time.monotonic(), end, "timed out")
+            time.sleep(0.05)
+
+    def job(self, key):
+        return json.loads(self.run_cli("job-status", key, "--json").stdout)
+
+    def test_a_killed_caller_leaves_the_run_going(self):
+        # 2026-12-24: `timeout 280 compute-pool run` died between Colab's grant and the receipt,
+        # and the machine stayed up with nobody's name on it
+        caller = self.start_slow_run("killed-1")
+        self.kill_group(caller.pid)
+        caller.wait()
+        self.assertIn(self.job("killed-1")["state"], ("starting", "running"))
+        (self.d / "grant").touch()
+        self.wait_for(lambda: self.job("killed-1")["state"] not in ("starting", "running"))
+        doc = self.job("killed-1")
+        self.assertEqual((doc["state"], doc["cleanup_status"]), ("succeeded", "released"))
+
+    def test_cancel_stops_the_request_and_a_late_grant_is_swept(self):
+        self.start_slow_run("cancel-1")
+        p = self.run_cli("job-cancel", "cancel-1", "--json")
+        doc = json.loads(p.stdout)
+        self.assertEqual((doc["state"], doc["cleanup_status"]), ("cancelled", "not_allocated"))
+        (self.d / "grant").touch()
+        time.sleep(0.5)
+        self.assertFalse((self.d / "granted").exists(), "the child kept asking Colab after the cancel")
+
+        # Colab grants the request it already had, beside a notebook opened in a browser
+        (self.d / "assignments.json").write_text(json.dumps([
+            {"endpoint": "m-late", "accelerator": "H100", "variant": "GPU", "machine_shape": "STANDARD"},
+            {"endpoint": "m-browser", "accelerator": "T4", "variant": "GPU", "machine_shape": "STANDARD"}]))
+        (self.d / "reconcile.json").write_text(json.dumps({doc["notebook_hash"]: "m-late"}))
+        rows = {r["id"]: r for r in json.loads(self.run_cli("ls", "--venue", "colab", "--json").stdout)["resources"]}
+        self.assertEqual((rows["m-late"]["owner"], rows["m-browser"]["flag"]), ("camp-a", "UNLABELLED"))
+        later = {"COMPUTE_POOL_NOW": str(NOW + 3600)}
+        rep = json.loads(self.run_cli("sweep", "--venue", "colab", "--apply", "--grace", "30m", "--json", extra_env=later).stdout)
+        self.assertEqual([r["id"] for r in rep["destroyed"]], ["m-late"])
+        self.assertEqual([r["endpoint"] for r in json.loads((self.d / "assignments.json").read_text())], ["m-browser"])
+
+    def test_cancel_releases_a_machine_granted_after_the_worker_died(self):
+        self.start_slow_run("cancel-2")
+        doc = self.job("cancel-2")
+        self.kill_group(doc["supervisor_pid"])
+        self.wait_for(lambda: self.job("cancel-2")["state"] == "unknown")
+        (self.d / "assignments.json").write_text(json.dumps([
+            {"endpoint": "m-late", "accelerator": "H100", "variant": "GPU", "machine_shape": "STANDARD"}]))
+        (self.d / "reconcile.json").write_text(json.dumps({doc["notebook_hash"]: "m-late"}))
+        doc = json.loads(self.run_cli("job-cancel", "cancel-2", "--json").stdout)
+        self.assertEqual((doc["runtime_id"], doc["cleanup_status"]), ("m-late", "released"))
+        self.assertEqual(json.loads((self.d / "assignments.json").read_text()), [])
+
+    def test_cancelling_a_running_job_keeps_what_it_printed(self):
+        self.start_slow_run("cancel-3", mode="running")
+        doc = json.loads(self.run_cli("job-cancel", "cancel-3", "--json").stdout)
+        self.assertEqual((doc["state"], doc["cleanup_status"], doc["stdout"]), ("cancelled", "released", "42 rows so far"))
+
+    def test_the_caller_of_a_cancelled_run_is_told_it_was_cancelled(self):
+        caller = self.start_slow_run("cancel-4", stdout=subprocess.PIPE)
+        self.run_cli("job-cancel", "cancel-4", "--json")
+        self.assertEqual(json.loads(caller.communicate(timeout=30)[0])["state"], "cancelled")
+
+    def test_a_cancel_before_the_request_asks_colab_for_nothing(self):
+        # the worker starts after the cancel: `run --detach`, then `job-cancel` at once
+        self.run_cli("run", "--venue", "colab", "--key", "cancel-5", "--needs", "sm_90a", "--json", "--", "true")
+        attempt = next((self.state_dir / "colab/attempts").glob("*/receipt.json")).parent
+        doc = json.loads((attempt / "receipt.json").read_text())
+        (attempt / "receipt.json").write_text(json.dumps(
+            {**doc, "state": "starting", "phase": "queued", "runtime_id": None, "cleanup_status": "not_allocated"}))
+        (attempt / "cancel.flag").touch()
+        (self.d / "colab_calls.log").unlink()
+        subprocess.run([sys.executable, str(ROOT / "bin/colab_runner.py"), "_worker", str(attempt / "worker_spec.json")],
+                       env=self.env, check=True)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.job("cancel-5")["state"], "cancelled")
+
+    def test_a_request_colab_never_answered_stays_open_after_a_cancel(self):
+        self.run_cli("run", "--venue", "colab", "--key", "cancel-6", "--needs", "sm_90a", "--owner", "camp-a", "--json",
+                     "--", "true", extra_env={"FAKE_COLAB_MODE": "no_answer"})
+        doc = json.loads(self.run_cli("job-cancel", "cancel-6", "--json").stdout)
+        self.assertEqual((doc["state"], doc["cleanup_status"]), ("refused", "not_allocated"))
+        (self.d / "assignments.json").write_text(json.dumps([
+            {"endpoint": "m-late", "accelerator": "H100", "variant": "GPU", "machine_shape": "STANDARD"}]))
+        (self.d / "reconcile.json").write_text(json.dumps({doc["notebook_hash"]: "m-late"}))
+        rows = json.loads(self.run_cli("ls", "--venue", "colab", "--json").stdout)["resources"]
+        self.assertEqual([(r["id"], r["owner"]) for r in rows], [("m-late", "camp-a")])
+
+    def test_status_does_not_write_over_a_run_that_just_finished(self):
+        self.run_cli("run", "--venue", "colab", "--key", "race-1", "--needs", "sm_90a", "--json", "--", "true")
+        runner = pool.colab_runner
+        path = next((self.state_dir / "colab/attempts").glob("*/receipt.json"))
+        done = json.loads(path.read_text())
+        looks = [{**done, "state": "running", "phase": "running"}, done]  # it finishes between the two looks
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(runner, "_read_receipt", side_effect=looks):
+            self.assertEqual(runner.job_status({"name": "colab"}, "race-1")["state"], "succeeded")
+        self.assertEqual(json.loads(path.read_text())["state"], "succeeded")
+
+    def test_a_reused_process_number_is_not_the_worker(self):
+        runner = pool.colab_runner
+        # "ready" comes from the child, so its command line is in place: just after exec, /proc shows none.
+        proc = subprocess.Popen(["sh", "-c", "echo ready; read sleep"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.addCleanup(proc.stdin.close)
+        self.addCleanup(proc.stdout.close)
+        self.assertEqual(proc.stdout.readline(), b"ready\n")
+        for where in ("/proc", "/no-proc-as-on-macos"):
+            with mock.patch.object(runner, "PROC", Path(where)):
+                self.assertFalse(runner._worker_alive({"attempt": "attempt-1", "supervisor_pid": proc.pid}), where)
+                self.assertTrue(runner._worker_alive({"attempt": "sleep", "supervisor_pid": proc.pid}), where)
+
+    def test_an_old_job_without_a_process_number_is_not_still_starting(self):
+        # a foreground run of an earlier version, killed: it read "starting" from 2026-12-17 on
+        self.run_cli("run", "--venue", "colab", "--key", "old-1", "--needs", "sm_90a", "--json",
+                     "--", "python3", "-c", "print(1)")
+        receipt = next((self.state_dir / "colab/attempts").glob("*/receipt.json"))
+        doc = json.loads(receipt.read_text())
+        receipt.write_text(json.dumps({**doc, "state": "starting", "phase": "allocating", "supervisor_pid": None}))
+        self.assertEqual(self.job("old-1")["state"], "starting")
+        receipt.write_text(json.dumps({**doc, "state": "starting", "phase": "allocating", "supervisor_pid": os.getpid()}))
+        self.assertEqual(self.job("old-1")["state"], "unknown", "another process holds that number now")
+        receipt.write_text(json.dumps({**doc, "state": "starting", "phase": "allocating", "supervisor_pid": None}))
+        p = self.run_cli("job-status", "old-1", "--json", extra_env={"COMPUTE_POOL_NOW": str(NOW + 3600)})
+        self.assertEqual(json.loads(p.stdout)["state"], "unknown")
+
+    def test_cores_beyond_the_shape_are_refused_by_name(self):
+        def run(*args):
+            return json.loads(self.run_cli("run", "--venue", "colab", "--json", *args, "--", "true").stdout)
+        doc = run("--cores", "20")
+        self.assertEqual(doc["state"], "refused")
+        self.assertIn("CPU_HM has 8 cores, not the 20 asked for", doc["reason"])
+        self.assertIn("--accelerator V5E1 (24 cores", doc["reason"])
+        self.assertIn("compute-pool prices --cores 200", run("--cores", "200")["reason"])
+        self.assertEqual(self.calls(), [])
+        shape = pool.colab_runner.resolve_shape({"gpu": "cuda", "cores": 10})
+        self.assertEqual(shape["shape_name"], "L4")  # the first GPU shape with the cores, not a 2-core T4
+        with self.assertRaises(pool.colab_runner.ColabRefused):  # an H100's cores were never read
+            pool.colab_runner.resolve_shape({"gpu": "cuda", "cores": 60})
+
+    def test_prices_for_cpu_work_names_the_shapes_that_have_the_cores(self):
+        p = self.run_cli("prices", "--cores", "8", "--mem", "40", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        opts = json.loads(p.stdout)["subscription_options"]
+        self.assertEqual((opts[0]["shape"], opts[0]["run_flags"]), ("CPU_HM", "--accelerator CPU --high-mem"))
+        self.assertTrue(all(o["cores"] >= 8 and o["ram_gb"] >= 40 for o in opts))
+        self.assertEqual(self.calls(), [])
 
     def test_release_failed_keeps_lease_active_for_sweep(self):
         p = self.run_cli(

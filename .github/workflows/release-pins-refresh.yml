@@ -1,6 +1,6 @@
 name: Release pins refresh
 
-# Keep the program versions that hov-setup installs (gh, uv, cass, jsm in the table
+# Keep the program versions that hov-setup installs (gh, uv, jsm in the table
 # of plugins/hov-stack/skills/hov-setup/scripts/install-release.sh) current without
 # a human typing a version and a checksum. Each day this verifies that the table on
 # main still matches its downloads, moves each tool to its newest release that has

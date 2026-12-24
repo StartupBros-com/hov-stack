@@ -165,8 +165,8 @@ Per this session's conclusion, the design was chosen by an 18-agent workflow (fo
 - A merge that bypasses `wt-done` stays inert until a session launches in that checkout, because `hooks/SessionStart/launchpad-advisory.js` freshens its launch checkout; the hourly dotup refresh went with the switch.
 - Activation does not reliably reach sessions that are already running.
   - A hook script that changes in the checkout runs on the next call, because every registered hook command starts a fresh process.
-  - A rewrite of `settings.json` itself is less certain. Claude Code 2.1.318 applied one atomic-rename replacement of the live hook commands to sessions that were already running (2026-11-04, #414 item 6). Its settings watcher can still miss a replacement (HARNESS.md, "Guard hooks can silently stop firing").
-  - So a report may say the hook is live on the checkout and still name sessions that have not picked it up (session history). `scripts/hook-seam-check.py --no-prune` finds the guard seams that went quiet.
+  - A rewrite of `settings.json` itself is less certain. Claude Code 2.1.318 applied one atomic-rename replacement of the live hook commands to sessions that were already running (2026-11-04, #414 item 6). 2.1.358 picked one up within two tool calls, but not a file that was being replaced ten times a second (HARNESS.md, "A later `settings.json` change").
+  - So a report may say the hook is live on the checkout and still name sessions that have not picked it up (session history).
 - Any fail-closed check added to an unattended path (a unit's or hook's preflight) has to carry the environment the interactive shell had when it was tested, or that path becomes a silent outage; the recorded case is `install.sh`'s preflight under the hourly dotup unit (PR #544; session history).
 
 ## Related Issues

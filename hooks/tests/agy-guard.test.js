@@ -1771,7 +1771,7 @@ test('git commit and push on main are denied using payload.cwd even when hook pr
     new Promise((resolve) => {
       const child = spawn(process.execPath, [path.resolve(__dirname, '..', JS)], {
         cwd: OUTSIDE,
-        env: { ...process.env, ...BASE, CLAUDE_SEAM_HEARTBEAT: '0', PAPERCUT_STORE: '/dev/null' },
+        env: { ...process.env, ...BASE, PAPERCUT_STORE: '/dev/null' },
       });
       let stdout = '';
       let stderr = '';
@@ -1802,7 +1802,7 @@ test('sh launcher finds node via mise shim when node is not on PATH', async () =
   fs.symlinkSync(process.execPath, path.join(shims, 'node'));
   const empty = path.join(root, 'empty-bin-mise');
   fs.mkdirSync(empty, { recursive: true });
-  const env = { PATH: empty, HOME: miseHome, TMPDIR: TMP, CLAUDE_SEAM_HEARTBEAT: '0', PAPERCUT_STORE: '/dev/null' };
+  const env = { PATH: empty, HOME: miseHome, TMPDIR: TMP, PAPERCUT_STORE: '/dev/null' };
   // Use a harmless payload; when PATH has no node, the mise shim should run agy-guard.js
   // (or if /usr/bin/node exists on host, either real node still produces allow — check not fallback).
   const out = await runSh(JSON.stringify(cmd('ls')), env);

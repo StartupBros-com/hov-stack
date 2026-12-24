@@ -9,7 +9,7 @@
  * Usage:
  *   hov-hooks <subcommand> [args...]
  *
- * Introspection (no stdin read, no seam beat):
+ * Introspection (no stdin read):
  *   hov-hooks --version
  *   hov-hooks --list
  *
@@ -19,9 +19,6 @@
  */
 
 'use strict';
-
-const { beat, setAutoBeatEnabled } = require('../lib/seam-heartbeat');
-if (require.main === module) setAutoBeatEnabled(false);
 
 const { readStdinCapped, DEFAULT_MAX_STDIN_CHARS } = require('../lib/stdin-read');
 const { writeHookOutput } = require('../lib/hook-output');
@@ -51,7 +48,6 @@ const getDiscordWriteGuard = lazy(() => require('../PreToolUse/discord-write-gua
 const getResendWriteGuard = lazy(() => require('../PreToolUse/resend-write-guard.js'));
 const getDockerRunGuard = lazy(() => require('../PreToolUse/docker-run-guard.js'));
 const getRunnerGuard = lazy(() => require('../PreToolUse/runner-guard.js'));
-const getPgrepSelfMatchGuard = lazy(() => require('../PreToolUse/pgrep-self-match-guard.js'));
 const getReadCeilingChunk = lazy(() => require('../PreToolUse/read-ceiling-chunk.js'));
 const getStructuredOutputUnwrap = lazy(() => require('../PreToolUse/structured-output-unwrap.js'));
 const getCanonicalWorktreeRouteGuard = lazy(() => require('../PreToolUse/canonical-worktree-route-guard.js'));
@@ -68,10 +64,9 @@ const getAgyGuard = lazy(() => require('../agy/agy-guard.js'));
 const getAgyPapercutLog = lazy(() => require('../agy/agy-papercut-log.js'));
 const getAgyAutoFormat = lazy(() => require('../agy/agy-auto-format.js'));
 
-// Sound necessary conditions (identical to hooks/bin/node-hook's proven gates):
-// every letter of kill/systemctl and pgrep/pkill/pidwait lies in U+0060..U+007F.
+// Sound necessary condition (identical to hooks/bin/node-hook's proven gate):
+// every letter of kill/systemctl lies in U+0060..U+007F.
 const RUNNER_RAW_HINT = /kill|systemctl|\\u00[67]/;
-const PGREP_RAW_HINT = /pgrep|pkill|pidwait|\\u00[67]/;
 
 /**
  * Canonical list of hooks/PreToolUse/*.js guards multiplexed by `bash-all`
@@ -82,7 +77,6 @@ const BASH_ALL_SCRIPTS = [
   'PreToolUse/hov-guard.js',
   'PreToolUse/whatsapp-guard.js',
   'PreToolUse/runner-guard.js',
-  'PreToolUse/pgrep-self-match-guard.js',
 ];
 
 /**
@@ -115,7 +109,7 @@ function classifyOutput(output, raw) {
 }
 
 /**
- * Run all 5 shell-command PreToolUse guards in deterministic order and return
+ * Run all 4 shell-command PreToolUse guards in deterministic order and return
  * the highest-precedence verdict (short-circuiting on deny / hardStop).
  *
  * Clears `pretooluse-decision`'s process-level `denyContext` between guards so
@@ -193,11 +187,6 @@ function runBashAll(raw) {
     if (best.rank >= 4) return best.output;
   }
 
-  if (PGREP_RAW_HINT.test(raw)) {
-    consider(getPgrepSelfMatchGuard().run);
-    if (best.rank >= 4) return best.output;
-  }
-
   return best.output;
 }
 
@@ -206,45 +195,33 @@ function runBashAll(raw) {
  * (`hooks/tests/native-engine.test.js` enforces exact bijection).
  *
  * Route shapes:
- *   - `{ run(raw), beat? }` — standard stdin -> `writeHookOutput` hook route.
+ *   - `{ run(raw) }` — standard stdin -> `writeHookOutput` hook route.
  *   - `{ exec() }`          — custom CLI/protocol route (no writeHookOutput).
  */
 const ROUTES = {
   'git-guard': {
     run: (raw) => (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' }) ? gitGuard.run(raw) : raw),
-    beat: () => (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' }) ? 'run-with-flags' : null),
   },
   'git-guard-raw': {
     run: (raw) => gitGuard.run(raw),
-    beat: 'git-guard',
   },
   'hov-guard': {
     run: (raw) => hovGuard.runAlone(raw),
-    beat: 'hov-guard',
   },
   'whatsapp-guard': {
     run: (raw) => whatsappGuard.run(raw),
-    beat: 'whatsapp-guard',
   },
   'discord-write-guard': {
     run: (raw) => getDiscordWriteGuard().run(raw),
-    beat: 'discord-write-guard',
   },
   'resend-write-guard': {
     run: (raw) => getResendWriteGuard().run(raw),
-    beat: 'resend-write-guard',
   },
   'docker-run-guard': {
     run: (raw) => getDockerRunGuard().run(raw),
-    beat: 'docker-run-guard',
   },
   'runner-guard': {
     run: (raw) => getRunnerGuard().run(raw),
-    beat: 'runner-guard',
-  },
-  'pgrep-self-match-guard': {
-    run: (raw) => getPgrepSelfMatchGuard().run(raw),
-    beat: 'pgrep-self-match-guard',
   },
   'read-ceiling-chunk': {
     run: (raw) => getReadCeilingChunk().run(raw),
@@ -254,19 +231,15 @@ const ROUTES = {
   },
   'canonical-worktree-route-guard': {
     run: (raw) => getCanonicalWorktreeRouteGuard().run(raw),
-    beat: 'canonical-worktree-route-guard',
   },
   'settings-guard': {
     run: (raw) => getSettingsGuard().run(raw),
-    beat: 'settings-guard',
   },
   'peer-loop-guard': {
     run: (raw) => getPeerLoopGuard().run(raw),
-    beat: 'peer-loop-guard',
   },
   'loop-guard': {
     run: (raw) => getLoopGuard().run(raw),
-    beat: 'loop-guard',
   },
   'auto-format': {
     run: (raw) => (isHookEnabled('post:edit:format', { profiles: 'standard,strict' }) ? getAutoFormat().run(raw) : raw),
@@ -339,7 +312,6 @@ const ROUTES = {
   },
   'bash-all': {
     run: (raw) => runBashAll(raw),
-    beat: 'bash-all',
   },
 };
 
@@ -357,12 +329,6 @@ function dispatch(subcmd, raw) {
   const route = getRoute(subcmd);
   if (!route || typeof route.run !== 'function') return null;
   return route.run(raw);
-}
-
-function emitBeatForRoute(route) {
-  if (!route || !route.beat) return;
-  const label = typeof route.beat === 'function' ? route.beat() : route.beat;
-  if (label) beat(undefined, label);
 }
 
 if (require.main === module) {
@@ -383,7 +349,6 @@ if (require.main === module) {
       route.exec();
     } else {
       const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
-      emitBeatForRoute(route);
       writeHookOutput(route.run(raw), raw);
     }
   }
