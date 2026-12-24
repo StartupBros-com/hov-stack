@@ -455,6 +455,31 @@ test('runAdvise end-to-end: auth stripping, icase diff secrets, disabled-host pr
     assert.equal(skippedRes.exitCode, 2);
     assert.match(skippedRes.stderr, /skip_path_contains/);
 
+    // A changed cwd must not turn an excluded session into a notes-only consult.
+    const project = path.join(claudeDir, 'projects', 'private-client');
+    const priorDir = path.join(stateDir, 'prior-session');
+    fs.mkdirSync(project, { recursive: true });
+    fs.mkdirSync(priorDir, { recursive: true });
+    const transcript = path.join(project, 'prior-session.jsonl');
+    fs.writeFileSync(transcript, '');
+    fs.writeFileSync(path.join(priorDir, 'advise-20261218T100000Z-1.md'),
+      'Advisory second opinion (mode: plan), written 2026-12-18 10:00 UTC by a.\n\nPrivate note\n');
+    const ordinary = path.join(repo, 'ordinary.jsonl');
+    fs.writeFileSync(ordinary, '');
+    for (const [session, extra, args] of [
+      ['prior-session', {}, []],
+      ['', {}, ['--session', 'prior-session']],
+      ['', { CLAUDE_TRANSCRIPT_PATH: transcript }, []],
+      ['prior-session', {}, ['--transcript', ordinary]],
+    ]) {
+      const scoped = { ...env, CLAUDE_CODE_SESSION_ID: session, ...extra };
+      const opts = advise.parseArgs(['--cwd', repo, '--question', 'Audit', '--dry-run', ...args], scoped);
+      const result = await advise.runAdvise(opts, scoped);
+      assert.equal(result.exitCode, 2, result.stdout);
+      assert.match(result.stderr, /skip_path_contains/);
+    }
+    assert.ok(!fs.existsSync(captureFile));
+
     // Concurrent consults against cap=1: strictly 1 succeeds (0) and 1 hits cap (4)!
     const optsA = advise.parseArgs(['--mode', 'plan', '--cwd', repo, '--files', 'app.js', '--diff', '--cap', '1', '--json', '--question', 'Check A'], env);
     const optsB = advise.parseArgs(['--mode', 'plan', '--cwd', repo, '--files', 'app.js', '--diff', '--cap', '1', '--json', '--question', 'Check B'], env);

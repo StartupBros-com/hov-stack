@@ -287,6 +287,23 @@ function loadConfig(env) {
   };
 }
 
+function readAllowed(config, transcript, cwd) {
+  if (!config) return false;
+  if (!config.skip.length) return true;
+  const excluded = (name) => config.skip.some((part) => name.includes(part));
+  for (const name of [transcript, cwd]) {
+    if (!name) continue;
+    if (excluded(name)) return false;
+    try {
+      if (excluded(fs.realpathSync(name))) return false;
+    } catch (e) {
+      // A session can outlive its working folder. The transcript must still resolve.
+      if (name === transcript || e.code !== 'ENOENT') return false;
+    }
+  }
+  return true;
+}
+
 function timeoutMs(env) {
   const n = Number(env.CLAUDE_OUTSIDE_READ_TIMEOUT_MS);
   return Number.isFinite(n) && n > 0 ? n : READ_TIMEOUT_MS;
@@ -354,7 +371,7 @@ function plan(input, env = process.env, now = Date.now()) {
   // A helper's compaction arrives with the lead's session id and transcript path; agent_id alone marks it.
   if (input.agent_id) return null;
   const cwd = typeof input.cwd === 'string' ? input.cwd : '';
-  if (config.skip.some((part) => transcript.includes(part) || cwd.includes(part))) return null;
+  if (!readAllowed(config, transcript, cwd)) return null;
   let stat;
   try {
     stat = fs.statSync(transcript);
@@ -1014,15 +1031,13 @@ async function run(job, env = process.env) {
   const t0 = Date.now();
   const entry = { session: job.session, note: job.note, outcome: 'failed' };
   try {
-    const config = loadConfig(env) || {
-      dropAgentLines: [],
-      dropOperatorMessages: patterns(['password', 'passphrase']),
-      model: null,
-      effort: null,
-      models: [],
-      chains: null,
-      stallTimeoutMs: null,
+    const skipRead = () => {
+      entry.outcome = 'skipped';
+      entry.reason = 'outside read disabled or path excluded';
+      writeNote(job.note, noReadNote(entry.reason));
     };
+    const config = loadConfig(env);
+    if (!readAllowed(config, job.transcript, job.cwd)) return skipRead();
     const built = await buildInput(job.transcript, config);
     entry.operator_messages = built.operatorMessages;
     entry.operator_messages_dropped = built.operatorDropped;
@@ -1064,6 +1079,11 @@ async function run(job, env = process.env) {
       const remaining = totalBudgetMs - elapsed;
       if (attempts.length > 0 && remaining < minRemainingForNext) {
         break;
+      }
+      // Building the prompt or waiting for a previous provider can take minutes.
+      if (!readAllowed(loadPlanConfig(env), job.transcript, job.cwd)) {
+        if (attempts.length) entry.attempts = attempts;
+        return skipRead();
       }
       const hardTimeout = Math.max(1, remaining);
       const attemptT0 = Date.now();
