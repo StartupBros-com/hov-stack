@@ -1,7 +1,7 @@
 ---
 title: "The token bill is driven by session length and the compaction window, not CLAUDE.md size"
 date: "2026-09-23"
-last_updated: "2026-10-15"
+last_updated: "2026-12-24"
 category: best-practices
 module: harness-context-budget-measurement
 problem_type: best_practice
@@ -43,15 +43,13 @@ A second, related measurement on the same corpus found live settings had no
 `autoCompactWindow` configured, so the CLI's own default (roughly 967k tokens
 on a 1M-context model) applied: auto-compaction fired at a median context of
 about 901k tokens (p90 999k). Shipping `CLAUDE_CODE_AUTO_COMPACT_WINDOW=300000`
-in `bin/claude-loop.sh` (the line is still there today, defaulted with
-`${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-300000}`) moved the median compaction
+in `bin/claude-loop.sh` (removed on 2026-12-24) moved the median compaction
 trigger down substantially in later re-measurements for loop-launched
 sessions only; the 14 days to 2026-10-05 still showed 1,110 typed `/compact`
 against 35 auto-compactions fleet-wide. Dotfiles PR #1577 (2026-10-05)
 added the same 300k window through `modelSettings.<model>.autoCompactWindow`
 for four named models, not every model ID. `sync.sh` reconciles those
-canonical per-model windows into the live file, with the env var retained as
-the loop's per-launch override. Issue #1591 tracked whether those settings
+canonical per-model windows into the live file. Issue #1591 tracked whether those settings
 were honored and closed on 2026-10-14 with the probe evidence below;
 the configuration alone was not runtime evidence.
 
@@ -119,6 +117,33 @@ October 10, a session that was already running compacted from 433,387
 tokens without a restart (the #1715 observation above), and #1715 itself says
 that does not establish causality from the fallback. Whether a running
 session picks up a window that was previously unset remains unproven.
+
+On 2026-12-24 the window went up to 400k for the three models then in use,
+`claude-opus-5-6`, `claude-sonnet-5-6` and `claude-fable-5-2`. The older models
+and the global fallback stay at 300k: the fallback also covers gateway routes,
+whose real context limits were not measured. 400k is also what Claude Code picks
+by itself for these models since 2.1.334; the 967k default that the first
+300k setting guarded against is gone. `bin/claude-loop.sh` no longer exports a
+window of its own: loop runs now follow these settings like any other session,
+so a Fable loop gets 400k and a route without its own entry the 300k fallback.
+What was measured on one host, over the two days before the change unless a
+line says otherwise:
+
+- 985 compactions in 56 chats, 904 of them automatic, one every 28 model calls
+  at the median. The first request after one held a median 128.6k tokens.
+- 48% of the files read in the 15 replies after a compaction had already been
+  read before it (over six days: 5,892 of 12,203 reads). The context grew about 28k
+  tokens more in those 15 replies than in 15 later ones.
+- Replaying the same requests at list prices, a 400k window gives 50% fewer
+  compactions for -1.8% to +0.8% cost when that rebuilding is charged to the
+  compactions, and 45% fewer for +1.5% to +3.7% when it is not. 450k costs 1.3%
+  to 8.2% more. The replay is an estimate, not a bill.
+- A paired test asked for the end state of 60 desk swaps scattered through file
+  reads, with the same answer at both sizes. At about 241k and 356k tokens Opus
+  5.6 got 96 and 94 of 96 right, Sonnet 5.6 and Fable 5.2 all 72 of 72 at both.
+  It rules out a large loss at that size, not a small one. Real use there was
+  almost nil before the change: of 2,396 replies whose usage read above 300k in
+  the 18 chats checked, 11 were; the rest were summed advisor iterations (step 4).
 
 A separate defect compounds any measurement here: the two historical mining
 scripts originally counted raw JSONL records, not requests. Claude Code
@@ -245,9 +270,14 @@ intuition that a large CLAUDE.md or memory index is the cost driver:
    - The compact summary itself is small (`postTokens` of 22k-36k in the
      two resumed sessions' boundaries), but the first request after a
      compaction also carries the cached system and tool prefix (median about
-     75k in round 6) and a remainder round 6 did not break down. Round 6 put the context a long session returns to
+     75k in round 6). On 2026-12-24 the rest was, at the median: text of skills
+     invoked earlier 24k (Claude Code caps it at 25k and no setting changes it),
+     kept messages 21k, the skill listing 10k, instructions 7k and the
+     deferred-tools record 6k. Each is its own median, so they do not add up to
+     the total. A mod cannot drop the skill text here: the built-in guard skips
+     `prompt.attachment` hooks (`mods/README.md`). Round 6 put the context a long session returns to
      after an automatic compaction at a median of about 137k-142k.
-   - A 300k window therefore leaves about 125k-130k of working room between that
+   - At that floor, a 300k window leaves about 125k-130k of working room between that
      floor and the trigger; a 200k window leaves about 25k-30k. Round 6
      estimated 2.7 times more compactions at 200k by measuring room from the
      window rather than the trigger; from the trigger the ratio is closer to
@@ -358,11 +388,6 @@ as a request count.
   numbers; its docstring carries its own most recent re-baseline.
   `scripts/transcript-mine.py` was retired in dotfiles#1429; step 1 says
   how to restore it.
-- `bin/claude-loop.sh` — sets
-  `CLAUDE_CODE_AUTO_COMPACT_WINDOW="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-300000}"`
-  for launcher-started sessions. That per-launch override outranks the four
-  canonical per-model windows from PR #1577 and the native global fallback
-  from PR #1716; caller overrides and disable controls still apply.
 - `settings.json` and `sync.sh` — canonical per-model windows
   plus the top-level fallback, with valid live global and live-only per-model
   overrides preserved. Installation tests do not establish runtime compaction.
