@@ -95,7 +95,7 @@ const SITES = {
   none: { "/login": form(USER + PW) },
   broken: { "/login": form(USER + PW) },
   // Its button stays off, so login is waiting for it when the other site loads.
-  moves: { "/login": page(`<form method="post">${USER}${PW}<button disabled>Sign in</button></form><script>document.getElementById("pw").addEventListener("input", () => { location = "https://moved.test:" + location.port + "/login"; })</script>`) },
+  moves: { "/login": page(`<form method="post">${USER}${PW}<button disabled>Sign in</button></form><script>document.getElementById("pw").addEventListener("input", () => setTimeout(() => { location = "https://moved.test:" + location.port + "/login"; }, 700))</script>`) },
   moved: { "/login": form(USER + PW) },
   plain: { "/": page("<p>nothing to sign in to") },
   cut: { "/login": form(`${USER}<input type="password" name="pw" maxlength="5">`) },
