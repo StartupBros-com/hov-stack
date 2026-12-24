@@ -444,3 +444,31 @@ func TestCopiesByHook(t *testing.T) {
 		})
 	}
 }
+
+// The hook after a tool that writes a file keeps that file, whichever tool it was.
+func TestCopiesWhatAToolWrote(t *testing.T) {
+	p := install(t)
+	for _, c := range []struct{ mode, tool, field string }{
+		{"--hook", "Edit", "file_path"}, {"--keep", "Write", "file_path"}, {"--keep", "MultiEdit", "file_path"}, {"--keep", "NotebookEdit", "notebook_path"},
+	} {
+		t.Run(c.mode+" "+c.tool, func(t *testing.T) {
+			p.t = t
+			shop := workshop(t)
+			if out, err := exec.Command("git", "init", "-q", shop).CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			if err := os.WriteFile(filepath.Join(shop, "plan.md"), []byte("first this\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ev := map[string]any{"session_id": "s-1", "hook_event_name": "PostToolUse", "tool_name": c.tool, "cwd": shop,
+				"tool_input": map[string]any{c.field: filepath.Join(shop, "plan.md")}, "tool_response": map[string]any{}}
+			if out, err := p.run(c.mode, ev); out != "" || err != nil {
+				t.Fatalf("%q %v", out, err)
+			}
+			copies, _ := filepath.Glob(filepath.Join(p.data, "copies/*", filepath.Base(shop)+"-*", "files", "plan.md"))
+			if len(copies) != 1 {
+				t.Fatal(copies)
+			}
+		})
+	}
+}

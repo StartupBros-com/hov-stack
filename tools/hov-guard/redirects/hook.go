@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,8 @@ type event struct {
 	Input   struct {
 		Command string `json:"command"`
 		Goes    bool   `json:"run_in_background"`
+		File    string `json:"file_path"`
+		Book    string `json:"notebook_path"`
 	} `json:"tool_input"`
 	// What came of it, for a hook that runs after: the one of a command that worked, or the other.
 	Response json.RawMessage `json:"tool_response"`
@@ -44,6 +47,17 @@ type event struct {
 
 func (ev event) runs() bool {
 	return (ev.Tool == "Bash" || ev.Tool == "Monitor") && ev.Input.Command != ""
+}
+
+// wrote is the file that a tool of the agent has written, "" for any other event.
+func (ev event) wrote() string {
+	switch ev.Tool {
+	case "Edit", "Write", "MultiEdit", "NotebookEdit":
+		if path := cmp.Or(ev.Input.File, ev.Input.Book); ev.Name == "PostToolUse" && filepath.IsAbs(path) {
+			return path
+		}
+	}
+	return ""
 }
 
 func readEvent(in io.Reader) (ev event, err error) {
@@ -74,9 +88,12 @@ func (ev event) copies(out io.Writer) error {
 	go func() {
 		defer close(said)
 		defer func() { recover() }()
-		if ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {
+		switch {
+		case ev.wrote() != "":
+			spare.Wrote(about, ev.wrote())
+		case ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure":
 			said <- spare.After(about)
-		} else {
+		default:
 			spare.Before(about)
 		}
 	}()
@@ -98,7 +115,7 @@ const copying = 8 * time.Second
 // another hook asks about the command itself.
 func keepOnly(in io.Reader, out io.Writer) error {
 	ev, err := readEvent(in)
-	if err != nil || !ev.runs() {
+	if err != nil || !ev.runs() && ev.wrote() == "" {
 		return err
 	}
 	return ev.copies(out)
@@ -108,7 +125,7 @@ func keepOnly(in io.Reader, out io.Writer) error {
 // that may not. After a command it says what the command destroyed.
 func hook(in io.Reader, out io.Writer) error {
 	ev, err := readEvent(in)
-	if err != nil || !ev.runs() {
+	if err != nil || !ev.runs() && ev.wrote() == "" {
 		return err
 	}
 	if ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {

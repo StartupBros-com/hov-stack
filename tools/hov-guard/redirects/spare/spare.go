@@ -143,7 +143,7 @@ func Before(ev Event) {
 	}
 	each(ev, func(store string, c *checkout) {
 		if !c.restoredBy(ev.Command) {
-			c.settle(ev, false)
+			c.settle(ev, false, "")
 			c.clear()
 			c.copy(store, ev.Session)
 		}
@@ -175,7 +175,7 @@ func After(ev Event) string {
 		return unusable(err)
 	}
 	each(ev, func(store string, c *checkout) {
-		c.settle(ev, true)
+		c.settle(ev, true, "")
 		if !ev.Goes {
 			c.done(ev)
 		}
@@ -189,6 +189,38 @@ func After(ev Event) string {
 		}
 	})
 	return strings.Join(said, "\n")
+}
+
+// Wrote copies a file that a session has just written with a tool of its own: no command shows
+// whose it is, and one of another session that is running now can write over it.
+func Wrote(ev Event, path string) {
+	folder, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return
+	}
+	ev.Command, ev.Cwd = "", folder
+	each(ev, func(store string, c *checkout) {
+		c.Here[ev.Session] = time.Now().Unix()
+		name, err := filepath.Rel(c.Top, filepath.Join(folder, filepath.Base(path)))
+		if err != nil || slices.Contains(strings.Split(name, "/"), ".git") {
+			return
+		}
+		now, info, err := look(filepath.Join(c.Top, name))
+		was, had := c.Files[name]
+		if err != nil || !info.Mode().IsRegular() || now.Size == 0 || now.Size > largest || room(store, now.Size) != nil {
+			return
+		}
+		now.By, now.Edit = ev.Session, !had || was.Edit
+		if had {
+			c.settle(ev, false, name)
+			if was.By != ev.Session {
+				now.By = "" // there is work of others in it
+			}
+		}
+		if folders(c.Top, filepath.Join(c.dir, "files"), name, map[string]bool{}) == nil && c.take(name, now, info.Mode().Perm()) {
+			c.copied(store, now.Size)
+		}
+	})
 }
 
 // clear drops the copies from a folder outside any checkout once no command that could need
@@ -563,16 +595,24 @@ type loss struct {
 
 // settle compares the files with their copies. A copy that has more than the file still has
 // is set aside. after says that the event's command has just run; else what is found came
-// about between two commands: by one that is still running, an editor or a person.
-func (c *checkout) settle(ev Event, after bool) {
+// about between two commands: by one that is still running, an editor or a person. With only,
+// it is that one file, which the session has just written with a tool: it has read it, so what
+// went from it is kept without a word.
+func (c *checkout) settle(ev Event, after bool, only string) {
 	var lost []loss
 	var last map[string][]byte
 	for path, was := range c.Files {
+		if only != "" && path != only {
+			continue
+		}
 		now, info, err := look(filepath.Join(c.Top, path))
 		if err == nil && was.same(now) || err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
-		took, ran := c.whose(ev, path, after)
+		took, ran := ev, false
+		if only == "" {
+			took, ran = c.whose(ev, path, after)
+		}
 		one := loss{path: path, by: took.Session}
 		switch {
 		case err != nil:
@@ -583,12 +623,11 @@ func (c *checkout) settle(ev Event, after bool) {
 			one.told = ran && !c.meant(took, path, was, one)
 		default:
 			lacks, sure := erased(c.copyOf(path), filepath.Join(c.Top, path), took.Command, ran)
-			if !lacks && was.Edit && ran && was.By != took.Session {
+			if !lacks && was.Edit && (ran || only != "") && was.By != took.Session {
 				if last == nil {
 					last = c.committed()
 				}
 				one.edit, sure = c.undone(path, last)
-				sure = sure && !c.spells(took.Command, path)
 				lacks = one.edit && (sure || was.Size <= small)
 			}
 			if !lacks {
@@ -1304,10 +1343,15 @@ func (c *checkout) copy(store, session string) {
 		c.Seen, c.Did = start.UnixNano(), nil
 	}
 	if added > 0 {
-		grown(store, added)
-		if path := filepath.Join(c.dir, "restore"); script(c.dir, c.Top, c.Link) != nil {
-			os.Remove(path)
-		}
+		c.copied(store, added)
+	}
+}
+
+// copied notes how much was, and writes the way back.
+func (c *checkout) copied(store string, size int64) {
+	grown(store, size)
+	if script(c.dir, c.Top, c.Link) != nil {
+		os.Remove(filepath.Join(c.dir, "restore"))
 	}
 }
 

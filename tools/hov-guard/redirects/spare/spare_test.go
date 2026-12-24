@@ -1122,7 +1122,7 @@ func TestAnotherAgentsEdit(t *testing.T) {
 			`two: perl -pi -e 's/total\(\)/total(\n    )/; s/ = /: str = /; s/a \+ b/(\n        a\n        + b\n    )/' *.py`}},
 		{name: "rewritten by one of two", before: long, then: []string{"two: echo more >> shop.py",
 			`one: perl -0pi -e 's/def total.*? b\n/class Till:\n    price = 3\n    count = 4\n    due = 12\n/s' *.py; grep -q Till *.py || rm $(echo shop).py`}},
-		{name: "taken out by name", before: long, then: []string{"two: perl -ni -e 'print unless /total|a = |b = |a . b/' shop.py"}},
+		{name: "taken out by name", before: long, then: []string{"two: perl -ni -e 'print unless /total|a = |b = |a . b/' shop.py"}, back: long + total},
 		{name: "its own", before: long, then: []string{"one: " + again}},
 		{name: "gone on with", before: long, then: []string{"two: perl -pi -e 's/a = /a = 1 + /; s/b = /b = 1 + /; s/a \\+ b/a * b/' shop.py"}},
 		{name: "a formatter", before: long, then: []string{"two: perl -pi -e \"s/'/\\\"/g; s/a . b/a  +  b;/; s/:$/ :/\" *.py"}},
@@ -1194,4 +1194,125 @@ func TestAStaleWriteOverAnEdit(t *testing.T) {
 			t.Fatalf("back: %q", got)
 		}
 	}
+}
+
+// An agent that writes with a tool of its own runs no command that shows whose work it is.
+func TestWrittenByATool(t *testing.T) {
+	const edit = "def total():\n    a = 1\n    b = 2\n    return a + b\n"
+	long := strings.Repeat("a line of the shop\n", 60)
+	start := func(t *testing.T) string {
+		top := shop(t)
+		put(t, top, "shop.py", long)
+		shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+		around(t, "two", top, "touch here")
+		return top
+	}
+	write := func(t *testing.T, session, top, name, text string) {
+		put(t, top, name, text)
+		Wrote(Event{Session: session, Cwd: top}, filepath.Join(top, name))
+	}
+	generate := Event{Session: "two", Command: "python3 ../gen.py"}
+	gone := func(t *testing.T, top, said, back string) {
+		t.Helper()
+		if !strings.Contains(said, "shop.py") {
+			t.Fatalf("said %q", said)
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "shop.py")); got != back {
+			t.Fatalf("back: %q", got)
+		}
+	}
+	t.Run("before the command", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		around(t, "two", top, "touch more")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("while it runs", func(t *testing.T) {
+		top := start(t)
+		generate.Cwd = top
+		Before(generate)
+		write(t, "one", top, "shop.py", long+edit)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("into another's work", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		write(t, "two", top, "shop.py", long+edit+"more\n")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(generate), long+edit+"more\n")
+	})
+	t.Run("a new file", func(t *testing.T) {
+		top := start(t)
+		generate.Cwd = top
+		Before(generate)
+		write(t, "one", top, "notes/plan.md", "first this\n")
+		os.Remove(filepath.Join(top, "notes/plan.md"))
+		if said := After(generate); !strings.Contains(said, "notes/plan.md") {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("over another's work", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		write(t, "one", top, "notes.md", "first this\nthen that\n")
+		write(t, "two", top, "shop.py", long+"soup\n")
+		write(t, "two", top, "notes.md", "nothing\n")
+		for name, back := range map[string]string{"shop.py": long + edit, "notes.md": "first this\nthen that\n"} {
+			found := shell(t, top, "cat ../copies/*/*/taken/*/files/"+name)
+			if found != back {
+				t.Fatalf("%s: %q", name, found)
+			}
+		}
+	})
+	t.Run("its own", func(t *testing.T) {
+		top := start(t)
+		write(t, "two", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		if said := After(generate); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("beside a command that runs", func(t *testing.T) {
+		top := start(t)
+		put(t, top, ".env", "TOKEN=first\nHOST=here\nPORT=80\n")
+		write(t, "one", top, "notes.md", "first this\nthen that\n")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, ".env", "PORT=80\n")
+		write(t, "one", top, "notes.md", "nothing\n")
+		if said := After(generate); !strings.Contains(said, ".env") || strings.Contains(said, "notes.md") {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("with no command at all", func(t *testing.T) {
+		top := shop(t)
+		write(t, "one", top, "notes.md", "first this\n")
+		shell(t, top, "ls ../copies/*/*/restore")
+	})
+	t.Run("one more at work there", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "notes.md", "first this\n")
+		put(t, top, "made.txt", "by nobody knows whom\n")
+		if said := around(t, "two", top, "touch here") + around(t, "two", top, "rm made.txt"); !strings.Contains(said, "made.txt") {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("nothing to keep", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, ".git/info/exclude", "x\n")
+		write(t, "one", top, "empty", "")
+		Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "none", "at", "all"))
+		if out := shell(t, top, "ls -A ../copies/*/*/files"); strings.Contains(out, ".git\n") || strings.Contains(out, "empty") {
+			t.Fatal(out)
+		}
+	})
 }
