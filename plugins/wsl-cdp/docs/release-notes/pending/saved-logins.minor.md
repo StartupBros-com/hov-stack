@@ -8,6 +8,7 @@ Nothing to do, and nothing changes unless you set `WSL_CDP_LOGIN_CMD` to a progr
 
 ## Details
 
-- `wsl-cdp login TAB` types only on an https page whose host your program has a login for, handles user name, password and one-time code on one page or several, and prints the address it ends on, never the login.
-- Each step is sent once. After a site refuses the password, that host is left alone until `login --retry`.
+- `wsl-cdp login TAB` fills in only a form that says it is a sign-in form, on an https page whose host your program has a login for. It handles user name, password and one-time code on one page or several, and never prints them.
+- It exits 0 only when the page then offers to sign out. When it cannot tell, it says so.
+- One session at a time signs in to a host. After a host refuses a login, it is not sent there again until `login --retry`.
 - CAPTCHAs, passkeys, sign-up and change-password forms, and forms inside a frame are left for you, with a line saying what is needed.

@@ -1,12 +1,13 @@
 // wsl-cdp login against a real browser: a throwaway headless Chrome and sign-in
-// pages served here, under made-up host names that Chrome is told to look up on
-// this machine. The login program is a script made here with made-up logins. It
-// starts no Windows browser and never touches a real site or a real login.
+// pages served here over https, each case under its own made-up host name, which
+// Chrome is told to look up on this machine. The login program is a script made
+// here with a made-up login. It starts no Windows browser and never touches a
+// real site or a real login.
 import { test, before, after } from "node:test";
 import assert from "node:assert";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 
@@ -41,29 +42,64 @@ let root;
 let site;
 let at;
 let env;
-const posts = [];
+const seen = []; // every request: { host, method, url, body }
 
 const page = (body) => `<!doctype html><meta charset="utf-8"><title>site</title>${body}`;
-const form = (action, body) => page(`<form method="post" action="${action}">${body}<button>Go</button></form>`);
-const PAGES = {
-  // Name, password and "remember me" on one page, with a decoy no person sees.
-  "/one": form("/one", '<input type="password" name="trap" style="display:none"><label>User <input name="user"></label><input type="password" name="pw"><label><input type="checkbox" name="remember"> Remember me</label>'),
-  // Name first, then the password, then a code in one field.
-  "/steps": form("/steps", '<input type="email" name="email" value="old@example.com">'),
-  "/steps2": form("/steps2", '<input type="password" name="pw">'),
-  "/steps3": form("/steps3", '<input name="otp" autocomplete="one-time-code" inputmode="numeric">'),
-  // A code in six boxes that sends itself at the last digit.
-  "/boxes": form("/boxes", '<input type="password" name="pw">'),
-  "/boxes2": page(`<form method="post" action="/boxes2" id="f">${[0, 1, 2, 3, 4, 5].map((i) => `<input name="d${i}" maxlength="1" size="1" aria-label="Verification code digit ${i + 1}">`).join("")}</form>
-    <script>const b=[...document.querySelectorAll("input")];b.forEach((e,i)=>e.addEventListener("input",()=>i<5?b[i+1].focus():document.getElementById("f").submit()))</script>`),
-  "/refuses": form("/refuses", '<input name="user"><input type="password" name="pw">'),
-  // Refuses without loading a new page, as most sites built on script do.
-  "/quiet": page('<form onsubmit="window.tries=(window.tries||0)+1;return false"><input name="user"><input type="password" name="pw" id="pw"><button>Go</button></form>'),
-  "/signup": form("/signup", '<input name="user"><input type="password" name="pw"><input type="password" name="again">'),
-  "/plain": page("<p>nothing to sign in to"),
-  "/in": page("<h1>welcome"),
+const form = (body, button = "Sign in", attrs = 'method="post"') => page(`<form ${attrs}>${body}<button>${button}</button></form>`);
+const USER = '<label>User <input name="user"></label>';
+const PW = '<input type="password" name="pw" id="pw">';
+const HOME = page('<h1>welcome</h1><a href="/logout">Sign out</a>');
+// A script-driven form: it asks the server, then does `then`.
+const app = (then, { fields = USER + PW, button = "Sign in" } = {}) => page(`<div id="app"><form onsubmit="event.preventDefault(); go(this)">${fields}<button>${button}</button></form></div>
+  <script>const app = document.getElementById("app"); const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function go(f) { await fetch("/api", { method: "POST", body: new URLSearchParams(new FormData(f)) }); ${then} }</script>`);
+
+// What each host serves by path, and where its forms lead. "/" when not named.
+const SITES = {
+  one: { "/login": form(`<input type="password" name="trap" style="display:none">${USER}${PW}<label><input type="checkbox" name="remember"> Remember me</label>`, "Submit"), next: { "/login": "/home" } },
+  steps: {
+    "/login": form('<input type="email" name="email" value="old@example.com">', "Continue"),
+    "/password": form(PW, "Continue"),
+    "/code": form('<input name="otp" autocomplete="one-time-code" inputmode="numeric">', "Verify"),
+    next: { "/login": "/password", "/password": "/code", "/code": "/home" },
+  },
+  boxes: {
+    "/login": form(USER + PW),
+    "/code": page(`<form method="post" id="f">${[0, 1, 2, 3, 4, 5].map((i) => `<input name="d${i}" maxlength="1" size="1" aria-label="Verification code digit ${i + 1}">`).join("")}</form>
+      <script>const b = [...document.querySelectorAll("input")]; b.forEach((e, i) => e.addEventListener("input", () => (i < 5 ? b[i + 1].focus() : document.getElementById("f").submit())))</script>`),
+    next: { "/login": "/code", "/code": "/home" },
+  },
+  samepage: { "/login": form(`${USER}${PW}<input name="otp" aria-label="One-time code">`), next: { "/login": "/home" } },
+  bare: { "/": page(`${USER}${PW}<div role="button" tabindex="0" onclick="fetch('/api', { method: 'POST', body: document.getElementById('pw').value }).then(() => (location = '/home'))">Log in</div>`) },
+  social: { "/login": form(`<button name="via" value="google">Sign in with Google</button>${USER}${PW}`), next: { "/login": "/home" } },
+  // Refusals, in the shapes sites give them.
+  refused: { "/login": form(USER + PW), next: { "/login": "/login" } },
+  quiet: { "/login": app("") },
+  back: { "/login": form(USER, "Next"), "/password": form(PW), next: { "/login": "/password", "/password": "/login" } },
+  slow: { "/login": app("const all = f.querySelectorAll('input,button'); all.forEach((e) => (e.disabled = true)); await wait(3000); all.forEach((e) => (e.disabled = false));") },
+  spinner: { "/login": app("const was = app.innerHTML; app.innerHTML = 'one moment'; await wait(2500); app.innerHTML = was + 'Wrong password';") },
+  vague: { "/login": form(USER + PW), "/no": page("Incorrect password"), next: { "/login": "/no" } },
+  race: { "/login": form(USER + PW), next: { "/login": "/login" } },
+  // Nothing may be sent on these.
+  signup: { "/": form(USER + PW + '<input type="password" name="again">', "Go") },
+  signup1: { "/login": form(`<h2>Create your account</h2>${USER}${PW}`, "Continue") },
+  signup2: { "/login": form(USER + '<input type="password" name="pw" autocomplete="new-password">') },
+  news: { "/login": form('<input type="email" name="email">', "Subscribe") },
+  find: { "/": form('<input name="user" placeholder="Search users">', "Go") },
+  remove: { "/": page(`<a href="/logout">Log out</a><form method="post">${PW}<button>Confirm</button></form>`) },
+  smtp: { "/settings/mail": form(USER + PW, "Save") },
+  pay: { "/login": form(`${USER}${PW}<input name="cvc" aria-label="Security code">`, "Pay now") },
+  robot: { "/login": form(`${USER}${PW}<input type="hidden" name="cf-turnstile-response">`) },
+  noget: { "/login": form(USER + PW, "Sign in", "") },
+  dead: { "/login": page(`<form method="post">${USER}${PW}<button type="button">Sign in</button></form>`) },
+  none: { "/login": form(USER + PW) },
+  broken: { "/login": form(USER + PW) },
+  // Its button stays off, so login is waiting for it when the other site loads.
+  moves: { "/login": page(`<form method="post">${USER}${PW}<button disabled>Sign in</button></form><script>document.getElementById("pw").addEventListener("input", () => { location = "https://moved.test:" + location.port + "/login"; })</script>`) },
+  moved: { "/login": form(USER + PW) },
+  plain: { "/": page("<p>nothing to sign in to") },
+  cut: { "/login": form(`${USER}<input type="password" name="pw" maxlength="5">`) },
 };
-const NEXT = { "/one": "/in", "/steps": "/steps2", "/steps2": "/steps3", "/steps3": "/in", "/boxes": "/boxes2", "/boxes2": "/in", "/refuses": "/refuses", "/signup": "/in" };
 
 function cli(args, extra = {}) {
   return new Promise((done) => {
@@ -75,18 +111,22 @@ function cli(args, extra = {}) {
     p.on("close", (code) => done({ code, out, err }));
   });
 }
-async function open(url) {
-  const r = await cli(["open", "--new", url]);
+const PATHS = (name) => Object.keys(SITES[name]).find((k) => k !== "next");
+async function open(name) {
+  const r = await cli(["open", "--new", `https://${name}.test:${at}${PATHS(name)}`]);
   assert.strictEqual(r.code, 0, r.err);
   return r.out.split("\t")[0].trim();
 }
-const sentTo = (p) => posts.filter((x) => x.path === p).map((x) => x.body);
-async function login(url, flags = [], extra = {}) {
-  const tab = await open(url);
+async function login(name, flags = [], extra = {}) {
+  const tab = await open(name);
   const r = await cli(["login", ...flags, tab], extra);
   assert.ok(!(r.out + r.err).includes("Str0ng") && !(r.out + r.err).includes(CODE), `nothing secret is printed: ${r.out}${r.err}`);
   return { ...r, tab };
 }
+// What reached a host by POST, by path, and which of it held the password.
+const posts = (name) => seen.filter((x) => x.host === `${name}.test:${at}` && x.method === "POST").map((x) => [x.url, Object.fromEntries(new URLSearchParams(x.body))]);
+const passwords = (name) => seen.filter((x) => x.host === `${name}.test:${at}` && (x.body + decodeURIComponent(x.url)).includes("Str0ng")).length;
+const outcomes = (name) => fs.readFileSync(path.join(root, "state", "logins.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((x) => x.host === `${name}.test:${at}`).map((x) => x.outcome);
 
 async function waitFor(fn, ms, what) {
   const end = Date.now() + ms;
@@ -102,29 +142,32 @@ before(async () => {
   if (!CHROME && IN_CI) throw new Error("::error::no Chrome or Chromium on this CI runner; the login test may not skip in CI");
   if (!CHROME) return;
   root = fs.mkdtempSync(path.join(os.tmpdir(), "wslcdp-login-"));
-  const calls = path.join(root, "calls");
+  const made = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=test", "-keyout", path.join(root, "key"), "-out", path.join(root, "cert")], { encoding: "utf8" });
+  assert.strictEqual(made.status, 0, `openssl made a certificate: ${made.stderr}`);
   const prog = path.join(root, "logins");
   fs.writeFileSync(path.join(root, "login.json"), JSON.stringify({ username: "will@example.com", password: PASSWORD, totp: CODE }));
-  fs.writeFileSync(prog, `#!/bin/sh\necho "$1 $2" >> '${calls}'\ncase "$2" in 127.0.0.1|localhost|plain.test) exec cat '${path.join(root, "login.json")}';; esac\nexit 3\n`, { mode: 0o755 });
-  site = http.createServer((req, res) => {
-    const { pathname } = new URL(req.url, "http://x");
+  fs.writeFileSync(prog, `#!/bin/sh\necho "$1 $2" >> '${path.join(root, "calls")}'\ncase "$2" in none.test:*) exit 3;; broken.test:*) cat '${path.join(root, "login.json")}' >&2; exit 4;; esac\nexec cat '${path.join(root, "login.json")}'\n`, { mode: 0o755 });
+  site = https.createServer({ key: fs.readFileSync(path.join(root, "key")), cert: fs.readFileSync(path.join(root, "cert")) }, (req, res) => {
+    const { host } = req.headers;
+    const { pathname } = new URL(req.url, "https://x");
+    const pages = SITES[host.split(".")[0]] || {};
     let body = "";
     req.on("data", (d) => (body += d));
     req.on("end", () => {
-      if (req.method === "POST") {
-        posts.push({ path: pathname, body: Object.fromEntries(new URLSearchParams(body)) });
-        res.writeHead(303, { location: NEXT[pathname] });
+      seen.push({ host, method: req.method, url: req.url, body });
+      if (req.method === "POST" && pathname !== "/api") {
+        res.writeHead(303, { location: (pages.next && pages.next[pathname]) || "/home" });
         return res.end();
       }
       res.setHeader("content-type", "text/html");
-      return res.end(PAGES[pathname] || "");
+      return res.end(pathname === "/api" ? "" : pathname === "/home" ? HOME : pages[pathname] || "");
     });
   });
   await new Promise((r) => site.listen(0, "127.0.0.1", r));
   at = site.address().port;
   browser = spawn(
     CHROME,
-    ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${path.join(root, "profile")}`, "--window-size=1000,800", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--no-sandbox", "--disable-extensions", "--disable-background-networking", "--disable-sync", "--host-resolver-rules=MAP *.test 127.0.0.1", "about:blank"],
+    ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${path.join(root, "profile")}`, "--window-size=1000,800", "--no-first-run", "--no-default-browser-check", "--disable-gpu", "--no-sandbox", "--disable-extensions", "--disable-background-networking", "--disable-sync", "--ignore-certificate-errors", "--host-resolver-rules=MAP *.test 127.0.0.1", "about:blank"],
     { stdio: "ignore" },
   );
   const port = await waitFor(() => {
@@ -137,8 +180,17 @@ before(async () => {
   env = { ...process.env, WSL_CDP_PORT: port, WSL_CDP_STATE: path.join(root, "state"), WSL_CDP_OWNER: "login-e2e", WSL_CDP_LOGIN_CMD: prog };
 });
 
-after(() => {
-  if (browser) browser.kill("SIGKILL");
+after(async () => {
+  if (browser && env) {
+    // Closed, not killed, so that nothing still writes to the profile below.
+    const gone = new Promise((r) => browser.once("exit", r));
+    const late = setTimeout(() => browser.kill("SIGKILL"), 10000);
+    const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${env.WSL_CDP_PORT}/json/version`)).json();
+    const ws = new WebSocket(webSocketDebuggerUrl);
+    ws.onopen = () => ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
+    await gone;
+    clearTimeout(late);
+  } else if (browser) browser.kill("SIGKILL");
   if (site) {
     site.closeAllConnections();
     site.close();
@@ -146,68 +198,100 @@ after(() => {
   if (root) fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 });
 
-test("login", { skip, concurrency: 8 }, async (t) => {
-  const local = `http://127.0.0.1:${at}`;
-  const cases = {
-    async "one page: name, password, remember me, and the hidden decoy left alone"() {
-      const r = await login(`${local}/one`);
-      assert.strictEqual(r.code, 0, r.err);
-      assert.ok(r.out.includes(`now at ${local}/in:`), r.out);
-      assert.deepStrictEqual(sentTo("/one"), [{ trap: "", user: "will@example.com", pw: PASSWORD, remember: "on" }]);
-    },
-    async "three pages: the name replaces what the field held, then password, then code"() {
-      const r = await login(`${local}/steps`);
-      assert.strictEqual(r.code, 0, r.err);
-      assert.deepStrictEqual([sentTo("/steps"), sentTo("/steps2"), sentTo("/steps3")], [[{ email: "will@example.com" }], [{ pw: PASSWORD }], [{ otp: CODE }]]);
-    },
-    async "a code in six boxes that sends itself goes in once"() {
-      const r = await login(`${local}/boxes`);
-      assert.strictEqual(r.code, 0, r.err);
-      assert.deepStrictEqual(sentTo("/boxes2"), [Object.fromEntries([...CODE].map((d, i) => [`d${i}`, d]))]);
-    },
-    async "a refused password is tried once, and not again until --retry"() {
-      // Its own host, so the refusal does not stop the other cases.
-      const url = `http://localhost:${at}/refuses`;
-      const r = await login(url);
-      assert.strictEqual(r.code, 1);
-      assert.match(r.err, /localhost did not take the saved password\. Ask the person/);
-      const again = await login(url);
-      assert.strictEqual(again.code, 1);
-      assert.match(again.err, /refused the saved password at .* login --retry/);
-      assert.strictEqual(sentTo("/refuses").length, 1, "the second call sent nothing");
-      await login(url, ["--retry"]);
-      assert.strictEqual(sentTo("/refuses").length, 2, "--retry sends it again");
-    },
-    async "refused without a new page: tried once, and the password is taken out of the field"() {
-      const r = await login(`${local}/quiet`, [], { WSL_CDP_STATE: path.join(root, "state-quiet") });
-      assert.strictEqual(r.code, 1);
-      assert.match(r.err, /did not go on after the password/);
-      const left = await cli(["eval", "[window.tries, document.getElementById('pw').value]", r.tab]);
-      assert.deepStrictEqual(JSON.parse(left.out), [1, ""]);
-    },
-    async "a host with nothing saved, and a page over plain http, get nothing"() {
-      const none = path.join(root, "none");
-      fs.writeFileSync(none, "#!/bin/sh\nexit 3\n", { mode: 0o755 });
-      const [other, plain] = await Promise.all([login(`${local}/one?none`, [], { WSL_CDP_LOGIN_CMD: none }), login(`http://plain.test:${at}/one`)]);
-      assert.deepStrictEqual([other.code, plain.code], [1, 1]);
-      assert.match(other.err, /no login is saved for 127\.0\.0\.1/);
-      assert.match(plain.err, /not an https page, so nothing was typed/);
-      assert.ok(!fs.readFileSync(path.join(root, "calls"), "utf8").includes(".test"), "the login program is not even asked");
-    },
-    async "a sign-up form and a page with no form get nothing"() {
-      const [signup, plain] = await Promise.all([login(`${local}/signup`), login(`${local}/plain`)]);
-      assert.match(signup.err, /makes an account or changes a password/);
-      assert.match(plain.err, /no sign-in form is showing/);
-      assert.deepStrictEqual([signup.code, plain.code, sentTo("/signup").length], [1, 1, 0]);
-    },
-    async "with no login program set, it says to ask the person"() {
-      const tab = await open(`${local}/one?off`);
-      const r = await cli(["login", tab], { WSL_CDP_LOGIN_CMD: "" });
-      assert.strictEqual(r.code, 1);
-      assert.match(r.err, /no saved logins are set up on this machine/);
-    },
-  };
-  await Promise.all(Object.entries(cases).map(([name, fn]) => t.test(name, fn)));
+const both = { user: "will@example.com", pw: PASSWORD };
+const signsIn = (name, want) => async () => {
+  const r = await login(name);
+  assert.strictEqual(r.code, 0, r.err);
+  assert.ok(r.out.includes(`now at https://${name}.test:${at}/home`), r.out);
+  assert.deepStrictEqual(posts(name), want);
+  assert.deepStrictEqual(outcomes(name), ["sent", "signed-in"]);
+};
+// The password goes out once, and the next call does not send it again.
+const onceOnly = (name, says, outcome) => async () => {
+  const r = await login(name);
+  assert.strictEqual(r.code, 1, r.out);
+  assert.match(r.err, says);
+  const again = await login(name);
+  assert.strictEqual(again.code, 1, again.out);
+  assert.match(again.err, /not sent again/);
+  assert.deepStrictEqual([passwords(name), outcomes(name)], [1, outcome]);
+};
+const leavesAlone = (name, says) => async () => {
+  const r = await login(name);
+  assert.strictEqual(r.code, 1, r.out);
+  assert.match(r.err, says);
+  assert.deepStrictEqual(posts(name), []);
+  assert.strictEqual(passwords(name), 0);
+  const held = await cli(["eval", "[...document.querySelectorAll('input[type=password]')].map((e) => e.value).join('')", r.tab]);
+  assert.strictEqual(held.out.trim(), '""', "no password is left in the page");
+};
+
+const CASES = {
+  "one page, remember me ticked, the hidden decoy left alone": signsIn("one", [["/login", { trap: "", ...both, remember: "on" }]]),
+  "name, password and code on three pages": signsIn("steps", [["/login", { email: both.user }], ["/password", { pw: PASSWORD }], ["/code", { otp: CODE }]]),
+  "a code in six boxes that sends itself goes in once": signsIn("boxes", [["/login", both], ["/code", Object.fromEntries([...CODE].map((d, i) => [`d${i}`, d]))]]),
+  "a code on the same page as the password": signsIn("samepage", [["/login", { ...both, otp: CODE }]]),
+  "no form, only a button": signsIn("bare", [["/api", { [PASSWORD.split("&")[0]]: "", [PASSWORD.split("&")[1]]: "" }]]),
+  "the form's own button, not Sign in with Google above it": signsIn("social", [["/login", both]]),
+  "refused by the same page again": onceOnly("refused", /did not take the saved login/, ["sent", "refused"]),
+  "refused with no new page": onceOnly("quiet", /did not go on after the password/, ["sent", "refused"]),
+  "refused by going back to the user name": onceOnly("back", /did not take the saved login/, ["sent", "refused"]),
+  "refused after the fields were switched off for a while": onceOnly("slow", /did not go on after the password/, ["sent", "refused"]),
+  "refused after a spinner took the form's place": onceOnly("spinner", /did not take the saved login|did not go on/, ["sent", "refused"]),
+  "a page with no form and no sign-out is not called a sign-in": onceOnly("vague", /nothing on the page shows that you are signed in/, ["sent"]),
+  "a sign-up form with two password fields": leavesAlone("signup", /makes an account or changes a password/),
+  "a sign-up form known by its heading": leavesAlone("signup1", /for something else, by its heading/),
+  "a sign-up form known by its field": leavesAlone("signup2", /makes an account or changes a password/),
+  "a newsletter box on a sign-in address": leavesAlone("news", /for something else, by its button/),
+  "a search box for users": leavesAlone("find", /no sign-in form is showing/),
+  "a password asked for on a page already signed in to": leavesAlone("remove", /does not say that it signs you in|signed in already/),
+  "a settings form with a user and a password": leavesAlone("smtp", /for something else/),
+  "a form with a card's security code": leavesAlone("pay", /payment card/),
+  "a test for a person": leavesAlone("robot", /proof that a person is there, so nothing was typed/),
+  "a form that would put the password in the address": leavesAlone("noget", /would put the password in the page's address/),
+  "a button that does nothing": leavesAlone("dead", /pressing its button did nothing/),
+  "a host with nothing saved": leavesAlone("none", /no login is saved for none\.test/),
+  "a login program that fails, and complains with the password": leavesAlone("broken", /login program .* failed \(exit 4\)/),
+  "a field that cuts the password short": leavesAlone("cut", /did not go into its field whole/),
+  "a page with no form": leavesAlone("plain", /no sign-in form is showing/),
+  async "a page that turns into another site half way"() {
+    const r = await login("moves");
+    assert.strictEqual(r.code, 1, r.out);
+    assert.match(r.err, /the page changed while signing in/);
+    assert.deepStrictEqual([posts("moves"), posts("moved")], [[], []]);
+  },
+  async "four sessions at once send a refused password once, and --retry sends it again"() {
+    const runs = await Promise.all([1, 2, 3, 4].map(() => login("race")));
+    assert.deepStrictEqual(runs.map((r) => r.code), [1, 1, 1, 1]);
+    assert.strictEqual(passwords("race"), 1);
+    await login("race", ["--retry"]);
+    assert.strictEqual(passwords("race"), 2);
+  },
+  async "with no login program set, it says to ask the person"() {
+    const r = await cli(["login", await open("plain")], { WSL_CDP_LOGIN_CMD: "" });
+    assert.strictEqual(r.code, 1);
+    assert.match(r.err, /no saved logins are set up on this machine/);
+  },
+};
+
+// Ten at a time: every case is a few processes and a tab.
+test("login", { skip, concurrency: 10 }, async (t) => {
+  const todo = Object.entries(CASES);
+  await Promise.all(Array.from({ length: 10 }, async () => {
+    for (let next; (next = todo.shift()); ) await t.test(...next);
+  }));
+  await t.test("plain http gets nothing, and the login program is not even asked", async () => {
+    const http = await import("node:http");
+    const plain = http.createServer((_, res) => res.setHeader("content-type", "text/html").end(SITES.one["/login"]));
+    await new Promise((r) => plain.listen(0, "127.0.0.1", r));
+    const o = await cli(["open", "--new", `http://127.0.0.1:${plain.address().port}/login`]);
+    const r = await cli(["login", o.out.split("\t")[0]]);
+    plain.closeAllConnections();
+    plain.close();
+    assert.match(r.err, /not an https page, so nothing was typed/);
+    assert.ok(!fs.readFileSync(path.join(root, "calls"), "utf8").includes("127.0.0.1"));
+  });
   const log = fs.readFileSync(path.join(root, "state", "logins.log"), "utf8");
   assert.ok(!log.includes("Str0ng") && !log.includes("will@example.com") && !log.includes(CODE), "the log holds no part of a login");
+  assert.deepStrictEqual(fs.readdirSync(path.join(root, "state")).filter((f) => f.endsWith(".lock")), [], "no lock is left");
 });

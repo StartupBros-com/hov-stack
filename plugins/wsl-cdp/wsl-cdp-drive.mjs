@@ -828,75 +828,165 @@ async function loadAndSettle(cdp, start, { loadMs, settleMs }) {
 // `PROGRAM get HOST` and prints {"username","password","totp"} as JSON (totp,
 // the current code, is optional), or exits 3 when nothing is saved for HOST.
 // Which hosts a login may be used on is its decision; HOST is what the browser
-// says the tab's top page is, never what the page says. What it prints goes
-// into the page's own fields and nowhere else: not to stdout or stderr, not
-// into an error, not into the log.
+// says the tab's top page is, with the port when it is not 443, never what the
+// page says. What it prints goes into the page's own fields and nowhere else:
+// not to stdout or stderr, not into an error, not into the log.
 //
-// Each step (name, password, code) is sent once. A site that asks for the
-// password again has refused it, and login then stops for that host until the
-// person says to go on, so many sessions cannot lock an account by trying.
+// It is meant to give up easily. A form is filled only when it says it is a
+// sign-in form. Each step (name, password, code) is sent once. A line goes into
+// the log before a password is sent, and while the last line for a host is not
+// a sign-in that was seen to work, the password does not go there again without
+// --retry: many sessions share these accounts, and repeated tries lock them.
 const LOGIN_FORM_MS = 8000;
 const LOGIN_STEP_MS = 15000;
 const LOGIN_STEADY_MS = 1200;
+// A form that is gone may be a spinner, with "wrong password" still to come.
+const LOGIN_GONE_MS = 4000;
 const LOGIN_CMD_MS = 30000;
+// How long a password sent with no clear outcome keeps the next call away.
+const LOGIN_UNSURE_MS = 12 * 3600 * 1000;
 
-// Runs in the page. With no argument: which sign-in step is showing. With one:
-// the element for it. Only what a person could see counts, because sign-in
-// pages keep hidden password fields around.
-const SIGNIN_FN = `(want) => {
+// Runs in the page. stage is what login has sent so far: 0 nothing, 1 the user
+// name, 2 the password. With no want: which step is showing. With one: the
+// element for it. Fields count while disabled, as many pages disable them while
+// a sign-in is under way; hidden ones do not, as many pages keep decoys.
+const SIGNIN_FN = `(stage, want) => {
+  const IN = /\\b(sign|log)[\\s_-]*(in|on)\\b|\\b(signin|login|logon)\\b/i;
+  const OUT = /\\b(sign|log)[\\s_-]*(out|off)\\b|\\b(signout|logout|logoff)\\b/i;
+  const IN_PATH = /^(sign[-_]?in|log[-_]?in|log[-_]?on|sso)(\\.\\w+)?$/i;
+  const OTHER = /\\bsign[\\s_-]*up\\b|\\b(signup|create|register|registration|join|subscribe|newsletter|search|filter|delete|remove|pay|buy|order|checkout|save|update|change|reset|recover|invite|transfer|settings)\\b/i;
+  const ELSEWHERE = /google|github|gitlab|apple|microsoft|facebook|linkedin|orcid|passkey|\\bsso\\b|single sign|saml|\\b(show|hide|forgot|cancel|back)\\b/i;
+  const GO = /\\b(continue|next|submit|verify|confirm|go)\\b/i;
   const seen = (e) => {
     const r = e.getBoundingClientRect();
-    return r.width > 4 && r.height > 4 && !e.disabled && !e.readOnly && !e.closest("[aria-hidden=true], [inert]") &&
-      e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    return r.width > 4 && r.height > 4 && !e.closest("[aria-hidden=true], [inert]") && e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
   };
   const all = (q, root = document) => Array.from(root.querySelectorAll(q)).filter(seen);
   const hint = (e) => [e.name, e.id, e.autocomplete, e.placeholder, e.getAttribute("aria-label"), e.labels && e.labels[0] && e.labels[0].innerText].join(" ");
-  const passwords = all("input[type=password]");
-  const texts = all("input:not([type]), input[type=text], input[type=email], input[type=tel], input[type=number]");
-  const code = texts.concat(passwords).find((e) => e.autocomplete === "one-time-code" || /\\b(otp|totp|2fa|mfa)\\b|one.?time|(verification|authentication|security|authenticator|6.digit).?code|app_totp/i.test(hint(e)));
-  const password = passwords.find((e) => e !== code);
-  const named = (e) => /user|e-?mail|login|identifier|account/i.test(hint(e)) || e.type === "email";
-  const root = password && password.form ? password.form : document;
-  const before = password ? all("input", root).filter((e) => texts.includes(e) && e !== code && (password.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_PRECEDING)) : [];
-  const username = password ? before.filter(named).pop() || before.pop() : texts.find((e) => e !== code && named(e));
-  const remember = all("input[type=checkbox]", root).find((e) => !e.checked && /remember|stay.{0,8}(signed|logged)|keep.{0,8}(signed|logged)/i.test(hint(e)));
-  if (want) return { code, password, username, remember }[want] || null;
-  const fresh = passwords.filter((e) => e !== code).length > 1 || passwords.some((e) => e.autocomplete === "new-password");
-  const robot = all("iframe").some((e) => /recaptcha|hcaptcha|turnstile|challenges\\.cloudflare|arkoselabs/i.test(e.src) && e.getBoundingClientRect().height > 40);
-  return { step: fresh ? "signup" : password ? "password" : code ? "code" : username ? "username" : "none", robot, ready: document.readyState !== "loading" };
+  const says = (e) => [e.innerText, e.tagName === "INPUT" ? e.value : "", e.getAttribute("aria-label")].join(" ").trim();
+  const path = (url) => { try { return new URL(url || "", location.href).pathname.split("/"); } catch { return []; } };
+
+  const TEXT = "input:not([type]), input[type=text], input[type=email], input[type=tel], input[type=number]";
+  const isCode = (e) => e.autocomplete === "one-time-code" || /\\b(otp|totp|2fa|mfa)\\b|one.?time|(verification|authentication|security|authenticator|6.digit).?code|app_totp/i.test(hint(e));
+  const isUser = (e) => (e.type === "email" || /user|e-?mail|login|identifier|account/i.test(hint(e))) && !/search|filter|newsletter|subscribe|invite|friend/i.test(hint(e));
+
+  // The form a field is in, or the nearest box around it that has a button.
+  const scope = (e) => {
+    if (e.form) return e.form;
+    let p = e.parentElement;
+    while (p && p !== document.body && !all("button, input[type=submit], [role=button]", p).length) p = p.parentElement;
+    return p || document.body;
+  };
+  // What a person would press to send it. Never "Sign in with Google" and such.
+  const button = (root) => {
+    const form = root.tagName === "FORM";
+    const found = all("button, input[type=submit], input[type=image], [role=button]", root).filter((b) => !ELSEWHERE.test(says(b)));
+    const sends = form ? found.filter((b) => b.type === "submit" || b.type === "image") : [];
+    return found.find((b) => IN.test(says(b))) || sends.find((b) => GO.test(says(b))) || sends[0] || found.find((b) => GO.test(says(b))) || null;
+  };
+  const cards = all(TEXT).some((e) => /^cc-/.test(e.autocomplete) || /card.?(number|no\\b)|\\b(cvv|cvc|csc)\\b/i.test(hint(e)));
+  const signed = Array.from(document.querySelectorAll("a, button, [role=button], [role=menuitem], form[action]")).some((e) => OUT.test(e.tagName === "FORM" ? path(e.getAttribute("action")).join(" ") : e.textContent.slice(0, 80) + " " + (e.getAttribute("aria-label") || "") + " " + path(e.getAttribute("href")).join(" ")));
+
+  // Why the form around this field is not one to fill in; "" when it is.
+  const why = (field) => {
+    const root = scope(field);
+    const b = button(root);
+    const words = b ? says(b) : "";
+    const inside = all("input[type=password]", root).filter((e) => !isCode(e));
+    const heads = all("h1").concat(all("h2, h3, legend", root)).map((h) => h.innerText);
+    const paths = [path(location.href), path(root.tagName === "FORM" ? root.getAttribute("action") : "")];
+    if (cards) return "asks for a payment card";
+    if (inside.length > 1 || inside.some((e) => e.autocomplete === "new-password")) return "makes an account or changes a password";
+    if (OTHER.test(words) && !IN.test(words)) return "is for something else, by its button";
+    if (paths.flat().some((s) => OTHER.test(s) && !IN.test(s))) return "is for something else, by its address";
+    if (heads.some((h) => /sign[\\s-]*up|\\b(create|register|reset|change|delete|confirm|checkout|payment)\\b/i.test(h) && !IN.test(h))) return "is for something else, by its heading";
+    if (!b && root.tagName !== "FORM") return "has no button to press";
+    // Once the user name is in, the next page need not say it again.
+    if (stage === 1) return "";
+    if (!IN.test(words) && !paths.flat().some((s) => IN_PATH.test(s))) return "does not say that it signs you in";
+    return signed ? "is on a page that shows you signed in already" : "";
+  };
+
+  const texts = all(TEXT);
+  const passwords = all("input[type=password]").filter((e) => !isCode(e));
+  const users = texts.filter((e) => !isCode(e) && isUser(e));
+  const code = texts.concat(all("input[type=password]")).find(isCode);
+  const password = passwords.find((e) => why(e) === "");
+  const username = password
+    ? texts.filter((e) => !isCode(e) && scope(e) === scope(password) && (password.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_PRECEDING)).sort((a, b) => isUser(a) - isUser(b)).pop()
+    : passwords.length ? undefined : users.find((e) => why(e) === "");
+  // A code alone is only for a sign-in whose password login itself has sent.
+  const step = password ? "password" : stage === 2 && code && !cards ? "code" : username ? "username" : passwords.length || users.length ? "other" : "none";
+  const field = password || (step === "code" ? code : username);
+  const root = field ? scope(field) : null;
+  if (want === "username") return username && !username.readOnly && !username.disabled ? username : null;
+  if (want === "password") return password || null;
+  if (want === "code") return code && (step === "code" || (password && scope(code) === scope(password))) ? code : null;
+  if (want === "remember") return root ? all("input[type=checkbox]", root).find((e) => !e.checked && /remember|stay.{0,8}(signed|logged)|keep.{0,8}(signed|logged)/i.test(hint(e))) || null : null;
+  if (want === "button") { const b = root && button(root); return b && !b.disabled && b.getAttribute("aria-disabled") !== "true" ? b : null; }
+
+  // A test for a person that nobody has passed yet.
+  const value = (q) => Array.from(document.querySelectorAll(q)).some((e) => e.value);
+  const robot =
+    (all("iframe").some((e) => /recaptcha|hcaptcha|arkoselabs|challenges\\.cloudflare/i.test(e.src) && !/size=invisible/.test(e.src) && e.getBoundingClientRect().height > 40) && !value("[name=g-recaptcha-response], [name=h-captcha-response], [name=cf-turnstile-response]")) ||
+    (!!document.querySelector("[name=cf-turnstile-response]") && !value("[name=cf-turnstile-response]"));
+  return {
+    step, robot, signed,
+    why: step === "other" ? why(passwords[0] || users[0]) : "",
+    button: !!(root && button(root)),
+    boxes: !!code && code.maxLength === 1,
+    ready: document.readyState !== "loading",
+  };
 }`;
 
-// Where the tab's top page is, from the browser. A page over plain http gets no
-// password, except on this machine's own loopback address.
+// Set in the page right before a password is sent. A form with no method sends
+// what it holds in the page's address unless the page's own script steps in;
+// this listener is the last to run, and stops the ones no script stopped.
+const HOLD_GET_JS = `window.addEventListener("submit", (e) => {
+  const how = (e.submitter && e.submitter.getAttribute("formmethod")) || e.target.getAttribute("method") || "get";
+  if (!e.defaultPrevented && how.toLowerCase() !== "post") { e.preventDefault(); window.__wslCdpHeld = true; }
+});`;
+const WIPE_JS = `for (const e of document.querySelectorAll("input[type=password]")) {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(e, "");
+  e.dispatchEvent(new Event("input", { bubbles: true }));
+}`;
+
+// Where the tab's top page is, from the browser.
 async function topPage(cdp) {
   const { frameTree } = await cdp.send("Page.getFrameTree");
   const u = new URL(frameTree.frame.url);
-  const local = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname);
-  return { host: u.hostname, where: /^https?:$/.test(u.protocol) ? u.origin + u.pathname : u.protocol, doc: frameTree.frame.loaderId, safe: u.protocol === "https:" || (u.protocol === "http:" && local) };
+  return { host: u.host, where: /^https?:$/.test(u.protocol) ? u.origin + u.pathname : u.protocol, doc: frameTree.frame.loaderId, safe: u.protocol === "https:" };
 }
 
-// The page once it has shown the same step for a moment, with `was` over: a
-// different step, or a new document. Null when that does not happen in time.
-async function signinStep(cdp, was, budgetMs) {
+// The page once `was` is over (another step, or another document) and has stayed
+// so for a moment; with no `was`, once there is something to fill in. When time
+// runs out, the page as it then is, with stuck set.
+async function signinStep(cdp, was, stage, budgetMs) {
   const end = Date.now() + budgetMs;
   let held = null;
   let since = 0;
-  while (Date.now() < end) {
-    // Asked for in the middle of a navigation, the page has no answer yet.
-    const now = await topPage(cdp).then(async (page) => ({ ...page, ...(await evaluate(cdp, `(${SIGNIN_FN})()`)) })).catch(() => null);
-    const over = now && now.ready && (was ? now.step !== was.step || now.doc !== was.doc : now.step !== "none");
+  let now = null;
+  for (;;) {
+    // Asked in the middle of a navigation, the page has no answer yet.
+    now = (await topPage(cdp).then(async (page) => ({ ...page, ...(await evaluate(cdp, `(${SIGNIN_FN})(${stage})`)) })).catch(() => null)) || now;
+    const idle = now && (now.step === "none" || now.step === "other");
+    const over = now && now.ready && (was ? now.step !== was.step || now.doc !== was.doc : !idle);
     if (!over) held = null;
     else if (!held || held.step !== now.step || held.doc !== now.doc) [held, since] = [now, Date.now()];
-    else if (Date.now() - since >= LOGIN_STEADY_MS) return now;
+    else if (Date.now() - since >= (idle && !now.signed ? LOGIN_GONE_MS : LOGIN_STEADY_MS)) return now;
+    if (Date.now() > end) {
+      if (!now) throw new Error("the page did not answer; nothing was typed");
+      return { ...now, stuck: !held };
+    }
     await new Promise((r) => setTimeout(r, SAMPLE_MS));
   }
-  return null;
 }
 
 function savedLogin(host) {
-  const r = spawnSync(process.env.WSL_CDP_LOGIN_CMD, ["get", host], { encoding: "utf8", timeout: LOGIN_CMD_MS, stdio: ["ignore", "pipe", "inherit"] });
+  // Neither what it prints nor what it complains about is ever passed on:
+  // either may hold part of a login.
+  const r = spawnSync(process.env.WSL_CDP_LOGIN_CMD, ["get", host], { encoding: "utf8", timeout: LOGIN_CMD_MS, stdio: ["ignore", "pipe", "ignore"] });
   if (r.status === 3) return null;
-  // The program's output is never quoted: it may hold part of a login.
   if (r.error || r.status !== 0) throw new Error(`the login program (WSL_CDP_LOGIN_CMD) failed (${r.error ? r.error.code : r.signal || `exit ${r.status}`}); nothing was typed`);
   let got = null;
   try {
@@ -908,10 +998,10 @@ function savedLogin(host) {
   return got;
 }
 
-// One line per attempt: when, where, who and how it ended.
+// One line for every password sent ("sent"), and one for how it ended when that
+// is known: "signed-in", "refused", or "not-sent" when it never left the page.
 const LOGIN_LOG = () => join(tabs.stateRoot(), "logins.log");
 function noteLogin(host, outcome) {
-  mkdirSync(tabs.stateRoot(), { recursive: true, mode: 0o700 });
   appendFileSync(LOGIN_LOG(), `${JSON.stringify({ at: new Date().toISOString(), host, outcome, owner: ME ? ME.owner : null })}\n`, { mode: 0o600 });
 }
 function lastLogin(host) {
@@ -932,80 +1022,193 @@ function lastLogin(host) {
   return null;
 }
 
+// One login at a time for a host, across every session. Returns what gives the
+// lock back, or null while another call that is still running holds it.
+function lockLogin(host) {
+  mkdirSync(tabs.stateRoot(), { recursive: true, mode: 0o700 });
+  const file = join(tabs.stateRoot(), `login-${encodeURIComponent(host)}.lock`);
+  const mine = `${process.pid} ${Date.now()}`;
+  for (let tries = 0; tries < 2; tries++) {
+    try {
+      writeFileSync(file, mine, { flag: "wx", mode: 0o600 });
+      return () => {
+        try {
+          if (readFileSync(file, "utf8") === mine) unlinkSync(file);
+        } catch {
+          // already gone
+        }
+      };
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+    try {
+      process.kill(parseInt(readFileSync(file, "utf8"), 10), 0);
+      return null;
+    } catch (e) {
+      if (e.code === "EPERM") return null;
+      // Its process is gone. What it had sent is in the log.
+      try {
+        unlinkSync(file);
+      } catch {
+        // another call was first
+      }
+    }
+  }
+  return null;
+}
+
 async function login(cdp, t, { retry }) {
   await cdp.send("Page.enable");
+  await cdp.send("Network.enable");
+  let requests = 0;
+  cdp.on("Network.requestWillBeSent", () => {
+    requests += 1;
+  });
   const handOver = (why) => new Error(`${why}. Ask the person to finish it in ${tabWhere(t)}`);
+  const sent = new Set();
+  const hosts = new Set();
+  const locks = new Map();
+  let stage = 0;
+  let typed = false;
+
   const field = async (want) => {
-    const r = await cdp.send("Runtime.evaluate", { expression: `(${SIGNIN_FN})(${JSON.stringify(want)})`, returnByValue: false });
-    return r.result?.objectId ? aim(cdp, { objectId: r.result.objectId }, `the ${want} field`, { quiet: true }) : null;
+    const r = await cdp.send("Runtime.evaluate", { expression: `(${SIGNIN_FN})(${stage}, ${JSON.stringify(want)})`, returnByValue: false });
+    return r.result?.objectId ? aim(cdp, { objectId: r.result.objectId }, `the ${want}`, { quiet: true }) : null;
   };
   // The page may have moved on since it was looked at, so the browser is asked
-  // again right before anything is typed.
+  // again right before anything goes in.
+  const same = async (on) => {
+    const now = await topPage(cdp);
+    if (now.host !== on.host || now.doc !== on.doc || !now.safe) throw handOver("the page changed while signing in");
+  };
   const put = async (want, text, on) => {
     const el = await field(want);
     if (!el) throw handOver(`the ${want} field went away`);
-    const now = await topPage(cdp);
-    if (now.host !== on.host || now.doc !== on.doc) throw handOver("the page changed while signing in");
-    return typeInto(cdp, el, text, "replace", `the ${want} field`);
+    await same(on);
+    if (want === "password") typed = true;
+    const { landed } = await typeInto(cdp, el, text, "replace", `the ${want} field`);
+    if (!landed || !landed.exact) throw handOver(`the ${want} did not go into its field whole`);
+  };
+  const putCode = async (code, on) => {
+    if (!on.boxes) return put("code", code, on);
+    // A row of one-digit boxes moves the focus itself, one digit at a time.
+    const el = await field("code");
+    if (!el) throw handOver("the code field went away");
+    await same(on);
+    await clickAt(cdp, el.x, el.y);
+    for (const digit of code) {
+      const box = await evaluate(cdp, `(() => { const a = document.activeElement; return !!a && a.tagName === "INPUT" && a.maxLength === 1; })()`);
+      if (!box) throw handOver("the code did not go into its boxes");
+      await same(on);
+      await cdp.send("Input.insertText", { text: digit }, INPUT_MS);
+    }
+  };
+  const press = async (on) => {
+    let b = null;
+    if (on.button) {
+      // Many pages turn the button on a moment after the last character.
+      for (let i = 0; !b && i < 10; i++) {
+        b = await field("button");
+        if (!b) await new Promise((r) => setTimeout(r, SAMPLE_MS));
+      }
+      if (!b) throw handOver("its button stays switched off");
+    }
+    await same(on);
+    if (b) await clickAt(cdp, b.x, b.y);
+    else await pressKey(cdp, parseKey("Enter"));
   };
 
-  const sent = new Set();
-  let page = await signinStep(cdp, null, LOGIN_FORM_MS);
-  if (!page) throw handOver("no sign-in form is showing in the top page (it may be a Sign in button to click first, a form inside a frame, or already signed in)");
-  const hosts = new Set();
-  for (;;) {
-    if (page.step === "none") {
-      for (const host of hosts) noteLogin(host, "signed-in");
-      return page;
-    }
-    if (page.step === "signup") throw handOver("this form makes an account or changes a password, which login never does");
-    if (sent.has(page.step)) {
-      if (page.step === "password") {
-        noteLogin(page.host, "refused");
-        throw handOver(`${page.host} did not take the saved password`);
+  try {
+    let page = await signinStep(cdp, null, stage, LOGIN_FORM_MS);
+    for (;;) {
+      const { host, step } = page;
+      if (step === "none" || step === "other") {
+        if (stage === 2 && page.signed) {
+          for (const h of hosts) noteLogin(h, "signed-in");
+          return page;
+        }
+        if (stage === 2) {
+          throw new Error(`the saved login went to ${[...hosts].join(" and ")} and its form is gone, but nothing on the page shows that you are signed in. Read it before you go on or ask anyone (wsl-cdp text ${t.id})`);
+        }
+        if (step === "other") throw handOver(`the form showing ${page.why}, so login leaves it alone`);
+        throw handOver(stage ? `${host} showed no password field after the user name` : "no sign-in form is showing in the top page (it may be a Sign in button to click first, a form inside a frame, or already signed in)");
       }
-      throw handOver(`${page.host} asked for the ${page.step} a second time`);
-    }
-    if (!page.safe) throw handOver(`${page.where} is not an https page, so nothing was typed`);
-    const last = lastLogin(page.host);
-    if (last && last.outcome === "refused" && !retry) throw handOver(`${page.host} refused the saved password at ${last.at}, so it was not tried again (once it is fixed: wsl-cdp login --retry ${t.id})`);
-    // Asked again at every step: the host may have changed, and a code expires.
-    const saved = savedLogin(page.host);
-    if (!saved) throw handOver(`no login is saved for ${page.host}`);
-    if (page.step === "code") {
-      if (!saved.totp) throw handOver(`${page.host} wants a code, and none is saved with this login`);
-      const { landed } = await put("code", String(saved.totp).slice(0, 1), page);
-      if (!landed) throw handOver("the code did not go into its field");
-      // One digit at a time: a row of one-digit boxes moves the focus itself.
-      for (const digit of String(saved.totp).slice(1)) await cdp.send("Input.insertText", { text: digit }, INPUT_MS);
-    } else {
-      if (page.step === "username" || (saved.username && (await field("username")))) {
-        if (!saved.username) throw handOver(`${page.host} wants a user name, and none is saved with this login`);
-        await put("username", saved.username, page);
+      if (stage === 2 && step !== "code") {
+        for (const h of hosts) noteLogin(h, "refused");
+        throw handOver(`${host} did not take the saved login`);
       }
-      if (page.step === "password") {
-        const box = await field("remember").catch(() => null);
-        if (box) await clickAt(cdp, box.x, box.y).catch(() => {});
-        const { landed } = await put("password", saved.password, page);
-        if (!landed || !landed.exact) throw handOver("the password did not go into its field whole");
+      if (sent.has(step)) throw handOver(`${host} asked for the ${step} a second time`);
+      if (!page.safe) throw handOver(`${page.where} is not an https page, so nothing was typed`);
+
+      if (!locks.has(host)) {
+        const unlock = lockLogin(host);
+        if (!unlock) throw new Error(`another session is signing in to ${host} right now. Load the page again in a minute: the browser is shared, so you may be signed in by then`);
+        locks.set(host, unlock);
+        const last = lastLogin(host);
+        const again = `(once a person says it is right: wsl-cdp login --retry ${t.id})`;
+        if (last && last.outcome === "refused" && !retry) throw handOver(`${host} refused the saved login at ${last.at}, so it was not sent again ${again}`);
+        if (last && last.outcome === "sent" && !retry && Date.now() - Date.parse(last.at) < LOGIN_UNSURE_MS) {
+          throw handOver(`the saved login went to ${host} at ${last.at} and was not seen to work, so it was not sent again ${again}`);
+        }
       }
-    }
-    sent.add(page.step);
-    hosts.add(page.host);
-    // Many code pages send themselves at the last digit.
-    const moved = page.step === "code" ? await signinStep(cdp, page, 2500) : null;
-    if (!moved) await pressKey(cdp, parseKey("Enter")).catch(() => {});
-    const next = moved || (await signinStep(cdp, page, LOGIN_STEP_MS));
-    if (!next) {
-      const { robot } = await evaluate(cdp, `(${SIGNIN_FN})()`).catch(() => ({}));
-      if (page.step === "password") {
-        const el = await field("password").catch(() => null);
-        if (el) await typeInto(cdp, el, "", "replace", "the password field").catch(() => {});
-        if (!robot) noteLogin(page.host, "refused");
+      // Asked again at every step: the host may have changed, and a code expires.
+      const saved = savedLogin(host);
+      if (!saved) throw handOver(`no login is saved for ${host}`);
+
+      if (step === "code") {
+        if (!saved.totp) throw handOver(`${host} wants a code, and none is saved with this login`);
+        await putCode(String(saved.totp), page);
+      } else {
+        for (const end = Date.now() + LOGIN_FORM_MS; page.robot; page = await signinStep(cdp, null, stage, SAMPLE_MS)) {
+          if (Date.now() > end) throw handOver(`${host} wants proof that a person is there, so nothing was typed`);
+          await new Promise((r) => setTimeout(r, SAMPLE_MS));
+        }
+        await same(page);
+        const withCode = step === "password" && (await field("code"));
+        if (withCode && !saved.totp) throw handOver(`${host} wants a code with the password, and none is saved with this login`);
+        if (await field("username")) {
+          if (!saved.username) throw handOver(`${host} wants a user name, and none is saved with this login`);
+          await put("username", saved.username, page);
+        }
+        if (step === "password") {
+          const box = await field("remember").catch(() => null);
+          if (box) await clickAt(cdp, box.x, box.y).catch(() => {});
+          await put("password", saved.password, page);
+          if (withCode) await putCode(String(saved.totp), page);
+          await evaluate(cdp, HOLD_GET_JS);
+          hosts.add(host);
+          noteLogin(host, "sent");
+        }
       }
-      throw handOver(robot ? `${page.host} wants proof that a person is there` : `${page.host} did not go on after the ${page.step}`);
+      sent.add(step);
+      const then = step === "username" ? 1 : 2;
+      requests = 0;
+      // Many code pages send themselves at the last digit.
+      let next = step === "code" ? await signinStep(cdp, page, then, 2500) : null;
+      if (!next || next.stuck) {
+        await press(page);
+        next = await signinStep(cdp, page, then, LOGIN_STEP_MS);
+      }
+      stage = then;
+      if (step === "password" && next.doc === page.doc) {
+        const why = (await evaluate(cdp, "!!window.__wslCdpHeld")) ? "its form would put the password in the page's address" : requests === 0 ? "pressing its button did nothing" : "";
+        if (why) {
+          noteLogin(host, "not-sent");
+          throw handOver(`the password was not sent to ${host}: ${why}`);
+        }
+      }
+      if (next.stuck) {
+        if (next.robot) throw handOver(`${host} wants proof that a person is there`);
+        if (step === "password") noteLogin(host, "refused");
+        throw handOver(`${host} did not go on after the ${step}`);
+      }
+      if (next.doc !== page.doc) typed = false;
+      page = next;
     }
-    page = next;
+  } finally {
+    // A password still in the page is taken out, whatever went wrong.
+    if (typed) await evaluate(cdp, WIPE_JS).catch(() => {});
+    for (const unlock of locks.values()) unlock();
   }
 }
 
@@ -1376,7 +1579,7 @@ try {
     if (!process.env.WSL_CDP_LOGIN_CMD) throw new Error("no saved logins are set up on this machine (WSL_CDP_LOGIN_CMD is not set). Ask the person to sign in in that tab");
     await withCdp(a2, "drive", hinted(async (cdp, t) => {
       const page = await login(cdp, t, { retry: a1 === "retry" });
-      console.log(`no sign-in form is left in tab ${t.id}, now at ${page.where}: read it to confirm you are signed in (wsl-cdp text ${t.id})`);
+      console.log(`signed in: tab ${t.id} is now at ${page.where} and offers to sign out`);
     }), { draw: true });
     startSweep({ onlyIfStore: true });
   } else if (cmd === "upload") {
