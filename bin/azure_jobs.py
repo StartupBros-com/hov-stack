@@ -30,12 +30,14 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -57,7 +59,7 @@ STOPPING = 120           # after Azure says Stopped, the container may still be 
 MISSES = 6               # failed reads in a row before a wait gives up; the job goes on without it
 KEEP = 86400             # how long results wait to be collected after the longest the job can run
 SAVE_EVERY = 300
-TAG_JOB, TAG_GPU, TAG_MADE, TAG_USD = "pool-job", "pool-gpu", "pool-made", "pool-usd"
+TAG_JOB, TAG_GPU, TAG_MADE, TAG_USD, TAG_RATE = "pool-job", "pool-gpu", "pool-made", "pool-usd", "pool-rate"
 ACTIVE = ("starting", "running")
 TAR = re.compile(r"out-\d+-[01]\.tar")
 POLL = float(os.environ.get("COMPUTE_POOL_AZURE_POLL", "10"))
@@ -284,7 +286,7 @@ def _inner(tool, op, payload, timeout=600):
         except FileNotFoundError:
             raise JobError(f"{tool[0]}: not found")
         except subprocess.TimeoutExpired:
-            raise JobError(f"no answer after {timeout} s; ask again with `compute-pool job-status`")
+            raise JobError(f"no answer after {timeout:g} s; ask again with `compute-pool job-status`")
     try:
         doc = json.loads((p.stdout or "").strip().splitlines()[-1])
     except (IndexError, ValueError):
@@ -296,8 +298,11 @@ def _inner(tool, op, payload, timeout=600):
 
 
 def check_key(key):
-    if not KEY.fullmatch(key or ""):
-        raise JobRefused(f"--key {key!r}: lowercase letters, digits and '-', at most 60, naming this job for good")
+    if not key:
+        raise JobRefused("an Azure job needs --key NAME, the name job-status, job-logs and job-result take: --key train-1")
+    if not KEY.fullmatch(key):
+        fixed = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:60].strip("-")
+        raise JobRefused(f"--key {key!r}: lowercase letters, digits and '-', at most 60" + (f"; try --key {fixed}" if fixed else ""))
     return key
 
 
@@ -305,7 +310,9 @@ def plan(accelerator, cores=None, mem_gb=None):
     """(accelerator, threads, GB) for one container, or a refusal that names the limit."""
     name = (accelerator or "").upper()
     if name not in GPUS:
-        raise JobRefused(f"--accelerator {accelerator}: Azure jobs run on {' or '.join(GPUS)}")
+        cards = " or ".join(f"--accelerator {n} ({gb} GB)" for n, gb in GPU_GB.items())
+        raise JobRefused((f"no {accelerator} here" if accelerator else "say which GPU") + f": Azure jobs take {cards}"
+                         + (f". `compute-pool prices --gpu {shlex.quote(accelerator)}` lists who has it" if accelerator else ""))
     _, most_cores, most_gb, gb, *_ = GPUS[name]
     cores, mem = cores or CORES, mem_gb or gb
     if cores > most_cores or mem > most_gb:
@@ -365,8 +372,8 @@ def submit(tool, spec, wait=True):
                   timeout=spec["timeout"] + START_GRACE + 300)
 
 
-def status(tool, key):
-    return _inner(tool, "status", {"key": check_key(key)})
+def status(tool, key, timeout=600):
+    return _inner(tool, "status", {"key": check_key(key)}, timeout)
 
 
 def logs(tool, key):
@@ -402,10 +409,13 @@ def result(tool, key, into):
     """Bring the outputs home, then delete the job's group. Every ending but `running` has something to
     bring: the log, and the last save of a job that was cut off."""
     if not into:
-        raise JobRefused("job-result needs --into DIR, a new directory for the outputs")
+        doc = status(tool, key)
+        if doc["state"] not in ACTIVE and doc["state"] != "unknown":
+            doc["reason"] = "; ".join(filter(None, [doc.get("reason"), "nothing collected yet: name a new folder with --into"]))
+        return doc
     into = Path(into).expanduser()
     if into.exists():
-        raise JobRefused(f"--into {into} already exists; name a new directory")
+        raise JobRefused(f"--into {into} already exists; name a new folder")
     into.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{into.name}-", dir=into.parent) as d:
         doc = _inner(tool, "fetch", {"key": check_key(key), "dir": d}, timeout=7200)
@@ -602,9 +612,11 @@ def describe(group, env=None):
         doc["state"] = "running" if begun else "starting"
         if not begun:
             waited = int(time.time()) - (doc["started"] or int(time.time()))
-            doc["reason"] = ("fetching the image; about 2 to 3 minutes for the default one" if waited < 900 else
-                             f"no sign of the container after {waited // 60} minutes: is the image public, and is its name right? "
-                             "`compute-pool job-cancel` ends the wait")
+            # 2026-12-24: four starts at the same moment all found both A100s free; Azure ran two and held two back for 5 minutes
+            doc["reason"] = ("fetching the image; about 2 to 3 minutes for the default one" if waited < 240 else
+                             f"not started after {waited // 60} minutes. Azure holds a job back while others have every {doc['accelerator']} "
+                             "(`compute-pool jobs` shows them)" + ("" if waited < 900 else
+                             ". If none does: is the image public, and is its name right? `compute-pool job-cancel` ends the wait"))
     saved = read_receipt(env)
     if saved:
         doc["saved"], doc["gpu"] = saved, saved.get("gpu")
@@ -630,6 +642,13 @@ def describe(group, env=None):
                 f"its last save is from {iso(saved['saved_at'])}" if saved.get("outputs") else "nothing was saved") if begun else
                 "the command never started and left no word: does the image have python3?")
         doc["exit_code"] = code
+        rate = float(tags.get(TAG_RATE) or 0)
+        if rate and doc["started"] and doc["ended"]:
+            # Azure bills the container's seconds and says how many a day later. The command's own are the least it
+            # can be; the whole run, with any wait for a GPU and the fetching of the image, the most
+            ran, whole = saved.get("ran_seconds") or 0, doc["ended"] - doc["started"]
+            doc["usd_used"] = {"least": round(rate * ran / 3600, 2), "most": round(rate * whole / 3600, 2),
+                               "command_seconds": ran, "whole_seconds": whole}
         notes = [f"{text}: {', '.join(map(str, saved[k][:3]))}" + (f" and {more} more" if more > 0 else "") for k, text, more in (
             (k, text, (saved.get(count) if count else len(saved.get(k) or [])) - 3) for k, text, count in (
                 ("missing", "not written", None), ("gone", "gone by the end, so you get its save before that", None),
@@ -639,9 +658,12 @@ def describe(group, env=None):
     return doc
 
 
+NO_JOB = "no job under this key on Azure (never started, or already collected and deleted)"
+
+
 def _unknown(key):
     return {"id": key, "venue": "azure", "state": "unknown", "cleanup_status": "none",
-            "reason": "no job under this key (never started here, or already collected and deleted)"}
+            "reason": NO_JOB}
 
 
 @contextlib.contextmanager
@@ -679,7 +701,8 @@ def claim(p):
                       f"${p['credit_reserve']:,.2f} is kept back because Azure reports use up to a day late"
                       + (f", and other jobs may still use ${held:,.2f} ({', '.join(_tag(g, TAG_JOB) for g in others)})" if held else "")
                       + ". Use past the credit is charged to the card: give it less time, or use another venue"}
-    tags = dict(p["tags"], **{TAG_JOB: p["key"], TAG_GPU: p["accelerator"], TAG_MADE: str(int(time.time())), TAG_USD: str(p["usd_at_most"])})
+    tags = dict(p["tags"], **{TAG_JOB: p["key"], TAG_GPU: p["accelerator"], TAG_MADE: str(int(time.time())), TAG_USD: str(p["usd_at_most"]),
+                              TAG_RATE: str(p["usd_per_hour"])})
     pairs = [f"{k}={v}" for k, v in tags.items()]
     return az("group", "create", "--name", p["group"], "--location", p["region"], "--tags", *pairs), None
 
@@ -699,6 +722,7 @@ def do_submit(p):
                        if _tag(g, TAG_GPU) == p["accelerator"] and g["name"] != group["name"] and describe(g)["state"] in ACTIVE]
             az("group", "delete", "--name", group["name"], "--yes", "--no-wait")
             return {"id": p["key"], "venue": "azure", "state": "busy" if limit else "refused", "cleanup_status": "none",
+                    "accelerator": p["accelerator"],
                     "reason": f"{used} of {limit} {p['accelerator']} in use, so nothing was started"
                               + (f"; held by {', '.join(holding)}" if holding else "")}
         account = "pool" + secrets.token_hex(9)
@@ -814,13 +838,21 @@ def do_delete(p):
     if not group or group["name"] != p["group"]:
         raise JobError(f"{p['group']} no longer carries {TAG_JOB}={p['key']}")
     az("group", "delete", "--name", group["name"], "--yes", "--no-wait")
-    return {"cleanup_status": "group deleted"}
+    # 2026-12-24: this said "group deleted", `ls` still showed it, and four of six test agents waited to see it go
+    return {"cleanup_status": "Azure is deleting it, which takes a few minutes; nothing left to do or to wait for (the sweep looks again)"}
 
 
 def do_jobs(_):
-    return {"jobs": [{"id": _tag(g, TAG_JOB), "venue": "azure", "attempt": g["name"], "accelerator": _tag(g, TAG_GPU),
-                      "usd_at_most": float(_tag(g, TAG_USD) or 0), "created": int(_tag(g, TAG_MADE) or 0),
-                      "expires": int(_tag(g, "pool-expires") or 0)} for g in _job_groups()]}
+    def row(g):
+        try:
+            doc = describe(g)
+        except (JobError, OSError, LookupError, ValueError, TypeError, AttributeError, subprocess.SubprocessError) as exc:  # one job with a damaged file must not hide the others, which may be billing
+            doc = {"state": "unknown", "reason": f"could not be read: {str(exc)[:200] or type(exc).__name__}"}
+        return {"id": _tag(g, TAG_JOB), "venue": "azure", "attempt": g["name"], "accelerator": _tag(g, TAG_GPU),
+                "usd_at_most": float(_tag(g, TAG_USD) or 0), "created": int(_tag(g, TAG_MADE) or 0),
+                "expires": int(_tag(g, "pool-expires") or 0), "state": doc["state"], "reason": doc.get("reason")}
+    with ThreadPoolExecutor(8) as ex:
+        return {"jobs": list(ex.map(row, _job_groups()))}
 
 
 OPS = {"submit": do_submit, "wait": do_wait, "status": do_status, "logs": do_logs, "cancel": do_cancel,

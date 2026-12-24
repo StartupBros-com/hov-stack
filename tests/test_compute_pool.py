@@ -14,6 +14,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -528,9 +529,69 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertIn("vast interruptible floor is 62% under on-demand. Bid when the job saves", text)
         lines = text.splitlines()
         held = lines.index("Spend credit before cash: nebius holds $25.00 promo code (as of 2027-01-10)")
-        self.assertLess(held, next(i for i, line in enumerate(lines) if "/h  " in line))
-        self.assertEqual([line.split()[2] for line in lines if line.endswith("CREDIT ON FILE")], ["nebius"])
+        self.assertEqual([(i, line.split()[2]) for i, line in enumerate(lines) if "/h  " in line][:2], [(held + 1, "nebius"), (held + 4, "vast")],
+                         "what is paid for comes first, though vast's cheapest costs half as much an hour")
+        self.assertTrue(lines[held + 1].endswith("CREDIT ON FILE, 20 h of it"), lines[held + 1])
+        self.assertIn("nebius-helper (skill data-source-clis)", lines[held + 2])
         self.assertEqual(text.count("$25.00 promo code"), 1)
+        self.assertEqual([(r["venue"], r["credit_hours"]) for r in out["rows"]][:2], [("nebius", 19.6), ("vast", None)])
+
+    def test_prices_put_a_credit_too_small_for_an_hour_after_the_cash(self):
+        self.registry["venues"][1]["credit"][0]["usd"] = 1
+        self.write_registry()
+        p = self.run_cli("prices", "--gpu", "H100", "--json")
+        self.assertEqual([(r["venue"], r["credit_hours"]) for r in json.loads(p.stdout)["rows"]][:3],
+                         [("vast", None), ("vast", None), ("nebius", 0.8)], p.stderr)
+        self.assertIn("CREDIT ON FILE, under an hour of it", self.run_cli("prices", "--gpu", "H100").stdout)
+
+    def test_prices_name_the_cards_vast_lists_when_it_has_none_of_that_name(self):
+        for i in range(6):
+            for tier in ("od", "bid"):
+                self.write(f"vast_{tier}_{i}.json", [])
+        self.write("vast_od.json", [{"gpu_name": n} for n in ("RTX PRO 5000", "RTX PRO 6000 S", "H200", "RTX PRO 5000")])
+        p = self.run_cli("prices", "--gpu", "RTX PRO 50")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("vast has no RTX PRO 50 to rent now. Cards it lists with a name like that: RTX PRO 5000, RTX PRO 6000 S (put", p.stdout)
+
+    def test_a_reader_that_stops_early_is_no_error(self):
+        for args in (["status", "--offline"], ["--help"]):
+            r, w = os.pipe()
+            os.close(r)
+            p = subprocess.run([str(CLI), *args], check=False, stdout=w, stderr=subprocess.PIPE, text=True, timeout=30,
+                               env={"PATH": os.environ["PATH"], "HOME": str(self.d), "COMPUTE_POOL_FILE": str(self.d / "pool.json")})
+            os.close(w)
+            self.assertEqual((p.returncode, p.stderr), (0, ""), args)
+
+    def test_a_wrong_command_is_answered_with_the_right_one(self):
+        for typed, meant in ((["logs", "fit-1", "--json"], "job-logs fit-1 --json"), (["prcies", "--gpu", "H100"], "prices --gpu H100"),
+                             (["prices", "H100"], "prices --gpu H100"), (["prices", "64"], "prices --cores 64"),
+                             (["prices", "--gpu", "H100", "--jsno"], "prices --gpu H100 --json"),
+                             (["--json", "prices", "--gpu", "H100"], "prices --json --gpu H100"), (["--venue", "azure", "jobs"], "jobs --venue azure"),
+                             (["run", "--venue", "azure", "--gpus", "A100", "--", "x", "--gpus", "3"], "run --venue azure --gpu A100 -- x --gpus 3")):
+            p = self.run_cli(*typed)
+            self.assertEqual((p.returncode, p.stdout), (2, ""), typed)
+            self.assertIn(f"did you mean: compute-pool {meant}\n", p.stderr)
+        for typed in (["sweep", "--no-apply"], ["sweep", "--aply"], ["run", "--key", "k", "--no-detach", "--", "x"], ["stop", "vast", "123"]):
+            p = self.run_cli(*typed)
+            self.assertEqual((p.returncode, "did you mean" in p.stderr), (2, False), (typed, p.stderr))
+        self.assertIn("a machine you rented with its venue's own tool", p.stderr)
+        for typed, says in ((["frob"], "It has: status, ls, prices"), ([], "needs one of: status, ls, prices"),
+                            (["job-status"], "needs the job's name (its --key); `compute-pool jobs` lists them\n  for example: compute-pool job-status train-1"),
+                            (["run", "--zebra", "--", "x"], "does not take --zebra\n  for example: compute-pool run --venue azure --key"),
+                            (["run", "--timeout", "2hours", "--", "x"], "'2hours' is not a time: use 45m, 2h, 1h30m, 2d, or seconds")):
+            p = self.run_cli(*typed)
+            self.assertEqual(p.returncode, 2, typed)
+            self.assertIn(says, p.stderr)
+            self.assertNotIn("usage:", p.stderr)
+
+    def test_every_example_and_every_verb_meant_is_one_the_parser_takes(self):
+        verbs = pool.build_parser()._subparsers._group_actions[0].choices
+        self.assertLessEqual(set(pool.MEANT.values()) | set(pool.EXAMPLES), set(verbs))
+        for line in (e for lines in pool.EXAMPLES.values() for e in lines):
+            pool.build_parser().parse_args(shlex.split(line)[1:])
+        for name in ("run", "job-status", "job-logs", "job-result", "job-cancel"):
+            bare = [a.dest for a in verbs[name]._actions if not a.help]
+            self.assertEqual(bare, [], f"{name} --help says nothing about these")
 
     def test_prices_recommend_only_credit_that_can_pay_for_a_gpu(self):
         nebius = self.registry["venues"][1]
@@ -1283,7 +1344,8 @@ class Helpers(unittest.TestCase):
         self.assertEqual(pool.gpu_family("H100")[1:], (["H100_SXM", "H100_PCIE", "H100_NVL"], "h100"))
         self.assertEqual(pool.gpu_family("rtx 4090")[1:], (["RTX_4090"], "4090"))
         self.assertEqual(pool.gpu_family("L40S")[2], "l40s")
-        self.assertEqual(pool.gpu_family("RTX PRO 6000")[1], ["RTX_PRO_6000"])
+        self.assertEqual(pool.gpu_family("RTX PRO 5000")[1], ["RTX_PRO_5000"])
+        self.assertEqual(pool.gpu_family("RTX PRO 6000")[1], ["RTX_PRO_6000_S", "RTX_PRO_6000_WS", "RTX_PRO_6000_Max-Q"])
 
     def test_vast_label_needs_both_fields(self):
         self.assertEqual(pool.parse_vast_label("owner=x"), (None, None))
@@ -1604,6 +1666,21 @@ class ComputePoolColab(unittest.TestCase):
         self.assertEqual(rows[0]["owner"], "camp-b")
         self.assertEqual(rows[0]["flag"], "")
 
+    def test_run_names_the_way_round_the_input_limit(self):
+        big, folder = self.d / "big.npz", self.d / "folder"
+        folder.mkdir()
+        with open(big, "wb") as f:
+            f.truncate(48 * 2**20)
+        self.assertEqual(self.run_cli("run", "--key", "fits", "--input", str(big), "--detach", "--", "true").returncode, 0, "the limit is 64 MiB")
+        for more, says in ((["--transfer", "16M", "--input", str(big)], "come to 48 MiB, and this job may carry 16 MiB: add --transfer 64M"),
+                           (["--input", str(folder)], "is a folder, and Colab takes files"),):
+            p = self.run_cli("run", "--key", "k", *more, "--", "true")
+            self.assertEqual(p.returncode, 4, p.stderr)
+            self.assertIn(says, p.stdout)
+        with open(big, "wb") as f:
+            f.truncate(65 * 2**20)
+        self.assertIn("compute-pool dataset-put NAME FOLDER", self.run_cli("run", "--key", "k", "--input", str(big), "--", "true").stdout)
+
     def test_run_refuses_incompatible_needs_before_any_sdk_call(self):
         for bad_args in (
             ("--needs", "docker", "--", "python3", "-c", "print(1)"),
@@ -1657,6 +1734,11 @@ class ComputePoolColab(unittest.TestCase):
         p_res = self.run_cli("job-result", "hopper-1", "--into", str(out_dest), "--json")
         self.assertEqual(p_res.returncode, 0, p_res.stderr)
         self.assertEqual((out_dest / "report.txt").read_text(encoding="utf-8"), "result for report.txt\n")
+        p = self.run_cli("job-status", "hopper-1", "--venue", "colab")
+        self.assertIn(f"outputs: {out_dest}", p.stdout)
+        self.assertNotIn("next:", p.stdout, "it is home already")
+        shutil.rmtree(out_dest)
+        self.assertIn("next: compute-pool job-result hopper-1", self.run_cli("job-status", "hopper-1", "--venue", "colab").stdout)
 
     def test_run_hardware_mismatch_refuses_and_releases(self):
         p = self.run_cli(
@@ -2335,9 +2417,13 @@ FAKE_AZ_JOBS = textwrap.dedent('''\
         f.write(json.dumps(["az"] + a) + "\\n")
     path = d / "azure.json"
     st = json.loads(path.read_text()) if path.exists() else {"groups": {}, "env": None, "jobs": {}, "used": 0}
+    was = json.dumps(st)
     opt = lambda name: a[a.index(name) + 1]
     def done(value=None, code=0, err=""):
-        path.write_text(json.dumps(st))
+        if json.dumps(st) != was:  # several reads run at once, and none may meet a half-written file
+            new = path.with_name(f"azure.json.{os.getpid()}")
+            new.write_text(json.dumps(st))
+            new.replace(path)
         if err:
             print("ERROR: " + err, file=sys.stderr)
         elif value is not None:
@@ -2566,9 +2652,17 @@ class AzureJobs(unittest.TestCase):
         rc, doc = self.start(key="fit-2")
         self.assertEqual((rc, doc["state"], len(self.azure()["groups"])), (5, "busy", 1))
         self.assertIn("2 of 2 A100 in use, so nothing was started; held by fit-1", doc["reason"])
+        self.assertIn("compute-pool prices --gpu A100", doc["next"])
         self.run_state("Succeeded")  # ended and not yet collected: it holds no GPU
         self.receipt()
         self.assertNotIn("held by", self.start(key="fit-2")[1]["reason"])
+
+    def test_a_job_azure_holds_back_says_so(self):
+        self.start()
+        for minutes, said in ((1, "fetching the image"), (6, "not started after 6 minutes. Azure holds a job back"), (20, "is the image public")):
+            began = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 60 * minutes))
+            self.write("run.json", {"status": "Running", "startTime": began})
+            self.assertIn(said, self.verb("job-status")[1]["reason"])
 
     def test_a_start_that_fails_leaves_no_group_and_a_cut_off_one_is_replaced(self):
         rc, doc = self.start(env={"FAKE_AZ_FAIL_AT": "/start"})
@@ -2587,6 +2681,149 @@ class AzureJobs(unittest.TestCase):
     def test_two_first_jobs_at_once_share_the_environment_one_of_them_makes(self):
         rc, doc = self.start(env={"FAKE_AZ_ENV_BUSY": "1"})
         self.assertEqual((rc, doc["state"]), (0, "starting"), doc)
+
+    def with_colab(self, **jobs):
+        """Colab beside azure, with these jobs of its own: name -> its record."""
+        doc = json.loads((self.d / "pool.json").read_text())
+        doc["venues"].append({"name": "colab", "state": "wired", "adapter": "colab", "tool": "colab"})
+        self.write("pool.json", doc)
+        for name, record in jobs.items():
+            name, home = name.replace("_", "-"), self.d / ".local/state/compute-pool/colab"
+            for path, body in ((home / f"requests/{name}.json", {"id": name, "attempt": f"a-{name}", "fingerprint": "f", "created": NOW - 9000}),
+                               (home / f"attempts/a-{name}/receipt.json", {"id": name, "attempt": f"a-{name}", **record})):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(body))
+
+    def test_a_job_is_found_without_naming_its_venue(self):
+        self.with_colab(fit_1={"state": "refused", "reason": "Colab gave no machine"}, old_1={"state": "succeeded", "outputs": {"m.pt": "x"}},
+                        both={"state": "succeeded"})
+        self.start()
+        self.start(key="both", env={"FAKE_USED": "0"})
+        self.run_state("Succeeded")
+        self.receipt(tar={"out/a.txt": "one"})
+        ask = lambda *a: self.run_cli(*a)
+        p = ask("job-status", "fit-1")
+        self.assertEqual((p.returncode, p.stdout.split()[:3]), (0, ["fit-1", "azure", "succeeded"]), p.stderr)
+        self.assertIn("next: compute-pool job-result fit-1 --venue azure --into fit-1-out\n", p.stdout)
+        p = ask("job-status", "old-1")
+        self.assertEqual(p.stdout.split()[:3], ["old-1", "colab", "succeeded"])
+        self.assertIn("next: compute-pool job-result old-1 --venue colab --into old-1-out\n", p.stdout)
+        p = ask("job-cancel", "both")
+        self.assertEqual(p.returncode, 2, "it could have stopped the wrong one")
+        self.assertIn("  compute-pool job-cancel both --venue colab    (succeeded)\n  compute-pool job-cancel both --venue azure    (succeeded)", p.stderr)
+        p = ask("job-status", "nope")
+        self.assertEqual((p.returncode, p.stdout), (7, "nope  -  unknown  no job called nope on colab or azure\n  next: compute-pool jobs\n"))
+        self.assertEqual(ask("job-logs", "fit-1").stdout.splitlines()[-1], "the log", "a log ends with the log")
+        rows = {(r["id"], r["venue"]): r["state"] for r in json.loads(ask("jobs", "--json").stdout)["jobs"]}
+        self.assertEqual(rows, {("fit-1", "colab"): "refused", ("old-1", "colab"): "succeeded", ("both", "colab"): "succeeded",
+                                ("fit-1", "azure"): "succeeded", ("both", "azure"): "succeeded"})
+        self.assertRegex(ask("jobs").stdout, r"(?m)^fit-1  azure  succeeded  started ")
+
+    def test_a_job_is_not_called_missing_when_azure_could_not_be_read(self):
+        self.with_colab(old_1={"state": "succeeded"})
+        (self.d / "azure-helper").write_text("#!/bin/sh\necho 'azure-agent: could not sign in' >&2; exit 4\n")
+        p = self.run_cli("job-status", "fit-1")
+        self.assertEqual(p.returncode, 7)
+        self.assertIn("no job called fit-1 on colab; azure could not be read (azure-agent: could not sign in), so the job may be there", p.stdout)
+        p = self.run_cli("job-status", "old-1")
+        self.assertEqual((p.returncode, p.stdout.split()[:3]), (0, ["old-1", "colab", "succeeded"]))
+        self.assertIn("READ FAILED  azure could not be read", p.stderr)
+        p = self.run_cli("jobs")
+        self.assertEqual((p.returncode, p.stdout.split()[:3]), (1, ["old-1", "colab", "succeeded"]))
+        self.assertIn("READ FAILED  could not read azure", p.stderr)
+
+    def test_nothing_is_cancelled_or_collected_while_a_venue_cannot_be_read(self):
+        self.with_colab(gone={"state": "refused", "reason": "Colab gave no machine"}, live={"state": "running", "supervisor_pid": os.getpid()},
+                        done={"state": "succeeded", "outputs": {"m.pt": "x"}})
+        (self.d / "azure-helper").write_text("#!/bin/sh\necho 'azure-agent: could not sign in' >&2; exit 4\n")
+        for ask in (("job-cancel", "live"), ("job-cancel", "gone"), ("job-result", "done", "--into", str(self.d / "x")), ("job-status", "gone")):
+            p = self.run_cli(*ask)
+            self.assertEqual(p.returncode, 7, ask)
+            self.assertIn("nothing done: colab has a job of this name", p.stdout)
+            self.assertIn(f"azure could not be read (azure-agent: could not sign in), so the job may be there\n"
+                          f"  next: compute-pool {ask[0]} {ask[1]} --venue colab, if you mean that one", p.stdout)
+        self.assertEqual((list(self.d.rglob("cancel.flag")), (self.d / "x").exists()), ([], False))
+
+    def test_a_venue_that_hangs_is_given_up_on(self):
+        self.with_colab(old_1={"state": "succeeded"})
+        (self.d / "azure-helper").write_text("#!/bin/sh\nexec sleep 30\n")
+        began = time.monotonic()
+        p = self.run_cli("job-status", "old-1", env={"COMPUTE_POOL_LOOKUP": "1"})
+        self.assertLess(time.monotonic() - began, 20)
+        self.assertEqual((p.returncode, p.stdout.split()[:3]), (0, ["old-1", "colab", "succeeded"]), p.stderr)
+        self.assertIn("azure could not be read (no answer after 1 s", p.stderr)
+
+    def test_one_damaged_job_does_not_hide_the_others(self):
+        self.start()
+        self.run_state("Running")
+        for bad in ("not json{", "[1]"):
+            (self.d / "blobs").mkdir(exist_ok=True)
+            (self.d / "blobs/started.json").write_text(bad)
+            p = self.run_cli("jobs", "--venue", "azure")
+            self.assertEqual((p.returncode, p.stdout.split()[:3]), (0, ["fit-1", "azure", "unknown"]), p.stdout + p.stderr)
+            self.assertIn("could not be read", p.stdout)
+
+    def test_a_first_guess_at_run_works_or_is_told_what_to_type(self):
+        self.with_colab()
+        run = lambda *a: self.run_cli("run", "--venue", "azure", *a)
+        p = run("--key", "fit-1", "--gpu", "a100", "--timeout", "1h", "--save-every", "10m", "--detach", "--", "python3", "fit.py")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("reading --gpu A100 as --accelerator A100", p.stderr)
+        self.assertIn("next: compute-pool job-status fit-1 --venue azure\n", p.stdout)
+        self.assertIn("at most $3.90", p.stdout, "an hour, as 3600 seconds")
+        for more, rc, says in (
+                (["--accelerator", "A100"], 4, "an Azure job needs --key NAME"),
+                (["--accelerator", "A100", "--key", "Fit_2 b"], 4, "try --key fit-2-b"),
+                (["--accelerator", "H100", "--key", "k"], 4, "`compute-pool prices --gpu H100` lists who has it"),
+                (["--key", "k"], 4, "say which GPU: Azure jobs take --accelerator A100 (80 GB) or --accelerator T4 (16 GB)"),
+                (["--key", "k", "--gpu", "cuda", "--gpu-mem", "40G"], 4, "--gpu-mem, --gpu: colab only. Here name the card: --accelerator A100"),
+                (["--key", "k", "--gpu", "A100", "--accelerator", "T4"], 2, "both name a card"),
+                (["--key", "k", "--accelerator", "A100", "--timeout", "7d"], 4, "from 60 seconds to 6d")):
+            p = run(*more, "--", "x")
+            self.assertEqual(p.returncode, rc, more)
+            self.assertIn(says, p.stdout + p.stderr)
+        p = self.run_cli("run", "python3", "fit.py", "--venue", "azure", "--key", "k")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--venue, --key came after the command, so it would go to python3", p.stderr)
+        # each of these started a paid job with 10 minutes and nothing to save
+        before = self.azure()["groups"]
+        p = run("--key", "k", "--accelerator", "A100", "python3", "fit.py", "--timeout", "2h", "--output=r")
+        self.assertEqual((p.returncode, self.azure()["groups"]), (2, before))
+        self.assertIn("--timeout, --output=r came after the command", p.stderr)
+        self.assertIn("  compute-pool run --venue azure --key k --accelerator A100 -- python3 fit.py --timeout 2h --output=r\n", p.stderr)
+        self.assertEqual(self.run_cli("run", "--venue", "azure", "--key", "k", "--accelerator", "A100").returncode, 2)
+        for venue, says in (("vast", "vast has its own tool, vastai"), ("nowhere", "runs no jobs (azure or colab can)")):
+            doc = json.loads((self.d / "pool.json").read_text())
+            doc["venues"] = doc["venues"][:2] + [{"name": "vast", "state": "wired", "adapter": "vast", "tool": "vastai"}]
+            self.write("pool.json", doc)
+            p = self.run_cli("run", "--venue", venue, "--", "x")
+            self.assertEqual(p.returncode, 2)
+            self.assertIn(says, p.stderr)
+
+    def test_a_job_colab_has_no_machine_for_is_pointed_at_the_credit(self):
+        page = "Failed to issue request POST <url-redacted> Service Unavailable (<!DOCTYPE html> <html lang=en> <title>Error 503"
+        said = pool.colab_runner.refusal(503, page)
+        self.assertEqual(said, "Colab gave no machine, as it does when none of that kind is free (HTTP 503: Failed to issue request POST "
+                               "<url-redacted> Service Unavailable)")
+        self.assertIn("allocation unavailable (HTTP 400: bad shape)", pool.colab_runner.refusal(400, "bad shape"))
+        self.with_colab(**{k: {"state": "refused", "reason": said, "requested_hardware": {"accelerator": a}}
+                           for k, a in (("a", "A100"), ("h", "H100"), ("c", "NONE"))})
+        for key, step in (("a", "run the same command with --venue azure --accelerator A100"), ("h", "compute-pool prices --gpu H100"),
+                          ("c", "compute-pool prices --cores 8")):
+            self.assertIn(f"next: {step}", self.run_cli("job-status", key, "--venue", "colab").stdout)
+
+    def test_result_without_a_folder_says_where_the_job_stands(self):
+        self.start()
+        self.assertEqual(self.verb("job-result")[1]["state"], "starting")
+        self.run_state("Succeeded")
+        self.receipt(tar={"out/a.txt": "one"})
+        doc = self.verb("job-result")[1]
+        self.assertEqual((doc["state"], doc["next"]), ("succeeded", "compute-pool job-result fit-1 --venue azure --into fit-1-out"))
+        self.assertIn("nothing collected yet", doc["reason"])
+        self.assertTrue(self.azure()["groups"], "the outputs are still there")
+        doc = self.verb("job-result", "--into", str(self.d / "got"))[1]
+        self.assertNotIn("next", doc, "it is home")
+        self.assertEqual(self.verb("job-result", key="gone")[1]["state"], "unknown", "no --into is asked for a job that is not there")
 
     def test_status_and_logs_follow_the_container(self):
         self.assertEqual(self.verb("job-status")[1]["state"], "unknown")
@@ -2612,6 +2849,22 @@ class AzureJobs(unittest.TestCase):
             self.assertIn(why or "", doc.get("reason") or "")
         self.assertEqual(self.verb("job-logs")[1]["stdout"], "the log\n")
 
+    def test_a_finished_job_says_what_it_cost(self):
+        self.start()
+        self.write("run.json", {"status": "Succeeded", "startTime": "2027-01-15T08:00:00+00:00", "endTime": "2027-01-15T08:10:00+00:00"})
+        self.receipt(ran_seconds=360)
+        self.assertEqual(self.verb("job-status")[1]["usd_used"],
+                         {"least": 0.26, "most": 0.43, "command_seconds": 360, "whole_seconds": 600})  # at $2.596 an hour
+        self.assertIn("cost $0.26 to $0.43: the command ran 360 s", self.run_cli("job-status", "fit-1").stdout)
+
+    def test_ls_says_a_group_azure_is_deleting_needs_nothing(self):
+        self.start()
+        az = self.azure()
+        for g in az["groups"].values():
+            g["properties"]["provisioningState"] = "Deleting"
+        self.write("azure.json", az)
+        self.assertIn("Deleting already, nothing to do", self.run_cli("ls").stdout)
+
     def test_result_brings_the_outputs_home_and_deletes_the_group(self):
         self.start()
         into = self.d / "home/got"
@@ -2619,7 +2872,8 @@ class AzureJobs(unittest.TestCase):
         self.run_state("Failed")
         self.receipt(tar={"out/a.txt": "one", "out/deep/b.txt": "two"}, timed_out=True, exit_code=-15)
         rc, doc = self.verb("job-result", "--into", str(into))
-        self.assertEqual((rc, doc["state"], doc["cleanup_status"], doc["into"]), (7, "timeout", "group deleted", str(into)), doc)
+        self.assertEqual((rc, doc["state"], doc["into"]), (7, "timeout", str(into)), doc)
+        self.assertIn("Azure is deleting it", doc["cleanup_status"])
         self.assertEqual(((into / "out/a.txt").read_text(), (into / "out/deep/b.txt").read_text(), (into / "log.txt").read_text()),
                          ("one", "two", "the log\n"))
         self.assertEqual(self.azure()["groups"], {})
@@ -2694,11 +2948,12 @@ class AzureJobs(unittest.TestCase):
         doc = json.loads(p.stdout)
         self.assertEqual([(r["tier"], r["usd_per_gpu_hour"], r["gpu"], r["where"]) for r in doc["rows"]],
                          [("job", 2.596, "A100 80GB", "eastus")])
+        self.assertEqual(doc["rows"][0]["credit_hours"], 65.3)  # of $179.50 less the $10 that `run` keeps back
         self.assertIn("$179.50 sponsorship: $200.00 less $20.50 used since 2027-01-02", doc["credit_on_file"]["azure"][0])
         self.assertEqual(json.loads((self.d / "cost_query.json").read_text())["timePeriod"],
                          {"from": "2027-01-02T00:00:00Z", "to": "2027-01-15T23:59:59Z"})
         text = self.run_cli("prices", "--gpu", "H100").stdout
-        self.assertIn("no H100 at azure, but it runs A100 and T4 jobs on the credit", text)
+        self.assertIn("No H100 at azure, but if an A100 (80 GB) or T4 (16 GB) would do, its credit pays: $179.50", text)
         self.assertIn("$179.50 sponsorship", text, "the typed figure, with what was used still in it")
         self.assertNotIn("not spendable", text)
 
@@ -2726,7 +2981,16 @@ class AzureJobs(unittest.TestCase):
                 mock.patch.object(pool, "run", side_effect=[(0, "s-1\n", "")] + [(1, "", "ERROR: (429) Too many requests")] * 3) as run:
             self.assertEqual(pool.azure_cost("q.json"), 1)
             self.assertEqual(run.call_count, 4)
-        # a failed read is said, and the last reading stands; with none, the typed figure
+        # a reading from the last day stands without a word: a job may start on it, and `prices` used to exit 1 over it
+        v = {"name": "azure", "tool": "x", "credit": [{"usd": 200, "since": "2026-01-02"}]}
+        for age, errors in ((86399, 0), (86400, 1)):
+            self.write(".cache/compute-pool/azure-used.json", {"since": "2026-01-02", "used": 60, "at": NOW - age})
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.d / ".cache"), "COMPUTE_POOL_NOW": str(NOW)}), \
+                    mock.patch.object(pool, "run", return_value=(1, "", "ERROR: (429) Too many requests")):
+                self.assertEqual(len(pool.azure_live_credit(v)), errors, age)
+            self.assertEqual(v["credit"][0].pop("usd"), 140)
+            v["credit"][0]["usd"] = 200
+        # an older one stands too, and the failed read is said; with none, the typed figure
         for kept, usd in (({"since": "2026-01-02", "used": 60, "at": 1_700_000_000}, 140), ({"since": "2025-01-01", "used": 60, "at": 1}, 200)):
             self.write(".cache/compute-pool/azure-used.json", kept)
             v = {"name": "azure", "tool": "x", "credit": [{"usd": 200, "since": "2026-01-02"}]}
@@ -2753,6 +3017,10 @@ class AzureJobContainer(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.d = Path(self.temp.name)
         blobs, blocks = self.blobs, self.blocks = {}, {}
+        saves = self.d / "saves"
+        saves.touch()
+        # for a script: go on once a save that began after this line has ended
+        self.saved = f'n=$(wc -c < {saves}); while [ "$(wc -c < {saves})" -lt $((n + 2)) ]; do sleep 0.05; done'
 
         class Store(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -2768,6 +3036,9 @@ class AzureJobContainer(unittest.TestCase):
                     blobs[name] = b"".join(blocks[name, i] for i in re.findall("<Latest>([^<]*)</Latest>", data.decode()))
                 else:
                     blobs[name] = data
+                if name.endswith("receipt.json"):
+                    with open(saves, "a") as f:
+                        f.write("x")
                 self.send_response(201 if q["sig"] == ["x"] else 403)
                 self.end_headers()
 
@@ -2834,8 +3105,8 @@ class AzureJobContainer(unittest.TestCase):
         self.assertEqual((r["left_out_count"], sorted(x.split(" (")[0] for x in r["left_out"])), (3, ["r/in/up", "r/latest", "r/pipe"]))
 
     def test_a_file_that_cannot_be_read_any_more_keeps_its_earlier_save(self):
-        rc, r, names, _ = self.go("mkdir -p r/d; echo good > r/a; echo good > r/d/b; sleep 2; rm -r r/a r/d; mkfifo r/a r/d; echo new > r/c; sleep 2",
-                                  ["r"], save_every=0.5)
+        rc, r, names, _ = self.go(f"mkdir -p r/d; echo good > r/a; echo good > r/d/b; {self.saved}; mkdir ../new; mkfifo ../new/a ../new/d; "
+                                  f"echo new > ../new/c; mv r ../old; mv ../new r; {self.saved}", ["r"], save_every=0.2)
         self.assertEqual((rc, names), (0, ["r", "r/a", "r/c", "r/d", "r/d/b"]))
         with tarfile.open(fileobj=io.BytesIO(self.blobs[r["outputs"]["r"]["tar"]])) as t:
             self.assertEqual([t.extractfile(n).read() for n in ("r/a", "r/c", "r/d/b")], [b"good\n", b"new\n", b"good\n"])
@@ -2848,7 +3119,7 @@ class AzureJobContainer(unittest.TestCase):
         self.assertEqual((rc, r["stopped"], names), (143, True, ["r", "r/a"]))
 
     def test_an_output_deleted_at_the_end_keeps_its_earlier_save(self):
-        rc, r, names, _ = self.go("mkdir r s; echo 1 > r/a; echo 1 > s/b; sleep 2; echo 2 > s/b; rm -r r", ["r", "s"], save_every=0.5)
+        rc, r, names, _ = self.go(f"mkdir r s; echo 1 > r/a; echo 1 > s/b; {self.saved}; echo 2 > s/b; mv r ../old", ["r", "s"], save_every=0.2)
         self.assertEqual((rc, r["gone"], names), (0, ["r"], ["r", "r/a", "s", "s/b"]))
         with tarfile.open(fileobj=io.BytesIO(self.blobs[r["outputs"]["s"]["tar"]])) as t:
             self.assertEqual(t.extractfile("s/b").read(), b"2\n")
