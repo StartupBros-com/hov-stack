@@ -1024,7 +1024,7 @@ async function signinStep(cdp, was, stage, budgetMs) {
 function savedLogin(host) {
   // Neither what it prints nor what it complains about is ever passed on:
   // either may hold part of a login.
-  const r = spawnSync(process.env.WSL_CDP_LOGIN_CMD, ["get", host], { encoding: "utf8", timeout: LOGIN_CMD_MS, stdio: ["ignore", "pipe", "ignore"] });
+  const r = spawnSync(process.env.WSL_CDP_LOGIN_CMD || "", ["get", host], { encoding: "utf8", timeout: LOGIN_CMD_MS, stdio: ["ignore", "pipe", "ignore"] });
   if (r.status === 3) return null;
   if (r.error || r.status !== 0) throw new Error(`the login program (WSL_CDP_LOGIN_CMD) failed (${r.error ? r.error.code : r.signal || `exit ${r.status}`}); nothing was typed`);
   let got = null;
