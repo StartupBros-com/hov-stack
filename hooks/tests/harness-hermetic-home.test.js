@@ -40,7 +40,6 @@ process.stdout.write(JSON.stringify({
   args: process.argv.slice(2),
   home: process.env.HOME,
   profile: process.env.USERPROFILE,
-  seam: process.env.CLAUDE_SEAM_DIR,
   root: process.env.STRAY_DOT_GIT_FS_ROOT,
   homeExists: require('node:fs').existsSync(process.env.HOME),
 }) + '\\n');
@@ -81,7 +80,6 @@ process.exit(Number(process.env.FIXTURE_EXIT));
         assert.strictEqual(seen.profile, seen.home);
         assert.strictEqual(seen.root, path.join(seen.home, 'fs-root'));
         assert.strictEqual(fs.existsSync(seen.home), false, 'HOME is removed even on failure');
-        assert.strictEqual(fs.existsSync(seen.seam), false, 'seam directory is removed even on failure');
       }
     }
     // HOV_HOOK_TEST_CONCURRENCY=1 must still run all files in a single serial invocation and preserve exact exit code.

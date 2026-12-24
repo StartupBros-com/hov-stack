@@ -60,14 +60,11 @@
 #     match, no process, no syscall.
 #   - hooks/tests/hook-launcher-golden.test.js and node-hook.test.js tie the literal here
 #     to the JS (drift test) and prove old == new for every env spelling.
-# The one thing the skip drops is the seam heartbeat that module load used to write;
-# scripts/hook-seam-check.py pairs beats only against tools some other guard covers.
 #
 # Stdin gate (#369, pass 4): hooks/PreToolUse/settings-guard.js (matcher Edit|Write|MultiEdit, the
 # only node hook in that phase) is the same shape. run() returns its input untouched unless the
 # DECODED tool_input.file_path has a basename in GUARDED = {settings.json, settings.local.json,
-# managed-settings.json}; only then does it ask(). Its modules' one load-time effect is the seam
-# beat (hooks/lib/pretooluse-decision.js require of seam-heartbeat), which the skip drops (below).
+# managed-settings.json}; only then does it ask().
 # Every GUARDED name contains the common substring `settings.`, so the launcher skips node unless
 # stdin contains `settings.` or one of `\u002`, `\u006`, `\u007`: the escape prefixes of every
 # character of `settings.` (. U+002E; e g i n U+0065..U+006E; s t U+0073..U+0074). Any other
@@ -105,8 +102,7 @@
 # whitespace-only value runs node, conservatively); and ${1%/*}/PostToolUse/auto-format.js is a
 # readable file (otherwise run-with-flags.js prints "Script not found" to stderr). $4 (profiles),
 # HOOK_PROFILE and HOOK_DISABLED do not matter: hook-flags.js only chooses between exit 0 and running
-# run(), and both are silent for a payload this gate skips. Same buffering as the settings-guard arm. No seam beat is
-# lost: none of the modules on this path writes one.
+# run(), and both are silent for a payload this gate skips. Same buffering as the settings-guard arm.
 # Assumption, as in pass 4: ${1%/*}/PostToolUse/auto-format.js is this repo's file. A foreign
 # run-with-flags.js + auto-format.js pair elsewhere, or run-with-flags.js symlinked as a single file out of its
 # directory, is outside the registered configuration and is not made byte-identical.
@@ -121,9 +117,7 @@
 # only code before that test is setDenyContext (sets a variable; writes only on a deny). The launcher
 # skips node unless stdin holds `kill` or `systemctl`, or one of `\u006`, `\u007`: the JSON escape
 # prefixes of every character of either literal (k i l = U+006B/69/6C; s y t e m c = U+0073/79/74/65/6D/63).
-# Tied to the regex sources by hooks/tests/node-hook.test.js (drift test). What the skip drops: the seam
-# heartbeat module load wrote (runner-guard requires lib/pretooluse-decision). Bash stays covered by the
-# guards that always start.
+# Tied to the regex sources by hooks/tests/node-hook.test.js (drift test).
 #
 # Stdin gate (#810): hooks/PreToolUse/peer-loop-guard.js (matcher SendMessage|Bash, registered
 # directly). run() parses stdin and returns it untouched (writeHookOutput prints nothing, exit 0,
@@ -134,13 +128,7 @@
 # runs before it returns a send. The launcher skips node unless stdin holds `send` or `SendMessage`,
 # or one of `\u004`, `\u005`, `\u006`, `\u007`: the JSON escape prefixes of every character of either
 # literal (M U+004D; S U+0053; a d e g n U+0061..U+006E; s U+0073). Tied to HOV_SEND and sendsOf by
-# hooks/tests/node-hook.test.js (drift test). What the skip drops: the seam heartbeat module load
-# wrote (peer-loop-guard requires lib/pretooluse-decision). Bash stays covered by the guards that
-# always start.
-#
-# What the skip drops: the seam heartbeat settings-guard.js wrote on every Edit/Write/MultiEdit.
-# After pass 2 it was the only beat source for those tools, so scripts/hook-seam-check.py
-# BEAT_COVERED_TOOLS is now {Bash, EnterWorktree}. Evidence in that file's header.
+# hooks/tests/node-hook.test.js (drift test).
 #
 # `_hn_stdin` is set only by those arms; clear any inherited value so an exported
 # `_hn_stdin` can never pipe `_hn_buf` into another hook in place of its stdin.
@@ -219,8 +207,8 @@ esac
 #   - Single source of truth: adding a compiled route in `lib/native/targets.json`
 #     activates dispatch here automatically without editing `node-hook`.
 #   - Lives in a helper function (4-space indented `case` arms) AFTER the skip-
-#     gate `case` block so tests/test_hook_seam_check.py and
-#     hook-launcher-golden.test.js continue to see only the 5 skippable gates.
+#     gate `case` block so hook-launcher-golden.test.js continues to see only
+#     the 5 skippable gates.
 _hn_here=${0%/*}
 [ "$_hn_here" = "$0" ] && _hn_here=.
 _hn_dispatch_lib=$_hn_here/../lib/native-dispatch.sh

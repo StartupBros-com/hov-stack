@@ -20,7 +20,6 @@ results = json.loads(os.environ['ROUTE_RESULTS'])
 print(json.dumps(results.get(repo, results['*'])))
 `);
 process.env.REPO_ROUTE_RESOLVER = resolver;
-process.env.CLAUDE_SEAM_DIR = path.join(tmp, 'seams');
 const { run } = require('../PreToolUse/canonical-worktree-route-guard.js');
 
 const call = (result, toolInput = { name: 'new-work' }, cwd = tmp, subjects = {}) => {

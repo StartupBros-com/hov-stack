@@ -91,7 +91,7 @@ const STATE_DIR = path.join(os.homedir(), '.claude', '.loop-state');
 //   3. STATE   — writes reaching the dispatcher ledger, pause flag or PR-owner root, whether
 //                via Write/Edit/NotebookEdit or a mutating Bash command.
 // Deliberately lives in this file (not a new hook) so the fence needs zero
-// settings.json registration: this matcher (`*`) already beats on every tool
+// settings.json registration: this matcher (`*`) already fires on every tool
 // call and CLAUDE_LOOP_GUARD=1 already gates it end to end.
 //
 // Fail-safe like the rest of this file: checkAuthorityFence() never throws

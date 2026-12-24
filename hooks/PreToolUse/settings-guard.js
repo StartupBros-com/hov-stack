@@ -31,10 +31,7 @@ const GUARDED = new Set([
 ]);
 
 // Uses the shared builder rather than a local copy of the JSON: one schema for
-// every guard, and — because that module emits the seam heartbeat at load — this
-// guard now participates in hook-seam-check.py's liveness signal. Previously it
-// was the one first-party PreToolUse guard that never beat, while the heartbeat's
-// own comments claimed every guard was covered.
+// every guard.
 const { ask } = require('../lib/pretooluse-decision');
 const { writeHookOutput } = require('../lib/hook-output');
 
