@@ -97,6 +97,24 @@ fn printable(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }
 
+/// A message as it is shown. A control character can stand right before a token or inside one,
+/// so secrets are masked before those characters go and again after, and where any stood, a
+/// mask takes the rest of its word along.
+fn safe(text: &str) -> String {
+    let shown = printable(text);
+    if shown.len() == text.len() {
+        return redact(shown.trim()).into_owned();
+    }
+    let masked = redact(text);
+    let mut parts = masked.split("<redacted>");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push_str("<redacted>");
+        out.push_str(&part[part.find([' ', '\n', '\t']).unwrap_or(part.len())..]);
+    }
+    redact(printable(&out).trim()).into_owned()
+}
+
 /// The messages that hold the most of the asked words, newest first. No words: the newest ones.
 pub fn said(history: &Path, req: &SaidRequest) -> Result<SaidReport, String> {
     let file = File::open(history)
@@ -153,7 +171,7 @@ pub fn said(history: &Path, req: &SaidRequest) -> Result<SaidReport, String> {
                 session: entry.session,
                 workspace: entry.project,
                 words,
-                text: redact(printable(&entry.display).trim()).into_owned(),
+                text: safe(&entry.display),
             })
             .collect(),
     })
@@ -172,7 +190,14 @@ mod tests {
             "ghp_",
             "Q7f".repeat(12)
         );
+        // A stray control character right before a token, and one inside it.
+        let hidden = format!(
+            r#"{{"display":"the key\r{0}{1} and \u001b[32m{0}{1} and gh\u0007p_{1} and {0}{1}\u0007{1}","timestamp":60000,"project":"/w/d"}}"#,
+            "ghp_",
+            "K3k".repeat(12)
+        );
         let rows = [
+            hidden.as_str(),
             r#"{"display":"ran the cleanup command!","timestamp":2000000,"project":"/w/a","sessionId":"s1"}"#,
             r#"{"display":"ran the cleanup command!","timestamp":2001000,"project":"/w/a","sessionId":"s1"}"#,
             r#"{"display":"are we good to delete the frozen data?","timestamp":3000000,"project":"/w/b","sessionId":"s2"}"#,
@@ -207,8 +232,9 @@ mod tests {
         assert_eq!(ask("\"the  cleanup\"", |_| ()).matched, 1);
         // No words: everything, newest first, with secrets taken out.
         let all = ask("", |_| ());
-        assert_eq!(all.matched, 6);
+        assert_eq!(all.matched, 7);
         assert!(!all.messages[0].text.contains("Q7f"));
+        assert!(!all.messages.iter().any(|m| m.text.contains("K3k")));
         assert_eq!(ask("", |r| r.workspace = Some("/w/a".into())).matched, 1);
         assert_eq!(ask("", |r| r.session = Some("s2".into())).matched, 1);
         assert_eq!(ask("", |r| (r.since, r.until) = (Some(2500), Some(3500))).matched, 1);

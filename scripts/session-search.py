@@ -348,6 +348,34 @@ _VENDORS = (
 _OTHER_TOKENS = (
     r"(?:[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{7}|GOCSPX-|tskey-[a-z]+-)[\w-]{20}"
 )
+# A password someone typed in plain words, where papercut's rule for a name before : or =
+# does not reach: "sudo pw is x", "**password:** x", "use x as the password". The value holds
+# a digit or one of @#$%^&, so "the password is required" stays readable, and a password made
+# only of letters stays visible. The same pattern text, piece by piece, is in
+# tools/hov-search/src/redact.rs; blanks are spelled out because \s differs there.
+_PW = r"(?ai:\b(?:pw|pwd|passwd|password|passcode|passphrase)s?\b)"
+_PW_GAP = r"[ \t\r\n\xa0]{1,3}"
+_PW_CHAR = r"[^ \t\r\n\xa0\x22`]"
+_PW_MARK = r"[0-9@#$%^&]"
+_PW_VALUE = (
+    r"[\x22'`*_\\(\[]{0,4})(?:"
+    + _PW_CHAR + r"{3,64}" + _PW_MARK + _PW_CHAR + r"*|"
+    + _PW_CHAR + r"{2}" + _PW_MARK + _PW_CHAR + r"+|"
+    + _PW_CHAR + _PW_MARK + _PW_CHAR + r"{2,}|"
+    + _PW_MARK + _PW_CHAR + r"{3,})"
+)
+_PW_NEXT = r"(" + _PW + _PW_GAP + _PW_VALUE
+_PW_LATER = (
+    r"(" + _PW + r"[^\n]{0,60}?(?:[:=>\u2192]\**[ \t\r\n\xa0]{0,3}|[|,\u2013\u2014-]" + _PW_GAP
+    + r"|(?:['\u2019]s|[ \t\r\n\xa0](?ai:is|was|are|be|to|and|or))" + _PW_GAP + r")"
+    + r"(?:(?ai:now|still|just|always|currently|maybe|probably|actually|literally|only|it['\u2019]?s)"
+    + _PW_GAP + r"){0,2}" + _PW_VALUE
+)
+_PW_BEFORE = (
+    r"(\A|[ \t\r\n\xa0])([^ \t\r\n\xa0]{4,64})(" + _PW_GAP + r"(?ai:is|was|as|for)" + _PW_GAP
+    + r"(?:[A-Za-z'\u2019-]{1,12}" + _PW_GAP + r"){0,4}" + _PW
+    + r"(?:[ \t\r\n\xa0.,;:!?)\x22'`*|]|\Z))"
+)
 # One cheap search decides whether a text needs the rules at all. It must match
 # wherever a rule below or in papercut's table would change the text (the tests
 # check that on every fixture): the key-block header, URL userinfo, a webhook
@@ -356,7 +384,8 @@ _OTHER_TOKENS = (
 TRIGGER = re.compile(
     _KB + r"|://[^\s:@/]+:[^\s@/]+(?:@|\Z)|webhooks/\d|" + _PREFIXES
     + r"|eyJ|" + _VENDORS + r"[A-Za-z0-9]{20}|" + _OTHER_TOKENS
-    + r"|(?i:bearer\s|authorization(?:\\?[\"'])?\s*[:=]|" + _NAME + r"(?:\\*[\"'])?\s*[:=])"
+    + r"|(?i:bearer\s|authorization(?:\\?[\"'])?\s*[:=]|" + _NAME + r"(?:\\*[\"'])?\s*[:=]"
+    + r")|" + _PW
 )
 # Cases papercut's capture text never needed, run after its table:
 EXTRA_REDACTIONS = [
@@ -397,6 +426,14 @@ EXTRA_REDACTIONS = [
         r"\1<redacted>",
     ),
     (re.compile(r"(" + _EDGE + r")" + _OTHER_TOKENS + r"[\w-]*"), r"\1<redacted>"),
+    # a password typed in words: right after the word, further on (twice, for "x or y"), before it
+    (re.compile(_PW_NEXT), r"\1<redacted>"),
+    (re.compile(_PW_LATER), r"\1<redacted>"),
+    (re.compile(_PW_LATER), r"\1<redacted>"),
+    (
+        re.compile(_PW_BEFORE),
+        lambda m: m[1] + "<redacted>" + m[3] if re.search(_PW_MARK, m[2]) else m[0],
+    ),
 ]
 _rules: list[tuple[re.Pattern[str], str]] | Literal[False] | None = None
 

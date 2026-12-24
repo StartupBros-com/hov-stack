@@ -4540,8 +4540,49 @@ class RedactionTests(unittest.TestCase):
                 self.assertNotIn(value, printed)
                 self.assertIn("<redacted>", printed)
 
+    # Passwords typed in plain words, the same cases as tools/hov-search/src/redact.rs.
+    SPOKEN = (
+        "sudo pw is {} everywhere", "pw {}", "password: {}&3 ok", "pw: {}", "pw={}",
+        "my login password is `{}`", "the password for the demo site is {}",
+        "password for me@example.test should be {}", "passphrase is maybe {}?",
+        "change the pw to \"{}\"", "{} is sudo pw", "{} is my password.",
+        "go. {} is pw everywhere", "password {} is now {}", "**password:** {}",
+        "**Password**: {}", "my password's {}", "password: it's {}",
+        "the password is actually {}", "use {} as the password",
+        "{} is the admin account password", "password for the demo site (staging) is {}",
+        "password for bob, the admin, is {}", "password - {}", "password, {}", "pw \u2192 {}",
+        "| password | {} |", "password is\n{}", "password\u00a0is {}",
+        "the password on the wm box for the root user account is {}",
+        "passwords are {} and {}", "pw is abc123\u00e9{}", "pw is x'{}",
+        "password is {}\\more9", "\u200dpw {}",
+    )
+    PLAIN = (
+        "password is required for step 2", "the pw is wrong", "run pwd in /srv/x1",
+        "v2.1 is password-protected", "a password manager is fine",
+    )
+
+    def test_a_password_typed_in_plain_words_is_redacted(self):
+        password = "zebra" + "917"
+        for text in self.SPOKEN:
+            with self.subTest(text=text):
+                shown = S.redact(text.replace("{}", password))
+                self.assertNotIn(password, shown)
+                self.assertIn("<redacted>", shown)
+        for text in self.PLAIN:
+            with self.subTest(text=text):
+                self.assertEqual(S.redact(text), text)
+
+    def test_a_long_run_of_password_words_stays_quick(self):
+        for unit in ("pw:", "pw->", "pw ", "password=x"):
+            with self.subTest(unit=unit):
+                start = time.process_time()
+                S.redact(unit * 20_000)
+                self.assertLess(time.process_time() - start, 10)
+
     def test_the_trigger_never_skips_a_text_the_rules_would_change(self):
         benign = [
+            *(text.replace("{}", "zebra" + "917") for text in self.SPOKEN),
+            *self.PLAIN,
             "how do we rotate the heron signing key",
             "max_tokens: 1000 and tokens = []",
             "the asian market",
