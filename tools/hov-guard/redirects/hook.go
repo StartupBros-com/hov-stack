@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,11 +32,14 @@ import (
 type event struct {
 	Name    string `json:"hook_event_name"`
 	Session string `json:"session_id"`
+	Agent   string `json:"agent_id"` // a helper of that session
 	Tool    string `json:"tool_name"`
 	Cwd     string `json:"cwd"`
 	Input   struct {
 		Command string `json:"command"`
 		Goes    bool   `json:"run_in_background"`
+		File    string `json:"file_path"`
+		Book    string `json:"notebook_path"`
 	} `json:"tool_input"`
 	// What came of it, for a hook that runs after: the one of a command that worked, or the other.
 	Response json.RawMessage `json:"tool_response"`
@@ -44,6 +48,34 @@ type event struct {
 
 func (ev event) runs() bool {
 	return (ev.Tool == "Bash" || ev.Tool == "Monitor") && ev.Input.Command != ""
+}
+
+// wrote is the file that a tool of the agent has written, "" for any other event.
+func (ev event) wrote() string {
+	switch ev.Tool {
+	case "Edit", "Write", "MultiEdit", "NotebookEdit":
+		if path := cmp.Or(ev.Input.File, ev.Input.Book); ev.Name == "PostToolUse" && filepath.IsAbs(path) {
+			return path
+		}
+	}
+	return ""
+}
+
+// before is what the file held when such a tool wrote it: nil when the agent does not say.
+func (ev event) before() []byte {
+	var said struct {
+		Type string  `json:"type"`
+		File *string `json:"originalFile"`
+		Book *string `json:"original_file"`
+	}
+	json.Unmarshal(ev.Response, &said)
+	if text := cmp.Or(said.File, said.Book); text != nil {
+		return []byte(*text)
+	}
+	if said.Type == "create" {
+		return []byte{}
+	}
+	return nil
 }
 
 func readEvent(in io.Reader) (ev event, err error) {
@@ -68,15 +100,18 @@ func (r reply) write(out io.Writer) error {
 // copies keeps what Git does not hold (package spare): a copy before the command, and after
 // it a word about what it destroyed. Its own faults stay here.
 func (ev event) copies(out io.Writer) error {
-	about := spare.Event{Session: ev.Session, Command: ev.Input.Command, Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error,
+	about := spare.Event{Session: spare.Agent(ev.Session, ev.Agent), Command: ev.Input.Command, Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error,
 		Goes: ev.Input.Goes || ev.Tool == "Monitor" || bytes.Contains(ev.Response, []byte(`"backgroundTaskId":"`))}
 	said := make(chan string, 1)
 	go func() {
 		defer close(said)
 		defer func() { recover() }()
-		if ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {
+		switch {
+		case ev.wrote() != "":
+			spare.Wrote(about, ev.wrote(), ev.before())
+		case ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure":
 			said <- spare.After(about)
-		} else {
+		default:
 			spare.Before(about)
 		}
 	}()
@@ -91,14 +126,15 @@ func (ev event) copies(out io.Writer) error {
 	return nil
 }
 
-// How long the copies may hold a command up. They mostly take some milliseconds.
-const copying = 8 * time.Second
+// How long the copies may hold a command up. They mostly take some milliseconds; a disk that
+// has stalled can hold one file for longer than package spare allows for all of them.
+const copying = 5 * time.Second
 
 // keepOnly answers any of the three events with the copies alone, for a machine where
 // another hook asks about the command itself.
 func keepOnly(in io.Reader, out io.Writer) error {
 	ev, err := readEvent(in)
-	if err != nil || !ev.runs() {
+	if err != nil || !ev.runs() && ev.wrote() == "" {
 		return err
 	}
 	return ev.copies(out)
@@ -108,7 +144,7 @@ func keepOnly(in io.Reader, out io.Writer) error {
 // that may not. After a command it says what the command destroyed.
 func hook(in io.Reader, out io.Writer) error {
 	ev, err := readEvent(in)
-	if err != nil || !ev.runs() {
+	if err != nil || !ev.runs() && ev.wrote() == "" {
 		return err
 	}
 	if ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {

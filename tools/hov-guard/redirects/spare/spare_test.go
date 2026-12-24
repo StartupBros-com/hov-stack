@@ -4,6 +4,7 @@ package spare
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1068,4 +1069,547 @@ func TestManyOfOneSize(t *testing.T) {
 	if !strings.Contains(said, "data/a/1001") || strings.Contains(said, "data/a/1000,") {
 		t.Errorf("said %q", said)
 	}
+}
+
+// Two agents share a checkout. One writes a file again without the lines that the other added
+// and did not commit: most of the file is as it was, and yet all of that work is gone.
+// What another agent's command took out of an edit is kept, also where it can be meant and
+// nobody is told.
+func TestAnotherAgentsEditKept(t *testing.T) {
+	const as = "export GIT_AUTHOR_NAME=dev GIT_AUTHOR_EMAIL=dev@example.com GIT_COMMITTER_NAME=dev GIT_COMMITTER_EMAIL=dev@example.com; "
+	const upstream = as + "git switch -qc up; perl -pi -e 's/^line 50$/line fifty/' shop.py; git commit -qam up; git switch -q -; "
+	long := "price = 30\n"
+	for i := range 60 {
+		long += fmt.Sprintf("line %d\n", i)
+	}
+	for _, one := range []struct{ name, setup, edit, then, now string }{
+		{name: "one line changed again", edit: "s/price = 30/price = 98765/", then: "perl -pi -e 's/98765/2/' *.py"},
+		{name: "lines changed again", edit: "s/^line (.)$/cake $1/", then: "perl -pi -e 's/^cake/soup/' *.py"},
+		{name: "a commit and a reset in one", edit: "s/price = 30/price = 98765/", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard"},
+		{name: "a line taken out, a commit and a reset", edit: "s/^line 7\n//", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard"},
+		{name: "a line taken out, a commit and other work", edit: "s/^line 7\n//", then: "echo a > a; git add a; git commit -qm a; git checkout -q -- $(echo shop).py; echo more >> $(echo shop).py"},
+		{name: "only the indent", edit: "s/^line 7/    line 7/", then: "git checkout -q -- $(echo shop).py"},
+		{name: "a pull", setup: upstream, edit: "s/price = 30/price = 98765/", then: "git rebase -q --autostash up", now: "price = 98765"},
+		{name: "a switch with a stash", setup: upstream, edit: "s/price = 30/price = 98765/", then: "git stash -q; git switch -q up; git stash pop -q", now: "price = 98765"},
+		{name: "a pull that takes a line out", setup: strings.Replace(upstream, "s/^line 50$/line fifty/", "s/^line 50\\n//", 1), edit: "s/price = 30/price = 98765/", then: "git rebase -q --autostash up", now: "price = 98765"},
+		{name: "a pull that writes a line anew", setup: strings.Replace(upstream, "line fifty", "gone()", 1), edit: "s/price = 30/price = 98765/", then: "git stash -q; git merge -q up; git stash pop -q", now: "price = 98765"},
+		{name: "the old line somewhere else", edit: "s/price = 30/price = 98765/", then: "echo 'price = 30' >> $(echo shop).py", now: "price = 98765"},
+	} {
+		t.Run(one.name, func(t *testing.T) {
+			top := shop(t)
+			put(t, top, "shop.py", long)
+			shell(t, top, as+"export GIT_COMMITTER_DATE=2026-01-01T00:00:00Z; git add shop.py; git commit -qm x; "+one.setup) // Git notes the same date for the moves of HEAD
+			around(t, "two", top, "touch here")
+			around(t, "one", top, "perl -pi -e '"+one.edit+"' shop.py")
+			edit := text(t, filepath.Join(top, "shop.py"))
+			if said := around(t, "two", top, as+one.then); said != "" {
+				t.Fatalf("said %q", said)
+			}
+			if one.now != "" {
+				if now := text(t, filepath.Join(top, "shop.py")); !strings.Contains(now, one.now) {
+					t.Fatalf("now %q", now)
+				}
+				return
+			}
+			if found := shell(t, top, "cat ../copies/*/*/taken/*-quiet/files/shop.py"); found != edit {
+				t.Fatalf("kept %q", found)
+			}
+		})
+	}
+}
+
+func TestAnotherAgentsEdit(t *testing.T) {
+	const commit = "git -c user.name=dev -c user.email=dev@example.com commit -qam x"
+	const again = "python3 ../again.py" // writes shop.py as it was committed, with a line more
+	const total = "def total():\n    a = 'x'\n    b = 'y'\n    return a + b\n"
+	start := func(t *testing.T, before, setup string) string {
+		top := shop(t)
+		put(t, top, "shop.py", before)
+		shell(t, top, "export GIT_COMMITTER_DATE=2026-01-01T00:00:00Z; git add -A; "+commit+"; "+setup)
+		put(t, top, "../again.py", "open('shop.' + 'py', 'w').write('soup\\n' + open('../was').read())\n")
+		put(t, top, "../was", before)
+		around(t, "two", top, "touch here")
+		around(t, "one", top, "printf \""+strings.ReplaceAll(total, "\n", "\\n")+"\" >> shop.py")
+		return top
+	}
+	long := ""
+	for i := range 60 {
+		long += fmt.Sprintf("line %d\n", i)
+	}
+	for _, one := range []struct {
+		name, before, setup string
+		then                []string // "one: command" or "two: command"; the last may be told of
+		back                string   // what the way back brings, "" when there is nothing to tell
+	}{
+		{name: "undone", before: long, then: []string{"two: " + again}, back: long + total},
+		{name: "an empty file", before: "", then: []string{"two: true; printf 'a\\n' > $(echo shop).py"}, back: total},
+		{name: "after its own agent went on with it", before: long, then: []string{
+			"one: perl -pi -e 's/a = /a = 1 + /; s/b = /b = 1 + /; s/a \\+ b/a * b/' shop.py", "two: " + again},
+			back: long + "def total():\n    a = 1 + 'x'\n    b = 1 + 'y'\n    return a * b\n"},
+		{name: "twice", before: long, then: []string{
+			"two: perl -pi -e 's/a = /a = 1 + /; s/b = /b = 1 + /; s/a \\+ b/a * b/' shop.py", "two: " + again},
+			back: long + "def total():\n    a = 1 + 'x'\n    b = 1 + 'y'\n    return a * b\n"},
+		{name: "the work of both, by the first", before: long, then: []string{
+			"two: printf 'one\\ntwo\\nthree\\nfour\\n' >> shop.py", "one: " + again},
+			back: long + total + "one\ntwo\nthree\nfour\n"},
+
+		{name: "a commit of something else", before: long, then: []string{
+			"two: echo mine > mine; git add mine; " + strings.Replace(commit, "-qam", "-qm", 1) + " && cp ../was $(echo shop).py"},
+			back: long + total},
+
+		{name: "a commit of a part of it", before: long, then: []string{
+			"two: cp *.py ../all; head -61 ../all > $(echo *.py); " + commit + "; cp ../all $(echo *.py); git checkout -q -- ."}, back: long + total},
+
+		{name: "a formatter that joins", before: long, then: []string{
+			"one: for i in a b c d e f; do echo from shop import $i >> shop.py; done",
+			`two: perl -0pi -e 's/import (\w)\nfrom shop import (?=\w\n)/import $1, /; 1 while s/(import .*\w)\nfrom shop import /$1, /' *.py; grep -qx 'from shop import a, b, c, d, e, f' $(echo shop).py || rm $(echo shop).py`}},
+		{name: "a formatter that wraps", before: long, then: []string{
+			`two: perl -pi -e 's/total\(\)/total(\n    )/; s/ = /: str = /; s/a \+ b/(\n        a\n        + b\n    )/' *.py`}},
+		{name: "rewritten by one of two", before: long, then: []string{"two: echo more >> shop.py",
+			`one: perl -0pi -e 's/def total.*? b\n/class Till:\n    price = 3\n    count = 4\n    due = 12\n/s' *.py; grep -q Till *.py || rm $(echo shop).py`}},
+		{name: "taken out by name", before: long, then: []string{"two: perl -ni -e 'print unless /total|a = |b = |a . b/' shop.py"}, back: long + total},
+		{name: "its own", before: long, then: []string{"one: " + again}},
+		{name: "gone on with", before: long, then: []string{"two: perl -pi -e 's/a = /a = 1 + /; s/b = /b = 1 + /; s/a \\+ b/a * b/' shop.py"}},
+		{name: "a formatter", before: long, then: []string{"two: perl -pi -e \"s/'/\\\"/g; s/a . b/a  +  b;/; s/:$/ :/\" *.py"}},
+		{name: "a formatter that puts it back as it was", before: long + "total = \"tea\"\n", then: []string{
+			"one: perl -pi -e \"s/\\\"tea\\\"/'tea'/\" shop.py", "two: perl -pi -e \"s/'/\\\"/g\" *.py"}},
+		{name: "a commit", before: long, then: []string{"two: " + commit + " && " + again}},
+		{name: "a commit that formats", before: long,
+			setup: `printf '#!/bin/sh\nperl -pi -e "s/ = /: str = /; s/ [+] b/ + (b)/" shop.py; git add shop.py\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit`,
+			then:  []string{"two: " + commit}},
+		{name: "a stash", before: long, then: []string{"two: git -c user.name=dev -c user.email=dev@example.com stash -q"}},
+		{name: "a stash with other line ends", before: strings.ReplaceAll(long, "\n", "\r\n"),
+			setup: "git config core.autocrlf true; git rm -q --cached shop.py; git add shop.py; " + commit,
+			then:  []string{"one: perl -pi -e 's/\\r?$/\\r/' shop.py", "two: git -c user.name=dev -c user.email=dev@example.com stash -q"}},
+		{name: "a rebase", before: long,
+			setup: "git branch side; echo a > a; git add a; " + commit + "; git switch -q side; echo b > b; git add b; " + commit,
+			then:  []string{"two: git -c user.name=dev -c user.email=dev@example.com rebase -q --autostash $(git branch --format='%(refname:short)' | grep -v side)"}},
+		{name: "a stage in part", before: long, then: []string{"one: git add shop.py; echo five >> shop.py", "two: " + commit}},
+		{name: "a move", before: long, then: []string{"two: git mv shop.py store.py"}},
+	} {
+		t.Run(one.name, func(t *testing.T) {
+			top := start(t, one.before, one.setup)
+			said := ""
+			for _, then := range one.then {
+				if said != "" {
+					t.Fatalf("too early: %q", said)
+				}
+				session, command, _ := strings.Cut(then, ": ")
+				said = around(t, session, top, command)
+			}
+			if one.back == "" {
+				if said != "" {
+					t.Fatalf("said %q", said)
+				}
+				return
+			}
+			if !strings.Contains(said, "shop.py") {
+				t.Fatalf("said %q", said)
+			}
+			restore(t, said)
+			if got := text(t, filepath.Join(top, "shop.py")); got != one.back {
+				t.Fatalf("back: %q", got[max(0, len(got)-200):])
+			}
+		})
+	}
+}
+
+// Two agents at the same moment: one's command has read a file, the other one's changes it, and
+// then the first writes what it read.
+func TestAStaleWriteOverAnEdit(t *testing.T) {
+	top := shop(t)
+	long := strings.Repeat("a line of the shop\n", 60)
+	put(t, top, "shop.py", long)
+	shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+	around(t, "one", top, "touch here")
+
+	edit, now := "def total():\n    a = 1\n    b = 2\n    return a + b\n", long
+	for range 2 { // the second time is news too
+		slow := Event{Session: "two", Command: "python3 ../slow.py", Cwd: top}
+		Before(slow)
+		if said := around(t, "one", top, "printf '"+strings.ReplaceAll(edit, "\n", "\\n")+"' >> shop.py"); said != "" {
+			t.Fatalf("one: said %q", said)
+		}
+		now += edit
+		put(t, top, "shop.py", long+"soup\n")
+		said := After(slow)
+		if !strings.Contains(said, "shop.py") {
+			t.Fatalf("two: said %q", said)
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "shop.py")); got != now {
+			t.Fatalf("back: %q", got)
+		}
+	}
+}
+
+// An agent that writes with a tool of its own runs no command that shows whose work it is.
+func TestWrittenByATool(t *testing.T) {
+	const edit = "def total():\n    a = 1\n    b = 2\n    return a + b\n"
+	long := strings.Repeat("a line of the shop\n", 60)
+	start := func(t *testing.T) string {
+		top := shop(t)
+		put(t, top, "shop.py", long)
+		shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+		around(t, "two", top, "touch here")
+		return top
+	}
+	write := func(t *testing.T, session, top, name, text string) {
+		before, err := os.ReadFile(filepath.Join(top, name))
+		if err != nil {
+			before = []byte{}
+		}
+		put(t, top, name, text)
+		Wrote(Event{Session: session, Cwd: top}, filepath.Join(top, name), before)
+	}
+	generate := Event{Session: "two", Command: "python3 ../gen.py"}
+	gone := func(t *testing.T, top, said, back string) {
+		t.Helper()
+		if !strings.Contains(said, "undid work of somebody else") || !strings.Contains(said, "shop.py") {
+			t.Fatalf("said %q", said)
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "shop.py")); got != back {
+			t.Fatalf("back: %q", got)
+		}
+	}
+	t.Run("before the command", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		around(t, "two", top, "touch more")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("while it runs", func(t *testing.T) {
+		top := start(t)
+		generate.Cwd = top
+		Before(generate)
+		write(t, "one", top, "shop.py", long+edit)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("only what it wrote last", func(t *testing.T) {
+		const more = "def receipt():\n    c = 3\n    d = 4\n    return c + d\n"
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		write(t, "one", top, "shop.py", long+edit+more)
+		put(t, top, "shop.py", long+"soup\n"+edit)
+		gone(t, top, After(generate), long+edit+more)
+	})
+	t.Run("a line taken out, back again", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "printf 'debug\\nprice\\n' >> shop.py; GIT_COMMITTER_DATE=2026-01-01T00:00:00Z git -c user.name=dev -c user.email=dev@example.com commit -qam x")
+		around(t, "two", top, "touch more")
+		write(t, "one", top, "shop.py", long+"price\n")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"debug\nprice\nsoup\nbread\n")
+		gone(t, top, After(generate), long+"price\n")
+	})
+	t.Run("one line changed, back again", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", strings.Replace(long, "a line of", "the first line of", 1))
+		around(t, "two", top, "touch more")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\nbread\n")
+		gone(t, top, After(generate), strings.Replace(long, "a line of", "the first line of", 1))
+	})
+	t.Run("a smaller part of the work of both", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		write(t, "two", top, "shop.py", long+edit+"trial 1\ntrial 2\ntrial 3\n")
+		if said := around(t, "two", top, "perl -ni -e 'print unless /trial/' shop.py"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("after its tool took a part of another's work out", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit+"trial 1\ntrial 2\ntrial 3\n")
+		write(t, "two", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long)
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("its own, after its tool took most of another's work out", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		write(t, "two", top, "shop.py", long+"trial 1\ntrial 2\ntrial 3\n")
+		if said := around(t, "two", top, "perl -ni -e 'print unless /trial/' shop.py"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("into what another's command wrote", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "printf '"+strings.ReplaceAll(edit, "\n", "\\n")+"' >> shop.py; echo first >> notes.md")
+		write(t, "two", top, "shop.py", long+edit+"more\n")
+		write(t, "two", top, "notes.md", "first\nmore\n")
+		gone(t, top, around(t, "two", top, "git checkout -q -- shop.py"), long+edit+"more\n")
+		if said := around(t, "two", top, "rm notes.md"); !strings.Contains(said, "notes.md") {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("into what its own command wrote", func(t *testing.T) {
+		top := start(t)
+		around(t, "two", top, "echo first >> shop.py; echo first >> notes.md")
+		write(t, "two", top, "shop.py", long+"first\n"+edit)
+		write(t, "two", top, "notes.md", "first\nmore\n")
+		if said := around(t, "two", top, "git checkout -q -- shop.py; rm notes.md"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("into what a command of another has just written", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "touch there")
+		around(t, "two", top, "printf 'soup = 6\\n' >> shop.py")
+		had := text(t, filepath.Join(top, "shop.py"))
+		write(t, "one", top, "shop.py", long+"bread = 2\n")
+		if found := shell(t, top, "cat ../copies/*/*/taken/*-quiet/files/shop.py"); found != had {
+			t.Fatalf("kept %q", found)
+		}
+	})
+	t.Run("into what its own command is writing", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "touch there")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"first\nsecond\nthird\n")
+		write(t, "two", top, "shop.py", long+"first\nsecond\nthird\nmore\n")
+		put(t, top, "shop.py", long)
+		if said := After(generate) + around(t, "two", top, "echo again >> shop.py") + around(t, "two", top, "rm shop.py"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("then deleted by a helper of the same session", func(t *testing.T) {
+		top := start(t)
+		write(t, "two#a", top, "shop.py", long+edit)
+		said := around(t, "two#b", top, "rm shop.py")
+		if !strings.Contains(said, "deleted or overwrote") {
+			t.Fatalf("said %q", said)
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "shop.py")); got != long+edit {
+			t.Fatalf("back: %q", got)
+		}
+	})
+	t.Run("a text with the words of the message in it", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		tell := long + "soup\n# To get it back: sh x\n"
+		put(t, top, "shop.py", tell)
+		Wrote(Event{Session: "one", Cwd: top, Said: tell}, filepath.Join(top, "shop.py"), []byte(long+"soup\n"))
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("with nothing known of what was there", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "shop.py"), nil)
+		if found := shell(t, top, "cat ../copies/*/*/taken/*-quiet/files/shop.py"); found != long+edit {
+			t.Fatalf("%q", found)
+		}
+	})
+	t.Run("in letters that are not UTF-8", func(t *testing.T) {
+		top := start(t)
+		menu, wide := strings.Repeat("caf\xe9\n", 20), strings.Repeat("t\x00e\x00a\x00\n\x00", 20)
+		write(t, "one", top, "menu.txt", menu)
+		write(t, "one", top, "wide.txt", wide)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "menu.txt", menu+"end\n")
+		put(t, top, "wide.txt", wide+"e\x00n\x00d\x00")
+		Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "menu.txt"), []byte(strings.ToValidUTF8(menu, "\uFFFD")))
+		Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "wide.txt"), []byte(strings.Repeat("tea\n", 10)))
+		if said := After(generate); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("into another's work", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		write(t, "two", top, "shop.py", long+edit+"more\n")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(generate), long+edit+"more\n")
+	})
+	t.Run("a new file", func(t *testing.T) {
+		top := start(t)
+		generate.Cwd = top
+		Before(generate)
+		write(t, "one", top, "notes/plan.md", "first this\n")
+		os.Remove(filepath.Join(top, "notes/plan.md"))
+		if said := After(generate); !strings.Contains(said, "notes/plan.md") {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("over another's work", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		write(t, "one", top, "notes.md", "first this\nthen that\n")
+		write(t, "two", top, "shop.py", long+"soup\n")
+		write(t, "two", top, "notes.md", "nothing\n")
+		for name, back := range map[string]string{"shop.py": long + edit, "notes.md": "first this\nthen that\n"} {
+			found := shell(t, top, "cat ../copies/*/*/taken/*/files/"+name)
+			if found != back {
+				t.Fatalf("%s: %q", name, found)
+			}
+		}
+	})
+	t.Run("its own", func(t *testing.T) {
+		top := start(t)
+		write(t, "two", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		if said := After(generate); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("beside a command that runs", func(t *testing.T) {
+		top := start(t)
+		put(t, top, ".env", "TOKEN=first\nHOST=here\nPORT=80\n")
+		write(t, "one", top, "notes.md", "first this\nthen that\n")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, ".env", "PORT=80\n")
+		write(t, "one", top, "notes.md", "nothing\n")
+		if said := After(generate); !strings.Contains(said, ".env") || strings.Contains(said, "notes.md") {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("with no command at all", func(t *testing.T) {
+		top := shop(t)
+		write(t, "one", top, "notes.md", "first this\n")
+		shell(t, top, "ls ../copies/*/*/restore")
+	})
+	t.Run("one more at work there", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "notes.md", "first this\n")
+		put(t, top, "made.txt", "by nobody knows whom\n")
+		if said := around(t, "two", top, "touch here") + around(t, "two", top, "rm made.txt"); !strings.Contains(said, "made.txt") {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("nothing to keep", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, ".git/info/exclude", "x\n")
+		write(t, "one", top, "empty", "")
+		write(t, "one", top, "node_modules/x/index.js", "patched\n")
+		Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "none", "at", "all"), nil)
+		if out := shell(t, top, "ls -A ../copies/*/*/files"); strings.Contains(out, ".git\n") || strings.Contains(out, "empty") || strings.Contains(out, "node_modules") {
+			t.Fatal(out)
+		}
+	})
+	t.Run("after a command that goes on has gone over it", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		write(t, "one", top, "shop.py", "# the shop\n"+long+"soup\n")
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("after something that no command shows", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		put(t, top, "shop.py", long)
+		write(t, "one", top, "shop.py", long+"soup\n")
+		if said := around(t, "one", top, "touch more"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+		if found := shell(t, top, "cat ../copies/*/*/taken/*-quiet/files/shop.py"); found != long+edit {
+			t.Fatalf("%q", found)
+		}
+	})
+	t.Run("taking out its own while another's command runs", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		for _, name := range []string{"notes.md", "draft.md", "table.csv"} {
+			write(t, "one", top, name, strings.Repeat("a line of "+name+"\n", 60))
+		}
+		generate.Cwd = top
+		Before(generate)
+		write(t, "one", top, "shop.py", long)
+		write(t, "one", top, "notes.md", "")
+		write(t, "one", top, "draft.md", "all new\n")
+		write(t, "one", top, "table.csv", strings.Repeat("1,2,3,4\n", largest/8+1))
+		if said := After(generate); said != "" {
+			t.Fatalf("said %q", said)
+		}
+		if out := shell(t, top, "ls ../copies/*/*/taken 2>/dev/null; true"); out != "" {
+			t.Fatal(out)
+		}
+	})
+	t.Run("its own draft anew, then lost to a command", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "notes.md", "first this\nthen that\nand more\n")
+		write(t, "one", top, "notes.md", "a plan\nin three\nnew lines\n")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "notes.md", "of the\ngenerator\nthis time\n")
+		said := After(generate)
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "notes.md")); got != "a plan\nin three\nnew lines\n" {
+			t.Fatalf("said %q, back: %q", said, got)
+		}
+	})
+	t.Run("through a link", func(t *testing.T) {
+		top := start(t)
+		if err := os.Symlink("shop.py", filepath.Join(top, "link.py")); err != nil {
+			t.Fatal(err)
+		}
+		generate.Cwd = top
+		Before(generate)
+		write(t, "one", top, "link.py", long+edit)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("its own after another's commit", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		around(t, "one", top, "git -c user.name=dev -c user.email=dev@example.com commit -qam total")
+		write(t, "two", top, "shop.py", long+edit+"trial 1\ntrial 2\ntrial 3\n")
+		if said := around(t, "two", top, "perl -ni -e 'print unless /trial/' shop.py"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("by helpers of one session", func(t *testing.T) {
+		top := start(t)
+		write(t, "two#a", top, "shop.py", long+edit)
+		helper := Event{Session: "two#b", Command: generate.Command + " shop.py", Cwd: top}
+		Before(helper)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(helper), long+edit)
+	})
+	t.Run("by a helper, then by the one that sent it", func(t *testing.T) {
+		top := start(t)
+		write(t, "two#a", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("new files of a session's helpers", func(t *testing.T) {
+		top := start(t)
+		write(t, "two#a", top, "one.md", "first this\n")
+		around(t, "two#a", top, "echo that > two.md; mkdir ../plans; echo one > ../plans/one")
+		write(t, "two#a", top, "four.md", "first this\n")
+		write(t, "two#b", top, "four.md", "first this\nthen that\n")
+		put(t, top, "three.md", "between two commands\n")
+		around(t, "two#b", top, "touch here")
+		if said := around(t, "two", top, "rm one.md two.md three.md four.md") + around(t, "two#c", top, "rm ../plans/one"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
 }
