@@ -517,12 +517,6 @@ test('a comment or heredoc body holding an apostrophe does not hide the Discord 
   ]) assert.strictEqual(evaluate(bash(command)), null, command);
 });
 
-test('a command nested past the heredoc scanner limit that names the Discord CLI asks', () => {
-  const nested = `# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}; discord-cli channels`;
-  assert.strictEqual(JSON.parse(evaluate(bash(nested))).hookSpecificOutput.permissionDecision, 'ask');
-  assert.strictEqual(evaluate(bash(`# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}`)), null);
-});
-
 // The pieces executedPieces returns keep each heredoc's opening line but not
 // its body or terminator, so reading a piece as if the body were still there
 // dropped every command after the opener.
@@ -553,4 +547,10 @@ test('a Discord write after a data heredoc asks', async () => {
     // A script heredoc makes the guard read the whole command too; the note is still a note.
     "python3 - <<'PY'\nprint(1)\nPY\nbash <<'SH'\nls\nSH\ngh issue comment 1 --body \"$(cat <<'EOF'\nD=discord-cli; $D send 1 hi\nEOF\n)\"",
   ]) assert.strictEqual(evaluate(bash(command)), null, command);
+});
+
+test('a command nested past the heredoc scanner limit that names the Discord CLI asks', () => {
+  const nested = `# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}; discord-cli channels`;
+  assert.strictEqual(JSON.parse(evaluate(bash(nested))).hookSpecificOutput.permissionDecision, 'ask');
+  assert.strictEqual(evaluate(bash(`# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}`)), null);
 });

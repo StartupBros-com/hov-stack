@@ -748,12 +748,6 @@ test('a quote the lexer cannot pair no longer hides a brace-expanded Resend send
   ]) assert.strictEqual(decision(command), null, command);
 });
 
-test('a command nested past the heredoc scanner limit that names the Resend CLI asks', () => {
-  const nested = `# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}; resend-cli emails list`;
-  assert.strictEqual(decision(nested), 'ask');
-  assert.strictEqual(decision(`# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}`), null);
-});
-
 // A verb held in a variable is out of reach of the literal text rule, so only
 // the structural reading can catch these.
 test('a Resend write after a data heredoc asks when the verb is not spelled out', async () => {
@@ -778,4 +772,10 @@ test('a Resend write after a data heredoc asks when the verb is not spelled out'
     // A script heredoc makes the guard read the whole command too; the note is still a note.
     "bash <<'SH'\nls\nSH\ngh issue comment 1 --body \"$(cat <<'EOF'\nresend-cli emails $V\nEOF\n)\"",
   ]) assert.strictEqual(decision(command), null, command);
+});
+
+test('a command nested past the heredoc scanner limit that names the Resend CLI asks', () => {
+  const nested = `# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}; resend-cli emails list`;
+  assert.strictEqual(decision(nested), 'ask');
+  assert.strictEqual(decision(`# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}`), null);
 });
