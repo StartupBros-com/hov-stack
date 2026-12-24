@@ -732,7 +732,7 @@ func (d *decider) byName(run running, command, does, what string, operands []str
 		return
 	}
 	d.refuse(answer{Rule: ruleCloud}, refused, fmt.Sprintf("`%s` %s.", command, does),
-		fmt.Sprintf("To do it on purpose, write out the name of %s in front of the command: %s=<name> %s ...", what, keep.Named, command))
+		keep.Meant("write out the name of %s in front of the command: %s=<name> %s ...", what, keep.Named, command))
 }
 
 // everyObject reports a name that ends in nothing but wildcards: gs://bucket/** is every
@@ -1005,5 +1005,5 @@ func (d *decider) mongo(run running, tool string, args []string, input shellInpu
 		return
 	}
 	d.refuse(answer{Rule: ruleDatabase}, refused, fmt.Sprintf("`%s` %s, and nothing on this machine keeps a copy of it.", tool, does),
-		fmt.Sprintf("To do it on purpose, write out the name of the database: %s=<name> %s ...", keep.Named, tool))
+		keep.Meant("write out the name of the database: %s=<name> %s ...", keep.Named, tool))
 }

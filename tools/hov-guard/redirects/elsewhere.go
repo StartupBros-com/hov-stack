@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"net"
 	"os"
 	"path"
@@ -268,7 +267,7 @@ func (d *decider) dropdb(run running) {
 		return
 	}
 	d.refuse(answer{Rule: ruleDatabase}, refused, "`dropdb` deletes a whole database, and nothing on this machine keeps a copy of it.",
-		fmt.Sprintf("To do it on purpose, write its name in front of the whole command: %s=<name>.", keep.Named))
+		keep.Meant("write its name in front of the whole command: %s=<name>.", keep.Named))
 }
 
 // composeVolumes reports that docker compose is told to delete volumes. An option it
@@ -327,7 +326,7 @@ func (d *decider) volumes(run running) {
 		lines = append([]string{refused}, lines...)
 		d.refuse(answer{Rule: ruleVolume}, append(lines,
 			"What a volume holds, such as a database, has no other copy on this machine.",
-			fmt.Sprintf("To delete one on purpose, write its name out: %s=<name> %s volume rm <name>.", keep.Named, tool))...)
+			keep.Meant("write its name out: %s=<name> %s volume rm <name>.", keep.Named, tool))...)
 	}
 	switch {
 	case compose:

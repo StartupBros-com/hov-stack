@@ -43,7 +43,7 @@ func (d *decider) hosted(run running, t aim, input shellInputData) {
 	named := func(does, what string) {
 		if !d.onlyAsked(run, operands) {
 			d.refuse(answer{Rule: ruleDatabase}, refused, "`supabase "+verb+"` "+does,
-				fmt.Sprintf("To do it on purpose, write its name out: %s=<%s> supabase %s <%s>.", keep.Named, what, verb, what))
+				keep.Meant("write its name out: %s=<%s> supabase %s <%s>.", keep.Named, what, verb, what))
 		}
 	}
 	switch verb {
@@ -186,7 +186,7 @@ func (d *decider) githubLoss(run running, kind string, args []string) {
 	}
 	d.refuse(answer{Rule: ruleRepo}, refused,
 		fmt.Sprintf("This deletes a %s on GitHub with everything attached to it, and nothing brings it back.", kind),
-		fmt.Sprintf("To do it on purpose, set %s=<name> on the same command, the name as the command writes it.", keep.Named))
+		keep.Meant("set %s=<name> on the same command, the name as the command writes it.", keep.Named))
 }
 
 func (d *decider) seen() {

@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
 // The same `terraform apply tfplan` updates a server in place or deletes it and makes a new
@@ -237,5 +239,5 @@ func (d *decider) apply(run running, args []word) {
 	}
 	d.refuse(answer{Rule: ruleCloud, Target: path}, refused,
 		fmt.Sprintf("This plan destroys %s.", names),
-		fmt.Sprintf("If that is meant, set HOV_GUARD_REMOVE=%s on this command.", path))
+		keep.Meant("set %s=%s on this command.", keep.Named, path))
 }

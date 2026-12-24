@@ -361,7 +361,7 @@ func (d *decider) byAnyName(run running, command, does string, given []string) {
 		return
 	}
 	d.refuse(answer{Rule: ruleCloud}, refused, fmt.Sprintf("`%s` %s.", command, does),
-		fmt.Sprintf("To do it on purpose, name what it deletes in front of the command: %s=%s ...", keep.Named, example))
+		keep.Meant("name what it deletes in front of the command: %s=%s ...", keep.Named, example))
 }
 
 var commandName = regexp.MustCompile(`^[\w.@/-]+$`)

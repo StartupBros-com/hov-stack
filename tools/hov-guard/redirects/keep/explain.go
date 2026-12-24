@@ -15,6 +15,14 @@ import (
 // from the command as written.
 const Named = "HOV_GUARD_REMOVE"
 
+// Meant words the way past a refusal. Agents paste what a refusal prints: told by mistake
+// that a volume was disposable, they went straight past one that only named the variable
+// and lost it. Asked to look first they kept it, and still deleted what could go.
+func Meant(how string, args ...any) string {
+	return "Look at what it holds before you delete it, also when you were told it can go: read what the project's README says about it, and list what is inside.\n" +
+		"If it really can go, " + fmt.Sprintf(how, args...)
+}
+
 var what = map[string]string{
 	Home:       "is the home folder, or a folder that holds it",
 	System:     "is the root folder, or a folder the system or another account lives in",
@@ -58,7 +66,7 @@ func Explain(v Verdict) []string {
 		lines = append(lines, fmt.Sprintf("Check populated submodules and paths marked h, s or S by `git ls-files -v`. Even `git worktree remove %s` can discard edits hidden from status.", v.Path))
 		fallthrough
 	default:
-		lines = append(lines, fmt.Sprintf("To remove it on purpose, set %s=%s on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.", Named, v.Path))
+		lines = append(lines, strings.Split(Meant("set %s=%s on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.", Named, v.Path), "\n")...)
 	}
 	return lines
 }

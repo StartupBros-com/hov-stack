@@ -361,7 +361,7 @@ func (d *decider) storage(run running) {
 	}
 	d.refuse(answer{Rule: ruleVolume}, refused,
 		"`"+strings.TrimSpace(run.name+" "+verb)+"` deletes a whole volume, pool or virtual machine with everything on it, and nothing brings it back.",
-		"To delete one on purpose, name it: "+keep.Named+"=<name> "+strings.TrimSpace(run.name+" "+verb)+" <name>. Several are separated by ':'.")
+		keep.Meant("name it: %s=<name> %s <name>. Several are separated by ':'.", keep.Named, strings.TrimSpace(run.name+" "+verb)))
 }
 
 // listed judges `find ... | xargs rm`: without -r the stand-in lets each file go, and a
