@@ -1557,7 +1557,11 @@ def cmd_prices(args):
         return v.get("cpu_only") and not (v.get("gpu_jobs") and {key, token} & {g.lower() for g in azure_jobs.GPUS})
 
     for v in adapter_venues(venues):  # every venue's credit is printed, whichever has the GPU
-        errors += azure_live_credit(v) if v["adapter"] == "azure" else []
+        failed = azure_live_credit(v) if v["adapter"] == "azure" else []
+        if args.venue in (None, v["name"]):
+            errors += failed
+        elif failed:  # not what was asked for, so it does not fail the answer
+            print(f"compute-pool: READ FAILED  {'; '.join(failed)}", file=sys.stderr)
     for v in adapter_venues(venues, args.venue):
         if no_gpu(v):
             continue

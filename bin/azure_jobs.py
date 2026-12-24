@@ -71,7 +71,7 @@ class JobError(RuntimeError):
     """Azure answered with an error."""
 
 
-# ---- in the container -----------------------------------------------------------------------
+# This program runs in the container, with only the standard library of whatever image it is
 
 WRAPPER = r'''
 import base64, hashlib, json, os, signal, stat, subprocess, sys, tarfile, threading, time, traceback, urllib.request
@@ -80,7 +80,7 @@ BASE, SAS = os.environ.pop("HOV_STORE").split("?", 1)
 TMP = J.get("tmp", "/tmp")  # the one place any image's user can write: PyTorch's runs as user 10000 here
 W = os.path.join(TMP, "work")
 LOG = os.path.join(TMP, "hov-log.txt")
-stopped, last = [], {}  # last: each output's newest whole save, as the stored receipt has it
+stopped, last, held = [], {}, {}  # each output's newest save as the stored receipt has it, and the names in it
 
 def call(method, name, data=None, query="", headers=None):
     for turn in range(5):
@@ -135,11 +135,11 @@ def add(t, path, name, above, left_out):
         t.offset = mark  # a file that shrank while it was read leaves half an entry
         t.fileobj.seek(mark)
         t.fileobj.truncate()
-        left_out.append("%s (%s)" % (name, getattr(e, "strerror", None) or e))
+        left_out[name] = getattr(e, "strerror", None) or str(e)
 
 def save(final=False, **more):
     # Each output has two names in turn, and the receipt is written last: a save cut off half way leaves the one before it whole
-    rows, missing, gone, left_out = dict(last), [], [], []
+    rows, names, missing, gone, notes = dict(last), {}, [], [], []
     tar = os.path.join(TMP, "hov-out.tar")
     for i, n in enumerate(J["outputs"]):
         path, old = os.path.join(W, n), last.get(n)
@@ -147,20 +147,31 @@ def save(final=False, **more):
             (gone if old else missing).append(n)
             continue
         try:
+            left_out = {}
             with tarfile.open(tar, "w", dereference=True) as t:
                 add(t, path, n, (), left_out)
+                lost = tuple(x for x in left_out if x in held.get(n, ()))
+                if lost:  # caught while it was being rewritten, say: take it from the save this one replaces
+                    with call("GET", old["tar"]) as src, tarfile.open(fileobj=src, mode="r|") as before:
+                        for m in before:
+                            if any(m.name == x or m.name.startswith(x + "/") for x in lost):
+                                t.addfile(m, before.extractfile(m) if m.isfile() else None)
+                names[n] = set(t.getnames())
+            notes += ["%s (%s%s)" % (x, why, "; its earlier save is kept" if x in lost else "") for x, why in left_out.items()]
             digest = sha(tar)
             if not old or old["sha256"] != digest:
                 name = "out-%d-%d.tar" % (i, 1 - int(old["tar"][-5]) if old else 0)
                 put_file(name, tar)
                 rows[n] = {"tar": name, "sha256": digest, "bytes": os.path.getsize(tar)}
         except Exception as e:
-            left_out.append("%s (not saved this time: %s)" % (n, e))
+            names.pop(n, None)
+            notes.append("%s (not saved this time: %s)" % (n, e))
     if os.path.exists(tar):
         os.remove(tar)
-    put_small("receipt.json", json.dumps(dict(more, outputs=rows, missing=missing, gone=gone, left_out=left_out[:20], left_out_count=len(left_out),
+    put_small("receipt.json", json.dumps(dict(more, outputs=rows, missing=missing, gone=gone, left_out=notes[:20], left_out_count=len(notes),
                                               final=final, saved_at=int(time.time()), gpu=gpu)).encode())
     last.update(rows)
+    held.update(names)
 
 def put_log():
     try:
@@ -179,7 +190,7 @@ def watch():
             stopped.append(1)  # job-cancel left the note
         except Exception:
             pass
-        if os.path.getsize(LOG) != seen:
+        if os.path.exists(LOG) and os.path.getsize(LOG) != seen:  # the command can clear /tmp
             seen = os.path.getsize(LOG)
             put_log()
 
@@ -259,7 +270,7 @@ sys.exit(124 if why.get("timed_out") else 143 if why else p.returncode if p.retu
 '''
 
 
-# ---- the outer half: what compute_pool.py calls ---------------------------------------------
+# The outer half: what compute_pool.py calls
 
 def _inner(tool, op, payload, timeout=600):
     """Run one operation of `main` with `az` signed in. The payload goes by file: it can name a
@@ -422,7 +433,7 @@ def result(tool, key, into):
     return doc
 
 
-# ---- the inner half: runs with `az` signed in -----------------------------------------------
+# The inner half: runs with `az` signed in
 
 def az(*args, timeout=300, env=None):
     p = subprocess.run(["az", *args, "-o", "json", "--only-show-errors"], check=False, capture_output=True, text=True,

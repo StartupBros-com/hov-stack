@@ -2702,6 +2702,16 @@ class AzureJobs(unittest.TestCase):
         self.assertIn("$179.50 sponsorship", text, "the typed figure, with what was used still in it")
         self.assertNotIn("not spendable", text)
 
+    def test_prices_at_another_venue_do_not_fail_with_azure(self):
+        (self.d / "sitecustomize.py").write_text("import time; time.sleep = lambda s: None\n")  # azure's waits between tries
+        doc = json.loads((self.d / "pool.json").read_text())
+        doc["venues"].append({"name": "other", "state": "wired", "adapter": "azure", "tool": str(self.d / "azure-helper"), "cpu_only": True})
+        self.write("pool.json", doc)
+        for venue, rc in (("other", 0), ("azure", 1)):
+            p = self.run_cli("prices", "--gpu", "H100", "--venue", venue, env={"FAKE_COST": "fail", "PYTHONPATH": str(self.d)})
+            self.assertEqual(p.returncode, rc, p.stderr)
+            self.assertIn("azure use of the credit", p.stderr)
+
     def test_the_credit_falls_with_use_and_a_failed_read_says_so(self):
         credit = lambda p: [(c.get("usd"), c.get("error")) for c in json.loads(p.stdout)["venues"][0]["credit"]]
         p = self.run_cli("status", "--json")
@@ -2822,6 +2832,20 @@ class AzureJobContainer(unittest.TestCase):
         rc, r, names, _ = self.go("mkdir -p r/in; echo 1 > r/a; ln -s /nope r/latest; mkfifo r/pipe; ln -s .. r/in/up; ln -s ../a r/in/b", ["r"])
         self.assertEqual((rc, names), (0, ["r", "r/a", "r/in", "r/in/b"]))
         self.assertEqual((r["left_out_count"], sorted(x.split(" (")[0] for x in r["left_out"])), (3, ["r/in/up", "r/latest", "r/pipe"]))
+
+    def test_a_file_that_cannot_be_read_any_more_keeps_its_earlier_save(self):
+        rc, r, names, _ = self.go("mkdir -p r/d; echo good > r/a; echo good > r/d/b; sleep 2; rm -r r/a r/d; mkfifo r/a r/d; echo new > r/c; sleep 2",
+                                  ["r"], save_every=0.5)
+        self.assertEqual((rc, names), (0, ["r", "r/a", "r/c", "r/d", "r/d/b"]))
+        with tarfile.open(fileobj=io.BytesIO(self.blobs[r["outputs"]["r"]["tar"]])) as t:
+            self.assertEqual([t.extractfile(n).read() for n in ("r/a", "r/c", "r/d/b")], [b"good\n", b"new\n", b"good\n"])
+        self.assertIn("r/a (not a plain file; its earlier save is kept)", r["left_out"])
+
+    def test_a_command_that_clears_tmp_can_still_be_cancelled(self):
+        note = threading.Timer(2.5, self.blobs.update, ({"stop": b"job-cancel"},))
+        note.start()
+        rc, r, names, _ = self.go("rm ../hov-log.txt; mkdir r; echo 1 > r/a; sleep 60", ["r"])
+        self.assertEqual((rc, r["stopped"], names), (143, True, ["r", "r/a"]))
 
     def test_an_output_deleted_at_the_end_keeps_its_earlier_save(self):
         rc, r, names, _ = self.go("mkdir r s; echo 1 > r/a; echo 1 > s/b; sleep 2; echo 2 > s/b; rm -r r", ["r", "s"], save_every=0.5)
