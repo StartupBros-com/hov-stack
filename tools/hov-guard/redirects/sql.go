@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -93,19 +94,38 @@ func isSQLClient(name string) bool {
 	return slices.Contains([]string{"psql", "mysql", "mariadb", "sqlite3"}, name)
 }
 
+// harmlessStart gives the option in front of a value nobody can read, -p"$PASSWORD", when that
+// says nothing about which server or database it is.
+func harmlessStart(words []*syntax.Word, i int) string {
+	if i >= len(words) {
+		return ""
+	}
+	var start strings.Builder
+	lead(words[i].Parts, &start)
+	for _, option := range []string{"-p", "-u", "-U", "-P", "--password=", "--user=", "--username=", "--port="} {
+		if start.String() == option {
+			return option
+		}
+	}
+	return ""
+}
+
 const removesData = "The database client was given a DROP, TRUNCATE or unfiltered DELETE. Check the target and its backup before removing data."
 
 // Ask only the SQL consumer about this invocation. In particular, neither
 // an unknown input nor an unrelated Docker loss is grounds for refusal.
-func (d *decider) database(run running, input shellInputData) {
+// It gives how many of the last words are a command that runs inside a container.
+func (d *decider) database(run running, input shellInputData) (inside int) {
 	if run.piped { // xargs consumes the input itself and builds a new argv.
-		return
+		return 0
 	}
 	args := make([]string, len(run.args))
 	for i, arg := range run.args {
 		args[i] = dynamic
 		if arg.known && !arg.all {
 			args[i] = arg.text
+		} else if start := harmlessStart(run.raw, i); start != "" {
+			args[i] = start + "x"
 		}
 	}
 	a := assessment{strictSQL: true, scratch: func(file string) bool {
@@ -119,6 +139,23 @@ func (d *decider) database(run running, input shellInputData) {
 	}
 	d.lost(a)
 	d.served(run, a.inside, a.fed, d.away)
+	return len(a.inside)
+}
+
+// boxed reads those words as the command they are: docker exec web dropdb shop. The names of
+// its neighbours have no dot.
+func (d *decider) boxed(run running, words int, written string) {
+	if words == 0 || words > len(run.args) || len(run.raw) != len(run.args) {
+		return
+	}
+	at := len(run.args) - words
+	run.name, run.args, run.raw, run.set = path.Base(run.args[at].text), run.args[at+1:], run.raw[at+1:], written
+	defer func(was func() bool) { contained = was }(contained)
+	contained = func() bool { return true }
+	d.framework(run, written, "")
+	if run.name == "dropdb" {
+		d.dropdb(run)
+	}
 }
 
 // lost refuses what the reading of a database client found.

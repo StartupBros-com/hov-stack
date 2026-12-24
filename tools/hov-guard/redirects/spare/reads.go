@@ -17,7 +17,7 @@ var readers = func() map[string]bool {
 	names := map[string]bool{}
 	for _, name := range strings.Fields(`: [ basename cat cd cmp column comm cut date df diff dirname du echo expr false file fold grep egrep fgrep
 		head hostname id jq less ls md5sum nl nproc od pgrep printenv printf ps pwd readlink realpath rg rev seq sha256sum sleep stat strings tac tail
-		test tr true type uname uptime wait wc which whoami xxd`) {
+		test tr true type uname uptime wait wc which whoami`) {
 		names[name] = true
 	}
 	return names
@@ -129,13 +129,14 @@ func parts(command string) (all []part) {
 		return command[node.Pos().Offset():min(node.End().Offset(), uint(len(command)))]
 	}
 	functions := map[string]bool{}
+	piped := uint(0) // where the last part of a pipe that was taken ends
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch x := node.(type) {
 		case *syntax.FuncDecl:
 			functions[x.Name.Value] = true
 		case *syntax.BinaryCmd:
-			if x.Op == syntax.Pipe || x.Op == syntax.PipeAll {
-				all = append(all, part{text: text(x.X), loose: true})
+			if end := x.X.End().Offset(); (x.Op == syntax.Pipe || x.Op == syntax.PipeAll) && end > piped {
+				all, piped = append(all, part{text: text(x.X), loose: true}), end
 			}
 		case *syntax.WordIter:
 			for _, item := range x.Items {
@@ -209,7 +210,12 @@ func (ev Event) doomed() (paths []string) {
 	if unknown {
 		paths = append(append(paths, loose...), in[1:]...)
 	}
-	return paths
+	seen := map[string]bool{}
+	return slices.DeleteFunc(paths, func(path string) bool {
+		again := seen[path]
+		seen[path] = true
+		return again
+	})
 }
 
 var renames = regexp.MustCompile(`\b(?:os\.replace|shutil\.move|rename|renameSync)\(`)

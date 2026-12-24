@@ -53,8 +53,10 @@ func atProduction(text string) bool {
 	})
 }
 
-// hostedURL reports the address of a database on another machine. A host without a dot is a
-// container's name.
+var inVariable = regexp.MustCompile(`\$(?:\{[^}]*\}|\w+)`)
+
+// hostedURL reports the address of a database on another machine. A host that is all in a
+// variable can be either.
 func hostedURL(text string) bool {
 	return slices.ContainsFunc(databaseURL.FindAllStringSubmatch(text, -1), func(found []string) bool {
 		_, host, _ := strings.Cut(found[1], "://")
@@ -62,7 +64,10 @@ func hostedURL(text string) bool {
 			host = host[:end]
 		}
 		host = host[strings.LastIndex(host, "@")+1:]
-		return strings.Contains(host, ".") && !strings.Contains(host, "$") && !onThisMachine("://"+host) && !strings.HasPrefix(host, "host.docker.")
+		if rest := inVariable.ReplaceAllString(host, ""); rest != host {
+			return strings.Contains(rest, ".")
+		}
+		return !nearby(host)
 	})
 }
 

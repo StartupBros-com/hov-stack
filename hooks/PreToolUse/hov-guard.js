@@ -38,6 +38,8 @@ const { writeHookOutput } = require('../lib/hook-output');
 
 const SWITCH = 'HOV_GUARD_COMMANDS';
 const DECIDE_TIMEOUT_MS = 5000;
+// The checker ends its copies itself after 8 seconds.
+const KEEP_TIMEOUT_MS = 9000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
@@ -411,7 +413,7 @@ function fromCodex(rawInput) {
 // `decide --keep` is a hook of its own.
 function copies(rawInput, env = process.env) {
   if (!switchedOn(env)) return;
-  spawnSync(decideProgram(env), ['--keep'], { input: rawInput, timeout: DECIDE_TIMEOUT_MS, killSignal: 'SIGKILL', stdio: ['pipe', 'ignore', 'ignore'] });
+  spawnSync(decideProgram(env), ['--keep'], { input: rawInput, timeout: KEEP_TIMEOUT_MS, killSignal: 'SIGKILL', stdio: ['pipe', 'ignore', 'ignore'] });
 }
 
 module.exports = { run, runAlone, copies, shaped, switchedOn, decideProgram, UNCOVERED };

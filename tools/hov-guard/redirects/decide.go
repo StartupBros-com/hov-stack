@@ -1228,9 +1228,10 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.curl(run)
 	case isSQLClient(run.name) || dockerLike[run.name] != "":
 		input := d.input(st, sh)
-		d.database(run, input)
+		inside := d.database(run, input)
 		d.migration(run, c.Assigns, input, sh.over)
 		if !isSQLClient(run.name) {
+			d.boxed(run, inside, written)
 			d.volumes(run)
 		}
 	case run.name == "rm":

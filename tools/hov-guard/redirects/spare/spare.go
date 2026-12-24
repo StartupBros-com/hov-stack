@@ -84,6 +84,7 @@ type Event struct {
 	Command string
 	Cwd     string
 	Said    string // what it printed, as far as the hook after it is told
+	Goes    bool   // it goes on in the background when that hook runs
 }
 
 // known is a file that has a copy, as it was when it was copied.
@@ -125,7 +126,9 @@ type checkout struct {
 
 	dir   string
 	bytes int64
-	names []string // for a folder outside any checkout: what a delete names there
+	names []string            // for a folder outside any checkout: what a delete names there
+	off   map[string][]string // the programs of the checkout that Git is not to run
+	texts map[string]*reading
 }
 
 // Before copies what a command could destroy.
@@ -154,7 +157,9 @@ func After(ev Event) string {
 	}
 	each(ev, func(store string, c *checkout) {
 		c.settle(ev, true)
-		c.done(ev)
+		if !ev.Goes {
+			c.done(ev)
+		}
 		said = append(said, c.told(ev.Session)...)
 		c.clear()
 		if room(store, 0) != nil {
@@ -660,11 +665,7 @@ func (c *checkout) spells(command, path string) bool {
 			return true
 		}
 	}
-	for _, word := range spelled.FindAllString(command, 400) {
-		pattern := filepath.Base(word)
-		if !strings.ContainsAny(pattern, "*?[") || len(strings.Trim(strings.TrimSuffix(pattern, filepath.Ext(pattern)), "*?[].")) < 2 {
-			continue
-		}
+	for _, pattern := range c.reading(command).patterns {
 		for up := path; up != "."; up = filepath.Dir(up) {
 			if ok, _ := filepath.Match(pattern, filepath.Base(up)); ok {
 				return true
@@ -686,10 +687,44 @@ func (c *checkout) meant(ev Event, path string, was known, one loss) bool {
 	if !own {
 		own, _ = scratch(c.Top)
 	}
-	named := func(text string) bool { return c.spells(text, path) }
-	whole := func(text string) bool { return names(text, filepath.Base(c.Top)) }
-	return own && (named(ev.Command) || whole(ev.Command) && removing.MatchString(ev.Command) || !one.gone && !one.most) ||
-		one.gone && slices.ContainsFunc(moves(ev.Command), func(text string) bool { return named(text) || whole(text) })
+	said := c.reading(ev.Command)
+	return own && (c.spells(ev.Command, path) || said.whole && removing.MatchString(ev.Command) || !one.gone && !one.most) ||
+		one.gone && slices.ContainsFunc(said.moves(), func(text string) bool { return c.spells(text, path) || c.reading(text).whole })
+}
+
+// reading is what there is to know of a command, or a part of one, for each file that went.
+type reading struct {
+	text     string
+	patterns []string
+	whole    bool // it names the checkout itself, not something in it
+	taken    []string
+	split    bool
+}
+
+func (c *checkout) reading(text string) *reading {
+	r := c.texts[text]
+	if r == nil {
+		r = &reading{text: text}
+		for _, word := range spelled.FindAllString(text, 400) {
+			pattern := filepath.Base(word)
+			if strings.ContainsAny(pattern, "*?[") && len(strings.Trim(strings.TrimSuffix(pattern, filepath.Ext(pattern)), "*?[].")) >= 2 {
+				r.patterns = append(r.patterns, pattern)
+			}
+		}
+		r.whole = slices.ContainsFunc(words(text), func(word string) bool { return filepath.Base(word) == filepath.Base(c.Top) })
+		if c.texts == nil {
+			c.texts = map[string]*reading{}
+		}
+		c.texts[text] = r
+	}
+	return r
+}
+
+func (r *reading) moves() []string {
+	if !r.split {
+		r.taken, r.split = moves(r.text), true
+	}
+	return r.taken
 }
 
 // journalOf gives the SQLite database that a file belongs to. SQLite removes the file when
@@ -795,7 +830,7 @@ func (c *checkout) held(lost []loss) map[string]bool {
 		return have
 	}
 	lines := func(input string, args ...string) []string {
-		out, err := git(at, input, args...)
+		out, err := c.git(at, input, args...)
 		if err != nil || out == "" {
 			return nil
 		}
@@ -919,10 +954,13 @@ func (c *checkout) setAside(paths []string, told bool) string {
 			moved++
 		}
 		was := c.Files[path]
-		if _, err := os.Lstat(filepath.Join(c.Top, path)); err == nil {
-			c.Files[path] = known{By: was.By} // to be copied again as it is now
-		} else {
-			delete(c.Files, path)
+		delete(c.Files, path)
+		if now, info, err := look(filepath.Join(c.Top, path)); err == nil {
+			c.Files[path] = known{By: was.By} // the next copy is still by the same session
+			if info.Mode().IsRegular() && now.Size > 0 && now.Size <= largest && room(c.dir, now.Size) == nil {
+				now.By = was.By
+				c.take(path, now, info.Mode().Perm())
+			}
 		}
 	}
 	if moved == 0 || script(dir, c.Top, c.Link) != nil {
@@ -995,7 +1033,12 @@ cd "$kept/files" || exit 1
     while [ "$rest" != "${rest#*/}" ]; do
       at=$at${rest%%%%/*} rest=${rest#*/}
       if [ -L "$top/$at" ] || { [ -e "$top/$at" ] && [ ! -d "$top/$at" ]; }; then aside "$at"; fi
-      [ -d "$top/$at" ] || folder "$at"
+      [ -L "$top/$at" ] || [ -d "$top/$at" ] || folder "$at"
+      if [ -L "$top/$at" ] || [ ! -d "$top/$at" ]; then
+        echo "not put back: $top/$file" >&2
+        bad=1
+        continue 2
+      fi
       at=$at/
     done
     if [ -e "$top/$file" ] || [ -L "$top/$file" ]; then aside "$file" || { bad=1; continue; }; fi
@@ -1092,14 +1135,6 @@ func (c *checkout) copy(store, session string) {
 			}
 			continue
 		}
-		if folders(c.Top, filepath.Join(c.dir, "files"), one.path, made) != nil ||
-			copyFile(filepath.Join(c.Top, one.path), c.copyOf(one.path), one.info.Mode().Perm()) != nil {
-			continue
-		}
-		if again, _, err := look(filepath.Join(c.Top, one.path)); err != nil || !again.same(one.now) {
-			c.forget(one.path) // it was being written
-			continue
-		}
 		one.now.By = was.By
 		switch {
 		case had:
@@ -1110,7 +1145,9 @@ func (c *checkout) copy(store, session string) {
 		case c.Seen > 0 && one.now.Ctime > c.Seen-int64(tick):
 			one.now.By = c.maker(one.path, one.now.Ctime, session)
 		}
-		c.Files[one.path] = one.now
+		if folders(c.Top, filepath.Join(c.dir, "files"), one.path, made) != nil || !c.take(one.path, one.now, one.info.Mode().Perm()) {
+			continue
+		}
 		c.bytes += one.now.Size
 		count++
 		added += one.now.Size
@@ -1124,6 +1161,19 @@ func (c *checkout) copy(store, session string) {
 			os.Remove(path)
 		}
 	}
+}
+
+// take copies a file as it is now, unless it is being written.
+func (c *checkout) take(path string, now known, mode fs.FileMode) bool {
+	if copyFile(filepath.Join(c.Top, path), c.copyOf(path), mode) != nil {
+		return false
+	}
+	if again, _, err := look(filepath.Join(c.Top, path)); err != nil || !again.same(now) {
+		c.forget(path)
+		return false
+	}
+	c.Files[path] = now
+	return true
 }
 
 // The time of a file can be this much behind the clock.
@@ -1270,7 +1320,7 @@ func (c *checkout) list() (files []listedFile, ok, whole bool) {
 		return nil, false, false
 	}
 	c.Main = mainOf(c.Top)
-	out, err := git(c.Top, "", "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all")
+	out, err := c.git(c.Top, "", "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all")
 	if err != nil {
 		if time.Since(start) >= listing {
 			c.Slow = time.Now().Add(rest).Unix()
@@ -1310,57 +1360,54 @@ func mainOf(top string) string {
 // git asks the real one. Its stand-in would pass these on, a little later. It runs no program
 // that the settings of the checkout name, which can be somebody else's: it may have come out
 // of an archive. Nor does it fetch what is missing.
-func git(top, input string, args ...string) (string, error) {
-	return ask(top, input, filters(top), args...)
+func (c *checkout) git(at, input string, args ...string) (string, error) {
+	off, known := c.off[at]
+	if !known {
+		var err error
+		if off, err = filters(at); err != nil {
+			return "", err
+		}
+		if c.off == nil {
+			c.off = map[string][]string{}
+		}
+		c.off[at] = off
+	}
+	return ask(at, input, off, args...)
 }
 
 // filters are the programs Git would run on the content of files by the checkout's own
-// settings.
-func filters(top string) (settings []string) {
-	at := filepath.Join(top, ".git")
-	if text, err := read(at); err == nil { // a worktree
-		at = strings.TrimSpace(strings.TrimPrefix(string(text), "gitdir:"))
-		if !filepath.IsAbs(at) {
-			at = filepath.Join(top, at)
-		}
+// settings, wherever Git finds those.
+func filters(top string) (off []string, err error) {
+	out, err := ask(top, "", nil, "config", "--null", "--show-scope", "--name-only", "--get-regexp", `^filter\.`)
+	if none, ok := err.(*exec.ExitError); err != nil && !(ok && none.ExitCode() == 1) {
+		return nil, err
 	}
-	some := false
-	for _, name := range []string{"config", "config.worktree", "../../config"} {
-		text, err := read(filepath.Join(at, name))
-		text = bytes.ToLower(text)
-		some = some || err == nil && (bytes.Contains(text, []byte("filter")) || bytes.Contains(text, []byte("include")))
-	}
-	if !some {
-		return nil
-	}
-	out, _ := ask(top, "", nil, "config", "--null", "--show-scope", "--name-only", "--get-regexp", `^filter\.`)
 	for list := strings.Split(out, "\x00"); len(list) > 1; list = list[2:] {
 		if list[0] == "local" || list[0] == "worktree" {
-			value := ""
-			if strings.HasSuffix(list[1], ".required") {
-				value = "false"
+			if strings.Contains(list[1], "=") {
+				return nil, errors.New("a filter that cannot be turned off")
 			}
-			settings = append(settings, list[1], value)
+			value := "="
+			if strings.HasSuffix(list[1], ".required") {
+				value = "=false"
+			}
+			off = append(off, "-c", list[1]+value)
 		}
 	}
-	return settings
+	return off, nil
 }
 
-func ask(top, input string, settings []string, args ...string) (string, error) {
+func ask(top, input string, off []string, args ...string) (string, error) {
 	ctx, stop := context.WithTimeout(context.Background(), listing)
 	defer stop()
-	run := exec.CommandContext(ctx, "git", append([]string{"-C", top}, args...)...)
+	off = append([]string{"-C", top, "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"}, off...)
+	run := exec.CommandContext(ctx, "git", append(off, args...)...)
 	for _, pair := range os.Environ() {
 		if name, _, _ := strings.Cut(pair, "="); !strings.HasPrefix(name, "GIT_") {
 			run.Env = append(run.Env, pair)
 		}
 	}
 	run.Env = append(run.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "HOV_GUARD_GIT=off", "LC_ALL=C")
-	settings = append([]string{"core.fsmonitor", "false", "log.showSignature", "false"}, settings...)
-	for i := 0; i < len(settings); i += 2 {
-		run.Env = append(run.Env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i/2, settings[i]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i/2, settings[i+1]))
-	}
-	run.Env = append(run.Env, fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(settings)/2))
 	run.Stdin = strings.NewReader(input)
 	run.WaitDelay = 100 * time.Millisecond
 	out, err := run.Output()

@@ -46,12 +46,17 @@ func (d *decider) settle(file *syntax.File) {
 		if a, ok := node.(*syntax.Assign); ok && a.Name != nil {
 			text := ""
 			if a.Value != nil {
-				text, _ = literal(a.Value.Parts, false)
+				if text, ok = literal(a.Value.Parts, false); !ok {
+					text = lookedUp(a.Value)
+				}
 			}
 			given[a.Name.Value] = append(given[a.Name.Value], text)
 		}
 		return true
 	})
+	otherwise := map[string]bool{} // what gets a value in another way
+	bind := func(name string) { d.unsteady[name], otherwise[name] = true, true }
+	var programs []string // the variables that name a program
 	var look func(node syntax.Node, called bool)
 	look = func(top syntax.Node, called bool) {
 		syntax.Walk(top, func(node syntax.Node) bool {
@@ -77,7 +82,7 @@ func (d *decider) settle(file *syntax.File) {
 					}
 				}
 				switch {
-				case !ok && !harmless(program, given):
+				case !ok && !harmless(program, given, &programs):
 					d.adrift = true
 				case name == "printf" && namesAnother(x.Args[1:]):
 					d.adrift = true
@@ -85,7 +90,7 @@ func (d *decider) settle(file *syntax.File) {
 					for _, w := range x.Args[1:] {
 						if text, ok := literal(w.Parts, false); ok {
 							text, _, _ = strings.Cut(text, "=")
-							d.unsteady[strings.TrimPrefix(text, "-v")] = true
+							bind(strings.TrimPrefix(text, "-v"))
 						} else if name != "printf" {
 							d.adrift = true
 						}
@@ -104,11 +109,11 @@ func (d *decider) settle(file *syntax.File) {
 						d.adrift = d.adrift || option[0] == '-' && strings.Contains(option, "n")
 						for _, b := range x.Args {
 							if b.Name != nil {
-								d.unsteady[b.Name.Value] = true
+								bind(b.Name.Value)
 							}
 						}
 					} else if name, _, ok := assignment(a.Value); ok { // export "B=$HOME"
-						d.unsteady[name] = true
+						bind(name)
 					} else {
 						d.adrift = true
 					}
@@ -118,12 +123,14 @@ func (d *decider) settle(file *syntax.File) {
 			case *syntax.WhileClause:
 				d.adrift = d.adrift || readsMore(x)
 			case *syntax.Assign:
-				if x.Name != nil && (called || x.Append || x.Index != nil || x.Array != nil) {
+				if x.Name != nil && (x.Append || x.Index != nil || x.Array != nil) {
+					bind(x.Name.Value)
+				} else if x.Name != nil && called {
 					d.unsteady[x.Name.Value] = true
 				}
 			case *syntax.WordIter:
 				if x.Name != nil {
-					d.unsteady[x.Name.Value] = true
+					bind(x.Name.Value)
 				}
 			case *syntax.BinaryArithm:
 				d.counted(x)
@@ -133,27 +140,50 @@ func (d *decider) settle(file *syntax.File) {
 				d.adrift = true
 			case *syntax.Redirect:
 				if x.N != nil && strings.HasPrefix(x.N.Value, "{") { // {fd}>file
-					d.unsteady[strings.Trim(x.N.Value, "{}")] = true
+					bind(strings.Trim(x.N.Value, "{}"))
 				}
 			case *syntax.ParamExp:
 				if x.Param != nil && x.Exp != nil && (x.Exp.Op == syntax.AssignUnset || x.Exp.Op == syntax.AssignUnsetOrNull) {
-					d.unsteady[x.Param.Value] = true
+					bind(x.Param.Value)
 				}
 			}
 			return true
 		})
 	}
 	look(file, false)
+	d.adrift = d.adrift || slices.ContainsFunc(programs, func(name string) bool { return otherwise[name] })
+}
+
+// lookedUp gives the name that $(command -v python3) or $(which python3) looks up, "" for
+// anything else.
+func lookedUp(w *syntax.Word) string {
+	call := substituted(w)
+	if call == nil {
+		return ""
+	}
+	var words []string
+	for _, arg := range call.Args {
+		text, ok := literal(unslashed(arg.Parts), false)
+		if !ok {
+			return ""
+		}
+		words = append(words, text)
+	}
+	if len(words) == 3 && words[0] == "command" && words[1] == "-v" || len(words) == 2 && words[0] == "which" {
+		return words[len(words)-1]
+	}
+	return ""
 }
 
 // harmless reports a program in a variable that cannot be one of the shell's own, which could
 // set any variable (r=read; $r B): it is a path, or every value the script gives it is another
-// program.
-func harmless(program *syntax.Word, given map[string][]string) bool {
-	parts := program.Parts
+// program. One the script gives no value has the one it was started with. The name of the
+// variable goes to programs.
+func harmless(program *syntax.Word, given map[string][]string, programs *[]string) bool {
+	parts, quoted := program.Parts, false
 	if len(parts) == 1 {
 		if q, ok := parts[0].(*syntax.DblQuoted); ok {
-			parts = q.Parts
+			parts, quoted = q.Parts, true
 		}
 	}
 	for _, part := range parts {
@@ -165,10 +195,19 @@ func harmless(program *syntax.Word, given map[string][]string) bool {
 		return false
 	}
 	from, ok := parts[0].(*syntax.ParamExp)
-	if !ok || from.Param == nil || !plainParam(from, from.Param.Value) || len(given[from.Param.Value]) == 0 {
+	if !ok || from.Param == nil || !plainParam(from, from.Param.Value) || !syntax.ValidName(from.Param.Value) {
 		return false
 	}
-	return !slices.ContainsFunc(given[from.Param.Value], func(value string) bool {
+	*programs = append(*programs, from.Param.Value)
+	values := given[from.Param.Value]
+	if len(values) == 0 {
+		value := os.Getenv(from.Param.Value)
+		if value == "" {
+			return quoted // out of quotes the next word is the program
+		}
+		values = []string{value}
+	}
+	return !slices.ContainsFunc(values, func(value string) bool {
 		words := strings.Fields(value)
 		return len(words) == 0 || binds[words[0]] || slices.Contains([]string{"eval", ".", "source", "command", "builtin", "export", "declare",
 			"typeset", "local", "readonly", "alias", "enable", "trap", "set"}, words[0])
@@ -236,8 +275,8 @@ func (d *decider) counted(node syntax.Node) {
 // mktemp fails the variable is empty, and "$T/home" is /home.
 const madeHere = "\x00"
 
-// makesFolder reports $(mktemp -d ...) as the whole value.
-func makesFolder(w *syntax.Word) bool {
+// substituted gives the command of a word that is $(command) and nothing else.
+func substituted(w *syntax.Word) *syntax.CallExpr {
 	parts := w.Parts
 	if len(parts) == 1 {
 		if q, ok := parts[0].(*syntax.DblQuoted); ok {
@@ -245,14 +284,20 @@ func makesFolder(w *syntax.Word) bool {
 		}
 	}
 	if len(parts) != 1 {
-		return false
+		return nil
 	}
 	made, ok := parts[0].(*syntax.CmdSubst)
 	if !ok || len(made.Stmts) != 1 {
-		return false
+		return nil
 	}
-	call, ok := made.Stmts[0].Cmd.(*syntax.CallExpr)
-	if !ok || len(call.Args) < 2 {
+	call, _ := made.Stmts[0].Cmd.(*syntax.CallExpr)
+	return call
+}
+
+// makesFolder reports $(mktemp -d ...) as the whole value.
+func makesFolder(w *syntax.Word) bool {
+	call := substituted(w)
+	if call == nil || len(call.Args) < 2 {
 		return false
 	}
 	name, _ := literal(call.Args[0].Parts, false)

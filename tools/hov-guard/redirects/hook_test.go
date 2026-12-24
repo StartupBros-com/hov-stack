@@ -327,6 +327,61 @@ func TestTidyKeepsProgramsInUse(t *testing.T) {
 	}
 }
 
+// Each way a hook after a command says that the command still runs.
+func TestCopiesStayInTheBackground(t *testing.T) {
+	p := install(t)
+	for name, c := range map[string]struct {
+		tool     string
+		asked    bool
+		response any
+		stays    bool
+	}{
+		"done":          {"Bash", false, map[string]any{"stdout": ""}, false},
+		"asked for":     {"Bash", true, map[string]any{"stdout": ""}, true},
+		"after a while": {"Bash", false, map[string]any{"stdout": "", "backgroundTaskId": "b1"}, true},
+		"Monitor":       {"Monitor", false, map[string]any{"taskId": "m1"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.t = t
+			// What it notes of a command that runs is the same in a checkout, which can be anywhere.
+			shop, err := os.MkdirTemp(".", "shop-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.RemoveAll(shop) })
+			if shop, err = filepath.Abs(shop); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command("git", "init", "-q", shop).CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			if err := os.WriteFile(filepath.Join(shop, ".env"), []byte("TOKEN=first\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ev := map[string]any{"session_id": "s-1", "hook_event_name": "PreToolUse", "tool_name": c.tool, "cwd": shop,
+				"tool_input": map[string]any{"command": "sleep 9; rm .env", "run_in_background": c.asked}}
+			if out, err := p.run("--keep", ev); out != "" || err != nil {
+				t.Fatalf("before: %q %v", out, err)
+			}
+			ev["hook_event_name"], ev["tool_response"] = "PostToolUse", c.response
+			if out, err := p.run("--keep", ev); out != "" || err != nil {
+				t.Fatalf("after: %q %v", out, err)
+			}
+			states, _ := filepath.Glob(filepath.Join(p.data, "copies/*", filepath.Base(shop)+"-*", "state.json"))
+			if len(states) != 1 {
+				t.Fatal(states)
+			}
+			state, err := os.ReadFile(states[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(state), `"busy":[`) != c.stays {
+				t.Errorf("%s", state)
+			}
+		})
+	}
+}
+
 // The hook before a command copies, and the one after it says what was lost: in the plugin,
 // and with --keep where another hook asks about the command.
 func TestCopiesByHook(t *testing.T) {

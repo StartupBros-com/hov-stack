@@ -66,7 +66,7 @@ hov-guard: this command deleted or overwrote work that Git does not hold, in /ho
 
 It does not matter how the file went: `rm`, `sed -i`, `> notes.txt`, a Python script or a tool three scripts down. Nothing is refused for it. When several sessions work in one project, the one whose command took the file is told. Nothing is said when a session deletes a file that it made itself, or moves one by name, or when Git has the same content by then.
 
-- **What is copied:** files up to 5 MB each that are in no commit, up to 1,000 files and 200 MB for one project, and files outside any project when a command deletes them by name. Larger files, `node_modules`, build output, caches, temporary folders and names with a line break in them are not.
+- **What is copied:** files up to 5 MB each that are in no commit, up to 1,000 files and 200 MB for one project, and files outside any project when a command deletes them by name. Larger files, `node_modules`, build output, caches, temporary folders and names with a line break in them are not. It needs Git 2.26 or later.
 - **Where:** a folder only you can read, `/var/tmp/hov-guard-<your user id>`. It is outside your home folder, so a command that empties that does not take the copies along. `sh /var/tmp/hov-guard-<id>/<project>/restore` puts a project's files back as they were before the last command.
 - **How long:** two weeks, and never more than 2 GB together. It stops copying while the disk has less than 1 GB free, and says so.
 
@@ -99,7 +99,7 @@ The worst ones have no override: the home folder, a disk in use, `terraform dest
 - It prevents accidents. It is not a sandbox, and a command built to get around it will.
 - Inside a script it sees only programs found through `PATH`. A script that calls `/bin/rm`, or Python code that deletes files itself, is not seen.
 - It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a script calls them.
-- It lets a framework's reset through when nothing in the command says where it runs. `prisma migrate reset` on your own machine is ordinary work, and the check cannot see that your `.env` points at production.
+- It lets a framework's reset through when nothing in the command says where it runs. `prisma migrate reset` on your own machine is ordinary work, and the check cannot see that your `.env` points at production. A database address in the command that names another machine is refused.
 - It does not guard files that Claude Code writes with its own Write and Edit tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read.
 - It does not stop an agent from committing to `main`. [git-guard](../git-guard) does, and the two work together.
 - It checks the Bash and Monitor tools, not the PowerShell tool.

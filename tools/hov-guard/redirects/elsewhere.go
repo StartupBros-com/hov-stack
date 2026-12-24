@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
@@ -85,6 +86,9 @@ func startedIn(runner string, args []string) (string, []string) {
 	return "", nil
 }
 
+// dockerHost is what Docker calls this machine from inside a container.
+const dockerHost = "host.docker.internal"
+
 // onThisMachine reports a database address whose host is this machine. A host the
 // command does not write out is not.
 func onThisMachine(address string) bool {
@@ -96,7 +100,7 @@ func onThisMachine(address string) bool {
 	if name, _, err := net.SplitHostPort(host); err == nil {
 		host = name
 	}
-	return strings.EqualFold(host, "localhost") || net.ParseIP(strings.Trim(host, "[]")).IsLoopback()
+	return strings.EqualFold(host, "localhost") || host == dockerHost || net.ParseIP(strings.Trim(host, "[]")).IsLoopback()
 }
 
 // supabase reads what a Supabase command is aimed at. With none of these options a reset
@@ -161,9 +165,19 @@ func forTests(name string) bool {
 // several, separated by commas, a client may take any.
 func nearby(hosts string) bool {
 	return !slices.ContainsFunc(strings.Split(hosts, ","), func(host string) bool {
-		return host != "" && !strings.HasPrefix(host, "/") && !strings.HasPrefix(strings.ToLower(host), "%2f") && !onThisMachine("://"+host)
+		neighbour := contained() && !strings.ContainsAny(host, ".[")
+		return host != "" && !strings.HasPrefix(host, "/") && !strings.HasPrefix(strings.ToLower(host), "%2f") && !neighbour && !onThisMachine("://"+host)
 	})
 }
+
+// contained reports that the agent works in a container. A name without a dot is another
+// container of the same project there, and another machine anywhere else.
+var contained = sync.OnceValue(func() bool {
+	return slices.ContainsFunc([]string{"/.dockerenv", "/run/.containerenv"}, func(mark string) bool {
+		_, err := os.Lstat(mark)
+		return err == nil
+	})
+})
 
 // addressPart is a setting in the address of a PostgreSQL database, `host=db dbname=shop` or
 // `postgresql:///shop?host=db`, that says which server it is on.
@@ -251,7 +265,7 @@ func (d *decider) dropdb(run running) {
 		return
 	}
 	d.refuse(answer{Rule: ruleDatabase}, refused, "`dropdb` deletes a whole database, and nothing on this machine keeps a copy of it.",
-		fmt.Sprintf("To do it on purpose, write its name out: %s=<name> dropdb <name>.", keep.Named))
+		fmt.Sprintf("To do it on purpose, write its name in front of the whole command: %s=<name>.", keep.Named))
 }
 
 // composeVolumes reports that docker compose is told to delete volumes. An option it

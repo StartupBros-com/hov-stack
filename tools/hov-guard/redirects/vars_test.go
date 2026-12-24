@@ -12,6 +12,7 @@ import (
 // What a command puts in a variable is read as if it were written out, so a folder it
 // removes is judged where no stand-in would.
 func TestDecideOwnVariables(t *testing.T) {
+	t.Setenv("TEST_READS", "read")
 	l := newLab(t)
 	for _, c := range []struct{ command, rule string }{
 		// Known, and nothing to keep.
@@ -65,6 +66,20 @@ func TestDecideOwnVariables(t *testing.T) {
 		{`B={root}/tmp/job; $r B <<<"$HOME"; rm -rf "$B"`, ruleUnchecked},
 		{`B={root}/tmp/job; e=eval; command "$e" "B=$HOME"; rm -rf "$B"`, ruleUnchecked},
 		{`B={root}/tmp/job; PY=python3; "$PY" x.py; rm -rf "$B"`, ""},
+		{`PY=$(command -v python3); B={root}/tmp/job; "$PY" x.py; rm -rf "$B"`, ""},
+		{`PY="$(which python3)"; B={root}/tmp/job; $PY x.py; rm -rf "$B"`, ""},
+		{`R=$(command -v read); B={root}/tmp/job; $R B; rm -rf "$B"`, ruleUnchecked},
+		{`R=$(cat name); B={root}/tmp/job; $R B; rm -rf "$B"`, ruleUnchecked},
+		{`B={root}/tmp/job; "$PYTHON_OF_NOBODY" x.py; rm -rf "$B"`, ""},
+		{`B={root}/tmp/job; $PYTHON_OF_NOBODY read B; rm -rf "$B"`, ruleUnchecked},
+		{`B={root}/tmp/job; read -r P; "$P" B; rm -rf "$B"`, ruleUnchecked},
+		{`B={root}/tmp/job; P=ls; for P in read; do "$P" B; done; rm -rf "$B"`, ruleUnchecked},
+		{`B={root}/tmp/job; P=re; P+=ad; "$P" B; rm -rf "$B"`, ruleUnchecked},
+		{`B={root}/tmp/job; : "${P:=read}"; "$P" B; rm -rf "$B"`, ruleUnchecked},
+		{`B={root}/tmp/job; f() { P=python3; "$P" x.py; }; f; rm -rf "$B"`, ""},
+		{`B={root}/tmp/job; "$TEST_READS" B; rm -rf "$B"`, ruleUnchecked},
+		{`B={root}/tmp/job; "$1" B; rm -rf "$B"`, ruleUnchecked},
+		{`B={root}/tmp/job; "$@"; rm -rf "$B"`, ruleUnchecked},
 		{`B={root}/tmp/job; PY=$HOME/bin/python3; $HOME/bin/x; "$PY" x.py; rm -rf "$B"`, ruleUnchecked},
 		{`B={root}/tmp/job; "$HOME/bin/x" y; rm -rf "$B"`, ""},
 		{`B={root}/tmp/job; export "C=$HOME"; rm -rf "$B"`, ""},
@@ -158,6 +173,13 @@ func TestDecideNewSecretsFile(t *testing.T) {
 }
 
 func TestDecideFrameworks(t *testing.T) {
+	defer func(was func() bool) { contained = was }(contained)
+	contained = func() bool { return true }
+	newLab(t).check(t, []decideCase{
+		{"a container beside this one", "", "DATABASE_URL=postgres://postgres:postgres@db:5432/app npx prisma migrate reset --force", "", "", ""},
+		{"another server, from a container", "", "DATABASE_URL=postgres://db.example.com/app npx prisma migrate reset --force", ruleDatabase, "", "fixed"},
+	})
+	contained = func() bool { return false }
 	newLab(t).check(t, []decideCase{
 		{"prisma on production", "", "DATABASE_URL=$PROD NODE_ENV=production npx prisma@6 migrate reset --force", ruleDatabase, "", "fixed"},
 		{"an environment file", "", "set -a; . ./.env.production; set +a; pnpm prisma db push --accept-data-loss", ruleDatabase, "", "fixed"},
@@ -193,7 +215,16 @@ func TestDecideFrameworks(t *testing.T) {
 		{"another server", "", "DATABASE_URL=postgres://db.example.com/app npx prisma migrate reset --force", ruleDatabase, "", "fixed"},
 		{"another server, exported", "", "export DATABASE_URL='postgresql://me:x@db.example.com:5432/app'; RAILS_ENV=test bin/rails db:reset", ruleDatabase, "", "fixed"},
 		{"another server before, this one now", "", "export DATABASE_URL=postgres://db.example.com/app; DATABASE_URL=postgres://localhost/app npx prisma migrate reset", "", "", ""},
-		{"a container", "", "DATABASE_URL=postgres://postgres:postgres@db:5432/app npx prisma migrate reset --force", "", "", ""},
+		{"a machine by its short name", "", "DATABASE_URL=postgres://postgres:postgres@db:5432/app npx prisma migrate reset --force", ruleDatabase, "", "fixed"},
+		{"a name that only begins like it", "", "DATABASE_URL=postgres://host.docker.example.com/app npx prisma migrate reset --force", ruleDatabase, "", "fixed"},
+		{"this machine, from a container", "", "DATABASE_URL=postgres://host.docker.internal/app npx prisma migrate reset --force", "", "", ""},
+		{"a server with a part in a variable", "", "DATABASE_URL=postgres://$REGION.example.com/app npx prisma migrate reset --force", ruleDatabase, "", "fixed"},
+		{"another server, from a container that runs", "", "docker compose exec -e DATABASE_URL=postgres://db.example.com/app web npx prisma migrate reset --force", ruleDatabase, "", "fixed"},
+		{"production, in a container that runs", "", "docker exec -e RAILS_ENV=production web bin/rails db:drop", ruleDatabase, "", "fixed"},
+		{"a container on another machine", "", "ssh web docker exec shop bin/rails db:drop", ruleDatabase, "", "fixed"},
+		{"beside a container that runs", "", "docker compose exec -e DATABASE_URL=postgres://db/app web npx prisma migrate reset --force", "", "", ""},
+		{"in a container that runs", "", "docker compose exec web bin/rails db:reset", "", "", ""},
+		{"a password in a variable, here", "", `DATABASE_URL="postgres://me:$PW@localhost/app" npx prisma migrate reset --force`, "", "", ""},
 		{"text about it", "", `NODE_ENV=production; git commit -m "stop prisma migrate reset"`, "", "", ""},
 	})
 }
@@ -242,10 +273,20 @@ func TestDecideThrowawayDatabases(t *testing.T) {
 		{"in SQL, another database here", "", `psql shop_test -c '\c postgres' -c 'DROP DATABASE shop_test'`, "", "", ""},
 		{"in SQL, words for this one", "", "psql -d 'host=localhost dbname=postgres' -c 'DROP DATABASE shop_test'", "", "", ""},
 		{"MySQL, in front", "", "MYSQL_HOST=db.example.com mysql -e 'DROP DATABASE shop_test'", "sql", "", "fixed"},
+		{"a password in a variable", "", `mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "DROP DATABASE IF EXISTS shop_test"`, "", "", ""},
+		{"a user in a variable", "", `dropdb -U"$U" --port="$P" shop_test`, "", "", ""},
+		{"a server in a variable", "", `mysql -h"$H" -e "DROP DATABASE shop_test"`, "sql", "", "fixed"},
+		{"a word in a variable", "", `mysql "$X" -e "DROP DATABASE shop_test"`, "sql", "", "fixed"},
 		{"MySQL, a file of options", "", "mysql --defaults-extra-file=/tmp/p.cnf -e 'DROP DATABASE shop_test'", "sql", "", "fixed"},
 		{"MySQL, a saved login", "", "mysql --login-path=shop -e 'DROP DATABASE shop_test'", "sql", "", "fixed"},
 		{"MySQL, on this one", "", "mysql --defaults-extra-file=/tmp/p.cnf -h 127.0.0.1 -e 'DROP DATABASE shop_test'", "", "", ""},
 		{"in a container", "", "docker exec db psql -U me -c 'DROP DATABASE shop_test'", "", "", ""},
+		{"in a container, by its own tool", "", "docker exec -it db dropdb -U me shop_test", "", "", ""},
+		{"in a container beside it", "", "docker compose exec web dropdb -h db shop_test", "", "", ""},
+		{"in a container, the real one", "", "docker exec db dropdb -U me shop", ruleDatabase, "", "override"},
+		{"in a container, the real one, by its name", "", "HOV_GUARD_REMOVE=shop docker exec db dropdb -U me shop", "", "", ""},
+		{"in a container, on another server", "", "docker compose exec web dropdb -h db.example.com shop_test", ruleDatabase, "", "override"},
+		{"in a container, text", "", "docker exec web echo dropdb shop", "", "", ""},
 		{"in SQL, the real one", "", "psql -c 'DROP DATABASE shop'", "sql", "", "fixed"},
 
 		{"undone", "", "psql -c 'BEGIN; DELETE FROM orders; ROLLBACK;'", "", "", ""},

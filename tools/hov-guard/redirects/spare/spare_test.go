@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -375,7 +376,15 @@ func TestRestoreWhateverIsInTheWay(t *testing.T) {
 			t.Errorf("%q: %q; said %q", name, got, said)
 		}
 	}
-	// It says so when it could not.
+	// It says so when it could not, and writes nothing where a link leads.
+	home := filepath.Dir(top)
+	put(t, home, "theirs/a.env", "somebody else's")
+	shell(t, top, "rm -rf conf && ln -s ../theirs conf && chmod 500 .")
+	out, err := exec.Command("bash", "-c", back.FindStringSubmatch(said)[1]).CombinedOutput()
+	shell(t, home, "chmod 700 shop && rm shop/conf")
+	if got := text(t, filepath.Join(home, "theirs/a.env")); err == nil || got != "somebody else's" {
+		t.Errorf("%q in their folder; %v %s", got, err, out)
+	}
 	put(t, top, "conf/a.env", "other\nthan\nbefore\n")
 	os.Chmod(filepath.Join(top, "conf"), 0o500)
 	defer os.Chmod(filepath.Join(top, "conf"), 0o700)
@@ -552,7 +561,7 @@ func TestReads(t *testing.T) {
 			t.Errorf("%s: reads", command)
 		}
 	}
-	for _, command := range []string{"rm x", "echo a >x", "git checkout .", "git status; make", "echo $(rm x)", "sed -i s/a/b/ x", "find . -delete", "find . -exec rm {} +", "find . $X", "sort -o x x", "sort -uo x y", "f() { ls; }; f", "$X", "cat x | tee y", "git diff --output=x", "gh repo clone a/b", "ls &>x", "if true; then rm x; fi", "ls ("} {
+	for _, command := range []string{"rm x", "echo a >x", "git checkout .", "git status; make", "echo $(rm x)", "sed -i s/a/b/ x", "find . -delete", "find . -exec rm {} +", "find . $X", "sort -o x x", "sort -uo x y", "f() { ls; }; f", "$X", "cat x | tee y", "xxd -r dump x", "git diff --output=x", "gh repo clone a/b", "ls &>x", "if true; then rm x; fi", "ls ("} {
 		if Reads(command) {
 			t.Errorf("%s: may write", command)
 		}
@@ -720,12 +729,15 @@ func TestMovedIsNotLost(t *testing.T) {
 		"for f in notes.txt; do mv \"$f\" ../; done":                                                         "",
 		"find . -name notes.txt | xargs -I{} mv {} ../":                                                      "",
 		"python3 - <<'E'\nimport shutil\nshutil.move('notes.txt', '../n.txt')\nE":                            "",
+		"mv ../shop/app.ts HOME/a.ts && rm .env":                                                             ".env",
+		"mv HOME/shop/app.ts HOME/a.ts && git clean -qfd":                                                    "notes.txt",
 		"mv app.ts ../a.ts && rm .env":                                                                       ".env",
 		"for f in app.ts; do mv \"$f\" ../; done; rm .env":                                                   ".env",
 		"git commit -qm 'move on' --allow-empty && rm .env":                                                  ".env",
 		"echo rename notes.txt >/dev/null; python3 -c 'import os; os.rename(\"app.ts\", \"../a\")'; rm .env": ".env",
 	} {
 		top := shop(t)
+		command = strings.ReplaceAll(command, "HOME", filepath.Dir(top))
 		if said := around(t, "s", top, command); !strings.Contains(said, want) || want == "" && said != "" || strings.Contains(said, "app.ts") {
 			t.Errorf("%s: said %q", command, said)
 		}
@@ -824,7 +836,7 @@ func TestOnlyWhatIsDeletedIsCopied(t *testing.T) {
 // The settings of a checkout can name programs, and the checkout can be somebody else's.
 func TestRunsNothingOfTheCheckout(t *testing.T) {
 	top := shop(t)
-	shell(t, top, `git worktree add -q ../tree; echo '* filter=x' >.git/info/attributes; for one in filter.x.clean filter.x.process filter.a=b.clean core.fsmonitor gpg.program; do git config $one 'touch ../ran; cat'; done
+	shell(t, top, `git worktree add -q ../tree; echo '* filter=x' >.git/info/attributes; for one in filter.x.clean filter.x.process core.fsmonitor gpg.program; do git config $one 'touch ../ran; cat'; done
 		git config filter.x.required true; git config log.showSignature true; touch app.ts ../tree/app.ts; rm -f ../ran; echo x >>../tree/app.ts`)
 	for _, at := range []string{top, filepath.Join(filepath.Dir(top), "tree")} {
 		Before(Event{Session: "s", Command: "rm app.ts", Cwd: at})
@@ -833,8 +845,81 @@ func TestRunsNothingOfTheCheckout(t *testing.T) {
 			t.Errorf("%s: said %q", at, said)
 		}
 	}
+	// One that Git has no way to turn off: nothing is copied then.
+	shell(t, top, "git config filter.a=b.clean 'touch ../ran; cat'; echo '* filter=a=b' >.git/info/attributes; echo x >>notes.txt; touch app.ts; rm -f ../ran")
+	around(t, "s", top, "sh -c :")
 	if _, err := os.Stat(filepath.Join(filepath.Dir(top), "ran")); err == nil {
 		t.Fatal("it ran a program of the checkout")
+	}
+}
+
+// The settings can be anywhere Git finds them.
+func TestRunsNothingFromElsewhere(t *testing.T) {
+	for name, prepare := range map[string]string{
+		"a linked file":       "mv .git/config ../c && ln -s ../../c .git/config",
+		"a linked folder":     "mv .git ../g && ln -s ../g .git",
+		"after a lot of text": "{ yes '# nothing' | head -c 6000000; cat .git/config; } >../c && mv ../c .git/config",
+		"an included file":    "mv .git/config ../c && printf '[include]\n\tpath = ../../c\n' >.git/config",
+		"for one worktree":    "git config extensions.worktreeConfig true && git config --worktree filter.x.smudge cat",
+		"a common folder":     "mv .git ../g && mkdir .git && cp ../g/HEAD ../g/index .git && echo ../../g >.git/commondir",
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := shop(t)
+			shell(t, top, `echo 'app.ts filter=x' >.git/info/attributes; git config filter.x.clean 'touch ../ran; cat'; `+prepare+`; rm -f ../ran; touch app.ts`)
+			Before(Event{Session: "s", Command: "rm app.ts", Cwd: top})
+			os.Remove(filepath.Join(top, "app.ts"))
+			said := After(Event{Session: "s", Command: "rm app.ts", Cwd: top})
+			if _, err := os.Stat(filepath.Join(filepath.Dir(top), "ran")); err == nil {
+				t.Fatal("it ran a program of the checkout")
+			}
+			if !strings.Contains(said, "app.ts") {
+				t.Errorf("said %q", said)
+			}
+		})
+	}
+}
+
+// The hook after a command that goes on in the background comes before the command is done.
+func TestInTheBackground(t *testing.T) {
+	top := shop(t)
+	home := filepath.Dir(top)
+	put(t, home, "keys/a.txt", "first\n")
+	time.Sleep(2 * tick)
+	ev := Event{Session: "s", Command: "sleep 1; rm -r ~/keys", Cwd: top, Goes: true}
+	Before(ev)
+	if said := After(ev); said != "" {
+		t.Fatalf("said %q", said)
+	}
+	shell(t, home, "rm -r keys")
+	restore(t, around(t, "s", home, "rm -rf ~/keys"))
+	if got := text(t, filepath.Join(home, "keys/a.txt")); got != "first\n" {
+		t.Fatal(got)
+	}
+}
+
+// A file that comes back changed is copied then, not at the next command.
+func TestCopiedAgainAtOnce(t *testing.T) {
+	top := shop(t)
+	around(t, "s", top, "sh -c :")
+	Before(Event{Session: "s", Command: "rm .env", Cwd: top})
+	os.Remove(filepath.Join(top, ".env"))
+	put(t, top, ".env", "TOKEN=second, and longer\n")
+	After(Event{Session: "s", Command: "rm .env", Cwd: top})
+	kept, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "shop-*", "files", ".env"))
+	if len(kept) != 1 || text(t, kept[0]) != "TOKEN=second, and longer\n" {
+		t.Fatal(kept, shell(t, filepath.Dir(top), "find copies -name '.env*' | xargs head"))
+	}
+}
+
+// A long pipe is read once, not once more for each of its parts.
+func TestLongPipe(t *testing.T) {
+	command := "cat ~/keys/a.txt" + strings.Repeat(" | grep x", 300) + " | xargs rm"
+	if all := parts(command); len(all) > 400 {
+		t.Errorf("%d parts", len(all))
+	}
+	paths := Event{Command: command, Cwd: "/"}.doomed()
+	if len(paths) > 10 || !slices.ContainsFunc(paths, func(path string) bool { return strings.HasSuffix(path, "/keys/a.txt") }) {
+		t.Errorf("%q", paths)
 	}
 }
 

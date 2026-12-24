@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/spare"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -33,6 +35,7 @@ type event struct {
 	Cwd     string `json:"cwd"`
 	Input   struct {
 		Command string `json:"command"`
+		Goes    bool   `json:"run_in_background"`
 	} `json:"tool_input"`
 	// What came of it, for a hook that runs after: the one of a command that worked, or the other.
 	Response json.RawMessage `json:"tool_response"`
@@ -65,7 +68,8 @@ func (r reply) write(out io.Writer) error {
 // copies keeps what Git does not hold (package spare): a copy before the command, and after
 // it a word about what it destroyed. Its own faults stay here.
 func (ev event) copies(out io.Writer) error {
-	about := spare.Event{Session: ev.Session, Command: ev.Input.Command, Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error}
+	about := spare.Event{Session: ev.Session, Command: ev.Input.Command, Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error,
+		Goes: ev.Input.Goes || ev.Tool == "Monitor" || bytes.Contains(ev.Response, []byte(`"backgroundTaskId":"`))}
 	said := make(chan string, 1)
 	go func() {
 		defer close(said)
@@ -82,6 +86,7 @@ func (ev event) copies(out io.Writer) error {
 			return reply{Event: ev.Name, Context: text}.write(out)
 		}
 	case <-time.After(copying): // a hook that Claude Code has to stop counts as a refusal
+		keep.Record(map[string]any{"via": "copies", "reason": "out of time", "event": ev.Name, "path": ev.Cwd})
 	}
 	return nil
 }
