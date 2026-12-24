@@ -57,7 +57,8 @@ planned fix.
   `... drop` (rolled back -> remove the branch too).
 - **A worktree with unsaved work is never removed**: uncommitted changes, a `.env`, commits on no
   branch, or another worktree inside it. `cleanup` and `sweep` keep it, list what is there and
-  say how to remove it on purpose. `cleanup` then exits 1. Other files git ignores go with it.
+  say how to remove it on purpose. `cleanup` then exits 1. Other files git ignores go with it,
+  including a `.env` in an ignored folder that is, or is under, `node_modules`, `.venv` or `venv`.
 - **Removing a worktree never deletes commits**; a kept branch persists in the repo.
 - **A branch holding >= 2 unpushed commits is never force-deleted** — `cleanup drop` keeps
   it and warns instead.
