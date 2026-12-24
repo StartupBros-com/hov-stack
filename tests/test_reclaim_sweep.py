@@ -1673,11 +1673,11 @@ class GitScratchTests(_FixtureTree):
         main = os.path.join(self.tmp.name, "main")
         _git("init", "-q", main)
         _git("commit", "-q", "--allow-empty", "-m", "x", cwd=main)
-        for n, (work, link) in enumerate((w, k) for w in ("a", "z") for k in self.LINKED):
-            with self.subTest(work=work, link=link):
+        for n, link in enumerate(self.LINKED):
+            with self.subTest(link=link):
                 self._empty_root()
                 tree = os.path.join(self.root, f"tree{n}")
-                repo, linked = os.path.join(tree, work), os.path.join(tree, "m")
+                repo, linked = os.path.join(tree, "work"), os.path.join(tree, "linked")
                 _git("init", "-q", repo)
                 _git("commit", "-q", "--allow-empty", "-m", "only here", cwd=repo)
                 if link == "git: a .git symlink":
@@ -1687,6 +1687,27 @@ class GitScratchTests(_FixtureTree):
                     _git("worktree", "add", "-q", "-b", f"m{n}", linked, cwd=main)
                 Path(linked, "edit.txt").write_text("y" * 4096)
                 self._kept_by(self._pressed(self.SHORT), link)
+
+    def test_work_in_one_repository_does_not_hide_one_git_cannot_answer_for(self):
+        """Planted negative: git cannot say whether a clone with a damaged index
+        holds edits. That keeps it, and unpushed work in a repository beside it,
+        or in that clone itself, must not end the asking first."""
+        for n, where in enumerate(("beside it", "in it")):
+            with self.subTest(work=where):
+                self._empty_root()
+                tree = os.path.join(self.root, f"tree{n}")
+                work, damaged = os.path.join(tree, "a"), os.path.join(tree, "b")
+                for repo in (work, damaged):
+                    _git("init", "-q", repo)
+                    Path(repo, "f.txt").write_text("x" * 4096)
+                    _git("add", "f.txt", cwd=repo)
+                if where == "beside it":
+                    _git("commit", "-q", "-m", "only here", cwd=work)
+                else:
+                    shutil.rmtree(work)
+                    _git("commit", "-q", "-m", "only here", cwd=damaged)
+                Path(damaged, ".git", "index").write_text("not an index")
+                self._kept_by(self._pressed(self.BEYOND), "git: no answer")
 
     def test_a_short_disk_still_keeps_what_something_outside_depends_on(self):
         clone = self._clone()

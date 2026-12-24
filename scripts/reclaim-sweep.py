@@ -498,7 +498,8 @@ LINKED_ELSEWHERE = frozenset({"git: a .git symlink", "git: a worktree of a repos
 OWN_WORK = TREE_WORK | LINKED_ELSEWHERE
 # What a remembered verdict was judged by. One saved by an earlier git_keeps is
 # asked again: before 2 (2026-12-23) a tree's own work could hide a linked
-# worktree in it, and before #2010 something outside that depends on it.
+# worktree in it or a repository git cannot answer for, and before #2010
+# something outside that depends on it.
 GIT_KEEP_RULES = 2
 
 # Removal re-checks every item against a liveness scan at most this old. A scan
@@ -973,10 +974,11 @@ def git_keeps(tree: str, repos: tuple, deadline: float) -> tuple:
 
     What something outside depends on, or git failing to say, ends the asking.
     Work only the tree holds (OWN_WORK) does not: a horizon ends that keep, so
-    the first one found only stops the questions about the tree's own work, and
-    every repository is still asked what depends on it. A link to a repository
-    elsewhere outranks the rest of it: a disk running short ends TREE_WORK
-    sooner, and that must never take a linked worktree along."""
+    every other repository is still asked everything, or work in one would take
+    along one beside it that git cannot answer for. The first such keep found is
+    the one named, but a link to a repository elsewhere outranks it: a disk
+    running short ends TREE_WORK sooner, and that must never take a linked
+    worktree along."""
     until = time.monotonic() + GIT_TREE_BUDGET_S
     own_work = None
 
@@ -1038,25 +1040,21 @@ def git_keeps(tree: str, repos: tuple, deadline: float) -> tuple:
                        if not _inside(p, tree) and os.path.lexists(p)]
             if outside:
                 return "git: registers a worktree outside it", outside
-        if own_work:
-            continue
         out = ask("rev-list", "-n1", "--all", "--not", "--remotes")
         remotes = ask("remote", "-v")
         if out is None or remotes is None:
             return no_answer()
         if out.strip():
-            own_work = "git: unpushed commits" if remotes.strip() else "git: commits and no remote"
-            continue
-        if _gone_local_remote(remotes, root):
-            own_work = "git: a remote that no longer exists"
-            continue
+            own_work = own_work or ("git: unpushed commits" if remotes.strip()
+                                    else "git: commits and no remote")
+        elif _gone_local_remote(remotes, root):
+            own_work = own_work or "git: a remote that no longer exists"
         if work is not None:
             out = ask("status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
             if out is None:
                 return no_answer()
             if out.strip():
-                own_work = "git: uncommitted changes"
-                continue
+                own_work = own_work or "git: uncommitted changes"
             # An edit to a file marked assume-unchanged (lowercase tag) or
             # skip-worktree (S) is one status never shows. A sparse checkout
             # marks the files it leaves out S too, but those are not there.
@@ -1066,7 +1064,7 @@ def git_keeps(tree: str, repos: tuple, deadline: float) -> tuple:
             top = os.fsencode(work)
             if any(e[:1].islower() or (e[:1] == b"S" and os.path.lexists(os.path.join(top, e[2:])))
                    for e in out.split(b"\0")):
-                own_work = "git: files status is told to skip"
+                own_work = own_work or "git: files status is told to skip"
     return own_work, []
 
 
