@@ -2,6 +2,10 @@
 
 Nothing here grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories. Four parts can act on a live command, and only after they are installed and switched on: [the rm stand-in](#the-rm-stand-in-linux-off-by-default), which judges a removal while it runs, [the git stand-in](#the-git-stand-in-linux-off-by-default), which copies uncommitted work before a command discards it, [the cloud stand-in](#the-cloud-stand-in-linux-off-by-default), which reads a Terraform or Hetzner call a script makes, and [the command check](#the-command-check-linux-off-by-default), which the `bash-all` hook asks before a command runs.
 
+[compare/](compare/README.md) runs 504 invented commands against hov-guard and DCG in a sandbox and reports what is left afterwards.
+
+The [plugin](../../plugins/hov-guard/README.md) runs programs built from the commit that its `hooks/programs.sha256` names, so a change here does not reach it when it lands. To send it there, run `bash plugins/hov-guard/release/stage-assets.sh --pin origin/main`, and give the plugin a new version.
+
 ## The rm stand-in (Linux, off by default)
 
 `redirects/rm`, built from `redirects/cmd/hov-rm`, is a program that takes `rm`'s place on `PATH`. The loss it stops does not appear in any command an agent types. This project's worst one was a test script that ran a recursive `rm` on `"$TMP/home"` after a failed `mktemp` had left `TMP` empty, two scripts below the command the agent ran (`tests/mktemp-checked-guard.test.sh` records it). A check that reads command text never sees that line. A program named `rm` is reached by every one of those scripts, and it judges the folder the path turned out to be, as it is on disk at that moment.
