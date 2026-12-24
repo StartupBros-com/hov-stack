@@ -106,7 +106,7 @@ const PEM_END_RE = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 // A token starts at a word boundary, or straight after an encoded separator (a literal \n,
 // \u000a, %0A, a colour code), whose last character hides the boundary.
 const SECRET_LINE_RES = [
-  /(?:\b|(?<=\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]|\[[0-9;]*m))(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|xapp-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|sbp_[A-Za-z0-9]{20,}|re_[A-Za-z0-9_]{20,}|phx_[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,})\b/,
+  /(?:\b|(?<=\\[bfnrtv0]|\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}|%[0-7][0-9a-fA-F]|\[[0-9;]*m))(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|xapp-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|sbp_[A-Za-z0-9]{20,}|sb_secret_[A-Za-z0-9_-]{20,}|re_[A-Za-z0-9_]{20,}|phx_[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,})\b/,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\b(?:X-Api-Key|Authorization|Cookie|Set-Cookie)\s*:\s*\S[^\r\n]{7,}/i,
   /(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^/\s:@]+:[^@\s]+@/i,

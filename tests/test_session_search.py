@@ -4460,6 +4460,7 @@ def fake_secrets():
         "resend": "re" + "_A1b2C3d4_" + "Zq7" * 8,
         "google_oauth": "GOC" + "SPX-" + "a_B-9" * 6,
         "tailscale": "ts" + "key-auth-k1A2-" + "Rt4" * 8,
+        "supabase_secret": "sb_" + "secret_" + "Zq7-_x" * 5,
         "discord_bot": "M" + "Tk5" * 8 + "." + "Gx_1a2" + "." + "Vb8" * 10,
         **{
             start: start + "Zq7" * 8

@@ -42,11 +42,12 @@ supabase_remote_versions() {
 }
 
 # supabase_cli_redact copies stdin to stdout with credentials masked: sbp_
-# access tokens, URL userinfo (postgresql://user:password@host), JWTs and libpq
+# access tokens, sb_secret_ keys, URL userinfo (postgresql://user:password@host), JWTs and libpq
 # password= values. Every caller passes CLI text through it before that text
 # reaches a log, the journal or an alert.
 supabase_cli_redact() {
   sed -E 's/sbp_[A-Za-z0-9_]+/sbp_[redacted]/g
+    s/sb_secret_[A-Za-z0-9_-]+/sb_secret_[redacted]/g
     s#(://)[^/@[:space:]]+@#\1[redacted]@#g
     s/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/[redacted-jwt]/g
     s/(password=)[^[:space:]&]+/\1[redacted]/g'

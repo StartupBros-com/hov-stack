@@ -120,11 +120,12 @@ cli_error ""
 ck_eq "empty stdout is not an error" "$RC" 1
 cli_error '{"_tag":"Error","error":{}}'
 ck_eq "an error object with no text is not a reason" "$RC" 1
-cli_error '{"_tag":"Error","error":{"code":"ConnectError","message":"failed to connect to postgresql://postgres.ref:hunter2@db.example:5432/postgres","detail":"with sbp_abcdefghijklmnopqrstuvwxyz012345\nand eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.c2lnbmF0dXJl password=hunter3"}}'
+cli_error '{"_tag":"Error","error":{"code":"ConnectError","message":"failed to connect to postgresql://postgres.ref:hunter2@db.example:5432/postgres","detail":"with sbp_abcdefghijklmnopqrstuvwxyz012345\nand sb_secret_abcdefghij_klmnopqrst-uvwxyz\nand eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.c2lnbmF0dXJl password=hunter3"}}'
 ck_eq "secret-bearing error: read" "$RC" 0
 ck_has "secret-bearing error: the redaction is visible" "$OUT" "ConnectError; failed to connect to postgresql://[redacted]@db.example"
 ck_not "secret-bearing error: URL password redacted" "$OUT" "hunter2"
 ck_not "secret-bearing error: access token redacted" "$OUT" "sbp_abcdefghij"
+ck_not "secret-bearing error: secret key redacted" "$OUT" "klmnopqrst"
 ck_not "secret-bearing error: JWT redacted" "$OUT" "eyJyb2xl"
 ck_not "secret-bearing error: password= value redacted" "$OUT" "hunter3"
 ck_eq "secret-bearing error: one line" "$(printf '%s\n' "$OUT" | wc -l | tr -d ' ')" 1

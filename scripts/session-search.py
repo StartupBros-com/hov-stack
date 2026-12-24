@@ -341,12 +341,13 @@ _NAME = (
 )
 # Vendors papercut's table does not name: xAI, Groq, Hugging Face, npm, Supabase, PostHog,
 # Stripe webhooks, Replicate, Firecrawl, Vercel, Resend. Then a Discord bot's token, a Google
-# OAuth client secret and a Tailscale key.
+# OAuth client secret, a Tailscale key and a Supabase secret key (its body holds _ and -, which
+# the vendor rule's does not).
 _VENDORS = (
     r"(?:xai-|gsk_|hf_|npm_|sbp_|phx_|whsec_|r8_|fc-|vcp_|re_[A-Za-z0-9]{6,12}_)"
 )
 _OTHER_TOKENS = (
-    r"(?:[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{7}|GOCSPX-|tskey-[a-z]+-)[\w-]{20}"
+    r"(?:[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{7}|GOCSPX-|tskey-[a-z]+-|sb_secret_)[\w-]{20}"
 )
 # A password someone typed in plain words, where papercut's rule for a name before : or =
 # does not reach: "sudo pw is x", "**password:** x", "use x as the password". The value holds

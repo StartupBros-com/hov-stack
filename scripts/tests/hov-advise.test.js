@@ -225,6 +225,7 @@ test('sanitizeText redacts diff +/- lines, JSON/YAML/code assignments, headers, 
   const stripeKey = 'sk_' + 'live_' + 'A1B2C3D4E5F6G7H8I9J0';
   const ghPat = 'github_' + 'pat_' + '11ABCDEFG22HIJKLMNOP33';
   const sbpTok = 'sbp_' + '0123456789abcdef0123456789';
+  const sbSecret = 'sb_' + 'secret_' + 'Zq7-_x'.repeat(5);
   const bareJwt = 'eyJhbGciOiJIUzI1NiJ9.' + 'eyJzdWIiOiIxMjM0NTY3ODkwIn0.' + 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
   const fakeExportVal = 'abcdef' + '1234567890';
   const fakeGwTok = 'my-gateway-' + 'secret-token-12345';
@@ -242,6 +243,7 @@ test('sanitizeText redacts diff +/- lines, JSON/YAML/code assignments, headers, 
     `stripe=${stripeKey}`,
     `gh=${ghPat}`,
     `const tok = "${sbpTok}";`,
+    `curl with ${sbSecret} now`,
     `const jwt = "${bareJwt}";`,
     '+DB_PASSWORD=MyProdPassword9876',
     '-API_KEY=custom_internal_key_12345678',
@@ -266,7 +268,7 @@ test('sanitizeText redacts diff +/- lines, JSON/YAML/code assignments, headers, 
     'MyProdPassword9876', 'custom_internal_key_12345678', fakeExportVal,
     fakeGwTok, fakeHdrVal, 'supersecretpassword123',
     fakeConstVal, fakeBasicVal, 'MyPass123',
-    'my$ecret!Pass', 'superpass123', 'user@example.com',
+    'my$ecret!Pass', 'superpass123', 'user@example.com', sbSecret,
   ]) {
     assert.equal(clean.includes(leaked), false, `secret leaked: ${leaked}`);
   }
