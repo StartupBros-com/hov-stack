@@ -66,6 +66,8 @@ ACTIVE_STATES = ("starting", "running", "stopping")
 TERMINAL_STATES = ("succeeded", "failed", "timeout", "cancelled", "refused", "unknown", "incomplete")
 
 # Reference Colab runtime shapes (observed rates; live hardware is always verified post-alloc).
+# "cores" is os.cpu_count() on a runtime this runner held (2026-12-14 to 2026-12-24). T4_HM, A100_HM, G4
+# and V6E1 were never granted here; theirs come from jouyang4/AgenticColab, which matches all we did hold.
 COLAB_SHAPES: dict[str, dict[str, Any]] = {
     "CPU": {
         "variant": "DEFAULT",
@@ -74,6 +76,7 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 0,
         "compute_cap": None,
         "ram_gb": 12,
+        "cores": 2,
         "cu_per_hr_ref": 0.08,
         "family": "cpu",
     },
@@ -84,6 +87,7 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 0,
         "compute_cap": None,
         "ram_gb": 50,
+        "cores": 8,
         "cu_per_hr_ref": 0.26,
         "family": "cpu",
     },
@@ -94,6 +98,7 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 15,
         "compute_cap": "7.5",
         "ram_gb": 12,
+        "cores": 2,
         "cu_per_hr_ref": 1.15,
         "family": "t4",
     },
@@ -104,6 +109,7 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 15,
         "compute_cap": "7.5",
         "ram_gb": 50,
+        "cores": 8,
         "cu_per_hr_ref": 1.57,
         "family": "t4",
     },
@@ -114,6 +120,7 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 22,
         "compute_cap": "8.9",
         "ram_gb": 52,
+        "cores": 12,
         "cu_per_hr_ref": 1.94,
         "family": "l4",
     },
@@ -124,6 +131,7 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 40,
         "compute_cap": "8.0",
         "ram_gb": 83,
+        "cores": 12,
         "cu_per_hr_ref": 6.73,
         "family": "a100",
     },
@@ -134,6 +142,7 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 80,
         "compute_cap": "8.0",
         "ram_gb": 167,
+        "cores": 12,
         "cu_per_hr_ref": 8.88,
         "family": "a100",
     },
@@ -144,6 +153,7 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 80,
         "compute_cap": "9.0",
         "ram_gb": 167,
+        "cores": None,
         "cu_per_hr_ref": 18.05,
         "family": "h100",
     },
@@ -154,6 +164,7 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 96,
         "compute_cap": "12.0",
         "ram_gb": 176,
+        "cores": 48,
         "cu_per_hr_ref": 10.05,
         "family": "g4",
     },
@@ -164,6 +175,7 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 0,
         "compute_cap": None,
         "ram_gb": 47,
+        "cores": 24,
         "cu_per_hr_ref": 3.09,
         "family": "v5e1",
     },
@@ -174,10 +186,17 @@ COLAB_SHAPES: dict[str, dict[str, Any]] = {
         "vram_gb": 0,
         "compute_cap": None,
         "ram_gb": 172,
+        "cores": 44,
         "cu_per_hr_ref": 5.09,
         "family": "v6e1",
     },
 }
+
+# The account held two CPU runtimes at once and refused a third, with or without a TPU
+# runtime beside them (2026-12-24, eight then six requests).
+CPU_RUNTIMES_AT_ONCE = 2
+RUNTIME_MAX_S = 24 * 3600  # Colab ends a runtime after at most 24 hours
+STARTUP_GRACE_S = 120  # a worker records its process id within seconds
 
 FORBIDDEN_NEEDS = {
     "docker": "Colab hosted runtimes have no Docker daemon (colabtools#3618); use fleet, nebius, or vast",
@@ -561,14 +580,14 @@ def resolve_shape(spec: dict[str, Any]) -> dict[str, Any]:
         chosen = None
         for cand in gpu_candidates:
             c = COLAB_SHAPES[cand]
-            if c["vram_gb"] >= need_vram_gb and c["ram_gb"] >= need_ram_gb:
+            if c["vram_gb"] >= need_vram_gb and c["ram_gb"] >= need_ram_gb and (c["cores"] is None or c["cores"] >= cores):
                 if high_mem_req and not c["high_mem"] and f"{cand}_HM" in COLAB_SHAPES:
                     continue
                 chosen = cand
                 break
         if not chosen:
             raise ColabRefused(
-                f"no single Colab GPU shape fits gpu_mem={need_vram_gb:.1f} GiB, mem={need_ram_gb:.1f} GiB"
+                f"no single Colab GPU shape fits gpu_mem={need_vram_gb:.1f} GiB, mem={need_ram_gb:.1f} GiB, cores={cores}"
             )
         shape_name = chosen
     else:
@@ -576,6 +595,15 @@ def resolve_shape(spec: dict[str, Any]) -> dict[str, Any]:
         if need_ram_gb > 50:
             raise ColabRefused(f"requested {need_ram_gb:.1f} GiB RAM exceeds Colab CPU high-mem shape (~50 GiB)")
         shape_name = "CPU_HM" if (high_mem_req or need_ram_gb > 11 or cores > 2) else "CPU"
+
+    have_cores = COLAB_SHAPES[shape_name]["cores"]
+    if have_cores is not None and cores > have_cores:
+        bigger = [f"{o['run_flags']} ({o['cores']} cores, {o['ram_gb']} GB, {o['cu_per_hour_ref']} CU/h)"
+                  for o in colab_shapes_with_cores(cores, mem_bytes / 2**30)]
+        raise ColabRefused(
+            f"Colab {shape_name} has {have_cores} cores, not the {cores} asked for; "
+            + (f"shapes that have them: {', '.join(bigger)}" if bigger else
+               f"no Colab shape has them; `compute-pool prices --cores {cores}` lists rentals that do"))
 
     shape = dict(COLAB_SHAPES[shape_name])
     shape["shape_name"] = shape_name
@@ -642,7 +670,16 @@ def verify_hardware(requested: dict[str, Any], actual: dict[str, Any]) -> tuple[
 
 def colab_prices_for(gpu_key: str, gpu_token: str) -> list[dict[str, Any]]:
     """Return non-USD subscription reference shapes matching a GPU query."""
-    shape_names = FAMILY_TO_SHAPES.get(gpu_key) or FAMILY_TO_SHAPES.get(gpu_token) or []
+    return _shape_rows(FAMILY_TO_SHAPES.get(gpu_key) or FAMILY_TO_SHAPES.get(gpu_token) or [])
+
+
+def colab_shapes_with_cores(cores: int, mem_gb: float = 0) -> list[dict[str, Any]]:
+    """Subscription shapes seen with at least this many cores, fewest units per hour first."""
+    names = [n for n, s in COLAB_SHAPES.items() if (s["cores"] or 0) >= cores and s["ram_gb"] >= mem_gb]
+    return _shape_rows(sorted(names, key=lambda n: COLAB_SHAPES[n]["cu_per_hr_ref"]))
+
+
+def _shape_rows(shape_names: list[str]) -> list[dict[str, Any]]:
     rows = []
     for name in shape_names:
         s = COLAB_SHAPES[name]
@@ -651,8 +688,10 @@ def colab_prices_for(gpu_key: str, gpu_token: str) -> list[dict[str, Any]]:
             "shape": name,
             "accelerator": s["accelerator"],
             "high_mem": s["high_mem"],
+            "run_flags": f"--accelerator {name.removesuffix('_HM')}" + (" --high-mem" if name.endswith("_HM") else ""),
             "vram_gb": s["vram_gb"],
             "ram_gb": s["ram_gb"],
+            "cores": s["cores"],
             "compute_cap": s["compute_cap"],
             "cu_per_hour_ref": s["cu_per_hr_ref"],
             "billing_surface": "colab_compute_units",
@@ -665,10 +704,38 @@ def colab_prices_for(gpu_key: str, gpu_token: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _claim_orphans(venue: dict[str, Any], remote_eps: set[str]) -> None:
+    """Give a runtime no lease names back to the job that asked for it, so sweep can release it.
+
+    Colab can grant a request after the process that sent it was killed (2026-12-24: a TPU
+    runtime listed as external, traced to a killed run by its notebook hash).
+    """
+    leases = get_leases()
+    unnamed = remote_eps - {lease.get("endpoint") for lease in leases.values()}
+    for run_id, lease in leases.items():
+        if not unnamed:
+            return
+        if (lease.get("endpoint") or lease.get("status") not in ("allocating", "ambiguous")
+                or not lease.get("notebook_hash") or (lease.get("expires") or 0) < now_ts() - RUNTIME_MAX_S):
+            continue
+        with contextlib.suppress(ColabError):
+            ep = _reconcile_endpoint(venue, lease)
+            if ep in unnamed:
+                upsert_lease(run_id, {"endpoint": ep, "status": "active"})
+                unnamed.discard(ep)
+
+
+def _reconcile_endpoint(venue: dict[str, Any], request: dict[str, Any]) -> str | None:
+    """The runtime Colab holds for a request's notebook hash; reads only."""
+    fields = {k: request[k] for k in ("notebook_hash", "variant", "accelerator", "high_mem")}
+    return sdk_call("reconcile", fields, venue=venue, timeout=60).get("endpoint")
+
+
 def list_resources(venue: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     """List active remote Colab assignments, joined against our durable lease journal."""
     data = sdk_call("assignments", {}, venue=venue)
     remote = data.get("assignments") or []
+    _claim_orphans(venue, {str(a.get("endpoint") or "") for a in remote})
     leases = get_leases()
     by_ep: dict[str, dict[str, Any]] = {}
     for lease in leases.values():
@@ -1077,25 +1144,25 @@ def submit_job(
         "tar_path": str(tar_path),
     }
 
+    # The run lives in its own session whether or not the caller waits: a caller killed by its
+    # shell's time limit used to take the run down between Colab's grant and the receipt.
+    payload_file = adir / "worker_spec.json"
+    _atomic_write_json(payload_file, worker_payload)
+    with open(adir / "supervisor.log", "ab") as log_fh:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "_worker", str(payload_file)],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+            env=dict(os.environ),
+        )
     if spec.get("detach"):
-        payload_file = adir / "worker_spec.json"
-        _atomic_write_json(payload_file, worker_payload)
-        sup_log = adir / "supervisor.log"
-        with open(sup_log, "ab") as log_fh:
-            proc = subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "_worker", str(payload_file)],
-                stdin=subprocess.DEVNULL,
-                stdout=log_fh,
-                stderr=log_fh,
-                start_new_session=True,
-                env=dict(os.environ),
-            )
-        initial_receipt["supervisor_pid"] = proc.pid
-        _write_receipt(attempt, initial_receipt)
         return initial_receipt
-
-    # Foreground execution: run directly and return terminal receipt.
-    return _execute_worker_payload(worker_payload)
+    print(f"waiting for {key}; if this shell ends first the run goes on: compute-pool job-status {key}", file=sys.stderr)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=timeout + 720)
+    return job_status(venue, key)
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -1106,6 +1173,17 @@ def _pid_alive(pid: int | None) -> bool:
         return True
     except OSError:
         return False
+
+
+def _worker_alive(receipt: dict[str, Any]) -> bool:
+    """Whether the process that runs this attempt still exists, not another one that took its number."""
+    pid = receipt.get("supervisor_pid")
+    if not _pid_alive(pid):
+        return False
+    try:
+        return receipt["attempt"].encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return not Path("/proc/self").exists()  # no /proc on macOS: the number is all there is
 
 
 def _wait_for_attempt(venue: dict[str, Any], key: str, attempt: str, max_wait_s: float) -> dict[str, Any]:
@@ -1257,19 +1335,8 @@ def _execute_worker_payload(worker_payload: dict[str, Any]) -> dict[str, Any]:
         ep = receipt.get("runtime_id")
         if not ep:
             try:
-                rec = sdk_call(
-                    "reconcile",
-                    {
-                        "notebook_hash": nbh,
-                        "variant": shape["variant"],
-                        "accelerator": shape["accelerator"],
-                        "high_mem": shape["high_mem"],
-                    },
-                    venue=venue,
-                    timeout=60,
-                )
-                if rec.get("endpoint"):
-                    ep = rec["endpoint"]
+                ep = _reconcile_endpoint(venue, {**shape, "notebook_hash": nbh})
+                if ep:
                     receipt["runtime_id"] = ep
                     upsert_lease(attempt, {"endpoint": ep, "status": "ambiguous"})
                     # Attempt immediate release of recovered orphaned runtime.
@@ -1282,7 +1349,8 @@ def _execute_worker_payload(worker_payload: dict[str, Any]) -> dict[str, Any]:
                         upsert_lease(attempt, {"endpoint": ep, "status": "releasing"})
                 else:
                     receipt["cleanup_status"] = "not_allocated"
-                    upsert_lease(attempt, {"status": "released", "released_at": now_ts()})
+                    # Colab may still grant a request that was in flight: `ls` and `sweep` look again
+                    upsert_lease(attempt, {"status": "ambiguous", "expires": now_ts()})
             except ColabError:
                 receipt["cleanup_status"] = "unknown"
                 upsert_lease(attempt, {"status": "ambiguous"})
@@ -1387,11 +1455,12 @@ def job_status(venue: dict[str, Any], key: str) -> dict[str, Any]:
             "state": "unknown",
             "reason": "missing attempt receipt",
         }
-    sup_pid = receipt.get("supervisor_pid")
-    if receipt.get("state") in ACTIVE_STATES and sup_pid and not _pid_alive(sup_pid):
+    starting = not receipt.get("supervisor_pid") and (binding.get("created") or 0) >= now_ts() - STARTUP_GRACE_S
+    if receipt.get("state") in ACTIVE_STATES and not starting and not _worker_alive(receipt):
         # Supervisor died unexpectedly; mark unknown and retain lease for reconcile/sweep.
         receipt["state"] = "unknown"
-        receipt["reason"] = "local colab supervisor process exited without writing terminal receipt"
+        receipt["reason"] = ("local colab supervisor process exited without writing terminal receipt; a machine it was "
+                             "granted shows in `compute-pool ls --venue colab`, and job-cancel releases it")
         _write_receipt(attempt, receipt)
     return receipt
 
@@ -1458,14 +1527,12 @@ def job_cancel(venue: dict[str, Any], key: str) -> dict[str, Any]:
     flag = _attempt_dir(attempt) / "cancel.flag"
     flag.write_text(iso_utc() + "\n", encoding="utf-8")
 
-    sup_pid = receipt.get("supervisor_pid")
-    if sup_pid and _pid_alive(sup_pid):
-        try:
-            os.kill(sup_pid, signal.SIGTERM)
-        except OSError:
-            pass
+    if _worker_alive(receipt):
+        # The worker leads its own process group; its child is the one asking Colab, and would go on asking.
+        with contextlib.suppress(OSError):
+            os.killpg(receipt["supervisor_pid"], signal.SIGTERM)
         for _ in range(10):
-            if not _pid_alive(sup_pid):
+            if not _worker_alive(receipt):
                 break
             time.sleep(0.3)
 
@@ -1473,20 +1540,11 @@ def job_cancel(venue: dict[str, Any], key: str) -> dict[str, Any]:
     receipt = _read_receipt(attempt) or receipt
     ep = receipt.get("runtime_id")
     shape = binding["requested_hardware"]
-    if not ep and receipt.get("cleanup_status") not in ("released", "not_allocated"):
+    # "not_allocated" is only settled once the run reached its end; before that a request may be in flight
+    in_flight = receipt.get("phase") != "done" and receipt.get("cleanup_status") != "released"
+    if not ep and in_flight:
         try:
-            rec = sdk_call(
-                "reconcile",
-                {
-                    "notebook_hash": binding["notebook_hash"],
-                    "variant": shape["variant"],
-                    "accelerator": shape["accelerator"],
-                    "high_mem": shape["high_mem"],
-                },
-                venue=venue,
-                timeout=60,
-            )
-            ep = rec.get("endpoint")
+            ep = _reconcile_endpoint(venue, {**shape, "notebook_hash": binding["notebook_hash"]})
             if ep:
                 receipt["runtime_id"] = ep
         except ColabError as exc:
@@ -1509,7 +1567,9 @@ def job_cancel(venue: dict[str, Any], key: str) -> dict[str, Any]:
             receipt["reason"] = f"unassign failed: {scrub_text(str(exc))}"
     elif not ep:
         receipt["cleanup_status"] = "not_allocated"
-        upsert_lease(attempt, {"status": "released", "released_at": now_ts()})
+        # Colab may still grant a request that was in flight: `ls` and `sweep` look again, and it is past its use
+        upsert_lease(attempt, {"status": "ambiguous", "expires": now_ts()} if in_flight
+                     else {"status": "released", "released_at": now_ts()})
 
     if receipt.get("state") in ACTIVE_STATES or receipt.get("state") == "unknown":
         receipt["state"] = "cancelled"
@@ -2012,7 +2072,10 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
             receipt["phase"] = "done"
             receipt["cleanup_status"] = "not_allocated"
             receipt["finished_at"] = iso_utc()
-            receipt["reason"] = f"Colab allocation refused (account limit or capacity): {scrub_text(str(exc))}"
+            receipt["reason"] = (
+                "Colab refused: this account already holds as many runtimes as it may (HTTP 412; it has held "
+                f"{CPU_RUNTIMES_AT_ONCE} CPU runtimes at once, never more). `compute-pool ls --venue colab` shows them; "
+                f"run again when one ends: {scrub_text(str(exc))}")
             save_receipt()
             return {"receipt": receipt}
         except ColabRequestError as exc:
@@ -2357,6 +2420,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_sdk_cli(argv[1])
     if argv[:1] == ["_worker"] and len(argv) == 2:
         payload = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        attempt = payload["binding"]["attempt"]
+        _write_receipt(attempt, {**(_read_receipt(attempt) or {}), "supervisor_pid": os.getpid()})
         _execute_worker_payload(payload)
         return 0
     if argv[:1] == ["_rpc"]:
