@@ -1,5 +1,5 @@
 'use strict';
-// In bypass mode Claude Code skips a hook's `ask` when the same command also
+// In bypass mode Claude Code can skip a hook's `ask` when the same command also
 // writes a file, so askShell() refuses those. Guards only read strings here.
 const { test } = require('node:test');
 const assert = require('node:assert');
@@ -21,7 +21,7 @@ const GUARDS = {
   'docker-run-guard': 'docker run --rm --privileged alpine rm -rf /x',
   'whatsapp-guard': 'wacli send text --to 1 --message "a > b; rm x"',
 };
-// What Claude Code 2.1.358 ran unasked. S is the send.
+// What Claude Code 2.1.358 ran unasked with f in a protected path. S is the send.
 const SKIPPED = [
   'S > f', 'S >> f', 'S 2> f', 'S &> f', 'S >| f', 'S >& f', 'S > "$X.txt"', 'S >/dev/stderr', "S; cat <<'EOF' > f\nx\nEOF", 'S | tee f',
   'mkdir d && S', 'S; touch f', 'S && cp a b', 'S; mv a b', 'rm -f a; S', 'S; rmdir d', 'S; sed -i s/a/b/ f', 'S; sed -E -i.bak s/a/b/ f',
