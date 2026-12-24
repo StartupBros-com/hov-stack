@@ -514,7 +514,7 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(by_tier[("vast", "on-demand")], [1.735, 2.4])
         self.assertEqual(by_tier[("vast", "interruptible")], [0.653, 0.8])  # by min_bid, not dph_total
         self.assertEqual(by_tier[("nebius", "preemptible")], [1.275])  # h200 row not matched
-        self.assertEqual([i["venue"] for i in out["credit_not_wired"]], ["azure", "oldcloud"])
+        self.assertEqual([i["venue"] for i in out["credit_not_wired"]], ["azure"])  # oldcloud's expired
         self.assertEqual(out["credit_on_file"]["nebius"], ["$25.00 promo code (as of 2027-01-10)"])
         self.assertEqual(out["vast_interruptible_pct_under_on_demand"], 62)  # 1 - 0.653 / 1.735
         text = self.run_cli("prices", "--gpu", "H100").stdout
@@ -524,6 +524,26 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertLess(held, next(i for i, line in enumerate(lines) if "/h  " in line))
         self.assertEqual([line.split()[2] for line in lines if line.endswith("CREDIT ON FILE")], ["nebius"])
         self.assertEqual(text.count("$25.00 promo code"), 1)
+
+    def test_prices_recommend_only_credit_that_can_pay_for_a_gpu(self):
+        nebius = self.registry["venues"][1]
+        for dead in ({"usd": 25, "expires": "2027-01-01"}, {"usd": 0},
+                     {"usd": 25, "what": "hosted model API code", "gpu": False},
+                     {"amount": "100 hours", "expires": "2027-01-01"}):
+            nebius["credit"] = [{"what": "promo code", **dead}]
+            self.write_registry()
+            text = self.run_cli("prices", "--gpu", "H100").stdout
+            self.assertNotIn("CREDIT ON FILE", text, dead)
+            self.assertNotIn("Spend credit", text, dead)
+            self.assertNotIn("credit on file at nebius", text, dead)
+        nebius["credit"] = [{"what": "promo code", "usd": 25, "expires": "2027-01-15"},  # today still counts
+                            {"what": "hosted model API code", "usd": 25, "gpu": False}]
+        self.write_registry()
+        self.assertIn("Spend credit before cash: nebius holds $25.00 promo code, expires 2027-01-15\n",
+                      self.run_cli("prices", "--gpu", "H100").stdout)
+        nebius["credit"][1]["gpu"] = "no"
+        self.write_registry()
+        self.assertEqual(self.run_cli("prices", "--gpu", "H100").returncode, 2)
 
     def test_prices_for_cpu_work_rank_by_thread_hour_and_mark_unverified_hosts(self):
         def offer(oid, threads, dph, verification="verified", **more):
@@ -1763,6 +1783,33 @@ class ComputePoolColab(unittest.TestCase):
         (self.d / "reconcile.json").write_text(json.dumps({doc["notebook_hash"]: "m-late"}))
         rows = json.loads(self.run_cli("ls", "--venue", "colab", "--json").stdout)["resources"]
         self.assertEqual([(r["id"], r["owner"]) for r in rows], [("m-late", "camp-a")])
+
+    def test_a_request_that_times_out_or_drops_is_unsettled(self):
+        runner = pool.colab_runner
+        client_mod = mock.MagicMock()
+        client_mod.ColabRequestError = type("ColabRequestError", (Exception,), {})
+        client_mod.TooManyAssignmentsError = type("TooManyAssignmentsError", (Exception,), {})
+        modules = {name: mock.MagicMock() for name in
+                   ("colab_cli", "colab_cli.contents", "colab_cli.runtime", "colab_cli.state")}
+        modules["colab_cli.client"] = client_mod
+        for n, error in enumerate((TimeoutError, ConnectionError)):
+            receipt = self.d / f"receipt-{n}.json"
+            client = mock.MagicMock()
+            client.assign.side_effect = error("no answer")
+            client.get_consumption_user_info.side_effect = RuntimeError
+            payload = {
+                "binding": {"attempt": f"a{n}", "notebook_hash": "0" * 32, "timeout": 60, "argv": ["true"],
+                            "requested_hardware": {"variant": "GPU", "accelerator": "H100"}},
+                "tar_path": str(self.d / "none.tgz"), "attempt_dir": str(self.d), "receipt_path": str(receipt),
+                "cancel_flag": str(self.d / "cancel.flag"), "expires": NOW + 60,
+            }
+            with mock.patch.dict(sys.modules, modules), mock.patch.dict(os.environ, self.env), \
+                    mock.patch.object(runner, "_build_sdk_client", return_value=client), \
+                    mock.patch.object(runner, "_sdk_resolve_enums", return_value=(None, None, None)), \
+                    self.assertRaises(error):
+                runner._sdk_run_job(payload)
+            saved = json.loads(receipt.read_text())
+            self.assertEqual((saved["phase"], saved.get("grant_unsettled")), ("done", True), error)
 
     def test_status_does_not_write_over_a_run_that_just_finished(self):
         self.run_cli("run", "--venue", "colab", "--key", "race-1", "--needs", "sm_90a", "--json", "--", "true")
