@@ -69,7 +69,8 @@ case ${FAKE_MODE-move} in
   disconnected) echo 'Failed to connect to bus: Connection refused' >&2; exit 1 ;;
   lost-reply) printf '%s\n' "$moved" >"$FAKE_PROC"; echo 'Call failed: Connection timed out' >&2; exit 1 ;;
   move) echo 'o "/org/freedesktop/systemd1/job/42"'; printf '%s\n' "$moved" >"$FAKE_PROC" ;;
-  late) { sleep 0.03; printf '%s\n' "$moved" >"$FAKE_PROC"; } </dev/null >/dev/null 2>&1 & ;;
+  # Swapped in whole: the shell is reading by now, and /proc never shows it an empty file.
+  late) { sleep 0.03; printf '%s\n' "$moved" >"$FAKE_PROC.new"; mv -f "$FAKE_PROC.new" "$FAKE_PROC"; } </dev/null >/dev/null 2>&1 & ;;
   stay) echo 'o "/org/freedesktop/systemd1/job/42"' ;;
   fail) echo 'Failed to start transient scope unit: Access denied' >&2; echo 'second line' >&2; exit 1 ;;
 esac
