@@ -2696,7 +2696,7 @@ mod tests {
     fn a_session_prefix_opens_only_the_one_session_it_names() {
         let engine = engine_over(
             "('m1','claude','m1',1,'abcd-1111','/w',0,0,1,5,5,1),
-             ('claude/x/subagents/agent-1.jsonl','claude','h',1,'abcd-1111','/w',0,0,1,9,9,1),
+             ('x/subagents/agent-1.jsonl','claude','h',1,'abcd-1111','/w',0,0,1,9,9,1),
              ('m2','claude','m2',1,'abcd-2222','/w',0,0,1,7,7,1)",
         );
         assert_eq!(engine.resolve_stream("abcd-1").unwrap().file, "m1");
@@ -2712,7 +2712,7 @@ mod tests {
     fn timeline_counts_helpers_once_as_sessions_and_fully_as_docs() {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
         let engine = engine_over(&format!(
-            "('claude/s/subagents/agent-1.jsonl','claude','h',1,'s','/helper',0,0,1,{now},{now},40),
+            "('s/subagents/agent-1.jsonl','claude','h',1,'s','/helper',0,0,1,{now},{now},40),
              ('m','claude','m',1,'s','/w',0,0,1,{now},{now},3),
              ('undated','claude','u',1,'u','/w',0,0,1,0,0,500)"
         ));
@@ -2757,7 +2757,7 @@ mod tests {
              CREATE TABLE file_cards (file TEXT PRIMARY KEY, digest BLOB, accumulator BLOB);",
         )
         .unwrap();
-        for (i, file) in ["claude/a.jsonl", "claude/b.jsonl"].iter().enumerate() {
+        for (i, file) in ["codex/a.jsonl", "codex/b.jsonl"].iter().enumerate() {
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
             let card = serde_json::json!({"title": file, "user": [file], "files": [], "cmds": [], "tools": [], "tail": []});
             enc.write_all(card.to_string().as_bytes()).unwrap();
