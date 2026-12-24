@@ -593,7 +593,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/bin/hov-hooks.js\" \"bash-all\""
+            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/bin/hov-hooks.js\" \"bash-all\"",
+            "timeout": 30,
+            "onFailure": "block"
           }
         ]
       },
