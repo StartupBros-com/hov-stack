@@ -169,6 +169,8 @@ export const register: Register = (on, options) => {
   const state: State = { generation: 0, hasStatus: true }
 
   on('turn.start', async ($, e, next) => {
+    // A subagent's turn doesn't refresh the main conversation's cache, and its end doesn't re-arm.
+    if (e.agentId !== undefined) return next(e)
     disarm(state)
     clearStatus($, state)
     await forget($)

@@ -11,7 +11,7 @@ its own repository and a card in the House of Vibe marketplace.
 | [agent-radar](agent-radar/) | Band line per running subagent in this session (elapsed time, tool count, last tool), and per piece of delegated work it started outside itself (Codex, CE's peer, a headless Claude), with a toast when each ends; `/radar` opens a pane of every agent and its messages. Third-party, vendored at a pinned commit with local fixes and additions; see its `NOTICE.md` |
 | [read-ceiling-pager](read-ceiling-pager/) | A Read whose explicit window would exceed the token cap is clamped to the lines that fit, and the result says which lines came back and where to continue; a Read the engine refuses anyway gets a retry window from the engine's own numbers that the read-ceiling-chunk hook admits after a first refusal |
 | [x-mcp-budget](x-mcp-budget/) | Caps what the X (Twitter) MCP's reads cost: list, search and timeline calls ask for at most 10 results, each post and user returned is priced once per UTC day in a ledger every session on the machine shares, and once the day reaches the budget (default $1) further X MCP calls are refused until 00:00 UTC, naming the free oEmbed route for a single post |
-| [idle-compact](idle-compact/) | Compacts a session whose main loop has had no turn for 50 minutes, ten minutes before its one-hour prompt cache expires, so the first turn back does not re-read the whole conversation uncached; a conversation under 100,000 tokens (the floor set here) is left alone. Third-party, vendored unchanged at a pinned commit; see its `NOTICE.md` |
+| [idle-compact](idle-compact/) | Compacts a session whose main loop has had no turn for 50 minutes, ten minutes before its one-hour prompt cache expires, so the first turn back does not re-read the whole conversation uncached; a conversation under 100,000 tokens (the floor set here) is left alone. Third-party, vendored at a pinned commit with one local fix; see its `NOTICE.md` |
 
 Each house mod's README carries its `hooks:` and `calls:` lines as printed by
 `claude plugin validate`, its options, and its limits. where-am-i and
@@ -158,8 +158,8 @@ worked around.
 
 idle-compact was wired on 2026-11-15 on the operator's go, out of the
 2026-11-14 survey of published mods. It is davidar/claude-idle-compact,
-vendored unchanged at one pinned commit; its `NOTICE.md` has the provenance and
-what was checked. Sessions here are often left waiting overnight or for days,
+vendored at one pinned commit; its `NOTICE.md` has the provenance, the one
+local fix and what was checked. Sessions here are often left waiting overnight or for days,
 and the first turn back then re-reads the whole conversation at the uncached
 price. When a session's main loop has had no turn for 50 minutes, the mod
 compacts it through `$.session.compact`, the same model request `/compact`
