@@ -75,6 +75,19 @@ const SITES = {
   noget: { "/login": form(USER + PW, "Sign in", ""), next: { "/login": "/home" } },
   noget2: { "/login": page(`<form>${USER}${PW}<button type="button" onclick="this.form.submit()">Sign in</button></form>`), next: { "/login": "/home" } },
   noget3: { "/login": page(`<form onsubmit="event.stopPropagation()">${USER}${PW}<button formmethod="get">Sign in</button></form>`), next: { "/login": "/home" } },
+  // Microsoft's way: a code offered first, the password two clicks away, then a
+  // question, and an account page whose sign-out is inside a closed menu.
+  asks: {
+    "/login": form('<h1>Sign in</h1><input type="email" name="loginfmt">', "Next"),
+    "/first": page(`<h1>Get a code to sign in</h1><form method="post"><button>Send code</button></form><div id="ways"><span role="button" tabindex="0" onclick="ways.innerHTML = '<div role=button tabindex=0>Email a code</div><div role=button tabindex=0 onclick=&quot;location=\\'/password\\'&quot;>Use your password</div>'">Other ways to sign in</span></div>`),
+    "/password": form(PW, "Next"),
+    "/stay": page('<form method="post"><div role="heading">Stay signed in?</div><button name="keep" value="no">No</button><input type="submit" name="keep" value="Yes"></form>'),
+    "/account": page('<h1>Your account</h1><a href="/logout" style="display:none">Sign out</a>'),
+    next: { "/login": "/first", "/password": "/stay", "/stay": "/account" },
+  },
+  asks2: { "/login": form(USER + PW), "/stay": page('<form method="post"><h1>Stay signed in?</h1><button>Yes</button></form>'), "/wait": page("<p>Check your email to approve this device."), next: { "/login": "/stay", "/stay": "/wait" } },
+  asks3: { "/login": form(USER + PW), "/keep": page('<form method="post"><h1>Delete old files?</h1><button>Yes</button></form>'), next: { "/login": "/keep" } },
+  stuck: { "/login": form(`<h1>Sign in</h1>${USER}`, "Next"), "/first": page('<button type="button">Use your password</button>'), next: { "/login": "/first" } },
   // Refusals, in the shapes sites give them.
   refused: { "/login": form(USER + PW), next: { "/login": "/login" } },
   quiet: { "/login": app("") },
@@ -253,6 +266,24 @@ const CASES = {
   "a form with no method keeps the password out of the address": signsIn("noget", [["/login", both]]),
   "so does one that a script sends": signsIn("noget2", [["/login", both]]),
   "and one that hides its submit event": signsIn("noget3", [["/login", both]]),
+  async "a code offered first, the password two clicks away, then Stay signed in?"() {
+    const r = await login("asks");
+    assert.strictEqual(r.code, 0, r.err);
+    assert.match(r.out, /\/account and was told to stay signed in/);
+    assert.deepStrictEqual(posts("asks"), [["/login", { loginfmt: both.user }], ["/password", { pw: PASSWORD }], ["/stay", { keep: "Yes" }]]);
+    assert.deepStrictEqual(outcomes("asks"), ["sent", "signed-in"]);
+  },
+  "an approval still to give after Stay signed in?": onceOnly("asks2", /nothing on the page shows that you are signed in/, ["sent"]),
+  async "a Yes to some other question is not pressed"() {
+    await onceOnly("asks3", /nothing on the page shows that you are signed in/, ["sent"])();
+    assert.deepStrictEqual(posts("asks3"), [["/login", both]]);
+  },
+  async "a way to the password that leads nowhere"() {
+    const r = await login("stuck");
+    assert.strictEqual(r.code, 1, r.out);
+    assert.match(r.err, /stuck\.test:\d+ did not go on after "Use your password"/);
+    assert.strictEqual(passwords("stuck"), 0);
+  },
   "a button after which nothing is seen to happen": onceOnly("dead", /did not go on after the password/, ["sent", "refused"], 0),
   "a page that waits for an approval, with a sign-out link": onceOnly("approve", /nothing on the page shows that you are signed in/, ["sent"]),
   "a sign-out link that is not showing": onceOnly("hidden", /nothing on the page shows that you are signed in/, ["sent"]),
