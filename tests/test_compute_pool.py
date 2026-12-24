@@ -711,7 +711,15 @@ FAKE_AZ = textwrap.dedent('''\
     name = {"group": "groups", "resource": "resources", "vm": "vms", "disk": "disks"}[a[0]]
     if os.environ.get("FAKE_AZ_FAIL") == name:
         print("ERROR: (AuthorizationFailed) no read access", file=sys.stderr); sys.exit(1)
-    print((d / f"az_{name}.json").read_text())
+    items = json.loads((d / f"az_{name}.json").read_text())
+    if "-g" in a:  # one group's own list is current; the lists over everything may lag it
+        group = a[a.index("-g") + 1].lower()
+        if os.environ.get("FAKE_AZ_GONE", "").lower() == group:
+            print("ERROR: (ResourceGroupNotFound) no such group", file=sys.stderr); sys.exit(3)
+        new = d / f"az_{name}_new.json"
+        items += json.loads(new.read_text()) if new.exists() else []
+        items = [i for i in items if f"/resourcegroups/{group}/" in i["id"].lower()]
+    print(json.dumps(items))
 ''')
 
 SUB = "/subscriptions/00000000-0000-4000-8000-000000000000"
@@ -820,7 +828,9 @@ class AzureAdapter(unittest.TestCase):
         self.assertEqual(len(rows), 5)
         # one sign-in: the helper runs once, with --exec; az then lists four ways inside it
         self.assertEqual([c for c in self.calls() if c[0] == "azure-helper"], [["azure-helper", "--exec"]])
-        self.assertEqual([c[1] for c in self.calls() if c[0] == "az"], ["group", "resource", "vm", "disk"])
+        # the four lists over everything, then each of our own two groups' machines and disks
+        self.assertEqual([c[1] for c in self.calls() if c[0] == "az"],
+                         ["group", "resource", "vm", "disk"] + ["vm", "disk"] * 2)
 
     def test_ls_read_failure_is_exit_1_with_the_rest_printed(self):
         p = self.run_cli("ls", "--json", env={"FAKE_AZ_FAIL": "vms"})
@@ -1016,16 +1026,19 @@ class AzureAdapter(unittest.TestCase):
         self.cpu_venue(credit=[])
         self.assertEqual(self.run_cli("prices", "--cores", "64", env=absent).returncode, 0)
 
-    def test_a_machine_the_general_list_does_not_show_yet_is_still_listed(self):
-        # `az resource list` lags a new VM by minutes; `az vm list` does not
-        everything = json.loads((self.d / "az_resources.json").read_text())
-        self.write("az_resources.json", [r for r in everything if "Network" in r["type"]])
-        self.write("az_vms.json", [{"id": self.vm, "name": "gpu1", "location": "eastus", "resourceGroup": self.rental.upper(),
-                                    "hardwareProfile": {"vmSize": "Standard_D64als_v6"}, "powerState": "VM running"}])
+    def test_a_machine_no_general_list_shows_yet_is_still_listed(self):
+        # minutes after a VM starts, only its own group's list has it
+        self.write("az_resources.json", [])
+        self.write("az_vms.json", [])
+        self.write("az_disks.json", [])
+        self.write("az_vms_new.json", [{"id": self.vm, "name": "gpu1", "location": "eastus",
+                                        "resourceGroup": self.rental.upper(), "powerState": "VM running",
+                                        "hardwareProfile": {"vmSize": "Standard_D64als_v6"}}])
         rows = json.loads(self.run_cli("ls", "--json").stdout)["resources"]
-        self.assertEqual([r["what"] for r in rows if r["label"] == self.rental],
-                         ["resource group: vm Standard_D64als_v6"])
-        self.assertFalse([r for r in rows if r["id"] == self.vm], "listed a second time, outside its group")
+        self.assertEqual({r["label"]: r["what"] for r in rows},
+                         {self.rental: "resource group: vm Standard_D64als_v6", "pool-camp-b-1": "resource group: nothing billable"})
+        p = self.run_cli("ls", "--json", env={"FAKE_AZ_GONE": self.rental})
+        self.assertEqual((p.returncode, json.loads(p.stdout)["errors"]), (0, []), "a group deleted mid-read is no error")
 
     def test_a_cpu_only_venue_prices_no_gpu_and_says_what_is_missing(self):
         self.cpu_venue()

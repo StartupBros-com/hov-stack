@@ -397,7 +397,7 @@ run_wrap --url http://127.0.0.1:1 --retry 2 --raw show instance 123
 contains "$OUT" "argv:--url http://127.0.0.1:1 --retry 2 --raw show instance 123" "global flags pass through in order"
 contains "$OUT" "env_key:$BWS_KEY" "global flags before the command still inject the key"
 
-# ── search hint: `search offers` points at compute-pool, never inside JSON ────
+# search hint: `search offers` points at compute-pool, never inside JSON
 # run_wrap merges the streams, as `2>&1 | jq` does; run_wrap_stdout keeps them apart.
 reset_home
 printf '#!/bin/sh\nexit 0\n' >"$TMP/hint-bin-compute-pool"

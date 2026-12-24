@@ -594,6 +594,18 @@ def azure_dump():
             out[key] = []
             continue
         out["read"].append(key)
+    # The lists over the whole subscription run minutes behind; one group's own list does not. A
+    # 64-thread VM already taking ssh was in neither `resource list` nor `vm list` (2026-12-24).
+    for name in [g["name"] for g in out["groups"] if _pool_tagged(g.get("tags")) and g.get("name")]:
+        for key, args in (("vms", ["vm", "list", "-d", "-g", name]), ("disks", ["disk", "list", "-g", name])):
+            rc, stdout, stderr = run(["az"] + args + ["-o", "json", "--only-show-errors"], timeout=120)
+            try:
+                if rc != 0:
+                    raise ValueError(last_line(stderr) or f"exit {rc}")
+                out[key] += json.loads(stdout or "[]") or []
+            except ValueError as exc:
+                if "ResourceGroupNotFound" not in (stderr or ""):  # deleted since the group list was read
+                    out["errors"].append(f"{' '.join(args)}: {exc}")
     print(json.dumps(out))
     return 0
 
@@ -634,7 +646,6 @@ def azure_resources(venue):
     inside = {name: [] for name in pool_groups}
     found = []
     resources = list(dump.get("resources") or [])
-    # `resource list` runs minutes behind: a 64-thread VM already taking ssh was not in it (2026-12-24)
     listed = _by_id(resources)
     for kind, items in (("Microsoft.Compute/virtualMachines", vms), ("Microsoft.Compute/disks", disks)):
         resources += [{**item, "type": kind} for rid, item in items.items() if rid and rid not in listed]
