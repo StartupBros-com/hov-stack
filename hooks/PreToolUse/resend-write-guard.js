@@ -572,10 +572,14 @@ function shellPipelines(script) {
   return groups;
 }
 
+// Drops quoted data heredoc bodies from raw text: the whole command, or a
+// string read out of it. Never for an executedPieces text: its bodies and
+// terminators are gone, so an opener there would take every later line.
 function stripQuotedDataHeredocs(script) {
   if (!script.includes('<<')) return script;
   const lines = script.split('\n');
   const kept = [];
+  const lastAt = new Map(lines.map((line, at) => [line, at]));
   let delimiter = null;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
@@ -596,7 +600,9 @@ function stripQuotedDataHeredocs(script) {
     // Shell consumers and process substitutions make this executable input.
     if (!DATA.has(basename(shape.executable)) || shellPipelines(header).length || /[<>=]\(/.test(header)) continue;
     const redirectIndex = words.findIndex((word) => word.value === '<<');
-    if (redirectIndex !== -1 && words[redirectIndex + 1]?.quoted) delimiter = words[redirectIndex + 1].value;
+    // No terminator below means no body here: a $( ) cut from a piece.
+    const end = redirectIndex !== -1 && words[redirectIndex + 1]?.quoted ? words[redirectIndex + 1].value : null;
+    if (lastAt.get(end) > next) delimiter = end;
   }
   return kept.join('\n');
 }
@@ -721,7 +727,8 @@ const wordValues = (text) => lex(text).filter((word) => word.type === 'word').ma
 // True when the script executes the named CLI with a send, write or
 // destructive path (or one it cannot read).
 function classify(inputScript, depth = 0, inheritedNames = new Map()) {
-  const script = stripQuotedDataHeredocs(inputScript);
+  // Depth 0 is evaluate()'s text, already without the bodies it must not read.
+  const script = depth ? stripQuotedDataHeredocs(inputScript) : inputScript;
   if (depth > 4) return getWriteRe().test(script);
   const parsed = segments(script);
   const aliases = new Map(inheritedNames);
@@ -859,7 +866,7 @@ function evaluate(event, ctx) {
     // alias set before a body that runs still reaches it.
     const pieces = ctx && ctx.getExecutedPieces ? ctx.getExecutedPieces() : executedPieces(command);
     writes = literalWrite(command) || pieces.some((piece) => classify(piece.text))
-      || (pieces.length > 1 && classify(command));
+      || (pieces.length > 1 && classify(stripQuotedDataHeredocs(command)));
   } catch (err) {
     // Nesting past the scanner's limit cannot be read: naming the CLI asks.
     writes = literalWrite(command) || (err instanceof NestingTooDeep && NAME_RE.test(command))

@@ -753,3 +753,26 @@ test('a command nested past the heredoc scanner limit that names the Resend CLI 
   assert.strictEqual(decision(nested), 'ask');
   assert.strictEqual(decision(`# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}`), null);
 });
+
+// A verb held in a variable is out of reach of the literal text rule, so only
+// the structural reading can catch these.
+test('a Resend write after a data heredoc asks when the verb is not spelled out', async () => {
+  const send = 'resend-cli emails "$V" --from a@b.c --confirm-send';
+  const commands = [
+    `cat <<'EOF'\nhello\nEOF\n${send}`,
+    `cat <<'EOF'\nhello\nEOF\nls; ${send}`,
+    `cat > /tmp/x/a <<'EOF'\nx\nEOF\ncat > /tmp/x/b <<'EOF'\ny\nEOF\n${send}`,
+    `cat > /tmp/x/a <<-'EOF'\n\thello\n\tEOF\n${send}`,
+    `cat > /tmp/x/a <<'EOF'\nit's here\nEOF\n${send}`,
+    `cat <<'EOF'\nx\nEOF\n${send}\nssh host 'cat <<EOF\ny\nEOF\n'`,
+    `echo "$(cat <<'EOF'\nx\nEOF\n${send})"`,
+    `bash -c "cat <<'EOF'\nit's here\nEOF\nresend-cli emails \\$V"`,
+    `bash -c "cat <<-'EOF'\n\tx\n\tEOF\nresend-cli emails \\$V"`,
+    `bash -c "cat <<'EOF'\nit's here\nEOF\nR=resend-cli; \\$R emails \\$V"`,
+  ];
+  for (const command of commands) assert.strictEqual(decision(command), 'ask', command);
+  for (const command of [
+    "cat > /tmp/x/n.md <<'EOF'\nresend-cli emails $V\nEOF\nls /tmp/x",
+    "cat <<'EOF'\nresend-cli emails $V\nEOF\nresend-cli emails list",
+  ]) assert.strictEqual(decision(command), null, command);
+});
