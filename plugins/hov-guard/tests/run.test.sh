@@ -2,7 +2,7 @@
 # hooks/run.sh with a stand-in for the program and for the release it comes from.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-tmp=$(mktemp -d)
+tmp=$(mktemp -d) || exit 1
 trap 'rm -rf "${tmp:?}"' EXIT
 version=$(cat VERSION)
 failed=0

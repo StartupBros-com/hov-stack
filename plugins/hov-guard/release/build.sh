@@ -4,7 +4,7 @@
 set -euo pipefail
 out=$(cd "$1" && pwd) commit=$2
 cd "$(dirname "$0")/../../.."
-src=$(mktemp -d)
+src=$(mktemp -d) || exit 1
 trap 'chmod -R u+w "${src:?}"; rm -rf "${src:?}"' EXIT
 git archive "$commit" tools/hov-guard/redirects | tar -x -C "$src"
 cd "$src/tools/hov-guard/redirects"

@@ -11,7 +11,7 @@ hashes() { (cd "$1" && for f in hov-guard-*; do printf '%s  %s\n' "$( (sha256sum
 if [ "$1" = --pin ]; then
   commit=$(git -C "$here" rev-parse --verify "$2^{commit}")
   git -C "$here" merge-base --is-ancestor "$commit" origin/main || { echo "$commit is not on origin/main" >&2; exit 1; }
-  work=$(mktemp -d); trap 'rm -rf "${work:?}"' EXIT
+  work=$(mktemp -d) || exit 1; trap 'rm -rf "${work:?}"' EXIT
   "$here/build.sh" "$work" "$commit"
   { printf '# Built by release/build.sh from tools/hov-guard/redirects at\n# %s\n' "$commit"; hashes "$work"; } >"$pins"
   exit
