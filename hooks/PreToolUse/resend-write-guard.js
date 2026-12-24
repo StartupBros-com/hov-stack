@@ -572,9 +572,9 @@ function shellPipelines(script) {
   return groups;
 }
 
-// Drops quoted data heredoc bodies from raw text: the whole command, or a
-// string read out of it. Never for an executedPieces text: its bodies and
-// terminators are gone, so an opener there would take every later line.
+// Drops quoted data heredoc bodies from raw text. Never for text from
+// executedPieces: its bodies and terminators are already gone, so an opener
+// left there would take every later line.
 function stripQuotedDataHeredocs(script) {
   if (!script.includes('<<')) return script;
   const lines = script.split('\n');
@@ -600,7 +600,7 @@ function stripQuotedDataHeredocs(script) {
     // Shell consumers and process substitutions make this executable input.
     if (!DATA.has(basename(shape.executable)) || shellPipelines(header).length || /[<>=]\(/.test(header)) continue;
     const redirectIndex = words.findIndex((word) => word.value === '<<');
-    // No terminator below means no body here: a $( ) cut from a piece.
+    // No terminator below: keep the lines, they may be commands.
     const end = redirectIndex !== -1 && words[redirectIndex + 1]?.quoted ? words[redirectIndex + 1].value : null;
     if (lastAt.get(end) > next) delimiter = end;
   }
@@ -726,9 +726,10 @@ const wordValues = (text) => lex(text).filter((word) => word.type === 'word').ma
 
 // True when the script executes the named CLI with a send, write or
 // destructive path (or one it cannot read).
-function classify(inputScript, depth = 0, inheritedNames = new Map()) {
-  // Depth 0 is evaluate()'s text, already without the bodies it must not read.
-  const script = depth ? stripQuotedDataHeredocs(inputScript) : inputScript;
+// `raw` text still has its heredoc bodies; a piece, and a substitution cut from
+// one, does not. A quoted string (bash -c '...') is raw wherever it stands.
+function classify(inputScript, depth = 0, inheritedNames = new Map(), raw = true) {
+  const script = raw ? stripQuotedDataHeredocs(inputScript) : inputScript;
   if (depth > 4) return getWriteRe().test(script);
   const parsed = segments(script);
   const aliases = new Map(inheritedNames);
@@ -793,7 +794,7 @@ function classify(inputScript, depth = 0, inheritedNames = new Map()) {
   for (const match of substitutions) {
     if (/^[<>]\(/.test(match[0]) && runsShell(match[1]) && feedsWrite()) return true;
     if (!SIGNAL.test(match[1])) continue;
-    if (classify(match[1], depth + 1, aliases) || (feedsShell && getWriteRe().test(match[1]))) return true;
+    if (classify(match[1], depth + 1, aliases, raw) || (feedsShell && getWriteRe().test(match[1]))) return true;
   }
   // A split here-string also gets the quoted-text check a shell's own words get.
   for (const word of splitHereStrings(script)) {
@@ -808,11 +809,11 @@ function classify(inputScript, depth = 0, inheritedNames = new Map()) {
       if (word.singleOnly || !SIGNAL.test(word.value)) continue;
       const substitutions = [...word.value.matchAll(/\$\(([^()]*)\)/g)];
       if ((word.value.match(/\$\(/g) || []).length > substitutions.length && getWriteRe().test(word.value)) return true;
-      for (const match of substitutions) if (classify(match[1], depth + 1, aliases)) return true;
+      for (const match of substitutions) if (classify(match[1], depth + 1, aliases, raw)) return true;
     }
     const executableText = words.filter((word) => !word.singleOnly).map((word) => word.value).join(' ');
     for (const match of executableText.matchAll(/`([^`]*)`/g)) {
-      if (SIGNAL.test(match[1]) && classify(match[1], depth + 1, aliases)) return true;
+      if (SIGNAL.test(match[1]) && classify(match[1], depth + 1, aliases, raw)) return true;
     }
     if (DATA.has(executable)) continue;
 
@@ -865,8 +866,8 @@ function evaluate(event, ctx) {
     // its own piece; a command with several pieces is also read whole so an
     // alias set before a body that runs still reaches it.
     const pieces = ctx && ctx.getExecutedPieces ? ctx.getExecutedPieces() : executedPieces(command);
-    writes = literalWrite(command) || pieces.some((piece) => classify(piece.text))
-      || (pieces.length > 1 && classify(stripQuotedDataHeredocs(command)));
+    writes = literalWrite(command) || pieces.some((piece) => classify(piece.text, 0, undefined, false))
+      || (pieces.length > 1 && classify(command));
   } catch (err) {
     // Nesting past the scanner's limit cannot be read: naming the CLI asks.
     writes = literalWrite(command) || (err instanceof NestingTooDeep && NAME_RE.test(command))

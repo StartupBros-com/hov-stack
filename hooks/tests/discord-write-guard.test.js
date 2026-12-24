@@ -539,6 +539,7 @@ test('a Discord write after a data heredoc asks', async () => {
     // Strings the classifier reads inside a command: cut from a piece they have
     // no terminator, written out in a shell payload they do.
     `echo "$(cat <<'EOF'\nx\nEOF\n${send})"`,
+    `echo "$(cat <<'EOF'\nx\nEOF\n${send}\nssh h 'cat <<EOF\ny\nEOF\n')"`,
     `bash -c "cat <<'EOF'\nit's here\nEOF\n${send}"`,
     `bash -c "cat <<-'EOF'\n\tx\n\tEOF\n${send}"`,
     `bash -c "cat <<'EOF'\nit's here\nEOF\nD=discord-cli; \\$D send 1 2"`,
@@ -549,5 +550,7 @@ test('a Discord write after a data heredoc asks', async () => {
   for (const command of [
     "cat > /tmp/x/n.md <<'EOF'\ndiscord-cli send 1 --content-file f\nEOF\nls /tmp/x",
     "cat <<'EOF'\ndiscord-cli send 1 --content-file f\nEOF\ndiscord-cli channels",
+    // A script heredoc makes the guard read the whole command too; the note is still a note.
+    "python3 - <<'PY'\nprint(1)\nPY\nbash <<'SH'\nls\nSH\ngh issue comment 1 --body \"$(cat <<'EOF'\nD=discord-cli; $D send 1 hi\nEOF\n)\"",
   ]) assert.strictEqual(evaluate(bash(command)), null, command);
 });

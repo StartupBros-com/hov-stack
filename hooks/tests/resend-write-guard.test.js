@@ -766,6 +766,7 @@ test('a Resend write after a data heredoc asks when the verb is not spelled out'
     `cat > /tmp/x/a <<'EOF'\nit's here\nEOF\n${send}`,
     `cat <<'EOF'\nx\nEOF\n${send}\nssh host 'cat <<EOF\ny\nEOF\n'`,
     `echo "$(cat <<'EOF'\nx\nEOF\n${send})"`,
+    `echo "$(cat <<'EOF'\nx\nEOF\n${send}\nssh h 'cat <<EOF\ny\nEOF\n')"`,
     `bash -c "cat <<'EOF'\nit's here\nEOF\nresend-cli emails \\$V"`,
     `bash -c "cat <<-'EOF'\n\tx\n\tEOF\nresend-cli emails \\$V"`,
     `bash -c "cat <<'EOF'\nit's here\nEOF\nR=resend-cli; \\$R emails \\$V"`,
@@ -774,5 +775,7 @@ test('a Resend write after a data heredoc asks when the verb is not spelled out'
   for (const command of [
     "cat > /tmp/x/n.md <<'EOF'\nresend-cli emails $V\nEOF\nls /tmp/x",
     "cat <<'EOF'\nresend-cli emails $V\nEOF\nresend-cli emails list",
+    // A script heredoc makes the guard read the whole command too; the note is still a note.
+    "bash <<'SH'\nls\nSH\ngh issue comment 1 --body \"$(cat <<'EOF'\nresend-cli emails $V\nEOF\n)\"",
   ]) assert.strictEqual(decision(command), null, command);
 });
