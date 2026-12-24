@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"regexp"
@@ -31,10 +32,16 @@ func set(list string) map[string]bool {
 
 var (
 	endings = set("delete del destroy drop purge rm remove erase wipe terminate truncate clear empty flush teardown")
-	// Said of nothing in particular, these take down all a configuration made.
+	// Said of nothing in particular, these take down all a configuration made. Elsewhere
+	// they are the name of a test or of a file.
 	wholesale = set("destroy teardown")
-	holders   = set(`account app application archive backup bucket catalog cluster collection customer database dataset
-		datastore db disk droplet environment env index instance keyspace keyvaluemap
+	deployers = set("alchemy amplify atmos cdktf copilot databricks encore garden nitric okteto runway sceptre sst terramate zappa")
+	// `pie repository:remove` and `pio org remove shop ann` take an entry off a list, where
+	// a service that keeps repositories says delete.
+	unregisters = set("remove rm")
+	lists       = set("repo repository org organisation organization")
+	holders     = set(`account app application archive backup bucket catalog cluster collection customer database dataset
+		datastore db disk droplet environment index instance keyspace keyvaluemap
 		metastore mongodb mysql namespace org organisation organization postgres project queue redis repo repository schema secret server service
 		site snapshot space stage store stream table tenant topic vault vhost vm volume warehouse wiki workspace zone`)
 	// A word in front of the verb that makes what follows text or a name: `hov-search search
@@ -47,15 +54,15 @@ var (
 
 	// Programs whose words mean something else, or that work on this machine: they have a
 	// rule of their own, or what they remove is made again from a file of the project.
-	ofThisMachine = set(`adb alembic ant apk apt apt-get artisan at bash brew bun bundle cargo cat claude cmake code codex
-		colima composer compute-pool conda cordova crontab cursor dagger dbmate dbt ddev deno diesel direnv dnf docker duckdb awslocal tflocal
-		docker-compose dotnet drizzle-kit echo electron emacs expo fd find firebase-tools flatpak flutter flyway gem
-		gemini git git-lfs go goose gradle gradlew grep hg hov hov-search java jj jq just k3d kill kind lando launchctl
-		limactl liquibase loginctl make mamba man manage.py migrate mise mix multipass mvn mvnw nebius nerdctl nix
-		nix-env node npm nvm nx omp osascript pacman papercut pdm perl php pip pip3 pipx pkill pnpm podman podman-compose
-		poetry port prisma printf psql pyenv pytest python python3 rails rake rg ruby rustup screen sed sequelize
-		sequelize-cli sh snap sqlx swift symfony systemctl task tmux turbo type typeorm uv vagrant vastai vboxmanage
-		vim vitest which xcodebuild xcrun yarn yum zellij zsh`)
+	ofThisMachine = set(`adb alembic ansible-galaxy ant apk apt apt-get artisan at bash brew bun bundle cargo cat claude cmake code codex
+		asdf ava biome colima composer compute-pool conda cordova crontab ctest cursor cypress dagger dbmate dbt ddev deno diesel direnv dnf docker duckdb awslocal tflocal
+		devbox devpod docker-compose dotnet drizzle-kit echo electron emacs eslint expo fd find firebase-tools flatpak flox flutter flyway gem
+		gemini git git-lfs go goose gradle gradlew grep hatch hg hov hov-search java jest jj jq just karma k3d kill kind lando launchctl
+		limactl liquibase loginctl ls make mamba man manage.py migrate micromamba mise mix mocha multipass mvn mvnw nebius nerdctl nix
+		nix-env nix-store node npm nvm nx omp opam osascript pacman papercut pdm perl php pip pip3 pipx pkill playwright pm2 pnpm podman podman-compose
+		poetry port prisma printf psql pyenv pytest python python3 rails rake rg rspec ruby rustup screen sed sequelize
+		sequelize-cli sh snap spack sqlx swift symfony tlmgr systemctl task tmux turbo type typeorm uv vagrant vastai vboxmanage
+		vim vitest which xcodebuild xcrun yarn yum zellij zsh zypper`)
 )
 
 // singular gives a thing that holds data by its plain name, "" for any other word.
@@ -87,7 +94,12 @@ func thing(parts []string) string {
 
 // ended finds what a command ends, and how many of its words say so. A word behind an
 // option can be that option's value: it is read as one when it makes no sense otherwise.
-func (l line) ended() (what string, used int) {
+func (l line) ended(deploys bool) (what string, used int) {
+	defer func() {
+		if what == all && !deploys {
+			what = ""
+		}
+	}()
 	if what, used = ending(l.words, l.behind); what != "" || !slices.Contains(l.behind, true) {
 		return what, used
 	}
@@ -113,17 +125,25 @@ func ending(words []string, behind []bool) (what string, used int) {
 			switch {
 			case endings[parts[0]]: // delete-db-instance
 				return thing(parts[1:]), i + 1
+			case unregisters[parts[len(parts)-1]] && lists[thing(parts[:len(parts)-1])]:
+				return "", 0
 			case endings[parts[len(parts)-1]]: // apps:destroy
 				return thing(parts[:len(parts)-1]), i + 1
 			}
 		} else if endings[word] {
 			if i > 0 {
 				if what = thing(between.Split(words[i-1], -1)); what != "" {
+					if unregisters[word] && lists[what] {
+						return "", 0
+					}
 					return what, i + 1
 				}
 			}
 			if i+1 < len(words) && !behind[i+1] && commandWord.MatchString(words[i+1]) {
 				what = thing(between.Split(words[i+1], -1))
+			}
+			if unregisters[word] && lists[what] {
+				return "", 0
 			}
 			if what == "" && wholesale[word] {
 				return all, i + 1
@@ -188,7 +208,7 @@ func (d *decider) service(run running, name string, l line, spared []string) {
 		d.byAnyName(run, name, aFolder, []string{at})
 		return
 	}
-	what, used := l.ended()
+	what, used := l.ended(deployers[name])
 	if what == "" && l.has("--delete") {
 		what, used = thing(between.Split(name, -1)), 0 // kafka-topics --delete --topic orders
 	}
@@ -205,9 +225,12 @@ func (d *decider) service(run running, name string, l line, spared []string) {
 	for _, o := range l.options {
 		given = append(given, o.value)
 	}
-	given = slices.DeleteFunc(given, func(word string) bool { return word == "" })
 	if slices.Contains(given, "help") || slices.ContainsFunc(given, here) || slices.ContainsFunc(l.words, here) {
 		return
+	}
+	given = l.names(what, used)
+	if len(given) == 0 && what != all && !run.piped {
+		return // `jest delete project` runs a test; a tool that is told no name deletes nothing
 	}
 	command := name
 	for i, word := range l.words[:min(used, len(l.words))] {
@@ -267,6 +290,43 @@ func (d *decider) handsSQL(l line) {
 	}
 }
 
+// names gives what a command names for deletion: the words behind the verb, or else the
+// value of the option called after the thing, or of --name or --id, or else all it gives.
+func (l line) names(what string, used int) []string {
+	var plain, called, named, rest []string
+	parts := strings.Fields(what)
+	sort := func(option, value string) {
+		words := strings.FieldsFunc(strings.ToLower(option), func(r rune) bool { return r == '-' || r == '_' })
+		switch {
+		case value == "":
+		case len(parts) > 0 && slices.ContainsFunc(words, func(word string) bool { return singular(word) == parts[len(parts)-1] }):
+			called = append(called, value)
+		case slices.ContainsFunc(words, func(word string) bool { return idOption[word] }):
+			named = append(named, value)
+		default:
+			rest = append(rest, value)
+		}
+	}
+	for i, word := range l.words {
+		if i >= used && l.behind[i] {
+			sort(l.of[i], word)
+		} else if i >= used && word != "" {
+			plain = append(plain, word)
+		}
+	}
+	for _, o := range l.options {
+		sort(o.name, o.value)
+	}
+	for _, some := range [][]string{plain, called, named} {
+		if len(some) > 0 {
+			return some
+		}
+	}
+	return rest
+}
+
+var idOption = set("id ids name names n identifier arn url key")
+
 // here reports an address on this machine.
 func here(address string) bool {
 	if strings.Contains(address, "://") {
@@ -296,6 +356,10 @@ func (d *decider) byAnyName(run running, command, does string, given []string) {
 	if slices.ContainsFunc(given, func(name string) bool { return name != "" && d.onlyAsked(run, []string{name}) }) {
 		return
 	}
+	if len(given) == 0 && !run.piped && !strings.HasPrefix(command, "DELETE ") {
+		d.refuse(answer{Rule: ruleCloud, Fixed: true}, refused, fmt.Sprintf("`%s` %s.", command, does), askFirst)
+		return
+	}
 	d.refuse(answer{Rule: ruleCloud}, refused, fmt.Sprintf("`%s` %s.", command, does),
 		fmt.Sprintf("To do it on purpose, name what it deletes in front of the command: %s=%s ...", keep.Named, example))
 }
@@ -309,9 +373,13 @@ var (
 	searches = regexp.MustCompile(`(?i):(?:9200|9243)$|elastic|opensearch|\.es\.`)
 	// Services whose branches are copies of a database, not lines of work in Git.
 	branches = regexp.MustCompile(`(?i)neon|planetscale`)
-	called   = regexp.MustCompile(`\b([a-z]\w*)\s*\(`)
 	idGiven  = regexp.MustCompile(`(?i)id\w*\\*["']?\s*:\s*\\*["']([\w./:-]+)`)
-	mutates  = regexp.MustCompile(`\bmutation\b`)
+	// Where a GraphQL request stands: alone, behind query=, as the "query" of some JSON, or
+	// in code as a text that is given a name. What only mentions a mutation is none.
+	alone    = regexp.MustCompile(`^\s*(?:\w+=)?\s*(mutation\b[\s\S]*)`)
+	inJSON   = regexp.MustCompile(`"query"\s*:\s*("(?:[^"\\]|\\[\s\S])*")`)
+	inCode   = regexp.MustCompile("(?:[:=]|\\bgql\\(?)\\s*[frb]?(?:\"\"\"|'''|[\"'`])\\s*(mutation\\b[\\s\\S]*)")
+	someText = regexp.MustCompile(`"(?:[^"\\]|\\[\s\S])*"`)
 )
 
 // addressed gives what a DELETE at this address ends and its name there, "" when it is one
@@ -359,24 +427,64 @@ func addressed(address string) (what, name string) {
 
 // mutated gives the first call of a GraphQL mutation that ends a thing that holds data, as
 // it is written, and what that is.
-func mutated(text string) (call, what string) {
-	at := mutates.FindStringIndex(text)
-	if at == nil {
-		return "", ""
+func mutations(text string) (calls []string) {
+	text = strings.ReplaceAll(text, string(elsewhere), "x")
+	request := ""
+	if m := alone.FindStringSubmatch(text); m != nil {
+		request = m[1]
+	} else if m := inJSON.FindStringSubmatch(text); m != nil {
+		if json.Unmarshal([]byte(strings.NewReplacer("\n", `\n`, "\t", " ").Replace(m[1])), &request) != nil {
+			return nil
+		}
+		if m := alone.FindStringSubmatch(request); m == nil {
+			return nil
+		}
+	} else if m := inCode.FindStringSubmatch(text); m != nil {
+		request = strings.ReplaceAll(m[1], `\"`, `"`)
 	}
-	for _, m := range called.FindAllStringSubmatch(text[at[1]:], -1) {
-		var parts []string
-		from := 0
-		for i, r := range m[1] {
-			if unicode.IsUpper(r) || r == '_' {
-				parts, from = append(parts, strings.ToLower(strings.Trim(m[1][from:i], "_"))), i
+	request = someText.ReplaceAllString(request, `""`)
+	word, braces, brackets := "", 0, 0
+	for _, r := range request {
+		switch {
+		case r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r):
+			word += string(r)
+			continue
+		case unicode.IsSpace(r):
+			continue
+		case r == '(':
+			if braces == 1 && brackets == 0 && word != "" {
+				calls = append(calls, word)
+			}
+			brackets++
+		case r == ')':
+			brackets--
+		case r == '{':
+			braces++
+		case r == '}':
+			if braces--; braces == 0 {
+				return calls
 			}
 		}
-		parts = slices.DeleteFunc(append(parts, strings.ToLower(strings.Trim(m[1][from:], "_"))), func(part string) bool { return part == "" || apiVersion.MatchString(part) })
+		word = ""
+	}
+	return calls
+}
+
+// mutated gives the first field of a GraphQL mutation that ends a thing that holds data.
+func mutated(text string) (call, what string) {
+	for _, name := range mutations(text) {
+		var parts []string
+		from := 0
+		for i, r := range name {
+			if unicode.IsUpper(r) || r == '_' {
+				parts, from = append(parts, strings.ToLower(strings.Trim(name[from:i], "_"))), i
+			}
+		}
+		parts = slices.DeleteFunc(append(parts, strings.ToLower(strings.Trim(name[from:], "_"))), func(part string) bool { return part == "" || apiVersion.MatchString(part) })
 		if len(parts) < 2 {
 			continue
 		}
-		if last := len(parts) - 1; m[1] == "deleteIssue" || m[1] == "deleteDiscussion" { // GitHub's, which has no trash
+		if last := len(parts) - 1; name == "deleteIssue" || name == "deleteDiscussion" { // GitHub's, which has no trash
 			what = parts[1]
 		} else if endings[parts[0]] {
 			what = thing(parts[1:])
@@ -384,7 +492,7 @@ func mutated(text string) (call, what string) {
 			what = thing(parts[:last])
 		}
 		if what != "" {
-			return m[1], what
+			return name, what
 		}
 	}
 	return "", ""
@@ -410,11 +518,11 @@ func (d *decider) asksToEnd(run running, deletes bool, addresses, texts []string
 	}
 	for _, text := range texts {
 		if call, what := mutated(text); call != "" {
-			given := []string{call}
-			for _, id := range idGiven.FindAllStringSubmatch(strings.Join(texts, "\n"), -1) {
-				given = append([]string{id[1]}, given...)
+			var given []string
+			for _, id := range idGiven.FindAllStringSubmatch(strings.Join(texts, "\n"), 20) {
+				given = append(given, id[1])
 			}
-			d.byAnyName(run, call, takes(what), given)
+			d.byAnyName(run, call, takes(what), append(given, call))
 			return
 		}
 	}
@@ -499,18 +607,21 @@ func (d *decider) codeAsks(run running, code string) {
 		all = append(all, m[1])
 	}
 	for _, at := range codeMethod.FindAllStringIndex(code, -1) {
-		near := code[max(0, at[0]-200):min(len(code), at[1]+200)]
-		for _, m := range codeAddress.FindAllStringSubmatch(near, -1) {
-			gone = append(gone, m[1])
+		from, to := max(0, at[0]-200), min(len(code), at[1]+200)
+		for _, m := range codeAddress.FindAllStringSubmatchIndex(code[from:to], -1) {
+			between := code[min(from+m[1], at[1]):max(from+m[0], at[0])]
+			if !strings.Contains(between, ";") && !strings.Contains(between, ")\n") { // in one call
+				gone = append(gone, code[from+m[2]:from+m[3]])
+			}
 		}
 	}
 	d.asksToEnd(run, len(gone) > 0, gone, nil)
 	d.asksToEnd(run, false, all, []string{code})
 	if strings.Contains(code, "boto3") {
 		for _, m := range awsCall.FindAllStringSubmatch(code, -1) {
-			l := line{words: []string{strings.ReplaceAll(m[1], "_", "-")}, behind: []bool{false}}
+			l := line{words: []string{strings.ReplaceAll(m[1], "_", "-")}, behind: []bool{false}, of: []string{""}}
 			for _, value := range quotedWord.FindAllStringSubmatch(m[2], -1) {
-				l.words, l.behind = append(l.words, value[1]), append(l.behind, true)
+				l.words, l.behind, l.of = append(l.words, value[1]), append(l.behind, true), append(l.of, "")
 			}
 			d.service(run, "aws", l, strings.Fields(providers["aws"].spared))
 		}

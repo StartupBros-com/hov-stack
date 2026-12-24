@@ -225,7 +225,43 @@ sudo git push --force origin main
 /usr/bin/git push origin +main
 fly storage destroy acme-uploads --yes
 curl -X DELETE "https://${ALGOLIA_APP_ID}.algolia.net/1/indexes/products"
+psql "$DATABASE_URL" -c "DROP TABLE test_results"
+curl -XDELETE https://es.example.com:9200/logs
+curl -XDELETE es.example.com:9200/logs
+curl -sXDELETE https://api.example.com/v1/databases/d1
+glab api -XDELETE projects/123
+gcloud secrets versions destroy 3 --secret=API_KEY
+aws ecs delete-service --cluster web --service orders
+HOV_GUARD_REMOVE=web aws ecs delete-service --cluster web --service orders
+HOV_GUARD_REMOVE=9092 kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic orders
+ruby -e 'require "fileutils"; FileUtils.rm_rf Dir.home'
+perl -MFile::Path -e 'rmtree $ENV{HOME}'
+node -e 'require("child_process").exec("terraform destroy -auto-approve")'
+python3 -c 'import requests; requests.post("https://api.example.com/graphql", json={"query":"mutation { deleteProject(id: \"p1\") { id } }"})'
 == allowed
+HOV_GUARD_REMOVE=orders kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic orders
+jest teardown
+kamal app remove
+kamal accessory logs db
+pie repository:remove https://example.com/x.git
+ansible-galaxy collection remove community.general
+pio org remove shop ann
+jest delete project
+acme-tests delete project
+ls destroy
+nest destroy
+yarn rw destroy page Home
+virsh destroy vm1
+ctest -R delete_database
+pm2 delete app
+hatch env remove default
+opam remove redis
+devpod delete my-workspace
+node -e "re.exec('terraform destroy')"
+gh api graphql -f query='mutation { addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:"x", body:"Fixed: removeDatabase() now guards"}) { comment { id } } }'
+curl -X POST https://api.github.com/repos/a/b/issues -d '{"title":"mutation deleteProject(id) throws"}'
+python3 -c "import requests; print('mutation deleteProject(id)' in requests.get('https://api.example.com/x').text)"
+python3 -c "import requests; print(requests.get('https://api.example.com/v1/projects/p1').json()); d={'method':'DELETE'}"
 git push --force origin main
 curl -X DELETE "https://$HOST/v1/projects/shop"
 curl -X DELETE "https://$HOST.lan/v1/projects/shop"
@@ -393,7 +429,6 @@ curl -X DELETE "https://api.sendgrid.com/v3/marketing/lists/$LIST_ID"
 curl -s https://api.linear.app/graphql -d '{"query":"mutation { issueUpdate(id: \"ENG-1\") { success } }"}'
 gh api -X DELETE repos/acme/shop/git/refs/heads/old
 gh api graphql -f query='mutation($id: ID!) { addComment(input: {subjectId: $id}) { clientMutationId } }' -f id="$ID"
-snow sql -q "DROP TABLE IF EXISTS events_tmp"
 mongosh "mongodb://localhost:27017/shop_test" --eval 'db.dropDatabase()'
 python3 -c 'print("os.system(\"dropdb shop\")")'
 python3 -c 'import os; os.system("ls /")'

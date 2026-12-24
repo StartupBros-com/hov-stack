@@ -48,8 +48,8 @@ const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubect
 // A tool or a web API that no line below names: a word that ends something, and a thing
 // that holds data (services.go has the same lists). DROPS covers names run together, as in
 // GraphQL's volumeDelete.
-const ENDS = /(?:^|[^a-z])(?:del|delete|destroy|drop|purge|rm|remove|erase|wipe|terminate|truncate|clear|empty|flush|teardown|disable)(?:[^a-z]|$)/i;
-const HOLDS = /account|app|archive|backup|bucket|catalog|cluster|codespace|collection|customer|database|dataset|datastore|\bdbs?\b|disk|droplet|\benvs?\b|environment|index|indices|instance|keyspace|keyvaluemap|metastore|mongodb|mysql|namespace|\borgs?\b|organi[sz]ation|postgres|project|queue|redis|repo|schema|secret|server|service|site|snapshot|space|stage|store|stream|table|tenant|topic|vault|vhost|\bvms?\b|volume|warehouse|wiki|zone|elastic|opensearch|\.es\./i;
+const ENDS = /(?:^|[^a-z]|-[a-z]*X)(?:del|delete|destroy|drop|purge|rm|remove|erase|wipe|terminate|truncate|clear|empty|flush|teardown|disable)(?:[^a-z]|$)/i;
+const HOLDS = /account|app|archive|backup|bucket|catalog|cluster|codespace|collection|customer|database|dataset|datastore|\bdbs?\b|disk|droplet|\benvs?\b|environment|index|indices|instance|keyspace|keyvaluemap|metastore|mongodb|mysql|namespace|\borgs?\b|organi[sz]ation|postgres|project|queue|redis|repo|schema|secret|server|service|site|snapshot|space|stage|store|stream|table|tenant|topic|vault|vhost|\bvms?\b|volume|warehouse|wiki|zone|elastic|opensearch|\.es\.|:92(00|43)|\bkamal\b/i;
 const DROPS = /delete|destroy|remove|purge|terminate/i;
 
 /**

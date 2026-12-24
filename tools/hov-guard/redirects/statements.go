@@ -182,8 +182,8 @@ func destructiveStatement(s []string, tool string, strict bool) bool {
 			}
 			target = target[2:]
 		}
-		if (s[1] == "DATABASE" || s[1] == "TABLE" && len(target) == 1) && forTests(target[0]) {
-			return false // shop_test, events_tmp
+		if s[1] == "DATABASE" && forTests(target[0]) {
+			return false
 		}
 		if len(target) == 5 && s[1] == "DATABASE" && strings.Join(target[1:], " ") == "WITH ( FORCE )" {
 			target = target[:1]

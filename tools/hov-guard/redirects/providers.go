@@ -109,6 +109,7 @@ var providerTable = []provider{
 		valued: "--account --billing-project --configuration --flags-file --flatten --format --project --verbosity --access-token-file --impersonate-service-account --trace-token --zone --region --location --instance -z -i --delete-disks --keep-disks",
 		front:  "alpha beta preview",
 		removals: []removal{
+			{words: "secrets versions destroy", does: "destroys a version of a secret for good", named: true},
 			{words: "projects delete", does: aProject, named: true}, // it can be restored for 30 days
 			{words: "compute instances delete", does: aServer, rented: true},
 			{words: "compute disks delete", does: aDisk, rented: true},
@@ -470,6 +471,14 @@ var providerTable = []provider{
 		},
 	},
 	{
+		names:  "kamal",
+		valued: "-d --destination -c --config-file -h --hosts -r --roles --version",
+		removals: []removal{
+			{words: "accessory remove", does: "removes a service the app relies on, such as its database, with the data folder", named: true},
+			{words: "remove", does: "removes the app from its servers with its database and the other services beside it"},
+		},
+	},
+	{
 		names:  "databricks",
 		valued: "--profile -p --target -t --output -o",
 		spared: "cluster", // which it stops, and keeps the settings of
@@ -528,7 +537,8 @@ type option struct{ name, value string }
 // line is a command as its own tool reads it.
 type line struct {
 	words   []string
-	behind  []bool // the word follows an option that is not listed, and may be its value
+	behind  []bool   // the word follows an option that is not listed, and may be its value
+	of      []string // that option
 	options []option
 }
 
@@ -542,10 +552,15 @@ func readLine(args, valued []string) line {
 		if arg == "--" {
 			l.words = append(l.words, args[1:]...)
 			l.behind = append(l.behind, make([]bool, len(args)-1)...)
+			l.of = append(l.of, make([]string, len(args)-1)...)
 			break
 		}
 		if len(arg) < 2 || arg[0] != '-' {
-			l.words, l.behind, args = append(l.words, arg), append(l.behind, behind), args[1:]
+			option := ""
+			if behind {
+				option = l.options[len(l.options)-1].name
+			}
+			l.words, l.behind, l.of, args = append(l.words, arg), append(l.behind, behind), append(l.of, option), args[1:]
 			behind = false
 			continue
 		}
@@ -628,7 +643,7 @@ func (d *decider) provider(run running, input shellInputData) {
 	p := providers[name]
 	l := readLine(args, strings.Fields(p.valued))
 	for len(l.words) > 0 && slices.Contains(strings.Fields(p.front), l.words[0]) {
-		l.words, l.behind = l.words[1:], l.behind[1:]
+		l.words, l.behind, l.of = l.words[1:], l.behind[1:], l.of[1:]
 	}
 	if p.sql != "" && (p.sql == "-" || l.follows(p.sql) > 0) && (p.sqlWith == "" || l.has(p.sqlWith)) {
 		d.carries(l, input)

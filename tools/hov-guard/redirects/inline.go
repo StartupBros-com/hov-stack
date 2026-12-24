@@ -2,6 +2,7 @@ package main
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -17,9 +18,10 @@ var (
 	wholeTree  = map[string]bool{"rmtree(": true, "remove_tree(": true, "rm_rf(": true, "rm_r(": true}
 	shellCall  = regexp.MustCompile(`\b(?:os\.(?:system|popen)|subprocess\.\w+|system|shell_exec|passthru|(?:exec|spawn)(?:Sync)?|exec(?:File)?(?:Sync)?|popen)\(`)
 	// Ruby and Perl need no brackets around what a call is given.
-	bracketless = regexp.MustCompile(`\b(rmtree|remove_tree|rm_rf|rm_r|system|exec)[ \t]+(["'][^"'\n]*["'])`)
-	inList      = regexp.MustCompile(`["']((?:[^"'\\]|\\.)*)["']`)
-	recursive   = regexp.MustCompile(`\brecursive["']?\s*:\s*true\b`)
+	bracketless  = regexp.MustCompile(`\b(rmtree|remove_tree|rm_rf|rm_r|system|exec)[ \t]+(["'][^"'\n]*["']|Dir\.home|ENV\[["']HOME["']\]|\$ENV\{["']?HOME["']?\})`)
+	childProcess = regexp.MustCompile(`child_process|shelljs`)
+	inList       = regexp.MustCompile(`["']((?:[^"'\\]|\\.)*)["']`)
+	recursive    = regexp.MustCompile(`\brecursive["']?\s*:\s*true\b`)
 
 	// The first argument of such a call, whole: the home folder by name, a path in
 	// quotes, or either of them handed through Path, str or expanduser.
@@ -30,18 +32,23 @@ var (
 	pathNamed  = regexp.MustCompile(`^\s*path\s*=\s*`)
 )
 
+// hashed reports a language whose comments start with #, not with //.
+func hashed(language string) bool {
+	return strings.HasPrefix(language, "python") || language == "ruby" || language == "perl"
+}
+
 // inline judges the folders such code deletes, when they are written out in the call.
 // A folder in a variable, or one that is joined together, is left alone.
 func (d *decider) inline(st *syntax.Stmt, run running, sh *shell) {
 	// Which of them start a comment with # and which with //.
-	python := strings.HasPrefix(run.name, "python") || run.name == "ruby" || run.name == "perl"
+	python := hashed(run.name)
 	var folders []word
 	code := d.code(st, run, sh, python)
 	if run.name == "ruby" || run.name == "perl" {
 		code = bracketless.ReplaceAllString(code, "$1($2)")
 	}
 	d.codeAsks(run, code)
-	for _, script := range shellTexts(code, python) {
+	for _, script := range shellTexts(code, run.name) {
 		in := shell{cwd: run.cwd, named: sh.named, skip: run.skip, depth: sh.depth + 1, env: sh.env}
 		d.script(script, &in)
 	}
@@ -167,9 +174,11 @@ func deletes(code string, python bool) (found [][]string) {
 
 // shellTexts gives the commands that code hands to a shell or starts a program with, when
 // they are written out whole.
-func shellTexts(code string, python bool) (scripts []string) {
-	calls(code, python, shellCall, func(name string, args []string) {
-		if python && name == "exec(" { // Python's own, for Python
+func shellTexts(code, language string) (scripts []string) {
+	// Python's own exec is for Python, and in JavaScript every pattern has one.
+	elsewise := strings.HasPrefix(language, "python") || !slices.Contains([]string{"ruby", "perl", "php"}, language) && !childProcess.MatchString(code)
+	calls(code, hashed(language), shellCall, func(name string, args []string) {
+		if elsewise && name == "exec(" {
 			return
 		}
 		words := []string{strings.TrimSpace(args[0])}
