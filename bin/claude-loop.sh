@@ -284,23 +284,6 @@ export CLAUDE_LOOP_GUARD=1
 # something to read, not a number to raise again. (dotfiles#968)
 export CLAUDE_LOOP_MAX="${CLAUDE_LOOP_MAX:-1000}"
 export CLAUDE_LOOP_MAX_MS="${CLAUDE_LOOP_MAX_MS:-10800000}"
-# Auto-compaction window (2026-09-20, dotfiles PR #1255 follow-up). Dispatched
-# runs are the 90%-of-tokens workload: with the CLI default (~967k on 1M-window
-# models) they live in an 80k->900k sawtooth -- compaction fires at median 901k
-# and lands at 79k (scripts/compaction-profile.py, 76 sessions, 14d), so
-# the average request carries ~460k of context. 300k caps that sawtooth at
-# roughly a third of the context per request for 3-4x more compactions, each
-# one request. Since dotfiles#1574 the same 300k is the fleet default for the
-# 1M-window Anthropic models (fable-5-1, opus-5-5, sonnet-5-5, sonnet-5)
-# through settings.json modelSettings.<model>.autoCompactWindow, reconciled
-# into the live file by sync.sh. Other gateway routes stay at auto, which is
-# why a fixed GLOBAL autoCompactWindow set in 2026-08 was reverted (memory
-# codex-context-capacity-fix). This export is the per-launch override: the
-# env var "takes precedence over the command, the flag, and the setting"
-# (code.claude.com/docs/en/model-config, "Set the auto-compact window"), so
-# a run that needs longer working memory sets it larger at launch, and a
-# run on a route with no settings entry still gets 300k here.
-export CLAUDE_CODE_AUTO_COMPACT_WINDOW="${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-300000}"
 
 # Budget-stop marker seam (issue #562): loop-guard.js writes this file when
 # its hard-stop (continue:false) fires. Per-run path beside the log so

@@ -624,6 +624,7 @@ if jq -e --arg home "$fresh_runtime_home" --arg repo "$REPO" --arg realhome "$HO
     and .modelSettings["claude-opus-5-5"].autoCompactWindow == 300000
     and .modelSettings["claude-sonnet-5-5"].autoCompactWindow == 300000
     and .modelSettings["claude-sonnet-5"].autoCompactWindow == 300000
+    and ([.modelSettings["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"].autoCompactWindow] == [400000, 400000, 400000])
   ' "$fresh_runtime_home/settings.json" >/dev/null; then
   ok
 else

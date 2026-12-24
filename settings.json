@@ -765,6 +765,15 @@
   "feedbackDrafts": "off",
   "effortLevel": "xhigh",
   "modelSettings": {
+    "claude-opus-5-6": {
+      "autoCompactWindow": 400000
+    },
+    "claude-sonnet-5-6": {
+      "autoCompactWindow": 400000
+    },
+    "claude-fable-5-2": {
+      "autoCompactWindow": 400000
+    },
     "claude-fable-5-1": {
       "autoCompactWindow": 300000
     },
