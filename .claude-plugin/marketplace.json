@@ -270,13 +270,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov",
-        "sha": "f110dd03ef49328b14a44d8196c8caad2b55d716"
+        "sha": "5df1f9c3f356b4b22f7f085da968e3442f9a81cd"
       },
       "description": "Fleet mailbox for coding agents. A per-host SQLite mailbox with FTS5 search, a stdlib-only CLI (send, inbox, thread, search, ls), hooks that deliver mail into Claude Code sessions as hook context text at the next prompt or tool call and wake a session idle at its prompt when direct mail arrives, an outbound ssh link that carries mail between hosts store-and-forward, and an MCP server plus a count-only notifier for agents without a Claude Code hook (Codex, oh-my-pi). Mail changes what a session reads, never what it may do.",
       "metadata": {
-        "version": "0.3.0",
-        "releaseId": 493990979,
-        "releaseTag": "hov--v0.3.0"
+        "version": "0.3.1",
+        "releaseId": 495600775,
+        "releaseTag": "hov--v0.3.1"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 macOS, Linux, WSL \u00b7 needs Python 3.9+ \u00b7 auto-updates",
