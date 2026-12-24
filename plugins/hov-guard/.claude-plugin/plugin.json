@@ -1,6 +1,6 @@
 {
   "name": "hov-guard",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Stops an agent from destroying what you cannot get back: your home folder, a server, a database, a cluster, a bucket. Checks the command it types and the rm, git, terraform or kubectl call hidden in a script. Changes that git would throw away are saved first, so everyday work goes through. Works in every permission mode, bypass included.",
   "author": {
     "name": "StartupBros / House of Vibe",
