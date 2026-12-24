@@ -1,7 +1,7 @@
 ## Highlights
 
-- Cleaning up a run by hand keeps a worktree that has another worktree inside it, however you type the path: with a trailing slash, relative, or through a symlink. Before, both were removed, uncommitted files included.
-- A `.env` inside a folder that git ignores as a whole, such as `private/.env`, now keeps its worktree like any other `.env`.
+- Cleaning up a run by hand now keeps a worktree with another one inside it, however you type its path. Before, uncommitted files in both could be deleted.
+- A .env in a folder that git ignores as a whole now keeps its worktree, like any other .env file.
 
 ## Details
 
