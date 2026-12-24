@@ -517,7 +517,7 @@ test('runner-guard gate drift: the launcher literals are what the two regexes ne
   // allow( / deny( / process.env read sits after them.
   const body = js.slice(js.indexOf('function run(rawInput) {'));
   const head = body.slice(0, body.indexOf('const groupKill = PROCESS_GROUP_KILL.exec(folded);'));
-  assert.ok(head.startsWith("function run(rawInput) {\n  try {\n    const input = JSON.parse(rawInput);\n    if (input.tool_name !== 'Bash') return rawInput;\n    const command = input.tool_input?.command;\n    if (typeof command !== 'string') return rawInput;\n"),
+  assert.ok(head.startsWith("function run(rawInput) {\n  try {\n    const input = JSON.parse(rawInput);\n    if (input.tool_name !== 'Bash' && input.tool_name !== 'Monitor') return rawInput;\n    const command = input.tool_input?.command;\n    if (typeof command !== 'string') return rawInput;\n"),
     'runner-guard.js run() no longer opens parse -> Bash -> command: the launcher gate is invalid, remove or re-derive it');
   assert.ok(head.includes("    const folded = command.replace(/\\\\\\r?\\n/g, ' ');\n\n"), 'the fold replaces backslash-newline with a SPACE (never removes characters)');
   assert.ok(!/\b(allow|deny|process\.env|writeHookOutput|fs\.|require)\b/.test(head.replace(/^\s*\/\/.*$/gm, '').replace(/setDenyContext\(\{[\s\S]*?\}\);/, '')), 'only setDenyContext sits before the regex tests');

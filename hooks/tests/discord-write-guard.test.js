@@ -522,3 +522,10 @@ test('a command nested past the heredoc scanner limit that names the Discord CLI
   assert.strictEqual(JSON.parse(evaluate(bash(nested))).hookSpecificOutput.permissionDecision, 'ask');
   assert.strictEqual(evaluate(bash(`# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}`)), null);
 });
+
+test('a Monitor command is judged like the same Bash command', async () => {
+  for (const hook of [HOOK, INTEGRATED]) {
+    const res = await runHook(hook, { ...bash('discord-cli send 1 --content-file f'), tool_name: 'Monitor' });
+    assert.strictEqual(JSON.parse(res.stdout || '{}').hookSpecificOutput?.permissionDecision, 'ask', hook);
+  }
+});

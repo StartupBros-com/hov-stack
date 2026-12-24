@@ -90,7 +90,7 @@ const PROCESS_GROUP_KILL = new RegExp(
 function run(rawInput) {
   try {
     const input = JSON.parse(rawInput);
-    if (input.tool_name !== 'Bash') return rawInput;
+    if (input.tool_name !== 'Bash' && input.tool_name !== 'Monitor') return rawInput;
     const command = input.tool_input?.command;
     if (typeof command !== 'string') return rawInput;
 

@@ -194,3 +194,10 @@ test('the valueless options match the installed docker', { skip: !help(['run']) 
     for (const m of own) if (m[1] && !m[3]) assert.ok(short.includes(m[1]) && SHORT_FLAGS.includes(m[1]), m[1]);
   }
 });
+
+test('a Monitor command is judged like the same Bash command', async () => {
+  for (const hook of [HOOK, INTEGRATED]) {
+    const res = await runHook(hook, { ...bash('docker run --privileged alpine'), tool_name: 'Monitor' });
+    assert.strictEqual(JSON.parse(res.stdout || '{}').hookSpecificOutput?.permissionDecision, 'ask', hook);
+  }
+});

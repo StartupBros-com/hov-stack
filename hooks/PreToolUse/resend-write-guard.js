@@ -847,7 +847,7 @@ const UNREAD = 'This command names the Resend CLI and is over 32 KiB, too long f
   'Human approval is required for the exact Bash command.';
 
 function evaluate(event, ctx) {
-  if (event.tool_name && event.tool_name !== 'Bash') return null;
+  if (event.tool_name && event.tool_name !== 'Bash' && event.tool_name !== 'Monitor') return null;
   const command = event.tool_input?.command;
   if (typeof command !== 'string') return null;
   if (!hasTokenSpan(command, 'resend')) return null;

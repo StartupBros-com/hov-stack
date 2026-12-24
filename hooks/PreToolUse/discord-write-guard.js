@@ -477,7 +477,7 @@ function classify(inputScript, depth = 0, inheritedNames = new Map()) {
 }
 
 function evaluate(event, ctx) {
-  if (event.tool_name && event.tool_name !== 'Bash') return null;
+  if (event.tool_name && event.tool_name !== 'Bash' && event.tool_name !== 'Monitor') return null;
   const command = event.tool_input?.command;
   if (typeof command !== 'string') return null;
   if (!hasTokenSpan(command, 'discord')) return null;
