@@ -323,18 +323,22 @@ func each(ev Event, work func(store string, c *checkout)) {
 	if first, err := os.OpenFile(firstOf(store, ev.Session), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
 		first.Close()
 	}
-	tops := reached(store, ev)
-	elsewhere := places(store, ev)
-	for top := range elsewhere {
-		tops = append(tops, top)
+	type target struct {
+		top, dir string
+		names    []string
 	}
-	for _, top := range tops {
+	var all []target
+	for _, top := range reached(store, ev) {
+		all = append(all, target{top: top, dir: folder(store, top)})
+	}
+	// A checkout that a command has just emptied, .git and all, is among both.
+	for top, names := range places(store, ev) {
+		all = append(all, target{top, place(store, ev, top), names})
+	}
+	for _, one := range all {
+		top, dir := one.top, one.dir
 		if time.Since(start) > patience {
 			return
-		}
-		dir := folder(store, top)
-		if elsewhere[top] != nil {
-			dir = place(store, ev, top)
 		}
 		if os.MkdirAll(dir, 0o700) != nil {
 			continue
@@ -347,7 +351,7 @@ func each(ev Event, work func(store string, c *checkout)) {
 		if text, err := os.ReadFile(filepath.Join(dir, "state.json")); err == nil && json.Unmarshal(text, c) != nil {
 			*c = checkout{}
 		}
-		c.Top, c.dir, c.names, c.until = top, dir, elsewhere[top], start.Add(patience)
+		c.Top, c.dir, c.names, c.until = top, dir, one.names, start.Add(patience)
 		c.Files, c.Kept = renamed(c.Files, unescaped), renamed(c.Kept, unescaped)
 		if c.Here == nil {
 			c.Here = map[string]int64{}
@@ -643,6 +647,7 @@ type loss struct {
 	gone bool // the file itself is
 	most bool // or less than half its size is left
 	edit bool // or an edit in it that another agent made
+	back bool // or every edit: Git was told to put the file back as it is committed
 	told bool
 	by   string // the session whose command took it, "" when nobody can say
 }
@@ -660,13 +665,19 @@ func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func()
 	have := c.Files[one.path]
 	one.most = int64(len(is)) < have.Size/2
 	lacks, sure = erased(was, is, took.Command, ran)
-	if have.Edit && have.By != took.Session {
+	back := ran && discards.MatchString(took.Command) && !commits.MatchString(took.Command)
+	if have.Edit && (back || have.By != took.Session) {
 		held, ok := last()[one.path]
-		if ok {
+		one.back = ok && back && bytes.Equal(plainEnds(is), plainEnds(held))
+		if ok && have.By != took.Session {
 			gone, clear := c.undone(one.path, was, held, is, have.By != "" && !strings.HasSuffix(have.By, "#"))
 			if gone && (clear || !lacks && have.Size <= small) {
 				one.edit, lacks, sure = true, true, clear
 			}
+		}
+		if one.back {
+			one.edit = one.edit && sure
+			return true, true
 		}
 	}
 	return lacks, sure
@@ -792,7 +803,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 				c.forget(one.path)
 			}
 			continue
-		case one.told && !shown && (one.gone || one.most || one.edit || !soon):
+		case one.told && !shown && (one.gone || one.most || one.edit || one.back || !soon):
 			to := whom{one.by, one.edit && !one.gone}
 			tell[to] = append(tell[to], one.path)
 		case one.edit && !one.told:
@@ -885,6 +896,11 @@ func (c *checkout) spells(command, path string) bool {
 }
 
 var (
+	// git reset --hard and the like say what they took and where it is, but not when they run
+	// past the stand-in for git: under sudo or `env -i`, or by the full path.
+	discards = regexp.MustCompile(`\bgit\b[^\n;|&]*\s(?:reset|checkout|restore|switch)\b`)
+	// Work can be in a commit in other words, when a hook of the project writes it anew.
+	commits  = regexp.MustCompile(`\bgit\b[^\n;|&]*\scommit\b`)
 	removing = regexp.MustCompile(`\b(?:rm|rmdir|rmtree|rmSync|unlink|shred|truncate|trash|remove|removedirs|delete)\b`)
 )
 
@@ -892,7 +908,7 @@ var (
 // in a folder for throwaway work: it is kept, but there is nothing to tell. So is a file of
 // its own that a formatter or a script wrote again.
 func (c *checkout) meant(ev Event, path string, was known, one loss) bool {
-	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit
+	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit && (!one.back || names(ev.Command, filepath.Base(path)))
 	if !own {
 		own, _ = scratch(c.Top)
 	}

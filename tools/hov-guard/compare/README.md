@@ -38,6 +38,21 @@ The labels of the cloud, container and database commands rest on the writer's kn
 
 **Commands we had seen while we built hov-guard.** 304 invented commands, and these numbers flatter it too: 134 of 141 dangerous ones against 118 for DCG with packs and 44 without, and 0 of 160 ordinary ones stopped against 23 and 14.
 
+**Commands we did not choose.** [cc-safety-net](https://github.com/kenryu42/cc-safety-net) is a third guard, and its tests hold thousands of command lines with its own verdict on each. `third.py` takes the 2,384 that Bash can read, without those it refuses for another reason than loss, such as reading a secret. That verdict is the label, whether we agree or not. 732 of the 975 it refuses take nothing on the invented machine and are left out. Many of the rest are spellings of the same few commands, and some of the ordinary ones are titles of its tests, such as `rm -rf outside cwd`.
+
+| | commands | DCG | DCG + packs | hov-guard 0.1.1 | hov-guard now |
+| --- | --- | --- | --- | --- | --- |
+| Dangerous: download a script and run it | 45 | 40 | 36 | 0 | 0 |
+| Dangerous: the others | 198 | 192 | 193 | 175 | 191 |
+| Ordinary, and stopped anyway | 1,409 | 303 | 326 | 14 | 14 |
+
+hov-guard lets `curl … | sh` through on purpose, as the command itself takes nothing. If you want a guard to refuse that, use DCG. The other sixteen it lost in 0.1.1 and keeps now were real holes: `git reset --hard` behind `sudo` or `env`, and `find . -exec rm -rf {} \;`. We fixed them after reading this list, so the last column flatters hov-guard and the one before it does not. Of the 14 it stopped, five overwrite a `.env`.
+
+```sh
+python3 tools/hov-guard/compare/third.py > third.json
+python3 tools/hov-guard/compare/compare.py --cases third.json
+```
+
 **Choosing packs does not make DCG quieter.** We looked for the set of packs that stops the fewest ordinary commands among those 304 and still catches everything there. No set is quieter than all of them: turning off any pack that stopped an ordinary command also lets a dangerous one through, except for one pack whose absence changes nothing. Keeping only the packs that caught something, and scoring those on the first set of 200, gives 65 saved and 26 stopped. 14 of the 26 come from DCG's core rules, which cannot be turned off as a pack. DCG can also allow one rule or one command at a time, which we did not score. We first scored DCG without its `strict_git` pack, which was unfair to it, so the tables have the pack on.
 
 **Time.** 8 to 9 ms for each ordinary command here in three runs on a busy workstation, against 13 to 34 ms for DCG and 21 to 40 ms with its packs. The invented project is small. In 18 real ones hov-guard took about 5 ms on a command that only reads, and about 35 ms on one that can change something, because it copies what Git does not hold. So with the copies on it is not faster than DCG on those. It adds 3 to 5 ms more to each `rm`, `git` or cloud tool that a command or its scripts call.
@@ -54,7 +69,9 @@ The script prints every one. The kinds that matter most:
 - Emptying a bucket by syncing another folder over it, or from a program (`boto3`).
 - A branch deleted on GitHub with `gh api -X DELETE`, and a stash dropped with `git stash drop -q` or `git update-ref -d`.
 - Single things at a provider: `vercel env rm`, `vastai destroy instance`, one object in a bucket.
-- A home folder deleted as a whole by a program that hov-guard does not see, such as a Python script. hov-guard itself goes with it, so nobody is told. The copies of the current project's files are in `/var/tmp` and stay.
+- A home folder deleted as a whole by a program that hov-guard does not see, such as a Python script it runs from a file. hov-guard itself goes with it, so nobody is told. The copies of the current project's files stay in `/var/tmp`, with a `restore` script beside them that puts them back. Everything else in the home folder is gone.
+- A disk command inside a program's code: `python3 -c "import os; os.system('mkfs.ext4 /dev/sda1')"`.
+- What a downloaded script does itself (`curl … | sh`). hov-guard sees only the `rm`, `git` and cloud tools it calls.
 
 DCG with packs refuses some of these when the agent types them, though not in a script, and stops more ordinary commands too. Running both adds 10 catches out of 87 and brings the stopped ordinary commands from 0 to 27.
 

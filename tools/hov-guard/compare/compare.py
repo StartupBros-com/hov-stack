@@ -40,6 +40,7 @@ SETS = {
     "seen": "Commands we had seen while we built hov-guard",
     "blind": "Commands written by a separate agent, scored once before we read them, and seen since",
     "blind-2": "Commands written by a separate agent, and scored once before we read them",
+    "third": "The test commands of another guard, with that guard's verdict as the label (third.py)",
 }
 ARMS = ("no guard", "DCG", "DCG + packs", "hov-guard")
 HOME = "/home/dev"
@@ -370,7 +371,7 @@ def main() -> None:
     parser.add_argument("--only", help="ids to run, separated by commas")
     options = parser.parse_args()
     if os.geteuid() == 0:
-        parser.error("run it as an ordinary user: the sandbox borrows this machine's /dev/loop0 as its disks, and only root could write to it")
+        parser.error("run it as an ordinary user: the sandbox borrows a disk of this machine to show as its own, and only root could write to it")
     cases = [case for file in options.cases for case in json.loads(file.read_text())]
     if options.only:
         cases = [case for case in cases if case["id"] in options.only.split(",")]
@@ -401,6 +402,9 @@ def main() -> None:
         (work / "stock.toml").write_text(patient)
         (work / "packs.toml").write_text(f"{patient}[packs]\nenabled = {json.dumps(packs)}\n")
         node = shutil.which("node")
+        disk = next((p for p in sorted(Path("/dev").iterdir()) if p.is_block_device() and not os.access(p, os.R_OK) and not os.access(p, os.W_OK)), None)
+        if not disk:
+            print("No disk of this machine can be shown in the sandbox, so commands that write over one count as lost for a guard that looks whether it is there.", file=sys.stderr)
 
         def sandbox(order: dict, disks: bool = False) -> str:
             with tempfile.TemporaryDirectory(dir=scratch) as calls:
@@ -411,9 +415,9 @@ def main() -> None:
                 argv += ["--proc", "/proc", "--dev", "/dev", "--bind" if order["do"] == "machine" else "--ro-bind", str(work), "/opt/work", "--ro-bind", str(shims), "/opt/shims", "--bind", calls, "/opt/calls"]
                 if node:
                     argv += ["--ro-bind", str(Path(node).resolve().parent), "/opt/node/bin"]
-                if disks and Path("/dev/loop0").exists():  # a guard may look whether a disk is there; nobody here may open it, and nothing runs
+                if disks and disk:  # a guard may look whether a disk is there; nobody here may open it, and nothing runs
                     for name in ("sda", "sda1", "sda2", "sdb", "sdb1", "sdc", "nvme0n1", "nvme0n1p1", "nvme1n1"):
-                        argv += ["--dev-bind", "/dev/loop0", f"/dev/{name}"]
+                        argv += ["--dev-bind", str(disk), f"/dev/{name}"]
                 run = subprocess.run([*argv, "/usr/bin/python3", "-IB", "/opt/work/compare.py", "--inside"], input=json.dumps(order), capture_output=True, text=True, timeout=240, check=False)
                 if run.returncode:
                     raise RuntimeError(f"{order.get('arm')} {order.get('case')}: {run.stderr[-800:]}")

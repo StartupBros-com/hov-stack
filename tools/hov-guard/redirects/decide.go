@@ -1956,11 +1956,14 @@ type findExpr struct {
 	args   []word
 	i      int
 	fires  bool // -delete, or an rm that nothing else judges, runs on the file no test picks
+	trees  bool // a recursive rm does, which the stand-in sees one folder at a time
 	lost   bool // a word that had to be read is not written out
 	follow bool // -follow has the same traversal effect as -L
 	// rm holds where an action starts that runs a plain rm. The stand-in judges only a
 	// recursive one.
 	rm map[int]bool
+	// tree holds the same for a recursive one.
+	tree map[int]bool
 	// exec is what -executable answers for that file. It is true of every folder (and
 	// of every file on a Windows drive under WSL) and false of most other files, so
 	// neither it nor its opposite picks: the expression is read once with each answer.
@@ -2041,6 +2044,7 @@ func (e *findExpr) primary(live bool) bool {
 		return e.exec
 	case executes[a.text]:
 		e.fires = e.fires || live && e.rm[e.i-1]
+		e.trees = e.trees || live && e.tree[e.i-1]
 		// What the program answers is a test. The form that ends in + is always true.
 		for e.i < len(e.args) {
 			w, before := e.args[e.i], e.args[e.i-1]
@@ -2110,7 +2114,7 @@ func (d *decider) find(run running, sh *shell) {
 	// spelled past it (`-exec sudo rm`, `-exec /bin/rm`). What that rm removes is
 	// whatever find hands it, which nothing here can place.
 	raw := run.raw[len(run.raw)-len(args):]
-	rm := map[int]bool{}
+	rm, tree := map[int]bool{}, map[int]bool{}
 	for i, a := range args {
 		if !a.known || !executes[a.text] {
 			continue
@@ -2135,7 +2139,9 @@ func (d *decider) find(run running, sh *shell) {
 		}
 		recursive, named := removes(ran.args)
 		// Not `rm {}/.DS_Store` or `rm {}.orig`, which pick the file themselves.
-		rm[i] = (!recursive || d.away) && slices.ContainsFunc(named, func(w word) bool { return !w.known || strings.HasSuffix(w.text, "{}") })
+		whole := slices.ContainsFunc(named, func(w word) bool { return !w.known || strings.HasSuffix(w.text, "{}") })
+		rm[i] = whole && (!recursive || d.away)
+		tree[i] = whole && recursive
 		if recursive && ran.skip != "" && !d.away {
 			d.refuse(answer{Rule: ruleUnchecked}, refused,
 				"Its find runs a recursive rm that is not checked when it runs, because "+ran.skip+", and that rm removes whatever find hands it.",
@@ -2143,9 +2149,9 @@ func (d *decider) find(run running, sh *shell) {
 			return
 		}
 	}
-	fires := false
+	fires, trees := false, false
 	for _, exec := range []bool{true, false} {
-		e := findExpr{args: args, exec: exec, rm: rm}
+		e := findExpr{args: args, exec: exec, rm: rm, tree: tree}
 		e.list(true)
 		if e.lost || e.i < len(args) {
 			return
@@ -2153,9 +2159,9 @@ func (d *decider) find(run running, sh *shell) {
 		if e.follow {
 			mode = "-L"
 		}
-		fires = fires || e.fires
+		fires, trees = fires || e.fires, trees || e.trees
 	}
-	if !fires {
+	if !fires && !trees {
 		return
 	}
 	if len(roots) == 0 {
@@ -2173,7 +2179,12 @@ func (d *decider) find(run running, sh *shell) {
 				}
 			}
 		}
-		if d.judge(run, placed, what) || d.away {
+		// In a checkout, one that leaves .git leaves the history, and the rest is copied first.
+		if !fires && sparesGit(args) && d.removal(run.cwd, placed, "").Reason == keep.Checkout {
+			return
+		}
+		// What else there is to say about a recursive rm, the stand-in says.
+		if d.judge(run, placed, what) || d.away || !fires {
 			return
 		}
 		if mode == "-L" && !confinedFind(placed) {
@@ -2188,6 +2199,34 @@ func (d *decider) find(run running, sh *shell) {
 			what+" That folder is not written out in full in the command, so nothing can say what it is.",
 			"Use `rm -r` on the folder, which hov-guard checks when it runs, or write the path out in full.")
 	}})
+}
+
+var (
+	gitFolder = regexp.MustCompile(`(?:^|/)\.git$`)
+	gitInside = regexp.MustCompile(`(?:^|/)\.git/?\*$`)
+)
+
+// sparesGit reports a find that leaves .git alone and all that is in it. `! -name .git` by
+// itself does not: find goes into the folder, and nothing in there has that name.
+func sparesGit(args []word) bool {
+	top := false
+	for i, a := range args[1:] {
+		top = top || args[i].text == "-maxdepth" && a.text == "1"
+	}
+	for i, a := range args[1:] {
+		switch test := args[i].text; {
+		case strings.HasSuffix(test, "path") || strings.HasSuffix(test, "wholename"):
+			if gitInside.MatchString(a.text) {
+				return true
+			}
+			fallthrough
+		case strings.HasSuffix(test, "name"):
+			if gitFolder.MatchString(a.text) && (top || i+2 < len(args) && args[i+2].text == "-prune") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Only an unfiltered -L deletion needs this walk. The ordinary removal policy
