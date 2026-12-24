@@ -22,8 +22,14 @@ const CONV = "https://chatgpt.com/c/6b13-test?temporary-chat=true";
 
 function scratch(t) {
   const dir = mkdtempSync(join(tmpdir(), "wslcdp-discard-"));
-  // A detached sweep a page verb started may still be writing its look.
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  // A detached sweep may still be writing here. rmSync's own retries only remove
+  // the folder again, never a file that came late, so start over instead.
+  t.after(async () => {
+    for (let tries = 0; ; tries++) {
+      try { return rmSync(dir, { recursive: true, force: true }); }
+      catch (e) { if (tries === 50) throw e; await sleep(100); }
+    }
+  });
   return dir;
 }
 function drive(args, { port, state, owner = "sess-a", now = T0, env = {} }) {
