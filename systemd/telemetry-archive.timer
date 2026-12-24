@@ -1,0 +1,11 @@
+[Unit]
+Description=telemetry-archive once a day
+
+[Timer]
+# After the UTC day has ended everywhere this runs; a missed day is caught up on the next run.
+OnCalendar=*-*-* 06:40:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
