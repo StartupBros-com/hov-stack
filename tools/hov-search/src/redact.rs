@@ -63,10 +63,11 @@ macro_rules! vendors {
     };
 }
 const VENDOR_TRIGGER: &str = concat!(vendors!(), r"[A-Za-z0-9]{20}");
-/// A Discord bot's token, a Google OAuth client secret, a Tailscale key.
+/// A Discord bot's token, a Google OAuth client secret, a Tailscale key, a Supabase secret key
+/// (its body holds `_` and `-`, which the vendor rule's does not).
 macro_rules! other_tokens {
     () => {
-        r"(?:[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{7}|GOCSPX-|tskey-[a-z]+-)[\w-]{20}"
+        r"(?:[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{7}|GOCSPX-|tskey-[a-z]+-|sb_secret_)[\w-]{20}"
     };
 }
 const VENDOR_PAT: &str = concat!(r"(?-u)(", edge!(), vendors!(), r")[A-Za-z0-9]{20,}");
@@ -452,7 +453,8 @@ mod tests {
         let bot = format!("M{}.{}.{}", "Tk5".repeat(8), "Gx_1a2", "Vb8".repeat(10));
         let google = format!("GOCSPX-{}", "a_B-9".repeat(6));
         let tailscale = format!("tskey-auth-k1A2-{}", "Rt4".repeat(8));
-        for token in [bot, google, tailscale] {
+        let supabase = format!("sb_{}_{}", "secret", "Zq7-_x".repeat(5));
+        for token in [bot, google, tailscale, supabase] {
             assert_eq!(redact(&format!("use {token} here")), "use <redacted> here");
         }
         assert!(matches!(redact("hf_hub_download_with_retries re_match_every_thing_here"), Cow::Borrowed(_)));
