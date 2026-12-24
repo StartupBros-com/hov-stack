@@ -85,8 +85,8 @@ The original Phase 1 and 2 rollout (PRs #1221, #1227 and #1230) established the 
 
 1. **Single multi-call dispatcher (`hooks/bin/hov-hooks.js`)**
    - The differential suite checks the compiled dispatcher against Node on the covered inputs. Test the registered route: a direct call to `git-guard-raw` does not exercise the combined Bash policy.
-   - `runBashAll` combines eight guards (`BASH_ALL_SCRIPTS`) in one process. It clears `denyContext` between guards and returns on the first deny or hard stop. Otherwise it keeps the highest-ranked result (`ask > rewrite > allow > pass`).
-   - Lazy getters keep `require()` paths literal for tracing. Within `bash-all`, `RUNNER_RAW_HINT` and `PGREP_RAW_HINT` screen inputs before calling the runner and pgrep guards.
+   - `runBashAll` combines the guards in `BASH_ALL_SCRIPTS` in one process. It clears `denyContext` between guards and returns on the first deny or hard stop. Otherwise it keeps the highest-ranked result (`ask > rewrite > allow > pass`).
+   - Lazy getters keep `require()` paths literal for tracing. Within `bash-all`, `RUNNER_RAW_HINT` screens inputs before calling the runner guard.
 2. **Atomic immutable generation publication (`scripts/build-native.mjs`)**
    - `lib/native/targets.json` pins the compiler archive digests. `scripts/build-native-hooks.mjs` is the compatibility entry for `--target hov-hooks`.
    - `lib/native/store.js` snapshots the source hash and freshness timestamp before compilation. `publishGeneration` rechecks the hash before switching `<bin>.current`. Each generation carries the executable and its own `root`, `files`, `routes`, `sha256` and `meta.json`.

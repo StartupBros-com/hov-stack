@@ -1923,11 +1923,11 @@ fi
 if jq -e --arg home "$CLAUDE_HOME" '
     ([.hooks.PreToolUse[]?.hooks[]? | select(
       .command == ("\"" + $home + "/hooks/bin/node-hook\" \"" + $home + "/hooks/bin/hov-hooks.js\" \"bash-all\"")
-    )] | length == 1 and all(.[]; has("timeout") | not))
+    )] | length == 1 and all(.[]; .timeout == 30 and .onFailure == "block"))
   ' "$CLAUDE_HOME/settings.json" >/dev/null; then
   ok
 else
-  bad "settings.json: consolidated bash-all hook timing is wrong"
+  bad "settings.json: consolidated bash-all hook must refuse the command when it fails or runs past 30 s"
 fi
 
 # -- installed CLAUDE_ENV_FILE behavior -------------------------------------
