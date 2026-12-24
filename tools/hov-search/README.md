@@ -62,6 +62,8 @@ hov-search embed --endpoint http://127.0.0.1:8080/v1/embeddings --model local-em
 GEMINI_API_KEY=... hov-search embed --provider gemini --model gemini-embedding-2 --dim 1024
 ```
 
+`embed` rewrites `cards.vec` only when cards changed. A new file stores at most 1,024 numbers a card, and later runs keep the length the file has. `--dim` with a smaller number cuts the stored vectors in place without calling the model; a larger one embeds every card again. An OpenAI-compatible server's key comes from `HOV_EMBED_API_KEY` or `~/.config/hov-search/key`.
+
 ## Build & Install
 
 ```bash

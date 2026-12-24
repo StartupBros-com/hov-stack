@@ -542,6 +542,18 @@ impl CardVectorIndex {
         &self.matrix()[start..start + self.dim]
     }
 
+    /// A row cut to its first `dim` numbers, with the scale that makes it unit length again.
+    pub fn cut_row(&self, idx: usize, dim: usize) -> (f32, &[i8]) {
+        let row = self.row(idx);
+        if dim >= row.len() {
+            return (self.scale(idx), row);
+        }
+        let cut = &row[..dim];
+        let norm_sq: f64 = cut.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        let scale = if norm_sq > 0.0 { (1.0 / norm_sq.sqrt()) as f32 } else { 0.0 };
+        (scale, cut)
+    }
+
     fn read_header_from<R: Read>(r: &mut R) -> io::Result<VectorHeader> {
         let mut hdr = [0u8; HEADER_LEN];
         r.read_exact(&mut hdr)?;

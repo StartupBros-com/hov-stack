@@ -14,7 +14,7 @@ use crate::cards::{
     card_embedding_text, card_status, clean_ending, clean_title, fuse_indices, load_accumulators,
     score_cards, CardAccumulator,
 };
-use crate::db::{
+use crate::db::{StreamActivity, 
     archive_path_for, format_utc_ts, is_helper_file, DriverDb, IndexStats, SessionSummary, StreamMeta,
 };
 use crate::evidence::{
@@ -29,6 +29,11 @@ use crate::vectors::{
 };
 
 const CARD_POOL: usize = 120;
+/// Deepest hit a search will page to.
+const MAX_DEPTH: usize = 100_000;
+/// Longest vector a new `cards.vec` stores when no `--dim` is given. On 153 graded lookups over
+/// 136k cards, F2LLM-v2-8B cut from 4096 to 1024 ranked as well, in a quarter of the space.
+const DEFAULT_DIM: usize = 1024;
 const ECHO_PAD: usize = 16;
 const BIG_ASK: usize = 1 << 20;
 pub const DEFAULT_RRF_K: f64 = 30.0;
@@ -374,6 +379,12 @@ impl SearchEngine {
         let by_session = group_by == "session";
         let by_doc = group_by == "doc";
         let need_total = req.offset.saturating_add(req.limit);
+        if req.query.trim().is_empty() {
+            return Err("the query is empty; to list sessions without one, use `sessions`".into());
+        }
+        if need_total > MAX_DEPTH {
+            return Err(format!("offset plus limit can be at most {MAX_DEPTH}"));
+        }
 
         let expl = explain_query(&req.query, upper_ops_only());
         let status = card_status(&self.db.conn);
@@ -602,9 +613,7 @@ impl SearchEngine {
                         return Err(format!("semantic search unavailable: {reason}"));
                     }
                     mode = "lexical".to_string();
-                    if req.hybrid {
-                        mode_note = Some(format!("hybrid fallback to lexical: {reason}"));
-                    }
+                    mode_note = Some(format!("matched by words only, not by meaning: {reason}"));
                 }
             }
         }
@@ -1082,7 +1091,7 @@ impl SearchEngine {
             EmbedProvider::Gemini => resolve_embed_endpoint(req.embed_endpoint.as_deref())
                 .unwrap_or_else(|| GEMINI_BASE_URL.to_string()),
             EmbedProvider::OpenAi => resolve_embed_endpoint(req.embed_endpoint.as_deref())
-                .ok_or_else(|| "HOV_EMBED_ENDPOINT / CASS_VEC_ENDPOINT not set".to_string())?,
+                .ok_or_else(|| "no embedding endpoint (set HOV_EMBED_ENDPOINT or ~/.config/hov-search/endpoint)".to_string())?,
         };
         let api_key = resolve_embed_api_key(provider, req.embed_api_key.as_deref());
         let query_text = if !vec_prefix.is_empty() && provider == EmbedProvider::OpenAi {
@@ -1227,44 +1236,39 @@ impl SearchEngine {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let since = now_secs - (days as i64) * 86_400;
-        let (_, streams) = self
+        let rows = self
             .db
-            .list_sessions(agent, workspace, Some(since), None, 50_000, 0)
+            .stream_activity(agent, workspace, since)
             .map_err(|e| format!("timeline query failed: {e}"))?;
 
-        let mut by_day: BTreeMap<String, Vec<StreamMeta>> = BTreeMap::new();
-        for m in streams {
-            let day = format_utc_ts(m.last_ts).chars().take(10).collect::<String>();
-            if day != "-" {
-                by_day.entry(day).or_default().push(m);
-            }
+        let mut by_day: BTreeMap<i64, Vec<StreamActivity>> = BTreeMap::new();
+        for row in rows {
+            by_day.entry(row.last_ts.div_euclid(86_400)).or_default().push(row);
         }
         let mut out: Vec<TimelineDay> = Vec::with_capacity(by_day.len());
         for (day, items) in by_day.into_iter().rev() {
             let mut sessions = HashSet::new();
             let mut agents: BTreeMap<String, usize> = BTreeMap::new();
-            let mut ws_counts: HashMap<String, usize> = HashMap::new();
-            let mut docs = 0i64;
+            let mut ws_counts: HashMap<&str, usize> = HashMap::new();
             for m in &items {
-                sessions.insert(m.session.clone());
-                *agents.entry(m.origin_agent.clone()).or_insert(0) += 1;
-                if let Some(ref ws) = m.cwd {
-                    if !ws.is_empty() {
-                        *ws_counts.entry(ws.clone()).or_insert(0) += 1;
-                    }
+                // Agents and workspaces count sessions; a session's helpers add no more.
+                if !sessions.insert(m.session.as_str()) {
+                    continue;
                 }
-                docs += m.docs;
+                *agents.entry(m.origin_agent.clone()).or_insert(0) += 1;
+                if !m.cwd.is_empty() {
+                    *ws_counts.entry(&m.cwd).or_insert(0) += 1;
+                }
             }
-            let mut ws_sorted: Vec<(String, usize)> = ws_counts.into_iter().collect();
-            ws_sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let top_workspaces = ws_sorted.into_iter().take(3).map(|(w, _)| w).collect();
+            let mut ws_sorted: Vec<(&str, usize)> = ws_counts.into_iter().collect();
+            ws_sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
             out.push(TimelineDay {
-                day,
+                day: format_utc_ts(day * 86_400)[..10].to_string(),
                 sessions: sessions.len(),
                 streams: items.len(),
-                docs,
+                docs: items.iter().map(|m| m.docs).sum(),
                 agents,
-                top_workspaces,
+                top_workspaces: ws_sorted.into_iter().take(3).map(|(w, _)| w.to_string()).collect(),
             });
         }
         Ok(out)
@@ -1441,8 +1445,9 @@ impl SearchEngine {
         let vec_path = self.index_dir.join("cards.vec");
         let _embed_lock = EmbedLock::acquire(&self.index_dir.join("cards.vec.lock"))?;
         let existing = CardVectorIndex::load(&vec_path).ok().flatten();
+        // Longer stored vectors are cut to the wanted length; shorter ones are embedded again.
         let existing_matches = existing.as_ref().is_some_and(|prev| {
-            let dim_ok = output_dim.is_none_or(|want| want == prev.dim);
+            let dim_ok = output_dim.is_none_or(|want| want <= prev.dim);
             prev.model == req.model && prev.provider == provider.as_str() && prev.dim > 0 && dim_ok
         });
         let existing_count = existing.as_ref().map_or(0, |p| p.len());
@@ -1454,7 +1459,7 @@ impl SearchEngine {
             None
         };
         if let Some(prev) = prev_ref {
-            known_dim = Some(prev.dim);
+            known_dim = output_dim.or(Some(prev.dim));
             prev_by_file.reserve(prev.len());
             for i in 0..prev.len() {
                 prev_by_file.insert(prev.file_str(i), i);
@@ -1473,6 +1478,7 @@ impl SearchEngine {
             &self.db.conn,
             prev_ref,
             &prev_by_file,
+            known_dim.unwrap_or(0),
             req.max_cards,
             req.max_new,
         )?;
@@ -1510,7 +1516,7 @@ impl SearchEngine {
                     }
                     &emb[..target_dim]
                 } else {
-                    emb.as_slice()
+                    &emb[..emb.len().min(DEFAULT_DIM)]
                 };
                 let dim = emb_slice.len();
                 if dim == 0 {
@@ -1559,7 +1565,10 @@ impl SearchEngine {
         }
 
         let dim = known_dim.unwrap_or(0);
-        let unchanged = existing_matches && newly_embedded == 0 && reused == existing_count && vec_path.exists();
+        let unchanged = prev_ref.is_some_and(|prev| prev.dim == dim)
+            && newly_embedded == 0
+            && reused == existing_count
+            && vec_path.exists();
         if !unchanged {
             let idx = CardVectorIndex::from_owned(
                 provider.as_str().to_string(),
@@ -1617,24 +1626,42 @@ impl SearchEngine {
                 }
             }
         }
-        // Fallback: prefix match on session id.
-        let mut stmt = self
-            .db
-            .conn
-            .prepare(
-                "SELECT file FROM streams WHERE session LIKE ? ORDER BY last_ts DESC LIMIT 1",
-            )
-            .map_err(|e| format!("session prefix lookup failed: {e}"))?;
-        let found: Option<String> = stmt
-            .query_row([format!("{target}%")], |r| r.get(0))
-            .ok();
-        if let Some(f) = found {
-            if let Some(m) = self
+        // Fallback: the start of a session id, when only one session starts that way.
+        if target.len() >= 4 {
+            let found: Vec<(String, String)> = self
                 .db
-                .get_stream(&f)
-                .map_err(|e| format!("db lookup failed: {e}"))?
-            {
-                return Ok(m);
+                .conn
+                .prepare(
+                    "SELECT session, file, MAX(last_ts) FROM streams \
+                     WHERE substr(session, 1, ?2) = ?1 GROUP BY session ORDER BY 3 DESC LIMIT 6",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map((target, target.chars().count() as i64), |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?
+                    .collect()
+                })
+                .map_err(|e| format!("session prefix lookup failed: {e}"))?;
+            if let [(session, newest)] = found.as_slice() {
+                let mains = self
+                    .db
+                    .find_session_main_files(std::slice::from_ref(session))
+                    .map_err(|e| format!("session lookup failed: {e}"))?;
+                let file = mains.get(session).and_then(|f| f.first()).unwrap_or(newest);
+                if let Some(m) = self
+                    .db
+                    .get_stream(file)
+                    .map_err(|e| format!("db lookup failed: {e}"))?
+                {
+                    return Ok(m);
+                }
+            } else if !found.is_empty() {
+                let names: Vec<&str> = found.iter().take(5).map(|(s, _)| s.as_str()).collect();
+                return Err(format!(
+                    "{target:?} is the start of more than one session id: {}{}",
+                    names.join(", "),
+                    if found.len() > 5 { ", ..." } else { "" }
+                ));
             }
         }
         Err(format!("no indexed stream or session matching {target:?}"))
@@ -1818,12 +1845,12 @@ fn passes_filters(meta: &StreamMeta, req: &SearchRequest) -> bool {
         }
     }
     if let Some(since) = req.since {
-        if meta.last_ts > 0 && meta.last_ts < since {
+        if meta.last_ts <= 0 || meta.last_ts < since {
             return false;
         }
     }
     if let Some(until) = req.until {
-        if meta.first_ts > 0 && meta.first_ts > until {
+        if meta.first_ts <= 0 || meta.first_ts > until {
             return false;
         }
     }
@@ -2050,7 +2077,6 @@ pub fn resolve_embed_endpoint(explicit: Option<&str>) -> Option<String> {
     if let Some(ep) = explicit
         .map(str::to_string)
         .or_else(|| env::var("HOV_EMBED_ENDPOINT").ok())
-        .or_else(|| env::var("CASS_VEC_ENDPOINT").ok())
         .filter(|s| !s.trim().is_empty())
     {
         return Some(ep.trim().to_string());
@@ -2085,13 +2111,13 @@ pub fn resolve_embed_api_key(provider: EmbedProvider, explicit: Option<&str>) ->
         }
         return None;
     }
-    if let Ok(k) = env::var("HOV_EMBED_API_KEY").or_else(|_| env::var("CASS_RERANK_API_KEY")) {
+    if let Ok(k) = env::var("HOV_EMBED_API_KEY") {
         if !k.trim().is_empty() {
             return Some(k.trim().to_string());
         }
     }
     if let Ok(home) = env::var("HOME") {
-        let key_path = PathBuf::from(home).join(".config/cass-rerank/key");
+        let key_path = PathBuf::from(home).join(".config/hov-search/key");
         if let Ok(raw) = fs::read_to_string(key_path) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -2112,31 +2138,35 @@ struct EmbedCandidates {
     pending: Vec<(String, [u8; 32], String)>,
 }
 
-/// Phase 1: scan lightweight `(file, digest, agent, cwd)` metadata ordered by `last_ts DESC`
-/// without pulling `accumulator` BLOBs into SQLite's ORDER BY sort.
+/// Phase 1: read every digest, then walk the streams newest first. The digests come from a
+/// query of their own because the indexer's `file_cards_digest` index then answers it without
+/// reading the gigabyte of card bodies beside them; joined to `streams`, SQLite does not use it.
 /// Phase 2: fetch `accumulator` BLOBs in bounded chunks ONLY for cards that are not reused
 /// from `prev_ref`, preserving exact `max_cards` / `max_new` / `skipped_empty` semantics.
 fn collect_embed_candidates(
     conn: &rusqlite::Connection,
     prev_ref: Option<&CardVectorIndex>,
     prev_by_file: &HashMap<&str, usize>,
+    dim: usize,
     max_cards: Option<usize>,
     max_new: Option<usize>,
 ) -> Result<EmbedCandidates, String> {
+    let mut digests: HashMap<String, [u8; 32]> = conn
+        .prepare("SELECT file, digest FROM file_cards")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.flatten().collect()) // a card with an unreadable digest is left out
+        })
+        .map_err(|e| format!("failed to read file_cards: {e}"))?;
     let mut stmt = conn
-        .prepare(
-            "SELECT c.file, c.digest, s.agent, s.cwd \
-             FROM file_cards c JOIN streams s ON s.file = c.file \
-             ORDER BY s.last_ts DESC",
-        )
-        .map_err(|e| format!("failed to query file_cards: {e}"))?;
+        .prepare("SELECT file, agent, cwd FROM streams ORDER BY last_ts DESC")
+        .map_err(|e| format!("failed to query streams: {e}"))?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, Vec<u8>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
             ))
         })
         .map_err(|e| format!("query_map failed: {e}"))?;
@@ -2196,12 +2226,10 @@ fn collect_embed_candidates(
                 break;
             }
         }
-        let (file, dig_vec, agent, cwd) = row;
-        if dig_vec.len() != 32 {
+        let (file, agent, cwd) = row;
+        let Some(dig) = digests.remove(&file) else {
             continue;
-        }
-        let mut dig = [0u8; 32];
-        dig.copy_from_slice(&dig_vec);
+        };
         if let (Some(prev), Some(&prev_idx)) = (prev_ref, prev_by_file.get(file.as_str())) {
             if prev.digest(prev_idx) == dig {
                 if max_cards.is_some() && !need_batch.is_empty() {
@@ -2223,8 +2251,9 @@ fn collect_embed_candidates(
                 }
                 out_files.push(file);
                 out_digests.push(dig);
-                out_scales.push(prev.scale(prev_idx));
-                out_matrix.extend_from_slice(prev.row(prev_idx));
+                let (scale, row) = prev.cut_row(prev_idx, dim);
+                out_scales.push(scale);
+                out_matrix.extend_from_slice(row);
                 reused += 1;
                 continue;
             }
@@ -2641,6 +2670,76 @@ mod tests {
         assert!(!lp.exists());
     }
 
+    fn engine_over(rows: &str) -> SearchEngine {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE streams (file TEXT PRIMARY KEY, agent, key, version, session, cwd,
+                store_off, content_off, lines, first_ts, last_ts, docs);
+             INSERT INTO streams VALUES {rows};"
+        ))
+        .unwrap();
+        SearchEngine {
+            index_dir: Default::default(),
+            archive_dir: Default::default(),
+            index: None,
+            index_loaded: true,
+            db: DriverDb { conn },
+            vectors: None,
+            vectors_mtime: None,
+            echo_cache: None,
+        }
+    }
+
+    #[test]
+    fn a_session_prefix_opens_only_the_one_session_it_names() {
+        let engine = engine_over(
+            "('m1','claude','m1',1,'abcd-1111','/w',0,0,1,5,5,1),
+             ('claude/x/subagents/agent-1.jsonl','claude','h',1,'abcd-1111','/w',0,0,1,9,9,1),
+             ('m2','claude','m2',1,'abcd-2222','/w',0,0,1,7,7,1)",
+        );
+        assert_eq!(engine.resolve_stream("abcd-1").unwrap().file, "m1");
+        assert_eq!(engine.resolve_stream("abcd-2222").unwrap().file, "m2");
+        let two = engine.resolve_stream("abcd").unwrap_err();
+        assert!(two.contains("abcd-1111") && two.contains("abcd-2222"), "{two}");
+        for wild in ["", "%", "_", "%%%%", "____", "abc"] {
+            assert!(engine.resolve_stream(wild).is_err(), "{wild:?} opened a session");
+        }
+    }
+
+    #[test]
+    fn timeline_counts_helpers_once_as_sessions_and_fully_as_docs() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let engine = engine_over(&format!(
+            "('m','claude','m',1,'s','/w',0,0,1,{now},{now},3),
+             ('h','claude','h',1,'s','/w',0,0,1,{now},{now},40),
+             ('undated','claude','u',1,'u','/w',0,0,1,0,0,500)"
+        ));
+        let days = engine.timeline(2, Some("claude"), None).unwrap();
+        assert_eq!(days.len(), 1);
+        assert_eq!((days[0].sessions, days[0].streams, days[0].docs), (1, 2, 43));
+        assert_eq!(days[0].agents["claude"], 1);
+    }
+
+    #[test]
+    fn undated_sessions_do_not_pass_a_date_filter() {
+        let engine = engine_over("('u','claude','u',1,'u','/w',0,0,1,0,0,1)");
+        let meta = engine.resolve_stream("u").unwrap();
+        assert!(passes_filters(&meta, &SearchRequest::default()));
+        for (since, until) in [(Some(1), None), (None, Some(i64::MAX))] {
+            let req = SearchRequest { since, until, ..Default::default() };
+            assert!(!passes_filters(&meta, &req));
+        }
+    }
+
+    #[test]
+    fn empty_and_bottomless_searches_are_refused() {
+        let mut engine = engine_over("('u','claude','u',1,'u','/w',0,0,1,0,0,1)");
+        for (query, offset) in [(" ", 0), ("words", usize::MAX)] {
+            let req = SearchRequest { query: query.into(), offset, ..Default::default() };
+            assert!(engine.search(&req).is_err());
+        }
+    }
+
     #[test]
     fn collect_embed_candidates_two_phase_skips_reused_blobs_and_honors_caps() {
         use flate2::{write::ZlibEncoder, Compression};
@@ -2693,6 +2792,11 @@ mod tests {
             ("codex/n2.jsonl", "codex", Some("/work/app"), 200, d_new2, make_blob("second new card")),
             ("codex/r2.jsonl", "codex", Some("/work/app"), 100, d_reused2, b"NOT_ZLIB".to_vec()),
         ];
+        conn.execute_batch(
+            "INSERT INTO streams VALUES ('codex/bad.jsonl', 'codex', 'bad', NULL, 1, 600);
+             INSERT INTO file_cards VALUES ('codex/bad.jsonl', x'01', x'00');",
+        )
+        .unwrap();
         for (file, agent, cwd, ts, dig, blob) in &rows {
             conn.execute(
                 "INSERT INTO streams (file, agent, session, cwd, lines, last_ts) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
@@ -2737,7 +2841,7 @@ mod tests {
         }
 
         // Full scan: 2 reused (never decoded), 1 skipped_empty, 2 new pending.
-        let all = collect_embed_candidates(&conn, Some(&prev), &prev_by_file, None, None).unwrap();
+        let all = collect_embed_candidates(&conn, Some(&prev), &prev_by_file, 4, None, None).unwrap();
         assert_eq!(all.reused, 2);
         assert_eq!(all.skipped_empty, 1);
         assert_eq!(all.out_files, vec!["codex/r1.jsonl", "codex/r2.jsonl"]);
@@ -2746,16 +2850,21 @@ mod tests {
             vec!["codex/n1.jsonl", "codex/n2.jsonl"]
         );
 
+        // A shorter target cuts the reused rows and keeps them unit length.
+        let cut = collect_embed_candidates(&conn, Some(&prev), &prev_by_file, 2, None, None).unwrap();
+        assert_eq!(cut.out_matrix, vec![127, 0, 0, 127]);
+        assert!(cut.out_scales.iter().all(|s| (s * 127.0 - 1.0).abs() < 1e-6));
+
         // max_new=1 caps new cards while still reusing all existing vectors.
         let capped_new =
-            collect_embed_candidates(&conn, Some(&prev), &prev_by_file, None, Some(1)).unwrap();
+            collect_embed_candidates(&conn, Some(&prev), &prev_by_file, 4, None, Some(1)).unwrap();
         assert_eq!(capped_new.reused, 2);
         assert_eq!(capped_new.pending.len(), 1);
         assert_eq!(capped_new.pending[0].0, "codex/n1.jsonl");
 
         // max_cards=2 preserves exact last_ts DESC order across reused + new (r1 then n1).
         let capped_total =
-            collect_embed_candidates(&conn, Some(&prev), &prev_by_file, Some(2), None).unwrap();
+            collect_embed_candidates(&conn, Some(&prev), &prev_by_file, 4, Some(2), None).unwrap();
         assert_eq!(capped_total.reused, 1);
         assert_eq!(capped_total.out_files, vec!["codex/r1.jsonl"]);
         assert_eq!(capped_total.pending.len(), 1);

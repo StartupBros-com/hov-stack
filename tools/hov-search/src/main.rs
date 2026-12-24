@@ -293,7 +293,7 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
 
-        /// Output vector dimension (Matryoshka truncation server-side for Gemini or client-side for local OpenAI-compatible models; defaults to 1024 on Gemini)
+        /// Output vector dimension (Matryoshka truncation server-side for Gemini or client-side for local OpenAI-compatible models). Defaults to the length cards.vec already has, or at most 1024 for a new file; a smaller number cuts the stored vectors in place
         #[arg(long)]
         dim: Option<usize>,
 
@@ -548,6 +548,13 @@ fn main() {
     let raw_args: Vec<String> = env::args().collect();
     if let Some(code) = maybe_run_backend_compat(&raw_args) {
         process::exit(code);
+    }
+
+    // A reader that closes early (`| head`) ends this process quietly instead of a panic.
+    #[cfg(unix)]
+    // SAFETY: restores the default action before any other thread exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 
     let cli = Cli::parse();
