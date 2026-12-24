@@ -1,9 +1,9 @@
 ## Highlights
 
-- When it stops the delete of a Docker volume or a database, it now gives your agent one line that saves a copy first and deletes only if the copy worked.
-- Before any other delete it stops, it asks your agent to look at what is inside, even if you said it could go. For a Git folder it also says how many commits exist nowhere else.
+- When it stops the delete of a Docker volume, or of a Postgres database with dropdb, it now gives your agent one line that saves a copy first and deletes only if the copy worked.
+- For other things your agent may still delete on purpose, it asks for a look at what is inside first, even if you said it could go. For a Git folder it also says how many commits exist nowhere else.
 - Fewer false alarms: ordinary cleanups are no longer refused because the command also mentions a word like hash or PATH.
-- It now catches a database dropped inside a Kubernetes pod.
+- It now catches dropdb inside a Kubernetes pod.
 
 ## Details
 
