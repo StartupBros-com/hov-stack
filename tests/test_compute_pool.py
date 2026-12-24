@@ -19,6 +19,7 @@ import time
 import unittest
 import urllib.parse
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin/compute-pool"
@@ -539,6 +540,19 @@ class ComputePoolCLI(unittest.TestCase):
         text = self.run_cli("prices", "--cores", "64").stdout
         self.assertIn("384 threads  on-demand     AMD EPYC 7K62 2.6 GHz, 256 GB  VN  offer 3  rel 0.990  UNVERIFIED host", text)
         self.assertIn("offer 1  rel 0.990  download $0.039/GB", text)
+
+    def test_prices_for_cpu_work_keep_a_hosts_whole_machine_beside_its_parts(self):
+        # vast lists one host in several sizes: 90 of 547 machines on 2026-12-24
+        def offer(oid, machine, threads, dph):
+            return {"id": oid, "machine_id": machine, "dph_total": dph, "min_bid": dph, "cpu_cores_effective": threads,
+                    "cpu_ram": 262144, "verification": "verified", "geolocation": "VN"}
+        for tier in ("od", "bid"):
+            self.write(f"vast_{tier}.json", [offer(1, 70, 64.0, 0.40), offer(2, 70, 384.0, 1.20), offer(3, 80, 96.0, 0.50)])
+        p = self.run_cli("prices", "--cores", "64", "--limit", "2", "--json")
+        od = [r for r in json.loads(p.stdout)["rows"] if r["tier"] == "on-demand"]
+        # one row per host in the ranking, then the cheapest offer per hour, here a part of the first host
+        self.assertEqual([(r["offer"], r["threads"]) for r in od], [("2", 384), ("3", 96), ("1", 64)])
+        self.assertEqual(od[0]["machines_seen"], 2)
 
     def test_our_own_machines_are_named_before_any_price(self):
         # stand-in PATHs: the interpreter and the fakes, with and without `fleet`
@@ -1098,6 +1112,23 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
                     break
                 time.sleep(0.05)
             (d / "granted").touch()
+        if mode == "no_answer":
+            receipt.update({"state": "refused", "phase": "done", "cleanup_status": "not_allocated",
+                            "grant_unsettled": True, "finished_at": "2027-01-15T08:01:00Z", "reason": "HTTP 503"})
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            print(json.dumps({"receipt": receipt}))
+            sys.exit(0)
+        if mode == "running":
+            receipt.update({"runtime_id": ep, "state": "running", "phase": "running", "cleanup_status": "active"})
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            (d / "asking").touch()
+            while not Path(payload["cancel_flag"]).exists():
+                time.sleep(0.05)
+            time.sleep(1.0)
+            receipt.update({"state": "cancelled", "phase": "done", "cleanup_status": "released", "stdout": "42 rows so far"})
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            print(json.dumps({"receipt": receipt}))
+            sys.exit(0)
         if mode == "wrong_hw":
             actual = {"machine": "x86_64", "cpus": 12, "mem_total_bytes": 80 * 2**30,
                       "gpus": [{"name": "NVIDIA A100-SXM4-40GB", "compute_cap": "8.0", "memory_total_mib": 40960}]}
@@ -1347,13 +1378,13 @@ class ComputePoolColab(unittest.TestCase):
         self.assertNotIn("token=secret", doc["reason"])
         self.assertEqual(json.loads((self.d / "assignments.json").read_text()), [])
 
-    def start_slow_run(self, key):
+    def start_slow_run(self, key, mode="slow_assign", stdout=subprocess.DEVNULL):
         """A foreground run whose Colab request is under way; the caller is killed at cleanup."""
         caller = subprocess.Popen(
             [str(CLI), "run", "--venue", "colab", "--key", key, "--needs", "sm_90a", "--owner", "camp-a", "--json",
              "--", "python3", "-c", "print(1)"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-            env={**self.env, "FAKE_COLAB_MODE": "slow_assign"})
+            stdout=stdout, stderr=subprocess.DEVNULL, start_new_session=True, text=True,
+            env={**self.env, "FAKE_COLAB_MODE": mode})
         self.addCleanup(caller.wait)
         self.addCleanup(self.kill_group, caller.pid)
         self.wait_for(lambda: (self.d / "asking").exists())
@@ -1418,6 +1449,61 @@ class ComputePoolColab(unittest.TestCase):
         self.assertEqual((doc["runtime_id"], doc["cleanup_status"]), ("m-late", "released"))
         self.assertEqual(json.loads((self.d / "assignments.json").read_text()), [])
 
+    def test_cancelling_a_running_job_keeps_what_it_printed(self):
+        self.start_slow_run("cancel-3", mode="running")
+        doc = json.loads(self.run_cli("job-cancel", "cancel-3", "--json").stdout)
+        self.assertEqual((doc["state"], doc["cleanup_status"], doc["stdout"]), ("cancelled", "released", "42 rows so far"))
+
+    def test_the_caller_of_a_cancelled_run_is_told_it_was_cancelled(self):
+        caller = self.start_slow_run("cancel-4", stdout=subprocess.PIPE)
+        self.run_cli("job-cancel", "cancel-4", "--json")
+        self.assertEqual(json.loads(caller.communicate(timeout=30)[0])["state"], "cancelled")
+
+    def test_a_cancel_before_the_request_asks_colab_for_nothing(self):
+        # the worker starts after the cancel: `run --detach`, then `job-cancel` at once
+        self.run_cli("run", "--venue", "colab", "--key", "cancel-5", "--needs", "sm_90a", "--json", "--", "true")
+        attempt = next((self.state_dir / "colab/attempts").glob("*/receipt.json")).parent
+        doc = json.loads((attempt / "receipt.json").read_text())
+        (attempt / "receipt.json").write_text(json.dumps(
+            {**doc, "state": "starting", "phase": "queued", "runtime_id": None, "cleanup_status": "not_allocated"}))
+        (attempt / "cancel.flag").touch()
+        (self.d / "colab_calls.log").unlink()
+        subprocess.run([sys.executable, str(ROOT / "bin/colab_runner.py"), "_worker", str(attempt / "worker_spec.json")],
+                       env=self.env, check=True)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.job("cancel-5")["state"], "cancelled")
+
+    def test_a_request_colab_never_answered_stays_open_after_a_cancel(self):
+        self.run_cli("run", "--venue", "colab", "--key", "cancel-6", "--needs", "sm_90a", "--owner", "camp-a", "--json",
+                     "--", "true", extra_env={"FAKE_COLAB_MODE": "no_answer"})
+        doc = json.loads(self.run_cli("job-cancel", "cancel-6", "--json").stdout)
+        self.assertEqual((doc["state"], doc["cleanup_status"]), ("refused", "not_allocated"))
+        (self.d / "assignments.json").write_text(json.dumps([
+            {"endpoint": "m-late", "accelerator": "H100", "variant": "GPU", "machine_shape": "STANDARD"}]))
+        (self.d / "reconcile.json").write_text(json.dumps({doc["notebook_hash"]: "m-late"}))
+        rows = json.loads(self.run_cli("ls", "--venue", "colab", "--json").stdout)["resources"]
+        self.assertEqual([(r["id"], r["owner"]) for r in rows], [("m-late", "camp-a")])
+
+    def test_status_does_not_write_over_a_run_that_just_finished(self):
+        self.run_cli("run", "--venue", "colab", "--key", "race-1", "--needs", "sm_90a", "--json", "--", "true")
+        runner = pool.colab_runner
+        path = next((self.state_dir / "colab/attempts").glob("*/receipt.json"))
+        done = json.loads(path.read_text())
+        looks = [{**done, "state": "running", "phase": "running"}, done]  # it finishes between the two looks
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(runner, "_read_receipt", side_effect=looks):
+            self.assertEqual(runner.job_status({"name": "colab"}, "race-1")["state"], "succeeded")
+        self.assertEqual(json.loads(path.read_text())["state"], "succeeded")
+
+    def test_a_reused_process_number_is_not_the_worker(self):
+        runner = pool.colab_runner
+        proc = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        for where in ("/proc", "/no-proc-as-on-macos"):
+            with mock.patch.object(runner, "PROC", Path(where)):
+                self.assertFalse(runner._worker_alive({"attempt": "attempt-1", "supervisor_pid": proc.pid}), where)
+                self.assertTrue(runner._worker_alive({"attempt": "sleep", "supervisor_pid": proc.pid}), where)
+
     def test_an_old_job_without_a_process_number_is_not_still_starting(self):
         # a foreground run of an earlier version, killed: it read "starting" from 2026-12-17 on
         self.run_cli("run", "--venue", "colab", "--key", "old-1", "--needs", "sm_90a", "--json",
@@ -1443,6 +1529,8 @@ class ComputePoolColab(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         shape = pool.colab_runner.resolve_shape({"gpu": "cuda", "cores": 10})
         self.assertEqual(shape["shape_name"], "L4")  # the first GPU shape with the cores, not a 2-core T4
+        with self.assertRaises(pool.colab_runner.ColabRefused):  # an H100's cores were never read
+            pool.colab_runner.resolve_shape({"gpu": "cuda", "cores": 60})
 
     def test_prices_for_cpu_work_names_the_shapes_that_have_the_cores(self):
         p = self.run_cli("prices", "--cores", "8", "--mem", "40", "--json")

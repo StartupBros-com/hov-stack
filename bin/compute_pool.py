@@ -825,9 +825,13 @@ def gpu_family(text):
     return key, names, token
 
 
-def vast_search(venue, query):
+def _vast_machine(offer):
+    return offer.get("machine_id") or ("offer", offer.get("id"))
+
+
+def vast_search(venue, query, size="num_gpus"):
     """Merged searches of each vast tier: (tier, [(price, offer), cheapest first], searches answered),
-    plus the errors of a tier that never answered."""
+    plus the errors of a tier that never answered. One entry per machine and `size` on offer."""
     tiers, errors = [], []
     for tier, extra in (("on-demand", []), ("interruptible", ["--type", "bid"])):
         # vast answers each search with a different subset of the matching machines
@@ -835,12 +839,12 @@ def vast_search(venue, query):
         # cheapest of a sample. Merge several; each misses a given machine about 60% of the time.
         # A burst of searches draws HTTP 429; the vendor retries it, but by default for only ~0.4 s
         # (3 tries). --retry 8 backs off ~5 s: 36 of 36 searches in three back-to-back reads, vs 28.
-        argv = tool_argv(venue) + ["--retry", "8", "search", "offers", "--raw", "--limit", "1000",
+        argv = tool_argv(venue) + ["--retry", "8", "search", "offers", "--raw", "--limit", "5000",
                                    "-o", "dph_total"] + extra + [query]
         with ThreadPoolExecutor(max_workers=3) as workers:
             results = list(workers.map(run, [argv] * VAST_PASSES))
-        # one row per machine, at its cheapest offer: a machine shows up under several offer ids
-        # (one per GPU slot; 182 ids for 135 machines), which would fill the top N with one host
+        # one entry per machine and size, at its cheapest offer: a machine shows up under several offer
+        # ids (one per GPU slot; 182 ids for 135 machines), which would fill the top N with one host
         best, failures, answered = {}, [], 0
         for rc, out, err in results:
             if rc != 0:
@@ -856,7 +860,7 @@ def vast_search(venue, query):
                 price = _float(o.get("min_bid") if tier == "interruptible" else o.get("dph_total"))
                 if price is None:
                     continue
-                key = o.get("machine_id") or ("offer", o.get("id"))
+                key = (_vast_machine(o), o.get(size))
                 if key not in best or price < best[key][0]:
                     best[key] = (price, o)
         if not answered:
@@ -886,26 +890,31 @@ def vast_prices(venue, names, limit):
 
 
 def vast_cpu_prices(venue, cores, mem_gb, limit):
-    """Machines with at least this many threads, the GPU ignored: cheapest per thread-hour, and
-    the cheapest per hour when that is another machine. Unverified hosts are listed and marked."""
+    """Machines with at least this many threads, the GPU ignored: each at its cheapest size per
+    thread-hour, and the cheapest offer per hour when the first `limit` leave it out. A host rents
+    itself whole or in parts, and the whole is often cheaper per thread. Unverified hosts are marked."""
     query = f"cpu_cores_effective>={cores} cpu_ram>={mem_gb:g} verified=any rentable=true reliability>0.95"
-    tiers, errors = vast_search(venue, query)
+    tiers, errors = vast_search(venue, query, size="cpu_cores_effective")
     rows = []
     for tier, priced, answered in tiers:
-        found = []
+        found, machines = [], len({_vast_machine(o) for _, o in priced})
         for price, o in priced:
             threads = _float(o.get("cpu_cores_effective"))
             if not threads:
                 continue
             found.append({
-                **_vast_offer_row(venue, tier, o, answered, len(priced)), "usd_per_hour": price,
+                **_vast_offer_row(venue, tier, o, answered, machines), "usd_per_hour": price,
+                "machine": o.get("machine_id"),
                 "threads": int(threads), "usd_per_thread_hour": round(price / threads, 5),
                 "cpu": " ".join((o.get("cpu_name") or "CPU not named").split()), "ghz": _float(o.get("cpu_ghz")),
                 "ram_gb": round((_float(o.get("cpu_ram")) or 0) / 1024),
                 "verified": o.get("verification") == "verified",
             })
-        by_thread = sorted(found, key=lambda r: r["usd_per_thread_hour"])
-        rows += by_thread[:limit] + [r for r in found[:1] if r not in by_thread[:limit]]
+        best = {}
+        for r in sorted(found, key=lambda r: r["usd_per_thread_hour"]):
+            best.setdefault(r["machine"] or r["offer"], r)
+        picked = list(best.values())[:limit]
+        rows += picked + [r for r in found[:1] if r not in picked]
     return rows, errors
 
 
@@ -1114,8 +1123,8 @@ def cmd_cpu_prices(args):
               f"{r['tier']:<13} {r['cpu']}{ghz}, {r['ram_gb']} GB  {r['where']}  offer {r['offer']}{rel}"
               + _down_cost(r) + ("" if r["verified"] else "  UNVERIFIED host"))
     if rows:
-        print("Threads differ by CPU: EPYC 9xxx and Xeon Scalable have AVX-512, EPYC 7xxx does not. Time a short piece "
-              "of the job on ours, then size the rental from that.")
+        print("Threads differ by CPU: EPYC 9xxx and Xeon Scalable have AVX-512, EPYC 7xxx does not, and a Xeon Phi splits "
+              "each slow 1.5 GHz core in four. Time a short piece of the job on ours, then size the rental from that.")
         print("An interruptible machine stops when outbid: bid when the job saves its progress; a long run that "
               "cannot resume needs on-demand.")
         print("Offer ids churn within minutes: search again right before `create instance`.")

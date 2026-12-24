@@ -63,6 +63,9 @@ NAMESPACE_COLAB = uuid.UUID("7f3b5f8e-52f8-4f58-92b1-9f31d21c7c41")
 
 JOB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$")
 ACTIVE_STATES = ("starting", "running", "stopping")
+PROC = Path("/proc")  # absent on macOS
+CANCEL_COLLECTS_S = 90  # a running job gets this long to hand over its logs before a cancel kills it
+CANCEL_SETTLES_S = 180  # and a cancel this long to find and release the machine
 TERMINAL_STATES = ("succeeded", "failed", "timeout", "cancelled", "refused", "unknown", "incomplete")
 
 # Reference Colab runtime shapes (observed rates; live hardware is always verified post-alloc).
@@ -580,7 +583,7 @@ def resolve_shape(spec: dict[str, Any]) -> dict[str, Any]:
         chosen = None
         for cand in gpu_candidates:
             c = COLAB_SHAPES[cand]
-            if c["vram_gb"] >= need_vram_gb and c["ram_gb"] >= need_ram_gb and (c["cores"] is None or c["cores"] >= cores):
+            if c["vram_gb"] >= need_vram_gb and c["ram_gb"] >= need_ram_gb and (c["cores"] or 0) >= cores:
                 if high_mem_req and not c["high_mem"] and f"{cand}_HM" in COLAB_SHAPES:
                     continue
                 chosen = cand
@@ -1162,7 +1165,8 @@ def submit_job(
     print(f"waiting for {key}; if this shell ends first the run goes on: compute-pool job-status {key}", file=sys.stderr)
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=timeout + 720)
-    return job_status(venue, key)
+    # A run stopped by job-cancel gets its last word from the cancel, which is still releasing the machine
+    return _wait_for_attempt(venue, key, attempt, CANCEL_SETTLES_S)
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -1180,10 +1184,14 @@ def _worker_alive(receipt: dict[str, Any]) -> bool:
     pid = receipt.get("supervisor_pid")
     if not _pid_alive(pid):
         return False
-    try:
-        return receipt["attempt"].encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return not Path("/proc/self").exists()  # no /proc on macOS: the number is all there is
+    attempt = receipt.get("attempt") or "no attempt"
+    if PROC.is_dir():
+        try:
+            return attempt.encode() in (PROC / str(pid) / "cmdline").read_bytes()
+        except OSError:
+            return False
+    ps = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    return attempt in ps.stdout
 
 
 def _wait_for_attempt(venue: dict[str, Any], key: str, attempt: str, max_wait_s: float) -> dict[str, Any]:
@@ -1254,6 +1262,11 @@ def _mint_stream_plan(
         else None
     )
     return plan, upload_meta
+
+
+def _mark_cancelled_unasked(receipt: dict[str, Any]) -> None:
+    receipt.update(state="cancelled", phase="done", cleanup_status="not_allocated", finished_at=iso_utc(),
+                   reason="cancelled before Colab was asked for a machine")
 
 
 def _execute_worker_payload(worker_payload: dict[str, Any]) -> dict[str, Any]:
@@ -1419,8 +1432,10 @@ def _execute_worker_payload(worker_payload: dict[str, Any]) -> dict[str, Any]:
         upsert_lease(attempt, {"endpoint": ep, "status": "released", "released_at": now_ts()})
     elif ep:
         upsert_lease(attempt, {"endpoint": ep, "status": "releasing" if cleanup == "release_failed" else "active"})
+    elif cleanup == "not_allocated" and not receipt.get("grant_unsettled"):
+        upsert_lease(attempt, {"status": "released"})
     else:
-        upsert_lease(attempt, {"status": "released" if cleanup == "not_allocated" else "ambiguous"})
+        upsert_lease(attempt, {"status": "ambiguous", "expires": now_ts()})
     _write_receipt(attempt, receipt)
     return receipt
 
@@ -1455,8 +1470,16 @@ def job_status(venue: dict[str, Any], key: str) -> dict[str, Any]:
             "state": "unknown",
             "reason": "missing attempt receipt",
         }
-    starting = not receipt.get("supervisor_pid") and (binding.get("created") or 0) >= now_ts() - STARTUP_GRACE_S
-    if receipt.get("state") in ACTIVE_STATES and not starting and not _worker_alive(receipt):
+    def orphaned(doc: dict[str, Any]) -> bool:
+        starting = not doc.get("supervisor_pid") and (binding.get("created") or 0) >= now_ts() - STARTUP_GRACE_S
+        return doc.get("state") in ACTIVE_STATES and not starting and not _worker_alive(doc)
+
+    if orphaned(receipt):
+        receipt = _read_receipt(attempt) or receipt  # it may have finished between the two looks
+    if orphaned(receipt):
+        with contextlib.suppress(OSError):
+            if time.time() - (_attempt_dir(attempt) / "cancel.flag").stat().st_mtime < CANCEL_SETTLES_S:
+                return {**receipt, "state": "stopping", "reason": "job-cancel is releasing the machine"}
         # Supervisor died unexpectedly; mark unknown and retain lease for reconcile/sweep.
         receipt["state"] = "unknown"
         receipt["reason"] = ("local colab supervisor process exited without writing terminal receipt; a machine it was "
@@ -1517,6 +1540,8 @@ def job_cancel(venue: dict[str, Any], key: str) -> dict[str, Any]:
         return {"id": key, "owner": "colab", "state": "unknown", "reason": "no local colab job binding"}
     binding = json.loads(req_file.read_text(encoding="utf-8"))
     attempt = binding["attempt"]
+    flag = _attempt_dir(attempt) / "cancel.flag"
+    flag.write_text(iso_utc() + "\n", encoding="utf-8")
     receipt = _read_receipt(attempt) or {
         "id": key,
         "owner": "colab",
@@ -1524,24 +1549,33 @@ def job_cancel(venue: dict[str, Any], key: str) -> dict[str, Any]:
         "fingerprint": binding["fingerprint"],
         "state": "unknown",
     }
-    flag = _attempt_dir(attempt) / "cancel.flag"
-    flag.write_text(iso_utc() + "\n", encoding="utf-8")
 
-    if _worker_alive(receipt):
+    def worker_exits(within_s: float) -> bool:
+        deadline = time.monotonic() + within_s
+        while _worker_alive(receipt):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+        return True
+
+    # Before the grant there is nothing to save and the request must stop now. After it, the run sees the
+    # flag by itself, collects its logs and releases the machine.
+    waits_s = 0 if receipt.get("phase") in ("queued", "allocating") else CANCEL_COLLECTS_S
+    if not worker_exits(waits_s):
         # The worker leads its own process group; its child is the one asking Colab, and would go on asking.
-        with contextlib.suppress(OSError):
-            os.killpg(receipt["supervisor_pid"], signal.SIGTERM)
-        for _ in range(10):
-            if not _worker_alive(receipt):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            with contextlib.suppress(OSError):
+                os.killpg(receipt["supervisor_pid"], sig)
+            if worker_exits(3):
                 break
-            time.sleep(0.3)
 
     # Refresh receipt; if a runtime is still known (or recoverable by notebook_hash), release it directly.
     receipt = _read_receipt(attempt) or receipt
     ep = receipt.get("runtime_id")
     shape = binding["requested_hardware"]
-    # "not_allocated" is only settled once the run reached its end; before that a request may be in flight
-    in_flight = receipt.get("phase") != "done" and receipt.get("cleanup_status") != "released"
+    # "not_allocated" is only settled once the run reached its end with an answer; until then a grant can come
+    in_flight = receipt.get("cleanup_status") != "released" and (
+        receipt.get("phase") != "done" or bool(receipt.get("grant_unsettled")))
     if not ep and in_flight:
         try:
             ep = _reconcile_endpoint(venue, {**shape, "notebook_hash": binding["notebook_hash"]})
@@ -1567,9 +1601,10 @@ def job_cancel(venue: dict[str, Any], key: str) -> dict[str, Any]:
             receipt["reason"] = f"unassign failed: {scrub_text(str(exc))}"
     elif not ep:
         receipt["cleanup_status"] = "not_allocated"
-        # Colab may still grant a request that was in flight: `ls` and `sweep` look again, and it is past its use
-        upsert_lease(attempt, {"status": "ambiguous", "expires": now_ts()} if in_flight
-                     else {"status": "released", "released_at": now_ts()})
+        # Colab may still grant a request that was in flight: `ls` and `sweep` look again, and it is past its use.
+        # No lease means the worker never got as far as asking.
+        if in_flight and attempt in get_leases():
+            upsert_lease(attempt, {"status": "ambiguous", "expires": now_ts()})
 
     if receipt.get("state") in ACTIVE_STATES or receipt.get("state") == "unknown":
         receipt["state"] = "cancelled"
@@ -2065,6 +2100,10 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
 
     try:
         # 1. Allocate with persisted deterministic notebook_hash.
+        if cancel_flag.is_file():
+            _mark_cancelled_unasked(receipt)
+            save_receipt()
+            return {"receipt": receipt}
         try:
             res = client.assign(nbh, variant=variant, accelerator=accelerator, shape=assign_shape)
         except TooManyAssignmentsError as exc:
@@ -2084,6 +2123,8 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
             receipt["state"] = "refused" if code in (400, 502, 503, 504) else "unknown"
             receipt["phase"] = "done"
             receipt["cleanup_status"] = "not_allocated"
+            # Only a 4xx is a no. After a 5xx or a broken connection the machine can still be granted.
+            receipt["grant_unsettled"] = not (code and 400 <= code < 500)
             receipt["finished_at"] = iso_utc()
             detail = f" ({body_snippet})" if body_snippet else ""
             receipt["reason"] = f"Colab allocation unavailable (HTTP {code}): {scrub_text(str(exc))}{detail}"
@@ -2422,6 +2463,12 @@ def main(argv: list[str] | None = None) -> int:
         payload = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
         attempt = payload["binding"]["attempt"]
         _write_receipt(attempt, {**(_read_receipt(attempt) or {}), "supervisor_pid": os.getpid()})
+        # Number first, then the flag; job-cancel sets the flag, then reads the number. One of them sees the other.
+        if (_attempt_dir(attempt) / "cancel.flag").is_file():
+            receipt = _read_receipt(attempt) or {}
+            _mark_cancelled_unasked(receipt)
+            _write_receipt(attempt, receipt)
+            return 0
         _execute_worker_payload(payload)
         return 0
     if argv[:1] == ["_rpc"]:
