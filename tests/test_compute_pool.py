@@ -2765,7 +2765,7 @@ class AzureJobContainer(unittest.TestCase):
                 if q.get("comp") == ["block"]:
                     blocks[name, q["blockid"][0]] = data
                 elif q.get("comp") == ["blocklist"]:
-                    blobs[name] = b"".join(blocks[name, i] for i in re.findall("<Latest>(.*?)</Latest>", data.decode()))
+                    blobs[name] = b"".join(blocks[name, i] for i in re.findall("<Latest>([^<]*)</Latest>", data.decode()))
                 else:
                     blobs[name] = data
                 self.send_response(201 if q["sig"] == ["x"] else 403)
