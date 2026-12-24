@@ -164,7 +164,7 @@ HOV_ROUTER = f"{HOME}/.config/hov-router"
 # deleting something still wanted is not.
 RULES = [
     Rule(
-        "cass-broken-index",
+        "broken-index-tree",
         f"{HOME}/.local/share/*.broken-*",
         min_age_days=14,
         why="index tree renamed aside by a self-heal path that never cleans up",

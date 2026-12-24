@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/spare"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -26,12 +29,21 @@ import (
 
 // event is what Claude Code hands a hook, as far as it is used here.
 type event struct {
+	Name    string `json:"hook_event_name"`
 	Session string `json:"session_id"`
 	Tool    string `json:"tool_name"`
 	Cwd     string `json:"cwd"`
 	Input   struct {
 		Command string `json:"command"`
+		Goes    bool   `json:"run_in_background"`
 	} `json:"tool_input"`
+	// What came of it, for a hook that runs after: the one of a command that worked, or the other.
+	Response json.RawMessage `json:"tool_response"`
+	Error    string          `json:"error"`
+}
+
+func (ev event) runs() bool {
+	return (ev.Tool == "Bash" || ev.Tool == "Monitor") && ev.Input.Command != ""
 }
 
 func readEvent(in io.Reader) (ev event, err error) {
@@ -39,15 +51,68 @@ func readEvent(in io.Reader) (ev event, err error) {
 	return ev, err
 }
 
-// hook answers a PreToolUse event: nothing for a command that may run, a denial for one
-// that may not.
-func hook(in io.Reader, out io.Writer) error {
+// reply is what a hook prints: a refusal, or something the agent is told.
+type reply struct {
+	Event    string `json:"hookEventName"`
+	Decision string `json:"permissionDecision,omitempty"`
+	Reason   string `json:"permissionDecisionReason,omitempty"`
+	Context  string `json:"additionalContext,omitempty"`
+}
+
+func (r reply) write(out io.Writer) error {
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(map[string]reply{"hookSpecificOutput": r})
+}
+
+// copies keeps what Git does not hold (package spare): a copy before the command, and after
+// it a word about what it destroyed. Its own faults stay here.
+func (ev event) copies(out io.Writer) error {
+	about := spare.Event{Session: ev.Session, Command: ev.Input.Command, Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error,
+		Goes: ev.Input.Goes || ev.Tool == "Monitor" || bytes.Contains(ev.Response, []byte(`"backgroundTaskId":"`))}
+	said := make(chan string, 1)
+	go func() {
+		defer close(said)
+		defer func() { recover() }()
+		if ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {
+			said <- spare.After(about)
+		} else {
+			spare.Before(about)
+		}
+	}()
+	select {
+	case text := <-said:
+		if text != "" {
+			return reply{Event: ev.Name, Context: text}.write(out)
+		}
+	case <-time.After(copying): // a hook that Claude Code has to stop counts as a refusal
+		keep.Record(map[string]any{"via": "copies", "reason": "out of time", "event": ev.Name, "path": ev.Cwd})
+	}
+	return nil
+}
+
+// How long the copies may hold a command up. They mostly take some milliseconds.
+const copying = 8 * time.Second
+
+// keepOnly answers any of the three events with the copies alone, for a machine where
+// another hook asks about the command itself.
+func keepOnly(in io.Reader, out io.Writer) error {
 	ev, err := readEvent(in)
-	if err != nil {
+	if err != nil || !ev.runs() {
 		return err
 	}
-	if ev.Tool != "Bash" && ev.Tool != "Monitor" || ev.Input.Command == "" {
-		return nil
+	return ev.copies(out)
+}
+
+// hook answers a PreToolUse event: nothing for a command that may run, a denial for one
+// that may not. After a command it says what the command destroyed.
+func hook(in io.Reader, out io.Writer) error {
+	ev, err := readEvent(in)
+	if err != nil || !ev.runs() {
+		return err
+	}
+	if ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {
+		return ev.copies(out)
 	}
 	req := request{Command: ev.Input.Command, Cwd: ev.Cwd, NoStandIn: true}
 	judge := func() (*decider, answer) {
@@ -62,16 +127,9 @@ func hook(in io.Reader, out io.Writer) error {
 	}
 	d.note(a, req.Cwd, "hook")
 	if a.Decision != "deny" {
-		return nil
+		return ev.copies(out)
 	}
-	type denial struct {
-		Event    string `json:"hookEventName"`
-		Decision string `json:"permissionDecision"`
-		Reason   string `json:"permissionDecisionReason"`
-	}
-	enc := json.NewEncoder(out)
-	enc.SetEscapeHTML(false)
-	return enc.Encode(map[string]denial{"hookSpecificOutput": {"PreToolUse", "deny", a.Message}})
+	return reply{Event: "PreToolUse", Decision: "deny", Reason: a.Message}.write(out)
 }
 
 // Each session has a folder of links under the names of the programs this one stands in

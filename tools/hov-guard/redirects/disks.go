@@ -94,8 +94,8 @@ func (d *decider) overwrites(cwd, by string, written []word) {
 }
 
 // redirected looks for a disk among the files a statement's redirects write to.
-func (d *decider) redirected(st *syntax.Stmt, cwd string) {
-	for _, r := range st.Redirs {
+func (d *decider) redirected(redirs []*syntax.Redirect, cwd string) {
+	for _, r := range redirs {
 		if out, ok := fileOutput(r); ok && (out.Mode == "truncate" || out.Mode == "clobber" || out.Mode == "append") {
 			d.overwrites(cwd, "this redirect", []word{d.read(r.Word)})
 		}

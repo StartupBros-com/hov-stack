@@ -464,7 +464,8 @@ func (c *call) holdsWorktrees(root, path string) Verdict {
 // rebase are not that.
 func (c *call) history(path string) bool {
 	if cut := strings.LastIndex(path+"/", "/.git/"); cut >= 0 {
-		return holdsHistory(path, path[cut+len("/.git"):]) && c.kept(path[:cut])
+		rest := path[cut+len("/.git"):]
+		return holdsHistory(path, rest) && c.kept(path[:cut]) && !(rest == "" && unused(path))
 	}
 	// A bare repository is all Git folder. One inside a checkout is that project's
 	// fixture, as a clone there is.
@@ -477,6 +478,26 @@ func (c *call) history(path string) bool {
 		}
 	}
 	return false
+}
+
+// unused reports the Git folder that `git init` makes, before anything is saved in it.
+// What cannot be read counts as used.
+func unused(git string) bool {
+	for _, dir := range []string{"objects/info", "objects/pack", "refs/heads", "refs/tags"} {
+		if entries, err := os.ReadDir(git + "/" + dir); err != nil || len(entries) > 0 {
+			return false
+		}
+	}
+	objects, err := os.ReadDir(git + "/objects")
+	if err != nil || len(objects) != 2 {
+		return false
+	}
+	for _, name := range []string{"packed-refs", "logs", "modules", "worktrees", "index", "objects/info/alternates"} {
+		if _, err := os.Lstat(git + "/" + name); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
 }
 
 // holdsHistory reports whether rest, the part of path inside a Git folder and "" for

@@ -248,7 +248,10 @@ class Case(unittest.TestCase):
         self.assertEqual(os.listdir(full), ["mine"])
         self.assertFalse((repo / "sub").exists())
         self.run_tool("restore", "../../x", str(self.tmp / "no"), code=1)
-
+        # An empty .git, as a sandbox can leave one, makes no checkout.
+        (self.tmp / ".git").mkdir()
+        self.run_tool("restore", ident, str(self.tmp / "out"))
+        self.assertTrue((self.tmp / "out").is_dir())
 
     def test_saving_leaves_the_repository_byte_for_byte(self):
         repo = self.repo()

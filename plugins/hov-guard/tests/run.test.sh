@@ -31,6 +31,8 @@ typed() { jq -cn --arg c "$1" --arg d "${2:-Remove nothing}" '{tool_name: "Bash"
 check 'the first session downloads the program and runs it' $'--session-start: {"a":1}\nexit 0' "$(run data release --session-start '{"a":1}')"
 check 'it is kept for the version and the system' "$version-$os-$arch/hov-guard" "$(cd "$tmp/data" && find . -type f | sed 's|^\./||')"
 check 'later calls need no download' $'--hook: {"a":2}\nexit 0' "$(run data empty --hook '{"a":2}')"
+check 'after a command too' $'--hook: {"a":3}\nexit 0' "$(run data empty --after '{"a":3}')"
+check 'which never downloads, and never complains' 'exit 0' "$(run none release --after "$(typed 'rm -rf x')")"
 check 'a hook can be the first to download it' "--hook: $(typed 'rm -rf x')"$'\nexit 0' "$(run late release --hook "$(typed 'rm -rf x')")"
 
 # What this home folder holds from other machines and from other versions
@@ -44,6 +46,7 @@ printf '#!/bin/sh\necho "earlier $1: $(cat)"\n' >"$tmp/updated/0.0.1-$os-$arch/h
 chmod +x "$tmp/updated/0.0.1-$os-$arch/hov-guard"
 check 'an update that cannot be downloaded yet leaves the earlier version on' $'earlier --session-start: {}\nexit 0' "$(run updated empty --session-start '{}')"
 check 'and it checks commands' "earlier --hook: $(typed 'rm -rf x')"$'\nexit 0' "$(run updated empty --hook "$(typed 'rm -rf x')")"
+check 'before and after' $'earlier --hook: {"a":4}\nexit 0' "$(run updated empty --after '{"a":4}')"
 check 'until the next session has the new one' $'--session-start: {}\nexit 0' "$(run updated release --session-start '{}')"
 
 told=$(run none empty --session-start '{}')

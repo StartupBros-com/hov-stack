@@ -52,11 +52,27 @@ In that order there is always a guard on. While both are, either can refuse a co
 
 Three things it refuses can be undone only in part: `supabase config push`, `gh repo edit --visibility`, and sending a file such as `.env` to GitHub.
 
-Build folders, installed packages, temporary folders, single files, dry runs, local clusters and `git status` all go straight through.
+A framework's reset (`prisma migrate reset`, `rails db:drop`, `artisan migrate:fresh`, `manage.py flush` and the like) is refused when the command runs it on another machine or names production.
+
+Build folders, installed packages, temporary folders, single files, dry runs, local clusters, test databases on this machine and `git status` all go straight through.
 
 ## What it saves
 
-`git reset --hard`, `git checkout -- <file>`, `git clean`, `git worktree remove` and the like are not refused. The files they take are kept first, and the agent is told how to get them back:
+**Files Git does not hold.** `.env`, a local SQLite database, notes you never committed, an edit you had not staged: before each command, hov-guard copies the small ones in the project. When a command deletes or empties one, or leaves less than half of it, the agent is told:
+
+```text
+hov-guard: this command deleted or overwrote work that Git does not hold, in /home/user/app: .env. It is kept for two weeks. To get it back: sh '/var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/restore'
+```
+
+It does not matter how the file went: `rm`, `sed -i`, `> notes.txt`, a Python script or a tool three scripts down. Nothing is refused for it. When several sessions work in one project, the one whose command took the file is told. Nothing is said when a session deletes a file that it made itself, or moves one by name, or when Git has the same content by then.
+
+- **What is copied:** files up to 5 MB each that are in no commit, up to 1,000 files and 200 MB for one project, and files outside any project when a command deletes them by name. Larger files, `node_modules`, build output, caches, temporary folders and names with a line break in them are not. It needs Git 2.26 or later.
+- **Where:** a folder only you can read, `/var/tmp/hov-guard-<your user id>`. It is outside your home folder, so a command that empties that does not take the copies along. `sh /var/tmp/hov-guard-<id>/<project>/restore` puts a project's files back as they were before the last command.
+- **How long:** two weeks, and never more than 2 GB together. It stops copying while the disk has less than 1 GB free, and says so.
+
+Copies of `.env` are copies of your secrets. They stay on this machine, in that folder. `HOV_GUARD_KEEP=off` in the environment Claude Code starts in turns this part off.
+
+**What Git throws away.** `git reset --hard`, `git checkout -- <file>`, `git clean`, `git worktree remove` and the like are not refused. The files they take are kept first, and the agent is told how to get them back:
 
 ```text
 hov-guard: git reset took uncommitted work in /home/user/app: src/cart.ts. It is kept for two weeks. To get it back: sh '/home/user/app/.git/hov-guard/20260114-093012-4121/restore'
@@ -64,7 +80,7 @@ hov-guard: git reset took uncommitted work in /home/user/app: src/cart.ts. It is
 
 `restore` is a short shell script you can read. It puts back the files that command took, byte for byte, with what was staged and an unfinished merge. Anything newer in their place is moved to a folder beside the script, not overwritten.
 
-The copies are inside the repository's `.git` folder, so no push sends them. They include ignored files such as `.env` when the command would take them, and leave out what a build makes again, such as `node_modules`. If something cannot be kept, the command is refused and says why.
+These copies are inside the repository's `.git` folder, so no push sends them. They include ignored files such as `.env` when the command would take them, and leave out what a build makes again, such as `node_modules`. If something cannot be kept, the command is refused and says why.
 
 `git stash clear` prints the commits of the stashes it drops, so you can apply one again.
 
@@ -83,7 +99,7 @@ The worst ones have no override: the home folder, a disk in use, `terraform dest
 - It prevents accidents. It is not a sandbox, and a command built to get around it will.
 - Inside a script it sees only programs found through `PATH`. A script that calls `/bin/rm`, or Python code that deletes files itself, is not seen.
 - It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a script calls them.
-- It does not know these resets: `prisma migrate reset`, `rails db:drop`, `artisan migrate:fresh`, `manage.py flush`.
+- It lets a framework's reset through when nothing in the command says where it runs. `prisma migrate reset` on your own machine is ordinary work, and the check cannot see that your `.env` points at production. A database address in the command that names another machine is refused.
 - It does not guard files that Claude Code writes with its own Write and Edit tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read.
 - It does not stop an agent from committing to `main`. [git-guard](../git-guard) does, and the two work together.
 - It checks the Bash and Monitor tools, not the PowerShell tool.
@@ -94,9 +110,9 @@ The person is told at the start of the session, and so is the agent. Commands th
 
 ## What it costs and keeps
 
-About 3 ms on each command, and 3 to 4 ms on each `rm` or `git` a script runs. A `git` command that throws changes away takes 0.1 to 0.3 s longer on a very busy machine with 4,000 files, less on a quiet one.
+On a busy machine, measured in 18 projects: about 5 ms on a command that only reads, and about 35 ms on one that can change something, most of it for the copies. The first command in a project copies what is there, which takes 0.1 s in most and 2 s in the largest. Each `rm` or `git` that a script runs takes 3 to 4 ms more. A `git` command that throws changes away takes 0.1 to 0.3 s longer on a very busy machine with 4,000 files, less on a quiet one.
 
-It sends nothing anywhere. It keeps the program in the plugin's data folder, a list of what it refused in `~/.local/state/hov-guard/rm-refusals.jsonl`, and the files it saved in each repository's `.git/hov-guard` for two weeks.
+It sends nothing anywhere. It keeps the program in the plugin's data folder, a list of what it refused or saved in `~/.local/state/hov-guard/rm-refusals.jsonl`, and the files it saved in `/var/tmp/hov-guard-<your user id>` and in each repository's `.git/hov-guard` for two weeks.
 
 ## Remove it
 

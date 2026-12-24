@@ -7,8 +7,7 @@
 # Covers xf, csctf, ru — the upstream binaries whose own installers fail open
 # (ubs left 2026-09-21, tru 2026-10-01; see tool-update.sh's header).
 # Deliberately NOT covered: dcg (has its own behavioural contract gate, see
-# dcg-auto-update.service) and cass (has its own provenance-aware promotion lane,
-# because tags and main builds can report the same version).
+# dcg-auto-update.service).
 #
 # This exists because the vendors' update paths cannot be trusted, not because the
 # artifacts cannot: every repo here publishes a checksummed release asset, and

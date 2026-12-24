@@ -57,3 +57,4 @@
 # it has the shape of an address. It is data, checked byte-for-byte against UPSTREAM.md by
 # tests/open-deliverable.test.sh.
 ^lib/vendor/markdown-it/markdown-it\.umd\.min\.js$	^z@[a]Peb95Si\.ebcpputyvjB$	a run of the packed HTML entity table inside the vendored parser, not an address	email
+^tools/hov-guard/redirects/(elsewhere|vars_test)\.go$	^host\.docker\.[i]nternal$	the name Docker gives the machine a container runs on, the same on every computer	private-host

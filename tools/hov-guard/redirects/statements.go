@@ -1,6 +1,9 @@
 package main
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // What a statement does to the data that is there.
 type loss int
@@ -17,6 +20,8 @@ const (
 func sqlLoss(text, tool string, strict bool) (found loss) {
 	mysql := tool == "mysql" || tool == "mariadb"
 	inDefinition := false
+	// What a transaction does is held back until it is clear whether it is undone.
+	open, before := false, sqlNoLoss
 	var stmt []string
 	for {
 		text = strings.TrimLeft(text, " \n\t\r\f")
@@ -33,9 +38,25 @@ func sqlLoss(text, tool string, strict bool) (found loss) {
 				} else if strict && storedBody(stmt, tool) {
 					inDefinition = true
 				} else if destructiveStatement(stmt, tool, strict) || strict && dropsColumn(stmt) {
-					return sqlRemoval
+					// MySQL cannot take back a DROP or a TRUNCATE.
+					if !open || mysql && stmt[0] != "DELETE" {
+						return sqlRemoval
+					}
+					found = sqlRemoval
 				} else if strict && updatesEveryRow(stmt, tool) {
-					found = sqlEveryRow
+					found = max(found, sqlEveryRow)
+				} else if strict {
+					switch {
+					case !open && begins(stmt):
+						open, before = true, found
+					case open && undoes(stmt, tool):
+						open, found = strings.HasSuffix(strings.Join(stmt, " "), "AND CHAIN"), before
+					case open && (slices.Contains([]string{"COMMIT", "END", "BEGIN", "START", "PREPARE"}, stmt[0]) || mysql && commits(stmt)):
+						open = false
+						if found == sqlRemoval {
+							return found
+						}
+					}
 				}
 				stmt = stmt[:0]
 			}
@@ -94,6 +115,28 @@ func sqlLoss(text, tool string, strict bool) (found loss) {
 	}
 }
 
+// begins reports the start of a transaction, whatever kind it asks for.
+func begins(s []string) bool {
+	return s[0] == "BEGIN" && !slices.Contains(s, "ATOMIC") || s[0] == "START" && len(s) > 1 && s[1] == "TRANSACTION"
+}
+
+// undoes reports the end of one that takes everything in it back.
+func undoes(s []string, tool string) bool {
+	return s[0] == "ROLLBACK" && !slices.Contains(s, "TO") && !slices.Contains(s, "PREPARED") || s[0] == "ABORT" && tool == "psql"
+}
+
+// commits reports a statement that MySQL may commit the open transaction at. All but these
+// do, or can.
+func commits(s []string) bool {
+	switch s[0] {
+	case "SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH", "VALUES", "SHOW", "EXPLAIN", "DESCRIBE", "DESC", "DO", "USE", "SAVEPOINT", "RELEASE", "ROLLBACK":
+		return false
+	case "SET":
+		return slices.Contains(s, "AUTOCOMMIT") || slices.Contains(s, "PASSWORD")
+	}
+	return true
+}
+
 func storedBody(stmt []string, tool string) bool {
 	if len(stmt) < 2 || stmt[0] != "CREATE" {
 		return false
@@ -138,6 +181,9 @@ func destructiveStatement(s []string, tool string, strict bool) bool {
 				return false
 			}
 			target = target[2:]
+		}
+		if s[1] == "DATABASE" && forTests(target[0]) {
+			return false
 		}
 		if len(target) == 5 && s[1] == "DATABASE" && strings.Join(target[1:], " ") == "WITH ( FORCE )" {
 			target = target[:1]

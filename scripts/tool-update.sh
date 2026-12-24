@@ -36,9 +36,6 @@
 # NOT handled here, deliberately:
 #   dcg  — has its own gated updater (dcg-update.sh) with a 65-case behavioural contract.
 #          A guard needs more than a checksum; leave it there.
-#   cass — deliberately tracks upstream MAIN, ahead of its newest tag, because the
-#          nightly reindex needs the unreleased large-archive fixes. Installing a tagged
-#          release would DOWNGRADE it. Hash-pinned in tool-staleness.sh instead.
 #
 # pipx-installed tools are upgraded by pipx-update.sh, which this script runs after the
 # table below (its header has the release-age floor and the skip rules). `tool-update.sh pipx`

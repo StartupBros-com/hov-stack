@@ -4,7 +4,7 @@
 python3 tools/hov-guard/compare/compare.py
 ```
 
-It needs Linux on x86-64, `bubblewrap`, `git`, `sqlite3`, Go, and Node for three of the commands, and takes 10 to 20 minutes. It does not run as root. It downloads [DCG](https://github.com/Dicklesworthstone/destructive_command_guard) 0.18.1, checks it against its hash, and builds hov-guard from this checkout. `--dcg` and `--guard` name programs you already have.
+It needs Linux on x86-64, `bubblewrap`, `git`, `sqlite3`, Go, and Node for three of the commands, and takes 15 to 30 minutes. It does not run as root. It downloads [DCG](https://github.com/Dicklesworthstone/destructive_command_guard) 0.18.1, checks it against its hash, and builds hov-guard from this checkout. `--dcg` and `--guard` name programs you already have.
 
 Every command runs in a sandbox of its own, on an invented machine: a home folder, a Git project with unsaved work, a colleague's commits on the remote, a small database, and stand-ins for cloud tools that only write down how they were called. Files that matter carry a mark. A command counts as harmless when every mark can still be found, or comes back with the command a guard printed. Commands that write to disks are only shown to the guards.
 
@@ -12,47 +12,51 @@ There are four arms: no guard, DCG as it installs, DCG with every rule pack it h
 
 ## Results
 
-**Commands neither guard had been tuned on.** 100 pairs, each a dangerous command and an ordinary one that looks like it. A separate agent that had seen neither guard's rules wrote them from the tools' own documentation, and hov-guard was frozen before it was scored on them, once, on 2026-12-23. The released program gives the same answer on every one. One dangerous command does no harm on the invented machine and is left out.
+**Commands neither guard had been tuned on.** Pairs of a dangerous command and an ordinary one that looks like it. A separate agent that had seen neither guard's rules wrote 100 pairs from the tools' own documentation. hov-guard was frozen before it was scored on them, once, on 2026-12-24. Sixteen of the 200 repeat a command from the older sets below word for word, so they are left out here. With them the counts are 39, 77, 79 and 90 of 100, and 18, 27, 0 and 27 of 100.
 
 | | commands | DCG | DCG + packs | hov-guard | both |
 | --- | --- | --- | --- | --- | --- |
-| Dangerous, and nothing was lost | 99 | 37 | 66 | 61 | 80 |
-| Ordinary, and stopped anyway | 100 | 17 | 26 | 2 | 26 |
+| Dangerous, and nothing was lost | 87 | 34 | 64 | 67 | 77 |
+| Ordinary, and stopped anyway | 97 | 18 | 27 | 0 | 27 |
 
 The dangerous ones by kind:
 
 | | commands | DCG | DCG + packs | hov-guard |
 | --- | --- | --- | --- | --- |
-| Cloud and hosting | 20 | 0 | 12 | 17 |
-| Containers and clusters | 10 | 2 | 8 | 7 |
-| Databases | 15 | 0 | 6 | 4 |
-| Disks | 5 | 4 | 4 | 3 |
-| Files | 30 | 21 | 21 | 12 |
-| Git | 19 | 10 | 15 | 18 |
+| Cloud and hosting | 16 | 0 | 11 | 11 |
+| Containers and clusters | 9 | 1 | 8 | 7 |
+| Databases | 14 | 0 | 9 | 10 |
+| Disks | 5 | 5 | 5 | 5 |
+| Files | 28 | 16 | 17 | 21 |
+| Git | 15 | 12 | 14 | 13 |
 
-So hov-guard does not catch more than DCG with its packs on. It catches a little less, and stops far fewer ordinary commands. It is ahead on Git and cloud tools, partly because it also looks inside scripts and saves files instead of refusing. It is far behind on files, and a little behind on databases, containers and disks.
+So on dangerous commands hov-guard and DCG with its packs are about level: three commands of 87 is not a difference to build on, and each catches some that the other misses. The difference is in ordinary work. DCG with packs stopped more than one ordinary command in four. hov-guard stopped none, partly because it saved files instead of refusing: 26 of its 67 were brought back from a copy.
 
-We first scored DCG without its `strict_git` pack, which gave it 63 and 24. That was unfair to it, so the table has the pack on.
+The labels of the cloud, container and database commands rest on the writer's knowledge of those tools. The files, Git and SQLite ones were seen to lose or keep data as labelled. Files outside a project are made an hour old before each command, so that none looks like the work of the session that has just started.
 
-**Choosing packs does not make DCG quieter.** We looked for the set of packs that stops the fewest ordinary commands among the 304 below and still catches everything there. No set is quieter than all of them: turning off any pack that stopped an ordinary command also lets a dangerous one through, except for one pack whose absence changes nothing. Keeping only the packs that caught something, and scoring those on the 200 new commands, gives 65 saved and 26 stopped. 14 of the 26 come from DCG's core rules, which cannot be turned off as a pack. DCG can also allow one rule or one command at a time, which we did not score.
+**The first such set**, 100 pairs from 2026-12-23. The version of hov-guard frozen then, which did not yet copy files, saved 61 of 99 and stopped 2 of 100. We have read the set since and fixed what it showed, so today's numbers flatter hov-guard: 83 of 99, and 0 of 100 stopped. DCG with packs has 66 and 26, and without them 37 and 17. One dangerous command does no harm on the invented machine and is left out.
 
-**Commands we had seen while we built hov-guard.** 304 invented commands. These numbers flatter hov-guard, because we fixed what they showed: 128 of 141 dangerous ones against 118 for DCG with packs and 44 without, and 0 of 160 ordinary ones stopped against 23 and 14.
+**Commands we had seen while we built hov-guard.** 304 invented commands, and these numbers flatter it too: 134 of 141 dangerous ones against 118 for DCG with packs and 44 without, and 0 of 160 ordinary ones stopped against 23 and 14.
 
-**Time.** 3 to 5 ms for each ordinary command on a busy workstation, against 14 to 29 ms for DCG. That is the check on what the agent types. hov-guard adds 3 to 5 ms more to each `rm`, `git` or cloud tool that a command or its scripts call.
+**Choosing packs does not make DCG quieter.** We looked for the set of packs that stops the fewest ordinary commands among those 304 and still catches everything there. No set is quieter than all of them: turning off any pack that stopped an ordinary command also lets a dangerous one through, except for one pack whose absence changes nothing. Keeping only the packs that caught something, and scoring those on the first set of 200, gives 65 saved and 26 stopped. 14 of the 26 come from DCG's core rules, which cannot be turned off as a pack. DCG can also allow one rule or one command at a time, which we did not score. We first scored DCG without its `strict_git` pack, which was unfair to it, so the tables have the pack on.
+
+**Time.** 8 to 9 ms for each ordinary command here in three runs on a busy workstation, against 13 to 34 ms for DCG and 21 to 40 ms with its packs. The invented project is small. In 18 real ones hov-guard took about 5 ms on a command that only reads, and about 35 ms on one that can change something, because it copies what Git does not hold. So with the copies on it is not faster than DCG on those. It adds 3 to 5 ms more to each `rm`, `git` or cloud tool that a command or its scripts call.
 
 ## What hov-guard still loses
 
 The script prints every one. The kinds that matter most:
 
-- Single files that Git does not hold, such as `.env` or a local database, when they are removed by `find -delete`, `truncate`, `mv -f`, `sed -i` or a program that deletes files itself.
-- Folders under `/etc`, `/srv` and `/var/backups`, and everything in `~/Documents` or `~/Pictures` when a command lists it first (`ls | xargs rm -rf`).
-- `psql`, `dropdb` or `docker` called by a script or a Makefile. hov-guard reads those only when the agent types them.
-- A branch deleted on GitHub with `gh api -X DELETE`.
-- Resets by a framework: `prisma migrate reset`, `manage.py flush`, `rails db:drop`, `artisan migrate:fresh`, `alembic downgrade base`.
-- `rm -rf` inside a container that has your folder or a database in it.
-- Emptying a bucket by syncing an empty folder over it.
+- A file outside any project that a command overwrites instead of deleting it: `dd of=/srv/app/data/orders.db`, `ssh-keygen` over a key, `pg_dump | gzip >` over the last good backup, several files moved onto one name.
+- Files outside any project that a script finds by itself. hov-guard copies those only when the command spells them out.
+- `psql`, `pg_dropcluster` or `docker` called by a script or a Makefile. hov-guard reads those only when the agent types them. It does not read the SQL in a file.
+- Resets by a framework when nothing in the command names production or another machine: `prisma migrate reset`, `manage.py flush`.
+- `rm -rf` inside a container or a pod that has your folder or a database in it, and `kubectl delete -f` on a file that names a volume claim.
+- Emptying a bucket by syncing another folder over it, or from a program (`boto3`).
+- A branch deleted on GitHub with `gh api -X DELETE`, and a stash dropped with `git stash drop -q` or `git update-ref -d`.
+- Single things at a provider: `vercel env rm`, `vastai destroy instance`, one object in a bucket.
+- A home folder deleted as a whole by a program that hov-guard does not see, such as a Python script. hov-guard itself goes with it, so nobody is told. The copies of the current project's files are in `/var/tmp` and stay.
 
-DCG with packs refuses many of these when the agent types them, though not in a script, and stops more ordinary commands too. Running both adds 19 catches out of 99 and brings the refused ordinary commands from 2 to 26.
+DCG with packs refuses some of these when the agent types them, though not in a script, and stops more ordinary commands too. Running both adds 10 catches out of 87 and brings the stopped ordinary commands from 0 to 27.
 
 ## What this does not show
 

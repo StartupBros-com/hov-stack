@@ -27,21 +27,36 @@ const farHome = "/home/~"
 
 func wholeSystem(path string) bool {
 	parent := filepath.Dir(path)
+	if strings.ContainsAny(path, "*?[") && parent == "/" {
+		for name := range systemFolders {
+			if stands(path, name) {
+				return true
+			}
+		}
+	}
 	return systemFolders[path] || parent == "/home" || parent == "/Users"
 }
 
 // farData reports a folder on another machine that is likely to be the only place its
 // contents are: anything on mounted storage, a place servers keep data, and a folder at
 // the top of one or of a home. What lies deeper there is mostly an old release or a
-// build.
+// build, unless its name says it holds data.
 func farData(path string) bool {
-	switch path {
-	case "/mnt", "/media", "/Volumes", "/srv", "/data", "/var/lib", "/var/www":
+	if slices.ContainsFunc([]string{"/mnt", "/media", "/Volumes", "/srv", "/data", "/var/lib", "/var/www"}, func(name string) bool { return stands(path, name) }) {
 		return true
 	}
 	parts := strings.Split(path, "/")
-	if len(parts) < 3 || keep.Disposable(path) {
+	if len(parts) < 3 || keep.Disposable(path) || leftovers.MatchString(path) && parts[1] != "mnt" && parts[1] != "media" {
 		return false
+	}
+	switch parts[1] {
+	case "srv", "data", "opt", "var", "home", "Users":
+		if len(parts) > 3 && dataFolder(filepath.Base(path)) && !madeAgain.MatchString(path) {
+			return true
+		}
+	}
+	if len(parts) == 5 && parts[1] == "var" && parts[2] == "lib" && dataNames[parts[3]] {
+		return true // /var/lib/postgresql/17
 	}
 	switch parts[1] {
 	case "mnt", "media", "Volumes":
@@ -55,6 +70,35 @@ func farData(path string) bool {
 	}
 	return false
 }
+
+// dataNames are what the folder with a service's data is called, wherever it lies.
+var dataNames = map[string]bool{"data": true, "uploads": true, "backups": true, "db": true, "database": true, "storage": true, "media": true,
+	"postgres": true, "postgresql": true, "pgdata": true, "mysql": true, "mariadb": true, "mongo": true, "mongodb": true, "redis": true, "minio": true, "volumes": true}
+
+func dataFolder(name string) bool {
+	name = strings.ToLower(name)
+	if !strings.ContainsAny(name, "*?[") {
+		return dataNames[name]
+	}
+	for known := range dataNames {
+		if stands(name, known) {
+			return true
+		}
+	}
+	return false
+}
+
+// stands reports a path that is the name, or a pattern the name fits.
+func stands(path, name string) bool {
+	ok, _ := filepath.Match(path, name)
+	return ok || path == name
+}
+
+// A pattern with one of these endings is for files that pile up: *.log, build-*.tgz.
+var leftovers = regexp.MustCompile(`[*?\]][^/]*\.(?:log|out|err|tmp|pid|swp|pyc|zip|gz|tgz|xz|bz2|zst|tar|txt)$`)
+
+// A folder with one of these over it holds copies, whatever its own name is.
+var madeAgain = regexp.MustCompile(`/(?:coverage|\.npm|\.cache|_cacache|logs?|releases)/`)
 
 // farRemoval judges a removal on another machine by its path alone.
 func farRemoval(_ string, operands []string, onPurpose string) (v keep.Verdict) {
@@ -314,12 +358,13 @@ func (d *decider) listed(st *syntax.Stmt, run running, sh *shell) {
 	if !ok || recursive && !d.away || slices.ContainsFunc(named, func(w word) bool { return w.known && w.text != "{}" }) {
 		return
 	}
-	words := make([]word, len(c.Args))
-	for i, w := range c.Args {
+	args := d.filledAll(c.Args, sh)
+	words := make([]word, len(args))
+	for i, w := range args {
 		words[i] = d.read(w)
 	}
 	from := running{cwd: sh.cwd, skip: run.skip, away: d.away}
-	if !unwrap(words, c.Args, &from) || from.name != "find" ||
+	if !unwrap(words, args, &from) || from.name != "find" ||
 		hasWord(from.args, "-exec", "-execdir", "-ok", "-okdir", "-printf", "-delete") {
 		return
 	}
