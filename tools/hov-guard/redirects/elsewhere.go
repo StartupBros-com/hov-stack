@@ -161,11 +161,14 @@ func forTests(name string) bool {
 	return testDatabase.MatchString(name) && !realDatabase.MatchString(name)
 }
 
+// undotted is a host without a dot, with its port or not. A host in a variable is none.
+var undotted = regexp.MustCompile(`^[\w-]+(?::\d+)?$`)
+
 // nearby reports the host of a database server that is on this machine, or a socket. Of
 // several, separated by commas, a client may take any.
 func nearby(hosts string) bool {
 	return !slices.ContainsFunc(strings.Split(hosts, ","), func(host string) bool {
-		neighbour := contained() && !strings.ContainsAny(host, ".[")
+		neighbour := contained() && undotted.MatchString(host)
 		return host != "" && !strings.HasPrefix(host, "/") && !strings.HasPrefix(strings.ToLower(host), "%2f") && !neighbour && !onThisMachine("://"+host)
 	})
 }

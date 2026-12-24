@@ -327,6 +327,26 @@ func TestTidyKeepsProgramsInUse(t *testing.T) {
 	}
 }
 
+// workshop is a new folder in this repository: in one for throwaway work nothing is copied.
+func workshop(t *testing.T) string {
+	here, err := os.MkdirTemp(".", "shop-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(here) })
+	shop, err := filepath.Abs(here)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shop, err = filepath.EvalSymlinks(shop); err != nil {
+		t.Fatal(err)
+	}
+	if keep.Here().Temporary(shop) {
+		t.Skip("this repository is in a folder for throwaway work")
+	}
+	return shop
+}
+
 // Each way a hook after a command says that the command still runs.
 func TestCopiesStayInTheBackground(t *testing.T) {
 	p := install(t)
@@ -343,15 +363,7 @@ func TestCopiesStayInTheBackground(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			p.t = t
-			// What it notes of a command that runs is the same in a checkout, which can be anywhere.
-			shop, err := os.MkdirTemp(".", "shop-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { os.RemoveAll(shop) })
-			if shop, err = filepath.Abs(shop); err != nil {
-				t.Fatal(err)
-			}
+			shop := workshop(t)
 			if out, err := exec.Command("git", "init", "-q", shop).CombinedOutput(); err != nil {
 				t.Fatal(err, string(out))
 			}
@@ -389,22 +401,7 @@ func TestCopiesByHook(t *testing.T) {
 	for _, c := range []struct{ mode, after string }{{"--hook", "PostToolUse"}, {"--keep", "PostToolUse"}, {"--keep", "PostToolUseFailure"}} {
 		t.Run(c.mode+" "+c.after, func(t *testing.T) {
 			p.t = t
-			// In a folder for throwaway work there would be nothing to tell.
-			here, err := os.MkdirTemp(".", "shop-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { os.RemoveAll(here) })
-			shop, err := filepath.Abs(here)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if shop, err = filepath.EvalSymlinks(shop); err != nil {
-				t.Fatal(err)
-			}
-			if keep.Here().Temporary(shop) {
-				t.Skip("this repository is in a folder for throwaway work")
-			}
+			shop := workshop(t)
 			if out, err := exec.Command("git", "init", "-q", shop).CombinedOutput(); err != nil {
 				t.Fatal(err, string(out))
 			}

@@ -486,7 +486,8 @@ function bashGuardVerdict(command, cwd, sessionId) {
     if (h.permissionDecision === 'deny') return { decision: 'deny', reason };
     if (h.permissionDecision === 'ask') return { decision: adapter() ? 'deny' : 'force_ask', reason };
   }
-  loadBashGuard('hov-guard').copies(raw);
+  // Ended in time: at its deadline this process answers with the fallback, not with what it decided.
+  loadBashGuard('hov-guard').copies(raw, process.env, getDeadlineMs() / 2);
   return null;
 }
 

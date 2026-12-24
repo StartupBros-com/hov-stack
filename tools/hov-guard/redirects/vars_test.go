@@ -178,6 +178,10 @@ func TestDecideFrameworks(t *testing.T) {
 	newLab(t).check(t, []decideCase{
 		{"a container beside this one", "", "DATABASE_URL=postgres://postgres:postgres@db:5432/app npx prisma migrate reset --force", "", "", ""},
 		{"another server, from a container", "", "DATABASE_URL=postgres://db.example.com/app npx prisma migrate reset --force", ruleDatabase, "", "fixed"},
+		{"a database beside this one", "", "dropdb -h db shop_test", "", "", ""},
+		{"a server in a variable, from a container", "", `dropdb -h "$DB_HOST" shop_test`, ruleDatabase, "", "override"},
+		{"a server in a variable set for it", "", `PGHOST=$DB_HOST dropdb shop_test`, ruleDatabase, "", "override"},
+		{"a server by its number, from a container", "", "dropdb -h 2001:db8::1 shop_test", ruleDatabase, "", "override"},
 	})
 	contained = func() bool { return false }
 	newLab(t).check(t, []decideCase{
@@ -191,6 +195,10 @@ func TestDecideFrameworks(t *testing.T) {
 		{"a script on another machine", "", "ssh web 'cd /srv/app && npx prisma migrate reset --force'", ruleDatabase, "", "fixed"},
 
 		{"a development database", "", "npx prisma migrate reset --force", "", "", ""},
+		{"here, at a port in a variable", "", "DATABASE_URL=postgres://u:p@127.0.0.1:$PORT/shop rails db:reset", "", "", ""},
+		{"here, at a port that has a default", "", "DATABASE_URL=postgres://u:p@127.0.0.1:${PGPORT:-5432}/shop npx prisma migrate reset -f", "", "", ""},
+		{"another server, at a port in a variable", "", "DATABASE_URL=postgres://u:p@db.example.com:$PORT/shop rails db:reset", ruleDatabase, "", "fixed"},
+		{"a file in the project", "", "DATABASE_URL=sqlite://db/dev.sqlite3 rails db:reset", "", "", ""},
 		{"rails here", "", "bin/rails db:drop db:create db:schema:load", "", "", ""},
 		{"rails for tests, over ssh", "", "ssh ci 'cd app && RAILS_ENV=test bin/rails db:schema:load'", "", "", ""},
 		{"a deploy", "", "NODE_ENV=production npx prisma migrate deploy", "", "", ""},

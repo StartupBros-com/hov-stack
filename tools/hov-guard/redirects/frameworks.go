@@ -53,17 +53,23 @@ func atProduction(text string) bool {
 	})
 }
 
-var inVariable = regexp.MustCompile(`\$(?:\{[^}]*\}|\w+)`)
+var (
+	inVariable = regexp.MustCompile(`\$(?:\{[^}]*\}|\w+)`)
+	portOf     = regexp.MustCompile(`:(?:\d|\$\{[^}]*\}|\$\w+)*$`)
+)
 
 // hostedURL reports the address of a database on another machine. A host that is all in a
-// variable can be either.
+// variable can be either. What follows sqlite:// is a file.
 func hostedURL(text string) bool {
 	return slices.ContainsFunc(databaseURL.FindAllStringSubmatch(text, -1), func(found []string) bool {
-		_, host, _ := strings.Cut(found[1], "://")
+		scheme, host, _ := strings.Cut(found[1], "://")
+		if strings.HasPrefix(strings.ToLower(scheme), "sqlite") {
+			return false
+		}
 		if end := strings.IndexAny(host, "/?#"); end >= 0 {
 			host = host[:end]
 		}
-		host = host[strings.LastIndex(host, "@")+1:]
+		host = portOf.ReplaceAllString(host[strings.LastIndex(host, "@")+1:], "")
 		if rest := inVariable.ReplaceAllString(host, ""); rest != host {
 			return strings.Contains(rest, ".")
 		}

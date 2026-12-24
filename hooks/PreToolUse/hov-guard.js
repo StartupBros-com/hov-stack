@@ -411,9 +411,9 @@ function fromCodex(rawInput) {
 // For Codex and agy, which have one hook before a command and none after it that could tell
 // them what was lost: the checker copies the files Git does not hold. In Claude Code and omp
 // `decide --keep` is a hook of its own.
-function copies(rawInput, env = process.env) {
+function copies(rawInput, env = process.env, limit = KEEP_TIMEOUT_MS) {
   if (!switchedOn(env)) return;
-  spawnSync(decideProgram(env), ['--keep'], { input: rawInput, timeout: KEEP_TIMEOUT_MS, killSignal: 'SIGKILL', stdio: ['pipe', 'ignore', 'ignore'] });
+  spawnSync(decideProgram(env), ['--keep'], { input: rawInput, timeout: limit, killSignal: 'SIGKILL', stdio: ['pipe', 'ignore', 'ignore'] });
 }
 
 module.exports = { run, runAlone, copies, shaped, switchedOn, decideProgram, UNCOVERED };
