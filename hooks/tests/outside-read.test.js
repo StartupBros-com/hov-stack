@@ -245,7 +245,16 @@ test('plan: skip rules, the reader itself, helpers and unusable input all get no
     none(payload(transcript, { cwd: '/work/client-work/app' }));
     const privateDir = path.join(tmp, 'private-sessions');
     fs.mkdirSync(privateDir);
-    none(payload(writeTranscript(privateDir, RECORDS)));
+    const privateTranscript = writeTranscript(privateDir, RECORDS);
+    none(payload(privateTranscript));
+    const alias = path.join(tmp, 'neutral.jsonl');
+    fs.symlinkSync(privateTranscript, alias);
+    none(payload(alias));
+    const privateCwd = path.join(tmp, 'client-work');
+    fs.mkdirSync(privateCwd);
+    const linkedCwd = path.join(tmp, 'neutral');
+    fs.symlinkSync(privateCwd, linkedCwd);
+    none(payload(transcript, { cwd: linkedCwd }));
     none(payload(transcript), { [outsideRead.CHILD_MARKER]: '1' });
     const helpers = path.join(tmp, 'subagents');
     fs.mkdirSync(helpers);
@@ -299,6 +308,45 @@ async function planAndRun(tmp, env) {
   await outsideRead.run(job, outsideRead.readerEnv({ ...process.env, ...env }));
   return job;
 }
+
+test('run: a queued read cannot outlive host permission', async () => {
+  for (const next of [{ enabled: true, skip_path_contains: ['some-repo'] }, { enabled: false }, null]) {
+    const tmp = mkTmp();
+    try {
+      const stub = stubReader(tmp, 'unused');
+      const env = { ...host(tmp, { enabled: true }), CLAUDE_BIN: stub.bin };
+      const { job } = outsideRead.plan(payload(writeTranscript(tmp, RECORDS)), env);
+      if (next) host(tmp, next);
+      else fs.unlinkSync(path.join(env.HOV_STACK_OVERLAY, 'outside-read.json'));
+      await outsideRead.run(job, env);
+      assert.equal(fs.existsSync(path.join(stub.dir, 'argv.txt')), false);
+      assert.equal(logLines(env).pop().outcome, 'skipped');
+      assert.equal(fs.existsSync(job.lock), false);
+    } finally {
+      rmTmp(tmp);
+    }
+  }
+});
+
+test('run: a newly excluded transcript stops failover after a failed attempt', async () => {
+  const tmp = mkTmp();
+  try {
+    const env = host(tmp, { enabled: true, models: ['first', 'second'] });
+    const transcript = writeTranscript(tmp, RECORDS);
+    const { job } = outsideRead.plan(payload(transcript), env);
+    env.CLAUDE_BIN = path.join(tmp, 'reader');
+    fs.writeFileSync(env.CLAUDE_BIN, `#!/bin/sh
+printf 'called\\n' >> "$HOV_STACK_OVERLAY/calls"
+printf '%s' '{"enabled":true,"skip_path_contains":["${path.basename(transcript)}"]}' > "$HOV_STACK_OVERLAY/outside-read.json"
+exit 1
+`, { mode: 0o755 });
+    await outsideRead.run(job, env);
+    assert.equal(fs.readFileSync(path.join(env.HOV_STACK_OVERLAY, 'calls'), 'utf8'), 'called\n');
+    assert.equal(logLines(env).pop().outcome, 'skipped');
+  } finally {
+    rmTmp(tmp);
+  }
+});
 
 test('run: writes a labelled note, logs the read, and frees the lock', async () => {
   const tmp = mkTmp();

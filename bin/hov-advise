@@ -1207,17 +1207,17 @@ function buildFallbackAnchors(transcript, cwd, env, dropAgentLines, skip = []) {
 
 function validateTranscriptPath(rawPath, skipPaths = [], opts = {}) {
   if (!rawPath || typeof rawPath !== 'string') return { ok: false, error: 'empty transcript path' };
+  const excluded = { ok: false, excluded: true, error: 'refused transcript excluded by skip_path_contains' };
+  if (matchesSkipPath(rawPath, skipPaths)) return excluded;
   let real;
   try {
     real = fs.realpathSync(rawPath);
   } catch {
     return { ok: false, error: `cannot read --transcript: ${rawPath}` };
   }
+  if (matchesSkipPath(real, skipPaths)) return excluded;
   if (isSecretPath(rawPath) || isSecretPath(real)) {
     return { ok: false, error: `refused secret-like --transcript: ${rawPath}` };
-  }
-  if (matchesSkipPath(rawPath, skipPaths) || matchesSkipPath(real, skipPaths)) {
-    return { ok: false, error: `refused --transcript excluded by skip_path_contains: ${rawPath}` };
   }
   if (!real.endsWith('.jsonl')) {
     return { ok: false, error: `--transcript must be a .jsonl file: ${rawPath}` };
@@ -1245,30 +1245,33 @@ function validateTranscriptPath(rawPath, skipPaths = [], opts = {}) {
   return { ok: true, path: real };
 }
 
-function locateTranscript(session, explicitSession, env = process.env, skipPaths = []) {
-  if (env.CLAUDE_TRANSCRIPT_PATH) {
-    const candidate = env.CLAUDE_TRANSCRIPT_PATH;
-    const base = path.basename(candidate, '.jsonl');
-    const matchesSession = !session || base === session;
-    if ((!explicitSession || matchesSession) && matchesSession) {
-      const v = validateTranscriptPath(candidate, skipPaths);
-      if (v.ok) return v.path;
-    }
+// Notes belong to a session, not to the selected transcript. An exclusion in
+// any project that holds this session wins over an ordinary copy or override.
+function locateTranscript(session, env, skipPaths) {
+  let found = null;
+  const hint = env.CLAUDE_TRANSCRIPT_PATH;
+  if (hint && (!session || path.basename(hint, '.jsonl') === session)) {
+    const v = validateTranscriptPath(hint, skipPaths);
+    if (v.excluded) return v;
+    if (v.ok) found = v;
   }
-  if (!session || session === 'ad-hoc' || !SESSION_ID.test(session)) return null;
+  if (!session || session === 'ad-hoc' || (found && !skipPaths.length)) return found;
   const projectsDir = path.join(configDir(env), 'projects');
   let dirs;
   try {
     dirs = fs.readdirSync(projectsDir);
   } catch {
-    return null;
+    return found;
   }
   for (const dir of dirs) {
     const candidate = path.join(projectsDir, dir, `${session}.jsonl`);
+    if (!fs.existsSync(candidate)) continue;
     const v = validateTranscriptPath(candidate, skipPaths);
-    if (v.ok) return v.path;
+    if (v.excluded) return v;
+    if (v.ok && !found) found = v;
+    if (found && !skipPaths.length) break;
   }
-  return null;
+  return found;
 }
 
 function extractPriorNoteBody(text) {
@@ -2632,6 +2635,9 @@ async function runAdvise(opts, env = process.env) {
   }
   const hasRealSession = Boolean(session);
   const effectiveSession = session || 'ad-hoc';
+  const located = explicitTranscriptPath && !skipPaths.length ? null : locateTranscript(session, env, skipPaths);
+  if (located?.excluded) return failOut(opts, 2, located.error);
+  const transcriptPath = explicitTranscriptPath || located?.path || null;
 
   const routePlan = resolveRoutePlan(opts, env);
   if (!routePlan.ok) {
@@ -2663,8 +2669,6 @@ async function runAdvise(opts, env = process.env) {
   }
   const diffSection = diffRes.text;
 
-  const transcriptPath = explicitTranscriptPath || locateTranscript(hasRealSession ? effectiveSession : null, opts.explicitSession, env, skipPaths);
-
   let trajectorySection = '';
   if (transcriptPath) {
     try {
@@ -2686,7 +2690,8 @@ async function runAdvise(opts, env = process.env) {
   const rawAnchors = buildFallbackAnchors(transcriptPath, cwd, env, dropAgentLines, skipPaths);
   const anchorsSection = rawAnchors ? sanitizeText(rawAnchors, dropAgentLines) : '';
 
-  const priorNotes = hasRealSession ? readPriorSessionNotes(sessionDir, dropAgentLines) : { text: '', count: 0 };
+  const includeNotes = hasRealSession && (!skipPaths.length || located?.ok);
+  const priorNotes = includeNotes ? readPriorSessionNotes(sessionDir, dropAgentLines) : { text: '', count: 0 };
   const cleanQuestion = sanitizeText(
     points(question) > QUESTION_CAP ? `${firstPoints(question, QUESTION_CAP)}\n[cut at ${QUESTION_CAP} characters]` : question,
     dropAgentLines
