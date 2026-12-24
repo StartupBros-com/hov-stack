@@ -69,7 +69,7 @@ It does not matter how the file went: `rm`, `sed -i`, `> notes.txt`, a Python sc
 **Another agent's edit.** Several agents can work in one project: sessions side by side, or the subagents of one. When a command of one undoes what another has written in a file and not committed, that version is kept too, and the agent whose command it was is asked to put both together:
 
 ```text
-hov-guard: this command undid work of somebody else that is not committed, in /home/user/app: src/cart.ts. Their version is kept for two weeks in /var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/files. To keep both changes, add their lines to the file as it is now. To get it back: sh '/var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/restore' (that sets aside what came since)
+hov-guard: this command undid work of somebody else that is not committed, in /home/user/app: src/cart.ts. Their version is kept for two weeks in /var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/files. To keep both changes, compare the two and make theirs again in the file as it is now. To get it back: sh '/var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/restore' (that sets aside what came since)
 ```
 
 - **When:** before each shell command, and right after an agent writes a file with its own editing tool.

@@ -1126,6 +1126,8 @@ func TestAnotherAgentsEdit(t *testing.T) {
 		{name: "its own", before: long, then: []string{"one: " + again}},
 		{name: "gone on with", before: long, then: []string{"two: perl -pi -e 's/a = /a = 1 + /; s/b = /b = 1 + /; s/a \\+ b/a * b/' shop.py"}},
 		{name: "a formatter", before: long, then: []string{"two: perl -pi -e \"s/'/\\\"/g; s/a . b/a  +  b;/; s/:$/ :/\" *.py"}},
+		{name: "a formatter that puts it back as it was", before: long + "total = \"tea\"\n", then: []string{
+			"one: perl -pi -e \"s/\\\"tea\\\"/'tea'/\" shop.py", "two: perl -pi -e \"s/'/\\\"/g\" *.py"}},
 		{name: "a commit", before: long, then: []string{"two: " + commit + " && " + again}},
 		{name: "a commit that formats", before: long,
 			setup: `printf '#!/bin/sh\nperl -pi -e "s/ = /: str = /; s/ [+] b/ + (b)/" shop.py; git add shop.py\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit`,
@@ -1253,11 +1255,30 @@ func TestWrittenByATool(t *testing.T) {
 		put(t, top, "shop.py", long+"soup\n"+edit)
 		gone(t, top, After(generate), long+edit+more)
 	})
+	t.Run("a line taken out, back again", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "printf 'debug\\nprice\\n' >> shop.py; GIT_COMMITTER_DATE=2026-01-01T00:00:00Z git -c user.name=dev -c user.email=dev@example.com commit -qam x")
+		around(t, "two", top, "touch more")
+		write(t, "one", top, "shop.py", long+"price\n")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"debug\nprice\nsoup\nbread\n")
+		gone(t, top, After(generate), long+"price\n")
+	})
+	t.Run("one line changed, back again", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", strings.Replace(long, "a line of", "the first line of", 1))
+		around(t, "two", top, "touch more")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\nbread\n")
+		gone(t, top, After(generate), strings.Replace(long, "a line of", "the first line of", 1))
+	})
 	t.Run("a smaller part of the work of both", func(t *testing.T) {
 		top := start(t)
 		write(t, "one", top, "shop.py", long+edit)
 		write(t, "two", top, "shop.py", long+edit+"trial 1\ntrial 2\ntrial 3\n")
-		if said := around(t, "two", top, "sed -i /trial/d shop.py"); said != "" {
+		if said := around(t, "two", top, "perl -ni -e 'print unless /trial/' shop.py"); said != "" {
 			t.Fatalf("said %q", said)
 		}
 	})
@@ -1274,7 +1295,87 @@ func TestWrittenByATool(t *testing.T) {
 		top := start(t)
 		write(t, "one", top, "shop.py", long+edit)
 		write(t, "two", top, "shop.py", long+"trial 1\ntrial 2\ntrial 3\n")
-		if said := around(t, "two", top, "sed -i /trial/d shop.py"); said != "" {
+		if said := around(t, "two", top, "perl -ni -e 'print unless /trial/' shop.py"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("into what another's command wrote", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "printf '"+strings.ReplaceAll(edit, "\n", "\\n")+"' >> shop.py; echo first >> notes.md")
+		write(t, "two", top, "shop.py", long+edit+"more\n")
+		write(t, "two", top, "notes.md", "first\nmore\n")
+		gone(t, top, around(t, "two", top, "git checkout -q -- shop.py"), long+edit+"more\n")
+		if said := around(t, "two", top, "rm notes.md"); !strings.Contains(said, "notes.md") {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("into what its own command wrote", func(t *testing.T) {
+		top := start(t)
+		around(t, "two", top, "echo first >> shop.py; echo first >> notes.md")
+		write(t, "two", top, "shop.py", long+"first\n"+edit)
+		write(t, "two", top, "notes.md", "first\nmore\n")
+		if said := around(t, "two", top, "git checkout -q -- shop.py; rm notes.md"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("into what its own command is writing", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "touch there")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"first\nsecond\nthird\n")
+		write(t, "two", top, "shop.py", long+"first\nsecond\nthird\nmore\n")
+		put(t, top, "shop.py", long)
+		if said := After(generate) + around(t, "two", top, "echo again >> shop.py") + around(t, "two", top, "rm shop.py"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("then deleted by a helper of the same session", func(t *testing.T) {
+		top := start(t)
+		write(t, "two#a", top, "shop.py", long+edit)
+		said := around(t, "two#b", top, "rm shop.py")
+		if !strings.Contains(said, "deleted or overwrote") {
+			t.Fatalf("said %q", said)
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "shop.py")); got != long+edit {
+			t.Fatalf("back: %q", got)
+		}
+	})
+	t.Run("a text with the words of the message in it", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		tell := long + "soup\n# To get it back: sh x\n"
+		put(t, top, "shop.py", tell)
+		Wrote(Event{Session: "one", Cwd: top, Said: tell}, filepath.Join(top, "shop.py"), []byte(long+"soup\n"))
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("with nothing known of what was there", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "shop.py"), nil)
+		if found := shell(t, top, "cat ../copies/*/*/taken/*-quiet/files/shop.py"); found != long+edit {
+			t.Fatalf("%q", found)
+		}
+	})
+	t.Run("in letters that are not UTF-8", func(t *testing.T) {
+		top := start(t)
+		menu, wide := strings.Repeat("caf\xe9\n", 20), strings.Repeat("t\x00e\x00a\x00\n\x00", 20)
+		write(t, "one", top, "menu.txt", menu)
+		write(t, "one", top, "wide.txt", wide)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "menu.txt", menu+"end\n")
+		put(t, top, "wide.txt", wide+"e\x00n\x00d\x00")
+		Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "menu.txt"), []byte(strings.ToValidUTF8(menu, "\uFFFD")))
+		Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "wide.txt"), []byte(strings.Repeat("tea\n", 10)))
+		if said := After(generate); said != "" {
 			t.Fatalf("said %q", said)
 		}
 	})
@@ -1424,7 +1525,7 @@ func TestWrittenByATool(t *testing.T) {
 		write(t, "one", top, "shop.py", long+edit)
 		around(t, "one", top, "git -c user.name=dev -c user.email=dev@example.com commit -qam total")
 		write(t, "two", top, "shop.py", long+edit+"trial 1\ntrial 2\ntrial 3\n")
-		if said := around(t, "two", top, "sed -i /trial/d shop.py"); said != "" {
+		if said := around(t, "two", top, "perl -ni -e 'print unless /trial/' shop.py"); said != "" {
 			t.Fatalf("said %q", said)
 		}
 	})

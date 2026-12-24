@@ -226,7 +226,7 @@ func Wrote(ev Event, path string, before []byte) {
 	if err != nil {
 		return
 	}
-	ev.Command, ev.Cwd = "", filepath.Dir(path)
+	ev.Command, ev.Cwd, ev.Said = "", filepath.Dir(path), ""
 	each(ev, func(store string, c *checkout) {
 		c.Here[ev.Session] = time.Now().Unix()
 		name, err := filepath.Rel(c.Top, path)
@@ -239,15 +239,21 @@ func Wrote(ev Event, path string, before []byte) {
 			return
 		}
 		now.By, now.Edit = ev.Session, !had || was.Edit
+		is, err := read(path)
+		if err != nil {
+			return
+		}
+		if !utf8.Valid(is) || bytes.IndexByte(is, 0) >= 0 {
+			before = nil // it reached the hook as other bytes
+		}
+		last := sync.OnceValue(func() map[string][]byte { return c.committed(name) })
 		if had {
-			last := sync.OnceValue(c.committed)
-			over := c.passed(ev, name, before, last)
-			committed := func() bool {
-				held, ok := last()[name]
-				return ok && before != nil && bytes.Equal(plainEnds(held), plainEnds(before))
-			}
-			if was.By != ev.Session && !over && !committed() {
-				now.By = both(was.By, ev.Session) // there is work of both in it
+			c.passed(ev, name, before, is, last)
+		}
+		if by := c.others(ev, name, before, last); by != ev.Session {
+			theirs := without(before, last()[name])
+			if left := without([]byte(strings.Join(theirs, "\n")), is); before == nil || len(left) < len(theirs) {
+				now.By = both(by, ev.Session) // there is work of both in it
 			}
 		}
 		if now.Size == 0 || now.Size > largest {
@@ -640,25 +646,29 @@ func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func()
 	if err != nil {
 		return false, false
 	}
+	if bytes.Equal(was, is) {
+		return false, false
+	}
 	have := c.Files[one.path]
 	one.most = int64(len(is)) < have.Size/2
 	lacks, sure = erased(was, is, took.Command, ran)
 	if have.Edit && have.By != took.Session {
 		held, ok := last()[one.path]
-		gone, most, clear := undone(was, held, is)
-		alone := have.By != "" && !strings.HasSuffix(have.By, "#") // else some of it can be this agent's own
-		if ok && gone && (most || clear && alone) && (clear || !lacks && have.Size <= small) {
-			one.edit, one.most, lacks, sure = true, most, true, clear
+		if ok {
+			gone, clear := c.undone(was, held, is, have.By != "" && !strings.HasSuffix(have.By, "#"))
+			if gone && (clear || !lacks && have.Size <= small) {
+				one.edit, lacks, sure = true, true, clear
+			}
 		}
 	}
 	return lacks, sure
 }
 
 // passed keeps what went from a file around an edit that an agent made with a tool of its own:
-// before is what the tool found in it. What a command had taken out by then is a loss like any
-// other. What the tool itself took out of the work of others is kept without a word, as the
-// agent had read it; over says that this was most of it.
-func (c *checkout) passed(ev Event, path string, before []byte, last func() map[string][]byte) (over bool) {
+// before is what the tool found in it, nil when nobody can say, and is what it left. What a
+// command had taken out by then is a loss like any other. What the tool itself took out of the
+// work of others is kept without a word, as the agent had read it.
+func (c *checkout) passed(ev Event, path string, before, is []byte, last func() map[string][]byte) {
 	if before != nil {
 		took, ran := c.whose(ev, path, false)
 		if !ran {
@@ -668,19 +678,40 @@ func (c *checkout) passed(ev Event, path string, before []byte, last func() map[
 		if gone, sure := c.lacks(&one, before, took, ran, last); gone {
 			one.told = ran && sure && !c.meant(took, path, c.Files[path], one)
 			c.keep(ev, []loss{one})
-			return false
+			return
 		}
 	}
-	is, err := read(filepath.Join(c.Top, path))
-	if err != nil || c.Files[path].By == ev.Session {
-		return false
+	if c.Files[path].By == ev.Session {
+		if before != nil || len(c.Busy) == 0 {
+			return
+		}
+		ev = Event{} // a command could have done it
 	}
-	one := loss{path: path}
-	gone, _ := c.lacks(&one, is, ev, false, last)
-	if gone {
+	if gone, _ := c.lacks(&loss{path: path}, is, ev, false, last); gone {
 		c.setAside([]string{path}, false)
 	}
-	return gone && (one.most || !one.edit)
+}
+
+// others says whose work an agent's own tool found in a file.
+func (c *checkout) others(ev Event, path string, before []byte, last func() map[string][]byte) string {
+	was, had := c.Files[path]
+	var known []byte
+	if had {
+		known, _ = os.ReadFile(c.copyOf(path))
+	} else if before != nil {
+		known = last()[path]
+	}
+	switch {
+	case before == nil && !had:
+		return ev.Session
+	case before == nil || bytes.Equal(plainEnds(before), plainEnds(known)):
+		return was.By
+	}
+	by := c.maker(path, 0, ev.Session) // it changed since it was copied
+	if had {
+		by = both(was.By, by)
+	}
+	return by
 }
 
 // settle compares the files with their copies. A copy that has more than the file still has
@@ -688,7 +719,7 @@ func (c *checkout) passed(ev Event, path string, before []byte, last func() map[
 // about between two commands: by one that is still running, an editor or a person.
 func (c *checkout) settle(ev Event, after bool) {
 	var lost []loss
-	last := sync.OnceValue(c.committed)
+	last := sync.OnceValue(func() map[string][]byte { return c.committed() })
 	for path, was := range c.Files {
 		now, info, err := look(filepath.Join(c.Top, path))
 		if err == nil && was.same(now) || err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
@@ -699,6 +730,9 @@ func (c *checkout) settle(ev Event, after bool) {
 		switch {
 		case err != nil:
 			one.gone = true
+			if was.Edit && was.By != took.Session {
+				_, one.edit = last()[path]
+			}
 			one.told = !ran || !c.meant(took, path, was, one)
 		case !info.Mode().IsRegular():
 			one.most = true
@@ -751,7 +785,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 			}
 			continue
 		case one.told && !shown && (one.gone || one.most || one.edit || !soon):
-			to := whom{one.by, one.edit}
+			to := whom{one.by, one.edit && !one.gone}
 			tell[to] = append(tell[to], one.path)
 		case one.edit && !one.told:
 			quiet = append(quiet, one.path)
@@ -785,7 +819,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 		text := fmt.Sprintf("this command deleted or overwrote work that Git does not hold, in %s: %s. It is kept for two weeks. %s", c.Top, sample(paths), back)
 		switch {
 		case to.edit: // the file has gone on, and what it has now can be wanted too
-			text = fmt.Sprintf("this command undid work of somebody else that is not committed, in %s: %s. Their version is kept for two weeks in %s. To keep both changes, add their lines to the file as it is now. %s (that sets aside what came since)",
+			text = fmt.Sprintf("this command undid work of somebody else that is not committed, in %s: %s. Their version is kept for two weeks in %s. To keep both changes, compare the two and make theirs again in the file as it is now. %s (that sets aside what came since)",
 				c.Top, sample(paths), filepath.Join(dir, "files"), back)
 		case to.by == "":
 			text = strings.Replace(text, "this command", "something since the last command", 1)
@@ -939,22 +973,35 @@ func erased(was, is []byte, command string, after bool) (took, sure bool) {
 	return len(without(was, is))*2 > len(lines), true
 }
 
-// undone reports lines of an edit that is not committed that are gone: a command can take out
-// what another agent wrote in a file and leave the rest of it as it was. sure is false when about
-// as much came in its place, or the same words did: that is an edit that somebody went on
-// with, or a formatter.
-func undone(was, held, is []byte) (gone, most, sure bool) {
-	edit := without(was, held)
-	left := without([]byte(strings.Join(edit, "\n")), is)
+// undone reports an edit that is not committed and that a file has lost: lines that it had added
+// are gone, or lines that it had taken out are back. When some of it can be this agent's own, it
+// takes more than half of it. sure is false when somebody went on with the edit: the lines that
+// came instead share words with those that are gone, or are about as many.
+func (c *checkout) undone(was, held, is []byte, alone bool) (lost, sure bool) {
+	added, removed := without(was, held), without(held, was)
+	left := without([]byte(strings.Join(added, "\n")), is)
+	back := len(removed) - len(without([]byte(strings.Join(removed, "\n")), is))
+	if back > 0 && c.moved() {
+		back = 0
+	}
 	instead := without(is, was)
-	took, back := vocabulary(left), vocabulary(instead)
+	took, came := vocabulary(left), vocabulary(instead)
 	same := 0
 	for word := range took {
-		if back[word] {
+		if came[word] {
 			same++
 		}
 	}
-	return len(left) > 2, len(left)*2 > len(edit), len(instead)*2 <= len(left) && same*2 <= len(took)
+	sure = back > 0 || len(left) > 0 && (alone && same == 0 || len(instead)*2 <= len(left) && same*2 <= len(took))
+	lines := len(left) + back
+	return sure && alone || lines > 2 && lines*2 > len(added)+len(removed), sure
+}
+
+// moved reports a commit since the files were last listed: what it has can be the edit itself.
+func (c *checkout) moved() bool {
+	out, _ := c.git(c.Top, "", "log", "-1", "--format=%ct")
+	at, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	return err != nil || at >= c.Seen/int64(time.Second)
 }
 
 func vocabulary(lines []string) map[string]bool {
@@ -970,13 +1017,13 @@ func vocabulary(lines []string) map[string]bool {
 // plainEnds gives a text the line ends that Git keeps it with.
 func plainEnds(text []byte) []byte { return bytes.ReplaceAll(text, []byte("\r\n"), []byte("\n")) }
 
-// committed gives what the last commit has of the edited files that have changed since they were
-// copied.
-func (c *checkout) committed() map[string][]byte {
+// committed gives what the last commit has of these files, and of the edited ones that have
+// changed since they were copied.
+func (c *checkout) committed(also ...string) map[string][]byte {
 	last := map[string][]byte{}
-	var paths []string
+	paths := also
 	for path, was := range c.Files {
-		if now, _, err := look(filepath.Join(c.Top, path)); was.Edit && err == nil && !was.same(now) {
+		if now, _, err := look(filepath.Join(c.Top, path)); was.Edit && (err != nil || !was.same(now)) && !slices.Contains(also, path) {
 			paths = append(paths, path)
 		}
 	}
@@ -1008,15 +1055,23 @@ func (c *checkout) committed() map[string][]byte {
 // without gives the lines of text that other does not have, whatever the space around them.
 func without(text, other []byte) (lines []string) {
 	have := map[string]bool{"": true}
-	for _, line := range bytes.Split(other, []byte("\n")) {
-		have[string(bytes.TrimSpace(line))] = true
+	for line := range strings.SplitSeq(string(other), "\n") {
+		have[strings.Map(letter, line)] = true
 	}
-	for _, line := range bytes.Split(text, []byte("\n")) {
-		if line = bytes.TrimSpace(line); !have[string(line)] {
-			lines = append(lines, string(line))
+	for line := range strings.SplitSeq(string(text), "\n") {
+		if !have[strings.Map(letter, line)] {
+			lines = append(lines, line)
 		}
 	}
 	return lines
+}
+
+// letter drops what a formatter changes in a line.
+func letter(r rune) rune {
+	if unicode.IsSpace(r) || strings.ContainsRune("\"'`,;()", r) {
+		return -1
+	}
+	return r
 }
 
 // read takes a file of the checkout, unless it is no plain file by now or has grown large.
@@ -1447,11 +1502,12 @@ func (c *checkout) take(path string, now known, mode fs.FileMode) bool {
 const tick = 20 * time.Millisecond
 
 // maker gives the agent that made a file at that time: the one whose command was running, or
-// the only one that works here. With several it is "" when nobody can say.
+// the only one that works here. With several it is "" when nobody can say. A time of 0 is any
+// time since the files were last copied.
 func (c *checkout) maker(path string, at int64, agent string) string {
 	var ran, named []string
 	for _, one := range append(slices.Clone(c.Did), c.Busy...) {
-		if at < one.From-int64(tick) || one.To > 0 && at > one.To {
+		if at > 0 && (at < one.From-int64(tick) || one.To > 0 && at > one.To) {
 			continue
 		}
 		ran = append(ran, one.By)
