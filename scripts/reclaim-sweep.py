@@ -402,7 +402,8 @@ def human(n: int) -> str:
 # Those keeps for the tree's own work (OWN_WORK: commits, changes, a vanished
 # remote, a linked worktree of a repo elsewhere) end once the whole tree is
 # write-idle past GIT_WORK_HORIZON_H, 14 days (#2010): none of the 72 kept on
-# 2026-10-25 (21.8 GB) held work found nowhere else. A tree something outside
+# 2026-10-25 (21.8 GB) held work found nowhere else. In /tmp, a disk under 75 GB
+# free ends most of them at 3 days (SHORT_GIT_WORK_HORIZON_H). A tree something outside
 # depends on (a worktree it registers, a work tree or git dir it serves) and
 # one git could not answer for keep for good.
 #
@@ -428,7 +429,24 @@ SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 DAEMON_NAMES = ("claude-{uid}", "cc-daemon-{uid}", "tmux-{uid}",
                 "systemd-private-*", "snap-private-tmp")
 
-# Most severe first: (level, below this many GB free on /, job floor h, tmp floor h).
+# Past this many write-idle hours, work only the tree holds no longer keeps it
+# (#2010). The host already calls /tmp 14-day scratch (tmpfiles.d/tmp.conf),
+# but systemd-tmpfiles ages by atime too, and a tree something reads never
+# ages out under it: on 2026-10-25, 72 trees (21.8 GB) were kept for their own
+# work, the oldest write-idle a month with its HEAD intact, and none held a
+# commit or a change found nowhere else. Write evidence alone counts here. What
+# something outside depends on is kept regardless (git_keeps).
+GIT_WORK_HORIZON_H = 14 * 24
+# The same horizon for /tmp while / has under 75 GB free, for the keeps in
+# TREE_WORK only. The owner chose it on 2026-12-23, when 58 trees (40.6 GiB) were
+# held this way on a disk with 43 GiB left: no commit in them was missing from
+# GitHub or a main checkout, apart from test fixtures' and trial runs'. A few
+# held uncommitted test edits found nowhere else, and that is what this can cost.
+# Job scratch and linked worktrees keep the 14 days.
+SHORT_GIT_WORK_HORIZON_H = 3 * 24
+
+# Most severe first: (level, below this many GB free on /, job floor h, tmp floor
+# h, /tmp git work horizon h).
 # The job floor never drops under 6h: the 76-minute resume above, with margin.
 # Remeasured 2026-11-05 over the 46 job timelines on this host: from a done turn
 # to the next one, p50 0.01h, p99 2h, max 14h; 5 of 1,000 came after more than
@@ -438,11 +456,11 @@ DAEMON_NAMES = ("claude-{uid}", "cc-daemon-{uid}", "tmux-{uid}",
 # /tmp never drops under 24h: 6h instead of 24h measured only ~14 GiB more du on
 # 2026-10-25, and would take scratch a session left that morning.
 PRESSURE_LEVELS = (
-    ("critical", 40, 6, 24),
-    ("high", 75, 24, 48),
-    ("low", 150, 48, 72),
+    ("critical", 40, 6, 24, SHORT_GIT_WORK_HORIZON_H),
+    ("high", 75, 24, 48, SHORT_GIT_WORK_HORIZON_H),
+    ("low", 150, 48, 72, GIT_WORK_HORIZON_H),
 )
-NORMAL_FLOORS_H = (72, 168)
+NORMAL_FLOORS_H = (72, 168, GIT_WORK_HORIZON_H)
 
 # Planning stops examining new candidates after this long. What it skipped is
 # counted and printed, never read as clean; TimeoutStartSec leaves removal the rest.
@@ -466,26 +484,22 @@ GIT_KEEPS_PATH = f"{HOME}/.cache/reclaim-sweep/git-keeps.json"
 # there that no git opens that long loses its HEAD to systemd-tmpfiles, and
 # with no HEAD it holds nothing git could give back.
 GIT_RETRY_S = 30 * DAY
-# Past this many write-idle hours, work only the tree holds no longer keeps it
-# (#2010). The host already calls /tmp 14-day scratch (tmpfiles.d/tmp.conf),
-# but systemd-tmpfiles ages by atime too, and a tree something reads never
-# ages out under it: on 2026-10-25, 72 trees (21.8 GB) were kept for their own
-# work, the oldest write-idle a month with its HEAD intact, and none held a
-# commit or a change found nowhere else. Write evidence alone counts here, and
-# pressure never lowers it. What something outside depends on is kept
-# regardless (git_keeps).
-GIT_WORK_HORIZON_H = 14 * 24
-# The keeps that horizon ends: work only the tree holds, or a tie to a
-# repository outside that loses nothing when the tree goes. A linked worktree's
-# branch is its repository's; deleting the worktree leaves that repository one
-# prunable entry (wt-sweep.sh prunes it), and a commit made there on a detached
-# HEAD is work only the tree holds, like an unpushed one. A reason missing here
-# keeps its tree past the horizon.
-OWN_WORK = frozenset({
+# The keeps a horizon ends: work only the tree holds (TREE_WORK), or a tie to a
+# repository outside that loses nothing when the tree goes (LINKED_ELSEWHERE). A
+# linked worktree's branch is its repository's; deleting the worktree leaves that
+# repository one prunable entry (wt-sweep.sh prunes it), and a commit made there
+# on a detached HEAD is work only the tree holds, like an unpushed one. A reason
+# missing here keeps its tree past every horizon.
+TREE_WORK = frozenset({
     "git: unpushed commits", "git: commits and no remote", "git: a remote that no longer exists",
-    "git: uncommitted changes", "git: files status is told to skip", "git: a .git symlink",
-    "git: a worktree of a repository outside it",
+    "git: uncommitted changes", "git: files status is told to skip",
 })
+LINKED_ELSEWHERE = frozenset({"git: a .git symlink", "git: a worktree of a repository outside it"})
+OWN_WORK = TREE_WORK | LINKED_ELSEWHERE
+# What a remembered verdict was judged by. One saved by an earlier git_keeps is
+# asked again: before 2 (2026-12-23) a tree's own work could hide a linked
+# worktree in it, and before #2010 something outside that depends on it.
+GIT_KEEP_RULES = 2
 
 # Removal re-checks every item against a liveness scan at most this old. A scan
 # costs ~30 ms; one per item would take 2.3 h for the 276,128 entries the first
@@ -624,10 +638,11 @@ BARE_REPO_NAMES = frozenset({"HEAD", "objects", "refs"})
 
 
 def pressure(free: int) -> tuple:
-    """(level, job-scratch floor h, tmp-scratch floor h) for `free` bytes on /."""
-    for level, below_gb, job_h, tmp_h in PRESSURE_LEVELS:
+    """(level, job-scratch floor h, tmp-scratch floor h, /tmp git work horizon h)
+    for `free` bytes on /."""
+    for level, below_gb, *floors in PRESSURE_LEVELS:
         if free < below_gb * GB:
-            return level, job_h, tmp_h
+            return (level, *floors)
     return ("normal",) + NORMAL_FLOORS_H
 
 
@@ -957,9 +972,11 @@ def git_keeps(tree: str, repos: tuple, deadline: float) -> tuple:
     and pushed. Raises _GitOutOfTime when the plan budget runs out first.
 
     What something outside depends on, or git failing to say, ends the asking.
-    Work only the tree holds (OWN_WORK) does not: GIT_WORK_HORIZON_H ends that
-    keep, so the first one found only stops the questions about the tree's own
-    work, and every repository is still asked what depends on it."""
+    Work only the tree holds (OWN_WORK) does not: a horizon ends that keep, so
+    the first one found only stops the questions about the tree's own work, and
+    every repository is still asked what depends on it. A link to a repository
+    elsewhere outranks the rest of it: a disk running short ends TREE_WORK
+    sooner, and that must never take a linked worktree along."""
     until = time.monotonic() + GIT_TREE_BUDGET_S
     own_work = None
 
@@ -971,7 +988,7 @@ def git_keeps(tree: str, repos: tuple, deadline: float) -> tuple:
         if kind == "unopenable":
             continue  # git cannot open it, so it holds nothing git could give back
         if kind == "link":
-            own_work = own_work or "git: a .git symlink"
+            own_work = own_work if own_work in LINKED_ELSEWHERE else "git: a .git symlink"
             continue
         own = kind in ("bare", "module")  # root is the git dir itself
         git_dir = root if own else os.path.join(root, ".git")
@@ -985,7 +1002,8 @@ def git_keeps(tree: str, repos: tuple, deadline: float) -> tuple:
             if not head.startswith(b"gitdir:"):
                 return no_answer()  # a .git file git cannot open
             if not _inside(os.path.join(root, os.fsdecode(head[7:].strip())), tree):
-                own_work = own_work or "git: a worktree of a repository outside it"
+                if own_work not in LINKED_ELSEWHERE:
+                    own_work = "git: a worktree of a repository outside it"
                 continue
 
         def ask(*args):
@@ -1054,9 +1072,11 @@ def git_keeps(tree: str, repos: tuple, deadline: float) -> tuple:
 
 class GitVerdict(NamedTuple):
     """git's answer for one tree: `keep` says why it stays; `let_go` names the
-    keep GIT_WORK_HORIZON_H ended. Neither: every repository is clean and pushed."""
+    keep a horizon ended, `horizon_h` hours long. Neither: every repository is
+    clean and pushed."""
     keep: Optional[str] = None
     let_go: Optional[str] = None
+    horizon_h: int = GIT_WORK_HORIZON_H
 
 
 class _GitKeeps:
@@ -1064,7 +1084,8 @@ class _GitKeeps:
     (GIT_KEEPS_PATH), and a failure no longer than GIT_RETRY_S. A tree it says
     to remove is asked afresh every time. A keep for the tree's own work
     (OWN_WORK) lets the tree go once it is write-idle past GIT_WORK_HORIZON_H,
-    remembered or freshly asked."""
+    or past a shorter horizon the caller gives for TREE_WORK, remembered or
+    freshly asked."""
 
     def __init__(self, path: str):
         self.path = path
@@ -1076,15 +1097,14 @@ class _GitKeeps:
         self.old = old if isinstance(old, dict) else {}
         self.new: dict = {}
         self.judged: set = set()
-        self.asked = self.remembered = self.let_go = 0
+        self.asked = self.remembered = 0
+        self.let_go: Counter = Counter()  # horizon h -> trees it let go
         self.save_error: Optional[str] = None
 
     def _still_holds(self, was, fp, now: float) -> bool:
         if not (isinstance(was, dict) and was.get("fp") == fp and isinstance(was.get("keep"), str)):
             return False
-        # Verdicts saved before #2010 stopped at the first keep, so one for the
-        # tree's own work may hide something outside that depends on it.
-        if was.get("soft") is not (was["keep"] in OWN_WORK):
+        if was.get("rules") != GIT_KEEP_RULES:
             return False
         if was["keep"].startswith("git: no answer"):
             asked = was.get("asked")
@@ -1096,7 +1116,8 @@ class _GitKeeps:
         # Kept for a worktree elsewhere: holds while one of them is still there.
         return isinstance(outside, list) and any(isinstance(p, str) and os.path.lexists(p) for p in outside)
 
-    def keeps(self, tree: str, scan: TreeScan, now: float, deadline: float) -> GitVerdict:
+    def keeps(self, tree: str, scan: TreeScan, now: float, deadline: float,
+              tree_work_horizon_h: int = GIT_WORK_HORIZON_H) -> GitVerdict:
         fp = [list(scan.ident), scan.newest, scan.apparent, [list(r) for r in scan.repos]]
         was = self.old.get(tree)
         if self._still_holds(was, fp, now):
@@ -1110,11 +1131,12 @@ class _GitKeeps:
             self.asked += 1
             if not why:
                 return GitVerdict()
-            self.new[tree] = {"fp": fp, "keep": why, "outside": outside, "soft": why in OWN_WORK,
+            self.new[tree] = {"fp": fp, "keep": why, "outside": outside, "rules": GIT_KEEP_RULES,
                               "asked": now}
-        if why in OWN_WORK and now - scan.newest >= GIT_WORK_HORIZON_H * HOUR:
-            self.let_go += 1
-            return GitVerdict(let_go=why)
+        horizon_h = tree_work_horizon_h if why in TREE_WORK else GIT_WORK_HORIZON_H
+        if why in OWN_WORK and now - scan.newest >= horizon_h * HOUR:
+            self.let_go[horizon_h] += 1
+            return GitVerdict(let_go=why, horizon_h=horizon_h)
         return GitVerdict(keep=why)
 
     def save(self) -> None:
@@ -1133,8 +1155,8 @@ class _GitKeeps:
 
     def evidence(self) -> str:
         said = f"{self.asked} tree(s) asked, {self.remembered} verdict(s) remembered"
-        if self.let_go:
-            said += f", {self.let_go} let go past the {GIT_WORK_HORIZON_H // 24}d horizon"
+        for horizon_h, n in sorted(self.let_go.items()):
+            said += f", {n} let go past the {horizon_h // 24}d horizon"
         return f"{said}; not saved: {self.save_error}" if self.save_error else said
 
 
@@ -1361,7 +1383,8 @@ class ScratchPlan(NamedTuple):
 
 def plan_scratch(now: float, snap, job_floor_h: float, tmp_floor_h: float,
                  budget_s: float = PLAN_BUDGET_S, uid: Optional[int] = None,
-                 keep: Optional[KeepList] = None) -> ScratchPlan:
+                 keep: Optional[KeepList] = None,
+                 tmp_git_horizon_h: int = GIT_WORK_HORIZON_H) -> ScratchPlan:
     uid = os.getuid() if uid is None else uid
     keep = load_keep_list() if keep is None else keep
     deadline = time.monotonic() + budget_s
@@ -1486,7 +1509,7 @@ def plan_scratch(now: float, snap, job_floor_h: float, tmp_floor_h: float,
                 apparent += scan.apparent
                 unshared += scan.unshared
                 if git.let_go:
-                    let_go += f"; {os.path.basename(path)}: {_past_horizon(git.let_go)}"
+                    let_go += f"; {os.path.basename(path)}: {_past_horizon(git)}"
                 else:
                     clean += scan.repos
         except _GitOutOfTime:
@@ -1596,7 +1619,7 @@ def plan_scratch(now: float, snap, job_floor_h: float, tmp_floor_h: float,
         git = GitVerdict()
         if scan.repos:
             try:
-                git = gitk.keeps(path, scan, now, deadline)
+                git = gitk.keeps(path, scan, now, deadline, tmp_git_horizon_h)
             except _GitOutOfTime:
                 unexamined += 1
                 continue
@@ -1610,7 +1633,7 @@ def plan_scratch(now: float, snap, job_floor_h: float, tmp_floor_h: float,
             "unshared_bytes": scan.unshared,
             "idle_hours": round(idle_h, 1), "age_days": round(idle_h / 24, 1),
             "why": f"{whose} scratch, whole tree write-idle past the {tmp_floor_h}h floor"
-                   + (f"; {_past_horizon(git.let_go)}" if git.let_go else _clean_repos(scan.repos)),
+                   + (f"; {_past_horizon(git)}" if git.let_go else _clean_repos(scan.repos)),
             "skip": None, "_ident": scan.ident, "_session": session, "_cutoff": tmp_cutoff,
         })
     gitk.save()
@@ -1618,11 +1641,11 @@ def plan_scratch(now: float, snap, job_floor_h: float, tmp_floor_h: float,
     return ScratchPlan(items, kept, unexamined, evidence)
 
 
-def _past_horizon(why: str) -> str:
-    """What a tree GIT_WORK_HORIZON_H let go says of the keep it no longer honours."""
-    said = (f"write-idle past the {GIT_WORK_HORIZON_H // 24}d horizon, so git's "
-            f"\"{why[len('git: '):]}\" no longer keeps it")
-    if why == "git: a worktree of a repository outside it":
+def _past_horizon(git: GitVerdict) -> str:
+    """What a tree a horizon let go says of the keep it no longer honours."""
+    said = (f"write-idle past the {git.horizon_h // 24}d horizon, so git's "
+            f"\"{git.let_go[len('git: '):]}\" no longer keeps it")
+    if git.let_go == "git: a worktree of a repository outside it":
         said += "; a linked worktree's branch stays in its repository"
     return said
 
@@ -1795,8 +1818,8 @@ def main(argv: list[str] | None = None) -> int:
     skipped = [i for i in items if i["skip"]]
 
     free = free_bytes() if args.free_gb is None else int(args.free_gb * GB)
-    level, job_h, tmp_h = pressure(free)
-    scratch = plan_scratch(now, snap, job_h, tmp_h, keep=keep)
+    level, job_h, tmp_h, tmp_git_h = pressure(free)
+    scratch = plan_scratch(now, snap, job_h, tmp_h, keep=keep, tmp_git_horizon_h=tmp_git_h)
     actionable += scratch.items
     total = sum(i["bytes"] for i in actionable)
 
@@ -1839,7 +1862,7 @@ def main(argv: list[str] | None = None) -> int:
                           "patterns": [w for w, _ in keep.patterns]},
             "scratch": {
                 "pressure": level, "free_bytes": free, "free_measured": args.free_gb is None,
-                "floors_h": {"job": job_h, "tmp": tmp_h},
+                "floors_h": {"job": job_h, "tmp": tmp_h, "tmp_git_work": tmp_git_h},
                 "kept": dict(scratch.kept), "unexamined": scratch.unexamined,
                 "aborted": aborted, "evidence": scratch.evidence,
             },
@@ -1849,7 +1872,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"reclaim-sweep [{mode}]")
         assumed = "" if args.free_gb is None else " (assumed via --free-gb)"
         print(f"  scratch pressure: {level} — {human(free)} free on /{assumed}; "
-              f"floors: job {job_h}h, /tmp {tmp_h}h")
+              f"floors: job {job_h}h, /tmp {tmp_h}h; git work in /tmp {tmp_git_h // 24}d")
         if not actionable and not skipped:
             print("  nothing to reclaim")
         for i in actionable:
