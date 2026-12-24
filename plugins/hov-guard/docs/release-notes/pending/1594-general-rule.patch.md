@@ -1,5 +1,3 @@
-<!-- queued plugin release -->
-
 ## Highlights
 
 - An agent that deletes a project, a queue, a volume or another thing that holds data at a service hov-guard has no rule for is now stopped until it names the thing.
@@ -15,7 +13,7 @@ Also new:
 - Code typed into a command for Python, Node, Ruby, Perl or PHP is read for the commands it hands to a shell.
 - A forced push that goes around hov-guard's `git`, such as `sudo git push --force`, is refused.
 - `gh secret delete`, `gh codespace delete --force`, and deletes in Vault, Databricks, restic, RabbitMQ and Kamal have rules of their own.
-- `podman --remote` and `podman --url` no longer hide a deleted volume.
+- Options in front, such as `podman --remote --url …` or `nerdctl -n prod`, no longer hide a deleted volume.
 
 On 76 dangerous commands for hosted services, written by agents who knew no guard, 0.1.2 saved 20. The version we froze before reading them saved 50, and 0.1.3 saves 63. It stops 12 of the 80 ordinary ones, up from 9: mostly deletes that the provider can undo for some days.
 
