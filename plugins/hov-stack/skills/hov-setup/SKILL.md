@@ -70,7 +70,7 @@ First ask what they want Claude to help with: one multi-select question with the
 2. Working on code (`code`).
 3. Tuning your own Claude setup (`tuning`).
 
-Then, for each group they picked, show a card for each `absent` entry in it, taken from its section below, in the detector's order. Leave out `not-applicable` ones without comment. Then ask which to install, with multi-select questions. A question holds at most four options, so split a group with more than four absent entries into two questions in the detector's order, and give a question with one option a "Not now" option too.
+Then, for each group they picked, show a card for each `absent` entry in it, taken from its section below, in the detector's order. Leave out `not-applicable` ones without comment. Then ask which to install, with multi-select questions. A question holds at most four options, so ask as many questions as the group needs, in the detector's order: nine entries take three. Leave nothing out to save a question. Give a question with one option a "Not now" option too.
 
 Recommend from what the user has told you in this conversation. The CLAUDE.md and rules this session loaded came with hov-stack, so they say nothing about the user: never read them as a sign of what the user knows or does. With nothing else to go on, recommend sign-it in the everyday group and gh in the code group, and nothing in the tuning group. Recommend codex only to someone with a ChatGPT plan, and jeffreys-skills only to someone who says they want to pay for it. Some go together: token-eater needs gh, so when someone picks it without gh, say gh comes with it. Tell them they can type `/hov-setup` again any time to add the rest.
 
@@ -89,11 +89,16 @@ Say so in one line, and again when it's done. Programs (`tool` and `paid-skills`
 
 ## Step 4: get each one working
 
-Take the picked and installed entries in the detector's order, one at a time:
+Which entries to take:
+
+- Everything the user picked in this run, and an entry they named in `$ARGUMENTS`.
+- What was already installed when this run began: name those entries in one line and ask once whether to check they still work. On a no, leave them.
+
+Take them in the detector's order, one at a time:
 
 1. Run its check (in its section) yourself.
 2. If it passes, say so in one line and move on.
-3. If not, say in one sentence what's missing and what happens next. Then do the first step yourself, or hand the user the one step that's theirs and wait. Check again. Move on only when the check passes or they say skip.
+3. If not, say in one sentence what's missing and what happens next. An installed entry that fails its check needs its setup finished, not a new install, so start at the first step in its section that isn't done. Then do that step yourself, or hand the user the one step that's theirs and wait. Check again. Move on only when the check passes or they say skip.
 
 In the commands below, `<install-path>` is the entry's `installPath`, `<version>` is its `version` and `<skill-dir>` is the directory that holds this `SKILL.md`. Installing or updating a plugin changes the first two, so run the detector again after either one and use the new values.
 
@@ -150,22 +155,22 @@ Check:
 
 ```bash
 synthetic-panel --help
-ls ~/.claude/skills/ce-synthetic-panel-beta/SKILL.md
+ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ce-synthetic-panel-beta/SKILL.md"
 ```
 
 Ready means the first prints its commands (`emit-prompts` and `score-reactions`) and the second finds its skill.
 
 1. uv. If its `needs` entry for uv has no `path`, install uv first with that entry's `next` line, then run the detector again.
 2. Say it downloads for a minute or two, then run its `next` line. On Linux that line asks for the version that runs on the computer's main processor; without it the download would be about 5.6 GB.
-3. Its skill, which runs a panel with the user. Fetch it from the same release, at its fixed commit:
+3. Its skill, which runs a panel with the user. Fetch the corrected skill for v0.1.0 at its fixed commit:
 
    ```bash
-   mkdir -p ~/.claude/skills/ce-synthetic-panel-beta
-   curl -fsSL https://raw.githubusercontent.com/StartupBros-com/synthetic-panel/45360394f569fc6666e9af939e21f2d656aeec14/skill/ce-synthetic-panel-beta/SKILL.md -o ~/.claude/skills/ce-synthetic-panel-beta/SKILL.md
+   mkdir -p "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ce-synthetic-panel-beta"
+   curl -fsSL https://raw.githubusercontent.com/StartupBros-com/synthetic-panel/a47b0b06aa27d9d516dcb573093a21bc426a44bf/skill/ce-synthetic-panel-beta/SKILL.md -o "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ce-synthetic-panel-beta/SKILL.md"
    ```
 
 4. Run the check.
-5. Ask the user to type `/reload-skills` so this window picks up the new skill. Then tell them how to use it: type `/ce-synthetic-panel-beta`, and it asks about their customer and the options to compare. Its skill warns that the first scoring run downloads about 1.5 GB; the model it uses by default is about 90 MB, already counted above.
+5. Ask the user to type `/reload-skills` so this window picks up the new skill. Then tell them how to use it: type `/ce-synthetic-panel-beta`, and it asks about their customer and the options to compare.
 
 ### wacli
 
@@ -363,9 +368,10 @@ Check:
 
 ```bash
 wsl-cdp doctor --json
+wsl-cdp read https://example.com --shot <file>.png
 ```
 
-Ready means `"ok": true`. If `wsl-cdp` is not found, try `~/.local/bin/wsl-cdp doctor --json`; its installer puts it there, and that directory may not be on PATH.
+Ready means the first says `"ok": true` and the second prints the page's text ("Example Domain") and saves a picture you can open with the Read tool. Run the second only when the first passes: `doctor` checks the connection, not that a page can be read. If the picture times out, run that line once more before you call it broken: the first one after the browser has sat idle can be slow. If `wsl-cdp` is not found, try `~/.local/bin/wsl-cdp`; its installer puts it there, and that directory may not be on PATH. If `read` says it needs Node 22 or later, help them install that first. If `read` is an unknown command, the copy is old: run `bash "<install-path>/install.sh" --if-older` and check again.
 
 1. If the CLI is installed but the check fails, run `wsl-cdp up` and check again before anything else. After a reboot the bridge is simply down, and `wsl-cdp up` brings it back by opening the agent browser window on Windows. If the check now passes, wsl-cdp is done.
 2. Otherwise ask for `/reload-plugins` if this run has not had one. Then the user types `/wsl-cdp:setup`. It installs what it needs, warns them before the Windows permission prompt they click, asks which browser to use, starts the bridge and hands them their first site logins. Its last step is the check.

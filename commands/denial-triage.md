@@ -6,7 +6,7 @@ Mine recent transcripts for denied tool calls and turn recurring clusters into
 permission-surface proposals. Report first; every settings change stays behind
 its ask gate.
 
-1. Run `python3 ~/.claude/bin/denial-mine.py --days 30 --json` (30d is the
+1. Run `python3 "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/bin/denial-mine.py --days 30 --json` (30d is the
    judgment window). Done when the ranked
    cluster list is in front of the operator.
 2. Qualify each cluster before judging it — each check below killed a wrong
@@ -53,7 +53,7 @@ its ask gate.
    unrecorded gate decisions get re-litigated from scratch next pass.
 6. The re-check does not run itself: the weekly timer that ran the denial
    digest retired 2026-10-17. A week or two after a fix lands, run
-   `python3 ~/.claude/bin/denial-mine.py --digest` (a 7-day summary; its trailing
+   `python3 "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/bin/denial-mine.py --digest` (a 7-day summary; its trailing
    `denials-flagged:N` counts actionable clusters past 3 sessions) or repeat
    step 1. An addressed cluster disappears; one that persists was
    mis-bucketed — escalate it from proposal to investigation.

@@ -446,6 +446,24 @@ class SessionHandoffTests(unittest.TestCase):
         self.assertEqual(packed.returncode, 0, packed.stderr)
         self.assertIn("different worktree", packed.stdout)
 
+    def test_a_custom_config_folder_lists_its_own_sessions(self):
+        custom = self.tmp / "work-profile"
+        custom.mkdir()
+        self._add_claude_session("11111111-work", self.wt)
+        (self.home / ".claude" / "projects").rename(custom / "projects")
+        self._add_claude_session("22222222-home", self.wt)
+
+        def listed(*args, **env):
+            res = run_cli([*args, "list", "--cwd", str(self.wt), "--json"], env={"HOME": str(self.home), **env})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return [s["session_id"] for s in json.loads(res.stdout)["sessions"]]
+
+        self.assertEqual(listed(CLAUDE_CONFIG_DIR=str(custom)), ["11111111-work"])
+        self.assertEqual(listed(CLAUDE_CONFIG_DIR=""), ["22222222-home"])
+        # --home names another home, which this user's setting says nothing about.
+        other = listed("--home", str(self.home), HOME=str(self.tmp), CLAUDE_CONFIG_DIR=str(custom))
+        self.assertEqual(other, ["22222222-home"])
+
     def test_self_exclusion_and_explicit_include_self(self):
         sid = "66666666-6666-4666-8666-666666666666"
         self._add_claude_session(sid, self.wt)

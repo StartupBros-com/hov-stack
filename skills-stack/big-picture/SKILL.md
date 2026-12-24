@@ -23,7 +23,7 @@ out.
 ## 2. Read the parts list
 
 ```bash
-~/.claude/bin/open-deliverable --kit
+"${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/bin/open-deliverable --kit
 ```
 
 It prints every part with an example. Write the page as one `.md` file from those parts, with
@@ -60,7 +60,7 @@ open is a new tab in the operator's browser, so a correction made after opening 
 second one.
 
 ```bash
-~/.claude/bin/open-deliverable --measure <page.md>
+"${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/bin/open-deliverable --measure <page.md>
 ```
 
 `--measure` opens nothing. It prints what the reader faces (words showing, pictures, words
@@ -68,7 +68,7 @@ before the first one) and a `fix:` line for each part that could not be drawn as
 what it names and measure again.
 
 ```bash
-~/.claude/bin/open-deliverable <page.md>
+"${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/bin/open-deliverable <page.md>
 ```
 
 Open the page once, when it is checked and no part needs a fix.

@@ -223,6 +223,22 @@ def reaches_the_checkout(line, pack_names):
     return checkout_path_at(line, pack_names) is not None
 
 
+def fixed_config_lines(text):
+    """Numbers of the lines that run something from ~/.claude itself: any line of a code
+    fence that names it, and an inline command that runs one of the stack's programs there."""
+    hits, fenced = [], False
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif "CLAUDE_CONFIG_DIR" not in line and (
+            re.search(r'(~|\$HOME|\$\{HOME\})"?/\.claude/', line)
+            if fenced
+            else re.search(r'`[^`]*(~|\$HOME|\$\{HOME\})"?/\.claude/(bin|scripts|hooks)/[^`]*`', line)
+        ):
+            hits.append(number)
+    return hits
+
+
 def checkout_references(pack):
     """(skill name, "path:line: text") for every line a pack skill loads that reaches the checkout."""
     names = {p.name for p in pack.iterdir() if p.is_dir()}
@@ -381,6 +397,27 @@ class SkillPackTests(unittest.TestCase):
             "script, move it to skills-stack/ (#47). A <placeholder> or $variable under "
             "skills/ counts, because it can name a pack skill",
         )
+
+    def test_no_loaded_command_line_ignores_a_custom_config_folder(self):
+        # ./setup installs into $CLAUDE_CONFIG_DIR when it is set, so ~/.claude/bin/x is not there.
+        texts = [p for p in (CLAUDE / "commands").rglob("*.md")]
+        for skill in skills() + stack_skills():
+            texts += [p for p in skill.rglob("*.md") if not (p.parent == skill and p.name in UNLOADED)]
+        hits = [
+            f"{path.relative_to(CLAUDE)}:{number}"
+            for path in texts
+            for number in fixed_config_lines(path.read_text(encoding="utf-8"))
+        ]
+        self.assertEqual(hits, [], 'write "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/..." instead')
+
+    def test_fixed_config_matcher_flags_planted_lines(self):
+        fixed = "```bash\nls ~/.claude/skills/x\n```\n   ```\n   $HOME/.claude/bin/x\n   ```\nRun `python3 ~/.claude/bin/x.py`.\n~~~\n\"$HOME\"/.claude/bin/x\n~~~\n"
+        self.assertEqual(fixed_config_lines(fixed), [2, 5, 7, 9])
+        fine = (
+            '```bash\n"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/bin/x"\nls .claude/skills\n```\n'
+            "Global rules live in `~/.claude/CLAUDE.md`.\n"
+        )
+        self.assertEqual(fixed_config_lines(fine), [])
 
     def test_every_stack_skill_reaches_the_checkout(self):
         names = {p.name for p in stack_skills()}
