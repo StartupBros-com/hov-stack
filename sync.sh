@@ -1389,7 +1389,7 @@ reconcile_runtime_env() (
       # interactive /autocompact save for that model is overwritten on the
       # next reconcile (same ownership rule as CLAUDE_CODE_PLUGIN_DIRS);
       # the per-launch override is CLAUDE_CODE_AUTO_COMPACT_WINDOW, which
-      # outranks every settings value (claude-loop.sh sets it for runs).
+      # outranks every settings value.
       # A live map or entry that is not an object (a hand edit) is replaced
       # by the canonical value rather than aborting: this reconcile also
       # carries the permission floor, and one malformed window entry must
