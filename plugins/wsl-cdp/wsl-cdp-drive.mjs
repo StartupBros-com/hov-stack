@@ -857,6 +857,10 @@ const SIGNIN_FN = `(stage, want) => {
   const OTHER = /\\bsign[\\s_-]*up\\b|\\b(signup|create|register|registration|join|subscribe|newsletter|search|filter|delete|remove|pay|buy|order|checkout|save|update|change|reset|recover|invite|transfer|settings)\\b/i;
   const ELSEWHERE = /google|github|gitlab|apple|microsoft|facebook|linkedin|orcid|passkey|\\bsso\\b|single sign|saml|\\b(show|hide|forgot|cancel|back)\\b/i;
   const GO = /\\b(continue|next|submit|verify|confirm|go)\\b/i;
+  const NEW = /\\b(new|choose|create|set|repeat|confirm|re-?enter)[\\s_-]*((a|an|your|the|new|strong)[\\s_-]+)*pass/i;
+  const SETUP = /\\b(enable|activate|turn on|set[\\s-]*up|enrol+|delete|remove|pay|payment|transfer)\\b/i;
+  // On the page after a password: it was wrong, or a person has more to do.
+  const NOT_YET = /\\b(wrong|incorrect|invalid|bad|unknown)\\s+(user|name|pass|log|credential|e-?mail|code|sign)|\\b(did|does|do)(n.t| not) (match|recogni[sz]e)|\\btry again\\b|\\btoo many\\b|\\b(check|open) your (e-?mail|inbox|phone)|\\b(sent|mailed) (you )?(an?|the) (e-?mail|link|code|message)|\\b(approve|verify|confirm) (this|that|your|the|it|you)\\b/i;
   const seen = (e) => {
     const r = e.getBoundingClientRect();
     return r.width > 4 && r.height > 4 && !e.closest("[aria-hidden=true], [inert]") && e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
@@ -885,26 +889,44 @@ const SIGNIN_FN = `(stage, want) => {
     return found.find((b) => IN.test(says(b))) || sends.find((b) => GO.test(says(b))) || sends[0] || found.find((b) => GO.test(says(b))) || null;
   };
   const cards = all(TEXT).some((e) => /^cc-/.test(e.autocomplete) || /card.?(number|no\\b)|\\b(cvv|cvc|csc)\\b/i.test(hint(e)));
-  const signed = Array.from(document.querySelectorAll("a, button, [role=button], [role=menuitem], form[action]")).some((e) => OUT.test(e.tagName === "FORM" ? path(e.getAttribute("action")).join(" ") : e.textContent.slice(0, 80) + " " + (e.getAttribute("aria-label") || "") + " " + path(e.getAttribute("href")).join(" ")));
+  const outs = Array.from(document.querySelectorAll("a, button, input[type=submit], [role=button], [role=menuitem], form[action]")).filter((e) => OUT.test(e.tagName === "FORM" ? path(e.getAttribute("action")).join(" ") : (e.textContent || e.value || "").slice(0, 80) + " " + (e.getAttribute("aria-label") || "") + " " + path(e.getAttribute("href")).join(" ")));
 
+  // The headings that speak for a field: the page's own, those in its form, and
+  // the last one before it.
+  const heads = (field, root) => {
+    const H = "h1, h2, h3, h4, legend, [role=heading]";
+    const above = all(H).filter((h) => h.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING).slice(-1);
+    return all("h1").concat(all(H, root), above).map((h) => h.innerText);
+  };
   // Why the form around this field is not one to fill in; "" when it is.
   const why = (field) => {
     const root = scope(field);
     const b = button(root);
     const words = b ? says(b) : "";
     const inside = all("input[type=password]", root).filter((e) => !isCode(e));
-    const heads = all("h1").concat(all("h2, h3, legend", root)).map((h) => h.innerText);
-    const paths = [path(location.href), path(root.tagName === "FORM" ? root.getAttribute("action") : "")];
+    const titles = heads(field, root);
+    const action = path(root.tagName === "FORM" ? root.getAttribute("action") : "");
+    const paths = path(location.href).concat(action);
     if (cards) return "asks for a payment card";
-    if (inside.length > 1 || inside.some((e) => e.autocomplete === "new-password")) return "makes an account or changes a password";
+    if (inside.length > 1 || inside.some((e) => e.autocomplete === "new-password" || NEW.test(hint(e)))) return "makes an account or changes a password";
     if (OTHER.test(words) && !IN.test(words)) return "is for something else, by its button";
-    if (paths.flat().some((s) => OTHER.test(s) && !IN.test(s))) return "is for something else, by its address";
-    if (heads.some((h) => /sign[\\s-]*up|\\b(create|register|reset|change|delete|confirm|checkout|payment)\\b/i.test(h) && !IN.test(h))) return "is for something else, by its heading";
+    if (paths.some((s) => (OTHER.test(s) && !IN.test(s)) || /^(password[-_]?)?expired$/i.test(s))) return "is for something else, by its address";
+    if (titles.some((h) => (/sign[\\s-]*up|\\b(create|register|join|reset|change|delete|confirm|checkout|payment)\\b/i.test(h) && !IN.test(h)) || NEW.test(h))) return "is for something else, by its heading";
     if (!b && root.tagName !== "FORM") return "has no button to press";
+    if (words && !IN.test(words) && !GO.test(words)) return "does not say that it signs you in";
     // Once the user name is in, the next page need not say it again.
     if (stage === 1) return "";
-    if (!IN.test(words) && !paths.flat().some((s) => IN_PATH.test(s))) return "does not say that it signs you in";
-    return signed ? "is on a page that shows you signed in already" : "";
+    // A user name alone could be a newsletter or a search box, also on a page
+    // whose address says login, so there the form itself has to say it.
+    const own = IN.test(words) || titles.some((h) => IN.test(h) && h.length < 60) || (root.tagName === "FORM" && root.hasAttribute("action") && action.some((s) => IN_PATH.test(s)));
+    const named = /\\busername\\b/.test(field.autocomplete) || /^(user_?name|login|identifier)$/i.test(field.name || field.id);
+    if (!own && !(field.type === "password" ? paths.some((s) => IN_PATH.test(s)) : named && paths.some((s) => IN_PATH.test(s)))) return "does not say that it signs you in";
+    return outs.length ? "is on a page that shows you signed in already" : "";
+  };
+  const whyCode = (field) => {
+    const root = scope(field);
+    const b = button(root);
+    return cards || outs.some(seen) || [b ? says(b) : "", ...heads(field, root)].some((t) => SETUP.test(t));
   };
 
   const texts = all(TEXT);
@@ -916,13 +938,21 @@ const SIGNIN_FN = `(stage, want) => {
     ? texts.filter((e) => !isCode(e) && scope(e) === scope(password) && (password.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_PRECEDING)).sort((a, b) => isUser(a) - isUser(b)).pop()
     : passwords.length ? undefined : users.find((e) => why(e) === "");
   // A code alone is only for a sign-in whose password login itself has sent.
-  const step = password ? "password" : stage === 2 && code && !cards ? "code" : username ? "username" : passwords.length || users.length ? "other" : "none";
+  const step = password ? "password" : stage === 2 && code && !whyCode(code) ? "code" : username ? "username" : passwords.length || users.length ? "other" : "none";
   const field = password || (step === "code" ? code : username);
   const root = field ? scope(field) : null;
   if (want === "username") return username && !username.readOnly && !username.disabled ? username : null;
   if (want === "password") return password || null;
   if (want === "code") return code && (step === "code" || (password && scope(code) === scope(password))) ? code : null;
   if (want === "remember") return root ? all("input[type=checkbox]", root).find((e) => !e.checked && /remember|stay.{0,8}(signed|logged)|keep.{0,8}(signed|logged)/i.test(hint(e))) || null : null;
+  // A form with no method would put the password in the page's address.
+  if (want === "post") {
+    if (root && root.tagName === "FORM") {
+      if ((root.getAttribute("method") || "").toLowerCase() !== "post") root.setAttribute("method", "post");
+      for (const b of document.querySelectorAll("[formmethod]")) if (b.form === root) b.removeAttribute("formmethod");
+    }
+    return null;
+  }
   if (want === "button") { const b = root && button(root); return b && !b.disabled && b.getAttribute("aria-disabled") !== "true" ? b : null; }
 
   // A test for a person that nobody has passed yet.
@@ -931,7 +961,9 @@ const SIGNIN_FN = `(stage, want) => {
     (all("iframe").some((e) => /recaptcha|hcaptcha|arkoselabs|challenges\\.cloudflare/i.test(e.src) && !/size=invisible/.test(e.src) && e.getBoundingClientRect().height > 40) && !value("[name=g-recaptcha-response], [name=h-captcha-response], [name=cf-turnstile-response]")) ||
     (!!document.querySelector("[name=cf-turnstile-response]") && !value("[name=cf-turnstile-response]"));
   return {
-    step, robot, signed,
+    step, robot,
+    // Seen, not only somewhere in the page: many keep a hidden menu ready.
+    signed: outs.some(seen) && !code && !NOT_YET.test(document.body.innerText),
     why: step === "other" ? why(passwords[0] || users[0]) : "",
     button: !!(root && button(root)),
     boxes: !!code && code.maxLength === 1,
@@ -939,13 +971,6 @@ const SIGNIN_FN = `(stage, want) => {
   };
 }`;
 
-// Set in the page right before a password is sent. A form with no method sends
-// what it holds in the page's address unless the page's own script steps in;
-// this listener is the last to run, and stops the ones no script stopped.
-const HOLD_GET_JS = `window.addEventListener("submit", (e) => {
-  const how = (e.submitter && e.submitter.getAttribute("formmethod")) || e.target.getAttribute("method") || "get";
-  if (!e.defaultPrevented && how.toLowerCase() !== "post") { e.preventDefault(); window.__wslCdpHeld = true; }
-});`;
 const WIPE_JS = `for (const e of document.querySelectorAll("input[type=password]")) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(e, "");
   e.dispatchEvent(new Event("input", { bubbles: true }));
@@ -999,7 +1024,7 @@ function savedLogin(host) {
 }
 
 // One line for every password sent ("sent"), and one for how it ended when that
-// is known: "signed-in", "refused", or "not-sent" when it never left the page.
+// is known: "signed-in", or "refused", which is also a page that did not go on.
 const LOGIN_LOG = () => join(tabs.stateRoot(), "logins.log");
 function noteLogin(host, outcome) {
   appendFileSync(LOGIN_LOG(), `${JSON.stringify({ at: new Date().toISOString(), host, outcome, owner: ME ? ME.owner : null })}\n`, { mode: 0o600 });
@@ -1059,11 +1084,6 @@ function lockLogin(host) {
 
 async function login(cdp, t, { retry }) {
   await cdp.send("Page.enable");
-  await cdp.send("Network.enable");
-  let requests = 0;
-  cdp.on("Network.requestWillBeSent", () => {
-    requests += 1;
-  });
   const handOver = (why) => new Error(`${why}. Ask the person to finish it in ${tabWhere(t)}`);
   const sent = new Set();
   const hosts = new Set();
@@ -1173,16 +1193,16 @@ async function login(cdp, t, { retry }) {
         if (step === "password") {
           const box = await field("remember").catch(() => null);
           if (box) await clickAt(cdp, box.x, box.y).catch(() => {});
+          await field("post");
           await put("password", saved.password, page);
           if (withCode) await putCode(String(saved.totp), page);
-          await evaluate(cdp, HOLD_GET_JS);
+          await field("post");
           hosts.add(host);
           noteLogin(host, "sent");
         }
       }
       sent.add(step);
       const then = step === "username" ? 1 : 2;
-      requests = 0;
       // Many code pages send themselves at the last digit.
       let next = step === "code" ? await signinStep(cdp, page, then, 2500) : null;
       if (!next || next.stuck) {
@@ -1190,13 +1210,6 @@ async function login(cdp, t, { retry }) {
         next = await signinStep(cdp, page, then, LOGIN_STEP_MS);
       }
       stage = then;
-      if (step === "password" && next.doc === page.doc) {
-        const why = (await evaluate(cdp, "!!window.__wslCdpHeld")) ? "its form would put the password in the page's address" : requests === 0 ? "pressing its button did nothing" : "";
-        if (why) {
-          noteLogin(host, "not-sent");
-          throw handOver(`the password was not sent to ${host}: ${why}`);
-        }
-      }
       if (next.stuck) {
         if (next.robot) throw handOver(`${host} wants proof that a person is there`);
         if (step === "password") noteLogin(host, "refused");

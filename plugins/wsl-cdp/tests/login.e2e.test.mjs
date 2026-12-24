@@ -58,7 +58,7 @@ const app = (then, { fields = USER + PW, button = "Sign in" } = {}) => page(`<di
 const SITES = {
   one: { "/login": form(`<input type="password" name="trap" style="display:none">${USER}${PW}<label><input type="checkbox" name="remember"> Remember me</label>`, "Submit"), next: { "/login": "/home" } },
   steps: {
-    "/login": form('<input type="email" name="email" value="old@example.com">', "Continue"),
+    "/login": form('<input type="email" name="email" value="old@example.com" autocomplete="username">', "Continue"),
     "/password": form(PW, "Continue"),
     "/code": form('<input name="otp" autocomplete="one-time-code" inputmode="numeric">', "Verify"),
     next: { "/login": "/password", "/password": "/code", "/code": "/home" },
@@ -72,25 +72,39 @@ const SITES = {
   samepage: { "/login": form(`${USER}${PW}<input name="otp" aria-label="One-time code">`), next: { "/login": "/home" } },
   bare: { "/": page(`${USER}${PW}<div role="button" tabindex="0" onclick="fetch('/api', { method: 'POST', body: document.getElementById('pw').value }).then(() => (location = '/home'))">Log in</div>`) },
   social: { "/login": form(`<button name="via" value="google">Sign in with Google</button>${USER}${PW}`), next: { "/login": "/home" } },
+  noget: { "/login": form(USER + PW, "Sign in", ""), next: { "/login": "/home" } },
+  noget2: { "/login": page(`<form>${USER}${PW}<button type="button" onclick="this.form.submit()">Sign in</button></form>`), next: { "/login": "/home" } },
+  noget3: { "/login": page(`<form onsubmit="event.stopPropagation()">${USER}${PW}<button formmethod="get">Sign in</button></form>`), next: { "/login": "/home" } },
   // Refusals, in the shapes sites give them.
   refused: { "/login": form(USER + PW), next: { "/login": "/login" } },
   quiet: { "/login": app("") },
-  back: { "/login": form(USER, "Next"), "/password": form(PW), next: { "/login": "/password", "/password": "/login" } },
+  back: { "/login": form(`<h1>Sign in</h1>${USER}`, "Next"), "/password": form(PW), next: { "/login": "/password", "/password": "/login" } },
   slow: { "/login": app("const all = f.querySelectorAll('input,button'); all.forEach((e) => (e.disabled = true)); await wait(3000); all.forEach((e) => (e.disabled = false));") },
   spinner: { "/login": app("const was = app.innerHTML; app.innerHTML = 'one moment'; await wait(2500); app.innerHTML = was + 'Wrong password';") },
   vague: { "/login": form(USER + PW), "/no": page("Incorrect password"), next: { "/login": "/no" } },
+  approve: { "/login": form(USER + PW), "/wait": page('<p>Check your email to approve this device.</p><a href="/logout">Log out</a>'), next: { "/login": "/wait" } },
+  hidden: { "/login": form(USER + PW), "/no": page('<p>We could not let you in</p><a href="/logout" style="display:none">Sign out</a>'), next: { "/login": "/no" } },
+  wrong: { "/login": form(USER + PW), "/no": page('<p>Wrong password</p><a href="/logout">Sign out</a>'), next: { "/login": "/no" } },
+  setup: { "/login": form(USER + PW), "/dash": page('<a href="/logout">Sign out</a><h2>Two-factor</h2><form method="post"><input name="c" aria-label="Verification code"><button>Verify</button></form>'), next: { "/login": "/dash", "/dash": "/home" } },
+  setup2: { "/login": form(USER + PW), "/dash": page('<h2>Two-factor</h2><form method="post"><input name="c" aria-label="Verification code"><button>Enable</button></form>'), next: { "/login": "/dash", "/dash": "/home" } },
   race: { "/login": form(USER + PW), next: { "/login": "/login" } },
   // Nothing may be sent on these.
   signup: { "/": form(USER + PW + '<input type="password" name="again">', "Go") },
   signup1: { "/login": form(`<h2>Create your account</h2>${USER}${PW}`, "Continue") },
   signup2: { "/login": form(USER + '<input type="password" name="pw" autocomplete="new-password">') },
+  join: { "/login": form(`<h2>Join Acme</h2>${USER}${PW}`, "Continue") },
+  start: { "/login": form(USER + PW, "Get started") },
+  expired: { "/login/expired": form(PW, "Continue") },
+  renew: { "/login": page(`<h2>Set a new password</h2><form method="post">${PW}<button>Continue</button></form>`) },
+  renew2: { "/login": form('<label>New password <input type="password" name="pw"></label>', "Continue") },
+  social2: { "/login": page('<button>Sign in with Google</button><form method="post"><input type="email" name="email" placeholder="Your email"><button>Go</button></form>') },
+  social3: { "/login": page('<button>Sign in with Google</button><form method="post"><input name="user" placeholder="Find a user"><button>Go</button></form>') },
   news: { "/login": form('<input type="email" name="email">', "Subscribe") },
   find: { "/": form('<input name="user" placeholder="Search users">', "Go") },
   remove: { "/": page(`<a href="/logout">Log out</a><form method="post">${PW}<button>Confirm</button></form>`) },
   smtp: { "/settings/mail": form(USER + PW, "Save") },
   pay: { "/login": form(`${USER}${PW}<input name="cvc" aria-label="Security code">`, "Pay now") },
   robot: { "/login": form(`${USER}${PW}<input type="hidden" name="cf-turnstile-response">`) },
-  noget: { "/login": form(USER + PW, "Sign in", "") },
   dead: { "/login": page(`<form method="post">${USER}${PW}<button type="button">Sign in</button></form>`) },
   none: { "/login": form(USER + PW) },
   broken: { "/login": form(USER + PW) },
@@ -207,14 +221,15 @@ const signsIn = (name, want) => async () => {
   assert.deepStrictEqual(outcomes(name), ["sent", "signed-in"]);
 };
 // The password goes out once, and the next call does not send it again.
-const onceOnly = (name, says, outcome) => async () => {
+const onceOnly = (name, says, outcome, times = 1) => async () => {
   const r = await login(name);
   assert.strictEqual(r.code, 1, r.out);
   assert.match(r.err, says);
   const again = await login(name);
   assert.strictEqual(again.code, 1, again.out);
   assert.match(again.err, /not sent again/);
-  assert.deepStrictEqual([passwords(name), outcomes(name)], [1, outcome]);
+  assert.deepStrictEqual([passwords(name), outcomes(name)], [times, outcome]);
+  assert.ok(!seen.some((x) => x.host.startsWith(`${name}.`) && x.body.includes(CODE)), "no code was sent");
 };
 const leavesAlone = (name, says) => async () => {
   const r = await login(name);
@@ -233,6 +248,15 @@ const CASES = {
   "a code on the same page as the password": signsIn("samepage", [["/login", { ...both, otp: CODE }]]),
   "no form, only a button": signsIn("bare", [["/api", { [PASSWORD.split("&")[0]]: "", [PASSWORD.split("&")[1]]: "" }]]),
   "the form's own button, not Sign in with Google above it": signsIn("social", [["/login", both]]),
+  "a form with no method keeps the password out of the address": signsIn("noget", [["/login", both]]),
+  "so does one that a script sends": signsIn("noget2", [["/login", both]]),
+  "and one that hides its submit event": signsIn("noget3", [["/login", both]]),
+  "a button after which nothing is seen to happen": onceOnly("dead", /did not go on after the password/, ["sent", "refused"], 0),
+  "a page that waits for an approval, with a sign-out link": onceOnly("approve", /nothing on the page shows that you are signed in/, ["sent"]),
+  "a sign-out link that is not showing": onceOnly("hidden", /nothing on the page shows that you are signed in/, ["sent"]),
+  "a page that says the password is wrong, with a sign-out link": onceOnly("wrong", /nothing on the page shows that you are signed in/, ["sent"]),
+  "a code asked for by a settings form after signing in": onceOnly("setup", /nothing on the page shows that you are signed in/, ["sent"]),
+  "a code that would switch something on": onceOnly("setup2", /nothing on the page shows that you are signed in/, ["sent"]),
   "refused by the same page again": onceOnly("refused", /did not take the saved login/, ["sent", "refused"]),
   "refused with no new page": onceOnly("quiet", /did not go on after the password/, ["sent", "refused"]),
   "refused by going back to the user name": onceOnly("back", /did not take the saved login/, ["sent", "refused"]),
@@ -248,8 +272,13 @@ const CASES = {
   "a settings form with a user and a password": leavesAlone("smtp", /for something else/),
   "a form with a card's security code": leavesAlone("pay", /payment card/),
   "a test for a person": leavesAlone("robot", /proof that a person is there, so nothing was typed/),
-  "a form that would put the password in the address": leavesAlone("noget", /would put the password in the page's address/),
-  "a button that does nothing": leavesAlone("dead", /pressing its button did nothing/),
+  "a form for a new account, by its heading alone": leavesAlone("join", /for something else, by its heading/),
+  "a form for a new account, by its button alone": leavesAlone("start", /does not say that it signs you in/),
+  "a new password, by the address": leavesAlone("expired", /for something else, by its address/),
+  "a new password, by the heading above the form": leavesAlone("renew", /for something else, by its heading/),
+  "a new password, by the field": leavesAlone("renew2", /makes an account or changes a password/),
+  "an email box on a page that signs in with Google": leavesAlone("social2", /does not say that it signs you in/),
+  "a user search on a page that signs in with Google": leavesAlone("social3", /does not say that it signs you in/),
   "a host with nothing saved": leavesAlone("none", /no login is saved for none\.test/),
   "a login program that fails, and complains with the password": leavesAlone("broken", /login program .* failed \(exit 4\)/),
   "a field that cuts the password short": leavesAlone("cut", /did not go into its field whole/),
