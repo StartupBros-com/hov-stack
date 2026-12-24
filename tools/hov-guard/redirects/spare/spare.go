@@ -69,7 +69,7 @@ var scratch = func(path string) (is, idle bool) {
 	where := keep.Here()
 	// A Mac's own names for them are links, and a command's text has those names.
 	for _, root := range append(where.Scratch, "/tmp", "/var/tmp", "/var/folders") {
-		if strings.HasPrefix(path, root+"/") {
+		if path == root || strings.HasPrefix(path, root+"/") {
 			return true, true
 		}
 	}
