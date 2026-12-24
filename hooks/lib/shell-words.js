@@ -3,7 +3,7 @@
 // Shared small lexer; input is one executedPieces text, with bodies removed.
 // Legacy mode retains the public heavy/shape tokenizer contract.
 // preserveWords adds parallel ops/meta arrays. A word's meta records lexical
-// assignment/quoting and its static fragments, separated by live substitutions.
+// assignment and quoting.
 // The string keeps a $() marker for each already-scanned substitution so a
 // fresh -c payload retains its full word without rescanning removed heredocs.
 function readBacktick(command, start) {
@@ -98,8 +98,6 @@ function shellTokens(command, { preserveWords = false } = {}) {
   let embedded = [];
   let wordStart = -1;
   let quoted = false;
-  let fragments = [];
-  let fragParts = [];
   const ops = [];
   const meta = [];
   const begin = (at) => {
@@ -107,7 +105,6 @@ function shellTokens(command, { preserveWords = false } = {}) {
   };
   const append = (text) => {
     currentParts.push(text);
-    fragParts.push(text);
   };
   const push = (token, op = false, info = { op }) => {
     tokens.push(token);
@@ -124,17 +121,13 @@ function shellTokens(command, { preserveWords = false } = {}) {
     // Output is unknown. Keep its place in the argv word, but never rescan
     // the already-scanned heredoc opener in a fresh shell payload.
     currentParts.push('$()');
-    fragments.push(fragParts.join(''));
-    fragParts = [];
     started = true;
   };
   const flush = () => {
     if (started) {
-      fragments.push(fragParts.join(''));
       push(currentParts.join(''), false, {
         op: false,
         quoted,
-        fragments,
         assignment: isAssignmentAt(command, wordStart),
       });
     }
@@ -144,8 +137,6 @@ function shellTokens(command, { preserveWords = false } = {}) {
     started = false;
     wordStart = -1;
     quoted = false;
-    fragments = [];
-    fragParts = [];
   };
 
   for (let i = 0; i < command.length; i += 1) {
