@@ -16,7 +16,8 @@ or is refused again and again, loop-breaker steps in:
   **Dismiss**.
 
 A success clears the count, so a retry that works is never punished. Each
-subagent is counted on its own. Everything resets at the start of each turn.
+subagent is counted on its own, and so is each teammate. An agent's counts reset
+at the start of each of its turns, and a subagent's also when its turn ends.
 
 ## Why a mod and not a hook
 
@@ -67,8 +68,8 @@ counts as a new call. It cannot tell a legitimate poll loop from a stuck one
 unless the failure says so in its first 400 characters (`deferred`, a rate
 limit): for a command that polls on purpose, such as `gh pr checks` while
 checks are pending, allowlist the tool, add its wording to `retryLater`, or
-raise `threshold`. A refused call stays refused until the next turn starts or
-a different call succeeds; `d` Dismiss clears the band, not the count.
+raise `threshold`. A refused call stays refused until that agent's next turn
+starts or a different call succeeds; `d` Dismiss clears the band, not the count.
 
 ## Develop
 

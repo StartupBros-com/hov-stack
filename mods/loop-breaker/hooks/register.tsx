@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 import {
   MAX_KEYS,
@@ -24,6 +24,9 @@ export { DEFAULT_RETRY_LATER, RETRY_LATER_HEAD, fnv1a, stable } from './core'
  * hint Claude reads. At `threshold` failures the next identical attempt is
  * refused before it runs, with a reason Claude can act on. The band above
  * the prompt shows how bad it is and offers Stop and rethink.
+ *
+ * Subagents and teammates are counted apart: an agent's turn clears only its own
+ * counts, and the band when the band is its own.
  */
 
 const worst = atom({ plugin: 'loop-breaker', key: 'worst' } as const, 0)
@@ -55,6 +58,26 @@ function failureTextOf(ran: { deny?: string; text?: string; result?: unknown }):
   }
 }
 
+/** The agent whose run the band shows. */
+type Band = { agent: string }
+
+/** Forget one agent's counts, and the band when it shows that agent. */
+async function forget($: EngineInterface, fails: Map<string, number>, band: Band, agent: string) {
+  // callKey starts a key with the agent and a NUL.
+  for (const key of fails.keys()) if (key.startsWith(`${agent}\u0000`)) fails.delete(key)
+  if (agent !== band.agent) return
+  await update($, worst, () => 0)
+  await update($, lastTool, () => null)
+}
+
+/** Raise the band to `level`; it becomes `agent`'s unless another's run is worse. */
+async function raise($: EngineInterface, band: Band, agent: string, level: number) {
+  await update($, worst, w => {
+    if (level >= w) band.agent = agent
+    return Math.max(w, level)
+  })
+}
+
 export const register: Register = (on, options) => {
   const threshold = thresholdOf(options.threshold)
   const allow = allowOf(options.allow)
@@ -62,18 +85,20 @@ export const register: Register = (on, options) => {
 
   /** Failures per call key, this turn. Module-level: a reload starts clean, which is fine. */
   const fails = new Map<string, number>()
+  /** The main loop's turn, which Stop and rethink ends. */
   let turnId: string | null = null
+  const band: Band = { agent: 'main' }
 
   on('turn.start', async ($, e, next) => {
-    turnId = e.turnId
-    fails.clear()
-    await update($, worst, () => 0)
-    await update($, lastTool, () => null)
+    if (!e.agentId) turnId = e.turnId
+    await forget($, fails, band, e.agentId ?? 'main')
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (!e.agentId) turnId = null
+    // A finished subagent starts no further turn to clear what it left.
+    if (e.agentId) await forget($, fails, band, e.agentId)
+    else turnId = null
     return next(e)
   })
 
@@ -84,7 +109,7 @@ export const register: Register = (on, options) => {
     const seen = fails.get(key) ?? 0
 
     if (seen >= threshold) {
-      await update($, worst, w => Math.max(w, threshold + 1))
+      await raise($, band, e.agentId ?? 'main', threshold + 1)
       await update($, lastTool, () => e.tool)
       $.ui.toast(brokenToast(e.tool, seen))
       return { deny: refusedText(e.tool, seen) }
@@ -107,7 +132,7 @@ export const register: Register = (on, options) => {
       if (oldest !== undefined) fails.delete(oldest)
     }
     fails.set(key, count)
-    await update($, worst, w => Math.max(w, count))
+    await raise($, band, e.agentId ?? 'main', count)
 
     if (count === threshold - 1 && ran.deny === undefined) {
       return {
