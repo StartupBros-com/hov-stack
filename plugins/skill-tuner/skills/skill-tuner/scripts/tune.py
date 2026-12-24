@@ -5,7 +5,7 @@ The CLI skeleton, the guarded adapter, and the report/resume machinery every
 skill-tuner eval shares. Python 3 standard library only (KTD1) -- no
 third-party imports anywhere.
 
-Subcommands: routing-parity, probe, gate, endtask, report, verify, compare.
+Subcommands: routing-parity, probe, gate, endtask, verify, compare.
 Resume is a flag (--resume RUN_ID) on the eval subcommands, not a subcommand
 of its own. There is no doctor subcommand here -- doctor is a separate shell
 script in a later unit.
@@ -857,20 +857,6 @@ def _config_from_targets(args: argparse.Namespace) -> dict[str, Any]:
     return config
 
 
-def _cmd_report(args: argparse.Namespace) -> int:
-    run_dir = args.reports_dir / args.run_id
-    trials = read_jsonl(run_dir / "trials.jsonl")
-    if args.conditions:
-        conditions = tuple(args.conditions)
-    else:
-        conditions = tuple(sorted({row.get("condition") for row in trials if row.get("condition")}))
-    if len(conditions) != 2:
-        raise ValueError(f"report requires exactly two conditions, found: {conditions}")
-    write_report(run_dir, trials, conditions)  # type: ignore[arg-type]
-    print(f"Wrote report for {args.run_id}")
-    return 0
-
-
 def _cmd_verify(args: argparse.Namespace) -> int:
     """Re-read a finished run's manifest and report what has moved since.
 
@@ -1337,12 +1323,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Non-inferiority margin in pass_rate per case — always yours to state",
     )
     endtask_cmd.set_defaults(handler=_cmd_endtask)
-
-    report = subparsers.add_parser("report", help="Rebuild report.json/report.md for a run")
-    report.add_argument("run_id")
-    report.add_argument("--reports-dir", type=Path, default=DEFAULT_REPORTS_DIR)
-    report.add_argument("--conditions", nargs=2, metavar=("A", "B"), default=None)
-    report.set_defaults(handler=_cmd_report)
 
     verify = subparsers.add_parser(
         "verify",

@@ -434,7 +434,7 @@ class CaseLoadingTest(unittest.TestCase):
 
 
 class CliParserTest(unittest.TestCase):
-    """Subcommand CLI: routing-parity, probe, report. No doctor subcommand."""
+    """Subcommand CLI: routing-parity, probe. No doctor or report subcommand."""
 
     def test_parser_parses_known_subcommands(self):
         parser = tune.build_parser()
@@ -445,9 +445,6 @@ class CliParserTest(unittest.TestCase):
 
         args = parser.parse_args(["probe", "--cases", "y.jsonl", "--resume", "run-123"])
         self.assertEqual("run-123", args.resume)
-
-        args = parser.parse_args(["report", "run-abc"])
-        self.assertEqual("run-abc", args.run_id)
 
     def test_parser_rejects_unknown_subcommand(self):
         parser = tune.build_parser()

@@ -24,7 +24,7 @@ to turn the pile into fixes:
 
 | | |
 |---|---|
-| Capture | A `PostToolUseFailure` hook logs every hard tool failure automatically, at zero token cost |
+| Capture | A `PostToolUseFailure` hook logs tool failures automatically, at zero token cost, and leaves out the ones that say nothing: an interrupt, a bare exit code, a failing `grep`, `diff` or `test` |
 | Rank | Signatures sort by **distinct sessions hit**, so repetition drives priority |
 | Fold | Related signatures group into a causal **family**, so a cause gets one fix rather than one filing per spelling |
 | File | One family at a time carries an evidence dossier into a filed, tracked work item |
@@ -43,14 +43,22 @@ to turn the pile into fixes:
 
 ## Quick example
 
+In Claude Code, ask for any of these in words, or type `/papercut:papercut`: Claude runs the
+plugin's own copy. To type them in a terminal, link that copy once. If you ran `./setup`, `papercut` is already linked.
+
+```bash
+mkdir -p ~/.local/bin
+ln -s ~/.claude/plugins/marketplaces/hov/plugins/papercut/scripts/papercut ~/.local/bin/papercut
+```
+
 ```bash
 # after a few days of normal agent work:
-python3 -m papercut list --days 7          # ranked: which friction, how many sessions
-python3 -m papercut show "no_such_file:config.yaml"   # every occurrence of one signature
-python3 -m papercut add -m "the export flag silently truncates at 1000 rows; the docs never say so"
-python3 -m papercut rollup --days 7        # report: what is over threshold, verification state
-python3 -m papercut triage --days 30       # draft evidence dossiers for the worst families
-python3 -m papercut adopt my-family        # validate the dossier, file the work item
+papercut list --days 7          # ranked: which friction, how many sessions
+papercut show "no_such_file:config.yaml"   # every occurrence of one signature
+papercut add -m "the export flag silently truncates at 1000 rows; the docs never say so"
+papercut rollup --days 7        # report: what is over threshold, verification state
+papercut triage --days 30       # draft evidence dossiers for the worst families
+papercut adopt my-family        # validate the dossier, file the work item
 ```
 
 ## Design philosophy
@@ -83,12 +91,11 @@ python3 -m papercut adopt my-family        # validate the dossier, file the work
 /plugin install papercut@hov
 ```
 
-**Standalone CLI** (stdlib-only Python):
+**Standalone CLI** (stdlib-only Python; link `scripts/papercut` into a folder on your PATH to run it by name):
 
 ```bash
 git clone https://github.com/StartupBros-com/hov-stack.git
-cd hov-stack/plugins/papercut
-python3 -m papercut --help
+hov-stack/plugins/papercut/scripts/papercut --help
 ```
 
 Standalone use captures nothing until the hook is registered. The plugin's
@@ -113,7 +120,7 @@ Standalone use captures nothing until the hook is registered. The plugin's
 2. Work normally for a few days. Optionally tell your agents about the
    voluntary path with one line in your agent instructions: *"non-blocking
    friction you worked around? `papercut add -m \"...\"` and carry on."*
-3. Run `python3 -m papercut list --days 7`. The ranking is the answer to
+3. Run `papercut list --days 7`. The ranking is the answer to
    "what keeps hurting."
 4. When something crosses threshold (3+ distinct sessions, 3+ hits), run
    `triage`, complete the dossier's judgment sections, and `adopt` it into a
@@ -156,7 +163,7 @@ working install.
 
 | Symptom | Fix |
 |---|---|
-| No records after installing | The hook fires in sessions started after install. Check liveness with `python3 -m papercut staleness` |
+| No records after installing | The hook fires in sessions started after install. Check liveness with `papercut staleness` |
 | `list` shows nothing actionable | Thresholds are 3+ distinct sessions and 3+ hits; `list -v` shows everything below them |
 | `rollup --apply` or `adopt` errors mentioning `gh` | Filing needs an authenticated GitHub CLI. Capture and reporting work without it |
 | Records landing somewhere unexpected | The store follows `CLAUDE_CONFIG_DIR`, then `PAPERCUT_STORE` |
@@ -175,7 +182,7 @@ working install.
 
 ## FAQ
 
-**What gets recorded, exactly?** For each hard tool failure: timestamp,
+**What gets recorded, exactly?** For each tool failure it logs: timestamp,
 signature, tool name, the error text, the failing command or target, working
 directory, and a session id suffix. Credential-shaped values (bearer tokens,
 key patterns, connection-string passwords) are redacted before anything is

@@ -61,7 +61,7 @@ Run `./setup --update` in the checkout. It fast-forwards the checkout to the lat
 - `dcg`, to the version the checkout now names (never to an older one).
 - The `hov` plugins, and the other publishers' plugins `/hov-setup` offers that you installed.
 - `gh`, `uv` and `jsm`, where `/hov-setup` installed them, to the versions the checkout now names. Each new copy has to match its checksum and start before it replaces the old one, and an update that fails part way puts the old one back.
-- `ast-grep` and `synthetic-panel`, where uv installed them.
+- `ast-grep`, where uv installed it, to the newest release, and `synthetic-panel` from an older release to the one this checkout names. That includes a copy you installed with uv yourself. To keep `ast-grep` at one version, install it as `uv tool install ast-grep-cli==<version>`.
 - `settings.json`, where setup has a record of creating it: the template's changes are merged in and listed, with a copy of the old file in `~/.hov-stack-backups/`.
 
 It leaves alone a `settings.json` setup has no record of creating, anything you installed some other way, a program that changed since `/hov-setup` installed it (jsm updates itself), and a checkout with commits or changes of yours that a fast-forward would lose, and says what it left and why. Plugin updates reach sessions started after it. Claude Code updates itself, and `jsm upgrade` updates the jeffreys-skills skills: setup prints that line rather than running it, since those skills come from your own subscription.
@@ -117,14 +117,14 @@ The `pro-gate` review plugin was retired on 2026-12-21. If you installed it, see
 
 ### Installed by `./setup`
 
-- `papercut`: logs every hard tool failure from a hook, ranks them by how many distinct sessions hit each, and carries one family at a time into a tracked work item whose verification refuses to call it fixed on silence alone.
-- `skill-tuner`: tells whether a change to a `SKILL.md`, `AGENTS.md` or `CLAUDE.md` worked, by paired comparison with a confidence interval. `/skill-tuner:tune` fixes what three independent skeptics confirm and checks the description still routes.
+- `papercut`: logs tool failures from a hook, leaving out the ones that say nothing (an interrupt, a bare exit code, a failing `grep`, `diff` or `test`), ranks them by how many distinct sessions hit each, and carries one family at a time into a tracked work item whose verification refuses to call it fixed on silence alone.
+- `skill-tuner`: tells whether a change to a `SKILL.md`, `AGENTS.md` or `CLAUDE.md` worked, by paired comparison with a confidence interval. `/skill-tuner:tune` fixes what at least two of three independent skeptics confirm and checks the description still routes.
 - `memory-dream`: the sleep cycle for Claude Code's auto-memory. `/memory-dream:dream` finds superseded, stale and oversized notes and drafts the fixes, and you approve each change before anything is written. `/memory-dream:eval` measures whether recall improved.
-- `design-rails`: keeps agents on your design system. It checks whether one exists and is enforced, derives a `DESIGN.md` under `design/` from the code you already have, and ratchets drift budgets that only move down. It never edits application source.
+- `design-rails`: keeps agents on your design system. It checks whether one exists and is enforced, derives a `DESIGN.md` under `design/` from the code you already have, and sets drift budgets that CI holds, so a count can fall but not rise unless you raise it with `--bump`. It writes under `design/`, in your agent instructions and in the CI file that holds the budgets, and leaves your application code alone unless you order a migration.
 
 ### Set up through `/hov-setup`
 
-- `sign-it`: `/sign-it` finds a document's signature line, stamps your stored signature and today's date, and writes `<file>-signed.pdf`. It refuses to guess a missing or ambiguous line and never draws a signature for you.
+- `sign-it`: `/sign-it` finds a document's signature line, stamps your stored signature, adds today's date where the document has a date line, and writes `<file>-signed.pdf`. It refuses to guess a missing or ambiguous line and never draws a signature for you.
 - `wsl-cdp`: lets Claude Code in WSL2 drive your logged-in Windows browser (Chrome, Edge or Brave) over the Chrome DevTools Protocol. Its setup has one elevated Windows step, and the agent's browser profile keeps sessions, never passwords.
 - `product-video`: records a product tour in a real, logged-in browser and renders a checked MP4.
 - `token-eater`: puts expiring AI credit to work on maintenance your repos need. Your session picks jobs across your most active repos, cheap Grok sessions do them through hov-router in push-disabled copies, and your session freezes a check for each job before work starts, judges each result against it and opens a pull request for what passes. It merges one itself only where your instructions or the repo's say a session merges its own. Workers run the repo's code unsandboxed and send its source to xAI, and looking for jobs spends credit too. Without hov-router it runs the earlier flow: a service you're signed in to, a consent prompt on first run, a draft pull request, and reviews that need Every's compound-engineering plugin (`/plugin marketplace add EveryInc/compound-engineering-plugin`, then `/plugin install compound-engineering`).
@@ -132,7 +132,7 @@ The `pro-gate` review plugin was retired on 2026-12-21. If you installed it, see
 ### Offered by `/hov-setup`, with nothing to set up
 
 - `harness-vet`: an adoption gate that vets a skill, plugin, MCP server or repo against your own harness, reading it the way an adversary would.
-- `rent-check`: audits what `CLAUDE.md` and always-on skills cost per prompt, measures which rules earn their tokens from real transcripts, and proposes demotions for the ones that do not.
+- `rent-check`: audits what `CLAUDE.md` and always-on skills cost per prompt, judges which rules earn their tokens against your repo as it is now, and proposes demotions for the ones that do not. It can also measure a rule by running tasks with and without it, if you ask.
 - `harness-optimizer`: investigates recurring problems in your Claude Code setup across six evidence lanes, then has independent agents challenge its diagnosis, proposed changes and reported outcome. It runs only when you invoke it.
 
 ### Installed by hand
