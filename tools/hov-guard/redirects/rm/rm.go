@@ -134,6 +134,9 @@ func message(v keep.Verdict, first string) string {
 	for _, sentence := range keep.Explain(v) {
 		line("rm: %s", sentence)
 	}
+	if only := keep.OnlyHere(v); only != "" {
+		line("rm: %s", only)
+	}
 	return b.String()
 }
 

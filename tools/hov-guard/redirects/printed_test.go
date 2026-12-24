@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
@@ -14,12 +15,27 @@ import (
 // has to get past this check itself, and must delete nothing unless the copy worked.
 func TestPrintedCopyLines(t *testing.T) {
 	l := newLab(t)
-	for _, c := range []struct{ typed, copier, deletes string }{
-		{"docker volume rm shop", "docker", "docker volume rm shop"},
-		{"docker compose down -v", "docker", "docker volume rm shop"},
-		{"podman volume prune -f", "podman", "podman volume rm shop"},
-		{"dropdb shop", "pg_dump", "dropdb shop"},
-		{`mongosh shop --eval "db.dropDatabase()"`, "mongodump", `mongosh shop --eval db.dropDatabase()`},
+	// A server keeps each thing as a file. As Docker does, run makes a volume that is not
+	// there, and an empty volume still gives an archive with something in it.
+	const server = `#!/bin/sh
+tool=${0##*/}
+echo "$tool $*" >>"$HOME/calls"
+for last; do :; done
+case "$tool $1 $2" in
+*"volume inspect") test -e "$HOME/things/$last" ;;
+*"volume rm") test "$HOV_GUARD_REMOVE" = "$last" && rm "$HOME/things/$last" ;;
+*" run "*) at=${4%%:*}; test -e "$HOME/things/$at" || : >"$HOME/things/$at"; echo "archive of"; cat "$HOME/things/$at"; test ! -e "$HOME/full" ;;
+"pg_dump "*) test -e "$HOME/things/$last" && cat "$HOME/things/$last" && test ! -e "$HOME/full" ;;
+"dropdb "*) test "$HOV_GUARD_REMOVE" = "$last" && rm "$HOME/things/$last" ;;
+esac
+`
+	for _, c := range []struct{ typed, deletes string }{
+		{"docker volume rm shop", "docker volume rm shop"},
+		{"docker volume rm -f shop", "docker volume rm shop"},
+		{"docker compose down -v", "docker volume rm shop"},
+		{"podman volume prune -f", "podman volume rm shop"},
+		{"dropdb shop", "dropdb shop"},
+		{"dropdb -h db.example.com -p5433 --username='shop admin' shop", "dropdb -h db.example.com -p 5433 -U shop admin shop"},
 	} {
 		said := l.decider().decide(request{Command: c.typed, Cwd: l.root}).Message
 		_, line, found := strings.Cut(said, "\nf=~/")
@@ -28,41 +44,77 @@ func TestPrintedCopyLines(t *testing.T) {
 			continue
 		}
 		line, _, _ = strings.Cut(line, "\n")
-		line = strings.NewReplacer("<name>", "shop", "mongosh ...", c.typed).Replace("f=~/" + line)
+		line = strings.ReplaceAll("f=~/"+line, "<name>", "shop")
 		if a := l.decider().decide(request{Command: line, Cwd: l.root}); a.Decision != "allow" {
 			t.Errorf("%s: the line it prints is refused: %s\n%s", c.typed, line, a.Message)
 		}
-		for name, copying := range map[string]struct {
-			does    string
-			deletes bool
-		}{
-			"the copy works":         {"echo rows", true},
-			"the copy fails":         {"echo half; exit 1", false},
-			"the copy holds nothing": {":", false},
-		} {
-			top := t.TempDir()
-			ran := filepath.Join(top, "ran")
-			for _, tool := range []string{"docker", "podman", "dropdb", "mongosh", "pg_dump", "mongodump"} {
-				script := "#!/bin/sh\n"
-				if tool == c.copier {
-					script += `case "$1 $2" in "volume rm") ;; *) ` + copying.does + "; exit;; esac\n"
+		for _, when := range []string{"all is well", "the copy fails", "there is no such thing"} {
+			top := filepath.Join(t.TempDir(), "a home")
+			run := func(script string) string {
+				cmd := exec.Command("sh", "-c", script)
+				cmd.Env = []string{"HOME=" + top, "PATH=" + top + ":/usr/bin:/bin"}
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					return "failed " + string(out)
 				}
-				script += `echo "$` + keep.Named + ` ` + tool + ` $*" >>` + ran + "\n"
-				if err := os.WriteFile(filepath.Join(top, tool), []byte(script), 0o755); err != nil {
+				return string(out)
+			}
+			if err := os.MkdirAll(filepath.Join(top, "things"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range []string{"docker", "podman", "dropdb", "pg_dump"} {
+				if err := os.WriteFile(filepath.Join(top, tool), []byte(server), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
-			run := exec.Command("sh", "-c", line)
-			run.Env = []string{"HOME=" + top, "PATH=" + top + ":/usr/bin:/bin"}
-			out, err := run.CombinedOutput()
-			got, _ := os.ReadFile(ran)
-			want := ""
-			if copying.deletes {
-				want = "shop " + c.deletes + "\n"
+			run("cd; echo rows >things/shop; echo rows >things/other")
+			switch when {
+			case "the copy fails":
+				run("cd; touch full")
+			case "there is no such thing":
+				run("cd; rm things/shop")
 			}
-			if string(got) != want || copying.deletes != (err == nil) {
-				t.Errorf("%s, when %s: ran %q, want %q (%v %s)", c.typed, name, got, want, err, out)
+			first := run(line)
+			calls := run("cat ~/calls")
+			if deleted := strings.Contains(calls, c.deletes+"\n"); deleted != (when == "all is well") || strings.HasPrefix(first, "failed") == deleted {
+				t.Errorf("%s, when %s: ran\n%s%s", c.typed, when, calls, first)
+			}
+			if when != "all is well" {
+				continue
+			}
+			time.Sleep(1100 * time.Millisecond) // the name holds the second
+			run(line)
+			if saved := run("cat ~/shop-*"); !strings.Contains(saved, "rows") {
+				t.Errorf("%s: a second run lost the copy the first one made: %q", c.typed, saved)
 			}
 		}
+	}
+	// The line would copy one server and delete on the other.
+	for _, typed := range []string{
+		"docker --context prod volume rm shop", "docker -H ssh://me@prod.example.com volume rm shop", "DOCKER_HOST=ssh://prod docker volume rm shop",
+		"export DOCKER_HOST=ssh://prod; docker compose down -v", "ssh prod docker volume rm shop", "podman --remote --connection prod volume rm shop",
+		"docker-compose --context prod down -v", "PGHOST=db.example.com dropdb shop", "dropdb -h $DB_HOST shop", "dropdb --maintenance-db=postgresql://db.example.com/postgres shop",
+		"dropdb --hos=db.example.com shop", "ssh prod dropdb shop",
+	} {
+		a := l.decider().decide(request{Command: typed, Cwd: l.root})
+		if a.Decision != "deny" || strings.Contains(a.Message, "f=~/") || !strings.Contains(a.Message, "Look at what it holds") {
+			t.Errorf("%s: %s %q", typed, a.Decision, a.Message)
+		}
+	}
+}
+
+// Git is asked about a checkout once its removal is refused. However slow it is, and
+// whatever it leaves running, the refusal stands.
+func TestSlowGitKeepsTheRefusal(t *testing.T) {
+	l := newLab(t)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nsleep 20 &\nsleep 20\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	began := time.Now()
+	a := l.decider().decide(request{Command: "rm -rf " + l.repo, Cwd: l.root})
+	if a.Decision != "deny" || a.Rule != keep.Checkout || time.Since(began) > 2500*time.Millisecond {
+		t.Errorf("%s %q after %s", a.Decision, a.Rule, time.Since(began))
 	}
 }

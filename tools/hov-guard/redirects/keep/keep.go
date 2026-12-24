@@ -742,6 +742,7 @@ func gitIn(ctx context.Context, dir string) (func(args ...string) ([]byte, error
 		base := []string{"-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "--no-optional-locks", "-C", dir}
 		cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
 		cmd.Env = env
+		cmd.WaitDelay = 100 * time.Millisecond // a program Git started may hold its output open
 		return cmd.Output()
 	}, env
 }

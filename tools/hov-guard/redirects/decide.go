@@ -1832,8 +1832,23 @@ func (d *decider) judge(run running, placed []string, extra ...string) bool {
 		return false
 	}
 	lines := append([]string{refused}, extra...)
-	d.refuse(answer{Rule: v.Reason, Target: v.Path, Fixed: v.Fixed}, append(lines, keep.Explain(v)...)...)
+	d.explained(v, lines)
 	return true
+}
+
+// explained refuses over v and then adds what Git finds in the folder. The refusal stands
+// while Git is asked, so a slow answer never turns it into leave to go on.
+func (d *decider) explained(v keep.Verdict, lines []string) {
+	d.refuse(answer{Rule: v.Reason, Target: v.Path, Fixed: v.Fixed}, append(lines, keep.Explain(v)...)...)
+	said := d.refusal.Load()
+	if said == nil || said.Rule != v.Reason || said.Target != v.Path {
+		return
+	}
+	if only := keep.OnlyHere(v); only != "" {
+		more := *said
+		more.Message += "\n" + only
+		d.refusal.CompareAndSwap(said, &more)
+	}
 }
 
 // place sorts operands into the ones written out in full and a count of the rest. A

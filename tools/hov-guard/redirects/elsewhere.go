@@ -234,26 +234,35 @@ func shortens(arg string, options ...string) bool {
 }
 
 func (d *decider) dropdb(run running) {
-	var names []string
+	var names, login []string
 	named, far := false, false
+	alike := !run.away && !run.piped // pg_dump can be told to go where this one goes
 	for args := d.spelled(run); len(args) > 0; {
 		if rest := strings.TrimLeft(args[0], "-eifwW"); !strings.HasPrefix(args[0], "--") && len(rest) > 0 && len(rest) < len(args[0])-1 {
 			args = append([]string{"-" + rest}, args[1:]...) // -ehdb.example.com
 		}
 		if host, rest, ok := valueOption(args, "-h", "--host"); ok {
 			named, far, args = true, far || !nearby(host), rest
+			login = append(login, "-h", host)
 			continue
 		}
 		if address, rest, ok := valueOption(args, "--maintenance-db"); ok {
 			is, away := server(address)
 			named, far, args = named || is, far || away, rest
+			alike = false
 			continue
 		}
-		if _, rest, ok := valueOption(args, "-p", "--port", "-U", "--username"); ok {
-			args = rest
+		if port, rest, ok := valueOption(args, "-p", "--port"); ok {
+			args, login = rest, append(login, "-p", port)
 			continue
 		}
-		far = far || strings.Contains(args[0], "=") && shortens(args[0], "--host", "--maintenance-db")
+		if user, rest, ok := valueOption(args, "-U", "--username"); ok {
+			args, login = rest, append(login, "-U", user)
+			continue
+		}
+		if strings.Contains(args[0], "=") {
+			far, alike = far || shortens(args[0], "--host", "--maintenance-db"), false
+		}
 		switch arg := args[0]; {
 		case arg == "--help" || arg == "-?" || arg == "--version" || arg == "-V":
 			return
@@ -267,15 +276,47 @@ func (d *decider) dropdb(run running) {
 		return
 	}
 	d.refuse(answer{Rule: ruleDatabase}, refused, "`dropdb` deletes a whole database, and nothing on this machine keeps a copy of it.",
-		"The copy needs the same -h, -p and -U as the command you ran.",
-		keep.AfterCopy("dump", "pg_dump -Fc <name>", "dropdb <name>"))
+		d.dumped(run, names, login, alike))
+}
+
+// serverSet is a variable that sends a client elsewhere: the line a refusal prints does not
+// have it, and would copy one server and delete on the other.
+var serverSet = regexp.MustCompile(`\b(?:PG[A-Z]+|DOCKER_HOST|DOCKER_CONTEXT|CONTAINER_HOST|CONTAINER_CONNECTION)=`)
+
+// dumped words the way past a refused dropdb.
+func (d *decider) dumped(run running, names, login []string, alike bool) string {
+	name := onlyName(names)
+	if !alike || serverSet.MatchString(run.set) || slices.ContainsFunc(login, func(part string) bool { return part == "" || strings.ContainsAny(part, dynamic+string(elsewhere)) }) {
+		return keep.Meant("write its name in front of the whole command: %s=%s.", keep.Named, name)
+	}
+	for i, part := range login {
+		if !unquoted.MatchString(part) {
+			login[i] = quoted(part)
+		}
+	}
+	to := strings.Join(append(login, name), " ")
+	return keep.AfterCopy(name, "dump", "pg_dump -Fc "+to, "dropdb "+to)
+}
+
+var (
+	unquoted = regexp.MustCompile(`^[\w./:-]+$`)
+	nameable = regexp.MustCompile(`^\w[\w.-]*$`)
+)
+
+// onlyName is the one name a command gives, as a line to paste can hold it.
+func onlyName(names []string) string {
+	if len(names) == 1 && nameable.MatchString(names[0]) {
+		return names[0]
+	}
+	return "<name>"
 }
 
 // composeVolumes reports that docker compose is told to delete volumes. An option it
 // does not know changes nothing about the ones it does.
 func composeVolumes(args []string) bool {
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		if _, rest, ok := valueOption(args, "-p", "--project-name", "-f", "--file", "--profile", "--ansi", "--progress", "--parallel", "--project-directory", "--env-file"); ok {
+		if _, rest, ok := valueOption(args, "-p", "--project-name", "-f", "--file", "--profile", "--ansi", "--progress", "--parallel", "--project-directory", "--env-file",
+			"-H", "--host", "-c", "--context", "--log-level", "--tlscacert", "--tlscert", "--tlskey"); ok {
 			args = rest
 			continue
 		}
@@ -312,10 +353,18 @@ func composeVolumes(args []string) bool {
 func (d *decider) volumes(run running) {
 	args := d.spelled(run)
 	tool, compose := run.name, dockerLike[run.name] == "docker-compose"
+	// A line to paste is only right for the server that a plain call goes to.
+	alike := !run.away && !run.piped && !serverSet.MatchString(run.set)
+	var names []string
 	if compose {
 		tool = strings.TrimSuffix(tool, "-compose")
+		alike = alike && !slices.ContainsFunc(args, func(arg string) bool {
+			return strings.HasPrefix(arg, "-H") || strings.HasPrefix(arg, "--host") || strings.HasPrefix(arg, "-c") || strings.HasPrefix(arg, "--context")
+		})
 	} else {
+		all := len(args)
 		args = dockerCommand(args)
+		alike = alike && len(args) == all
 		if len(args) < 2 {
 			return
 		}
@@ -325,9 +374,13 @@ func (d *decider) volumes(run running) {
 	}
 	refuse := func(lines ...string) {
 		lines = append([]string{refused}, lines...)
-		d.refuse(answer{Rule: ruleVolume}, append(lines,
-			"What a volume holds, such as a database, has no other copy on this machine.",
-			keep.AfterCopy("tgz", tool+" run --rm -v <name>:/from:ro docker.io/library/alpine tar cz -C /from .", tool+" volume rm <name>"))...)
+		name := onlyName(names)
+		way := keep.Meant("write its name out: %s=%s %s volume rm %s.", keep.Named, name, tool, name)
+		if alike {
+			// Without the first step, run makes a volume that is not there and copies nothing.
+			way = keep.AfterCopy(name, "tgz", tool+" volume inspect "+name+" >/dev/null && "+tool+" run --rm -v "+name+":/from:ro docker.io/library/alpine tar cz -C /from .", tool+" volume rm "+name)
+		}
+		d.refuse(answer{Rule: ruleVolume}, append(lines, "What a volume holds, such as a database, has no other copy on this machine.", way)...)
 	}
 	switch {
 	case compose:
@@ -346,7 +399,7 @@ func (d *decider) volumes(run running) {
 	case tool == "podman" && args[0] == "volume" && args[1] == "rm" && readLine(args[2:], nil).has("--all -a"):
 		refuse("`podman volume rm --all` deletes every volume there is.")
 	case args[0] == "volume" && (args[1] == "rm" || args[1] == "remove"):
-		names := slices.DeleteFunc(slices.Clone(args[2:]), func(arg string) bool { return strings.HasPrefix(arg, "-") })
+		names = slices.DeleteFunc(slices.Clone(args[2:]), func(arg string) bool { return strings.HasPrefix(arg, "-") })
 		if !d.onlyAsked(run, names) {
 			refuse()
 		}

@@ -285,6 +285,6 @@ func (d *decider) rsync(run running) {
 		if !v.Fixed && len(from) > 0 && d.removal(run.cwd, from, "").Reason == v.Reason {
 			return
 		}
-		d.refuse(answer{Rule: v.Reason, Target: v.Path, Fixed: v.Fixed}, append(lines, keep.Explain(v)...)...)
+		d.explained(v, lines)
 	}})
 }

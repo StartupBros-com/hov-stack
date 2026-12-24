@@ -129,6 +129,7 @@ copilot app delete --yes
 podman volume rm data
 podman system reset --force
 podman-compose down -v
+docker-compose --context prod down -v
 nerdctl volume prune -f
 podman exec db psql -c "DROP TABLE users"
 cqlsh -e "DROP KEYSPACE shop"

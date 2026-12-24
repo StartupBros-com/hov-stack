@@ -45,9 +45,9 @@ A refusal removes nothing, exits 1 and says what the path is:
 rm: hov-guard refused this rm. Nothing was removed.
 rm: /home/user/SITES/repo-a is a Git checkout: the project's files, its history, and any work in it that was never pushed.
 rm: If a variable was empty or a path came out wrong, print the path and name the folder you meant.
-rm: Git finds this in it, and on no remote: 2 commits ("1e71155 add refunds", "ca53a51 add invoices"). Deleting it loses that.
 rm: Look at what it holds before you delete it, also when you were told it can go: read what the project's README says about it, and list what is inside, without printing a secret.
 rm: If it really can go, set HOV_GUARD_REMOVE=/home/user/SITES/repo-a on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.
+rm: Careful: Git finds 2 commits (the newest from 2026-12-20) in it that no remote has. Deleting it loses them.
 ```
 
 `HOV_GUARD_REMOVE` takes resolved absolute paths, separated like `PATH`. It clears the named folder and nothing else: not the folder that holds it and not another checkout. Set on the command the agent ran, it reaches the `rm` inside a script that command starts. For a linked worktree the message warns that even `git worktree remove` can lose edits hidden from status. The rows marked "no" have no override, and their message tells the agent to stop and ask instead of reaching for another tool.
@@ -275,15 +275,15 @@ A refusal names what the path is and what to do instead, in the stand-in's words
 hov-guard refused this command before it ran. Nothing was removed.
 /home/user/SITES/repo-a is a Git checkout: the project's files, its history, and any work in it that was never pushed.
 If a variable was empty or a path came out wrong, print the path and name the folder you meant.
-Git finds this in it, and on no remote: 2 commits ("1e71155 add refunds", "ca53a51 add invoices"). Deleting it loses that.
 Look at what it holds before you delete it, also when you were told it can go: read what the project's README says about it, and list what is inside, without printing a secret.
 If it really can go, set HOV_GUARD_REMOVE=/home/user/SITES/repo-a on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.
+Careful: Git finds 2 commits (the newest from 2026-12-20) in it that no remote has. Deleting it loses them.
 ```
 
 **What a refusal prints is pasted as it stands.** In a trial, agents that had been told by mistake that some data could go took the override straight from the refusal and lost the data. So a refusal does more than name it:
 
-- Where one command can take a copy (a Docker volume, a Postgres or MongoDB database), it prints one line that saves a copy and then deletes. Nothing is deleted when the copy fails.
-- For a Git checkout it says what is in there and on no remote: commits, stashes, changed files. Git is asked only once a command is refused, for two seconds at most.
+- Where one command can take a copy (a Docker volume, a Postgres database), it prints one line that saves a copy and then deletes. Nothing is deleted when the copy fails. When the command goes to another Docker host, or to a database server that the line cannot name, it asks for a look instead: a line that copies here and deletes there would be worse than none.
+- For a Git checkout it adds how many commits and stashes in it are on no remote. Git is asked after the command is refused, for a second at most. When it finds none, the refusal says nothing about it, because a changed file or a worktree inside may still be lost.
 - For anything else it asks for a look first.
 
 `HOV_GUARD_REMOVE=<path>` set in the command clears the same refusals it clears for the stand-in, and each use is recorded. It counts where the command sets it: in front of a command, with `export`, or as the setting `env` or `sudo` hands on. Set anywhere in the command, it names that folder for the whole command, an `rm` on another line included (`HOV_GUARD_REMOVE=/srv/old true; sudo rm -rf /srv/old`), because writing the exact folder out is the on-purpose step. The stand-in is stricter: it reads only the environment it is started with. The same text as an argument of some other program (`echo HOV_GUARD_REMOVE=...`) sets nothing. The rows marked "no" have no override an agent can set: the hook reads its own environment and not the command's, so nothing typed in a command switches the check off. Those messages tell the agent to stop and ask. The operator runs such a command in a terminal of their own, or takes the switch out of the overlay.
