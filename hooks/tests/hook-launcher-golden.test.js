@@ -522,6 +522,9 @@ const nodeStartDiff = (refR, newR, skips) => {
   return refR.nodeStarts === 1 && newR.nodeStarts === want ? [] : [`node starts old=${refR.nodeStarts} new=${newR.nodeStarts} (want 1/${want})`];
 };
 
+/** A guard that answers nothing looks the same as one that never ran, so its node starts are counted. */
+const countsNodeStarts = (spec) => spec.hook.startsWith('PreToolUse/') || BASH_ALL_MEMBERS.has(spec.hook);
+
 async function compareAll({ oldWorld, newWorld }) {
   const hooks = seedHooks();
   return mapPool(CASES, GOLDEN_JOBS, async (spec) => {
@@ -536,7 +539,7 @@ async function compareAll({ oldWorld, newWorld }) {
       if (oldR.stdout !== newR.stdout) diffs.push('stdout');
       if (oldR.status !== newR.status || oldR.signal !== newR.signal) diffs.push(`exit ${oldR.status}/${oldR.signal} vs ${newR.status}/${newR.signal}`);
       if (JSON.stringify(oldR.files) !== JSON.stringify(newR.files)) diffs.push('files');
-      if (spec.hook.startsWith('PreToolUse/')) diffs.push(...nodeStartDiff(oldR, newR, gateSkips(spec)));
+      if (countsNodeStarts(spec)) diffs.push(...nodeStartDiff(oldR, newR, gateSkips(spec)));
       return { spec, reg, oldR, newR, diffs, kind: kindOf(oldR), stderrDiffers: oldR.stderr !== newR.stderr };
     } finally {
       rmTmp(fxOld.root);
@@ -660,8 +663,8 @@ test('PLANTED NEGATIVE: a launcher that exits 0 without exec-ing node turns the 
   try {
     const records = await compareAll({ oldWorld: real, newWorld: stub });
     const red = records.filter((r) => r.diffs.length);
-    // Every case whose OLD answer carried a decision must be caught: the planted launcher loses it.
-    const decisive = records.filter((r) => !['quiet'].includes(r.kind));
+    // Caught: every case whose OLD answer carried a decision, and every quiet guard case that should start node.
+    const decisive = records.filter((r) => r.kind !== 'quiet' || (countsNodeStarts(r.spec) && !gateSkips(r.spec)));
     const missed = decisive.filter((r) => !r.diffs.length).map((r) => r.spec.name);
     assert.deepStrictEqual(missed, [], 'a decisive case did not notice that node never ran');
     assert.ok(red.length >= decisive.length && decisive.length >= 20, `planted launcher flagged ${red.length}, decisive ${decisive.length}`);
@@ -836,7 +839,7 @@ test('PLANTED NEGATIVE 3: a gate that skips when CLAUDE_LOOP_GUARD=1 (inverted p
   } finally { rmTmp(ref.base); rmTmp(stub.base); }
 });
 
-test('PLANTED NEGATIVE 4: a gate with a looser predicate (skips only when the var is empty/unset) is caught by the beat contract', async (t) => {
+test('PLANTED NEGATIVE 4: a gate with a looser predicate (skips only when the var is empty/unset) is caught by the node-start count', async (t) => {
   const loose = LAUNCHER_SRC.replace('[ "$CLAUDE_LOOP_GUARD" != 1 ]', '[ -z "$CLAUDE_LOOP_GUARD" ]');
   assert.notStrictEqual(loose, LAUNCHER_SRC);
   const ref = makeWorld({ stubLauncher: UNGATED_LAUNCHER });
