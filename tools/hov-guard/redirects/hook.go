@@ -126,8 +126,9 @@ func (ev event) copies(out io.Writer) error {
 	return nil
 }
 
-// How long the copies may hold a command up. They mostly take some milliseconds.
-const copying = 8 * time.Second
+// How long the copies may hold a command up. They mostly take some milliseconds; a disk that
+// has stalled can hold one file for longer than package spare allows for all of them.
+const copying = 5 * time.Second
 
 // keepOnly answers any of the three events with the copies alone, for a machine where
 // another hook asks about the command itself.

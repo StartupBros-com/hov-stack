@@ -134,6 +134,7 @@ type checkout struct {
 	bytes int64
 	names []string            // for a folder outside any checkout: what a delete names there
 	off   map[string][]string // the programs of the checkout that Git is not to run
+	went  *bool               // whether HEAD has moved since the last listing, once asked
 	texts map[string]*reading
 }
 
@@ -247,6 +248,13 @@ func Wrote(ev Event, path string, before []byte) {
 			before = nil // it reached the hook as other bytes
 		}
 		last := sync.OnceValue(func() map[string][]byte { return c.committed(name) })
+		if held, ok := last()[name]; !had && before != nil && !(ok && bytes.Equal(plainEnds(before), plainEnds(held))) {
+			// nobody has copied it since it was changed: what the tool found is that copy
+			if by := c.others(ev, name, before, last); int64(len(before)) <= largest && room(store, int64(len(before))) == nil &&
+				folders(c.Top, filepath.Join(c.dir, "files"), name, map[string]bool{}) == nil && os.WriteFile(c.copyOf(name), before, 0o600) == nil {
+				c.Files[name], had = known{Size: int64(len(before)), By: by, Edit: true}, true
+			}
+		}
 		if had {
 			c.passed(ev, name, before, is, last)
 		}
@@ -974,16 +982,13 @@ func erased(was, is []byte, command string, after bool) (took, sure bool) {
 }
 
 // undone reports an edit that is not committed and that a file has lost: lines that it had added
-// are gone, or lines that it had taken out are back. When some of it can be this agent's own, it
-// takes more than half of it. sure is false when somebody went on with the edit: the lines that
-// came instead share words with those that are gone, or are about as many.
+// are gone, or lines that it had taken out are back. sure is false when somebody went on with the
+// edit: the lines that came instead share words with those that are gone, or are about as many.
+// When some of it can be this agent's own, sure takes more than half of it.
 func (c *checkout) undone(was, held, is []byte, alone bool) (lost, sure bool) {
 	added, removed := without(was, held), without(held, was)
 	left := without([]byte(strings.Join(added, "\n")), is)
 	back := len(removed) - len(without([]byte(strings.Join(removed, "\n")), is))
-	if back > 0 && c.moved() {
-		back = 0
-	}
 	instead := without(is, was)
 	took, came := vocabulary(left), vocabulary(instead)
 	same := 0
@@ -992,16 +997,24 @@ func (c *checkout) undone(was, held, is []byte, alone bool) (lost, sure bool) {
 			same++
 		}
 	}
-	sure = back > 0 || len(left) > 0 && (alone && same == 0 || len(instead)*2 <= len(left) && same*2 <= len(took))
 	lines := len(left) + back
-	return sure && alone || lines > 2 && lines*2 > len(added)+len(removed), sure
+	most := lines*2 > len(added)+len(removed)
+	sure = len(left) > 0 && (alone && same == 0 || len(instead)*2 <= len(left) && same*2 <= len(took)) ||
+		back > 0 && (len(left) > 0 || len(added) == 0) && !c.moved()
+	sure = sure && (alone || lines > 2 && most)
+	return sure || most || len(left)*2 > len(added) || bytes.Equal(is, held), sure
 }
 
-// moved reports a commit since the files were last listed: what it has can be the edit itself.
+// moved reports whether another commit is checked out than at the last listing. Its lines are
+// in the file then, and no command has put them back.
 func (c *checkout) moved() bool {
-	out, _ := c.git(c.Top, "", "log", "-1", "--format=%ct")
-	at, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
-	return err != nil || at >= c.Seen/int64(time.Second)
+	if c.went == nil {
+		out, err := c.git(c.Top, "", "rev-parse", "HEAD", fmt.Sprintf("HEAD@{%d}", c.Seen/int64(time.Second)-1))
+		at := strings.Fields(out)
+		went := err != nil || len(at) != 2 || at[0] != at[1]
+		c.went = &went
+	}
+	return *c.went
 }
 
 func vocabulary(lines []string) map[string]bool {

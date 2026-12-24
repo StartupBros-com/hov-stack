@@ -1073,6 +1073,49 @@ func TestManyOfOneSize(t *testing.T) {
 
 // Two agents share a checkout. One writes a file again without the lines that the other added
 // and did not commit: most of the file is as it was, and yet all of that work is gone.
+// What another agent's command took out of an edit is kept, also where it can be meant and
+// nobody is told.
+func TestAnotherAgentsEditKept(t *testing.T) {
+	const as = "export GIT_AUTHOR_NAME=dev GIT_AUTHOR_EMAIL=dev@example.com GIT_COMMITTER_NAME=dev GIT_COMMITTER_EMAIL=dev@example.com; "
+	const upstream = as + "git switch -qc up; perl -pi -e 's/^line 50$/line fifty/' shop.py; git commit -qam up; git switch -q -; "
+	long := "price = 30\n"
+	for i := range 60 {
+		long += fmt.Sprintf("line %d\n", i)
+	}
+	for _, one := range []struct{ name, setup, edit, then, now string }{
+		{name: "one line changed again", edit: "s/price = 30/price = 98765/", then: "perl -pi -e 's/98765/2/' *.py"},
+		{name: "lines changed again", edit: "s/^line (.)$/cake $1/", then: "perl -pi -e 's/^cake/soup/' *.py"},
+		{name: "a commit and a reset in one", edit: "s/price = 30/price = 98765/", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard"},
+		{name: "a line taken out, a commit and a reset", edit: "s/^line 7\n//", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard"},
+		{name: "a line taken out, a commit and other work", edit: "s/^line 7\n//", then: "echo a > a; git add a; git commit -qm a; git checkout -q -- $(echo shop).py; echo more >> $(echo shop).py"},
+		{name: "only the indent", edit: "s/^line 7/    line 7/", then: "git checkout -q -- $(echo shop).py"},
+		{name: "a pull", setup: upstream, edit: "s/price = 30/price = 98765/", then: "git rebase -q --autostash up", now: "price = 98765"},
+		{name: "a switch with a stash", setup: upstream, edit: "s/price = 30/price = 98765/", then: "git stash -q; git switch -q up; git stash pop -q", now: "price = 98765"},
+		{name: "the old line somewhere else", edit: "s/price = 30/price = 98765/", then: "echo 'price = 30' >> $(echo shop).py", now: "price = 98765"},
+	} {
+		t.Run(one.name, func(t *testing.T) {
+			top := shop(t)
+			put(t, top, "shop.py", long)
+			shell(t, top, as+"export GIT_COMMITTER_DATE=2026-01-01T00:00:00Z; git add shop.py; git commit -qm x; "+one.setup) // Git notes the same date for the moves of HEAD
+			around(t, "two", top, "touch here")
+			around(t, "one", top, "perl -pi -e '"+one.edit+"' shop.py")
+			edit := text(t, filepath.Join(top, "shop.py"))
+			if said := around(t, "two", top, as+one.then); said != "" {
+				t.Fatalf("said %q", said)
+			}
+			if one.now != "" {
+				if now := text(t, filepath.Join(top, "shop.py")); !strings.Contains(now, one.now) {
+					t.Fatalf("now %q", now)
+				}
+				return
+			}
+			if found := shell(t, top, "cat ../copies/*/*/taken/*-quiet/files/shop.py"); found != edit {
+				t.Fatalf("kept %q", found)
+			}
+		})
+	}
+}
+
 func TestAnotherAgentsEdit(t *testing.T) {
 	const commit = "git -c user.name=dev -c user.email=dev@example.com commit -qam x"
 	const again = "python3 ../again.py" // writes shop.py as it was committed, with a line more
@@ -1316,6 +1359,16 @@ func TestWrittenByATool(t *testing.T) {
 		write(t, "two", top, "notes.md", "first\nmore\n")
 		if said := around(t, "two", top, "git checkout -q -- shop.py; rm notes.md"); said != "" {
 			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("into what a command of another has just written", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "touch there")
+		around(t, "two", top, "printf 'soup = 6\\n' >> shop.py")
+		had := text(t, filepath.Join(top, "shop.py"))
+		write(t, "one", top, "shop.py", long+"bread = 2\n")
+		if found := shell(t, top, "cat ../copies/*/*/taken/*-quiet/files/shop.py"); found != had {
+			t.Fatalf("kept %q", found)
 		}
 	})
 	t.Run("into what its own command is writing", func(t *testing.T) {
