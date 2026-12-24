@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# hooks/run.sh with a stand-in for the program and for the release it comes from.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "${tmp:?}"' EXIT
+version=$(cat VERSION)
+failed=0
+check() { # name, wanted, got
+  if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1"; printf '  wanted: %s\n  got:    %s\n' "$2" "$3"; failed=1; fi
+}
+
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+case $(uname -m) in x86_64 | amd64) arch=amd64 ;; *) arch=arm64 ;; esac
+name=hov-guard-$os-$arch
+mkdir -p "$tmp/plugin" "$tmp/release" "$tmp/empty"
+cp -R hooks VERSION "$tmp/plugin/"
+printf '#!/bin/sh\necho "$1: $(cat)"\n' >"$tmp/release/$name"
+hash=$( (sha256sum "$tmp/release/$name" 2>/dev/null || shasum -a 256 "$tmp/release/$name") | cut -d' ' -f1)
+gzip -n "$tmp/release/$name"
+printf '# made up\n%s  %s\n' "$hash" "$name" >"$tmp/plugin/hooks/programs.sha256"
+
+# run <data folder> <release folder> <mode> <input>: what the hook prints, then its exit code
+run() {
+  local code=0
+  printf '%s' "$4" | CLAUDE_PLUGIN_DATA="$tmp/$1" HOV_GUARD_DOWNLOADS="file://$tmp/$2" sh "$tmp/plugin/hooks/run.sh" "$3" 2>&1 || code=$?
+  echo "exit $code"
+}
+typed() { jq -cn --arg c "$1" --arg d "${2:-Remove nothing}" '{tool_name: "Bash", tool_input: {command: $c, description: $d}}'; }
+
+check 'the first session downloads the program and runs it' $'--session-start: {"a":1}\nexit 0' "$(run data release --session-start '{"a":1}')"
+check 'it is kept for the version and the system' "$version-$os-$arch/hov-guard" "$(cd "$tmp/data" && find . -type f | sed 's|^\./||')"
+check 'later calls need no download' $'--hook: {"a":2}\nexit 0' "$(run data empty --hook '{"a":2}')"
+check 'a hook can be the first to download it' "--hook: $(typed 'rm -rf x')"$'\nexit 0' "$(run late release --hook "$(typed 'rm -rf x')")"
+
+# What this home folder holds from other machines and from other versions
+other=darwin; [ "$os" = linux ] || other=linux
+mkdir -p "$tmp/shared/$version-$other-$arch" "$tmp/shared/$version-$os-other"
+for folder in "$tmp/shared"/*; do printf 'not for this system' >"$folder/hov-guard"; chmod +x "$folder/hov-guard"; done
+check 'a program for another system is not run' $'--session-start: {}\nexit 0' "$(run shared release --session-start '{}')"
+check 'nor when two processors share the folder' $'--hook: {}\nexit 0' "$(run shared empty --hook '{}')"
+mkdir -p "$tmp/updated/0.0.1-$os-$arch"
+printf '#!/bin/sh\necho "earlier $1: $(cat)"\n' >"$tmp/updated/0.0.1-$os-$arch/hov-guard"
+chmod +x "$tmp/updated/0.0.1-$os-$arch/hov-guard"
+check 'an update that cannot be downloaded yet leaves the earlier version on' $'earlier --session-start: {}\nexit 0' "$(run updated empty --session-start '{}')"
+check 'and it checks commands' "earlier --hook: $(typed 'rm -rf x')"$'\nexit 0' "$(run updated empty --hook "$(typed 'rm -rf x')")"
+check 'until the next session has the new one' $'--session-start: {}\nexit 0' "$(run updated release --session-start '{}')"
+
+told=$(run none empty --session-start '{}')
+check 'without a download the person and the agent are told' true \
+  "$(sed '$d' <<<"$told" | jq '(.systemMessage | test("not checking commands.*downloaded")) and .hookSpecificOutput.hookEventName == "SessionStart" and .hookSpecificOutput.additionalContext == .systemMessage')"
+check 'and the session starts' 'exit 0' "$(tail -n 1 <<<"$told")"
+for command in 'git status --short' 'ls -la' 'npm test' 'terraform plan' 'echo form' 'cat ~/.ssh/config' 'gh repo view' 'make 2>/dev/null' 'lsblk /dev/sda'; do
+  check "it lets run: $command" 'exit 0' "$(run none empty --hook "$(typed "$command")")"
+done
+for command in 'rm -rf ./build' 'hcloud server delete web' 'cd x && terraform destroy' $'cd x\nrm -rf y' 'psql -c "DROP TABLE a"' 'find . -delete' 'git reset --hard' 'mkfs.ext4 /dev/sdb' \
+  'terraform apply -auto-approve' 'sudo lvremove -y vg/data' 'echo x > ~/.ssh/id_rsa' 'gh repo edit --visibility public' 'sudo fdisk /dev/sdb' 'cat x >/dev/nvme0n1' 'aws kms schedule-key-deletion --key-id a' 'echo "a \"description\": \"" && rm -rf y'; do
+  check "it refuses: ${command//$'\n'/\\n}" 'exit 2' "$(run none empty --hook "$(typed "$command")" | tail -n 1)"
+done
+
+# A program that says nothing, as the real one does about a command it lets run
+mkdir "$tmp/quiet"
+printf '#!/bin/sh\ncat >/dev/null\n' >"$tmp/quiet/$name"
+quiet=$( (sha256sum "$tmp/quiet/$name" 2>/dev/null || shasum -a 256 "$tmp/quiet/$name") | cut -d' ' -f1)
+gzip -n "$tmp/quiet/$name"
+cp "$tmp/plugin/hooks/programs.sha256" "$tmp/pins"
+printf '%s  %s\n' "$quiet" "$name" >"$tmp/plugin/hooks/programs.sha256"
+check 'a download in the middle of a session says what is not checked yet' true \
+  "$(run midway quiet --hook "$(typed 'git clean -n')" | sed '$d' | jq '.hookSpecificOutput.hookEventName == "PreToolUse" and (.systemMessage | test("next new session"))')"
+check 'once' 'exit 0' "$(run midway quiet --hook "$(typed 'git clean -n')")"
+mv "$tmp/pins" "$tmp/plugin/hooks/programs.sha256"
+
+mkdir "$tmp/wrong"
+echo 'echo something else' | gzip -n >"$tmp/wrong/$name.gz"
+check 'a program with another hash is not run' 'exit 2' "$(run bad wrong --hook "$(typed 'rm -rf x')" | tail -n 1)"
+check 'and is not kept' '' "$(find "$tmp/bad" -type f)"
+
+echo '# none' >"$tmp/plugin/hooks/programs.sha256"
+check 'a system it has no program for is told' true "$(run other release --session-start '{}' | sed '$d' | jq '.systemMessage | test("no program for")')"
+check 'and is left alone' 'exit 0' "$(run other release --hook "$(typed 'rm -rf x')")"
+
+check 'all four programs are named' 'darwin-amd64 darwin-arm64 linux-amd64 linux-arm64' \
+  "$(sed -n 's/^[0-9a-f]\{64\}  hov-guard-//p' hooks/programs.sha256 | sort | xargs)"
+exit "$failed"

@@ -1,0 +1,107 @@
+# hov-guard
+
+Stops an agent from destroying what you cannot get back, and stays out of the way of everything else.
+
+An agent runs `make clean`. Three scripts down, a variable is empty:
+
+```text
+rm: hov-guard refused this rm. Nothing was removed.
+rm: /home/user is the home folder, or a folder that holds it.
+rm: If a variable was empty or a path came out wrong, print the path and name the folder you meant.
+```
+
+A check that reads only the command an agent types sees `make clean`. This one also stands in for `rm`, `git`, `terraform`, `kubectl` and the other cloud tools you have, so it sees what a script really calls, with the paths filled in.
+
+It works in every permission mode, `bypassPermissions` included.
+
+## Install
+
+In Claude Code:
+
+```text
+/plugin marketplace add StartupBros-com/hov-stack
+/plugin install hov-guard@hov
+```
+
+Then open a new session. In one that was already open, the first command that looks like a delete downloads the program. From then on hov-guard checks what the agent types there, but not what a script calls.
+
+It runs on Linux, macOS and WSL, and needs Claude Code 2.1.295 or later. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
+
+If you installed the whole harness with `./setup`, it brings a copy of this guard that is off. If you turned that on (`HOV_GUARD_COMMANDS=on`), leave the plugin out.
+
+## Coming from DCG
+
+1. Install hov-guard as above.
+2. Run `dcg uninstall`.
+3. Open a new session.
+
+In that order there is always a guard on. While both are, either can refuse a command, so DCG's refusals stay until step 2. To go back, run `dcg install` and `claude plugin uninstall hov-guard@hov`.
+
+## What it refuses
+
+| What would go | For example |
+| --- | --- |
+| Your home folder, a system folder, a disk | `rm -rf "$DIR"/*` with `DIR` empty, `find ~ -delete`, `mkfs`, `dd of=/dev/sda` |
+| A Git checkout or its history, a worktree with uncommitted work, a folder of projects, `~/.ssh`, `~/Documents` | `rm -rf ~/code/app`, `rsync --delete` onto it |
+| A server, a cluster, a hosted project, a bucket with files in it | `hcloud server delete`, `terraform destroy`, `aws ec2 terminate-instances`, `kubectl delete namespace` |
+| A database, a table, a volume, a backup | `dropdb`, `DROP TABLE`, `DELETE` with no `WHERE`, `FLUSHALL`, `docker compose down -v`, `aws rds delete-db-snapshot` |
+| Commits on a remote that you do not have | `git push --force` over a colleague's work, until you `git fetch` it |
+| Old commits and stashes that only the reflog holds | `git gc --prune=now` |
+
+`terraform apply` runs from a saved plan (`terraform plan -out=tfplan`, then `terraform apply tfplan`) when the plan destroys nothing.
+
+Three things it refuses can be undone only in part: `supabase config push`, `gh repo edit --visibility`, and sending a file such as `.env` to GitHub.
+
+Build folders, installed packages, temporary folders, single files, dry runs, local clusters and `git status` all go straight through.
+
+## What it saves
+
+`git reset --hard`, `git checkout -- <file>`, `git clean`, `git worktree remove` and the like are not refused. The files they take are kept first, and the agent is told how to get them back:
+
+```text
+hov-guard: git reset took uncommitted work in /home/user/app: src/cart.ts. It is kept for two weeks. To get it back: sh '/home/user/app/.git/hov-guard/20260114-093012-4121/restore'
+```
+
+`restore` is a short shell script you can read. It puts back the files that command took, byte for byte, with what was staged and an unfinished merge. Anything newer in their place is moved to a folder beside the script, not overwritten.
+
+The copies are inside the repository's `.git` folder, so no push sends them. They include ignored files such as `.env` when the command would take them, and leave out what a build makes again, such as `node_modules`. If something cannot be kept, the command is refused and says why.
+
+`git stash clear` prints the commits of the stashes it drops, so you can apply one again.
+
+A file over 50 MB is kept as a second link to the same file, not a copy. A program that still has it open can go on changing it, and its disk space is not free until the two weeks are over or you delete that folder.
+
+## Let one through
+
+Most refusals name what to put in front of the command, for example `HOV_GUARD_REMOVE=/home/user/code/app rm -rf /home/user/code/app`. It clears that one thing and nothing else. An agent can write it too: having to name the thing is what catches a wrong path.
+
+The worst ones have no override: the home folder, a disk in use, `terraform destroy`, `hcloud server delete`, a hosted database, a whole hosted project. The agent is told to ask you, and you can run the command in a terminal of your own.
+
+`HOV_GUARD_RM=off` or `HOV_GUARD_GIT=off` in front of a command turns the check inside `rm` and the cloud tools, or inside `git`, off for that command.
+
+## What it does not do
+
+- It prevents accidents. It is not a sandbox, and a command built to get around it will.
+- Inside a script it sees only programs found through `PATH`. A script that calls `/bin/rm`, or Python code that deletes files itself, is not seen.
+- It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a script calls them.
+- It does not know these resets: `prisma migrate reset`, `rails db:drop`, `artisan migrate:fresh`, `manage.py flush`.
+- It does not guard files that Claude Code writes with its own Write and Edit tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read.
+- It does not stop an agent from committing to `main`. [git-guard](../git-guard) does, and the two work together.
+- It checks the Bash and Monitor tools, not the PowerShell tool.
+
+## If the download fails
+
+The person is told at the start of the session, and so is the agent. Commands that look like a delete are then refused, and everything else runs. Each new session tries again, and so does each refused command. When that works, what the agent types is checked at once, and what a script calls from the next new session. After an update, the version you had goes on working until the new one is here.
+
+## What it costs and keeps
+
+About 3 ms on each command, and 3 to 4 ms on each `rm` or `git` a script runs. A `git` command that throws changes away takes 0.1 to 0.3 s longer on a very busy machine with 4,000 files, less on a quiet one.
+
+It sends nothing anywhere. It keeps the program in the plugin's data folder, a list of what it refused in `~/.local/state/hov-guard/rm-refusals.jsonl`, and the files it saved in each repository's `.git/hov-guard` for two weeks.
+
+## Remove it
+
+```text
+/plugin uninstall hov-guard@hov
+```
+
+[How each check works](../../tools/hov-guard/README.md), and [how it compares with DCG](../../tools/hov-guard/compare/README.md), with what it misses.

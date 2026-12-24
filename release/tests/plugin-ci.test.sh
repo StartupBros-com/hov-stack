@@ -106,7 +106,10 @@ for broken in '' 'not json' '{"hooks":{}}'; do
 done
 printf '%s\n' "$hook" >plugins/git-guard/hooks/hooks.json
 bash "$SCRIPT" plugins/git-guard >"$TMP/out" 2>"$TMP/err" || { cat "$TMP/err"; die 'hook plugin'; }
-pass 'the hook plugin needs a registered hook in place of a skill'
+plugin hov-guard 0.1.0; rm -r plugins/hov-guard/skills; mkdir plugins/hov-guard/hooks
+printf '%s\n' "$hook" >plugins/hov-guard/hooks/hooks.json
+bash "$SCRIPT" plugins/hov-guard >"$TMP/out" 2>"$TMP/err" || { cat "$TMP/err"; die 'second hook plugin'; }
+pass 'a hook plugin needs a registered hook in place of a skill'
 
 # A bump while the previous version has not reached members (#702): the marketplace at
 # the base still lists 1.0.0 while VERSION says 1.1.0, so the 1.2.0 notes must carry

@@ -30,8 +30,8 @@ release_semver_gt() {
 # after itself; every other plugin's entry skill is skills/<name>/SKILL.md.
 is_skill_pack() { [ "$1" = hov-stack ]; }
 
-# Ships hooks and no skill. Its hooks.json, on stdin, has to register one.
-is_hook_plugin() { [ "$1" = git-guard ]; }
+# Ship hooks and no skill. Their hooks.json, on stdin, has to register one.
+is_hook_plugin() { case "$1" in git-guard | hov-guard) ;; *) return 1 ;; esac; }
 registers_hook() { jq -e '[.hooks[][].hooks[].command] | length > 0' >/dev/null 2>&1; }
 
 plugin_manifest_name() {
