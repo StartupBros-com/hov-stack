@@ -7,7 +7,7 @@
  * sessions carry at least one hard failure signature, and the retry-after-error
  * pattern — an errored Bash call immediately followed by a corrected retry —
  * fires in 342/601 sessions (56.9%) touching 86% of active repos. None of it was
- * ever captured: memory-mine is weekly and filters for durable/non-trivial facts,
+ * ever captured: memory notes keep only durable/non-trivial facts,
  * ce-compound requires a solved+verified+non-trivial problem, and harness-weekly
  * only instruments the harness's own config surface. The cost shows up as the
  * same lesson relearned — `pytest: command not found` recurs across 13 sessions
@@ -32,8 +32,7 @@
  * DEDUPE BY SIGNATURE, COUNT DUPLICATES. Each record carries a normalized `sig`
  * (paths, digits, hex and hashes folded out) so the same friction from different
  * cwds collapses to one key. Repetition is the priority signal, so duplicates are
- * kept and counted rather than discarded — the inverse of memory-mine.py, which
- * rejects a note whose description overlaps an existing index line by >0.75.
+ * kept and counted rather than discarded.
  *
  * ATOMICITY: records are capped at MAX_RECORD_BYTES (< 4096) and written with a
  * single O_APPEND write, which POSIX guarantees is atomic below PIPE_BUF. That is

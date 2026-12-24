@@ -31,7 +31,6 @@ paths = [
   # The memory-dream plugin's recall test plants a fake live-key line in a note
   # and asserts `sample` drops that note as sensitive.
   '''plugins/memory-dream/tests/test_recall_eval\.py''',
-  '''tests/test_memory_mine\.py''',
   '''tests/test_resend_cli\.py''',
   '''tests/test_supabase_api\.py''',
   '''tests/vastai\.test\.sh''',
