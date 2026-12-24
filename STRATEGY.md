@@ -29,9 +29,8 @@ _Resist a change when:_ it puts something in the stack its author does not run, 
 ## Key metrics
 
 - **Stars and forks** - on the public repo; the viral signal. GitHub.
-- **Cloners versus viewers** - unique cloners per week against unique viewers; whether readers become installers. GitHub traffic insights.
 - **Outside issues and PRs** - opened by people who are not the author; strangers are running the stack. The repo.
-- **Plugin installs** - members' machines pulling plugin updates through the hov marketplace. Not counted today: the release train announces releases and counts nothing. Needs a counter.
+- **Plugin installs** - members' machines pulling plugin updates through the hov marketplace. Not counted, and no counter is planned: outside issues and PRs are the signal that strangers run the stack.
 - **Author PRs merged per 60 days** - across the author's repos; the receipt the README leads with, and the one that regresses if the stack gets worse for him. GitHub search.
 
 ## Tracks

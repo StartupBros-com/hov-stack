@@ -131,7 +131,7 @@ authors state is not public.
 
 ## Receipts
 
-Live runs against `claude -p`, reproducible from committed configs. The routing eval **refused** a description prune that lost accuracy; the probe **confirmed 19 defects** across sixteen already-shipped documents. A gate that only ever says yes is not a gate, so both outcomes are published.
+Live runs against `claude -p`, recorded on the authors' harness in August 2026. You cannot rerun them from an install, because their configs point at files on the authors' machines and several of the documents are not published; every trial is in `reports/<run-id>/trials.jsonl`. The routing eval **refused** a description prune that lost accuracy; the probe **confirmed 19 defects** across sixteen already-shipped documents. A gate that only ever says yes is not a gate, so both outcomes are published.
 
 <!-- receipts:start -->
 ### Routing-parity — `receipts-routing-001`
@@ -154,13 +154,6 @@ Failing case ids: agent-swarm__obvious__2, agent-swarm__paraphrase__1
 - **Completion criteria [craft]**: this checklist item gives no checkable bound — 'the perception threshold' names no value or method to test against…
 - …and 16 more, with quotes and proposed fixes, in `reports/swapgate3-probe-candidate/report.md`
 <!-- receipts:end -->
-
-Reproduce:
-
-```
-python3 skills/skill-tuner/scripts/tune.py probe --config configs/swapgate5-probe-doctrine-v2.json --run-id my-run --yes --budget-usd 11
-python3 skills/skill-tuner/scripts/tune.py verify my-run
-```
 
 Session-measured on the authors' harness (2026-08-08). Costs and what actually reduces them are measured in [`docs/COSTS.md`](docs/COSTS.md) — including two optimizations we found and deliberately did **not** switch on, because they change the prompt envelope and would invalidate every banked baseline.
 

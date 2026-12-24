@@ -27,3 +27,13 @@ test("package.json and plugin.json versions move in lockstep (#3)", () => {
     `VERSION ${version} != package.json ${pkg.version} — the release train refuses to announce on a mismatch`,
   );
 });
+
+test("the README runs the version this plugin is at", () => {
+  // It offered v0.14.2 after v0.15.0 shipped. The release step moves these pins now
+  // (version_edits in tools/hov-guard/prepare_release.py).
+  const readme = readFileSync(join(repo, "README.md"), "utf8");
+  const version = readFileSync(join(repo, "VERSION"), "utf8").trim();
+  const pins = [...readme.matchAll(/#design-rails--v([\d.]+)&path:/g)].map((m) => m[1]);
+  assert.ok(pins.length > 0, "the README no longer pins an install; drop this test");
+  assert.deepEqual([...new Set(pins)], [version]);
+});

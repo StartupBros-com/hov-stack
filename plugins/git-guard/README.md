@@ -60,6 +60,7 @@ To also refuse `Co-Authored-By: Claude` lines in commits and pull requests, set 
 - It reads the command an agent is about to run. A script that calls git from inside a file, or a command built to hide what it does, gets past it. It prevents accidents; it is not a sandbox. Keep branch protection on for a repository that matters.
 - It is not a replacement for GitHub's branch protection, which is the stronger lock where you have it. The guard covers what that cannot: a commit on your local `main`, which GitHub never sees, and private repositories on a free personal plan, where GitHub does not offer branch rules.
 - It checks the Bash and Monitor tools, not the PowerShell tool.
+- It lets `git worktree remove` through. Git deletes that whole folder, and with it any ignored file such as `.env`, without a warning. Copy out what you need first.
 - It covers git. It does not stop `rm -rf` or a dropped database.
 
 If the guard cannot start, for example because Node.js is missing, commands that mention git are blocked until it is fixed. A command that does not mention git costs about 3 ms; one that does costs about 60 ms.

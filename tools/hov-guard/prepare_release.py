@@ -168,6 +168,14 @@ def version_edits(
         module = plugin / name.replace("-", "_") / "__init__.py"
         edits[project] = bump_project(read(project), name, old, new)
         edits[module] = bump_module(read(module), old, new)
+    if name == "design-rails":
+        # Its README runs the tool from this plugin's own release tag. Nothing moved
+        # that tag, so the README still offered 0.14.2 after 0.15.0 shipped.
+        readme = plugin / "README.md"
+        tag = f"#{name}--v{{}}&path:"
+        body = read(readme)
+        if (pin := tag.format(old).encode()) in body:
+            edits[readme] = body.replace(pin, tag.format(new).encode())
     return edits
 
 
