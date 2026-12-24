@@ -89,6 +89,18 @@ func (c call) erases() (lost *loss, files bool) {
 	return nil, false
 }
 
+// Forces reports a push that can take commits or branches from a remote, by its words alone:
+// what it would take, only the git in front of the real one asks.
+func Forces(args []string) bool {
+	c := read(args)
+	if c.command != "push" {
+		return false
+	}
+	o := options(c.rest, "o", "--push-option", "--receive-pack", "--exec", "--repo", "--recurse-submodules")
+	return !o.dry && (o.short['f'] || o.short['d'] || o.has("--force") || o.has("--delete") || o.has("--mirror") || o.has("--prune") ||
+		slices.ContainsFunc(o.operands[min(1, len(o.operands)):], func(ref string) bool { return strings.HasPrefix(ref, "+") || len(ref) > 1 && ref[0] == ':' }))
+}
+
 // others is the work a call would take that is in a submodule, or in another repository or
 // worktree inside the one it removes. A clean looks for these itself.
 func (c call) others() *loss {

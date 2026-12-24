@@ -47,6 +47,7 @@ In that order there is always a guard on. While both are, either can refuse a co
 | A Git checkout or its history, a worktree with uncommitted work, a folder of projects, `~/.ssh`, `~/Documents` | `rm -rf ~/code/app`, `rsync --delete` onto it |
 | A server, a cluster, a hosted project, a bucket with files in it | `hcloud server delete`, `terraform destroy`, `aws ec2 terminate-instances`, `kubectl delete namespace` |
 | A database, a table, a volume, a backup | `dropdb`, `DROP TABLE`, `DELETE` with no `WHERE`, `FLUSHALL`, `docker compose down -v`, `aws rds delete-db-snapshot` |
+| A project, queue, stream, vault or the like at a service it has no rule for | `nats stream rm ORDERS`, `curl -X DELETE https://api.example.com/v1/projects/shop`, a GraphQL `volumeDelete(...)` |
 | Commits on a remote that you do not have | `git push --force` over a colleague's work, until you `git fetch` it |
 | Old commits and stashes that only the reflog holds | `git gc --prune=now` |
 

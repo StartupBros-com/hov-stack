@@ -381,6 +381,14 @@ func (d *decider) github(run running, input shellInputData) {
 		if args[1] == "delete-asset" && len(args) > 3 {
 			d.githubLoss(run, "release file", args[3:])
 		}
+	case "codespace", "cs":
+		if l := readLine(args[2:], []string{"-c", "--codespace", "-R", "--repo", "--days", "-o", "--org", "-u", "--user"}); args[1] == "delete" && l.has("-f --force") && !l.has("-h --help") {
+			d.byName(run, "gh codespace delete --force", "deletes a codespace with the changes in it that were never pushed", "it", slices.DeleteFunc([]string{l.value("-c", "--codespace")}, func(name string) bool { return name == "" }))
+		}
+	case "secret":
+		if args[1] == "delete" || args[1] == "remove" {
+			d.service(run, "gh", readLine(args, []string{"-e", "--env", "-o", "--org", "-a", "--app", "-R", "--repo"}), nil)
+		}
 	case "repo":
 		if args[1] == "edit" && slices.ContainsFunc(args, func(arg string) bool { return arg == "--visibility" || strings.HasPrefix(arg, "--visibility=") }) {
 			d.seen()
@@ -390,6 +398,9 @@ func (d *decider) github(run running, input shellInputData) {
 				"`gh repo delete` deletes a repository on GitHub with its issues, pull requests and releases.", askFirst)
 		}
 	case "api":
+		if slices.Contains(args, "graphql") {
+			d.asksToEnd(run, false, []string{"https://github.example/"}, append(slices.Clone(args), input.text()))
+		}
 		method, address, shows := "", "", false
 		for args = args[1:]; len(args) > 0; {
 			if verb, rest, ok := valueOption(args, "-X", "--method"); ok {
@@ -417,6 +428,8 @@ func (d *decider) github(run running, input shellInputData) {
 				deletesRepository, askFirst)
 		} else if m := oneOfARelease.FindStringSubmatch(address); method == "DELETE" && m != nil {
 			d.githubLoss(run, map[string]string{"gists/": "gist", "releases/": "release", "releases/assets/": "release file"}[m[1]], []string{m[2]})
+		} else if method == "DELETE" {
+			d.asksToEnd(run, true, []string{"https://github.example/" + strings.TrimPrefix(address, "/")}, nil)
 		}
 	}
 }

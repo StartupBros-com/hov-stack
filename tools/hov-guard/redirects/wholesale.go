@@ -164,6 +164,23 @@ func (d *decider) ssh(st *syntax.Stmt, run running, sh *shell) {
 	if strings.TrimSpace(script) == "" {
 		script = "sh" // the login shell, which reads what ssh is handed
 	}
+	d.far(st, script, "ssh", sh)
+}
+
+// ansible reads the command its shell modules run on every machine they are given.
+func (d *decider) ansible(st *syntax.Stmt, run running, sh *shell) {
+	l := readLine(d.spelled(run), []string{"-m", "--module-name", "-a", "--args", "-i", "--inventory", "-u", "--user", "-l", "--limit", "-f", "--forks", "-e", "--extra-vars"})
+	module := l.value("-m", "--module-name")
+	switch module[strings.LastIndex(module, ".")+1:] {
+	case "", "command", "shell", "raw":
+		if !l.has("-C --check") {
+			d.far(st, l.value("-a", "--args"), "Ansible", sh)
+		}
+	}
+}
+
+// far judges a script that runs on another machine.
+func (d *decider) far(st *syntax.Stmt, script, over string, sh *shell) {
 	purpose := slices.Clone(d.purpose)
 	if d.homeVar != "" && d.homeVar != farHome {
 		// ~ in a folder named on purpose was filled in with this machine's home.
@@ -181,7 +198,7 @@ func (d *decider) ssh(st *syntax.Stmt, run running, sh *shell) {
 		first, rest, _ := strings.Cut(strings.ReplaceAll(r.Message, farHome, "~"), "\n")
 		a := *r
 		a.Target = strings.ReplaceAll(a.Target, farHome, "~")
-		d.refuse(a, first, "It would run on another machine, over ssh.", rest)
+		d.refuse(a, first, "It would run on another machine, over "+over+".", rest)
 	}
 }
 
