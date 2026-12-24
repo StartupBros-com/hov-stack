@@ -22,12 +22,13 @@ import type { EngineInterface, Register } from 'claude-code'
  * record of the lines it returned, so it stays right when a hook beneath this
  * one shortens the window further, and an explicit window that comes back short
  * for any other reason gets the same line. A window that fits, a Read with no
- * limit, a PDF page range, a file the mod cannot stat or read, and a file too
+ * limit, a Read that sets `allow_large` (the engine's own way to ask for more than
+ * the cap), a PDF page range, a file the mod cannot stat or read, and a file too
  * large to scan are passed through untouched.
  *
  * The engine counts tokens exactly where this mod estimates, so a clamped Read
- * can still be refused. Then, and when an untouched Read is refused, the mod
- * reads the engine's own numbers out of the error (tokens counted, cap) and
+ * can still be refused. Then, and when an untouched Read without `allow_large`
+ * is refused, the mod reads the engine's own numbers out of the error (tokens counted, cap) and
  * adds a window to retry with: the one the harness's read-ceiling-chunk.js
  * hook admits after a first refusal of the file, so following it is not denied
  * then. After more refusals of the same file that hook's window can be smaller;
@@ -272,6 +273,7 @@ export function failureTextOf(ran: { text?: string; result?: unknown }): string 
 
 export const register: Register = on => {
   on('tool.call', { tool: 'Read' }, async ($, e, next) => {
+    if ((e as { allow_large?: unknown }).allow_large === true) return next(e) // asked for past the usual cap
     const plan = await planFor($, e)
     const ran = await next(plan.clamp === undefined ? e : { ...e, limit: plan.clamp })
     if (ran.deny !== undefined) return ran

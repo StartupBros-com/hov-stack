@@ -158,6 +158,25 @@ describe('tool.call', () => {
     expect(far.context?.at(-1)).toContain(`${2_001 - FITS} of them remain`)
   })
 
+  test('allow_large asks the engine for the whole window: it is not clamped', async ($, on) => {
+    const seen = world(on, BIG)
+    await $.session.start(SESSION)
+    const ran = await $.tool.call({ tool: 'Read', file_path: FILE, offset: 1, limit: 2_000, allow_large: true })
+    expect(seen[0]?.limit).toBe(2_000)
+    expect(seen.reads.count).toBe(0)
+    expect(ran.context).toBeUndefined()
+    await $.tool.call({ tool: 'Read', file_path: FILE, offset: 1, limit: 2_000, allow_large: false })
+    expect(seen[1]?.limit).toBe(FITS)
+  })
+
+  test('a refused allow_large Read gets no retry window', async ($, on) => {
+    world(on, BIG, { failWith: capError(27_000) })
+    await $.session.start(SESSION)
+    const ran = await $.tool.call({ tool: 'Read', file_path: FILE, offset: 1, limit: 2_000, allow_large: true })
+    expect(ran.isError).toBe(true)
+    expect(ran.context).toBeUndefined()
+  })
+
   test('a window that fits is passed through untouched', async ($, on) => {
     const seen = world(on, BIG)
     await $.session.start(SESSION)
