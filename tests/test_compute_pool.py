@@ -1501,9 +1501,13 @@ class ComputePoolColab(unittest.TestCase):
 
     def test_a_reused_process_number_is_not_the_worker(self):
         runner = pool.colab_runner
-        proc = subprocess.Popen(["sleep", "60"])
+        # "ready" comes from the child, so its command line is in place: just after exec, /proc shows none.
+        proc = subprocess.Popen(["sh", "-c", "echo ready; read sleep"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)
+        self.addCleanup(proc.stdin.close)
+        self.addCleanup(proc.stdout.close)
+        self.assertEqual(proc.stdout.readline(), b"ready\n")
         for where in ("/proc", "/no-proc-as-on-macos"):
             with mock.patch.object(runner, "PROC", Path(where)):
                 self.assertFalse(runner._worker_alive({"attempt": "attempt-1", "supervisor_pid": proc.pid}), where)
