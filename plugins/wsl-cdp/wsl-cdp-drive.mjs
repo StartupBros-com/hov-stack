@@ -855,7 +855,7 @@ const SIGNIN_FN = `(stage, want) => {
   const OUT = /\\b(sign|log)[\\s_-]*(out|off)\\b|\\b(signout|logout|logoff)\\b/i;
   const IN_PATH = /^(sign[-_]?in|log[-_]?in|log[-_]?on|sso)(\\.\\w+)?$/i;
   const OTHER = /\\bsign[\\s_-]*up\\b|\\b(signup|create|register|registration|join|subscribe|newsletter|search|filter|delete|remove|pay|buy|order|checkout|save|update|change|reset|recover|invite|transfer|settings)\\b/i;
-  const ELSEWHERE = /google|github|gitlab|apple|microsoft|facebook|linkedin|orcid|passkey|\\bsso\\b|single sign|saml|\\b(show|hide|forgot|cancel|back)\\b/i;
+  const ELSEWHERE = /google|github|gitlab|apple|microsoft|facebook|linkedin|orcid|passkey|\\bsso\\b|single sign|saml|\\b(show|hide|forgot|cancel|back|options|help|trouble)\\b/i;
   const GO = /\\b(continue|next|submit|verify|confirm|go)\\b/i;
   const NEW = /\\b(new|choose|create|set|repeat|confirm|re-?enter)[\\s_-]*((a|an|your|the|new|strong)[\\s_-]+)*pass/i;
   const SETUP = /\\b(enable|activate|turn on|set[\\s-]*up|enrol+|delete|remove|pay|payment|transfer)\\b/i;
@@ -886,7 +886,7 @@ const SIGNIN_FN = `(stage, want) => {
     const form = root.tagName === "FORM";
     const found = all("button, input[type=submit], input[type=image], [role=button]", root).filter((b) => !ELSEWHERE.test(says(b)));
     const sends = form ? found.filter((b) => b.type === "submit" || b.type === "image") : [];
-    return found.find((b) => IN.test(says(b))) || sends.find((b) => GO.test(says(b))) || sends[0] || found.find((b) => GO.test(says(b))) || null;
+    return sends.find((b) => IN.test(says(b))) || sends.find((b) => GO.test(says(b))) || found.find((b) => IN.test(says(b))) || sends[0] || found.find((b) => GO.test(says(b))) || null;
   };
   const cards = all(TEXT).some((e) => /^cc-/.test(e.autocomplete) || /card.?(number|no\\b)|\\b(cvv|cvc|csc)\\b/i.test(hint(e)));
   const outs = Array.from(document.querySelectorAll("a, button, input[type=submit], [role=button], [role=menuitem], form[action]")).filter((e) => OUT.test(e.tagName === "FORM" ? path(e.getAttribute("action")).join(" ") : (e.textContent || e.value || "").slice(0, 80) + " " + (e.getAttribute("aria-label") || "") + " " + path(e.getAttribute("href")).join(" ")));
@@ -914,8 +914,9 @@ const SIGNIN_FN = `(stage, want) => {
     if (titles.some((h) => (/sign[\\s-]*up|\\b(create|register|join|reset|change|delete|confirm|checkout|payment)\\b/i.test(h) && !IN.test(h)) || NEW.test(h))) return "is for something else, by its heading";
     if (!b && root.tagName !== "FORM") return "has no button to press";
     if (words && !IN.test(words) && !GO.test(words)) return "does not say that it signs you in";
-    // Once the user name is in, the next page need not say it again.
-    if (stage === 1) return "";
+    // Once the user name is in, the next page need not say it again, and nor
+    // does one that asks for the password again because it was wrong.
+    if (stage) return stage === 2 && outs.length ? "is on a page that shows you signed in already" : "";
     // A user name alone could be a newsletter or a search box, also on a page
     // whose address says login, so there the form itself has to say it.
     const own = IN.test(words) || titles.some((h) => IN.test(h) && h.length < 60) || (root.tagName === "FORM" && root.hasAttribute("action") && action.some((s) => IN_PATH.test(s)));
@@ -977,6 +978,7 @@ const SIGNIN_FN = `(stage, want) => {
     // Enough once "Stay signed in?" was answered: many account pages keep their
     // way out in a closed menu.
     out: outs.length > 0 && step === "none" && !code && !NOT_YET.test(document.body.innerText),
+    wrong: /\\b(password|credentials?|user ?name|log-?in|e-?mail)\\b[^.!?\\n]{0,40}\\b(wrong|incorrect|invalid|not correct)\\b|\\b(wrong|incorrect|invalid) ([a-z-]+ (or|and) )?(password|credentials?|user ?name|log-?in|e-?mail)\\b/i.test(document.body.innerText),
     label: step === "link" || step === "stay" ? label(link || stay) : "",
     why: step === "other" ? why(passwords[0] || users[0]) : "",
     button: !!(root && button(root)),
@@ -1009,7 +1011,7 @@ async function signinStep(cdp, was, stage, budgetMs) {
     // Asked in the middle of a navigation, the page has no answer yet.
     now = (await topPage(cdp).then(async (page) => ({ ...page, ...(await evaluate(cdp, `(${SIGNIN_FN})(${stage})`)) })).catch(() => null)) || now;
     const idle = now && (now.step === "none" || now.step === "other");
-    const over = now && now.ready && (was ? now.step !== was.step || now.label !== was.label || now.doc !== was.doc : !idle);
+    const over = now && now.ready && (was ? now.step !== was.step || now.label !== was.label || now.doc !== was.doc || (now.wrong && !was.wrong) : !idle);
     if (!over) held = null;
     else if (!held || held.step !== now.step || held.label !== now.label || held.doc !== now.doc) [held, since] = [now, Date.now()];
     else if (Date.now() - since >= (idle && !now.signed ? LOGIN_GONE_MS : LOGIN_STEADY_MS)) return now;
@@ -1190,7 +1192,7 @@ async function login(cdp, t, { retry }) {
       }
       if (stage === 2 && step !== "code") {
         for (const h of hosts) noteLogin(h, "refused");
-        throw handOver(`${host} did not take the saved login`);
+        throw handOver(`${host} did not take the saved login${page.wrong ? ": it says the user name or password is wrong" : ""}`);
       }
       if (sent.has(step)) throw handOver(`${host} asked for the ${step} a second time`);
       if (!page.safe) throw handOver(`${page.where} is not an https page, so nothing was typed`);

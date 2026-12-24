@@ -97,6 +97,13 @@ const SITES = {
   asks3: { "/login": form(USER + PW), "/keep": page('<form method="post"><h1>Delete old files?</h1><button>Yes</button></form>'), next: { "/login": "/keep" } },
   stuck: { "/login": form(`<h1>Sign in</h1>${USER}`, "Next"), "/first": page('<button type="button">Use your password</button>'), next: { "/login": "/first" } },
   // Refusals, in the shapes sites give them.
+  // Microsoft's: "Sign-in options" beside Next, then a password page that never
+  // says "sign in", and answers on the spot.
+  options: {
+    "/start": page('<form method="post"><div role="heading">Sign in</div><div role="button" tabindex="0" onclick="location=\'/passkey\'">Sign-in options</div><input type="email" name="loginfmt"><input type="submit" value="Next"></form>'),
+    "/pw": app("document.getElementById('say').innerText = 'That password is incorrect for your account.'", { fields: `<h1>Enter your password</h1>${PW}<p id="say"></p>`, button: "Next" }),
+    "/passkey": page("<h1>Face, fingerprint or security key</h1>"), next: { "/start": "/pw" },
+  },
   refused: { "/login": form(USER + PW), next: { "/login": "/login" } },
   quiet: { "/login": app("") },
   back: { "/login": form(`<h1>Sign in</h1>${USER}`, "Next"), "/password": form(PW), next: { "/login": "/password", "/password": "/login" } },
@@ -324,6 +331,10 @@ const CASES = {
   "a code asked for by a settings form after signing in": onceOnly("setup", /nothing on the page shows that you are signed in/, ["sent"]),
   "a code that would switch something on": onceOnly("setup2", /nothing on the page shows that you are signed in/, ["sent"]),
   "refused by the same page again": onceOnly("refused", /did not take the saved login/, ["sent", "refused"]),
+  "refused on the spot, by a page that never says sign in": async () => {
+    await onceOnly("options", /did not take the saved login: it says the user name or password is wrong/, ["sent", "refused"])();
+    assert.ok(!seen.some((x) => x.host.startsWith("options.") && x.url === "/passkey"), "Sign-in options was not pressed");
+  },
   "refused with no new page": onceOnly("quiet", /did not go on after the password/, ["sent", "refused"]),
   "refused by going back to the user name": onceOnly("back", /did not take the saved login/, ["sent", "refused"]),
   "refused after the fields were switched off for a while": onceOnly("slow", /did not go on after the password/, ["sent", "refused"]),
