@@ -64,7 +64,13 @@ Build folders, installed packages, temporary folders, single files, dry runs, lo
 hov-guard: this command deleted or overwrote work that Git does not hold, in /home/user/app: .env. It is kept for two weeks. To get it back: sh '/var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/restore'
 ```
 
-It does not matter how the file went: `rm`, `sed -i`, `> notes.txt`, a Python script or a tool three scripts down. Nothing is refused for it. When several sessions work in one project, the one whose command took the file is told, also when it only undid what another session had written in a file and not committed. Nothing is said when a session deletes a file that it made itself, or moves one by name, or when Git has the same content by then.
+It does not matter how the file went: `rm`, `sed -i`, `> notes.txt`, a Python script or a tool three scripts down. Nothing is refused for it. Nothing is said when a session deletes a file that it made itself, or moves one by name, or when Git has the same content by then.
+
+**Another agent's edit.** Several agents can work in one project: sessions side by side, or the subagents of one. When a command of one undoes what another has written in a file and not committed, that version is kept too, and the agent whose command it was is asked to put both together:
+
+```text
+hov-guard: this command undid work of somebody else that is not committed, in /home/user/app: src/cart.ts. Their version is kept for two weeks in /var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/files. To keep both changes, add their lines to the file as it is now. To get it back: sh '/var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/restore' (that sets aside what came since)
+```
 
 - **When:** before each shell command, and right after an agent writes a file with its own editing tool.
 - **What is copied:** files up to 5 MB each that are in no commit, up to 1,000 files and 200 MB for one project, and files outside any project when a command deletes them by name. Larger files, `node_modules`, build output, caches, temporary folders and names with a line break in them are not. It needs Git 2.26 or later.

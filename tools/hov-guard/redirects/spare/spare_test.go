@@ -1208,13 +1208,17 @@ func TestWrittenByATool(t *testing.T) {
 		return top
 	}
 	write := func(t *testing.T, session, top, name, text string) {
+		before, err := os.ReadFile(filepath.Join(top, name))
+		if err != nil {
+			before = []byte{}
+		}
 		put(t, top, name, text)
-		Wrote(Event{Session: session, Cwd: top}, filepath.Join(top, name))
+		Wrote(Event{Session: session, Cwd: top}, filepath.Join(top, name), before)
 	}
 	generate := Event{Session: "two", Command: "python3 ../gen.py"}
 	gone := func(t *testing.T, top, said, back string) {
 		t.Helper()
-		if !strings.Contains(said, "shop.py") {
+		if !strings.Contains(said, "undid work of somebody else") || !strings.Contains(said, "shop.py") {
 			t.Fatalf("said %q", said)
 		}
 		restore(t, said)
@@ -1238,6 +1242,41 @@ func TestWrittenByATool(t *testing.T) {
 		write(t, "one", top, "shop.py", long+edit)
 		put(t, top, "shop.py", long+"soup\n")
 		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("only what it wrote last", func(t *testing.T) {
+		const more = "def receipt():\n    c = 3\n    d = 4\n    return c + d\n"
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		write(t, "one", top, "shop.py", long+edit+more)
+		put(t, top, "shop.py", long+"soup\n"+edit)
+		gone(t, top, After(generate), long+edit+more)
+	})
+	t.Run("a smaller part of the work of both", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		write(t, "two", top, "shop.py", long+edit+"trial 1\ntrial 2\ntrial 3\n")
+		if said := around(t, "two", top, "sed -i /trial/d shop.py"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("after its tool took a part of another's work out", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit+"trial 1\ntrial 2\ntrial 3\n")
+		write(t, "two", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long)
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("its own, after its tool took most of another's work out", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		write(t, "two", top, "shop.py", long+"trial 1\ntrial 2\ntrial 3\n")
+		if said := around(t, "two", top, "sed -i /trial/d shop.py"); said != "" {
+			t.Fatalf("said %q", said)
+		}
 	})
 	t.Run("into another's work", func(t *testing.T) {
 		top := start(t)
@@ -1310,9 +1349,111 @@ func TestWrittenByATool(t *testing.T) {
 		top := start(t)
 		write(t, "one", top, ".git/info/exclude", "x\n")
 		write(t, "one", top, "empty", "")
-		Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "none", "at", "all"))
-		if out := shell(t, top, "ls -A ../copies/*/*/files"); strings.Contains(out, ".git\n") || strings.Contains(out, "empty") {
+		write(t, "one", top, "node_modules/x/index.js", "patched\n")
+		Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "none", "at", "all"), nil)
+		if out := shell(t, top, "ls -A ../copies/*/*/files"); strings.Contains(out, ".git\n") || strings.Contains(out, "empty") || strings.Contains(out, "node_modules") {
 			t.Fatal(out)
+		}
+	})
+	t.Run("after a command that goes on has gone over it", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		write(t, "one", top, "shop.py", "# the shop\n"+long+"soup\n")
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("after something that no command shows", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		put(t, top, "shop.py", long)
+		write(t, "one", top, "shop.py", long+"soup\n")
+		if said := around(t, "one", top, "touch more"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+		if found := shell(t, top, "cat ../copies/*/*/taken/*-quiet/files/shop.py"); found != long+edit {
+			t.Fatalf("%q", found)
+		}
+	})
+	t.Run("taking out its own while another's command runs", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		for _, name := range []string{"notes.md", "draft.md", "table.csv"} {
+			write(t, "one", top, name, strings.Repeat("a line of "+name+"\n", 60))
+		}
+		generate.Cwd = top
+		Before(generate)
+		write(t, "one", top, "shop.py", long)
+		write(t, "one", top, "notes.md", "")
+		write(t, "one", top, "draft.md", "all new\n")
+		write(t, "one", top, "table.csv", strings.Repeat("1,2,3,4\n", largest/8+1))
+		if said := After(generate); said != "" {
+			t.Fatalf("said %q", said)
+		}
+		if out := shell(t, top, "ls ../copies/*/*/taken 2>/dev/null; true"); out != "" {
+			t.Fatal(out)
+		}
+	})
+	t.Run("its own draft anew, then lost to a command", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "notes.md", "first this\nthen that\nand more\n")
+		write(t, "one", top, "notes.md", "a plan\nin three\nnew lines\n")
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "notes.md", "of the\ngenerator\nthis time\n")
+		said := After(generate)
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "notes.md")); got != "a plan\nin three\nnew lines\n" {
+			t.Fatalf("said %q, back: %q", said, got)
+		}
+	})
+	t.Run("through a link", func(t *testing.T) {
+		top := start(t)
+		if err := os.Symlink("shop.py", filepath.Join(top, "link.py")); err != nil {
+			t.Fatal(err)
+		}
+		generate.Cwd = top
+		Before(generate)
+		write(t, "one", top, "link.py", long+edit)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("its own after another's commit", func(t *testing.T) {
+		top := start(t)
+		write(t, "one", top, "shop.py", long+edit)
+		around(t, "one", top, "git -c user.name=dev -c user.email=dev@example.com commit -qam total")
+		write(t, "two", top, "shop.py", long+edit+"trial 1\ntrial 2\ntrial 3\n")
+		if said := around(t, "two", top, "sed -i /trial/d shop.py"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("by helpers of one session", func(t *testing.T) {
+		top := start(t)
+		write(t, "two#a", top, "shop.py", long+edit)
+		helper := Event{Session: "two#b", Command: generate.Command + " shop.py", Cwd: top}
+		Before(helper)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(helper), long+edit)
+	})
+	t.Run("by a helper, then by the one that sent it", func(t *testing.T) {
+		top := start(t)
+		write(t, "two#a", top, "shop.py", long+edit)
+		generate.Cwd = top
+		Before(generate)
+		put(t, top, "shop.py", long+"soup\n")
+		gone(t, top, After(generate), long+edit)
+	})
+	t.Run("new files of a session's helpers", func(t *testing.T) {
+		top := start(t)
+		write(t, "two#a", top, "one.md", "first this\n")
+		around(t, "two#a", top, "echo that > two.md; mkdir ../plans; echo one > ../plans/one")
+		write(t, "two#a", top, "four.md", "first this\n")
+		write(t, "two#b", top, "four.md", "first this\nthen that\n")
+		put(t, top, "three.md", "between two commands\n")
+		around(t, "two#b", top, "touch here")
+		if said := around(t, "two", top, "rm one.md two.md three.md four.md") + around(t, "two#c", top, "rm ../plans/one"); said != "" {
+			t.Fatalf("said %q", said)
 		}
 	})
 }

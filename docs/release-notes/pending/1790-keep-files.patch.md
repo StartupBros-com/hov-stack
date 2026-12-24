@@ -1,7 +1,7 @@
 ## Highlights
 
 - hov-guard can keep files Git does not hold, such as an untracked .env, before each command, and tell the agent how to restore one that a command destroyed.
-- When one agent's command undoes what another agent has written in a file and not committed, hov-guard keeps that version and tells the agent how to put it back.
+- When one agent's command undoes what another agent has written in a file and not committed, hov-guard keeps that version and asks the agent to put both changes together. Subagents of one session count as agents of their own.
 - hov-guard follows a command's own variables, so removing a build folder named in one is no longer refused.
 
 ## Details

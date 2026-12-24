@@ -32,6 +32,7 @@ import (
 type event struct {
 	Name    string `json:"hook_event_name"`
 	Session string `json:"session_id"`
+	Agent   string `json:"agent_id"` // a helper of that session
 	Tool    string `json:"tool_name"`
 	Cwd     string `json:"cwd"`
 	Input   struct {
@@ -60,6 +61,23 @@ func (ev event) wrote() string {
 	return ""
 }
 
+// before is what the file held when such a tool wrote it: nil when the agent does not say.
+func (ev event) before() []byte {
+	var said struct {
+		Type string  `json:"type"`
+		File *string `json:"originalFile"`
+		Book *string `json:"original_file"`
+	}
+	json.Unmarshal(ev.Response, &said)
+	if text := cmp.Or(said.File, said.Book); text != nil {
+		return []byte(*text)
+	}
+	if said.Type == "create" {
+		return []byte{}
+	}
+	return nil
+}
+
 func readEvent(in io.Reader) (ev event, err error) {
 	err = json.NewDecoder(io.LimitReader(in, 16<<20)).Decode(&ev)
 	return ev, err
@@ -82,7 +100,7 @@ func (r reply) write(out io.Writer) error {
 // copies keeps what Git does not hold (package spare): a copy before the command, and after
 // it a word about what it destroyed. Its own faults stay here.
 func (ev event) copies(out io.Writer) error {
-	about := spare.Event{Session: ev.Session, Command: ev.Input.Command, Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error,
+	about := spare.Event{Session: spare.Agent(ev.Session, ev.Agent), Command: ev.Input.Command, Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error,
 		Goes: ev.Input.Goes || ev.Tool == "Monitor" || bytes.Contains(ev.Response, []byte(`"backgroundTaskId":"`))}
 	said := make(chan string, 1)
 	go func() {
@@ -90,7 +108,7 @@ func (ev event) copies(out io.Writer) error {
 		defer func() { recover() }()
 		switch {
 		case ev.wrote() != "":
-			spare.Wrote(about, ev.wrote())
+			spare.Wrote(about, ev.wrote(), ev.before())
 		case ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure":
 			said <- spare.After(about)
 		default:

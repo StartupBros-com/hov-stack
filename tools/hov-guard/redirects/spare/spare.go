@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -143,7 +144,7 @@ func Before(ev Event) {
 	}
 	each(ev, func(store string, c *checkout) {
 		if !c.restoredBy(ev.Command) {
-			c.settle(ev, false, "")
+			c.settle(ev, false)
 			c.clear()
 			c.copy(store, ev.Session)
 		}
@@ -175,7 +176,7 @@ func After(ev Event) string {
 		return unusable(err)
 	}
 	each(ev, func(store string, c *checkout) {
-		c.settle(ev, true, "")
+		c.settle(ev, true)
 		if !ev.Goes {
 			c.done(ev)
 		}
@@ -191,31 +192,70 @@ func After(ev Event) string {
 	return strings.Join(said, "\n")
 }
 
-// Wrote copies a file that a session has just written with a tool of its own: no command shows
-// whose it is, and one of another session that is running now can write over it.
-func Wrote(ev Event, path string) {
-	folder, err := filepath.EvalSymlinks(filepath.Dir(path))
+// Agent names a helper of a session. What it makes is the session's; what it writes into a file
+// that others work on too is its own.
+func Agent(session, helper string) string {
+	if helper == "" {
+		return session
+	}
+	return session + "#" + helper
+}
+
+func sessionOf(agent string) string {
+	session, _, _ := strings.Cut(agent, "#")
+	return session
+}
+
+// both names whoever wrote what two agents have: "" for two sessions, and for two of one session
+// that session with a helper of no name.
+func both(one, other string) string {
+	switch {
+	case one == other:
+		return one
+	case sessionOf(one) == sessionOf(other):
+		return sessionOf(one) + "#"
+	}
+	return ""
+}
+
+// Wrote copies a file that an agent has just written with a tool of its own: no command shows
+// whose it is, and one of another agent that is running now can write over it. before is what
+// the tool found in the file, nil if that is not known.
+func Wrote(ev Event, path string, before []byte) {
+	path, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return
 	}
-	ev.Command, ev.Cwd = "", folder
+	ev.Command, ev.Cwd = "", filepath.Dir(path)
 	each(ev, func(store string, c *checkout) {
 		c.Here[ev.Session] = time.Now().Unix()
-		name, err := filepath.Rel(c.Top, filepath.Join(folder, filepath.Base(path)))
-		if err != nil || slices.Contains(strings.Split(name, "/"), ".git") {
+		name, err := filepath.Rel(c.Top, path)
+		was, had := c.Files[name]
+		if err != nil || slices.Contains(strings.Split(name, "/"), ".git") || !had && rebuilt(name) {
 			return
 		}
-		now, info, err := look(filepath.Join(c.Top, name))
-		was, had := c.Files[name]
-		if err != nil || !info.Mode().IsRegular() || now.Size == 0 || now.Size > largest || room(store, now.Size) != nil {
+		now, info, err := look(path)
+		if err != nil || !info.Mode().IsRegular() {
 			return
 		}
 		now.By, now.Edit = ev.Session, !had || was.Edit
 		if had {
-			c.settle(ev, false, name)
-			if was.By != ev.Session {
-				now.By = "" // there is work of others in it
+			last := sync.OnceValue(c.committed)
+			over := c.passed(ev, name, before, last)
+			committed := func() bool {
+				held, ok := last()[name]
+				return ok && before != nil && bytes.Equal(plainEnds(held), plainEnds(before))
 			}
+			if was.By != ev.Session && !over && !committed() {
+				now.By = both(was.By, ev.Session) // there is work of both in it
+			}
+		}
+		if now.Size == 0 || now.Size > largest {
+			c.forget(name)
+			return
+		}
+		if room(store, now.Size) != nil {
+			return
 		}
 		if folders(c.Top, filepath.Join(c.dir, "files"), name, map[string]bool{}) == nil && c.take(name, now, info.Mode().Perm()) {
 			c.copied(store, now.Size)
@@ -467,7 +507,7 @@ func reached(store string, ev Event) (tops []string) {
 
 // place is where the copies of a folder outside any checkout are: for one command only.
 func place(store string, ev Event, top string) string {
-	return folder(store, top+"\x00"+ev.Session)
+	return folder(store, top+"\x00"+sessionOf(ev.Session))
 }
 
 // places are the folders outside any checkout in which a command deletes something by name,
@@ -588,31 +628,73 @@ type loss struct {
 	path string
 	gone bool // the file itself is
 	most bool // or less than half its size is left
-	edit bool // or an edit in it that another session made
+	edit bool // or an edit in it that another agent made
 	told bool
 	by   string // the session whose command took it, "" when nobody can say
 }
 
+// lacks says whether a text is without most of what the copy of a file has, or of an edit that
+// another agent made in it. last gives what the last commit has.
+func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func() map[string][]byte) (lacks, sure bool) {
+	was, err := os.ReadFile(c.copyOf(one.path))
+	if err != nil {
+		return false, false
+	}
+	have := c.Files[one.path]
+	one.most = int64(len(is)) < have.Size/2
+	lacks, sure = erased(was, is, took.Command, ran)
+	if have.Edit && have.By != took.Session {
+		held, ok := last()[one.path]
+		gone, most, clear := undone(was, held, is)
+		alone := have.By != "" && !strings.HasSuffix(have.By, "#") // else some of it can be this agent's own
+		if ok && gone && (most || clear && alone) && (clear || !lacks && have.Size <= small) {
+			one.edit, one.most, lacks, sure = true, most, true, clear
+		}
+	}
+	return lacks, sure
+}
+
+// passed keeps what went from a file around an edit that an agent made with a tool of its own:
+// before is what the tool found in it. What a command had taken out by then is a loss like any
+// other. What the tool itself took out of the work of others is kept without a word, as the
+// agent had read it; over says that this was most of it.
+func (c *checkout) passed(ev Event, path string, before []byte, last func() map[string][]byte) (over bool) {
+	if before != nil {
+		took, ran := c.whose(ev, path, false)
+		if !ran {
+			took = Event{} // nobody knows what did
+		}
+		one := loss{path: path, by: took.Session}
+		if gone, sure := c.lacks(&one, before, took, ran, last); gone {
+			one.told = ran && sure && !c.meant(took, path, c.Files[path], one)
+			c.keep(ev, []loss{one})
+			return false
+		}
+	}
+	is, err := read(filepath.Join(c.Top, path))
+	if err != nil || c.Files[path].By == ev.Session {
+		return false
+	}
+	one := loss{path: path}
+	gone, _ := c.lacks(&one, is, ev, false, last)
+	if gone {
+		c.setAside([]string{path}, false)
+	}
+	return gone && (one.most || !one.edit)
+}
+
 // settle compares the files with their copies. A copy that has more than the file still has
 // is set aside. after says that the event's command has just run; else what is found came
-// about between two commands: by one that is still running, an editor or a person. With only,
-// it is that one file, which the session has just written with a tool: it has read it, so what
-// went from it is kept without a word.
-func (c *checkout) settle(ev Event, after bool, only string) {
+// about between two commands: by one that is still running, an editor or a person.
+func (c *checkout) settle(ev Event, after bool) {
 	var lost []loss
-	var last map[string][]byte
+	last := sync.OnceValue(c.committed)
 	for path, was := range c.Files {
-		if only != "" && path != only {
-			continue
-		}
 		now, info, err := look(filepath.Join(c.Top, path))
 		if err == nil && was.same(now) || err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
-		took, ran := ev, false
-		if only == "" {
-			took, ran = c.whose(ev, path, after)
-		}
+		took, ran := c.whose(ev, path, after)
 		one := loss{path: path, by: took.Session}
 		switch {
 		case err != nil:
@@ -622,18 +704,14 @@ func (c *checkout) settle(ev Event, after bool, only string) {
 			one.most = true
 			one.told = ran && !c.meant(took, path, was, one)
 		default:
-			lacks, sure := erased(c.copyOf(path), filepath.Join(c.Top, path), took.Command, ran)
-			if !lacks && was.Edit && (ran || only != "") && was.By != took.Session {
-				if last == nil {
-					last = c.committed()
-				}
-				one.edit, sure = c.undone(path, last)
-				lacks = one.edit && (sure || was.Size <= small)
-			}
-			if !lacks {
+			is, err := read(filepath.Join(c.Top, path))
+			if err != nil {
 				continue
 			}
-			one.most = now.Size < was.Size/2
+			gone, sure := c.lacks(&one, is, took, ran, last)
+			if !gone {
+				continue
+			}
 			one.told = ran && sure && !c.meant(took, path, was, one)
 		}
 		if main, ok := journalOf(path); ok && one.told {
@@ -645,6 +723,11 @@ func (c *checkout) settle(ev Event, after bool, only string) {
 		}
 		lost = append(lost, one)
 	}
+	c.keep(ev, lost)
+}
+
+// keep sets the lost versions aside and says so to whoever took them.
+func (c *checkout) keep(ev Event, lost []loss) {
 	if len(lost) == 0 {
 		return
 	}
@@ -653,7 +736,11 @@ func (c *checkout) settle(ev Event, after bool, only string) {
 	still := c.held(lost)
 	c.alsoAt(lost, still)
 	now := time.Now().Unix()
-	tell := map[string][]string{} // by session
+	type whom struct {
+		by   string
+		edit bool
+	}
+	tell := map[whom][]string{}
 	var quiet []string
 	for _, one := range lost {
 		size, soon := c.Files[one.path].Size, now < c.Kept[one.path]
@@ -664,7 +751,8 @@ func (c *checkout) settle(ev Event, after bool, only string) {
 			}
 			continue
 		case one.told && !shown && (one.gone || one.most || one.edit || !soon):
-			tell[one.by] = append(tell[one.by], one.path)
+			to := whom{one.by, one.edit}
+			tell[to] = append(tell[to], one.path)
 		case one.edit && !one.told:
 			quiet = append(quiet, one.path)
 			continue
@@ -688,17 +776,21 @@ func (c *checkout) settle(ev Event, after bool, only string) {
 		}
 		return dir
 	}
-	for by, paths := range tell {
+	for to, paths := range tell {
 		dir := record(paths, "kept")
 		if dir == "" {
 			continue
 		}
-		who := "this command"
-		if by == "" {
-			who = "something since the last command"
+		back := "To get it back: sh " + quoted(filepath.Join(dir, "restore"))
+		text := fmt.Sprintf("this command deleted or overwrote work that Git does not hold, in %s: %s. It is kept for two weeks. %s", c.Top, sample(paths), back)
+		switch {
+		case to.edit: // the file has gone on, and what it has now can be wanted too
+			text = fmt.Sprintf("this command undid work of somebody else that is not committed, in %s: %s. Their version is kept for two weeks in %s. To keep both changes, add their lines to the file as it is now. %s (that sets aside what came since)",
+				c.Top, sample(paths), filepath.Join(dir, "files"), back)
+		case to.by == "":
+			text = strings.Replace(text, "this command", "something since the last command", 1)
 		}
-		c.Tell = append(c.Tell, message{To: by, At: now, Text: fmt.Sprintf("hov-guard: %s deleted or overwrote work that Git does not hold, in %s: %s. It is kept for two weeks. To get it back: sh %s",
-			who, c.Top, sample(paths), quoted(filepath.Join(dir, "restore")))})
+		c.Tell = append(c.Tell, message{To: to.by, At: now, Text: "hov-guard: " + text})
 	}
 	record(quiet, "kept quietly")
 	for path, until := range c.Kept {
@@ -758,7 +850,7 @@ var (
 // in a folder for throwaway work: it is kept, but there is nothing to tell. So is a file of
 // its own that a formatter or a script wrote again.
 func (c *checkout) meant(ev Event, path string, was known, one loss) bool {
-	own := was.By != "" && was.By == ev.Session
+	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit
 	if !own {
 		own, _ = scratch(c.Top)
 	}
@@ -833,13 +925,8 @@ var destroys = regexp.MustCompile(`(?i)(?:\b|_)(?:delete|drop|truncate|reset|wip
 
 // erased reports a file that has lost most of what its copy has. sure is false for a
 // database or another binary file that merely changed.
-func erased(kept, now, command string, after bool) (took, sure bool) {
-	was, err := os.ReadFile(kept)
-	if err != nil || len(bytes.TrimSpace(was)) == 0 {
-		return false, false
-	}
-	is, err := read(now)
-	if err != nil {
+func erased(was, is []byte, command string, after bool) (took, sure bool) {
+	if len(bytes.TrimSpace(was)) == 0 {
 		return false, false
 	}
 	if bytes.IndexByte(was, 0) >= 0 {
@@ -852,23 +939,11 @@ func erased(kept, now, command string, after bool) (took, sure bool) {
 	return len(without(was, is))*2 > len(lines), true
 }
 
-// undone reports an edit that is not committed and is mostly gone: a command can take out what
-// another agent wrote in a file and leave the rest of it as it was. sure is false when about
+// undone reports lines of an edit that is not committed that are gone: a command can take out
+// what another agent wrote in a file and leave the rest of it as it was. sure is false when about
 // as much came in its place, or the same words did: that is an edit that somebody went on
 // with, or a formatter.
-func (c *checkout) undone(path string, last map[string][]byte) (gone, sure bool) {
-	held, ok := last[path]
-	if !ok {
-		return false, false
-	}
-	was, err := os.ReadFile(c.copyOf(path))
-	if err != nil {
-		return false, false
-	}
-	is, err := read(filepath.Join(c.Top, path))
-	if err != nil {
-		return false, false
-	}
+func undone(was, held, is []byte) (gone, most, sure bool) {
 	edit := without(was, held)
 	left := without([]byte(strings.Join(edit, "\n")), is)
 	instead := without(is, was)
@@ -879,7 +954,7 @@ func (c *checkout) undone(path string, last map[string][]byte) (gone, sure bool)
 			same++
 		}
 	}
-	return len(left) > 2 && len(left)*2 > len(edit), len(instead)*2 <= len(left) && same*2 <= len(took)
+	return len(left) > 2, len(left)*2 > len(edit), len(instead)*2 <= len(left) && same*2 <= len(took)
 }
 
 func vocabulary(lines []string) map[string]bool {
@@ -1321,8 +1396,8 @@ func (c *checkout) copy(store, session string) {
 		one.now.By, one.now.Edit = was.By, one.edited || !ok && was.Edit
 		switch {
 		case had && c.Seen > 0 && one.now.Ctime > c.Seen-int64(tick) && was.By != "":
-			if by := c.maker(one.path, one.now.Ctime, session); by != "" && by != was.By {
-				one.now.By = "" // now there is work of both in it
+			if by := c.maker(one.path, one.now.Ctime, session); by != "" {
+				one.now.By = both(was.By, by) // now there is work of both in it
 			}
 		case had:
 		case c.names != nil:
@@ -1371,35 +1446,36 @@ func (c *checkout) take(path string, now known, mode fs.FileMode) bool {
 // The time of a file can be this much behind the clock.
 const tick = 20 * time.Millisecond
 
-// maker gives the session that made a file at that time: the one whose command was running,
-// or the only one that works here. With several it is "" when nobody can say.
-func (c *checkout) maker(path string, at int64, session string) string {
+// maker gives the agent that made a file at that time: the one whose command was running, or
+// the only one that works here. With several it is "" when nobody can say.
+func (c *checkout) maker(path string, at int64, agent string) string {
 	var ran, named []string
 	for _, one := range append(slices.Clone(c.Did), c.Busy...) {
 		if at < one.From-int64(tick) || one.To > 0 && at > one.To {
 			continue
 		}
-		if !slices.Contains(ran, one.By) {
-			ran = append(ran, one.By)
-		}
-		if names(one.Command, filepath.Base(path)) && !slices.Contains(named, one.By) {
+		ran = append(ran, one.By)
+		if names(one.Command, filepath.Base(path)) {
 			named = append(named, one.By)
 		}
 	}
-	switch {
-	case len(named) == 1:
-		return named[0]
-	case len(ran) == 1:
-		return ran[0]
-	case len(ran) > 1:
-		return ""
+	of := func(agents []string) string {
+		all := agents[0]
+		for _, one := range agents {
+			all = both(all, one)
+		}
+		return all
+	}
+	if len(named) > 0 && of(named) != "" {
+		return of(named)
+	}
+	if len(ran) > 0 {
+		return of(ran)
 	}
 	for other := range c.Here {
-		if other != session {
-			return ""
-		}
+		agent = both(agent, other)
 	}
-	return session
+	return agent
 }
 
 // began is when a session's first command ran. Outside a checkout, what has changed since then
@@ -1418,7 +1494,7 @@ func (c *checkout) began(store, session string) int64 {
 }
 
 func firstOf(store, session string) string {
-	return filepath.Join(store, fmt.Sprintf(".first-%x", sha256.Sum256([]byte(session)))[:30])
+	return filepath.Join(store, fmt.Sprintf(".first-%x", sha256.Sum256([]byte(sessionOf(session))))[:30])
 }
 
 // unusable says, once an hour, why there are no copies at all.
