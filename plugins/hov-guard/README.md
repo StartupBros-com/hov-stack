@@ -67,7 +67,7 @@ hov-guard: this command deleted or overwrote work that Git does not hold, in /ho
 It does not matter how the file went: `rm`, `sed -i`, `> notes.txt`, a Python script or a tool three scripts down. Nothing is refused for it. When several sessions work in one project, the one whose command took the file is told. Nothing is said when a session deletes a file that it made itself, or moves one by name, or when Git has the same content by then.
 
 - **What is copied:** files up to 5 MB each that are in no commit, up to 1,000 files and 200 MB for one project, and files outside any project when a command deletes them by name. Larger files, `node_modules`, build output, caches, temporary folders and names with a line break in them are not. It needs Git 2.26 or later.
-- **Where:** a folder only you can read, `/var/tmp/hov-guard-<your user id>`. It is outside your home folder, so a command that empties that does not take the copies along. `sh /var/tmp/hov-guard-<id>/<project>/restore` puts a project's files back as they were before the last command.
+- **Where:** a folder only you can read, `/var/tmp/hov-guard-<your user id>`. It is outside your home folder, so a command that empties that does not take the copies along. `sh /var/tmp/hov-guard-<id>/<project>/restore` puts a project's files back as they were before the last command, and lists the copies set aside before that, each with its own way back.
 - **How long:** two weeks, and never more than 2 GB together. It stops copying while the disk has less than 1 GB free, and says so.
 
 Copies of `.env` are copies of your secrets. They stay on this machine, in that folder. `HOV_GUARD_KEEP=off` in the environment Claude Code starts in turns this part off.

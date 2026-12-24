@@ -124,6 +124,83 @@ func TestWhatACommandDestroysComesBack(t *testing.T) {
 	}
 }
 
+// An agent that has no hook after a command is told nothing. It runs the way back of the whole
+// checkout, and the hook before that command must not take away what the script is to put back.
+func TestAnAgentRunsTheWayBack(t *testing.T) {
+	run := func(top, command string) string {
+		Before(Event{Session: "s", Command: command, Cwd: top})
+		return shell(t, top, command)
+	}
+	lose := func(top string) (script string) {
+		Before(Event{Session: "s", Command: "python3 tidy.py", Cwd: top})
+		os.Remove(filepath.Join(top, ".env"))
+		put(t, top, "notes.txt", "something else altogether, and more of it than there was before\n")
+		found, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "shop-*", "restore"))
+		if len(found) != 1 {
+			t.Fatalf("found %q", found)
+		}
+		return "sh '" + found[0] + "'"
+	}
+	check := func(top string) {
+		t.Helper()
+		for name, want := range map[string]string{".env": "TOKEN=first\n", "notes.txt": "call the bank\nask for the form\n"} {
+			if got := text(t, filepath.Join(top, name)); got != want {
+				t.Errorf("%s: %q", name, got)
+			}
+		}
+	}
+
+	top := shop(t)
+	run(top, lose(top))
+	check(top)
+
+	top = shop(t)
+	script := lose(top)
+	run(top, "touch later")
+	for _, own := range []string{"a", "b", "c"} { // its own, and no news
+		run(top, "echo "+own+" >"+own)
+		run(top, "rm "+own)
+	}
+	said := run(top, script)
+	if !strings.Contains(said, ".env") || !strings.Contains(said, "notes.txt") {
+		t.Fatalf("said %q", said)
+	}
+	for _, one := range regexp.MustCompile(`sh '[^\n']*/taken/[^\n']*/restore'`).FindAllString(said, -1) {
+		run(top, one)
+	}
+	check(top)
+	if !strings.HasPrefix(regexp.MustCompile(`\n  [^\n]*`).FindString(said), "\n  .env notes.txt: ") {
+		t.Errorf("the loss is not the first: %q", said)
+	}
+	around(t, "s", top, "touch x") // tells of the first loss
+	if said := around(t, "s", top, "touch y"); said != "" {
+		t.Errorf("said %q", said)
+	}
+}
+
+// Only the restore itself leaves the copies as they are: a command that does more, or that names
+// the script for another reason, gets its copies first.
+func TestACommandThatNamesTheWayBackIsCopiedFor(t *testing.T) {
+	for _, command := range []string{"sh %s && rm new.env", "grep -c . %s >/dev/null; rm new.env", "sh %s\nrm new.env", "echo 'sh %s'; rm new.env"} {
+		top := shop(t)
+		t.Setenv(Switch, filepath.Join(filepath.Dir(top), "it's here"))
+		around(t, "s", top, "touch a")
+		put(t, top, "new.env", "TOKEN=written by a person\n")
+		found, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "shop-*", "restore"))
+		command = strings.ReplaceAll(command, "%s", `"`+found[0]+`"`)
+		Before(Event{Session: "s", Command: command, Cwd: top})
+		os.Remove(filepath.Join(top, "new.env"))
+		Before(Event{Session: "s", Command: "touch later", Cwd: top})
+		said := shell(t, top, `sh "`+found[0]+`"`)
+		for _, line := range regexp.MustCompile(`(?m): (sh .*)$`).FindAllStringSubmatch(said, -1) {
+			shell(t, "/", line[1])
+		}
+		if got := text(t, filepath.Join(top, "new.env")); got != "TOKEN=written by a person\n" {
+			t.Errorf("%s: %q", command, got)
+		}
+	}
+}
+
 func TestAllOfTheCheckoutComesBack(t *testing.T) {
 	top := shop(t)
 	said := around(t, "s", filepath.Dir(top), "rm -rf "+top)
@@ -323,7 +400,7 @@ func TestWaitsForAnotherSession(t *testing.T) {
 	top := shop(t)
 	around(t, "a", top, "touch start")
 	stores, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*"))
-	free := lock(filepath.Join(folder(stores[0], top), "lock"))
+	free := lock(filepath.Join(folder(stores[0], top), "lock"), waiting)
 	go func() { time.Sleep(700 * time.Millisecond); free() }()
 	put(t, top, "late.txt", "written while another one was at work\n")
 	if said := around(t, "b", top, "rm late.txt"); !strings.Contains(said, "late.txt") {

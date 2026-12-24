@@ -54,7 +54,7 @@ var (
 	listing   = time.Second
 	working   = 2 * time.Second
 	waiting   = 2 * time.Second  // for another session in the same checkout
-	patience  = 4 * time.Second  // no other checkout is looked at after this
+	patience  = 4 * time.Second  // for all of them: what is left waits for the next command
 	early     = 10 * time.Minute // what was written this long before a session's first command can be its own
 )
 
@@ -125,6 +125,7 @@ type checkout struct {
 	Link  bool             `json:"link,omitempty"` // the folder is one by a link
 
 	dir   string
+	until time.Time // when to leave the rest for the next command
 	bytes int64
 	names []string            // for a folder outside any checkout: what a delete names there
 	off   map[string][]string // the programs of the checkout that Git is not to run
@@ -137,13 +138,26 @@ func Before(ev Event) {
 		return
 	}
 	each(ev, func(store string, c *checkout) {
-		c.settle(ev, false)
-		c.clear()
-		c.copy(store, ev.Session)
+		if !c.restoredBy(ev.Command) {
+			c.settle(ev, false)
+			c.clear()
+			c.copy(store, ev.Session)
+		}
 		now := time.Now()
 		c.Here[ev.Session] = now.Unix()
 		c.Busy = append(c.Busy, run{By: ev.Session, Command: ev.Command[:min(len(ev.Command), 4<<10)], From: now.UnixNano()})
 	})
+}
+
+// restoredBy reports whether the command puts these copies back and does nothing else.
+func (c *checkout) restoredBy(command string) bool {
+	path := filepath.Join(c.dir, "restore")
+	for _, shell := range []string{"sh ", "bash "} {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(command), shell); ok && (rest == path || rest == quoted(path) || rest == `"`+path+`"`) {
+			return true
+		}
+	}
+	return false
 }
 
 // After sets aside what the command destroyed, and returns what to tell the agent.
@@ -231,7 +245,7 @@ func each(ev Event, work func(store string, c *checkout)) {
 		if os.MkdirAll(dir, 0o700) != nil {
 			continue
 		}
-		free := lock(filepath.Join(dir, "lock"))
+		free := lock(filepath.Join(dir, "lock"), min(waiting, patience-time.Since(start)))
 		if free == nil {
 			continue
 		}
@@ -239,7 +253,7 @@ func each(ev Event, work func(store string, c *checkout)) {
 		if text, err := os.ReadFile(filepath.Join(dir, "state.json")); err == nil && json.Unmarshal(text, c) != nil {
 			*c = checkout{}
 		}
-		c.Top, c.dir, c.names = top, dir, elsewhere[top]
+		c.Top, c.dir, c.names, c.until = top, dir, elsewhere[top], start.Add(patience)
 		c.Files, c.Kept = renamed(c.Files, unescaped), renamed(c.Kept, unescaped)
 		if c.Here == nil {
 			c.Here = map[string]int64{}
@@ -299,7 +313,8 @@ func open() (string, error) {
 const about = `hov-guard keeps copies here of small files that Git does not hold, such as .env, a local
 database or an edit that is not committed. Each folder is one checkout.
 
-  sh <folder>/restore                puts back the files as they were before the last command
+  sh <folder>/restore                puts back the files as they were before the last command,
+                                     and names what was set aside earlier
   sh <folder>/taken/<time>/restore   puts back what one command deleted or emptied
 
 Copies go after two weeks. To keep none: HOV_GUARD_KEEP=off
@@ -318,7 +333,7 @@ func folder(store, top string) string {
 }
 
 // lock waits a moment for the session that is at work in the checkout.
-func lock(path string) (free func()) {
+func lock(path string, waiting time.Duration) (free func()) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil
@@ -916,7 +931,7 @@ func (c *checkout) alsoAt(lost []loss, held map[string]bool) {
 		if err != nil || !info.Mode().IsRegular() || len(sizes[now.Size]) == 0 {
 			continue
 		}
-		if time.Since(start) > working {
+		if time.Since(start) > working || time.Now().After(c.until) {
 			return
 		}
 		is, err := read(filepath.Join(c.Top, file.path))
@@ -1012,11 +1027,11 @@ func script(dir, top string, link bool) error {
 	text := fmt.Sprintf(`#!/bin/sh
 # Puts back the files beside this script. What stands in the place of one is moved to a
 # folder beside this file first, unless it is the same. Fails when one could not be put back.
+# Names what was set aside before.
 umask 077
 kept=%s
 export top=%s instead="$kept/replaced-$$"
-cd "$kept/files" || exit 1
-%sfind . -type f -exec sh -c '
+%scd "$kept/files" && find . -type f -exec sh -c '
   bad=0
   aside() {
     mkdir -p "$instead/$1" && rmdir "$instead/$1" && mv "$top/$1" "$instead/$1" && echo "moved what was there to $instead/$1"
@@ -1049,7 +1064,16 @@ cd "$kept/files" || exit 1
     fi
   done
   exit $bad' sh {} +
-`, quoted(dir), quoted(top), instead)
+bad=$?
+n=0 all=$(ls -r "$kept/taken" 2>/dev/null)
+[ -z "$all" ] || echo "set aside earlier, the newest first:"
+for one in $(echo "$all" | grep -v quiet) $(echo "$all" | grep quiet); do
+  cd "$kept/taken/$one/files" 2>/dev/null || continue
+  if [ $((n += 1)) -gt 9 ]; then echo "  and more in $kept/taken"; break; fi
+  printf '  %%s: sh %%s\n' "$(find . -type f | sort | head -n 5 | cut -c 3- | paste -s -d ' ' -)" %s"$one/restore'"
+done
+exit $bad
+`, quoted(dir), quoted(top), instead, quoted(strings.TrimSuffix(quoted(dir+"/taken/"), "'")))
 	return os.WriteFile(filepath.Join(dir, "restore"), []byte(text), 0o700)
 }
 
@@ -1128,7 +1152,7 @@ func (c *checkout) copy(store, session string) {
 			count++
 			continue
 		}
-		if time.Since(start) > working || room(store, one.now.Size) != nil {
+		if time.Since(start) > working || time.Now().After(c.until) || room(store, one.now.Size) != nil {
 			if had {
 				c.bytes += was.Size
 				count++
@@ -1456,7 +1480,7 @@ func room(store string, size int64) error {
 // when all copies together could have passed the ceiling.
 func grown(store string, added int64) {
 	path := filepath.Join(store, ".size")
-	free := lock(path)
+	free := lock(path, waiting)
 	if free == nil {
 		return
 	}

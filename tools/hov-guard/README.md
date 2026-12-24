@@ -318,7 +318,7 @@ Folders a build or an installer makes again (`node_modules`, `dist`, `.venv` and
 
 **What it takes.** Measured over 18 real checkouts on a busy workstation, in the median: 26 ms before a command and 6 ms after it, and 126 ms for the first command in a checkout (2 s in the largest three).
 
-The copies are in `/var/tmp/hov-guard-<user id>`, mode 0700: outside the home folder, so that emptying it does not take them along, and still there after a restart. `HOV_GUARD_KEEP` names another folder by an absolute path, or `off`. They hold secrets when the project does, are never printed and are never sent anywhere. `sh /var/tmp/hov-guard-<user id>/<project>/restore` puts back the files as they were before the last command, for the case where the hook itself was destroyed with the home folder and nobody was told.
+The copies are in `/var/tmp/hov-guard-<user id>`, mode 0700: outside the home folder, so that emptying it does not take them along, and still there after a restart. `HOV_GUARD_KEEP` names another folder by an absolute path, or `off`. They hold secrets when the project does, are never printed and are never sent anywhere. `sh /var/tmp/hov-guard-<user id>/<project>/restore` puts back the files as they were before the last command and lists the copies set aside before that, for the cases where nobody was told: in Codex and agy, or when the hook itself was destroyed with the home folder.
 
 [scripts/work-copies.py](../../scripts/work-copies.py) is the other copier in this repository. It runs on a timer, covers every worktree and unpushed commits, and leaves out ignored files. This one runs around each command and covers those too.
 
