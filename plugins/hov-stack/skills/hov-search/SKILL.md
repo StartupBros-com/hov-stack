@@ -3,8 +3,9 @@ name: hov-search
 description: >-
   Search past coding-agent sessions with hov-search across Claude, Codex, Antigravity, Cursor,
   Pi, OMP, Factory, Grok, and OpenCode. Use when recalling prior fixes, decisions, prompts, or
-  work by keywords or meaning, inspecting transcript lines around a hit, browsing recent
-  sessions or timelines, or checking session-index health.
+  work by keywords or meaning, finding what the person themselves said, asked for or approved,
+  inspecting transcript lines around a hit, browsing recent sessions or timelines, or checking
+  session-index health.
 ---
 
 # hov-search — session archive search & recall
@@ -27,11 +28,20 @@ hov-search show <file>:<line> -C 4
 hov-search export <session-id> --format markdown --max-lines 400
 ```
 
+3. **Find what the person said** when the question is about their own words (a decision, an approval, a preference). `search` ranks instructions to helpers and compaction summaries, which quote people second-hand; `said` reads only what was typed into Claude Code, messages sent mid-turn included, newest first:
+
+```bash
+hov-search said "frozen data"                 # every word, or the closest messages
+hov-search said --days 2 --workspace my-repo  # everything typed lately
+```
+
+Prompts another program typed into a terminal session are in there too, so check that a message reads like the person before you lean on it. A message repeated in a session is shown once, at its latest time. Pasted text shows only as `[Pasted text #1]`; `search` finds the words inside it.
+
 Prefer `hov-search show` over reading compressed archive files directly — `show` uses `frame_offsets` for O(1) seeks and applies secret redaction automatically.
 
 ## Retrieval modes & defaults
 
-- **Auto-hybrid (default):** When `cards.vec` covers at least 80% of indexed cards and an embedding endpoint is configured (`HOV_EMBED_ENDPOINT` or `~/.config/hov-search/endpoint`), `search` fuses Tantivy proximity + file-card BM25F with dense int8 card vectors (`RRF k=30, sem_weight=0.50`) and falls back transparently to lexical if the endpoint times out (4 s).
+- **Auto-hybrid (default):** When `cards.vec` covers at least 80% of indexed cards and an embedding endpoint is configured (`HOV_EMBED_ENDPOINT` or `~/.config/hov-search/endpoint`), `search` fuses Tantivy proximity + file-card BM25F with dense int8 card vectors (`RRF k=30, sem_weight=0.35`) and falls back to lexical if the endpoint does not answer in 4 s, which the `note` line (`mode_note` in JSON) says.
 - **`--lexical`:** Forces pure local Tantivy + file-card search (zero network calls; best for exact error strings, symbol names, or offline runs).
 - **`--semantic`:** Pure dense card-vector search when you remember what a session was about but none of the exact words.
 - **Built-in noise suppression (on by default):**
@@ -51,5 +61,7 @@ hov-search serve --stdio --mcp                       # resident MCP server (sub-
 ```
 
 ## Interpreting misses
+
+Claude Code, Codex, Antigravity and OMP sessions keep arriving. Cursor, Grok and OpenCode sessions come only from older imported history (`hov-search sessions --agent grok` shows the newest), so a recent one will not be found.
 
 Check the response's `mode` and `retried_as` fields before concluding a session does not exist. If a strict multi-term phrase misses, retry with `--lexical` on a single distinctive identifier (filename, error code, PR number) or `--semantic` with a plain-language description, and check `hov-search status` if recent sessions appear absent.

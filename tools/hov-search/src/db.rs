@@ -187,6 +187,17 @@ pub struct DriverDb {
     pub conn: Connection,
 }
 
+/// What `timeline` needs of one transcript.
+pub struct StreamActivity {
+    /// A helper's transcript, not the session's own.
+    pub helper: bool,
+    pub origin_agent: String,
+    pub session: String,
+    pub cwd: String,
+    pub docs: i64,
+    pub last_ts: i64,
+}
+
 impl DriverDb {
     pub fn open(index_dir: &Path) -> rusqlite::Result<Self> {
         let conn = open_readonly(&index_dir.join("driver.sqlite3"))?;
@@ -285,12 +296,12 @@ impl DriverDb {
         }
 
         if let Some(s) = since {
-            clauses.push("(last_ts <= 0 OR last_ts >= ?)".to_string());
+            clauses.push("last_ts > 0 AND last_ts >= ?".to_string());
             params_vec.push(rusqlite::types::Value::Integer(s));
         }
 
         if let Some(u) = until {
-            clauses.push("(first_ts <= 0 OR first_ts <= ?)".to_string());
+            clauses.push("first_ts > 0 AND first_ts <= ?".to_string());
             params_vec.push(rusqlite::types::Value::Integer(u));
         }
 
@@ -682,6 +693,35 @@ impl DriverDb {
         })
     }
 
+    /// One row for every transcript, helpers included, whose last line is at or after `since`.
+    pub fn stream_activity(
+        &self,
+        agent: Option<&str>,
+        workspace: Option<&str>,
+        since: i64,
+    ) -> rusqlite::Result<Vec<StreamActivity>> {
+        let (where_sql, bind) = stream_filter_sql(agent, workspace, Some(since), None);
+        let sql = format!("SELECT agent, session, cwd, docs, last_ts, file FROM streams {where_sql}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let raw_agent: String = r.get(0)?;
+            if agent.is_some_and(|want| !agent_matches(&raw_agent, want)) {
+                continue;
+            }
+            out.push(StreamActivity {
+                helper: is_helper_file(r.get_ref(5)?.as_str().unwrap_or("")),
+                origin_agent: split_agent(&raw_agent).0,
+                session: r.get(1)?,
+                cwd: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                docs: r.get(3)?,
+                last_ts: r.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn list_sessions(
         &self,
         agent: Option<&str>,
@@ -691,46 +731,7 @@ impl DriverDb {
         limit: usize,
         offset: usize,
     ) -> rusqlite::Result<(usize, Vec<StreamMeta>)> {
-        let mut clauses: Vec<String> = Vec::new();
-        let mut bind: Vec<rusqlite::types::Value> = Vec::new();
-        let want_agent = agent.map(|a| a.to_lowercase());
-        if let Some(ref al) = want_agent {
-            let mut raw_cands: Vec<String> = Vec::with_capacity(4);
-            let mut seen_cands: HashSet<String> = HashSet::new();
-            for cand in [
-                al.clone(),
-                format!("claude-cassdb-{al}"),
-                format!("{al}-cassdb"),
-                format!("{al}-runtime"),
-            ] {
-                if seen_cands.insert(cand.clone()) {
-                    raw_cands.push(cand);
-                }
-            }
-            let ph = vec!["?"; raw_cands.len()].join(",");
-            clauses.push(format!("lower(agent) IN ({ph})"));
-            for c in raw_cands {
-                bind.push(c.into());
-            }
-        }
-        if let Some(ws) = workspace {
-            clauses.push("(cwd = ? OR cwd LIKE ?)".to_string());
-            bind.push(ws.to_string().into());
-            bind.push(format!("{}/%", ws.trim_end_matches('/')).into());
-        }
-        if let Some(s) = since {
-            clauses.push("last_ts >= ?".to_string());
-            bind.push(s.into());
-        }
-        if let Some(u) = until {
-            clauses.push("first_ts <= ?".to_string());
-            bind.push(u.into());
-        }
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
+        let (where_sql, bind) = stream_filter_sql(agent, workspace, since, until);
         // Sequential table scan without SQLite's O(N log N) temp B-tree sort:
         // deduplicate by `session` keeping `(max_last_ts, min_file)` and use O(N)
         // partial selection (`select_nth_unstable_by`) for the requested page.
@@ -740,12 +741,8 @@ impl DriverDb {
 
         let mut best_by_session: HashMap<String, (i64, String)> = HashMap::new();
         while let Some(r) = rows.next()? {
-            if let Some(ref wa) = want_agent {
-                let raw_agent = r.get_ref(1)?.as_str().unwrap_or("");
-                let (origin_agent, _) = split_agent(raw_agent);
-                if origin_agent.to_lowercase() != *wa && raw_agent.to_lowercase() != *wa {
-                    continue;
-                }
+            if agent.is_some_and(|want| !agent_matches(r.get_ref(1).ok().and_then(|v| v.as_str().ok()).unwrap_or(""), want)) {
+                continue;
             }
             let file_s = r.get_ref(0)?.as_str().unwrap_or("");
             let sess_s = r.get_ref(2)?.as_str().unwrap_or("");
@@ -825,11 +822,67 @@ pub fn format_utc_ts(ts: i64) -> String {
     format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
+/// Whether a stored agent label is `want`, by its own name or its origin's.
+fn agent_matches(raw_agent: &str, want: &str) -> bool {
+    let want = want.to_lowercase();
+    raw_agent.to_lowercase() == want || split_agent(raw_agent).0.to_lowercase() == want
+}
+
+/// The `WHERE` clause and its values for a listing of transcripts. The agent part lets through
+/// every label that could match; `agent_matches` decides.
+fn stream_filter_sql(
+    agent: Option<&str>,
+    workspace: Option<&str>,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> (String, Vec<rusqlite::types::Value>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(al) = agent.map(str::to_lowercase) {
+        let mut raw_cands: Vec<String> = Vec::with_capacity(4);
+        let mut seen_cands: HashSet<String> = HashSet::new();
+        for cand in [
+            al.clone(),
+            format!("claude-cassdb-{al}"),
+            format!("{al}-cassdb"),
+            format!("{al}-runtime"),
+        ] {
+            if seen_cands.insert(cand.clone()) {
+                raw_cands.push(cand);
+            }
+        }
+        let ph = vec!["?"; raw_cands.len()].join(",");
+        clauses.push(format!("lower(agent) IN ({ph})"));
+        for c in raw_cands {
+            bind.push(c.into());
+        }
+    }
+    if let Some(ws) = workspace {
+        clauses.push("(cwd = ? OR cwd LIKE ?)".to_string());
+        bind.push(ws.to_string().into());
+        bind.push(format!("{}/%", ws.trim_end_matches('/')).into());
+    }
+    if let Some(s) = since {
+        clauses.push("last_ts >= ?".to_string());
+        bind.push(s.into());
+    }
+    if let Some(u) = until {
+        clauses.push("first_ts > 0 AND first_ts <= ?".to_string());
+        bind.push(u.into());
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    (where_sql, bind)
+}
+
 /// Parse ISO-8601 UTC timestamp, `YYYY-MM-DD`, or relative (`7d`, `24h`, `30m`, `today`, `yesterday`)
 /// into Unix epoch seconds.
 pub fn parse_time_arg(raw: &str, now_secs: i64, end_of_day: bool) -> Option<i64> {
     let s = raw.trim();
-    if s.is_empty() {
+    if s.is_empty() || !s.is_ascii() {
         return None;
     }
     if let Ok(n) = s.parse::<i64>() {
@@ -860,7 +913,7 @@ pub fn parse_time_arg(raw: &str, now_secs: i64, end_of_day: bool) -> Option<i64>
                 _ => None,
             };
             if let Some(m) = mult {
-                return Some(now_secs - n * m);
+                return Some(now_secs.saturating_sub(n.saturating_mul(m)));
             }
         }
     }
@@ -896,6 +949,15 @@ pub fn parse_time_arg(raw: &str, now_secs: i64, end_of_day: bool) -> Option<i64>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_times_are_none_and_never_a_panic() {
+        for raw in ["é", "7é", "2026-12-1é", "x", ""] {
+            assert_eq!(parse_time_arg(raw, 1_000_000, false), None, "{raw}");
+        }
+        assert!(parse_time_arg("9999999999999999d", 1_000_000, false).is_some());
+        assert_eq!(parse_time_arg("2d", 1_000_000, false), Some(1_000_000 - 2 * 86_400));
+    }
 
     #[test]
     fn split_agent_separates_cassdb_origin_from_parser() {
@@ -1016,7 +1078,7 @@ mod tests {
             other => panic!("expected Allow, got {other:?}"),
         }
 
-        // since/until keep zero timestamps (`first_ts == 0` / `last_ts == 0`), and apply exclude_sessions
+        // A date filter leaves out f_omp, which has no dates, and exclude_sessions leaves out f_claude
         match db
             .resolve_file_filter(
                 &[],
@@ -1028,7 +1090,7 @@ mod tests {
             .unwrap()
         {
             Some(ResolvedFileFilter::Allow(allowed)) => {
-                assert_eq!(allowed, HashSet::from(["f_omp".to_string()]));
+                assert_eq!(allowed, HashSet::new());
             }
             other => panic!("expected Allow, got {other:?}"),
         }

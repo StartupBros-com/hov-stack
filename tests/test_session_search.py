@@ -4457,6 +4457,16 @@ def fake_secrets():
         + "JhbGciOiJIUzI1NiJ9."
         + "eyJzdWIiOiIxMjM0In0."
         + "c2lnbmF0dXJlX3ZhbHVl",
+        "resend": "re" + "_A1b2C3d4_" + "Zq7" * 8,
+        "google_oauth": "GOC" + "SPX-" + "a_B-9" * 6,
+        "tailscale": "ts" + "key-auth-k1A2-" + "Rt4" * 8,
+        "discord_bot": "M" + "Tk5" * 8 + "." + "Gx_1a2" + "." + "Vb8" * 10,
+        **{
+            start: start + "Zq7" * 8
+            for start in (
+                "xai-", "gsk_", "hf_", "npm_", "sbp_", "phx_", "whsec_", "r8_", "fc-", "vcp_"
+            )
+        },
     }
 
 

@@ -498,7 +498,7 @@ pub fn load_accumulators(
     out
 }
 
-/// Exact port of `session-search-cards.py:fuse()` — weighted rank fusion (k=10, lambda=0.5)
+/// Exact port of `session-search-cards.py:fuse()` — equal-weight rank fusion (k=10)
 /// over the first `min(len, 120)` candidates.
 pub fn fuse_indices(len: usize, card_scores: &[f64]) -> Vec<usize> {
     let count = len.min(120).min(card_scores.len());
