@@ -928,6 +928,10 @@ usage: wsl-cdp <command>
                                              required. Prefer these over eval
                                              wherever a page checks for a real
                                              click or keystroke
+  login [--retry] TAB                        sign in with the login a person saved
+                                             for that site (needs WSL_CDP_LOGIN_CMD;
+                                             see the README). Tries once, and says
+                                             what a person must do when it cannot
   browsers [--json]                          installed browsers in autodetect rank
                                              order + recommended/running/recorded
   harden                                     scrub saved passwords + disable the
@@ -1206,6 +1210,12 @@ case "$cmd" in
                  valid_tab_id "$2"
                  need_drive; need_chain
                  run_drive key "$1" "$2" ;;
+  login)         lmode=once
+                 [ "${1:-}" = "--retry" ] && { lmode=retry; shift; }
+                 [ $# -eq 1 ] || { echo "usage: wsl-cdp login [--retry] TAB_ID (the tab id is required; list yours with wsl-cdp tabs --mine)" >&2; exit 2; }
+                 valid_tab_id "$1"
+                 need_drive; need_chain
+                 run_drive login "$lmode" "$1" ;;
   screenshot)    need_drive; need_chain
                  run_drive screenshot "${1:-/tmp/wsl-cdp-$$.png}" "${2:-}" ;;
   setup-windows) cmd_setup_windows "$@" ;;
