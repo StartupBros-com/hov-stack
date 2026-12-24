@@ -203,6 +203,15 @@ base_red() {
       | group_by(.workflow_id) | map(max_by(.created_at)) | map(select(.conclusion != "success"))
       | map("\(.name | gsub("[^A-Za-z0-9 ._-]"; "")) \($url)/\(.id)") | join(", ")'
 }
+# Which session landed this, beside the usage records (telemetry-archive.py). Only where that
+# archive is in use, and never a reason for a landing to fail.
+record_session() {
+  local dir=${TELEMETRY_ARCHIVE_DIR:-$HOME/.local/share/telemetry-archive} session=${CLAUDE_CODE_SESSION_ID:-}
+  [ -n "$session" ] && [ -d "$dir" ] || return 0
+  jq -cn --arg pr "$REPO#$PR" --arg session "$session" --arg commit "$MERGED" \
+    '{pr: ($pr | ascii_downcase), session: $session, how: "landed", at: (now | todate), commit: $commit}' \
+    >>"$dir/pr-sessions.jsonl" || say 'could not record which session landed this'
+}
 land_done() {
   local rc=0 links red tail
   if links=$(comment_links | jq -Rs 'split("\n") | map(select(length > 0)) | unique | join(" ")' -r); then
@@ -427,4 +436,5 @@ while :; do
 done
 [ -n "$MERGED" ] || unconfirmed "PR #$PR is not shown as merged yet"
 say "merged PR #$PR as ${MERGED:0:12}"
+record_session
 land_done

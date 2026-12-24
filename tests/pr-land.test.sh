@@ -183,6 +183,7 @@ reset_case() {
   export PR_LAND_POLL_SECONDS=0 PR_LAND_WT_DONE="$TMP/bin/wt-done"
   # Merge freezes live under the case's own folder, never the operator's, and this run is one session.
   export MERGE_FREEZE_DIR="$FIX/freeze" CLAUDE_CODE_SESSION_ID=pr-land-test-self
+  export TELEMETRY_ARCHIVE_DIR="$FIX/telemetry"
   echo "$H" >"$FIX/head"
   jq -n '{state: "OPEN", isDraft: false, baseRefName: "main", headRefName: "pr-land", headRefOid: "x",
     mergeStateStatus: "CLEAN", mergeCommit: null, isCrossRepository: false}' >"$FIX/pr.json"
@@ -272,6 +273,18 @@ for source in cutoff issue review inline; do
   check "missing $source: unavailable, not a partial list" test "${OUT##*"$advisory"}" = unavailable
   check "missing $source: wt-done still ran once" test "$(cat "$WT_LOG")" = 'DRY_RUN=0'
 done
+
+# The usage archive learns which session landed the PR, only where that archive is in use.
+reset_case; run 7 --repo "$R"
+landed 'no usage archive'
+check 'no usage archive: none is created' test ! -e "$TELEMETRY_ARCHIVE_DIR"
+reset_case; mkdir "$TELEMETRY_ARCHIVE_DIR"; run 7 --repo "$R"
+landed 'usage archive'
+check 'usage archive: one row names the PR, the session and the commit' test \
+  "$(jq -r '[.pr, .session, .how, .commit] | join(" ")' "$TELEMETRY_ARCHIVE_DIR/pr-sessions.jsonl")" = "${R,,}#7 pr-land-test-self landed $M"
+reset_case; mkdir -p "$TELEMETRY_ARCHIVE_DIR/pr-sessions.jsonl"; run 7 --repo "$R"
+landed 'usage archive that cannot be written'
+check 'usage archive that cannot be written: said, not fatal' has "$ERR" 'could not record which session landed this'
 
 # Each argument is one push run on the base branch: id, workflow, conclusion, minute.
 base_runs() {
