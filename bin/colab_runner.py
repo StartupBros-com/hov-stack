@@ -56,8 +56,9 @@ colab_storage = _load_colab_storage()
 
 DEFAULT_ADC_PATH = Path.home() / ".config/gcloud-colab/application_default_credentials.json"
 DEFAULT_LOG_BYTES = 64 * 1024
-DEFAULT_TRANSFER_BYTES = 16 * 1024 * 1024
 MAX_CONTENTS_TRANSFER_BYTES = 64 * 1024 * 1024
+# 16 MiB until 2026-12-24, when it refused a 49 MB file that the limit above allows and named no way round
+DEFAULT_TRANSFER_BYTES = MAX_CONTENTS_TRANSFER_BYTES
 DEFAULT_POLL_INTERVAL_S = 5.0
 NAMESPACE_COLAB = uuid.UUID("7f3b5f8e-52f8-4f58-92b1-9f31d21c7c41")
 
@@ -881,29 +882,34 @@ def stage_inputs_tar(input_paths: list[str], transfer_limit: int) -> tuple[bytes
     cap = min(int(transfer_limit), MAX_CONTENTS_TRANSFER_BYTES)
     seen_lower: set[str] = set()
     hashes: dict[str, str] = {}
-    total = 0
     buf = io.BytesIO()
+
+    def too_big(size: int, what: str) -> ColabRefused:
+        way = ("add --transfer 64M" if size <= MAX_CONTENTS_TRANSFER_BYTES else
+               "upload them once with `compute-pool dataset-put NAME FOLDER`, then give the job --dataset NAME "
+               "and read them from $HOV_DATASETS_DIR/NAME")
+        return ColabRefused(f"{what} {size / 2**20:.0f} MiB, and this job may carry {cap / 2**20:g} MiB: {way}")
+
+    total = sum(Path(raw).stat().st_size for raw in input_paths if Path(raw).is_file())
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for raw in input_paths:
             p = Path(raw)
+            if p.is_dir():
+                raise ColabRefused(f"--input {raw} is a folder, and Colab takes files: pack it as one .tar, or use "
+                                   "`compute-pool dataset-put NAME FOLDER` with --dataset NAME")
             if not p.is_file() or p.is_symlink():
                 raise ColabRefused(f"--input must be a regular file: {raw!r}")
             name = safe_filename(p.name)
             if name.casefold() in seen_lower:
                 raise ColabRefused(f"duplicate staged input filename: {name!r}")
             seen_lower.add(name.casefold())
-            size = p.stat().st_size
-            total += size
             if total > cap:
-                raise ColabRefused(
-                    f"staged inputs exceed {cap} bytes (ContentsClient transfer cap {MAX_CONTENTS_TRANSFER_BYTES} bytes); "
-                    "use streaming transfer for multi-GB datasets"
-                )
+                raise too_big(total, "the --input files come to")
             hashes[name] = sha256_file(p)
             tf.add(p, arcname=name, recursive=False)
     data = buf.getvalue()
     if len(data) > cap:
-        raise ColabRefused(f"compressed input archive ({len(data)} bytes) exceeds transfer cap ({cap} bytes)")
+        raise too_big(len(data), "the --input files, packed, come to")
     return data, hashes
 
 
@@ -1454,10 +1460,24 @@ def list_jobs() -> list[dict[str, Any]]:
     return sorted(out, key=lambda r: r.get("created") or 0, reverse=True)
 
 
+NO_JOB = "no job under this key on Colab from this machine"
+NO_MACHINE = "Colab gave no machine, as it does when none of that kind is free"
+
+
+def refusal(code: int | None, said: str) -> str:
+    """Colab's no in words. Its 503 is a web page, whose HTML used to be the whole answer."""
+    said = " ".join(re.sub(r"\(?<!DOCTYPE[\s\S]*|<(?!url-redacted>)[^>]*>", " ", said, flags=re.IGNORECASE).split())
+    return f"{NO_MACHINE if code in (502, 503, 504) else 'Colab allocation unavailable'} (HTTP {code}: {said})"
+
+
+def has_job(key: str) -> bool:
+    return _request_path(key).is_file()
+
+
 def job_status(venue: dict[str, Any], key: str) -> dict[str, Any]:
     req_file = _request_path(key)
     if not req_file.is_file():
-        return {"id": key, "owner": "colab", "state": "unknown", "reason": "no local colab job binding"}
+        return {"id": key, "owner": "colab", "state": "unknown", "reason": NO_JOB}
     binding = json.loads(req_file.read_text(encoding="utf-8"))
     attempt = binding["attempt"]
     receipt = _read_receipt(attempt)
@@ -1537,7 +1557,7 @@ def job_result(venue: dict[str, Any], key: str, into: str | None = None) -> dict
 def job_cancel(venue: dict[str, Any], key: str) -> dict[str, Any]:
     req_file = _request_path(key)
     if not req_file.is_file():
-        return {"id": key, "owner": "colab", "state": "unknown", "reason": "no local colab job binding"}
+        return {"id": key, "owner": "colab", "state": "unknown", "reason": NO_JOB}
     binding = json.loads(req_file.read_text(encoding="utf-8"))
     attempt = binding["attempt"]
     flag = _attempt_dir(attempt) / "cancel.flag"
@@ -2126,8 +2146,7 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
             # Only a 4xx is a no. After a 5xx or a broken connection the machine can still be granted.
             receipt["grant_unsettled"] = not (code and 400 <= code < 500)
             receipt["finished_at"] = iso_utc()
-            detail = f" ({body_snippet})" if body_snippet else ""
-            receipt["reason"] = f"Colab allocation unavailable (HTTP {code}): {scrub_text(str(exc))}{detail}"
+            receipt["reason"] = refusal(code, scrub_text(str(exc)) + (f" ({body_snippet})" if body_snippet else ""))
             save_receipt()
             return {"receipt": receipt}
         except Exception:

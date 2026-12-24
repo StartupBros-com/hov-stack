@@ -30,12 +30,14 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -296,8 +298,11 @@ def _inner(tool, op, payload, timeout=600):
 
 
 def check_key(key):
-    if not KEY.fullmatch(key or ""):
-        raise JobRefused(f"--key {key!r}: lowercase letters, digits and '-', at most 60, naming this job for good")
+    if not key:
+        raise JobRefused("an Azure job needs --key NAME, the name job-status, job-logs and job-result take: --key train-1")
+    if not KEY.fullmatch(key):
+        fixed = re.sub(r"[^a-z0-9]+", "-", key.lower()).strip("-")[:60].strip("-")
+        raise JobRefused(f"--key {key!r}: lowercase letters, digits and '-', at most 60" + (f"; try --key {fixed}" if fixed else ""))
     return key
 
 
@@ -305,7 +310,9 @@ def plan(accelerator, cores=None, mem_gb=None):
     """(accelerator, threads, GB) for one container, or a refusal that names the limit."""
     name = (accelerator or "").upper()
     if name not in GPUS:
-        raise JobRefused(f"--accelerator {accelerator}: Azure jobs run on {' or '.join(GPUS)}")
+        cards = " or ".join(f"--accelerator {n} ({gb} GB)" for n, gb in GPU_GB.items())
+        raise JobRefused((f"no {accelerator} here" if accelerator else "say which GPU") + f": Azure jobs take {cards}"
+                         + (f". `compute-pool prices --gpu {shlex.quote(accelerator)}` lists who has it" if accelerator else ""))
     _, most_cores, most_gb, gb, *_ = GPUS[name]
     cores, mem = cores or CORES, mem_gb or gb
     if cores > most_cores or mem > most_gb:
@@ -402,10 +409,13 @@ def result(tool, key, into):
     """Bring the outputs home, then delete the job's group. Every ending but `running` has something to
     bring: the log, and the last save of a job that was cut off."""
     if not into:
-        raise JobRefused("job-result needs --into DIR, a new directory for the outputs")
+        doc = status(tool, key)
+        if doc["state"] not in ACTIVE and doc["state"] != "unknown":
+            doc["reason"] = "; ".join(filter(None, [doc.get("reason"), "nothing collected yet: name a new folder with --into"]))
+        return doc
     into = Path(into).expanduser()
     if into.exists():
-        raise JobRefused(f"--into {into} already exists; name a new directory")
+        raise JobRefused(f"--into {into} already exists; name a new folder")
     into.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{into.name}-", dir=into.parent) as d:
         doc = _inner(tool, "fetch", {"key": check_key(key), "dir": d}, timeout=7200)
@@ -639,9 +649,12 @@ def describe(group, env=None):
     return doc
 
 
+NO_JOB = "no job under this key on Azure (never started, or already collected and deleted)"
+
+
 def _unknown(key):
     return {"id": key, "venue": "azure", "state": "unknown", "cleanup_status": "none",
-            "reason": "no job under this key (never started here, or already collected and deleted)"}
+            "reason": NO_JOB}
 
 
 @contextlib.contextmanager
@@ -818,9 +831,16 @@ def do_delete(p):
 
 
 def do_jobs(_):
-    return {"jobs": [{"id": _tag(g, TAG_JOB), "venue": "azure", "attempt": g["name"], "accelerator": _tag(g, TAG_GPU),
-                      "usd_at_most": float(_tag(g, TAG_USD) or 0), "created": int(_tag(g, TAG_MADE) or 0),
-                      "expires": int(_tag(g, "pool-expires") or 0)} for g in _job_groups()]}
+    def row(g):
+        try:
+            doc = describe(g)
+        except (JobError, subprocess.TimeoutExpired) as exc:
+            doc = {"state": "unknown", "reason": f"could not be read: {str(exc)[:200]}"}
+        return {"id": _tag(g, TAG_JOB), "venue": "azure", "attempt": g["name"], "accelerator": _tag(g, TAG_GPU),
+                "usd_at_most": float(_tag(g, TAG_USD) or 0), "created": int(_tag(g, TAG_MADE) or 0),
+                "expires": int(_tag(g, "pool-expires") or 0), "state": doc["state"], "reason": doc.get("reason")}
+    with ThreadPoolExecutor(8) as ex:
+        return {"jobs": list(ex.map(row, _job_groups()))}
 
 
 OPS = {"submit": do_submit, "wait": do_wait, "status": do_status, "logs": do_logs, "cancel": do_cancel,
