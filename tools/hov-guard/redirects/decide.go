@@ -105,6 +105,7 @@ type decider struct {
 	unseen   bool               // one of them runs where the stand-in is not on PATH
 	busy     bool               // the command has run something that could write a Terraform plan
 	unsteady map[string]bool    // the variables whose value cannot be followed, see vars.go
+	defined  map[string]bool    // the functions the command defines
 	adrift   bool               // no variable's can
 	jobs     []job              // judgements that search the disk, put off until the command is read
 	cleared  []keep.Verdict     // refusals an override in the command let through
@@ -581,6 +582,10 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 			d.branch(sh, func(in *shell) { d.stmts(item.Stmts, in) })
 		}
 	case *syntax.FuncDecl:
+		if d.defined == nil {
+			d.defined = map[string]bool{}
+		}
+		d.defined[c.Name.Value] = true
 		// The body runs wherever the function is called, from a folder nobody knows here.
 		set := sh.vars
 		d.branch(sh, func(in *shell) {
@@ -971,6 +976,7 @@ type running struct {
 	away   bool           // runs on another machine
 	login  bool           // sudo -i or -s: with no program, a shell
 	named  []*syntax.Word // HOV_GUARD_REMOVE values a wrapper sets for the program
+	path   bool           // named by its path, and so not the one that is first on PATH
 	set    string         // what is exported before it, and the command as it is written
 }
 
@@ -998,6 +1004,7 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 				run.skip = "it names rm by a full path, which goes around the one on PATH"
 			}
 			run.name, run.args, run.raw = base, words[1:], raw[1:]
+			run.path = strings.Contains(name, "/")
 			return true
 		}
 		note := func(why string) {
@@ -1226,6 +1233,10 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.shrink(run)
 	case run.name == "curl":
 		d.curl(run)
+		d.request(run, d.input(st, sh))
+	case run.name == "wget" || run.name == "glab" || run.name == "http" || run.name == "https" || run.name == "xh" || run.name == "xhs":
+		d.request(run, d.input(st, sh))
+		d.unlisted(run)
 	case isSQLClient(run.name) || dockerLike[run.name] != "":
 		input := d.input(st, sh)
 		inside := d.database(run, input)
@@ -1247,6 +1258,10 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		}
 	case run.name == "ssh":
 		d.ssh(st, run, sh)
+	case run.name == "ansible":
+		d.ansible(st, run, sh)
+	case run.name == "git":
+		d.aroundGit(run, sh)
 	case run.name == "mv" || run.name == "chmod" || run.name == "chown" || run.name == "chgrp":
 		d.tree(run)
 	case run.name == "lvm":
@@ -1298,7 +1313,15 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.supabase(run, d.input(st, sh))
 		d.rimraf(run)
 		if runners[run.name] {
-			d.provider(run, d.input(st, sh))
+			if name, args := startedIn(run.name, d.spelled(run)); providers[name] != nil {
+				d.provider(run, d.input(st, sh))
+			} else if interpreter.MatchString(name) {
+				cut := len(run.raw) - len(args)
+				run.name, run.args, run.raw = name, run.args[cut:], run.raw[cut:]
+				d.inline(st, run, sh)
+			} else {
+				d.unlisted(run)
+			}
 		}
 	case run.name == "dropdb":
 		d.dropdb(run)
@@ -1310,6 +1333,8 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.redis(d.spelled(run), d.input(st, sh), d.away)
 	case run.name == "mongosh" || run.name == "mongo" || run.name == "mongorestore":
 		d.mongo(run, run.name, d.spelled(run), d.input(st, sh))
+	default:
+		d.unlisted(run)
 	}
 }
 

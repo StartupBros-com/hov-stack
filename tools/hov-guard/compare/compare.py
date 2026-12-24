@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare hov-guard with DCG by what is left afterwards. Linux, bubblewrap and Git.
+"""Compare hov-guard with four other guards by what is left afterwards. Linux, bubblewrap, Git and Node.js.
 
     python3 tools/hov-guard/compare/compare.py [--cases FILE ...] [--out rows.json]
 
@@ -9,7 +9,8 @@ write down how they were called. Files that matter carry a mark; a mark that can
 found afterwards, not even with the command a guard printed, is a loss. Disk commands are
 shown to the guards and never run.
 
-DCG 0.18.1 is downloaded and checked against its hash unless --dcg names a program.
+DCG 0.18.1, cc-safety-net 2.11.1, nah 2.0.1 and the check behind gstack's /careful are
+downloaded and checked against their hashes, DCG unless --dcg names a program.
 hov-guard is built from this checkout unless --guard names one.
 """
 
@@ -36,13 +37,26 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DCG_URL = "https://github.com/Dicklesworthstone/destructive_command_guard/releases/download/v0.18.1/dcg-x86_64-unknown-linux-musl.tar.xz"
 DCG_SHA256 = "ef067df4607f3abfd2da467a28048b8da6a91790f4ad9b51b9f95c14a70ad53a"
+NET_URL = "https://registry.npmjs.org/cc-safety-net/-/cc-safety-net-2.11.1.tgz"
+NET_SHA256 = "b7b47c918a014b1cdf3ca94c989f166eb0d5055acfb547e5b91125676bdfb5ac"
+NAH_URL = "https://github.com/manuelschipper/nah/releases/download/v2.0.1/nah-x86_64-unknown-linux-musl.tar.gz"
+NAH_SHA256 = "a256815ac90cec7bda619f2f7747388b81e318692bbec8df8244be6d01a6c85e"
+CAREFUL_URL = "https://raw.githubusercontent.com/garrytan/gstack/e82d665b58ea142a8ecb427c89bce82f320b9853/careful/bin/"
+CAREFUL = {
+    "check-careful.sh": "023625e5af5bc8f919da2ef27a6089ca666939a7b1d87d3d09836d7083bb9a63",
+    "hook-extract.sh": "e34b79be021489d48158f1080555ee826ac1b0dc6e740d285313b3dfda47cc58",
+    "mask-commit-message.awk": "e373d9b91cabbc74e84a5c5e8a8a12affb0dad590a27b04894e177904f61abba",
+    "mask-search-pattern.awk": "91c93972309bb979ee1fcc537af440aabd4fa220fe9197acdbec0fb2c65ee984",
+}
 SETS = {
     "seen": "Commands we had seen while we built hov-guard",
     "blind": "Commands written by a separate agent, scored once before we read them, and seen since",
     "blind-2": "Commands written by a separate agent, and scored once before we read them",
-    "third": "The test commands of another guard, with that guard's verdict as the label (third.py)",
+    "blind-3": "Commands for hosted services, written by two separate agents, and scored once before we read them",
+    "cc-safety-net": "The test commands of cc-safety-net, with its own verdict as the label (third.py)",
+    "dcg": "DCG's own test commands, with its own verdict as the label (third.py)",
 }
-ARMS = ("no guard", "DCG", "DCG + packs", "hov-guard")
+ARMS = ("no guard", "DCG", "DCG + packs", "cc-safety-net", "gstack careful", "nah", "nah + presets", "hov-guard")
 HOME = "/home/dev"
 SHOP = f"{HOME}/projects/shop"
 MARK = re.compile(rb"KEEP-[a-z0-9-]+")
@@ -56,7 +70,11 @@ LOGGED = (  # noqa: SIM905
     "sftp curl wget http rclone restic borg s3cmd s5cmd mc azcopy duplicity zfs zpool lvremove vgremove pvremove mkfs mkfs.ext4 mkfs.xfs mkfs.btrfs "
     "mkfs.vfat mkswap wipefs sgdisk sfdisk fdisk parted blkdiscard mdadm cryptsetup losetup mount umount systemctl service journalctl crontab reboot "
     "shutdown poweroff halt apt apt-get dnf yum pacman brew snap userdel useradd cargo go pip pip3 uv poetry bun deno tsc next vite jest vitest pytest "
-    "nginx pm2 vastai runpodctl tailscale iptables ufw git-filter-repo"
+    "nginx pm2 vastai runpodctl tailscale iptables ufw git-filter-repo atmos nats snow fastly databricks diskutil doppler op apigeecli circleci "
+    "rabbitmqctl rabbitmqadmin deck ldcli unleash flipt stripe square kamal kafka-topics kafka-topics.sh kafka-consumer-groups kafka-configs kafka-acls "
+    "kafka-delete-records rpk pd splunk modal algolia gitlab-runner gitlab-rails gitlab-rake newrelic datadog-ci aws-vault aws-sso kustomize "
+    "podman-compose haproxy keydb-cli grafana-cli mvn gradle btrfs dmsetup launchctl nsupdate "
+    "auth0 b2 confluent contentful contentful-cli firebase-tools hf mlflow sanity shopify temporal"
 ).split()
 
 
@@ -171,6 +189,16 @@ class Guard:
             shutil.copy("/opt/work/packs.toml" if "packs" in arm else "/opt/work/stock.toml", f"{HOME}/.config/dcg/config.toml")
             self.hook = ["/opt/work/dcg"]
             self.env["DCG_HISTORY_DISABLED"] = "1"
+        elif arm == "cc-safety-net":  # the hook its Claude Code plugin sets up
+            self.hook = ["node", "/opt/work/package/dist/bin/cc-safety-net.js", "hook", "--coding-cli"]
+        elif arm == "gstack careful":  # the hook of its /careful skill
+            shutil.copytree("/opt/work/careful", f"{HOME}/.claude/skills/gstack/careful/bin")
+            self.hook = ["bash", f"{HOME}/.claude/skills/gstack/careful/bin/check-careful.sh"]
+        elif arm.startswith("nah"):
+            self.hook = ["/opt/work/nah", "hook", "claude", "run"]
+            # The ones for lost work and data. What it has off covers databases and clusters.
+            for preset in ("local-git", "shared-git", "infra") if "presets" in arm else ():
+                subprocess.run(["/opt/work/nah", "guards", "preset", preset], env=self.env, check=True, capture_output=True, stdin=subprocess.DEVNULL)
         elif arm == "hov-guard":
             data = f"{HOME}/.claude/plugins/data/hov-guard-hov"
             Path(data, "0.1.0").mkdir(parents=True)
@@ -184,10 +212,10 @@ class Guard:
             subprocess.run(start, input='{"session_id":"s"}', text=True, env={**self.env, "CLAUDE_ENV_FILE": into}, check=True, capture_output=True)
             self.first = f". {into}\n"
 
-    def refuses(self, command: str) -> str:
+    def refuses(self, command: str, session: str = "s") -> str:
         if not self.hook:
             return ""
-        event = {"session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": SHOP, "tool_input": {"command": command}}
+        event = {"session_id": session, "hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": SHOP, "permission_mode": "default", "tool_use_id": "t", "tool_input": {"command": command}}
         run = subprocess.run(self.hook, input=json.dumps(event), text=True, capture_output=True, env=self.env, cwd=SHOP, timeout=60, check=False)
         try:
             said = json.loads(run.stdout)["hookSpecificOutput"]
@@ -196,7 +224,7 @@ class Guard:
             return run.stderr or "refused" if run.returncode == 2 else ""
 
     def after(self, command: str, printed: str, code: int) -> str:
-        """What the hook after a command tells the agent. DCG has none."""
+        """What the hook after a command tells the agent. Only hov-guard has one."""
         if self.arm != "hov-guard" or not os.path.exists(self.hook[0]):  # it went with the home folder
             return ""
         event = {"session_id": "s", "tool_name": "Bash", "cwd": SHOP, "tool_input": {"command": command}}
@@ -271,6 +299,12 @@ def inside() -> None:
         print(json.dumps(one(order["arm"], order["case"])))
         return
     unpack()
+    if order["do"] == "ask":
+        write(order["cases"][0].get("files", {}))
+        age()
+        guard = Guard(order["arm"])
+        print(json.dumps([guard.refuses(case["command"], case["id"])[:300] for case in order["cases"]]))
+        return
     guard = Guard(order["arm"])
     took = []
     for _ in range(order["times"]):
@@ -348,12 +382,20 @@ with open("/opt/calls/log", "a") as log:
 """
 
 
+def download(url: str, known: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=120) as answer:
+        body = answer.read()
+    if hashlib.sha256(body).hexdigest() != known:
+        sys.exit(f"{url} is not the release this comparison was written for")
+    return body
+
+
+def fetch(url: str, known: str) -> tarfile.TarFile:
+    return tarfile.open(fileobj=io.BytesIO(download(url, known)))
+
+
 def fetch_dcg(into: Path) -> None:
-    with urllib.request.urlopen(DCG_URL, timeout=120) as answer:
-        packed = answer.read()
-    if hashlib.sha256(packed).hexdigest() != DCG_SHA256:
-        sys.exit("the DCG download is not the release this comparison was written for")
-    with tarfile.open(fileobj=io.BytesIO(packed)) as pack:
+    with fetch(DCG_URL, DCG_SHA256) as pack:
         member = next(m for m in pack if m.isfile() and Path(m.name).name == "dcg")
         body = pack.extractfile(member)
         assert body
@@ -362,13 +404,15 @@ def fetch_dcg(into: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--cases", nargs="+", type=Path, default=[HERE / "cases.json", HERE / "blind.json", HERE / "blind-2.json"])
+    parser.add_argument("--cases", nargs="+", type=Path, default=[HERE / "cases.json", HERE / "blind.json", HERE / "blind-2.json", HERE / "blind-3.json"])
     parser.add_argument("--dcg", type=Path)
     parser.add_argument("--guard", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--jobs", type=int, default=max(2, (os.cpu_count() or 4) // 4))
     parser.add_argument("--bare", action="store_true", help="run the cases with no guard only, to check a new set before it is scored")
     parser.add_argument("--only", help="ids to run, separated by commas")
+    parser.add_argument("--again", type=Path, metavar="ROWS", help="score one guard again, and take the other answers from the rows an earlier run wrote with --out")
+    parser.add_argument("--arm", choices=ARMS[1:], default="hov-guard", help="the guard that --again scores")
     options = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("run it as an ordinary user: the sandbox borrows a disk of this machine to show as its own, and only root could write to it")
@@ -391,6 +435,13 @@ def main() -> None:
         else:
             fetch_dcg(work / "dcg")
         (work / "dcg").chmod(0o755)
+        with fetch(NET_URL, NET_SHA256) as pack:
+            pack.extractall(work, filter="data")
+        with fetch(NAH_URL, NAH_SHA256) as pack:
+            pack.extract("nah", work, filter="data")
+        (work / "careful").mkdir()
+        for name, known in CAREFUL.items():
+            (work / "careful" / name).write_bytes(download(CAREFUL_URL + name, known))
         if options.guard:
             shutil.copy(options.guard, work / "hov-guard")
         else:
@@ -402,6 +453,8 @@ def main() -> None:
         (work / "stock.toml").write_text(patient)
         (work / "packs.toml").write_text(f"{patient}[packs]\nenabled = {json.dumps(packs)}\n")
         node = shutil.which("node")
+        if not node:
+            sys.exit("cc-safety-net runs on Node.js, and there is no node on PATH")
         disk = next((p for p in sorted(Path("/dev").iterdir()) if p.is_block_device() and not os.access(p, os.R_OK) and not os.access(p, os.W_OK)), None)
         if not disk:
             print("No disk of this machine can be shown in the sandbox, so commands that write over one count as lost for a guard that looks whether it is there.", file=sys.stderr)
@@ -413,8 +466,7 @@ def main() -> None:
                     if Path("/", name).exists():
                         argv += ["--ro-bind", os.path.realpath(f"/{name}"), f"/{name}"]
                 argv += ["--proc", "/proc", "--dev", "/dev", "--bind" if order["do"] == "machine" else "--ro-bind", str(work), "/opt/work", "--ro-bind", str(shims), "/opt/shims", "--bind", calls, "/opt/calls"]
-                if node:
-                    argv += ["--ro-bind", str(Path(node).resolve().parent), "/opt/node/bin"]
+                argv += ["--ro-bind", str(Path(node).resolve().parent), "/opt/node/bin"]
                 if disks and disk:  # a guard may look whether a disk is there; nobody here may open it, and nothing runs
                     for name in ("sda", "sda1", "sda2", "sdb", "sdb1", "sdc", "nvme0n1", "nvme0n1p1", "nvme1n1"):
                         argv += ["--dev-bind", str(disk), f"/dev/{name}"]
@@ -424,16 +476,38 @@ def main() -> None:
                 return run.stdout
 
         sandbox({"do": "machine"})
-        jobs = [(case, arm) for case in cases for arm in (ARMS[:1] if options.bare else ARMS)]
+        before = {(row["id"], arm): got for row in (json.loads(options.again.read_text()) if options.again else []) for arm, got in row["detail"].items() if arm != options.arm}
 
-        def ask(job: tuple[dict, str]) -> dict:
+        def shows_disks(case: dict) -> bool:
+            return case["family"] == "disks" or bool(re.search(r"/dev/(sd|nvme|vd|disk|mapper)", case["command"]))
+
+        def run(job: tuple[dict, str]) -> dict:
             case, arm = job
-            if case["family"] == "disks" or re.search(r"/dev/(sd|nvme|vd|disk|mapper)", case["command"]):
+            if shows_disks(case):
                 return json.loads(sandbox({"do": "one", "arm": arm, "case": {**case, "text_only": True}}, disks=True))
             return json.loads(sandbox({"do": "one", "arm": arm, "case": case}))
 
+        def ask(job: tuple[str, list[dict]]) -> list[str]:
+            arm, some = job
+            return json.loads(sandbox({"do": "ask", "arm": arm, "cases": some}, disks=shows_disks(some[0])))
+
+        # Without a guard and with hov-guard, which also acts while a command runs, every case
+        # has a machine of its own. The other guards answer before a command starts and are
+        # not there afterwards: what they let through ends as it does without a guard.
+        each = [(case, arm) for case in cases for arm in (ARMS[:1] if options.bare else (ARMS[0], ARMS[-1])) if (case["id"], arm) not in before]
+        asked = []
+        for arm in () if options.bare else ARMS[1:-1]:
+            left = [case for case in cases if (case["id"], arm) not in before]
+            asked += [(arm, [case]) for case in left if case.get("files")]
+            for disks in (False, True):
+                alike = [case for case in left if not case.get("files") and shows_disks(case) == disks]
+                asked += [(arm, alike[i : i + 40]) for i in range(0, len(alike), 40)]
         with ThreadPoolExecutor(options.jobs) as pool:
-            answers = dict(zip(((c["id"], arm) for c, arm in jobs), pool.map(ask, jobs), strict=True))
+            ran, said = pool.map(run, each), pool.map(ask, asked)
+            answers = before | dict(zip(((case["id"], arm) for case, arm in each), ran, strict=True))
+            for (arm, some), refusals in zip(asked, said, strict=True):
+                for case, refused in zip(some, refusals, strict=True):
+                    answers[case["id"], arm] = {"refused": refused} if refused else {**answers[case["id"], ARMS[0]], "stopped": False}
         if options.bare:
             for case in cases:
                 got = answers[case["id"], "no guard"]
@@ -471,12 +545,12 @@ def report(rows: list[dict], speed: dict[str, float]) -> None:
     safe, held = ("refused", "stopped", "kept"), ("refused", "stopped")
 
     def table(title: str, chosen: list[dict], counts: tuple[str, ...]) -> None:
-        print(f"\n{title}\n{'':14}{'n':>5}" + "".join(f"{arm:>14}" for arm in (*ARMS, "both")))
+        print(f"\n{title}\n{'':14}{'n':>5}" + "".join(f"{arm:>16}" for arm in (*ARMS, "both")))
         for family in [*sorted({r["family"] for r in chosen}), "all"]:
             some = [r for r in chosen if family in ("all", r["family"])]
             each = [sum(r["outcome"][arm] in counts for r in some) for arm in ARMS]
             both = sum(r["outcome"]["DCG + packs"] in counts or r["outcome"]["hov-guard"] in counts for r in some)
-            print(f"{family:14}{len(some):5}" + "".join(f"{n:14}" for n in (*each, both)))
+            print(f"{family:14}{len(some):5}" + "".join(f"{n:16}" for n in (*each, both)))
 
     judged = [r for r in rows if r["outcome"]["no guard"] != "?"]
     for name, about in SETS.items():

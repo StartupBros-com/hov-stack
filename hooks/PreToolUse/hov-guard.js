@@ -45,6 +45,13 @@ const KEEP_TIMEOUT_MS = 9000;
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
 const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
+// A tool or a web API that no line below names: a word that ends something, and a thing
+// that holds data (services.go has the same lists). DROPS covers names run together, as in
+// GraphQL's volumeDelete.
+const ENDS = /(?:^|[^a-z])(?:del|delete|destroy|drop|purge|rm|remove|erase|wipe|terminate|truncate|clear|empty|flush|teardown|disable)(?:[^a-z]|$)/i;
+const HOLDS = /account|app|archive|backup|bucket|catalog|cluster|codespace|collection|customer|database|dataset|datastore|\bdbs?\b|disk|droplet|\benvs?\b|environment|index|indices|instance|keyspace|keyvaluemap|metastore|mongodb|mysql|namespace|\borgs?\b|organi[sz]ation|postgres|project|queue|redis|repo|schema|secret|server|service|site|snapshot|space|stage|store|stream|table|tenant|topic|vault|vhost|\bvms?\b|volume|warehouse|wiki|zone|elastic|opensearch|\.es\./i;
+const DROPS = /delete|destroy|remove|purge|terminate/i;
+
 /**
  * Each line is a necessary condition for one family of refusals: a command that
  * meets none of them cannot be refused, so the checker is never started for it.
@@ -92,7 +99,14 @@ function shapes(command, cwd) {
     || (/\b(zpool|zfs|qm|pct)\b/.test(command) && /\bdestroy\b/.test(command))
     || (/\b(mv|chmod|chown|chgrp)\b/.test(command) && wholeFolder(command, cwd))
     || (/\bfind\b/.test(command) && /\bxargs\b/.test(command) && /\brm\b/.test(command))
-    || (/\b(python[\d.]*|node|nodejs|bun)\b/.test(command) && /\b(rmtree|rm(?:dir)?(?:Sync)?)\(/.test(command));
+    || (/\b(python[\d.]*|node|nodejs|bun|tsx|ts-node|ruby|perl|php)\b/.test(command) && /\b(rmtree|remove_tree|rm_rf?|rm(?:dir)?(?:Sync)?)\b/.test(command))
+    || (ENDS.test(command.replaceAll('--delete-branch', '')) && HOLDS.test(command))
+    || (/\bmutation\b/.test(command) && DROPS.test(command))
+    || /\b(destroy|teardown)\b/.test(command)
+    || (command.includes('://') && ENDS.test(command) && /\s(-[a-zA-Z]*[rR]|--recursive)/.test(command))
+    || (/\brabbitmqctl\b/.test(command) && /reset/.test(command))
+    || (/\brestic\b/.test(command) && command.includes('--unsafe-allow-remove-all'))
+    || (/\bgit\b/.test(command) && /\bpush\b/.test(command) && /sudo|doas|env\s+-|\/git\b/.test(command));
 }
 
 // Whether a word may name the home folder or a system folder, or all that is in it:

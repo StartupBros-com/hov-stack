@@ -45,6 +45,7 @@ type provider struct {
 	cluster  bool   // it acts on a Kubernetes cluster, which may be one on this machine
 	sql      string // the command that hands SQL to a database, "" when none does
 	sqlWith  string // and the option without which that database is a local one
+	spared   string // things it deletes only when they are empty, or that stay for some days
 	removals []removal
 }
 
@@ -64,6 +65,8 @@ const (
 var providerTable = []provider{
 	{
 		names:    "aws",
+		sql:      "athena|redshift-data|rds-data start-query-execution|execute-statement|batch-execute-statement",
+		spared:   "bucket secret ecr/repository route53/zone sns/topic sns/application",
 		valued:   "--endpoint-url --output --query --profile --region --color --ca-bundle --cli-read-timeout --cli-connect-timeout --cli-binary-format --cli-error-format --exclude --include --page-size --request-payer",
 		rehearse: "--dryrun --generate-cli-skeleton",
 		removals: []removal{
@@ -102,10 +105,11 @@ var providerTable = []provider{
 	},
 	{
 		names:  "gcloud",
+		spared: "bucket service dns/zone firestore/index",
 		valued: "--account --billing-project --configuration --flags-file --flatten --format --project --verbosity --access-token-file --impersonate-service-account --trace-token --zone --region --location --instance -z -i --delete-disks --keep-disks",
 		front:  "alpha beta preview",
 		removals: []removal{
-			{words: "projects delete", does: aProject},
+			{words: "projects delete", does: aProject, named: true}, // it can be restored for 30 days
 			{words: "compute instances delete", does: aServer, rented: true},
 			{words: "compute disks delete", does: aDisk, rented: true},
 			{words: "compute snapshots delete", does: aSnapshot},
@@ -144,6 +148,7 @@ var providerTable = []provider{
 	},
 	{
 		names:  "az",
+		spared: "keyvault secret account app",
 		valued: "--output -o --query --subscription --resource-group -g --mode -m --force-deletion --force-deletion? --force-deletion-types -f",
 		// `az deployment ... --what-if` only shows the changes.
 		rehearse: "--what-if -w",
@@ -225,6 +230,7 @@ var providerTable = []provider{
 	},
 	{
 		names:    "vercel vc",
+		spared:   "env",
 		valued:   "--cwd --local-config -A --global-config -Q --scope -S --token -t --team -T --api",
 		packaged: true,
 		removals: []removal{
@@ -236,6 +242,7 @@ var providerTable = []provider{
 	},
 	{
 		names:  "fly flyctl",
+		spared: all, // a machine, which holds nothing of its own
 		valued: "--access-token -t -a --app -c --config",
 		removals: []removal{
 			{words: "apps|app destroy|delete|remove|rm", does: "deletes a whole app with its machines and volumes"},
@@ -243,6 +250,7 @@ var providerTable = []provider{
 			{words: "volumes|volume|vol|v destroy|delete|rm", does: aDisk},
 			{words: "mpg destroy|delete|remove|rm", does: aDatabase},
 			{words: "redis destroy|delete|remove|rm", does: aDatabase},
+			{words: "storage destroy|delete|remove|rm", does: "deletes a bucket with everything in it", named: true},
 		},
 	},
 	{
@@ -257,6 +265,7 @@ var providerTable = []provider{
 	},
 	{
 		names:    "wrangler",
+		spared:   "bucket",
 		valued:   "--config -c --cwd --env -e --env-file --profile --command --file",
 		packaged: true,
 		sql:      "d1 execute",
@@ -275,7 +284,7 @@ var providerTable = []provider{
 		removals: []removal{{words: "sites:delete", does: "deletes a whole site with its settings"}},
 	},
 	{
-		names:    "firebase",
+		names:    "firebase firebase-tools",
 		valued:   "--project -P --account --token --config -c --database --instance",
 		packaged: true,
 		removals: []removal{
@@ -292,7 +301,7 @@ var providerTable = []provider{
 			{words: "delete|rm|remove", does: aProject},
 			{words: "project|projects delete|rm|remove", does: aProject},
 			{words: "environment|env delete|rm|remove", does: "deletes a whole environment with its databases"},
-			{words: "volume delete|rm|remove", does: aDisk},
+			{words: "volume delete|rm|remove", does: aDisk, named: true, target: "-v --volume"}, // it can be restored for 48 hours
 		},
 	},
 	{
@@ -300,7 +309,7 @@ var providerTable = []provider{
 		valued:   "--api-key --config-dir --context-file --output -o --profile --api-host --oauth-host --client-id --project-id --branch --org-id",
 		packaged: true,
 		removals: []removal{
-			{words: "projects|project delete", does: aProject},
+			{words: "projects|project delete", does: aProject, named: true}, // it can be restored for 7 days
 			{words: "branches|branch delete", does: "deletes a branch with its database", named: true},
 			{words: "branches|branch reset", does: "replaces a branch with its parent, so what only the branch held is gone", unless: "--preserve-under-name", named: true},
 			{words: "databases|database|db delete", does: aDatabase},
@@ -430,7 +439,7 @@ var providerTable = []provider{
 		names:    "borg",
 		valued:   "--lock-wait --umask --rsh --remote-path --debug-topic --upload-ratelimit --remote-ratelimit -r --repo",
 		rehearse: "-n --cache-only",
-		removals: []removal{{words: "delete|repo-delete", does: aSnapshot, named: true}},
+		removals: []removal{{words: "delete|repo-delete|rdelete", does: aSnapshot, named: true}},
 	},
 	{
 		names:   "velero",
@@ -450,6 +459,35 @@ var providerTable = []provider{
 		names:    "etcdctl",
 		valued:   "--endpoints --cacert --cert --key --user --password -w --write-out --dial-timeout --command-timeout -d --discovery-srv",
 		removals: []removal{{words: "del", does: "deletes every key from there on out of the store a cluster keeps its state in", with: "--prefix --from-key", named: true}},
+	},
+	{
+		names:  "vault bao",
+		valued: "-address -namespace --address --namespace",
+		removals: []removal{
+			{words: "secrets disable", does: "deletes a whole store of secrets", named: true},
+			{words: "kv destroy", does: "deletes versions of a secret for good", named: true},
+			{words: "kv metadata delete", does: "deletes a secret with every version of it", named: true},
+		},
+	},
+	{
+		names:  "databricks",
+		valued: "--profile -p --target -t --output -o",
+		spared: "cluster", // which it stops, and keeps the settings of
+		removals: []removal{
+			{words: "fs rm", does: aFolder, with: "-r --recursive", named: true},
+			{words: "secrets delete-scope", does: "deletes a whole store of secrets", named: true},
+		},
+	},
+	{
+		names:    "restic",
+		valued:   "-r --repo --repository-file -p --password-file --password-command -o --option --cacert --cache-dir --key-hint --tag --host -H --path",
+		rehearse: "-n --dry-run",
+		removals: []removal{{words: "forget", does: "deletes every backup there is", with: "--unsafe-allow-remove-all"}},
+	},
+	{
+		names:    "rabbitmqctl",
+		valued:   "-n --node -p --vhost -t --timeout",
+		removals: []removal{{words: "reset|force_reset", does: "deletes every queue, message, user and setting of a message server"}},
 	},
 	{
 		names:  "runpodctl",
@@ -490,6 +528,7 @@ type option struct{ name, value string }
 // line is a command as its own tool reads it.
 type line struct {
 	words   []string
+	behind  []bool // the word follows an option that is not listed, and may be its value
 	options []option
 }
 
@@ -498,14 +537,16 @@ type line struct {
 // An option in valued that is also there with a ? behind it can stand without a value.
 func readLine(args, valued []string) line {
 	var l line
-	for len(args) > 0 {
+	for behind := false; len(args) > 0; {
 		arg := args[0]
 		if arg == "--" {
 			l.words = append(l.words, args[1:]...)
+			l.behind = append(l.behind, make([]bool, len(args)-1)...)
 			break
 		}
 		if len(arg) < 2 || arg[0] != '-' {
-			l.words, args = append(l.words, arg), args[1:]
+			l.words, l.behind, args = append(l.words, arg), append(l.behind, behind), args[1:]
+			behind = false
 			continue
 		}
 		name, value, given := strings.Cut(arg, "=")
@@ -514,10 +555,10 @@ func readLine(args, valued []string) line {
 			if !given && len(rest) == len(args)-1 {
 				name = arg[:2] // -nprod
 			}
-			l.options, args = append(l.options, option{name, held}), rest
+			l.options, args, behind = append(l.options, option{name, held}), rest, false
 			continue
 		}
-		l.options, args = append(l.options, option{name, value}), args[1:]
+		l.options, args, behind = append(l.options, option{name, value}), args[1:], !given
 	}
 	return l
 }
@@ -554,6 +595,9 @@ func (l line) value(names ...string) (value string) {
 
 // rehearsed reports that the command only says what it would do, or how it is used.
 func (l line) rehearsed(p *provider) bool {
+	if l.has("--no-dry-run") { // the last one counts, and nobody writes both to be told what would happen
+		return l.has("--help")
+	}
 	return l.has("--help --dry-run=client --dry-run=server --dry-run=true --dry-run=") ||
 		l.has("-h") && !slices.Contains(strings.Fields(p.valued), "-h") || p.rehearse != "" && l.has(p.rehearse)
 }
@@ -584,21 +628,27 @@ func (d *decider) provider(run running, input shellInputData) {
 	p := providers[name]
 	l := readLine(args, strings.Fields(p.valued))
 	for len(l.words) > 0 && slices.Contains(strings.Fields(p.front), l.words[0]) {
-		l.words = l.words[1:]
+		l.words, l.behind = l.words[1:], l.behind[1:]
 	}
 	if p.sql != "" && (p.sql == "-" || l.follows(p.sql) > 0) && (p.sqlWith == "" || l.has(p.sqlWith)) {
 		d.carries(l, input)
 	}
-	if l.rehearsed(p) || onThisMachine(l.value("--endpoint-url")) {
+	if l.rehearsed(p) || onThisMachine(l.value("--endpoint-url")) || local(name, run.set) {
 		return
 	}
 	if at := l.follows("s3 sync"); name == "aws" && at > 0 && l.has("--delete") && len(l.words) == at+2 {
 		d.mirrored(run, "aws s3 sync --delete", l.words[at:at+1], l.words[at+1])
 	} else if at := l.follows("sync"); name == "rclone" && at > 0 && len(l.words) == at+2 {
 		d.mirrored(run, "rclone sync", l.words[at:at+1], l.words[at+1])
+	} else if at := l.follows("mirror"); (name == "mc" || name == "mcli") && at > 0 && l.has("--remove") && len(l.words) == at+2 {
+		d.mirrored(run, name+" mirror --remove", l.words[at:at+1], l.words[at+1])
+	} else if at := l.follows("sync"); name == "azcopy" && at > 0 && l.has("--delete-destination") && len(l.words) >= at+2 {
+		d.mirrored(run, "azcopy sync --delete-destination", l.words[at:at+1], l.words[at+1])
 	}
+	listed := false
 	for _, r := range p.removals {
 		n := l.follows(r.words)
+		listed = listed || n > 0
 		if n == 0 || r.with != "" && !l.has(r.with) || r.unless != "" && l.has(r.unless) {
 			continue
 		}
@@ -629,6 +679,10 @@ func (d *decider) provider(run running, input shellInputData) {
 		}
 		d.refuse(answer{Rule: ruleCloud, Fixed: true}, refused, fmt.Sprintf("`%s` %s.", command, r.does), askFirst)
 		return
+	}
+	// A command of the table that got here is one of its exceptions.
+	if !listed && !p.cluster {
+		d.service(run, name, l, strings.Fields(p.spared))
 	}
 }
 
@@ -920,10 +974,11 @@ func (d *decider) mongo(run running, tool string, args []string, input shellInpu
 	default:
 		return
 	}
-	name := "test" // the one it opens when the command names none
+	name, here := "test", false // the one it opens when the command names none
 	if len(l.words) > 0 {
 		name = l.words[0]
 		if _, address, ok := strings.Cut(name, "://"); ok {
+			here = onThisMachine(name) && !d.away
 			_, name, _ = strings.Cut(address, "/")
 			name, _, _ = strings.Cut(name, "?")
 		}
@@ -931,7 +986,7 @@ func (d *decider) mongo(run running, tool string, args []string, input shellInpu
 	if other := mongoSibling.FindStringSubmatch(code); other != nil {
 		name = other[1]
 	}
-	if name != "" && d.onlyAsked(run, []string{name}) {
+	if here && forTests(name) || name != "" && d.onlyAsked(run, []string{name}) {
 		return
 	}
 	d.refuse(answer{Rule: ruleDatabase}, refused, fmt.Sprintf("`%s` %s, and nothing on this machine keeps a copy of it.", tool, does),

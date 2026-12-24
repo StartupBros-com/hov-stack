@@ -7,19 +7,24 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-// Code typed into a command for Python or Node that deletes a folder by itself, where
-// no rm runs that could be checked.
+// Code typed into a command for Python, Node, Ruby, Perl or PHP that deletes a folder by
+// itself, where no rm runs that could be checked, or that hands a shell a command.
 
-var interpreter = regexp.MustCompile(`^(?:python[\d.]*|node|nodejs|bun)$`)
+var interpreter = regexp.MustCompile(`^(?:python[\d.]*|node|nodejs|bun|tsx|ts-node|ruby|perl|php)$`)
 
 var (
-	treeDelete = regexp.MustCompile(`\b(?:rmtree|rm(?:dir)?(?:Sync)?)\(`)
-	recursive  = regexp.MustCompile(`\brecursive["']?\s*:\s*true\b`)
+	treeDelete = regexp.MustCompile(`\b(?:rmtree|remove_tree|rm_rf|rm_r|rm(?:dir)?(?:Sync)?)\(`)
+	wholeTree  = map[string]bool{"rmtree(": true, "remove_tree(": true, "rm_rf(": true, "rm_r(": true}
+	shellCall  = regexp.MustCompile(`\b(?:os\.(?:system|popen)|subprocess\.\w+|system|shell_exec|passthru|(?:exec|spawn)(?:Sync)?|exec(?:File)?(?:Sync)?|popen)\(`)
+	// Ruby and Perl need no brackets around what a call is given.
+	bracketless = regexp.MustCompile(`\b(rmtree|remove_tree|rm_rf|rm_r|system|exec)[ \t]+(["'][^"'\n]*["'])`)
+	inList      = regexp.MustCompile(`["']((?:[^"'\\]|\\.)*)["']`)
+	recursive   = regexp.MustCompile(`\brecursive["']?\s*:\s*true\b`)
 
 	// The first argument of such a call, whole: the home folder by name, a path in
 	// quotes, or either of them handed through Path, str or expanduser.
 	homeByName = regexp.MustCompile(`^(?:(?:pathlib\.)?Path\.home\(\)|os\.(?:environ\[["']HOME["']\]|environ\.get\(["']HOME["']\)|getenv\(["']HOME["']\))|` +
-		`(?:(?:os|require\(["'](?:node:)?os["']\))\.)?homedir\(\)|process\.env\.HOME)$`)
+		`(?:(?:os|require\(["'](?:node:)?os["']\))\.)?homedir\(\)|process\.env\.HOME|Dir\.home|ENV\[["']HOME["']\]|\$ENV\{["']?HOME["']?\}|getenv\(["']HOME["']\))$`)
 	quotedPath = regexp.MustCompile("^[rRfFbBuU]{0,2}[\"'`]([^\"'`\\n]+)[\"'`]$")
 	handedPath = regexp.MustCompile(`^(?:(.+)\.expanduser\(\)|(?:os\.path\.)?expanduser\((.+)\)|(?:pathlib\.Path|Path|str)\((.+)\))$`)
 	pathNamed  = regexp.MustCompile(`^\s*path\s*=\s*`)
@@ -28,9 +33,19 @@ var (
 // inline judges the folders such code deletes, when they are written out in the call.
 // A folder in a variable, or one that is joined together, is left alone.
 func (d *decider) inline(st *syntax.Stmt, run running, sh *shell) {
-	python := strings.HasPrefix(run.name, "python")
+	// Which of them start a comment with # and which with //.
+	python := strings.HasPrefix(run.name, "python") || run.name == "ruby" || run.name == "perl"
 	var folders []word
-	for _, args := range deletes(d.code(st, run, sh, python), python) {
+	code := d.code(st, run, sh, python)
+	if run.name == "ruby" || run.name == "perl" {
+		code = bracketless.ReplaceAllString(code, "$1($2)")
+	}
+	d.codeAsks(run, code)
+	for _, script := range shellTexts(code, python) {
+		in := shell{cwd: run.cwd, named: sh.named, skip: run.skip, depth: sh.depth + 1, env: sh.env}
+		d.script(script, &in)
+	}
+	for _, args := range deletes(code, python) {
 		if path, ok := d.folder(pathNamed.ReplaceAllString(args[0], ""), false); ok {
 			folders = append(folders, word{text: path, known: true})
 		}
@@ -47,8 +62,15 @@ func (d *decider) inline(st *syntax.Stmt, run running, sh *shell) {
 // code gives the program text an interpreter is handed in the command, "" when it runs
 // a file or a module.
 func (d *decider) code(st *syntax.Stmt, run running, sh *shell, python bool) string {
+	valued := []string{"-W", "-X", "-r", "--require", "--import"}
+	switch run.name {
+	case "php":
+		valued = []string{"-d", "-c"}
+	case "perl": // where -W and -X are switches
+		valued = nil
+	}
 	for args := d.spelled(run); len(args) > 0 && args[0] != "-"; {
-		if _, rest, ok := valueOption(args, "-W", "-X", "-r", "--require", "--import"); ok {
+		if _, rest, ok := valueOption(args, valued...); ok {
 			args = rest
 			continue
 		}
@@ -64,7 +86,15 @@ func (d *decider) code(st *syntax.Stmt, run running, sh *shell, python bool) str
 			continue
 		}
 		// The letter that brings the code ends a bundle of short options.
-		if python {
+		if run.name == "php" {
+			if !strings.HasSuffix(arg, "r") {
+				continue
+			}
+		} else if run.name == "ruby" || run.name == "perl" {
+			if strings.ContainsRune("MIxi", rune(arg[1])) || !strings.HasSuffix(strings.ToLower(arg), "e") {
+				continue
+			}
+		} else if python {
 			k := strings.IndexAny(arg, "cm")
 			switch {
 			case k < 0:
@@ -126,8 +156,52 @@ func (d *decider) folder(arg string, expands bool) (string, bool) {
 
 // deletes finds the calls in code that delete a whole folder, and gives the arguments
 // of each. A call in a comment, or in text the code only holds, is not one.
-func deletes(code string, python bool) (calls [][]string) {
-	found := treeDelete.FindAllStringIndex(code, -1)
+func deletes(code string, python bool) (found [][]string) {
+	calls(code, python, treeDelete, func(name string, args []string) {
+		if wholeTree[name] || recursive.MatchString(strings.Join(args[1:], ",")) {
+			found = append(found, args)
+		}
+	})
+	return found
+}
+
+// shellTexts gives the commands that code hands to a shell or starts a program with, when
+// they are written out whole.
+func shellTexts(code string, python bool) (scripts []string) {
+	calls(code, python, shellCall, func(name string, args []string) {
+		if python && name == "exec(" { // Python's own, for Python
+			return
+		}
+		words := []string{strings.TrimSpace(args[0])}
+		if strings.HasPrefix(words[0], "[") || len(args) > 1 && strings.HasPrefix(strings.TrimSpace(args[1]), "[") {
+			// A program and its words, one by one.
+			if !strings.HasPrefix(words[0], "[") {
+				words = append(words, args[1])
+			}
+			var script []string
+			for _, m := range inList.FindAllStringSubmatch(strings.Join(words, " "), -1) {
+				script = append(script, "'"+strings.ReplaceAll(m[1], "'", "")+"'")
+			}
+			scripts = append(scripts, strings.Join(script, " "))
+			return
+		}
+		text := words[0]
+		if m := quotedText.FindStringSubmatch(text); m != nil && !(strings.ContainsAny(m[1], "fF") && strings.Contains(text, "{")) {
+			scripts = append(scripts, escaped.Replace(m[2]+m[3]))
+		}
+	})
+	return scripts
+}
+
+var (
+	quotedText = regexp.MustCompile("^([rRfFbBuU]{0,2})(?:\"((?:[^\"\\\\]|\\\\.)*)\"|['`]((?:[^'`\\\\]|\\\\.)*)['`])$")
+	escaped    = strings.NewReplacer(`\n`, "\n", `\"`, `"`, `\'`, "'", "\\`", "`", `\\`, `\`)
+)
+
+// calls finds what code calls by one of these names, outside comments and text, and gives
+// the name with its bracket and the arguments.
+func calls(code string, python bool, names *regexp.Regexp, each func(name string, args []string)) {
+	found := names.FindAllStringIndex(code, -1)
 	for i := 0; i < len(code) && len(found) > 0; {
 		if end := skipped(code, i, python); end > i {
 			i = end
@@ -137,14 +211,12 @@ func deletes(code string, python bool) (calls [][]string) {
 			found = found[1:]
 		}
 		if len(found) > 0 && found[0][0] == i {
-			name, args := code[i:found[0][1]], arguments(code[found[0][1]:], python)
-			if len(args) > 0 && (name == "rmtree(" || recursive.MatchString(strings.Join(args[1:], ","))) {
-				calls = append(calls, args)
+			if args := arguments(code[found[0][1]:], python); len(args) > 0 {
+				each(code[i:found[0][1]], args)
 			}
 		}
 		i++
 	}
-	return calls
 }
 
 // skipped gives the end of the comment, the quoted text or the JavaScript pattern that
