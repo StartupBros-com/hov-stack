@@ -65,6 +65,7 @@
       "Bash(hov-search search:*)",
       "Bash(hov-search show:*)",
       "Bash(hov-search sessions:*)",
+      "Bash(hov-search said:*)",
       "Bash(hov-search timeline:*)",
       "Bash(hov-search stats:*)",
       "Bash(hov-search status:*)",

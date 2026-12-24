@@ -73,6 +73,45 @@ const VENDOR_PAT: &str = concat!(r"(?-u)(", edge!(), vendors!(), r")[A-Za-z0-9]{
 const OTHER_PAT: &str = concat!(r"(?-u)(", edge!(), r")", other_tokens!(), r"[\w-]*");
 const WEBHOOK_PAT: &str = r"(?-u)(discord(?:app)?\.com/api/webhooks/\d+/)[\w-]{20,}";
 
+/// A password someone typed in plain words, where the named rule does not reach: "sudo pw is
+/// x", "**password:** x", "use x as the password". The value holds a digit or one of
+/// `@#$%^&`, so "the password is required" stays readable, and a password made only of
+/// letters stays visible. The same pattern text, piece by piece, is in
+/// `scripts/session-search.py`; blanks are spelled out because `\s` differs there.
+const PW: &str = r"(?i-u:\b(?:pw|pwd|passwd|password|passcode|passphrase)s?\b)";
+const PW_GAP: &str = r"[ \t\r\n\xa0]{1,3}";
+const PW_CHAR: &str = r"[^ \t\r\n\xa0\x22`]";
+const PW_MARK: &str = r"[0-9@#$%^&]";
+
+/// Right after the word, further on, before it.
+fn pw_pats() -> [String; 3] {
+    let value = format!(
+        r"[\x22'`*_\\(\[]{{0,4}})(?:{PW_CHAR}{{3,64}}{PW_MARK}{PW_CHAR}*|{PW_CHAR}{{2}}{PW_MARK}{PW_CHAR}+|{PW_CHAR}{PW_MARK}{PW_CHAR}{{2,}}|{PW_MARK}{PW_CHAR}{{3,}})"
+    );
+    [
+        format!("({PW}{PW_GAP}{value}"),
+        format!(
+            concat!(
+                r"({PW}[^\n]{{0,60}}?(?:[:=>\u2192]\**[ \t\r\n\xa0]{{0,3}}|[|,\u2013\u2014-]{PW_GAP}",
+                r"|(?:['\u2019]s|[ \t\r\n\xa0](?i-u:is|was|are|be|to|and|or)){PW_GAP})",
+                r"(?:(?:(?i-u:now|still|just|always|currently|maybe|probably|actually|literally|only)|(?i-u:it)['\u2019]?(?i-u:s))",
+                r"{PW_GAP}){{0,2}}{value}"
+            ),
+            PW = PW,
+            PW_GAP = PW_GAP,
+            value = value
+        ),
+        format!(
+            concat!(
+                r"(\A|[ \t\r\n\xa0])([^ \t\r\n\xa0]{{4,64}})({PW_GAP}(?i-u:is|was|as|for){PW_GAP}",
+                r"(?:[A-Za-z'\u2019-]{{1,12}}{PW_GAP}){{0,4}}{PW}(?:[ \t\r\n\xa0.,;:!?)\x22'`*|]|\z))"
+            ),
+            PW = PW,
+            PW_GAP = PW_GAP
+        ),
+    ]
+}
+
 fn kb_full_pat() -> String {
     format!(r"(?s)(-----BEGIN [A-Z ]*{KB_TAIL}).*?(-----END [A-Z ]*{KB_TAIL})")
 }
@@ -99,7 +138,7 @@ fn trigger_re() -> &'static regex::bytes::Regex {
     TRIGGER.get_or_init(|| {
         // No edge before the prefixes: the rules decide where a token may begin.
         let trigger_pat = format!(
-            r"(?-u){KB_TAIL}|://[^\s:@/]+:[^\s@/]+(?:@|\z)|webhooks/[0-9]|{PREFIXES}|{VENDOR_TRIGGER}|{other}|eyJ|(?i:bearer\s|authorization(?:\\?[\x22'])?\s*[:=]|{NAME_PAT}(?:\\*[\x22'])?\s*[:=])",
+            r"(?-u){KB_TAIL}|://[^\s:@/]+:[^\s@/]+(?:@|\z)|webhooks/[0-9]|{PREFIXES}|{VENDOR_TRIGGER}|{other}|eyJ|(?i:bearer\s|authorization(?:\\?[\x22'])?\s*[:=]|{NAME_PAT}(?:\\*[\x22'])?\s*[:=])|{PW}",
             other = other_tokens!()
         );
         regex::bytes::Regex::new(&trigger_pat).expect("valid trigger regex")
@@ -141,6 +180,8 @@ fn rule_set() -> &'static ByteRegexSet {
             named_esc.as_str(),
             VENDOR_PAT,
             OTHER_PAT,
+            // Which of the three spoken-password rules applies is left to them.
+            PW,
         ])
         .expect("valid redaction RegexSet")
     })
@@ -216,6 +257,13 @@ fn re_vendor() -> &'static Regex {
 fn re_other() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(OTHER_PAT).expect("valid other tokens regex"))
+}
+
+fn re_pw() -> &'static [Regex; 3] {
+    static R: OnceLock<[Regex; 3]> = OnceLock::new();
+    R.get_or_init(|| {
+        pw_pats().map(|pat| Regex::new(&pat).expect("valid spoken password regex"))
+    })
 }
 
 /// Replace credentials with `<redacted>` in guaranteed O(N) time.
@@ -307,6 +355,25 @@ fn apply_redactions_cow(text: &str) -> Cow<'_, str> {
     }
     if hits.matched(16) {
         s = Cow::Owned(re_other().replace_all(&s, "${1}<redacted>").into_owned());
+    }
+    if hits.matched(17) {
+        let [next, later, before] = re_pw();
+        // Twice further on, for "x or y".
+        for rule in [next, later, later] {
+            if let Cow::Owned(masked) = rule.replace_all(&s, "${1}<redacted>") {
+                s = Cow::Owned(masked);
+            }
+        }
+        let masked = before.replace_all(&s, |caps: &Captures| {
+            if caps[2].contains(|c: char| c.is_ascii_digit() || "@#$%^&".contains(c)) {
+                format!("{}<redacted>{}", &caps[1], &caps[3])
+            } else {
+                caps[0].to_string()
+            }
+        });
+        if let Cow::Owned(masked) = masked {
+            s = Cow::Owned(masked);
+        }
     }
     s
 }
@@ -445,6 +512,32 @@ mod tests {
             redact(&format!("{open}aa{close} {open}{fake_pass}")),
             format!("{open}<redacted>{close} {open}<redacted>")
         );
+        // Passwords typed in plain words, the same cases as tests/test_session_search.py.
+        let pass = ["zebra", "917"].join("");
+        for text in [
+            "sudo pw is {} everywhere", "pw {}", "password: {}&3 ok", "pw: {}", "pw={}",
+            "my login password is `{}`", "the password for the demo site is {}",
+            "password for me@example.test should be {}", "passphrase is maybe {}?",
+            "change the pw to \"{}\"", "{} is sudo pw", "{} is my password.",
+            "go. {} is pw everywhere", "password {} is now {}", "**password:** {}",
+            "**Password**: {}", "my password's {}", "password: it's {}",
+            "the password is actually {}", "use {} as the password",
+            "{} is the admin account password", "password for the demo site (staging) is {}",
+            "password for bob, the admin, is {}", "password - {}", "password, {}",
+            "pw \u{2192} {}", "| password | {} |", "password is\n{}", "password\u{00a0}is {}",
+            "the password on the wm box for the root user account is {}",
+            "passwords are {} and {}", "pw is abc123\u{00e9}{}", "pw is x'{}",
+            "password is {}\\more9", "\u{200d}pw {}",
+        ] {
+            let shown = redact(&text.replace("{}", &pass)).into_owned();
+            assert!(!shown.contains(&pass) && shown.contains("<redacted>"), "{shown}");
+        }
+        for text in [
+            "password is required for step 2", "the pw is wrong", "run pwd in /srv/x1",
+            "v2.1 is password-protected", "a password manager is fine",
+        ] {
+            assert_eq!(redact(text), text);
+        }
         let words = r"C:\repo\disk-usage-report task-management-dashboard highs_and_lows_total";
         assert_eq!(redact(words), words);
         // Trigger false positive (< 4-char value after `token =`) stays borrowed with 0 allocations.

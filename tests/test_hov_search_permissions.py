@@ -33,6 +33,7 @@ class HovSearchPermissionTests(unittest.TestCase):
             "hov-search search \"oauth refresh\" --json --limit 5",
             "hov-search show codex/abc.jsonl:42 -C 5",
             "hov-search sessions --workspace /tmp/repo --days 14 --json",
+            "hov-search said \"merge it\" --since 2026-12-01 --json",
             "hov-search timeline --days 7",
             "hov-search stats --json",
             "hov-search status",
@@ -63,6 +64,7 @@ class HovSearchPermissionTests(unittest.TestCase):
             "hov-search export codex/abc.jsonl",
             "hov-search serve --mcp",
             "hov-search --index-dir /tmp/other search foo",
+            "CLAUDE_CONFIG_DIR=/tmp/other hov-search said foo",
             "hov-search --archive-dir /tmp/other doctor --json",
         ]
         for cmd in must_prompt:
