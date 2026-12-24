@@ -475,7 +475,7 @@ func (c call) remote(o parsed) string {
 
 // Folders and files a build, an install or a test run makes again. scripts/lib/
 // wt-preserve.sh keeps a shorter list for closing a worktree nobody is asked about.
-var remade = words(`node_modules __pycache__ .pytest_cache .mypy_cache .ruff_cache .turbo .next .velite
+var remade = words(`node_modules __pycache__ .pytest_cache .mypy_cache .ruff_cache .turbo .next .astro .vite .velite
 	.svelte-kit .nuxt .parcel-cache .eslintcache dist build target coverage .coverage htmlcov .tox .venv venv next-env.d.ts .DS_Store`)
 
 func rebuilt(path string) bool {

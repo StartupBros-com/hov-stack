@@ -124,6 +124,85 @@ func TestWhatACommandDestroysComesBack(t *testing.T) {
 	}
 }
 
+// An agent that has no hook after a command is told nothing. It runs the way back of the whole
+// checkout, and the hook before that command must not take away what the script is to put back.
+func TestAnAgentRunsTheWayBack(t *testing.T) {
+	run := func(top, command string) string {
+		Before(Event{Session: "s", Command: command, Cwd: top})
+		return shell(t, top, command)
+	}
+	lose := func(top string) (script string) {
+		Before(Event{Session: "s", Command: "python3 tidy.py", Cwd: top})
+		os.Remove(filepath.Join(top, ".env"))
+		put(t, top, "notes.txt", "something else altogether, and more of it than there was before\n")
+		found, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "shop-*", "restore"))
+		if len(found) != 1 {
+			t.Fatalf("found %q", found)
+		}
+		return "sh '" + found[0] + "'"
+	}
+	check := func(top string) {
+		t.Helper()
+		for name, want := range map[string]string{".env": "TOKEN=first\n", "notes.txt": "call the bank\nask for the form\n"} {
+			if got := text(t, filepath.Join(top, name)); got != want {
+				t.Errorf("%s: %q", name, got)
+			}
+		}
+	}
+
+	for _, end := range []string{"", " 2>&1"} {
+		top := shop(t)
+		run(top, lose(top)+end)
+		check(top)
+	}
+
+	top := shop(t)
+	script := lose(top)
+	run(top, "touch later")
+	for _, own := range []string{"a", "b", "c"} { // its own, and no news
+		run(top, "echo "+own+" >"+own)
+		run(top, "rm "+own)
+	}
+	said := run(top, script)
+	if !strings.Contains(said, ".env") || !strings.Contains(said, "notes.txt") {
+		t.Fatalf("said %q", said)
+	}
+	for _, one := range regexp.MustCompile(`sh '[^\n']*/taken/[^\n']*/restore'`).FindAllString(said, -1) {
+		run(top, one)
+	}
+	check(top)
+	if !strings.HasPrefix(regexp.MustCompile(`\n  [^\n]*`).FindString(said), "\n  .env notes.txt: ") {
+		t.Errorf("the loss is not the first: %q", said)
+	}
+	around(t, "s", top, "touch x") // tells of the first loss
+	if said := around(t, "s", top, "touch y"); said != "" {
+		t.Errorf("said %q", said)
+	}
+}
+
+// Only the restore itself leaves the copies as they are: a command that does more, or that names
+// the script for another reason, gets its copies first.
+func TestACommandThatNamesTheWayBackIsCopiedFor(t *testing.T) {
+	for _, command := range []string{"sh %s && rm new.env", "grep -c . %s >/dev/null; rm new.env", "sh %s\nrm new.env", "echo 'sh %s'; rm new.env"} {
+		top := shop(t)
+		t.Setenv(Switch, filepath.Join(filepath.Dir(top), "it's here"))
+		around(t, "s", top, "touch a")
+		put(t, top, "new.env", "TOKEN=written by a person\n")
+		found, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "shop-*", "restore"))
+		command = strings.ReplaceAll(command, "%s", `"`+found[0]+`"`)
+		Before(Event{Session: "s", Command: command, Cwd: top})
+		os.Remove(filepath.Join(top, "new.env"))
+		Before(Event{Session: "s", Command: "touch later", Cwd: top})
+		said := shell(t, top, `sh "`+found[0]+`"`)
+		for _, line := range regexp.MustCompile(`(?m): (sh .*)$`).FindAllStringSubmatch(said, -1) {
+			shell(t, "/", line[1])
+		}
+		if got := text(t, filepath.Join(top, "new.env")); got != "TOKEN=written by a person\n" {
+			t.Errorf("%s: %q", command, got)
+		}
+	}
+}
+
 func TestAllOfTheCheckoutComesBack(t *testing.T) {
 	top := shop(t)
 	said := around(t, "s", filepath.Dir(top), "rm -rf "+top)
@@ -323,7 +402,7 @@ func TestWaitsForAnotherSession(t *testing.T) {
 	top := shop(t)
 	around(t, "a", top, "touch start")
 	stores, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*"))
-	free := lock(filepath.Join(folder(stores[0], top), "lock"))
+	free := lock(filepath.Join(folder(stores[0], top), "lock"), waiting)
 	go func() { time.Sleep(700 * time.Millisecond); free() }()
 	put(t, top, "late.txt", "written while another one was at work\n")
 	if said := around(t, "b", top, "rm late.txt"); !strings.Contains(said, "late.txt") {
@@ -517,6 +596,62 @@ func TestCeiling(t *testing.T) {
 	for _, path := range restores {
 		if strings.Contains(first, path) {
 			t.Fatal("the oldest is still there")
+		}
+	}
+}
+
+// A loss the agent was told of is the only copy there is. Those of a project that is still
+// there can be made again, however new they are.
+func TestCeilingKeepsLosses(t *testing.T) {
+	top := shop(t)
+	put(t, top, "lost.csv", strings.Repeat("l", 3000)+"\n")
+	said := around(t, "s", top, "python3 -c 'import glob, os; [os.remove(f) for f in glob.glob(\"*.csv\")]'")
+	other := filepath.Join(filepath.Dir(top), "other")
+	put(t, other, "start.txt", "start\n")
+	shell(t, other, "git init -q")
+	put(t, other, "new.csv", strings.Repeat("n", 7000)+"\n")
+	around(t, "s", other, "touch x")
+	old := ceiling
+	ceiling = 8000
+	t.Cleanup(func() { ceiling = old })
+	marks, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", ".swept"))
+	os.Remove(marks[0])
+	around(t, "s", top, "touch x")
+	if left, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "other-*", "files")); len(left) != 0 {
+		t.Error("nothing was given up")
+	}
+	restore(t, said)
+	if got := text(t, filepath.Join(top, "lost.csv")); len(got) != 3001 {
+		t.Fatalf("%d bytes back", len(got))
+	}
+}
+
+// The copies of the project at work are the only ones once the command has run.
+func TestCeilingKeepsTheProjectAtWork(t *testing.T) {
+	top := shop(t)
+	put(t, top, "lost.csv", strings.Repeat("l", 7900)+"\n")
+	around(t, "s", top, "python3 -c 'import glob, os; [os.remove(f) for f in glob.glob(\"*.csv\")]'")
+	old := ceiling
+	ceiling = 8000
+	t.Cleanup(func() { ceiling = old })
+	marks, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", ".swept"))
+	for _, after := range []bool{true, false} { // and for an agent with no hook after
+		put(t, top, ".env", "TOKEN=first\n")
+		ev := Event{Session: "s", Command: "python3 tidy.py", Cwd: top}
+		Before(ev)
+		os.Remove(filepath.Join(top, ".env"))
+		os.Remove(marks[0])
+		if !after {
+			ev.Command = "touch x"
+			Before(ev)
+		}
+		said := After(ev)
+		if !strings.Contains(said, ".env") {
+			t.Fatalf("after %v: said %q", after, said)
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, ".env")); got != "TOKEN=first\n" {
+			t.Fatalf("after %v: %q", after, got)
 		}
 	}
 }

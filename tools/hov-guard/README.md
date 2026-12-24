@@ -310,15 +310,15 @@ If the checker is missing, broken or slower than five seconds, the hook refuses 
 | One file | 5 MB |
 | One checkout | 1,000 files and 200 MB, the smallest first |
 | One folder outside any checkout | 50 MB, and only for the command that names it |
-| Time | 1 s to list a checkout; one that takes longer is left out for ten minutes. 2 s for all copying before one command |
-| All copies on the machine | 2 GB, the oldest go first; nothing is copied while the disk has less than 1 GB free |
+| Time | 1 s to list a checkout; one that takes longer is left out for ten minutes. 2 s to copy in one checkout, 4 s for all of them before one command |
+| All copies on the machine | 2 GB, those that can be made again go before files that are lost; nothing is copied while the disk has less than 1 GB free |
 | How long | two weeks |
 
 Folders a build or an installer makes again (`node_modules`, `dist`, `.venv` and the like) are left out, and so are the system's temporary folders, caches, the trash, `.pid` and `-shm` files, and names with a line break in them. A folder named `tmp` below the home folder is covered.
 
 **What it takes.** Measured over 18 real checkouts on a busy workstation, in the median: 26 ms before a command and 6 ms after it, and 126 ms for the first command in a checkout (2 s in the largest three).
 
-The copies are in `/var/tmp/hov-guard-<user id>`, mode 0700: outside the home folder, so that emptying it does not take them along, and still there after a restart. `HOV_GUARD_KEEP` names another folder by an absolute path, or `off`. They hold secrets when the project does, are never printed and are never sent anywhere. `sh /var/tmp/hov-guard-<user id>/<project>/restore` puts back the files as they were before the last command, for the case where the hook itself was destroyed with the home folder and nobody was told.
+The copies are in `/var/tmp/hov-guard-<user id>`, mode 0700: outside the home folder, so that emptying it does not take them along, and still there after a restart. `HOV_GUARD_KEEP` names another folder by an absolute path, or `off`. They hold secrets when the project does, are never printed and are never sent anywhere. `sh /var/tmp/hov-guard-<user id>/<project>/restore` puts back what the last command took, when nothing has set that aside yet, and lists all that was set aside with the command that brings it back, for the cases where nobody was told: in Codex and agy, or when the hook itself was destroyed with the home folder.
 
 [scripts/work-copies.py](../../scripts/work-copies.py) is the other copier in this repository. It runs on a timer, covers every worktree and unpushed commits, and leaves out ignored files. This one runs around each command and covers those too.
 
