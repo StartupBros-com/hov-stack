@@ -99,10 +99,9 @@ On an install whose `settings.json` setup has a record of creating, hov-stack ke
 ## What's here
 
 - `CLAUDE.md`, the global rules file every session and subagent loads, and `HARNESS.md` with the detail docs in `harness/` explaining the decisions behind it
-- `hooks/`: the hook scripts that `settings.json` registers. Most run before a tool call (`git-guard`, `settings-guard`, `loop-guard`, `runner-guard`, `peer-loop-guard`, `pgrep-self-match-guard` and the rest), and `dcg` runs beside them when it is installed. The papercut plugin registers its own on top: failure capture, the Read ceiling guard and the StructuredOutput unwrap. The hook suite is in `hooks/tests/`.
+- `hooks/`: the hook scripts that `settings.json` registers. Most run before a tool call (`git-guard`, `settings-guard`, `loop-guard`, `runner-guard`, `peer-loop-guard` and the rest), and `dcg` runs beside them when it is installed. The papercut plugin registers its own on top: failure capture, the Read ceiling guard and the StructuredOutput unwrap. The hook suite is in `hooks/tests/`.
 - `settings.json`: the allow / ask / deny lists I run under bypass-permissions mode
 - `bin/accounts/` makes `gws`, `gcloud` and `aws` in Claude Code tool shells name the other signed-in accounts when the default one finds nothing or is refused, and adds `gws --account` and `gws auth list`. See [the account stand-ins](harness/multi-account-standins.md).
-- `bin/procps/` corrects local `pgrep -f`, `pkill -f`, and `pidwait -f` self-matches in Claude Code tool shells. Run `:` once to activate in a new session. See [activation and supported forms](harness/pgrep-standins.md).
 - `plugins/hov-stack/skills/` (also reachable as `skills/`): the skills, most of them slash-command only so they never cost tokens until called, plus patches to third-party skills in `skills-patches/` (papers, de-slopify's fact-check scripts, and security-audit-for-saas's lockfile-history, worm-sweep and EOL-check scripts), each with a note of its upstream
 - `skills-stack/`: more slash-command skills (big-picture, pickup) that run this repo's scripts, so `./setup` links them and the plugin does not include them
 - `harnesses/codex/skills/`: Codex-only skills, installed by `scripts/skills-localize.sh`.

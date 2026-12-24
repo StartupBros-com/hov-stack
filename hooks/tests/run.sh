@@ -74,7 +74,7 @@ for f in "${all_files[@]}"; do
   case $f in
     ./agy-guard.test.js | ./gateway-models-refresh.test.js | ./local-statusline.test.js | \
     ./native-hooks-parity.test.js | ./outside-read.test.js | ./papercut-log.test.js | \
-    ./peer-loop-guard.test.js | ./perf-guard.test.js | ./pgrep-self-match-guard.test.js)
+    ./peer-loop-guard.test.js | ./perf-guard.test.js)
       serial_files+=("$f")
       ;;
     *)

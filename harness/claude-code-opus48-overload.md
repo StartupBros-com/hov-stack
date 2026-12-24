@@ -28,7 +28,7 @@ The recurring Claude Code error **"Server is temporarily limiting requests (not 
 
 ## Operational gotchas (learned the hard way)
 
-- **Never `pkill -f <pattern>` where the pattern could appear in your own command line** — `-f` matches the full command line, so the invoking shell self-matches and dies (exit 144; hit with `pkill -f 'better-ccflare …'`). Identify the real listener with `ss -ltnp` / `lsof` and kill that PID instead.
+- **Never put `pkill -f <pattern>` inside `bash -c '…'` or behind a launcher such as `timeout`:** `-f` matches the full command line, so the wrapping process matches itself and dies (exit 144; hit with `pkill -f 'better-ccflare …'`). Claude Code's own tool shell stopped matching in 2.1.348. Identify the real listener with `ss -ltnp` / `lsof` and kill that PID instead.
 - `settings.json` is rewritten sub-second by live sessions and the ad stack, so the Edit-tool stale-state guard trips — modify it with an **atomic python read-modify-write** (`os.replace`), not the Edit tool.
 - Port **8788 is deliberate**: 8080 was owned by another enabled local service (later freed, but ccflare was left on 8788 — re-porting is churn that already broke settings.json once).
 

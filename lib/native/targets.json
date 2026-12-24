@@ -90,12 +90,6 @@
           "testSuite": { "file": "runner-guard.test.js" }
         },
         {
-          "subcommand": "pgrep-self-match-guard",
-          "launcher": "node-hook",
-          "script": "PreToolUse/pgrep-self-match-guard.js",
-          "testSuite": { "file": "pgrep-self-match-guard.test.js" }
-        },
-        {
           "subcommand": "read-ceiling-chunk",
           "launcher": "node-hook",
           "script": "PreToolUse/read-ceiling-chunk.js",

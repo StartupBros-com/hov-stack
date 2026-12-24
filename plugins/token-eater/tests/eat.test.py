@@ -223,6 +223,15 @@ class RouterReads(unittest.TestCase):
         self.assertEqual(spend["sessions"]["s3"], {"requests": 0})
         self.assertEqual(spend["total_list_price_usd"], 1.75)
 
+    def test_spend_reads_a_session_id_the_router_cut_off_after_it(self):
+        # Router kept 200 characters of Claude Code's JSON id until 2026-12-24.
+        stored = json.dumps({"device_id": "d" * 64, "account_uuid": "a" * 36, "session_id": "s-cut",
+                             "cc_entrypoint": "e" * 40}, separators=(",", ":"))[:200]
+        self.assertRaises(ValueError, json.loads, stored)
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO requests VALUES (?, 3.0, 'anthropic', 'opus', 1, 'k', ?)", (stored, self.now))
+        self.assertEqual(eat.session_price("s-cut", self.db), 3.0, "a budget stop must see these rows")
+
     def test_spend_since_reads_only_rows_from_then_and_answers_without_a_timestamp_column(self):
         since = self.now - 600_000
         s1 = eat.read_spend(["s1"], self.db, since)["sessions"]["s1"]
