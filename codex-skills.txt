@@ -2,7 +2,7 @@
 #
 # WHY AN ALLOWLIST AND NOT A BLANKET SYNC
 #   plugins/hov-stack/skills/ holds Claude-specific skills (verify,
-#   cass-rerank-local...) that reference Claude subagents, hooks or tooling. Syncing
+#   workflow skills...) that reference Claude subagents, hooks or tooling. Syncing
 #   the whole directory into Codex would ship broken or meaningless skills.
 #
 #   Second reason: a Codex deployment costs per-prompt budget there. Keep this list

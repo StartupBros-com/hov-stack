@@ -870,6 +870,13 @@ def _probe_omp_file(path: str, st: os.stat_result) -> SessionCandidate | None:
     )
 
 
+def claude_config_dir(home: Path) -> Path:
+    """Where Claude Code keeps its sessions. $CLAUDE_CONFIG_DIR moves this user's own folder
+    and says nothing about another home named with --home."""
+    custom = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(custom).expanduser() if custom and home == Path.home() else home / ".claude"
+
+
 def discover_live_sessions(
     home: Path,
     *,
@@ -888,7 +895,7 @@ def discover_live_sessions(
     raw_files: list[tuple[float, str, str, os.stat_result, Any]] = []
 
     if "claude" in want:
-        root = home / ".claude" / "projects"
+        root = claude_config_dir(home) / "projects"
         if root.is_dir():
             for proj in _safe_scandir(root):
                 if not proj.is_dir(follow_symlinks=False):

@@ -312,9 +312,10 @@ def annotate_already_allowed(clusters, settings_path: Path) -> None:
 
 
 def main() -> int:
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--days", type=int, default=30)
-    ap.add_argument("--root", type=Path, default=Path.home() / ".claude" / "projects")
+    ap.add_argument("--root", type=Path, default=config / "projects")
     ap.add_argument("--json", action="store_true", help="machine-readable clusters")
     ap.add_argument("--include-papercut-covered", action="store_true",
                     help="also show git-guard/codex-quota/historical-doghouse/runner-guard/peer-loop-guard (papercut already ranks these)")
@@ -324,7 +325,7 @@ def main() -> int:
                     help="compact weekly summary + trailing denials-flagged:N (harness-weekly)")
     ap.add_argument("--include-synthetic", action="store_true",
                     help="include experiment-sandbox transcripts (jobs/<id>/tmp run dirs)")
-    ap.add_argument("--settings", type=Path, default=Path.home() / ".claude" / "settings.json",
+    ap.add_argument("--settings", type=Path, default=config / "settings.json",
                     help="settings.json for already-allowed scope-conflict annotation")
     ap.add_argument("--flag-sessions", type=int, default=3,
                     help="digest: min distinct sessions for an actionable cluster to flag")
