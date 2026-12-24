@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -144,13 +145,99 @@ func (d *decider) supabase(run running, input shellInputData) {
 	d.hosted(run, t, input)
 }
 
+// testDatabase is the name of a database that a test run makes and drops: shop_test,
+// ci_4021, tmp-orders.
+var testDatabase = regexp.MustCompile(`(?i)^(?:.*[_-])?(?:tests?|testing|ci|tmp|temp|scratch)(?:[_-]?\d+)?$|(?i)^(?:tests?|ci|tmp|temp|scratch)[_-]`)
+
+// realDatabase is one whose name says test and something else too: shop_prod_test, or the
+// ab_test that holds the results of A/B tests.
+var realDatabase = regexp.MustCompile(`(?i)(?:^|[_-])(?:prod|production|live|backups?|bak|main|master)(?:$|[_-])|^ab[_-]?tests?$`)
+
+func forTests(name string) bool {
+	return testDatabase.MatchString(name) && !realDatabase.MatchString(name)
+}
+
+// nearby reports the host of a database server that is on this machine, or a socket. Of
+// several, separated by commas, a client may take any.
+func nearby(hosts string) bool {
+	return !slices.ContainsFunc(strings.Split(hosts, ","), func(host string) bool {
+		return host != "" && !strings.HasPrefix(host, "/") && !strings.HasPrefix(strings.ToLower(host), "%2f") && !onThisMachine("://"+host)
+	})
+}
+
+// addressPart is a setting in the address of a PostgreSQL database, `host=db dbname=shop` or
+// `postgresql:///shop?host=db`, that says which server it is on.
+var addressPart = regexp.MustCompile(`(?i)(?:^|[\s?&])(host|hostaddr|service)\s*=\s*'?([^\s'&]*)`)
+
+// server reads the address of a database: whether it names a server, and whether that is on
+// another machine or in a variable. A name alone is no address.
+func server(address string) (named, far bool) {
+	if address == dynamic || strings.ContainsRune(address, elsewhere) {
+		return true, true
+	}
+	if _, rest, ok := strings.Cut(address, "://"); ok {
+		if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+			rest = rest[:end]
+		}
+		if rest = rest[strings.LastIndex(rest, "@")+1:]; rest != "" {
+			named, far = true, !nearby(rest)
+		}
+	}
+	for _, part := range addressPart.FindAllStringSubmatch(address, -1) {
+		named, far = true, far || strings.EqualFold(part[1], "service") || !nearby(part[2])
+	}
+	return named, far
+}
+
+// Variables that name the server of a database client that is not told one.
+var (
+	serverNames    = []string{"PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST"}
+	serverSettings = regexp.MustCompile(`\b(` + strings.Join(serverNames, "|") + `)=["']?([^\s"';&|)]*)`)
+)
+
+// goesAway reports that a database client goes to a server on another machine because it runs
+// there or by what is set around it, or that nobody can say. named: it is told a server.
+func (d *decider) goesAway(run running, named bool) bool {
+	if run.away {
+		return true
+	}
+	set := map[string]string{}
+	for _, name := range serverNames {
+		set[name] = os.Getenv(name)
+	}
+	for _, one := range serverSettings.FindAllStringSubmatch(run.set, -1) { // the last one counts
+		set[one[1]] = one[2]
+	}
+	return !nearby(set["PGHOSTADDR"]) || !named && (set["PGSERVICE"] != "" || !nearby(set["PGHOST"]) || !nearby(set["MYSQL_HOST"]))
+}
+
+// shortens reports a long option that is the beginning of one of these: --hos=db.
+func shortens(arg string, options ...string) bool {
+	name, _, _ := strings.Cut(arg, "=")
+	return len(name) > 3 && slices.ContainsFunc(options, func(option string) bool { return strings.HasPrefix(option, name) })
+}
+
 func (d *decider) dropdb(run running) {
 	var names []string
+	named, far := false, false
 	for args := d.spelled(run); len(args) > 0; {
-		if _, rest, ok := valueOption(args, "-h", "--host", "-p", "--port", "-U", "--username", "--maintenance-db"); ok {
+		if rest := strings.TrimLeft(args[0], "-eifwW"); !strings.HasPrefix(args[0], "--") && len(rest) > 0 && len(rest) < len(args[0])-1 {
+			args = append([]string{"-" + rest}, args[1:]...) // -ehdb.example.com
+		}
+		if host, rest, ok := valueOption(args, "-h", "--host"); ok {
+			named, far, args = true, far || !nearby(host), rest
+			continue
+		}
+		if address, rest, ok := valueOption(args, "--maintenance-db"); ok {
+			is, away := server(address)
+			named, far, args = named || is, far || away, rest
+			continue
+		}
+		if _, rest, ok := valueOption(args, "-p", "--port", "-U", "--username"); ok {
 			args = rest
 			continue
 		}
+		far = far || strings.Contains(args[0], "=") && shortens(args[0], "--host", "--maintenance-db")
 		switch arg := args[0]; {
 		case arg == "--help" || arg == "-?" || arg == "--version" || arg == "-V":
 			return
@@ -159,7 +246,8 @@ func (d *decider) dropdb(run running) {
 		}
 		args = args[1:]
 	}
-	if d.onlyAsked(run, names) {
+	throwaway := !far && !d.goesAway(run, named) && !run.piped && len(names) > 0 && !slices.ContainsFunc(names, func(name string) bool { return !forTests(name) })
+	if throwaway || d.onlyAsked(run, names) {
 		return
 	}
 	d.refuse(answer{Rule: ruleDatabase}, refused, "`dropdb` deletes a whole database, and nothing on this machine keeps a copy of it.",

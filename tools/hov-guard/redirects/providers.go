@@ -820,7 +820,7 @@ func (d *decider) served(run running, args []string, input shellInputData, away 
 	}
 	switch tool := filepath.Base(args[0]); {
 	case isSQLClient(tool):
-		a := assessment{strictSQL: true}
+		a := assessment{strictSQL: true, sent: func(named bool) bool { return away || d.goesAway(run, named) }}
 		a.sql(tool, args[1:], input)
 		d.lost(a)
 	case redisClients[tool]:

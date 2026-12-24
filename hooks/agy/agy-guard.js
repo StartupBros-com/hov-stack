@@ -486,6 +486,7 @@ function bashGuardVerdict(command, cwd, sessionId) {
     if (h.permissionDecision === 'deny') return { decision: 'deny', reason };
     if (h.permissionDecision === 'ask') return { decision: adapter() ? 'deny' : 'force_ask', reason };
   }
+  loadBashGuard('hov-guard').copies(raw);
   return null;
 }
 

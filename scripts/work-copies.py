@@ -952,7 +952,9 @@ def new_folder(store, target):
         raise Failed("%s exists and is not an empty folder" % target)
     above = target
     while True:
-        if os.path.lexists(os.path.join(above, ".git")):
+        git = os.path.join(above, ".git")
+        # A sandbox can leave an empty .git behind: that makes no checkout.
+        if os.path.lexists(git) and (not os.path.isdir(git) or os.listdir(git)):
             raise Failed("%s is inside the checkout %s; name a folder outside it" % (target, above))
         if above == os.path.dirname(above):
             break

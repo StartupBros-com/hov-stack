@@ -118,6 +118,25 @@ esac
   }
 });
 
+test('files Git does not hold are copied before a command that is allowed, and only then', async () => {
+  const dir = fs.mkdtempSync(path.join(root, 'keep-'));
+  const seen = path.join(dir, 'seen');
+  const decide1 = path.join(dir, 'decide');
+  fs.writeFileSync(decide1, `#!/bin/sh
+case "$1" in
+  --keep) cat >> '${seen}'; exit 3 ;;
+  *) echo '{"decision":"deny","rule":"home","message":"no"}' ;;
+esac
+`, { mode: 0o755 });
+  const on = { ...BASE, HOV_GUARD_DECIDE: decide1 };
+  assert.strictEqual((await decide(cmd('node build.js'), { ...on, HOV_GUARD_COMMANDS: '' })).decision, 'allow');
+  assert.strictEqual((await decide(cmd('rm -rf /home/user'), { ...on, HOV_GUARD_COMMANDS: 'on' })).decision, 'deny');
+  assert.ok(!fs.existsSync(seen));
+  assert.strictEqual((await decide(cmd('node build.js'), { ...on, HOV_GUARD_COMMANDS: 'on' })).decision, 'allow');
+  const event = JSON.parse(fs.readFileSync(seen, 'utf8'));
+  assert.deepStrictEqual([event.hook_event_name, event.tool_name, event.tool_input.command], ['PreToolUse', 'Bash', 'node build.js']);
+});
+
 test('a harmless command is allowed', async () => {
   assert.strictEqual((await decide(cmd('ls -la'))).decision, 'allow');
   assert.strictEqual((await decide(cmd('ls -la'), ADAPTER)).decision, 'allow');

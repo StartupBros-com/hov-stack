@@ -53,7 +53,7 @@ func comparableFile(w *syntax.Word) (fileWord, bool) {
 
 // Unlike the offline protected_write signal, this requires a file open
 // that truncates. Don't infer a destination from an arbitrary variable.
-func (d *decider) sensitiveTruncation(r *syntax.Redirect, cwd string) bool {
+func (d *decider) sensitiveTruncation(r *syntax.Redirect, sh *shell) bool {
 	out, ok := fileOutput(r)
 	if !ok || (out.Mode != "truncate" && out.Mode != "clobber") {
 		return false
@@ -67,12 +67,16 @@ func (d *decider) sensitiveTruncation(r *syntax.Redirect, cwd string) bool {
 		return false
 	}
 	if fixed && !path.IsAbs(name) {
-		name = path.Join(cwd, name)
+		if sh.cwd == "" && within(sh.fresh, name) != "" {
+			return false // in a folder this script made
+		}
+		name = path.Join(sh.cwd, name)
 	} else {
 		name = path.Clean(name)
 	}
-	if _, err := os.Lstat(name); d.plugin && fixed && path.IsAbs(name) && errors.Is(err, fs.ErrNotExist) {
-		return false // nothing there to erase
+	// Nothing there to erase. A new key or Git file does more than hold text.
+	if _, err := os.Lstat(name); (d.plugin || path.Base(name) == ".env") && fixed && path.IsAbs(name) && errors.Is(err, fs.ErrNotExist) {
+		return false
 	}
 	// A linked worktree's .git is itself a file.
 	switch path.Base(name) {

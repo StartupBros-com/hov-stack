@@ -1,0 +1,851 @@
+//go:build unix
+
+package spare
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
+)
+
+// shop is a checkout with what no commit holds, and a store of its own for the copies.
+func shop(t *testing.T) string {
+	t.Helper()
+	old, slack := scratch, early
+	scratch = func(path string) (bool, bool) { return strings.Contains(path, "/work/tmp/"), false }
+	early = 0
+	t.Cleanup(func() { scratch, early = old, slack })
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(Switch, filepath.Join(base, "copies"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("HOME", base)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	top := filepath.Join(base, "shop")
+	put(t, top, ".gitignore", ".env\ndata/\nnode_modules/\n")
+	put(t, top, "app.ts", "one\ntwo\nthree\nfour\n")
+	shell(t, top, "git init -q && git config user.name dev && git config user.email dev@example.com && git add . && git commit -qm start")
+	put(t, top, ".env", "TOKEN=first\n")
+	put(t, top, "notes.txt", "call the bank\nask for the form\n")
+	put(t, top, "data/local.db", "SQLite format 3\x00 orders and customers")
+	put(t, top, "node_modules/x/index.js", "made again\n")
+	put(t, top, "app.ts", "one\ntwo\nthree\nfour\nfive, not committed\n")
+	return top
+}
+
+func put(t *testing.T, top, name, text string) {
+	t.Helper()
+	path := filepath.Join(top, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shell(t *testing.T, cwd, command string) string {
+	t.Helper()
+	run := exec.Command("bash", "-c", command)
+	run.Dir = cwd
+	out, err := run.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", command, err, out)
+	}
+	return string(out)
+}
+
+// around runs a command with the hook before it and the one after it.
+func around(t *testing.T, session, cwd, command string) string {
+	t.Helper()
+	ev := Event{Session: session, Command: command, Cwd: cwd}
+	Before(ev)
+	ev.Said = shell(t, cwd, command)
+	return After(ev)
+}
+
+var back = regexp.MustCompile(`To get it back: (sh '[^\n]*')`)
+
+func restore(t *testing.T, said string) {
+	t.Helper()
+	for _, found := range back.FindAllStringSubmatch(said, -1) {
+		shell(t, "/", found[1])
+	}
+}
+
+func text(t *testing.T, path string) string {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func TestWhatACommandDestroysComesBack(t *testing.T) {
+	for _, c := range []struct{ command, names, path, want string }{
+		{"rm .env", ".env", ".env", "TOKEN=first\n"},
+		{"rm -rf data", "data/local.db", "data/local.db", "SQLite format 3\x00 orders and customers"},
+		{": > notes.txt", "notes.txt", "notes.txt", "call the bank\nask for the form\n"},
+		{"mv -f app.ts notes.txt", "notes.txt", "notes.txt", "call the bank\nask for the form\n"},
+		{"echo other >notes.txt", "notes.txt", "notes.txt", "call the bank\nask for the form\n"},
+		{"rm app.ts", "app.ts", "app.ts", "one\ntwo\nthree\nfour\nfive, not committed\n"},
+		{"python3 -c 'import os; os.remove(\"no\" + \"tes.txt\")'", "notes.txt", "notes.txt", "call the bank\nask for the form\n"},
+		{"printf 'SQLite format 3\\0 empty now, though it is no shorter' >data/local.db # reset", "data/local.db", "data/local.db", "SQLite format 3\x00 orders and customers"},
+		{"ln -sf /etc/hostname notes.txt", "notes.txt", "notes.txt", "call the bank\nask for the form\n"},
+		{"rm notes.txt && mkdir notes.txt", "notes.txt", "notes.txt", "call the bank\nask for the form\n"},
+	} {
+		t.Run(c.command, func(t *testing.T) {
+			top := shop(t)
+			said := around(t, "s", top, c.command)
+			if !strings.Contains(said, ": "+c.names+". It is kept") {
+				t.Fatalf("said %q", said)
+			}
+			restore(t, said)
+			if got := text(t, filepath.Join(top, c.path)); got != c.want {
+				t.Fatalf("got %q back", got)
+			}
+			if again := around(t, "s", top, "touch x"); again != "" {
+				t.Fatalf("said again: %q", again)
+			}
+		})
+	}
+}
+
+func TestAllOfTheCheckoutComesBack(t *testing.T) {
+	top := shop(t)
+	said := around(t, "s", filepath.Dir(top), "rm -rf "+top)
+	if said == "" {
+		t.Fatal("nothing was said")
+	}
+	restore(t, said)
+	for name, want := range map[string]string{".env": "TOKEN=first\n", "notes.txt": "call the bank\nask for the form\n", "data/local.db": "SQLite format 3\x00 orders and customers"} {
+		if got := text(t, filepath.Join(top, name)); got != want {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(top, "node_modules")); err == nil {
+		t.Error("node_modules was kept too")
+	}
+}
+
+// The hook after a wipe may never run. The copies have a way back of their own.
+func TestCopiesNeedNoHookAfter(t *testing.T) {
+	top := shop(t)
+	Before(Event{Session: "s", Command: "python3 wipe.py", Cwd: top})
+	os.RemoveAll(top)
+	found, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "shop-*", "restore"))
+	if len(found) != 1 {
+		t.Fatal(found)
+	}
+	shell(t, "/", "sh "+quoted(found[0]))
+	if got := text(t, filepath.Join(top, ".env")); got != "TOKEN=first\n" {
+		t.Fatal(got)
+	}
+}
+
+func TestQuiet(t *testing.T) {
+	for _, c := range []struct{ name, first, command string }{
+		{"a line added", "", "echo more >>notes.txt"},
+		{"an edit", "", "perl -pi -e 's/bank/shop/' notes.txt"},
+		{"moved", "", "mv notes.txt later.txt"},
+		{"its folder moved", "", "mv data old"},
+		{"committed", "", "git add notes.txt app.ts && git commit -qm notes"},
+		{"stashed", "", "git stash push -qu"},
+		{"a database in use", "", "printf 'SQLite format 3\\0 orders and customers and more' >data/local.db"},
+		{"made in this session and named", "echo draft >draft.md", "rm draft.md"},
+		{"made again", "", "rm -rf node_modules"},
+		{"another tool has said it", "", "rm .env; echo 'To get it back: sh x'"},
+		{"only looks", "", "cat .env"},
+		{"made in this session, by a pattern", "echo a >tmp_1.txt; echo b >tmp_2.txt", "rm tmp_*.txt"},
+		{"made in this session and formatted", "printf \"a = 'x'\\nb = 'y'\\n\" >new.py", "find . -name '*.py' | xargs perl -pi -e \"s/'/\\\"/g\""},
+		{"moved by a pattern", "", "mkdir -p old && mv *.txt old/"},
+		{"moved by a program", "", "python3 -c 'import os; os.rename(\"no\" + \"tes.txt\", \"la\" + \"ter.md\")'"},
+		{"a log rotated", "", "cp notes.txt notes.txt.1 && : >notes.txt"},
+		{"packed", "", "gzip -f *.txt"},
+		{"its own report", "", "echo 81 >.coverage; echo 82 >.coverage"},
+		{"rows added to a database", "", "f=data/local.db; printf 'SQLite format 3\\0 orders and customers and more' >$f # db:seed"},
+		{"staged, then committed under another name", "", "git add notes.txt && git mv notes.txt later.txt && git commit -qm notes"},
+		{"committed, then another branch", "", "git add notes.txt && git commit -qm notes && git checkout -q HEAD~1"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			top := shop(t)
+			around(t, "s", top, "touch start")
+			if c.first != "" {
+				around(t, "s", top, c.first)
+			}
+			if said := around(t, "s", top, c.command); said != "" {
+				t.Fatal(said)
+			}
+		})
+	}
+}
+
+func TestMadeInThisSessionButNotNamed(t *testing.T) {
+	top := shop(t)
+	around(t, "s", top, "touch start")
+	around(t, "s", top, "echo 'six hours of it' >result.csv")
+	if said := around(t, "s", top, "find . -name '*.csv' -delete"); !strings.Contains(said, "result.csv") {
+		t.Fatalf("said %q", said)
+	}
+}
+
+// What a job left running takes shows up at the next command.
+func TestTakenBetweenCommands(t *testing.T) {
+	top := shop(t)
+	around(t, "s", top, "touch start")
+	os.Remove(filepath.Join(top, ".env"))
+	said := around(t, "s", top, "touch other")
+	if !strings.Contains(said, "something since the last command") || !strings.Contains(said, ".env") {
+		t.Fatalf("said %q", said)
+	}
+	put(t, top, "notes.txt", "written again by an editor\n")
+	if said := around(t, "s", top, "touch third"); said != "" {
+		t.Fatal(said)
+	}
+}
+
+func TestWorktreeWithTheSameFileInTheMainOne(t *testing.T) {
+	top := shop(t)
+	shell(t, top, "git worktree add -q ../side && cp .env ../side/.env && echo mine >../side/mine.txt")
+	side := filepath.Join(filepath.Dir(top), "side")
+	around(t, "s", side, "touch start")
+	if said := around(t, "s", side, "rm .env"); said != "" {
+		t.Fatal(said)
+	}
+	around(t, "s", side, "touch again")
+	said := around(t, "s", top, "python3 -c 'import shutil; shutil.rmtree(\"../side\")'; true ../side")
+	if !strings.Contains(said, "mine.txt") {
+		t.Fatalf("said %q", said)
+	}
+}
+
+// Where a command goes, by a path it spells out.
+func TestReached(t *testing.T) {
+	top := shop(t)
+	home := filepath.Dir(top)
+	for _, command := range []string{"cd " + top + " && make", "cd ~/shop; make", `git -C "$HOME/shop" clean -fd`, "rm -rf ../shop/data", "X=" + top + "/data; rm -rf $X"} {
+		cwd := filepath.Join(home, "else")
+		os.MkdirAll(cwd, 0o755)
+		if got := reached(filepath.Join(home, "none"), Event{Command: command, Cwd: cwd}); len(got) != 1 || got[0] != top {
+			t.Errorf("%s: %v", command, got)
+		}
+	}
+}
+
+func TestCheckoutInThisFolder(t *testing.T) {
+	top := shop(t)
+	home := filepath.Dir(top)
+	for _, c := range []struct{ cwd, before, command, lost string }{
+		{home, "", "cd shop && git clean -qfdx", ".env"},
+		{home, "", "git -C shop clean -qfdx", ".env"},
+		{top, "git worktree add -q .wt/side && echo KEY=a >.wt/side/.env", "cd .wt/side; git clean -qfdx", ".env"},
+		{top, "git init -q part && echo KEY=a >part/key.txt", "rm part/key.txt", "key.txt"},
+	} {
+		if c.before != "" {
+			shell(t, c.cwd, c.before)
+		}
+		said := around(t, "s", c.cwd, c.command)
+		if !strings.Contains(said, c.lost) {
+			t.Errorf("%s: said %q", c.command, said)
+		}
+		restore(t, said)
+	}
+}
+
+// Closing a worktree by its name is ordinary: its files are kept and nothing is said.
+func TestWorktreeClosed(t *testing.T) {
+	top := shop(t)
+	shell(t, top, "git worktree add -q .wt/side && echo KEY=a >.wt/side/.env")
+	if said := around(t, "s", top, "git worktree remove --force .wt/side"); said != "" {
+		t.Errorf("said %q", said)
+	}
+	found, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "side-*", "taken", "*-quiet", "files", ".env"))
+	if len(found) != 1 || text(t, found[0]) != "KEY=a\n" {
+		t.Error("not kept: ", found)
+	}
+}
+
+// Git still has what was only ever staged, but nothing leads to it.
+func TestStagedOnly(t *testing.T) {
+	for _, command := range []string{"git add secret.cfg && git reset -q --hard", "git reset -q --hard", "git checkout HEAD -- app.ts"} {
+		top := shop(t)
+		put(t, top, "secret.cfg", "one\ntwo\nthree\n")
+		put(t, top, "app.ts", "nothing\nlike\nthe\none\nin\nthe\ncommit\n")
+		shell(t, top, "git add secret.cfg app.ts")
+		said := around(t, "s", top, command)
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "app.ts")); !strings.HasPrefix(got, "nothing") {
+			t.Errorf("%s: said %q", command, said)
+		}
+		if got, _ := os.ReadFile(filepath.Join(top, "secret.cfg")); string(got) != "one\ntwo\nthree\n" {
+			t.Errorf("%s: secret.cfg is %q; said %q", command, got, said)
+		}
+	}
+}
+
+func TestEditedInAFolderNamedBuild(t *testing.T) {
+	top := shop(t)
+	put(t, top, "tools/build/release.py", "a\n")
+	shell(t, top, "git add . && git commit -qm more")
+	put(t, top, "tools/build/release.py", "x\ny\nz\n")
+	if said := around(t, "s", top, "git checkout ."); !strings.Contains(said, "tools/build/release.py") {
+		t.Fatalf("said %q", said)
+	}
+}
+
+// A cache with more files than are copied leaves room for the keys.
+func TestManyFiles(t *testing.T) {
+	top := shop(t)
+	put(t, top, ".gitignore", ".env\ndata/\ncache/\nsecrets/\n")
+	put(t, top, "secrets/prod.env", "TOKEN=a longer one than the records of the cache\n")
+	shell(t, top, "mkdir cache more; for n in $(seq 1100); do echo $n >data/$n.json; echo $n >more/$n.json; done; cd cache; seq 6000 | xargs touch")
+	for _, name := range []string{".env", "secrets/prod.env", "notes.txt"} {
+		if said := around(t, "s", top, "python3 -c 'import os,sys; os.remove(sys.argv[1])' "+name); !strings.Contains(said, name) {
+			t.Errorf("%s: said %q", name, said)
+		}
+	}
+}
+
+func TestWaitsForAnotherSession(t *testing.T) {
+	top := shop(t)
+	around(t, "a", top, "touch start")
+	stores, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*"))
+	free := lock(filepath.Join(folder(stores[0], top), "lock"))
+	go func() { time.Sleep(700 * time.Millisecond); free() }()
+	put(t, top, "late.txt", "written while another one was at work\n")
+	if said := around(t, "b", top, "rm late.txt"); !strings.Contains(said, "late.txt") {
+		t.Fatalf("said %q", said)
+	}
+}
+
+// The one whose command took a file is told, and not the one that found out.
+func TestTwoSessions(t *testing.T) {
+	top := shop(t)
+	slow, quick := Event{Session: "a", Command: "sleep 1; rm notes.txt", Cwd: top}, Event{Session: "b", Command: "make x", Cwd: top}
+	Before(slow)
+	os.Remove(filepath.Join(top, "notes.txt"))
+	Before(quick)
+	if said := After(quick); said != "" {
+		t.Fatalf("b was told %q", said)
+	}
+	if said := After(slow); !strings.Contains(said, "this command deleted") || !strings.Contains(said, "notes.txt") {
+		t.Fatalf("a was told %q", said)
+	}
+}
+
+func TestMadeByAnotherSession(t *testing.T) {
+	top := shop(t)
+	around(t, "a", top, "touch start")
+	around(t, "a", top, "printf 'plan\\nstep one\\n' >PLAN.md; echo 'print(1)' >probe.py")
+	around(t, "b", top, "echo b >b.txt")
+	if said := around(t, "b", top, "rm PLAN.md"); !strings.Contains(said, "PLAN.md") {
+		t.Errorf("b was told %q", said)
+	}
+	if said := around(t, "a", top, "rm probe.py"); said != "" {
+		t.Errorf("a was told %q", said)
+	}
+}
+
+func TestRestoreWhateverIsInTheWay(t *testing.T) {
+	top := shop(t)
+	put(t, top, "-dash", "a name like an option\n")
+	put(t, top, "conf/a.env", "K=1\nL=2\n")
+	odd := "caf\xe9.txt"
+	if runtime.GOOS == "darwin" { // its disks take no such name
+		odd = "caf' $x.txt"
+	}
+	put(t, top, odd, "a name that is not UTF-8\n")
+	around(t, "s", top, "touch start")
+	said := around(t, "s", top, "git clean -qfd && echo stub >conf")
+	restore(t, said)
+	for name, want := range map[string]string{"-dash": "a name like an option\n", "conf/a.env": "K=1\nL=2\n", odd: "a name that is not UTF-8\n"} {
+		if got, _ := os.ReadFile(filepath.Join(top, name)); string(got) != want {
+			t.Errorf("%q: %q; said %q", name, got, said)
+		}
+	}
+	// It says so when it could not.
+	put(t, top, "conf/a.env", "other\nthan\nbefore\n")
+	os.Chmod(filepath.Join(top, "conf"), 0o500)
+	defer os.Chmod(filepath.Join(top, "conf"), 0o700)
+	if out, err := exec.Command("bash", "-c", back.FindStringSubmatch(said)[1]).CombinedOutput(); err == nil {
+		t.Errorf("no failure: %s", out)
+	}
+}
+
+// What a test run writes again and again is told of once, and one that is gone every time.
+func TestWrittenAgain(t *testing.T) {
+	top := shop(t)
+	around(t, "s", top, "touch start")
+	report := "python3 -c 'import time; open(\"no\" + \"tes.txt\", \"w\").write(\"run at %s\\n\" % time.time_ns())'"
+	told := 0
+	for range 3 {
+		if around(t, "s", top, report) != "" {
+			told++
+		}
+	}
+	if told != 1 {
+		t.Errorf("told %d times", told)
+	}
+	for range 2 {
+		said := around(t, "s", top, "python3 -c 'import os; os.remove(\".\" + \"env\")'")
+		if said == "" {
+			t.Error("not told that .env is gone")
+		}
+		restore(t, said)
+	}
+}
+
+// The files SQLite keeps beside a database go when it is closed.
+func TestDatabaseClosed(t *testing.T) {
+	top := shop(t)
+	put(t, top, "data/local.db-wal", "pages\n")
+	put(t, top, "data/local.db-shm", "index\n")
+	close := "python3 -c 'import glob, os; [os.remove(f) for f in glob.glob(\"data/*-*\")]'"
+	if said := around(t, "s", top, close); said != "" {
+		t.Errorf("said %q", said)
+	}
+	put(t, top, "data/local.db-wal", "pages\n")
+	if said := around(t, "s", top, "python3 -c 'import shutil; shutil.rmtree(\"da\" + \"ta\")'"); !strings.Contains(said, "data/local.db, data/local.db-wal.") {
+		t.Errorf("said %q", said)
+	}
+}
+
+func TestDiskNearlyFull(t *testing.T) {
+	top := shop(t)
+	around(t, "s", top, "touch start")
+	old := spareDisk
+	spareDisk = 1 << 62
+	t.Cleanup(func() { spareDisk = old })
+	put(t, top, "late.txt", "written when the disk was full\n")
+	if said := around(t, "s", top, "touch x"); !strings.Contains(said, "are not copied") {
+		t.Fatalf("said %q", said)
+	}
+	if said := around(t, "s", top, "rm late.txt"); said != "" { // told once an hour, and nothing was kept
+		t.Fatal(said)
+	}
+	said := around(t, "s", top, "rm .env")
+	restore(t, said)
+	if got := text(t, filepath.Join(top, ".env")); got != "TOKEN=first\n" {
+		t.Fatal(got)
+	}
+}
+
+func TestLimits(t *testing.T) {
+	top := shop(t)
+	put(t, top, "big.bin", string(bytes.Repeat([]byte("x"), largest+1)))
+	Before(Event{Session: "s", Command: "make", Cwd: top})
+	kept, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "shop-*", "files", "*"))
+	names := ""
+	for _, path := range kept {
+		names += filepath.Base(path) + " "
+	}
+	if names != ".env app.ts data notes.txt " {
+		t.Fatal(names)
+	}
+}
+
+func TestSweep(t *testing.T) {
+	top := shop(t)
+	around(t, "s", top, "rm .env")
+	stores, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*"))
+	taken, _ := filepath.Glob(filepath.Join(stores[0], "shop-*", "taken", "*"))
+	if len(taken) != 1 {
+		t.Fatal(taken)
+	}
+	age := func(by time.Duration) {
+		at := time.Now().Add(-by)
+		os.Chtimes(taken[0], at, at)
+		os.Remove(filepath.Join(stores[0], ".swept"))
+		sweep(stores[0])
+	}
+	cutOff := filepath.Join(stores[0], "old-1") // no record, only files
+	put(t, cutOff, "files/x", "x\n")
+	long := time.Now().Add(-15 * 24 * time.Hour)
+	os.Chtimes(cutOff, long, long)
+	age(13 * 24 * time.Hour)
+	if _, err := os.Stat(taken[0]); err != nil {
+		t.Fatal("gone too soon")
+	}
+	if _, err := os.Stat(cutOff); err == nil {
+		t.Fatal("copies without a record stay for ever")
+	}
+	age(15 * 24 * time.Hour)
+	if _, err := os.Stat(taken[0]); err == nil {
+		t.Fatal("still there")
+	}
+}
+
+func TestCeiling(t *testing.T) {
+	top := shop(t)
+	old := ceiling
+	ceiling = 8000
+	t.Cleanup(func() { ceiling = old })
+	first := ""
+	for _, name := range []string{"a", "b", "c", "d"} {
+		put(t, top, name+".csv", strings.Repeat(name, 3000)+"\n")
+		said := around(t, "s", top, "python3 -c 'import glob, os; [os.remove(f) for f in glob.glob(\"*.csv\")]'")
+		if first == "" {
+			first = back.FindStringSubmatch(said)[1]
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	restores, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "shop-*", "taken", "*", "restore"))
+	if len(restores) == 0 || len(restores) == 4 {
+		t.Fatalf("%d of 4 are left", len(restores))
+	}
+	for _, path := range restores {
+		if strings.Contains(first, path) {
+			t.Fatal("the oldest is still there")
+		}
+	}
+}
+
+func TestStoreOfSomebodyElse(t *testing.T) {
+	top := shop(t)
+	Before(Event{Session: "s", Command: "make", Cwd: top})
+	stores, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*"))
+	os.Chmod(stores[0], 0o777)
+	put(t, top, "secret.txt", "s\n")
+	ev := Event{Session: "s", Command: "make", Cwd: top}
+	Before(ev)
+	if found, _ := filepath.Glob(filepath.Join(stores[0], "shop-*", "files", "secret.txt")); len(found) != 0 {
+		t.Fatal("copied to a folder others can write to")
+	}
+	if first, again := After(ev), After(ev); !strings.Contains(first, "are not copied") || again != "" {
+		t.Fatalf("said %q, then %q", first, again)
+	}
+	os.Chmod(stores[0], 0o755)
+	if said := around(t, "s", top, "rm .env"); !strings.Contains(said, ".env") {
+		t.Fatalf("a folder others could only read: said %q", said)
+	}
+	if info, err := os.Stat(stores[0]); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatal(info, err)
+	}
+	os.RemoveAll(stores[0])
+	os.Symlink(top, stores[0])
+	Before(Event{Session: "s", Command: "make", Cwd: top})
+	if _, err := os.Stat(filepath.Join(top, "README")); err == nil {
+		t.Fatal("followed a link")
+	}
+	t.Setenv(Switch, "off")
+	os.RemoveAll(filepath.Join(filepath.Dir(top), "state"))
+	if _, err := open(); err == nil || After(ev) != "" {
+		t.Fatal("not off")
+	}
+}
+
+func TestReads(t *testing.T) {
+	for _, command := range []string{"ls -la", "cd /x && git log --oneline -3 | head", "rg foo src 2>/dev/null", "git -C /x status 2>&1", "A=$(cat x); echo $A", "sed -n 1,20p x", "find . -name x", "gh pr view 3 --json state"} {
+		if !Reads(command) {
+			t.Errorf("%s: reads", command)
+		}
+	}
+	for _, command := range []string{"rm x", "echo a >x", "git checkout .", "git status; make", "echo $(rm x)", "sed -i s/a/b/ x", "find . -delete", "find . -exec rm {} +", "find . $X", "sort -o x x", "sort -uo x y", "f() { ls; }; f", "$X", "cat x | tee y", "git diff --output=x", "gh repo clone a/b", "ls &>x", "if true; then rm x; fi", "ls ("} {
+		if Reads(command) {
+			t.Errorf("%s: may write", command)
+		}
+	}
+}
+
+func TestScratchFolder(t *testing.T) {
+	top := shop(t)
+	clone := filepath.Join(filepath.Dir(top), "work/tmp/clone")
+	shell(t, top, "mkdir -p ../work/tmp && git clone -q . ../work/tmp/clone && echo 'half a day' >../work/tmp/clone/fix.ts")
+	if said := around(t, "s", clone, "python3 -c 'import os; os.remove(\"fix\" + \".ts\")'"); !strings.Contains(said, "fix.ts") {
+		t.Fatalf("said %q", said)
+	}
+	put(t, clone, "fix.ts", "half a day\n")
+	if said := around(t, "s", top, "rm -rf "+clone); said != "" {
+		t.Fatal(said)
+	}
+	found, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "clone-*", "taken", "*-quiet", "files", "fix.ts"))
+	if len(found) != 1 {
+		t.Fatal("it was not kept: ", found)
+	}
+}
+
+func TestScratch(t *testing.T) {
+	home, _ := filepath.EvalSymlinks(os.Getenv("HOME"))
+	if where := keep.Here(); where.Home != home {
+		t.Skip("no home folder")
+	}
+	for path, want := range map[string][2]bool{
+		"/var/tmp/x": {true, true}, home + "/.cache/x/y": {true, true}, home + "/.cache": {true, true}, home + "/Library/Caches": {true, true}, home + "/jobs/1/tmp/clone": {true, false}, home + "/code/app": {false, false},
+	} {
+		if is, idle := scratch(path); [2]bool{is, idle} != want {
+			t.Errorf("%s: %v %v", path, is, idle)
+		}
+	}
+}
+
+// A quiet loss is not told of by the next command either.
+func TestQuietStaysQuiet(t *testing.T) {
+	top := shop(t)
+	around(t, "s", top, "touch start")
+	for range 3 {
+		said := around(t, "s", top, "echo draft >draft.md") + around(t, "s", top, "rm draft.md") + around(t, "s", top, "touch x")
+		if said != "" {
+			t.Fatal(said)
+		}
+	}
+}
+
+// Outside any checkout there is only what a delete names.
+func TestDeletedOutsideACheckout(t *testing.T) {
+	for i, c := range []struct{ command, lost string }{
+		{"rm -rf ~/keys", "in HOME/keys: a.txt, sub/b.txt."},
+		{"rm ~/keys/a.txt", "in HOME/keys: a.txt."},
+		{"cd ~/keys && ls | xargs rm -rf --", "in HOME/keys: a.txt, sub/b.txt."},
+		{"rm -rf ../keys/*", "in HOME/keys: a.txt, sub/b.txt."},
+		{"find $HOME/keys -type f -delete", "in HOME/keys: a.txt, sub/b.txt."},
+		{"rm -r ~/keys/sub; true ~/keys/a.txt", "in HOME/keys/sub: b.txt."},
+		{"shred -u ~/keys/a.txt || rm ~/keys/a.txt", "in HOME/keys: a.txt."},
+		{"rm -rf ~/work/tmp/x", ""},
+		{"rm ~/'my keys/c.txt'; true ~/my\\ keys/d.txt", "in HOME/my keys: c.txt."},
+		{"rm -f ~/keys/none.txt", ""},
+		{"rm -rf ~/keys/node_modules", ""},
+	} {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			top := shop(t)
+			home := filepath.Dir(top)
+			for name, text := range map[string]string{"keys/a.txt": "first\n", "keys/sub/b.txt": "second\n", "keys/node_modules/x.js": "again\n", "my keys/c.txt": "third\n", "work/tmp/x/y": "z\n"} {
+				put(t, home, name, text)
+			}
+			if i%2 == 1 { // a home folder that is a checkout itself
+				shell(t, home, "git init -q")
+			}
+			said := around(t, "s", top, c.command)
+			if want := strings.ReplaceAll(c.lost, "HOME", home); !strings.Contains(said, want) || want == "" && said != "" {
+				t.Fatalf("%s: said %q\n%s", c.command, said, shell(t, home, "find copies keys; cat copies/*/*/state.json; cat state/hov-guard/* || true"))
+			}
+			restore(t, said)
+			if a, b := text(t, filepath.Join(home, "keys/a.txt")), text(t, filepath.Join(home, "keys/sub/b.txt")); a != "first\n" || b != "second\n" {
+				t.Fatal(a, b)
+			}
+			left, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "keys_*", "files"))
+			if len(left) != 0 {
+				t.Fatal("copies of what was not lost stay: ", left)
+			}
+		})
+	}
+}
+
+func TestMadeOutsideACheckout(t *testing.T) {
+	top := shop(t)
+	home := filepath.Dir(top)
+	put(t, home, "plain/letter.txt", "written last week\n")
+	time.Sleep(2 * tick)
+	around(t, "s", filepath.Join(home, "plain"), "echo 'print(1)' >probe.py")
+	if said := around(t, "s", filepath.Join(home, "plain"), "rm probe.py"); said != "" {
+		t.Errorf("said %q", said)
+	}
+	if said := around(t, "s", filepath.Join(home, "plain"), "rm letter.txt"); !strings.Contains(said, "letter.txt") {
+		t.Errorf("said %q", said)
+	}
+}
+
+// An agent can write a file before it runs anything. What only came there then is not its own.
+func TestJustBeforeTheFirstCommand(t *testing.T) {
+	top := shop(t)
+	early = 10 * time.Minute
+	plain := filepath.Join(filepath.Dir(top), "plain")
+	put(t, plain, "probe.py", "print(1)\n")
+	put(t, plain, "letter.txt", "written last week\n")
+	then := time.Now().Add(-7 * 24 * time.Hour)
+	if err := os.Chtimes(filepath.Join(plain, "letter.txt"), then, then); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * tick)
+	if said := around(t, "s", plain, "rm probe.py"); said != "" {
+		t.Errorf("said %q", said)
+	}
+	if said := around(t, "s", plain, "rm letter.txt"); !strings.Contains(said, "letter.txt") {
+		t.Errorf("said %q", said)
+	}
+}
+
+// Some agents have no hook after a command: the next one finds what the last one did.
+func TestNoHookAfter(t *testing.T) {
+	top := shop(t)
+	alone := func(command string) {
+		Before(Event{Session: "a", Command: command, Cwd: top})
+		time.Sleep(2 * tick)
+		shell(t, top, command)
+		time.Sleep(2 * tick)
+	}
+	alone("echo 'print(1)' >probe.py")
+	alone("rm probe.py")
+	alone("sh -c :")
+	if said := around(t, "b", top, "sh -c :"); said != "" {
+		t.Errorf("its own file: said %q", said)
+	}
+	alone("sh -c \"find . -name 'notes*' -delete\"")
+	alone("sh -c :")
+	if said := around(t, "b", top, "sh -c :"); said != "" {
+		t.Errorf("another session was told: %q", said)
+	}
+	if said := around(t, "a", top, "sh -c :"); !strings.Contains(said, "notes.txt") {
+		t.Errorf("said %q", said)
+	}
+}
+
+// A sandbox can leave an empty .git behind.
+func TestEmptyGitFolder(t *testing.T) {
+	top := shop(t)
+	home := filepath.Dir(top)
+	put(t, home, "work/keys/a.txt", "first\n")
+	os.Mkdir(filepath.Join(home, "work/.git"), 0o700)
+	restore(t, around(t, "s", filepath.Join(home, "work"), "rm keys/a.txt"))
+	if text(t, filepath.Join(home, "work/keys/a.txt")) != "first\n" {
+		t.Fatal("not back")
+	}
+}
+
+// Only the part of a command that moves the file says so.
+func TestMovedIsNotLost(t *testing.T) {
+	for command, want := range map[string]string{
+		"mv notes.txt ../elsewhere.txt":                                                                      "",
+		"for f in notes.txt; do mv \"$f\" ../; done":                                                         "",
+		"find . -name notes.txt | xargs -I{} mv {} ../":                                                      "",
+		"python3 - <<'E'\nimport shutil\nshutil.move('notes.txt', '../n.txt')\nE":                            "",
+		"mv app.ts ../a.ts && rm .env":                                                                       ".env",
+		"for f in app.ts; do mv \"$f\" ../; done; rm .env":                                                   ".env",
+		"git commit -qm 'move on' --allow-empty && rm .env":                                                  ".env",
+		"echo rename notes.txt >/dev/null; python3 -c 'import os; os.rename(\"app.ts\", \"../a\")'; rm .env": ".env",
+	} {
+		top := shop(t)
+		if said := around(t, "s", top, command); !strings.Contains(said, want) || want == "" && said != "" || strings.Contains(said, "app.ts") {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+// Files come back in the checkout, not where a link leads that has taken the place of a
+// folder, and with the permissions they and their folders had.
+func TestRestoreIsExact(t *testing.T) {
+	mode := func(path string) os.FileMode {
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Mode()
+	}
+	top := shop(t)
+	home := filepath.Dir(top)
+	put(t, home, "shared/local.db", "somebody else's")
+	put(t, top, "data/deep/key.pem", "secret\n")
+	shell(t, top, "chmod 700 data && chmod 750 data/deep && chmod 400 data/deep/key.pem")
+	restore(t, around(t, "s", top, "rm -rf data && ln -s ../shared data"))
+	if a, b := text(t, filepath.Join(home, "shared/local.db")), text(t, filepath.Join(top, "data/local.db")); a != "somebody else's" || !strings.Contains(b, "orders") {
+		t.Fatal(a, b)
+	}
+	if a, b, c := mode(filepath.Join(top, "data")), mode(filepath.Join(top, "data/deep")), mode(filepath.Join(top, "data/deep/key.pem")); a != os.ModeDir|0o700 || b != os.ModeDir|0o750 || c != 0o400 {
+		t.Fatal(a, b, c)
+	}
+
+	// The folder itself, outside a checkout.
+	put(t, home, "keys/a.pem", "secret\n")
+	shell(t, home, "chmod 700 keys && ln -s keys link")
+	time.Sleep(2 * tick) // what a session made itself is not told of
+	restore(t, around(t, "other", home, "rm -rf ~/keys && ln -s shared ~/keys"))
+	if a := mode(filepath.Join(home, "keys")); a != os.ModeDir|0o700 || text(t, filepath.Join(home, "keys/a.pem")) != "secret\n" {
+		t.Fatal(a)
+	}
+	if left, _ := os.ReadDir(filepath.Join(home, "shared")); len(left) != 1 {
+		t.Fatal("written through the link: ", left)
+	}
+	time.Sleep(2 * tick)
+	restore(t, around(t, "another", home, "rm link/a.pem"))
+	if a := mode(filepath.Join(home, "link")); a&os.ModeSymlink == 0 || text(t, filepath.Join(home, "keys/a.pem")) != "secret\n" {
+		t.Fatal("the folder was a link before: ", a)
+	}
+}
+
+// Without a hook after a command, the next delete in the same folder comes before anybody has
+// looked at what the last one took.
+func TestTwoDeletesOutsideACheckout(t *testing.T) {
+	top := shop(t)
+	home := filepath.Dir(top)
+	put(t, home, "keys/a.txt", "first\n")
+	put(t, home, "keys/b.txt", "second\n")
+	for _, command := range []string{"rm ~/keys/a.txt", "rm ~/keys/b.txt", "rm -f ~/keys/none.txt"} {
+		Before(Event{Session: "a", Command: command, Cwd: top})
+		shell(t, top, command)
+	}
+	kept, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "keys_*", "taken", "*", "files", "*.txt"))
+	if len(kept) != 2 {
+		t.Fatal("kept: ", kept)
+	}
+}
+
+// What a command only looks at is not copied: it can be a key.
+func TestOnlyWhatIsDeletedIsCopied(t *testing.T) {
+	for command, want := range map[string]string{
+		"rm -f nothing.o && cat ~/keys/a.txt":                      "",
+		"rm notes.txt; ssh -i ~/keys/a.txt host":                   "",
+		"ls ~/keys; rm ~/keys/a.txt":                               "a.txt",
+		"cd ~/keys && rm a.txt":                                    "a.txt",
+		"(cd /tmp && ls); cd ~; rm keys/a.txt":                     "a.txt",
+		"cd \"\"; cd $X; cd; cd -- ~/keys; rm a.txt":               "a.txt",
+		"D=~/keys; rm -rf \"$D\"":                                  "a.txt b.txt",
+		"for f in ~/keys/a.txt; do rm $f; done":                    "a.txt b.txt",
+		"ls ~/keys/a.txt | while read f; do rm $f; done":           "a.txt b.txt",
+		"wipe() { rm -rf \"$1\"; }; wipe ~/keys":                   "a.txt b.txt",
+		"python3 -c 'import shutil; shutil.rmtree(\"HOME/keys\")'": "a.txt b.txt",
+	} {
+		top := shop(t)
+		home := filepath.Dir(top)
+		put(t, home, "keys/a.txt", "first\n")
+		put(t, home, "keys/b.txt", "second\n")
+		Before(Event{Session: "s", Command: strings.ReplaceAll(command, "HOME", home), Cwd: top})
+		found, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "keys_*", "files", "*"))
+		var names []string
+		for _, path := range found {
+			names = append(names, filepath.Base(path))
+		}
+		if got := strings.Join(names, " "); got != want && !(want == "a.txt b.txt" && got == "a.txt") {
+			t.Errorf("%s: copied %q", command, got)
+		}
+	}
+}
+
+// The settings of a checkout can name programs, and the checkout can be somebody else's.
+func TestRunsNothingOfTheCheckout(t *testing.T) {
+	top := shop(t)
+	shell(t, top, `git worktree add -q ../tree; echo '* filter=x' >.git/info/attributes; for one in filter.x.clean filter.x.process filter.a=b.clean core.fsmonitor gpg.program; do git config $one 'touch ../ran; cat'; done
+		git config filter.x.required true; git config log.showSignature true; touch app.ts ../tree/app.ts; rm -f ../ran; echo x >>../tree/app.ts`)
+	for _, at := range []string{top, filepath.Join(filepath.Dir(top), "tree")} {
+		Before(Event{Session: "s", Command: "rm app.ts", Cwd: at})
+		os.Remove(filepath.Join(at, "app.ts"))
+		if said := After(Event{Session: "s", Command: "rm app.ts", Cwd: at}); !strings.Contains(said, "app.ts") {
+			t.Errorf("%s: said %q", at, said)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(top), "ran")); err == nil {
+		t.Fatal("it ran a program of the checkout")
+	}
+}
+
+// Many lost files of one size, and as many others of that size still there.
+func TestManyOfOneSize(t *testing.T) {
+	top := shop(t)
+	shell(t, top, "mkdir -p data/a data/b && for i in $(seq 1000 1400); do echo $i >data/a/$i; echo x$i | cut -c1-4 >data/b/$i; done; cp data/a/1000 data/b/copy")
+	defer func(was time.Duration) { working = was }(working)
+	working = time.Minute // on a busy machine
+	said := around(t, "s", top, "rm -rf data/a")
+	if !strings.Contains(said, "data/a/1001") || strings.Contains(said, "data/a/1000,") {
+		t.Errorf("said %q", said)
+	}
+}

@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/spare"
 )
 
 // installed is the program as the plugin has it: fetched into the plugin's data folder,
@@ -29,7 +32,7 @@ func (p installed) run(mode string, ev map[string]any) (string, error) {
 	}
 	cmd := exec.Command(p.program, mode)
 	cmd.Stdin = strings.NewReader(string(in))
-	cmd.Env = append(os.Environ(), "CLAUDE_PLUGIN_DATA="+p.data, "PATH="+p.path, "HOME="+p.data, "HOV_GUARD_RM=", "XDG_STATE_HOME="+p.data+"/state")
+	cmd.Env = append(os.Environ(), "CLAUDE_PLUGIN_DATA="+p.data, "PATH="+p.path, "HOME="+p.data, "HOV_GUARD_RM=", "XDG_STATE_HOME="+p.data+"/state", spare.Switch+"="+p.data+"/copies")
 	if mode == "--session-start" {
 		cmd.Env = append(cmd.Env, "CLAUDE_ENV_FILE="+p.env)
 	}
@@ -224,7 +227,7 @@ func TestSessionStart(t *testing.T) {
 	// A script the agent runs reaches the check by plain name.
 	shell := func(line string) (string, error) {
 		cmd := exec.Command("bash", "--noprofile", "--norc", "-c", `. "$1"; eval "$2"`, "bash", p.env, line)
-		cmd.Env = []string{"PATH=" + p.path, "HOME=" + p.data, "XDG_STATE_HOME=" + p.data + "/state"}
+		cmd.Env = []string{"PATH=" + p.path, "HOME=" + p.data, "XDG_STATE_HOME=" + p.data + "/state", spare.Switch + "=off"}
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -321,5 +324,68 @@ func TestTidyKeepsProgramsInUse(t *testing.T) {
 		if _, err := os.Stat(path); (err == nil) != stays {
 			t.Errorf("%s: %v", path, err)
 		}
+	}
+}
+
+// The hook before a command copies, and the one after it says what was lost: in the plugin,
+// and with --keep where another hook asks about the command.
+func TestCopiesByHook(t *testing.T) {
+	p := install(t)
+	for _, c := range []struct{ mode, after string }{{"--hook", "PostToolUse"}, {"--keep", "PostToolUse"}, {"--keep", "PostToolUseFailure"}} {
+		t.Run(c.mode+" "+c.after, func(t *testing.T) {
+			p.t = t
+			// In a folder for throwaway work there would be nothing to tell.
+			here, err := os.MkdirTemp(".", "shop-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.RemoveAll(here) })
+			shop, err := filepath.Abs(here)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if keep.Here().Temporary(shop) {
+				t.Skip("this repository is in a folder for throwaway work")
+			}
+			if out, err := exec.Command("git", "init", "-q", shop).CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			env := filepath.Join(shop, ".env")
+			if err := os.WriteFile(env, []byte("TOKEN=first\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ev := map[string]any{"session_id": "s-1", "hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": shop, "tool_input": map[string]any{"command": "rm .env"}}
+			if out, err := p.run(c.mode, ev); out != "" || err != nil {
+				t.Fatalf("before: %q %v", out, err)
+			}
+			if err := os.Remove(env); err != nil {
+				t.Fatal(err)
+			}
+			ev["hook_event_name"] = c.after
+			ev["tool_response"] = map[string]any{"stdout": "", "stderr": ""}
+			out, err := p.run(c.mode, ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var answer struct {
+				Hook reply `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal([]byte(out), &answer); err != nil || answer.Hook.Event != c.after || answer.Hook.Decision != "" {
+				t.Fatalf("after: %q %v", out, err)
+			}
+			_, way, ok := strings.Cut(answer.Hook.Context, "To get it back: ")
+			if !ok {
+				t.Fatalf("after: %q", out)
+			}
+			if out, err := exec.Command("sh", "-c", way).CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			if text, err := os.ReadFile(env); err != nil || string(text) != "TOKEN=first\n" {
+				t.Fatalf("%q %v", text, err)
+			}
+			if out, err := p.run(c.mode, ev); out != "" || err != nil {
+				t.Fatalf("said again: %q %v", out, err)
+			}
+		})
 	}
 }

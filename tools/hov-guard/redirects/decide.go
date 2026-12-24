@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -103,6 +104,8 @@ type decider struct {
 	unread   string             // the scripts nobody could read, "" when all were read
 	unseen   bool               // one of them runs where the stand-in is not on PATH
 	busy     bool               // the command has run something that could write a Terraform plan
+	unsteady map[string]bool    // the variables whose value cannot be followed, see vars.go
+	adrift   bool               // no variable's can
 	jobs     []job              // judgements that search the disk, put off until the command is read
 	cleared  []keep.Verdict     // refusals an override in the command let through
 	refusal  atomic.Pointer[answer]
@@ -137,6 +140,21 @@ type shell struct {
 	src    string            // the script being read
 	over   bool              // in a loop over the files of supabase/migrations/
 	pipe   *syntax.BinaryCmd // only its immediate right operand receives the left's stdout
+	fresh  string            // cwd is not known, but it is this folder in one the script itself made
+	maybe  string            // it is, if the last cd worked
+	made   []string          // the folders the script has made; never written to in place
+	strict bool              // set -e: it stops at a cd that does not work
+	env    string            // what it has exported, and the files it has read settings from
+	vars   map[string]string // what the script has set so far, "" when nobody can say; never written to in place
+}
+
+// written gives a part of the script being read as it stands there.
+func (sh *shell) written(part syntax.Node) string {
+	from, to := part.Pos().Offset(), part.End().Offset()
+	if !part.Pos().IsValid() || from > to || to > uint(len(sh.src)) {
+		return ""
+	}
+	return sh.src[from:to]
 }
 
 func (sh *shell) skipReason() string {
@@ -147,11 +165,11 @@ func (sh *shell) skipReason() string {
 }
 
 // lost forgets where the script is.
-func (sh *shell) lost() { sh.cwd, sh.named = "", "" }
+func (sh *shell) lost() { sh.cwd, sh.named, sh.fresh, sh.maybe = "", "", "", "" }
 
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
-var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
 // Match the hook's fallback for words joined across quotes or escapes.
 var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
@@ -379,6 +397,7 @@ func (d *decider) script(text string, sh *shell) {
 			d.purpose = append(d.purpose, list)
 		}
 	}
+	d.settle(file)
 	d.stmts(file.Stmts, sh)
 }
 
@@ -407,6 +426,8 @@ func (d *decider) branch(sh *shell, run func(*shell)) {
 	if sh.skip == "" {
 		sh.skip = in.skip
 	}
+	sh.vars = agreed(sh.vars, in.vars)
+	sh.env = in.env
 }
 
 // loop reads the body of a loop. A body that changes folder starts its next pass from
@@ -446,14 +467,15 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 		return
 	}
 	// Redirects open in the shell's current directory, before even a cd takes effect.
-	for _, r := range st.Redirs {
-		if !d.away && d.sensitiveTruncation(r, sh.cwd) {
+	redirs := d.filledRedirs(st.Redirs, sh)
+	for _, r := range redirs {
+		if !d.away && d.sensitiveTruncation(r, sh) {
 			d.refuse(answer{Rule: "protected_write", Fixed: true}, unwritten,
 				"This redirect can erase Git metadata or a credential file. Write to a separate file instead.", askFirst)
 			return
 		}
 	}
-	d.redirected(st, sh.cwd)
+	d.redirected(redirs, sh.cwd)
 	// Commands inside this statement's own words run too: $(...), `...`, <(...).
 	syntax.Walk(st, func(node syntax.Node) bool {
 		switch x := node.(type) {
@@ -480,6 +502,15 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 				sh.skip = why
 			}
 		}
+		d.set(c.Args, sh)
+		if c.Variant.Value == "export" || c.Variant.Value == "declare" {
+			sh.env += " " + sh.written(c)
+			for _, a := range c.Args {
+				if a.Naked && a.Name != nil {
+					sh.env += " " + a.Name.Value + "=" + d.value(a.Name.Value, sh)
+				}
+			}
+		}
 	case *syntax.BinaryCmd:
 		switch c.Op {
 		case syntax.Pipe, syntax.PipeAll:
@@ -494,7 +525,12 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 			// `test -d x && cd /tmp`, nobody can say where the script is.
 			parts := append(chain(c.X), c.Y)
 			d.stmt(parts[0], sh)
-			d.branch(sh, func(in *shell) { d.stmts(parts[1:], in) })
+			d.branch(sh, func(in *shell) {
+				for _, part := range parts[1:] {
+					in.worked()
+					d.stmt(part, in)
+				}
+			})
 		default:
 			// The second part runs only when the first did not work. If the first
 			// changes folder, that is from wherever it stopped: `cd /tmp || rm -r x`
@@ -507,6 +543,9 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 				}
 				d.stmt(c.Y, in)
 			})
+			if ends(c.Y) {
+				sh.worked()
+			}
 		}
 	case *syntax.Subshell:
 		d.inside(sh, func(in *shell) { d.stmts(c.Stmts, in) })
@@ -521,6 +560,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 			})
 		}
 	case *syntax.WhileClause:
+		sh.forget(c)
 		d.loop(sh, func(in *shell) {
 			was := in.moved
 			d.stmts(c.Cond, in)
@@ -531,6 +571,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 			d.stmts(c.Do, in)
 		})
 	case *syntax.ForClause:
+		sh.forget(c)
 		d.loop(sh, func(in *shell) {
 			in.over = in.over || in.overMigrations(c)
 			d.stmts(c.Do, in)
@@ -541,10 +582,13 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 		}
 	case *syntax.FuncDecl:
 		// The body runs wherever the function is called, from a folder nobody knows here.
+		set := sh.vars
 		d.branch(sh, func(in *shell) {
 			in.lost()
+			in.vars = nil
 			d.stmt(c.Body, in)
 		})
+		sh.vars = set
 	case *syntax.TimeClause:
 		d.stmt(c.Stmt, sh)
 	case *syntax.CoprocClause:
@@ -558,11 +602,13 @@ type word struct {
 	text  string
 	known bool
 	all   bool // the word was <text>/*: everything in the folder, not the folder itself
+	// A word that is not known may still be a pattern for names in a folder that is.
+	in, glob string
 }
 
 func (d *decider) read(w *syntax.Word) word {
 	got := d.reads(w)
-	if strings.ContainsRune(got.text, elsewhere) {
+	if strings.ContainsRune(got.text+got.in, elsewhere) {
 		return word{}
 	}
 	return got
@@ -665,8 +711,21 @@ func (d *decider) reads(w *syntax.Word) word {
 	if ok && all && text == "" {
 		text = "/"
 	}
+	if last, lit := parts[len(parts)-1].(*syntax.Lit); !ok && lit {
+		if folder, pattern := filepath.Split(last.Value); aGlob.MatchString(pattern) && (folder != "" || len(parts) == 1) {
+			cut := *last
+			cut.Value = folder
+			if in, ok := d.path(append(slices.Clone(parts[:len(parts)-1]), &cut)); ok {
+				return word{in: in, glob: pattern}
+			}
+		}
+	}
 	return word{text: text, known: ok, all: all}
 }
+
+// aGlob is a pattern for the last part of a path that the shell and Go's filepath.Match
+// read the same way. The shell leaves out names that start with a dot.
+var aGlob = regexp.MustCompile(`^(?:[A-Za-z0-9_,:@%+=*?-]|\[[0-9A-Za-z_]+\]|\[0-9\])(?:[A-Za-z0-9_.,:@%+=*?-]|\[[0-9A-Za-z_]+\]|\[0-9\])*$`)
 
 // path reads a word that is written out, or that starts at the home folder: ~, ~/x,
 // $HOME/x, ${HOME}/x, "$HOME/x" or "$HOME"/x. Any other expansion leaves it unknown,
@@ -912,6 +971,7 @@ type running struct {
 	away   bool           // runs on another machine
 	login  bool           // sudo -i or -s: with no program, a shell
 	named  []*syntax.Word // HOV_GUARD_REMOVE values a wrapper sets for the program
+	set    string         // what is exported before it, and the command as it is written
 }
 
 // unwrap reads past the wrappers. It reports false when a word it must understand is
@@ -1083,19 +1143,21 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 				sh.skip = why
 			}
 		}
+		d.set(c.Assigns, sh)
 		return
 	}
+	args := d.filledAll(c.Args, sh)
 	run := running{cwd: sh.cwd, skip: sh.skipReason(), away: d.away}
 	for _, a := range c.Assigns {
 		if why := unhooked(a); why != "" && run.skip == "" {
 			run.skip = why
 		}
 	}
-	words := make([]word, len(c.Args))
-	for i, w := range c.Args {
+	words := make([]word, len(args))
+	for i, w := range args {
 		words[i] = d.read(w)
 	}
-	if !unwrap(words, c.Args, &run) {
+	if !unwrap(words, args, &run) {
 		d.busy = true
 		return
 	}
@@ -1107,8 +1169,16 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		run.name = name // Windows finds a program in any case
 	}
 	d.house(run, sh)
+	written := sh.written(st)
+	run.set = sh.env + " " + written
+	d.framework(run, written, sh.env)
+	for _, a := range c.Assigns {
+		if a.Name != nil && a.Name.Value == keep.Named && a.Value != nil {
+			run.named = append(run.named, a.Value)
+		}
+	}
 	for _, w := range run.named {
-		if list, ok := d.path(w.Parts); ok {
+		if list, ok := d.path(d.filled(w, sh).Parts); ok {
 			d.purpose = append(d.purpose, list)
 		}
 	}
@@ -1120,9 +1190,32 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	case run.name == "eval":
 		if !run.inside {
 			d.eval(run, sh)
+			sh.vars = nil
+		}
+	case run.name == "." || run.name == "source":
+		sh.vars = nil // the file may set anything
+		sh.env += " " + sh.written(st)
+	case run.name == "set":
+		sh.strict = sh.strict || len(run.args) > 0 && strings.HasPrefix(run.args[0].text, "-") && strings.Contains(run.args[0].text, "e")
+	case run.name == "mkdir":
+		for i, a := range run.args {
+			if a.known && strings.HasPrefix(a.text, "-") || run.inside || run.piped || i >= len(run.raw) {
+				continue
+			}
+			full, ok := spot(run.cwd, a.text)
+			if !a.known || !ok {
+				full, _ = d.freshAt(sh, run.cwd, a, run.raw[i])
+			}
+			if full != "" {
+				sh.made = append(slices.Clip(sh.made), filepath.Clean(full))
+			}
 		}
 	case shells[run.name]:
-		d.nested(st, run, sh, run.piped)
+		with := *sh // RAILS_ENV=production sh -c '...'
+		if len(c.Assigns) > 0 {
+			with.env += " " + sh.written(st)
+		}
+		d.nested(st, run, &with, run.piped)
 	case run.name == "su":
 		d.su(st, run, sh)
 	case run.name == "diskutil":
@@ -1281,10 +1374,17 @@ func (d *decider) move(run running, sh *shell) {
 		named = run.cwd
 	}
 	var to []word
+	var raw *syntax.Word
 	physical := false
 	for i, a := range run.args {
+		if i < len(run.raw) {
+			raw = run.raw[i] // the last one is the folder
+		}
 		if a.known && a.text == "--" {
 			to = append(to, run.args[i+1:]...)
+			if len(run.raw) > 0 {
+				raw = run.raw[len(run.raw)-1]
+			}
 			break
 		}
 		if a.known && len(a.text) > 1 && a.text[0] == '-' {
@@ -1310,9 +1410,17 @@ func (d *decider) move(run running, sh *shell) {
 		to = append(to, a)
 	}
 	sh.moved++
+	before := *sh
 	sh.lost()
 	if run.name == "popd" {
 		return
+	}
+	if len(to) == 1 && !run.inside {
+		if at, sure := d.freshAt(&before, run.cwd, to[0], raw); sure || sh.strict {
+			sh.fresh = at
+		} else {
+			sh.maybe = at
+		}
 	}
 	target := d.homeVar
 	switch {
@@ -1377,7 +1485,7 @@ func (d *decider) move(run running, sh *shell) {
 			return
 		}
 	}
-	sh.cwd, sh.named = real, name
+	sh.cwd, sh.named, sh.fresh, sh.maybe = real, name, "", ""
 }
 
 // eval reads the words it is given as a script of this shell.
@@ -1624,7 +1732,7 @@ func (d *decider) nested(st *syntax.Stmt, run running, sh *shell, fillsNames boo
 		d.sent = nil
 		defer func() { d.sent = sent }()
 	}
-	in := shell{cwd: run.cwd, named: run.cwd, skip: run.skip, depth: sh.depth + 1}
+	in := shell{cwd: run.cwd, named: run.cwd, skip: run.skip, depth: sh.depth + 1, env: sh.env}
 	if run.cwd == sh.cwd {
 		in.named = sh.named
 	}
@@ -1710,12 +1818,24 @@ func place(run running, operands []word, dots bool) (placed []string, unknown in
 	for _, o := range operands {
 		full, ok := "", false
 		if run.away {
+			if o.glob != "" { // judged as it is written: nobody can look there
+				o.known, o.text = true, o.in+o.glob
+			}
 			// Everything in a folder counts as the folder.
 			if o.known && o.text != "" && (dots || o.all || !dotted(o.text)) && (filepath.IsAbs(o.text) || run.cwd != "") {
 				if full = o.text; !filepath.IsAbs(full) {
 					full = run.cwd + "/" + full
 				}
 				placed = append(placed, filepath.Clean(full))
+			}
+			continue
+		}
+		if o.glob != "" {
+			in := cmp.Or(o.in, ".")
+			if folder, ok := spot(run.cwd, in); ok && !ofTheRun(run.cwd, in) {
+				placed = append(placed, matching(folder, o.glob)...)
+			} else {
+				unknown++
 			}
 			continue
 		}
@@ -1727,16 +1847,7 @@ func place(run running, operands []word, dots bool) (placed []string, unknown in
 			unknown++
 		case !ok:
 		case o.all:
-			real, err := filepath.EvalSymlinks(full)
-			if err != nil {
-				continue
-			}
-			entries, _ := os.ReadDir(real)
-			for _, entry := range entries {
-				if !strings.HasPrefix(entry.Name(), ".") {
-					placed = append(placed, filepath.Join(real, entry.Name()))
-				}
-			}
+			placed = append(placed, matching(full, "*")...)
 		default:
 			if !dots && dotted(o.text) {
 				continue
@@ -1745,6 +1856,21 @@ func place(run running, operands []word, dots bool) (placed []string, unknown in
 		}
 	}
 	return placed, unknown
+}
+
+// matching gives the entries of a folder that a pattern stands for.
+func matching(folder, pattern string) (names []string) {
+	real, err := filepath.EvalSymlinks(folder)
+	if err != nil {
+		return nil
+	}
+	entries, _ := os.ReadDir(real)
+	for _, entry := range entries {
+		if ok, _ := filepath.Match(pattern, entry.Name()); ok && !strings.HasPrefix(entry.Name(), ".") {
+			names = append(names, filepath.Join(real, entry.Name()))
+		}
+	}
+	return names
 }
 
 // removes reads the words after rm as GNU rm reads them, as the stand-in does: whether

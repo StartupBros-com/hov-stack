@@ -188,6 +188,10 @@ test('a command that cannot be one it refuses never starts the checker', async (
     'ssh box uptime',
     'ssh box "df -h; docker ps"',
     'zpool status',
+    'npx prisma generate',
+    'NODE_ENV=production npx prisma migrate deploy',
+    'python manage.py runserver',
+    'bin/rails db:migrate',
     'zfs list -t snapshot',
     'qm list',
     'python3 -c "print(1)"',
@@ -559,6 +563,27 @@ process.stdout.write(out === raw ? '' : out);
   assert.strictEqual(covered.stdout, '');
   assert.match(covered.stderr, /not checked before it ran/);
   assertPreToolUseDeny(await runHook(asked, bash(removal), { env: { ...missing, PATH: system } }));
+});
+
+test('Codex has the copies made by this hook, once the command may run', async (t) => {
+  const w = world(t);
+  const seen = path.join(w.dir, 'seen');
+  const program = path.join(w.dir, 'decide-keep');
+  fs.writeFileSync(program, `#!/bin/sh
+case "$1" in
+  --keep) cat >> '${seen}'; echo noise; exit 3 ;;
+  *) echo '{"decision":"deny","rule":"home","message":"no"}' ;;
+esac
+`, { mode: 0o755 });
+  const env = { ...ON, HOV_GUARD_DECIDE: program };
+  const codex = (command) => ({ ...bash(command), session_id: 's1', turn_id: 't1' });
+  assertQuietPassThrough(await runHook(HOOK, bash('node build.js'), { env }));
+  assertPreToolUseDeny(await runHook(HOOK, codex('sudo rm -rf /home/user'), { env }));
+  assertQuietPassThrough(await runHook(HOOK, codex('node build.js'), { env: { ...env, HOV_GUARD_COMMANDS: 'off' } }));
+  assert.ok(!fs.existsSync(seen), 'Claude Code has a hook of its own; a refused command and a switched-off guard need none');
+  assertQuietPassThrough(await runHook(HOOK, codex('node build.js'), { env }));
+  const event = JSON.parse(fs.readFileSync(seen, 'utf8'));
+  assert.deepStrictEqual([event.session_id, event.tool_input.command], ['s1', 'node build.js']);
 });
 
 test('joining quoted word parts still reaches the checker and preserves fallback refusals', async (t) => {

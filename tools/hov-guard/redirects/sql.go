@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -107,7 +108,10 @@ func (d *decider) database(run running, input shellInputData) {
 			args[i] = arg.text
 		}
 	}
-	a := assessment{strictSQL: true}
+	a := assessment{strictSQL: true, scratch: func(file string) bool {
+		full, ok := spot(run.cwd, file)
+		return ok && !run.away && !ofTheRun(run.cwd, file) && d.where.Temporary(filepath.Clean(full))
+	}, sent: func(named bool) bool { return d.goesAway(run, named) }}
 	if tool := dockerLike[run.name]; tool != "" {
 		a.docker(tool, args, input)
 	} else {
@@ -157,6 +161,12 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 	stdin := true
 	position := 0
 	memory := false
+	// Which server: told on the command line, on another machine, in a file of options.
+	named, far, filed := false, false, false
+	address := func(text string) {
+		is, away := server(text)
+		named, far = named || is, far || away
+	}
 	for len(args) > 0 {
 		arg := args[0]
 		if arg == "--" && tool != "sqlite3" {
@@ -165,7 +175,7 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 		}
 		if arg == dynamic && a.strictSQL && tool != "sqlite3" {
 			// The address of the database, mostly. Options in a variable are not read.
-			args = args[1:]
+			far, args = true, args[1:]
 			continue
 		}
 		if arg == dynamic {
@@ -176,13 +186,14 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 		if !strings.HasPrefix(arg, "-") {
 			if tool == "sqlite3" {
 				if position == 0 {
-					memory = arg == ":memory:" || arg == ""
+					memory = arg == ":memory:" || arg == "" || a.scratch != nil && a.scratch(arg)
 				} else {
 					queries = append(queries, arg)
 					stdin = false
 				}
 			}
 			position++
+			address(arg)
 			args = args[1:]
 			continue
 		}
@@ -219,6 +230,12 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 				args, stdin = rest, false
 				continue
 			}
+			if host, _, ok := valueOption(args, "-h", "--host"); ok {
+				named, far = true, far || !nearby(host)
+			}
+			if text, _, ok := valueOption(args, "-d", "--dbname"); ok {
+				address(text)
+			}
 			if _, rest, ok := valueOption(args, "-d", "-h", "-p", "-U", "-v", "-P", "-o", "-L", "-F", "--dbname", "--host", "--port", "--username", "--set", "--variable", "--pset", "--output"); ok {
 				args = rest
 				continue
@@ -239,6 +256,10 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 				queries, args, stdin = append(queries, query), rest, false
 				continue
 			}
+			if host, _, ok := valueOption(args, "-h", "--host"); ok {
+				named, far = true, far || !nearby(host)
+			}
+			filed = filed || strings.HasPrefix(arg, "--defaults-") || shortens(arg, "--login-path")
 			if _, rest, ok := valueOption(args, "-D", "-h", "-P", "-u", "-S", "--database", "--host", "--port", "--user", "--socket", "--defaults-file"); ok {
 				args = rest
 				continue
@@ -258,6 +279,7 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 			}
 		}
 		if a.strictSQL && strings.HasPrefix(arg, "--") && strings.Contains(arg, "=") {
+			far = far || shortens(arg, "--host", "--dbname")
 			args = args[1:] // any other option with its value attached
 			continue
 		}
@@ -274,6 +296,14 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 	}) {
 		return
 	}
+	if a.strictSQL && slices.ContainsFunc(queries, dropsDatabase.MatchString) && (far || filed && !named ||
+		slices.ContainsFunc(queries, leaves) || a.sent != nil && a.sent(named)) {
+		a.loss("sql") // a name made for tests counts only where the tests run
+		return
+	}
+	if a.strictSQL && tool == "psql" {
+		queries = oneSession(queries)
+	}
 	for _, query := range queries {
 		switch sqlLoss(query, tool, a.strictSQL) {
 		case sqlRemoval:
@@ -284,4 +314,36 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 			a.review("sql")
 		}
 	}
+}
+
+var (
+	dropsDatabase = regexp.MustCompile(`(?i)\bdrop\s+database\b`)
+	connects      = regexp.MustCompile(`\\c(?:onnect)?(?:[ \t]+([^\n]*))?(?:\n|$)`)
+)
+
+// leaves reports a \connect that may go to another server: with more than a name.
+func leaves(query string) bool {
+	return slices.ContainsFunc(connects.FindAllStringSubmatch(query, -1), func(to []string) bool {
+		return len(strings.Fields(to[1])) > 1 || strings.ContainsAny(to[1], "=:")
+	})
+}
+
+// oneSession puts the texts of several psql -c together, since a transaction goes on from
+// one to the next: only when all of them can be read, for reading stops at what is not
+// known.
+func oneSession(queries []string) []string {
+	var statements []string
+	if slices.ContainsFunc(queries, connects.MatchString) {
+		return queries // a new connection leaves the transaction behind
+	}
+	for _, query := range queries {
+		if !strings.HasPrefix(strings.TrimSpace(query), `\`) {
+			statements = append(statements, query)
+		}
+	}
+	all := strings.Join(statements, "\n;\n")
+	if len(statements) < 2 || sqlLoss(all+"\n;\nCOMMIT;\nDROP TABLE last", "psql", true) != sqlRemoval || sqlLoss(all, "psql", true) != sqlNoLoss {
+		return queries
+	}
+	return []string{all}
 }

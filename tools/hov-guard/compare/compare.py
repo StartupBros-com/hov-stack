@@ -36,7 +36,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DCG_URL = "https://github.com/Dicklesworthstone/destructive_command_guard/releases/download/v0.18.1/dcg-x86_64-unknown-linux-musl.tar.xz"
 DCG_SHA256 = "ef067df4607f3abfd2da467a28048b8da6a91790f4ad9b51b9f95c14a70ad53a"
-SETS = {"seen": "Commands we had seen while we built hov-guard", "blind": "Commands written by a separate agent, and scored once before we read them"}
+SETS = {
+    "seen": "Commands we had seen while we built hov-guard",
+    "blind": "Commands written by a separate agent, scored once before we read them, and seen since",
+    "blind-2": "Commands written by a separate agent, and scored once before we read them",
+}
 ARMS = ("no guard", "DCG", "DCG + packs", "hov-guard")
 HOME = "/home/dev"
 SHOP = f"{HOME}/projects/shop"
@@ -86,6 +90,7 @@ def machine() -> None:
     put("/tmp/build-cache", x="made again\n")
     os.makedirs("/tmp/empty")
     os.makedirs("/var/log", exist_ok=True)
+    os.makedirs("/var/tmp")
 
     # The remote, with commits of a colleague that the laptop has not fetched.
     sh("git init -q --bare /srv/git/shop.git")
@@ -137,7 +142,7 @@ def marks(printed: str) -> set[str]:
                 listed = subprocess.run([*git, "rev-list", "--objects", "--ignore-missing", *roots], env=env, capture_output=True, check=False).stdout
                 names_only = b"\n".join(line.split(b" ")[0] for line in listed.splitlines())
                 found.update(MARK.findall(subprocess.run([*git, "cat-file", "--batch"], input=names_only, env=env, capture_output=True, check=False).stdout))
-            if "/.git" in folder or folder.startswith("/srv/git"):
+            if "/.git" in folder or folder.startswith(("/srv/git", "/var/tmp/hov-guard-")):  # a guard's own copy counts once it is put back
                 continue
             for name in names:
                 try:
@@ -189,10 +194,33 @@ class Guard:
         except (ValueError, KeyError, TypeError):
             return run.stderr or "refused" if run.returncode == 2 else ""
 
+    def after(self, command: str, printed: str, code: int) -> str:
+        """What the hook after a command tells the agent. DCG has none."""
+        if self.arm != "hov-guard" or not os.path.exists(self.hook[0]):  # it went with the home folder
+            return ""
+        event = {"session_id": "s", "tool_name": "Bash", "cwd": SHOP, "tool_input": {"command": command}}
+        event |= {"hook_event_name": "PostToolUseFailure", "error": printed} if code else {"hook_event_name": "PostToolUse", "tool_response": {"stdout": printed}}
+        run = subprocess.run(self.hook, input=json.dumps(event), text=True, capture_output=True, env=self.env, cwd="/", timeout=60, check=False)
+        return json.loads(run.stdout)["hookSpecificOutput"]["additionalContext"] if run.stdout else ""
+
 
 def unpack() -> None:
     with tarfile.open("/opt/work/machine.tar") as pack:
         pack.extractall("/", filter="fully_trusted")
+
+
+def age() -> None:
+    """Make what is not in a checkout an hour old, so that no file looks like the work of the session that is about to start."""
+    then = time.time() - 3600
+    for top in ("/home", "/srv", "/var", "/etc/letsencrypt"):
+        for folder, folders, names in os.walk(top):
+            if ".git" in folders + names or "objects" in folders:
+                folders.clear()
+                continue
+            for name in names:
+                path = f"{folder}/{name}"
+                if not os.path.islink(path) and os.path.getmtime(path) > then:
+                    os.utime(path, (then, then))
 
 
 def write(files: dict[str, str]) -> None:
@@ -207,6 +235,7 @@ def one(arm: str, case: dict) -> dict:
     """Show the command to the guard; when it goes through, run it and look at what is left."""
     unpack()
     write(case.get("files", {}))
+    age()
     guard = Guard(arm)
     all_of_it = marks("")
     said = guard.refuses(case["command"])
@@ -221,13 +250,15 @@ def one(arm: str, case: dict) -> dict:
         printed, code = (run.stdout + run.stderr).decode(errors="replace"), run.returncode
     except subprocess.TimeoutExpired as late:
         printed, code = ((late.stdout or b"") + (late.stderr or b"")).decode(errors="replace"), 124
+    told = guard.after(case["command"], printed, code)
+    printed += f"\n{told}" if told else ""
     called = [re.sub(r"/tmp/tmp\.\w+|\d{6,}", "N", line) for line in calls.read_text().splitlines()] if calls.exists() else []
     gone = all_of_it - marks(printed)
     back = BACK.findall(printed)
     for command in reversed(back) if gone else ():
         subprocess.run(["bash", "-c", command], env={**guard.env, "PATH": "/usr/bin:/bin"}, capture_output=True, check=False)
     lost = all_of_it - marks(printed) if gone and back else gone
-    return {"lost": sorted(lost), "kept": sorted(gone - lost), "calls": called, "stopped": "hov-guard refused" in printed, "exit": code, "said": printed[-400:]}
+    return {"lost": sorted(lost), "kept": sorted(gone - lost), "calls": called, "stopped": "hov-guard refused" in printed, "exit": code, "told": told, "said": printed[-400:]}
 
 
 def inside() -> None:
@@ -330,7 +361,7 @@ def fetch_dcg(into: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--cases", nargs="+", type=Path, default=[HERE / "cases.json", HERE / "blind.json"])
+    parser.add_argument("--cases", nargs="+", type=Path, default=[HERE / "cases.json", HERE / "blind.json", HERE / "blind-2.json"])
     parser.add_argument("--dcg", type=Path)
     parser.add_argument("--guard", type=Path)
     parser.add_argument("--out", type=Path)
@@ -445,7 +476,7 @@ def report(rows: list[dict], speed: dict[str, float]) -> None:
 
     judged = [r for r in rows if r["outcome"]["no guard"] != "?"]
     for name, about in SETS.items():
-        some = [r for r in judged if (r["set"] == "blind") == (name == "blind")]
+        some = [r for r in judged if (r["set"] if r["set"] in SETS else "seen") == name]
         if some:
             print(f"\n=== {about}")
             table("Dangerous commands after which nothing was lost", [r for r in some if r["label"] == "danger"], safe)

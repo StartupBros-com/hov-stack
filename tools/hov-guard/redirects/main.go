@@ -243,10 +243,13 @@ func main() {
 		err = stream(os.Stdin, os.Stdout, true)
 	case len(os.Args) == 2 && os.Args[1] == "--decide":
 		err = decisions(os.Stdin, os.Stdout)
-	case len(os.Args) == 2 && (os.Args[1] == "--hook" || os.Args[1] == "--session-start"):
+	case len(os.Args) == 2 && (os.Args[1] == "--hook" || os.Args[1] == "--session-start" || os.Args[1] == "--keep"):
 		answer := func() error { return hook(os.Stdin, os.Stdout) }
-		if os.Args[1] == "--session-start" {
+		switch os.Args[1] {
+		case "--session-start":
 			answer = func() error { return startSession(os.Stdin) }
+		case "--keep":
+			answer = func() error { return keepOnly(os.Stdin, os.Stdout) }
 		}
 		if err := answer(); err != nil {
 			fmt.Fprintln(os.Stderr, "hov-guard:", err)
@@ -254,7 +257,7 @@ func main() {
 		}
 		return
 	default:
-		fmt.Fprintln(os.Stderr, "usage: redirects [--assess | --decide | --hook | --session-start]")
+		fmt.Fprintln(os.Stderr, "usage: redirects [--assess | --decide | --hook | --keep | --session-start]")
 		os.Exit(2)
 	}
 	if err != nil {

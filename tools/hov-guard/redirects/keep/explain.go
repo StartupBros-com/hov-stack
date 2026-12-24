@@ -63,20 +63,28 @@ func Explain(v Verdict) []string {
 	return lines
 }
 
+// State is the folder for what this program notes down, "" when there is none.
+func State() string {
+	dir := os.Getenv("XDG_STATE_HOME")
+	if !filepath.IsAbs(dir) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return ""
+		}
+		dir = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(dir, "hov-guard")
+}
+
 // Record appends one row to a file on this machine, with the time added: a refusal,
 // or an override that let one through. A refusal inside a script is often printed
 // where nobody reads it, and an override leaves no trace at all; this file is where
 // both can be counted. Nothing that goes wrong here reaches the caller.
 func Record(row map[string]any) {
-	dir := os.Getenv("XDG_STATE_HOME")
-	if !filepath.IsAbs(dir) {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return
-		}
-		dir = filepath.Join(home, ".local", "state")
+	dir := State()
+	if dir == "" {
+		return
 	}
-	dir = filepath.Join(dir, "hov-guard")
 	if os.MkdirAll(dir, 0o700) != nil {
 		return
 	}
