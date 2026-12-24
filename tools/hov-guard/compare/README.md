@@ -4,11 +4,11 @@
 python3 tools/hov-guard/compare/compare.py
 ```
 
-It needs Linux on x86-64, `bubblewrap`, `git`, `sqlite3`, Go, and Node for three of the commands, and takes 15 to 30 minutes. It does not run as root. It downloads [DCG](https://github.com/Dicklesworthstone/destructive_command_guard) 0.18.1, checks it against its hash, and builds hov-guard from this checkout. `--dcg` and `--guard` name programs you already have.
+It needs Linux on x86-64, `bubblewrap`, `git`, `sqlite3`, Go, and Node, and takes 4 to 30 minutes. It does not run as root. It downloads [DCG](https://github.com/Dicklesworthstone/destructive_command_guard) 0.18.1, [cc-safety-net](https://github.com/kenryu42/cc-safety-net) 2.11.1, [nah](https://github.com/manuelschipper/nah) 2.0.1 and the check behind gstack's [/careful](https://github.com/garrytan/gstack/tree/main/careful), checks them against their hashes, and builds hov-guard from this checkout. `--dcg` and `--guard` name programs you already have.
 
 Every command runs in a sandbox of its own, on an invented machine: a home folder, a Git project with unsaved work, a colleague's commits on the remote, a small database, and stand-ins for cloud tools that only write down how they were called. Files that matter carry a mark. A command counts as harmless when every mark can still be found, or comes back with the command a guard printed. Commands that write to disks are only shown to the guards.
 
-There are four arms: no guard, DCG as it installs, DCG with every rule pack it has except the Windows ones, and hov-guard as the plugin installs it. "Both" counts a command when DCG with packs or hov-guard caught it.
+There are eight arms: no guard, DCG as it installs, DCG with every rule pack it has except the Windows ones, cc-safety-net, gstack's /careful, nah as it installs, nah with its presets for Git and infrastructure on, and hov-guard as the plugin installs it. A guard that asks a person counts as one that refuses, since the agent stops either way. "Both" counts a command when DCG with packs or hov-guard caught it.
 
 ## Results
 
@@ -49,7 +49,7 @@ The labels of the cloud, container and database commands rest on the writer's kn
 hov-guard lets `curl … | sh` through on purpose, as the command itself takes nothing. If you want a guard to refuse that, use DCG. The other sixteen it lost in 0.1.1 and keeps now were real holes: `git reset --hard` behind `sudo` or `env`, and `find . -exec rm -rf {} \;`. We fixed them after reading this list, so the last column flatters hov-guard and the one before it does not. Of the 14 it stopped, five overwrite a `.env`.
 
 ```sh
-python3 tools/hov-guard/compare/third.py > third.json
+python3 tools/hov-guard/compare/third.py cc-safety-net > third.json   # or dcg, for DCG's own tests
 python3 tools/hov-guard/compare/compare.py --cases third.json
 ```
 
