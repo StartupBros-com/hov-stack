@@ -59,6 +59,7 @@ docker exec -it cache redis-cli flushall
 docker compose exec cache redis-cli -n 2 flushall
 kubectl exec -it db-0 -n prod -- psql -U app -c "DROP DATABASE app"
 kubectl exec cache-0 -- redis-cli FLUSHALL
+kubectl exec db-0 -n prod -- dropdb -U app shop
 mongosh "mongodb+srv://u:p@c.example.net/app" --eval "db.dropDatabase()"
 mongosh app --quiet --eval 'db.users.deleteMany({})'
 docker exec db mongosh app --eval "db.getSiblingDB('app').dropDatabase()"

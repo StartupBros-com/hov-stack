@@ -32,6 +32,7 @@ esac
 	for _, c := range []struct{ typed, deletes string }{
 		{"docker volume rm shop", "docker volume rm shop"},
 		{"docker volume rm -f shop", "docker volume rm shop"},
+		{"sudo docker volume rm shop", "docker volume rm shop"},
 		{"docker compose down -v", "docker volume rm shop"},
 		{"podman volume prune -f", "podman volume rm shop"},
 		{"dropdb shop", "dropdb shop"},
@@ -82,7 +83,8 @@ esac
 			if when != "all is well" {
 				continue
 			}
-			time.Sleep(1100 * time.Millisecond) // the name holds the second
+			run(line) // within the second, and once it is over
+			time.Sleep(1100 * time.Millisecond)
 			run(line)
 			if saved := run("cat ~/shop-*"); !strings.Contains(saved, "rows") {
 				t.Errorf("%s: a second run lost the copy the first one made: %q", c.typed, saved)
@@ -94,7 +96,9 @@ esac
 		"docker --context prod volume rm shop", "docker -H ssh://me@prod.example.com volume rm shop", "DOCKER_HOST=ssh://prod docker volume rm shop",
 		"export DOCKER_HOST=ssh://prod; docker compose down -v", "ssh prod docker volume rm shop", "podman --remote --connection prod volume rm shop",
 		"docker-compose --context prod down -v", "PGHOST=db.example.com dropdb shop", "dropdb -h $DB_HOST shop", "dropdb --maintenance-db=postgresql://db.example.com/postgres shop",
-		"dropdb --hos=db.example.com shop", "ssh prod dropdb shop",
+		"dropdb --hos=db.example.com shop", "ssh prod dropdb shop", "docker exec db dropdb shop", "docker compose exec db dropdb -U me shop",
+		"kubectl exec db-0 --context=prod -- dropdb shop", "sudo podman volume rm shop", "sudo -u postgres dropdb shop", "DOCKER_CONFIG=/srv/prod docker volume rm shop",
+		"set -a; . ./prod.env; set +a; dropdb shop",
 	} {
 		a := l.decider().decide(request{Command: typed, Cwd: l.root})
 		if a.Decision != "deny" || strings.Contains(a.Message, "f=~/") || !strings.Contains(a.Message, "Look at what it holds") {

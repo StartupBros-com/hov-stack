@@ -974,6 +974,7 @@ type running struct {
 	inside bool           // runs in a process of its own, so it cannot move this shell
 	other  bool           // runs as another user
 	away   bool           // runs on another machine
+	boxed  bool           // runs inside a container
 	login  bool           // sudo -i or -s: with no program, a shell
 	named  []*syntax.Word // HOV_GUARD_REMOVE values a wrapper sets for the program
 	path   bool           // named by its path, and so not the one that is first on PATH

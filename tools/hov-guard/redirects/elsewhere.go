@@ -236,7 +236,7 @@ func shortens(arg string, options ...string) bool {
 func (d *decider) dropdb(run running) {
 	var names, login []string
 	named, far := false, false
-	alike := !run.away && !run.piped // pg_dump can be told to go where this one goes
+	alike := run.plain() // pg_dump can be told to go where this one goes
 	for args := d.spelled(run); len(args) > 0; {
 		if rest := strings.TrimLeft(args[0], "-eifwW"); !strings.HasPrefix(args[0], "--") && len(rest) > 0 && len(rest) < len(args[0])-1 {
 			args = append([]string{"-" + rest}, args[1:]...) // -ehdb.example.com
@@ -281,12 +281,21 @@ func (d *decider) dropdb(run running) {
 
 // serverSet is a variable that sends a client elsewhere: the line a refusal prints does not
 // have it, and would copy one server and delete on the other.
-var serverSet = regexp.MustCompile(`\b(?:PG[A-Z]+|DOCKER_HOST|DOCKER_CONTEXT|CONTAINER_HOST|CONTAINER_CONNECTION)=`)
+var serverSet = regexp.MustCompile(`\b(?:PG[A-Z]+|DOCKER_HOST|DOCKER_CONTEXT|DOCKER_CONFIG|CONTAINER_HOST|CONTAINER_CONNECTION)=`)
+
+// plain reports a command that a line of its own, typed by the same person in the same
+// place, would find the same server with.
+func (run running) plain() bool {
+	return !run.away && !run.boxed && !run.other && !run.piped && !serverSet.MatchString(run.set) && !settingsRead.MatchString(run.set)
+}
+
+// settingsRead is a file of settings read into the shell before the command: . ./prod.env
+var settingsRead = regexp.MustCompile(`(?:^|[;&|\s])(?:\.|source)\s+\S`)
 
 // dumped words the way past a refused dropdb.
 func (d *decider) dumped(run running, names, login []string, alike bool) string {
 	name := onlyName(names)
-	if !alike || serverSet.MatchString(run.set) || slices.ContainsFunc(login, func(part string) bool { return part == "" || strings.ContainsAny(part, dynamic+string(elsewhere)) }) {
+	if !alike || slices.ContainsFunc(login, func(part string) bool { return part == "" || strings.ContainsAny(part, dynamic+string(elsewhere)) }) {
 		return keep.Meant("write its name in front of the whole command: %s=%s.", keep.Named, name)
 	}
 	for i, part := range login {
@@ -354,7 +363,11 @@ func (d *decider) volumes(run running) {
 	args := d.spelled(run)
 	tool, compose := run.name, dockerLike[run.name] == "docker-compose"
 	// A line to paste is only right for the server that a plain call goes to.
-	alike := !run.away && !run.piped && !serverSet.MatchString(run.set)
+	asked := run
+	if strings.HasPrefix(tool, "docker") { // one server for every user, where podman has one for each
+		asked.other = false
+	}
+	alike := asked.plain()
 	var names []string
 	if compose {
 		tool = strings.TrimSuffix(tool, "-compose")

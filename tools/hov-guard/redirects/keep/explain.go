@@ -25,7 +25,7 @@ const Named = "HOV_GUARD_REMOVE"
 // thing on the same server; and a second run writes a file of its own.
 func AfterCopy(name, ending, copies, deletes string) string {
 	return "To delete it on purpose, save a copy first, in one line. Nothing is deleted when the copy fails:\n" +
-		"f=~/" + name + "-$(date +%F-%H%M%S)." + ending + "; " + copies + ` > "$f" && test -s "$f" && ` + Named + "=" + name + " " + deletes + "\n" +
+		"f=~/" + name + "-$(date +%F-%H%M%S)." + ending + "; test ! -e \"$f\" && " + copies + ` > "$f" && test -s "$f" && ` + Named + "=" + name + " " + deletes + "\n" +
 		"Then tell the person you work for where the copy is."
 }
 

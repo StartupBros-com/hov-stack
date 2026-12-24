@@ -837,7 +837,12 @@ func (d *decider) kubectl(run running, input shellInputData) {
 	valued := strings.Fields(kubectlValued)
 	if i := slices.Index(args, "exec"); i >= 0 && len(readLine(args[:i], valued).words) == 0 {
 		if k := slices.Index(args, "--"); k > i {
-			d.served(run, args[k+1:], input, !d.kubectlHere(run, readLine(args[:k], valued)))
+			away := !d.kubectlHere(run, readLine(args[:k], valued))
+			d.served(run, args[k+1:], input, away)
+			defer func(was bool) { d.away = was }(d.away)
+			d.away = d.away || away
+			run.away = d.away
+			d.boxed(run, len(args)-k-1, run.set)
 		}
 		return
 	}
