@@ -860,7 +860,7 @@ const SIGNIN_FN = `(stage, want) => {
   const NEW = /\\b(new|choose|create|set|repeat|confirm|re-?enter)[\\s_-]*((a|an|your|the|new|strong)[\\s_-]+)*pass/i;
   const SETUP = /\\b(enable|activate|turn on|set[\\s-]*up|enrol+|delete|remove|pay|payment|transfer)\\b/i;
   // On the page after a password: it was wrong, or a person has more to do.
-  const NOT_YET = /\\b(wrong|incorrect|invalid|bad|unknown)\\s+(user|name|pass|log|credential|e-?mail|code|sign)|\\b(did|does|do)(n.t| not) (match|recogni[sz]e)|\\btry again\\b|\\btoo many\\b|\\b(check|open) your (e-?mail|inbox|phone)|\\b(sent|mailed) (you )?(an?|the) (e-?mail|link|code|message)|\\b(is|was|are|were) (wrong|incorrect|invalid)\\b|\\b(approve|verify|confirm) (this|that|your|the|it|you|sign|log)/i;
+  const NOT_YET = /\\b(wrong|incorrect|invalid|bad|unknown)\\s+(user|name|pass|log|credential|e-?mail|code|sign)|\\b(did|does|do)(n.t| not) (match|recogni[sz]e)|\\btry again\\b|\\btoo many\\b|\\b(check|open) your (e-?mail|inbox|phone)|\\b(sent|mailed) (you )?(an?|the) (e-?mail|link|code|message)|\\b(is|was|are|were) (wrong|incorrect|invalid)\\b|\\bmore information (is )?(required|needed)\\b|\\b(approve|verify|confirm) (this|that|your|the|it|you|sign|log)/i;
   const seen = (e) => {
     const r = e.getBoundingClientRect();
     return r.width > 4 && r.height > 4 && !e.closest("[aria-hidden=true], [inert]") && e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
@@ -937,10 +937,20 @@ const SIGNIN_FN = `(stage, want) => {
   const username = password
     ? texts.filter((e) => !isCode(e) && scope(e) === scope(password) && (password.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_PRECEDING)).sort((a, b) => isUser(a) - isUser(b)).pop()
     : passwords.length ? undefined : users.find((e) => why(e) === "");
+  // Two things to press between the fields. After the user name: the way to the
+  // password, on a page that offers a code or an app first; never while the user
+  // name still shows, as it may be on its way. After the password: the Yes that
+  // belongs to "Stay signed in?", which a site asks once it took the password.
+  const label = (e) => (e.innerText || e.value || e.getAttribute("aria-label") || "").trim();
+  const press = (want, root = document) => all("a, button, input[type=submit], [role=button], [role=link]", root).find((e) => want.test(label(e)));
+  const link = stage === 1 && !passwords.length && !users.length ? press(/^(use|enter|(sign|log) in with) ((my|your|a|the) )?password( instead)?$/i) || press(/^(other ways to (sign|log) in|try another way)$/i) : null;
+  const asked = stage === 2 && !passwords.length && !code && !outs.some(seen) && all("h1, h2, h3, [role=heading]").find((h) => /^(stay|keep me) (signed|logged) in\\s*\\?$/i.test(h.innerText.trim()));
+  const stay = asked ? press(/^yes$/i, asked.closest("form, dialog, [role=dialog]") || scope(asked)) : null;
   // A code alone is only for a sign-in whose password login itself has sent.
-  const step = password ? "password" : stage === 2 && code && !whyCode(code) ? "code" : username ? "username" : passwords.length || users.length ? "other" : "none";
+  const step = password ? "password" : stage === 2 && code && !whyCode(code) ? "code" : link ? "link" : stay ? "stay" : username ? "username" : passwords.length || users.length ? "other" : "none";
   const field = password || (step === "code" ? code : username);
   const root = field ? scope(field) : null;
+  if (want === "link" || want === "stay") return step === want ? link || stay : null;
   if (want === "username") return username && !username.readOnly && !username.disabled ? username : null;
   if (want === "password") return password || null;
   if (want === "code") return code && (step === "code" || (password && scope(code) === scope(password))) ? code : null;
@@ -964,6 +974,10 @@ const SIGNIN_FN = `(stage, want) => {
     step, robot,
     // Seen, not only somewhere in the page: many keep a hidden menu ready.
     signed: outs.some(seen) && !code && !NOT_YET.test(document.body.innerText),
+    // Enough once "Stay signed in?" was answered: many account pages keep their
+    // way out in a closed menu.
+    out: outs.length > 0 && step === "none" && !code && !NOT_YET.test(document.body.innerText),
+    label: step === "link" || step === "stay" ? label(link || stay) : "",
     why: step === "other" ? why(passwords[0] || users[0]) : "",
     button: !!(root && button(root)),
     boxes: !!code && code.maxLength === 1,
@@ -995,9 +1009,9 @@ async function signinStep(cdp, was, stage, budgetMs) {
     // Asked in the middle of a navigation, the page has no answer yet.
     now = (await topPage(cdp).then(async (page) => ({ ...page, ...(await evaluate(cdp, `(${SIGNIN_FN})(${stage})`)) })).catch(() => null)) || now;
     const idle = now && (now.step === "none" || now.step === "other");
-    const over = now && now.ready && (was ? now.step !== was.step || now.doc !== was.doc : !idle);
+    const over = now && now.ready && (was ? now.step !== was.step || now.label !== was.label || now.doc !== was.doc : !idle);
     if (!over) held = null;
-    else if (!held || held.step !== now.step || held.doc !== now.doc) [held, since] = [now, Date.now()];
+    else if (!held || held.step !== now.step || held.label !== now.label || held.doc !== now.doc) [held, since] = [now, Date.now()];
     else if (Date.now() - since >= (idle && !now.signed ? LOGIN_GONE_MS : LOGIN_STEADY_MS)) return now;
     if (Date.now() > end) {
       if (!now) throw new Error("the page did not answer; nothing was typed");
@@ -1024,7 +1038,8 @@ function savedLogin(host) {
 }
 
 // One line for every password sent ("sent"), and one for how it ended when that
-// is known: "signed-in", or "refused", which is also a page that did not go on.
+// is known: "signed-in", "accepted" (the password was right, the rest is not
+// known), or "refused", which is also a page that did not go on.
 const LOGIN_LOG = () => join(tabs.stateRoot(), "logins.log");
 function noteLogin(host, outcome) {
   appendFileSync(LOGIN_LOG(), `${JSON.stringify({ at: new Date().toISOString(), host, outcome, owner: ME ? ME.owner : null })}\n`, { mode: 0o600 });
@@ -1090,6 +1105,7 @@ async function login(cdp, t, { retry }) {
   const locks = new Map();
   let stage = 0;
   let typed = false;
+  let stayed = false;
 
   const field = async (want) => {
     const r = await cdp.send("Runtime.evaluate", { expression: `(${SIGNIN_FN})(${stage}, ${JSON.stringify(want)})`, returnByValue: false });
@@ -1143,15 +1159,34 @@ async function login(cdp, t, { retry }) {
     for (;;) {
       const { host, step } = page;
       if (step === "none" || step === "other") {
-        if (stage === 2 && page.signed) {
+        if (stage === 2 && (page.signed || (stayed && page.out))) {
           for (const h of hosts) noteLogin(h, "signed-in");
           return page;
+        }
+        if (stage === 2 && stayed) {
+          throw new Error(`${[...hosts].join(" and ")} took the saved login and was told to stay signed in, but nothing on the page shows that you are in. Read it before you go on or ask anyone (wsl-cdp text ${t.id})`);
         }
         if (stage === 2) {
           throw new Error(`the saved login went to ${[...hosts].join(" and ")} and its form is gone, but nothing on the page shows that you are signed in. Read it before you go on or ask anyone (wsl-cdp text ${t.id})`);
         }
         if (step === "other") throw handOver(`the form showing ${page.why}, so login leaves it alone`);
         throw handOver(stage ? `${host} showed no password field after the user name` : "no sign-in form is showing in the top page (it may be a Sign in button to click first, a form inside a frame, or already signed in)");
+      }
+      if (step === "link" || step === "stay") {
+        const el = sent.has(page.label) ? null : await field(step);
+        if (el) {
+          await same(page);
+          await clickAt(cdp, el.x, el.y);
+          sent.add(page.label);
+        }
+        const next = el && (await signinStep(cdp, page, stage, LOGIN_STEP_MS));
+        if (!next || next.stuck) throw handOver(`${host} did not go on after "${page.label}"`);
+        if (step === "stay") {
+          stayed = true;
+          for (const h of hosts) noteLogin(h, "accepted");
+        }
+        page = next;
+        continue;
       }
       if (stage === 2 && step !== "code") {
         for (const h of hosts) noteLogin(h, "refused");
@@ -1592,7 +1627,7 @@ try {
     if (!process.env.WSL_CDP_LOGIN_CMD) throw new Error("no saved logins are set up on this machine (WSL_CDP_LOGIN_CMD is not set). Ask the person to sign in in that tab");
     await withCdp(a2, "drive", hinted(async (cdp, t) => {
       const page = await login(cdp, t, { retry: a1 === "retry" });
-      console.log(`signed in: tab ${t.id} is now at ${page.where} and offers to sign out`);
+      console.log(`signed in: tab ${t.id} is now at ${page.where} and ${page.signed ? "offers to sign out" : "was told to stay signed in"}`);
     }), { draw: true });
     startSweep({ onlyIfStore: true });
   } else if (cmd === "upload") {
