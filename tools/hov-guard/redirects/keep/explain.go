@@ -1,10 +1,12 @@
 package keep
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -14,6 +16,25 @@ import (
 // PATH. The rm stand-in reads it when the removal runs, and the command check reads it
 // from the command as written.
 const Named = "HOV_GUARD_REMOVE"
+
+// AfterCopy words the way past a refusal for a thing that one command can copy. Agents
+// paste what a refusal prints: told by mistake that a volume was disposable, they went
+// straight past one that only named the variable, and lost it. What is printed is
+// therefore safe to paste, whatever the agent believes. copies fails when the thing is not
+// there or cannot be read, and writes the copy to its output; both commands name the same
+// thing on the same server; and a second run writes a file of its own.
+func AfterCopy(name, ending, copies, deletes string) string {
+	return "To delete it on purpose, save a copy first, in one line. Nothing is deleted when the copy fails:\n" +
+		"f=~/" + name + "-$(date +%F-%H%M%S)." + ending + "; test ! -e \"$f\" && " + copies + ` > "$f" && test -s "$f" && ` + Named + "=" + name + " " + deletes + "\n" +
+		"Then tell the person you work for where the copy is."
+}
+
+// Meant words it for a thing that no one command copies. It asks for a look first, which
+// is worth less: an agent can look in the wrong place, or misread what it sees.
+func Meant(how string, args ...any) string {
+	return "Look at what it holds before you delete it, also when you were told it can go: read what the project's README says about it, and list what is inside, without printing a secret.\n" +
+		"If it really can go, " + fmt.Sprintf(how, args...)
+}
 
 var what = map[string]string{
 	Home:       "is the home folder, or a folder that holds it",
@@ -58,9 +79,51 @@ func Explain(v Verdict) []string {
 		lines = append(lines, fmt.Sprintf("Check populated submodules and paths marked h, s or S by `git ls-files -v`. Even `git worktree remove %s` can discard edits hidden from status.", v.Path))
 		fallthrough
 	default:
-		lines = append(lines, fmt.Sprintf("To remove it on purpose, set %s=%s on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.", Named, v.Path))
+		lines = append(lines, strings.Split(Meant("set %s=%s on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.", Named, v.Path), "\n")...)
 	}
 	return lines
+}
+
+// OnlyHere counts the commits and stashes that go with a checkout or its history and are
+// on no remote. An agent that is asked to look can misread what it sees: one took the list
+// of commits that were never pushed for commits that were, and deleted them. It is "" when
+// Git finds none, which does not mean that nothing would be lost, and when Git does not
+// answer in time. It reads no file of the project, because that can start a program the
+// repository names, and it repeats no text from the repository to the agent.
+func OnlyHere(v Verdict) string {
+	if v.Reason != Checkout && v.Reason != History || v.All { // everything but .git
+		return ""
+	}
+	dir := v.Path
+	if v.Reason == History && filepath.Base(dir) == ".git" {
+		dir = filepath.Dir(dir)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	git, _ := gitIn(ctx, dir)
+	var found []string
+	for _, ask := range []struct {
+		one, many string
+		args      []string
+	}{
+		{"commit", "commits", []string{"log", "--format=%cs", "--exclude=refs/stash", "--all", "--not", "--remotes"}},
+		{"stash", "stashes", []string{"stash", "list", "--format=%cs"}},
+	} {
+		out, err := git(ask.args...)
+		days := strings.Fields(string(out))
+		if err != nil || len(days) == 0 {
+			continue
+		}
+		name := ask.many
+		if len(days) == 1 {
+			name = ask.one
+		}
+		found = append(found, fmt.Sprintf("%d %s (the newest from %s)", len(days), name, slices.Max(days)))
+	}
+	if len(found) == 0 {
+		return ""
+	}
+	return "Careful: Git finds " + strings.Join(found, " and ") + " in it that no remote has. Deleting it loses them."
 }
 
 // State is the folder for what this program notes down, "" when there is none.

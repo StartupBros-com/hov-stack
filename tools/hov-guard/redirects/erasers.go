@@ -117,7 +117,7 @@ func (d *decider) btrfs(run running) {
 		return
 	}
 	d.refuse(answer{Rule: ruleVolume}, refused, "`btrfs subvolume delete` deletes a subvolume with everything on it, and nothing brings it back.",
-		"To delete one on purpose, name it: "+keep.Named+"=<path> btrfs subvolume delete <path>.")
+		keep.Meant("name it: %s=<path> btrfs subvolume delete <path>.", keep.Named))
 }
 
 var (
@@ -154,7 +154,7 @@ func (d *decider) diskutil(run running) {
 	}
 	d.refuse(answer{Rule: ruleDisk, Target: disk}, unwritten,
 		fmt.Sprintf("`diskutil %s` erases %s with everything on it, and nothing brings it back.", args[0], disk),
-		fmt.Sprintf("To do it on purpose, set %s=%s on the command you ran.", keep.Named, disk))
+		keep.Meant("set %s=%s on the command you ran.", keep.Named, disk))
 }
 
 // shrink refuses cutting the end off a logical volume whose file system is not made
@@ -181,5 +181,5 @@ func (d *decider) shrink(run running) {
 	}
 	d.refuse(answer{Rule: ruleVolume}, unwritten,
 		"This cuts the end off a volume, with whatever the file system on it keeps there. With -r (--resizefs) the file system is made smaller first.",
-		fmt.Sprintf("To do it anyway, name the volume: %s=<name> %s ... <name>.", keep.Named, run.name))
+		keep.Meant("name the volume: %s=<name> %s ... <name>.", keep.Named, run.name))
 }

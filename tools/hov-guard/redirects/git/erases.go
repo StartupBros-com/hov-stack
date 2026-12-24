@@ -185,7 +185,7 @@ func apart(top string, found []string) *loss {
 	return &loss{reason: "nested", path: top,
 		what: fmt.Sprintf("It would also take what is in %s: a repository, worktree or submodule of its own, whose changes and commits no copy of this checkout holds.", sample(found)),
 		safe: "Commit and push what is in there, or move it out of the way, first.",
-		way:  "If it can go, set " + switchVar + "=off on the command."}
+		way:  "Look at what is in there first, also when you were told it can go. If it really can go, set " + switchVar + "=off on the command."}
 }
 
 // now reports an expiry that spares nothing. Git reads "0" as this moment.

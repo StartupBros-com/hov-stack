@@ -87,7 +87,7 @@ func (d *decider) overwrites(cwd, by string, written []word) {
 			d.cleared = append(d.cleared, keep.Verdict{Reason: ruleDisk, Path: path})
 			continue
 		default:
-			lines = append(lines, fmt.Sprintf("To do it on purpose, set %s=%s on the command you ran.", keep.Named, path))
+			lines = append(lines, keep.Meant("set %s=%s on the command you ran.", keep.Named, path))
 		}
 		d.refuse(refusal, lines...)
 	}

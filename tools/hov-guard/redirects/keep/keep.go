@@ -729,23 +729,29 @@ func (w Where) clean(worktree string) bool {
 //go:embed skipped.py
 var skippedCheck string
 
-// Keep one deadline and one repository for every probe. The caller's GIT_
-// variables must not make a different index answer for this worktree.
-func gitClean(worktree string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+// gitIn asks Git about one repository, and reports the environment it asks in. The
+// caller's GIT_ variables must not make a different repository or index answer.
+func gitIn(ctx context.Context, dir string) (func(args ...string) ([]byte, error), []string) {
 	env := []string{"GIT_NO_LAZY_FETCH=1"}
 	for _, pair := range os.Environ() {
 		if !strings.HasPrefix(pair, "GIT_") {
 			env = append(env, pair)
 		}
 	}
-	git := func(args ...string) ([]byte, error) {
-		base := []string{"-c", "core.fsmonitor=false", "--no-optional-locks", "-C", worktree}
+	return func(args ...string) ([]byte, error) {
+		base := []string{"-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "--no-optional-locks", "-C", dir}
 		cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
 		cmd.Env = env
+		cmd.WaitDelay = 100 * time.Millisecond // a program Git started may hold its output open
 		return cmd.Output()
-	}
+	}, env
+}
+
+// One deadline holds for every question.
+func gitClean(worktree string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	git, env := gitIn(ctx, worktree)
 	out, err := git("status", "--porcelain", "--untracked-files=normal")
 	if err != nil || len(out) != 0 {
 		return false

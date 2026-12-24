@@ -142,7 +142,8 @@ func (d *decider) database(run running, input shellInputData) (inside int) {
 	return len(a.inside)
 }
 
-// boxed reads those words as the command they are: docker exec web dropdb shop. The names of
+// boxed reads those words as the command they are: docker exec web dropdb shop, or kubectl
+// exec db-0 -- dropdb shop. The names of
 // its neighbours have no dot.
 func (d *decider) boxed(run running, words int, written string) {
 	if words == 0 || words > len(run.args) || len(run.raw) != len(run.args) {
@@ -150,6 +151,7 @@ func (d *decider) boxed(run running, words int, written string) {
 	}
 	at := len(run.args) - words
 	run.name, run.args, run.raw, run.set = path.Base(run.args[at].text), run.args[at+1:], run.raw[at+1:], written
+	run.boxed = true
 	defer func(was func() bool) { contained = was }(contained)
 	contained = func() bool { return true }
 	d.framework(run, written, "")

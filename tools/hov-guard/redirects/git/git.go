@@ -137,7 +137,7 @@ func before(c call) (copied bool, held *hold) {
 		lost.reason, lost.path = "copy", where
 		lost.what = "It can throw away changes in " + where + " that no commit holds, and they could not be copied first: " + why(err)
 		lost.safe = "Commit or stash what should stay, then run it again."
-		lost.way = "To run it without a copy, set " + switchVar + "=off on the command."
+		lost.way = "Look at those changes first, also when you were told they can go. To run it without a copy, set " + switchVar + "=off on the command."
 		refuse(lost)
 	}
 	defer func() {

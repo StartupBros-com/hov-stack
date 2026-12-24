@@ -732,7 +732,7 @@ func (d *decider) byName(run running, command, does, what string, operands []str
 		return
 	}
 	d.refuse(answer{Rule: ruleCloud}, refused, fmt.Sprintf("`%s` %s.", command, does),
-		fmt.Sprintf("To do it on purpose, write out the name of %s in front of the command: %s=<name> %s ...", what, keep.Named, command))
+		keep.Meant("write out the name of %s in front of the command: %s=<name> %s ...", what, keep.Named, command))
 }
 
 // everyObject reports a name that ends in nothing but wildcards: gs://bucket/** is every
@@ -837,7 +837,12 @@ func (d *decider) kubectl(run running, input shellInputData) {
 	valued := strings.Fields(kubectlValued)
 	if i := slices.Index(args, "exec"); i >= 0 && len(readLine(args[:i], valued).words) == 0 {
 		if k := slices.Index(args, "--"); k > i {
-			d.served(run, args[k+1:], input, !d.kubectlHere(run, readLine(args[:k], valued)))
+			away := !d.kubectlHere(run, readLine(args[:k], valued))
+			d.served(run, args[k+1:], input, away)
+			defer func(was bool) { d.away = was }(d.away)
+			d.away = d.away || away
+			run.away = d.away
+			d.boxed(run, len(args)-k-1, run.set)
 		}
 		return
 	}
@@ -1005,5 +1010,5 @@ func (d *decider) mongo(run running, tool string, args []string, input shellInpu
 		return
 	}
 	d.refuse(answer{Rule: ruleDatabase}, refused, fmt.Sprintf("`%s` %s, and nothing on this machine keeps a copy of it.", tool, does),
-		fmt.Sprintf("To do it on purpose, write out the name of the database: %s=<name> %s ...", keep.Named, tool))
+		keep.Meant("write out the name of the database: %s=<name> %s ...", keep.Named, tool))
 }
