@@ -37,6 +37,12 @@ function failingWorld(on: On) {
   on('tool.call', () => ({ result: 'boom', isError: true }))
 }
 
+/** The engine beneath the turn events. */
+function turns(on: On) {
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+}
+
 describe('register', () => {
   test('stable keys ignore key order and whitespace', async () => {
     expect(stable({ b: 1, a: ' x ' })).toBe(stable({ a: 'x', b: 1 }))
@@ -251,5 +257,66 @@ describe('register', () => {
     const ui = await $.ui.mount({ ...BAND, props: { ...BAND.props, hasSurvey: true } })
     expect(await ui.find({ type: 'Text', text: /identical failures/ })).toBeUndefined()
     await ui.unmount()
+  })
+
+  test('a subagent starting a turn leaves the main loop count and band alone', async ($, on) => {
+    failingWorld(on)
+    turns(on)
+    await $.session.start(SESSION)
+    for (let i = 0; i < 3; i += 1) await $.tool.call(CALL)
+    await $.turn.start({ text: 'go', turnId: 't-sub', agentId: 'agent-1' })
+
+    const ui = await $.ui.mount(BAND)
+    expect(await ui.find({ type: 'Text', text: /3 identical failures/ })).toBeDefined()
+    await ui.unmount()
+    expect((await $.tool.call(CALL)).deny).toContain('loop-breaker')
+  })
+
+  test('a turn start clears only the counts of the agent starting it', async ($, on) => {
+    failingWorld(on)
+    turns(on)
+    await $.session.start(SESSION)
+    const sub = { ...CALL, agentId: 'agent-1' } as typeof CALL
+    for (let i = 0; i < 3; i += 1) await $.tool.call(sub)
+
+    await $.turn.start({ text: 'go', turnId: 't-main' })
+    expect((await $.tool.call(sub)).deny).toContain('loop-breaker')
+    await $.turn.start({ text: 'again', turnId: 't-sub', agentId: 'agent-1' })
+    expect((await $.tool.call(sub)).deny).toBeUndefined()
+  })
+
+  test('a subagent band goes when that subagent finishes', async ($, on) => {
+    failingWorld(on)
+    turns(on)
+    await $.session.start(SESSION)
+    const sub = { ...CALL, agentId: 'agent-1' } as typeof CALL
+    await $.tool.call(sub)
+    await $.tool.call(sub)
+    await $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, agentId: 'agent-1', turnId: 't-sub', isAborted: false })
+
+    const ui = await $.ui.mount(BAND)
+    expect(await ui.find({ type: 'Text', text: /identical failures/ })).toBeUndefined()
+    await ui.unmount()
+  })
+
+  test('Stop and rethink ends the main loop turn, not a subagent turn', async ($, on) => {
+    failingWorld(on)
+    turns(on)
+    const aborted: string[] = []
+    on('turn.abort', (_$, e) => {
+      aborted.push(e.turnId)
+      return { value: undefined }
+    })
+    on('prompt.submit', (_$, e) => ({ text: e.text }))
+    await $.session.start(SESSION)
+    await $.turn.start({ text: 'go', turnId: 't-main' })
+    await $.turn.start({ text: 'go', turnId: 't-sub', agentId: 'agent-1' })
+    await $.tool.call(CALL)
+    await $.tool.call(CALL)
+
+    const ui = await $.ui.mount(BAND)
+    await ui.press({ key: 'stop' })
+    await ui.unmount()
+    expect(aborted).toEqual(['t-main'])
   })
 })

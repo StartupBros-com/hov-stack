@@ -68,7 +68,8 @@ export const register: Register = on => {
       const id = r.agentId
       const one: RadarAgent = { id, description: e.description || e.name || e.subagentType, type: e.subagentType, status: 'running', startedAt: Date.now(), tools: 0, last: 'starting' }
       await update($, seen, ids => (ids.includes(id) ? ids : [...ids, id]))
-      await update($, agents, list => keep([one, ...list.filter(a => a.id !== id)]))
+      // A resumed agent comes back under the same id: its tool count goes on.
+      await update($, agents, list => keep([{ ...one, tools: list.find(a => a.id === id)?.tools ?? 0 }, ...list.filter(a => a.id !== id)]))
     }
     return r
   })
