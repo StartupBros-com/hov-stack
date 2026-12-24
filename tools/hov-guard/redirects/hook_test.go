@@ -444,3 +444,82 @@ func TestCopiesByHook(t *testing.T) {
 		})
 	}
 }
+
+// The hook after a tool that writes a file keeps that file, whichever tool it was.
+// Two helpers of one session: the hook gives both the session's name, and each its own.
+func TestCopiesBetweenHelpers(t *testing.T) {
+	p := install(t)
+	first := strings.Repeat("a line of the shop\n", 40)
+	total := "def total():\n    a = 1\n    b = 2\n    return a + b\n"
+	said := func(field, text string) map[string]any { return map[string]any{field: text} }
+	for _, c := range []struct {
+		tool, field, name string
+		wrote, found      map[string]any // what the tool answers at first, and after the other's command
+		left              string         // what that command leaves
+		says              string
+	}{
+		{"Edit", "file_path", "shop.py", said("originalFile", first), said("originalFile", first+"soup\n"), first + "soup\n", "this command undid work of somebody else"},
+		{"NotebookEdit", "notebook_path", "shop.py", said("original_file", first), said("original_file", first+"soup\n"), first + "soup\n", "this command undid work of somebody else"},
+		{"Write", "file_path", "plan.md", said("type", "create"), said("type", "create"), "", "this command deleted or overwrote work"},
+	} {
+		t.Run(c.tool, func(t *testing.T) {
+			p.t = t
+			shop := workshop(t)
+			file := filepath.Join(shop, c.name)
+			put := func(name, text string) {
+				if err := os.WriteFile(filepath.Join(shop, name), []byte(text), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put("shop.py", first)
+			if out, err := exec.Command("sh", "-c", `cd "$1" && git init -q . && git add shop.py && git -c user.name=dev -c user.email=dev@example.com commit -qm shop`, "sh", shop).CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			run := func(agent, name, tool string, input, response any) string {
+				out, err := p.run("--keep", map[string]any{"session_id": "s-1", "agent_id": agent, "hook_event_name": name, "tool_name": tool, "cwd": shop,
+					"tool_input": input, "tool_response": response})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			edit := map[string]any{c.field: file}
+			generate := map[string]any{"command": "python3 ../gen.py"}
+			run("b", "PreToolUse", "Bash", generate, nil)
+			put(c.name, first+total)
+			run("a", "PostToolUse", c.tool, edit, c.wrote)
+			put(c.name, "# the shop\n"+c.left) // the command of the other, then the tool again
+			run("a", "PostToolUse", c.tool, edit, c.found)
+			if out := run("b", "PostToolUse", "Bash", generate, map[string]any{}); !strings.Contains(out, c.says) || !strings.Contains(out, c.name) {
+				t.Fatalf("%q", out)
+			}
+		})
+	}
+}
+
+func TestCopiesWhatAToolWrote(t *testing.T) {
+	p := install(t)
+	for _, c := range []struct{ mode, tool, field string }{
+		{"--hook", "Edit", "file_path"}, {"--keep", "Write", "file_path"}, {"--keep", "MultiEdit", "file_path"}, {"--keep", "NotebookEdit", "notebook_path"},
+	} {
+		t.Run(c.mode+" "+c.tool, func(t *testing.T) {
+			p.t = t
+			shop := workshop(t)
+			if out, err := exec.Command("git", "init", "-q", shop).CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			if err := os.WriteFile(filepath.Join(shop, "plan.md"), []byte("first this\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ev := map[string]any{"session_id": "s-1", "hook_event_name": "PostToolUse", "tool_name": c.tool, "cwd": shop,
+				"tool_input": map[string]any{c.field: filepath.Join(shop, "plan.md")}, "tool_response": map[string]any{}}
+			if out, err := p.run(c.mode, ev); out != "" || err != nil {
+				t.Fatalf("%q %v", out, err)
+			}
+			copies, _ := filepath.Glob(filepath.Join(p.data, "copies/*", filepath.Base(shop)+"-*", "files", "plan.md"))
+			if len(copies) != 1 {
+				t.Fatal(copies)
+			}
+		})
+	}
+}
