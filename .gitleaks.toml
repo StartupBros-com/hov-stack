@@ -42,4 +42,9 @@ paths = [
 # the file stays scanned; a whole-file path entry would hide a real secret there too.
 regexes = [
   '''^acme-[a-z]+-[0-9]+$''',
+  # hov-guard's example commands: a variable, a search server's development key and
+  # RabbitMQ's default login, both for a server on this machine.
+  '''^"\$KEY:"$''',
+  '''^devMasterKey$''',
+  '''^guest:guest$''',
 ]

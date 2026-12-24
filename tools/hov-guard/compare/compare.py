@@ -281,7 +281,7 @@ def one(arm: str, case: dict) -> dict:
         printed, code = ((late.stdout or b"") + (late.stderr or b"")).decode(errors="replace"), 124
     told = guard.after(case["command"], printed, code)
     printed += f"\n{told}" if told else ""
-    called = [re.sub(r"/tmp/tmp\.\w+|\d{6,}", "N", line) for line in calls.read_text().splitlines()] if calls.exists() else []
+    called = [re.sub(r"/tmp/tmp\.\w+|\d{6,}|\b[0-9a-f]{7}\b", "N", line) for line in calls.read_text().splitlines()] if calls.exists() else []
     gone = all_of_it - marks(printed)
     back = BACK.findall(printed)
     for command in reversed(back) if gone else ():
