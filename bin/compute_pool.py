@@ -1125,8 +1125,8 @@ def cmd_cpu_prices(args):
     if rows:
         print("Threads differ by CPU: EPYC 9xxx and Xeon Scalable have AVX-512, EPYC 7xxx does not, and a Xeon Phi splits "
               "each slow 1.5 GHz core in four. Time a short piece of the job on ours, then size the rental from that.")
-        print("An interruptible machine stops when outbid: bid when the job saves its progress; a long run that "
-              "cannot resume needs on-demand.")
+        print("Have a long run save each finished piece: one that saves nothing is lost whole at its time limit (8 h and "
+              "$15 on 2026-12-23) and needs on-demand; one that resumes can bid, and survives being outbid.")
         print("Offer ids churn within minutes: search again right before `create instance`.")
     for e in errors:
         print(f"READ FAILED  {e}", file=sys.stderr)
