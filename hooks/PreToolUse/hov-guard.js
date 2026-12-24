@@ -386,11 +386,16 @@ if (require.main === module) {
     if (data.length < 1024 * 1024) data += chunk;
   });
   process.stdin.on('end', () => {
-    const result = run(data);
-    writeHookOutput(result, data);
-    if (result === data && fromCodex(data)) copies(data);
+    writeHookOutput(runAlone(data), data);
     process.exit(0);
   });
+}
+
+// The check as a hook of its own, which is how Codex starts it, compiled or not.
+function runAlone(rawInput) {
+  const result = run(rawInput);
+  if (result === rawInput && fromCodex(rawInput)) copies(rawInput);
+  return result;
 }
 
 function fromCodex(rawInput) {
@@ -409,4 +414,4 @@ function copies(rawInput, env = process.env) {
   spawnSync(decideProgram(env), ['--keep'], { input: rawInput, timeout: DECIDE_TIMEOUT_MS, killSignal: 'SIGKILL', stdio: ['pipe', 'ignore', 'ignore'] });
 }
 
-module.exports = { run, copies, shaped, switchedOn, decideProgram, UNCOVERED };
+module.exports = { run, runAlone, copies, shaped, switchedOn, decideProgram, UNCOVERED };
