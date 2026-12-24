@@ -22,7 +22,7 @@ wsl-cdp text TAB        # read the page as the agent sees it
 wsl-cdp screenshot FILE TAB   # PNG through the agent's eyes
 ```
 
-Log the agent profile into a site once; sessions persist across restarts and reboots.
+Log the agent profile into a site once; sessions persist across restarts and reboots, until the site itself ends them. That includes sites whose login cookie has no expiry date, which a browser normally forgets when it closes: `up` launches with switches that keep those, and reopen the last tabs. A browser you start some other way on this profile, without them, forgets those logins.
 
 > [!WARNING]
 > **A CDP debug port is full control of that browser profile.** Any process that can reach `127.0.0.1:9223` (and any process on Windows that can reach the browser's loopback port) can read and act as every account that profile is logged into. wsl-cdp mitigates by design: the browser only ever listens on loopback, the portproxy is closed to the LAN by a firewall rule scoped to the WSL NAT range, and everything runs in a **dedicated profile**. The mitigation that matters most is still yours: **log the agent profile into only what agents should touch. Never your primary profile, never banking, never anything with irreversible sends.** If you point agents at pages you don't control, treat page content as untrusted input (prompt injection against an authenticated session is the live threat model).
