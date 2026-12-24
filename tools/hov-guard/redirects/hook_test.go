@@ -344,6 +344,9 @@ func TestCopiesByHook(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if shop, err = filepath.EvalSymlinks(shop); err != nil {
+				t.Fatal(err)
+			}
 			if keep.Here().Temporary(shop) {
 				t.Skip("this repository is in a folder for throwaway work")
 			}
