@@ -9,6 +9,7 @@ tool exists to avoid.
 """
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -31,6 +32,21 @@ def _line(kind: str, content: str, tool: str = "Bash", cmd: str = "gh pr list") 
             }]
         },
     }) + "\n"
+
+
+class ConfigFolderTest(unittest.TestCase):
+    def test_a_custom_config_folder_is_the_one_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "work"
+            (work / "projects" / "p").mkdir(parents=True)
+            (work / "projects" / "p" / "a.jsonl").write_text(
+                _line("permission-rule", "Permission to use Bash has been denied."))
+            (work / "settings.json").write_text('{"permissions": {"allow": ["Bash(gh pr list:*)"]}}')
+            env = {**os.environ, "HOME": tmp, "CLAUDE_CONFIG_DIR": str(work)}
+            run = subprocess.run(["python3", str(MINE), "--json"], env=env, capture_output=True, text=True, check=True)
+            report = json.loads(run.stdout)
+            self.assertEqual((report["files_scanned"], report["events"]), (1, 1))
+            self.assertEqual(report["clusters"][0]["already_allowed"], "Bash(gh pr list:*)")
 
 
 class DenialMineTest(unittest.TestCase):

@@ -5,7 +5,7 @@ description: Command surfaces and gotchas for the harness data CLIs — gsc (Sea
 
 # Data-source CLIs
 
-When the underlying API is simple, prefer a CLI over an MCP server: it works from subagents, cron and scripts, where an MCP server does not. Rationale, precedent, credentials and install mechanics for every tool below: `harness/data-source-clis.md`. These are the rules that bite on the first call; read the tool's `--help` for the rest.
+When the underlying API is simple, prefer a CLI over an MCP server: it works from subagents, cron and scripts, where an MCP server does not. Rationale, precedent, credentials and install mechanics for every tool below: `harness/data-source-clis.md`. These are the rules that bite on the first call; read the tool's `--help` for the rest. `./setup` installs the commands. The `hov-stack` plugin alone does not, so if `command -v` finds none of them, that is why.
 
 ## Per-host configuration
 
