@@ -36,8 +36,8 @@ signals:
 
   beat  = hooks/lib/seam-heartbeat.js, written from inside every first-party
           PreToolUse guard process. loop-guard (matcher `*`) and settings-guard
-          (Edit|Write|MultiEdit) can skip their node starts, as can runner-guard and
-          pgrep-self-match-guard on Bash and peer-loop-guard on Bash and SendMessage.
+          (Edit|Write|MultiEdit) can skip their node starts, as can runner-guard on
+          Bash and peer-loop-guard on Bash and SendMessage.
           Only tools whose guards always start (BEAT_COVERED_TOOLS) are compared.
   truth = the session transcript, which Claude Code writes regardless of hook
           health
@@ -104,8 +104,7 @@ TAIL_BYTES = 256 * 1024
 # start: loop-guard (matcher `*`) unless CLAUDE_LOOP_GUARD=1, settings-guard (matcher
 # Edit|Write|MultiEdit) unless stdin can name a settings file (about 98.5% of Edit/Write calls
 # skip), runner-guard (unless stdin holds `kill` or `systemctl`; about 93% of Bash calls skip), and
-# peer-loop-guard on Bash and SendMessage (unless stdin holds `send` or `SendMessage`), and
-# pgrep-self-match-guard (unless stdin holds `pgrep`, `pkill` or `pidwait`). Bash
+# peer-loop-guard on Bash and SendMessage (unless stdin holds `send` or `SendMessage`). Bash
 # stays covered by bash-all, which always starts and loads pretooluse-decision;
 # tests/test_hook_seam_check.py fails if every Bash registration were gated. So a tool outside
 # this set produces NO beat in a normal session, and comparing it

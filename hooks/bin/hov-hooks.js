@@ -51,7 +51,6 @@ const getDiscordWriteGuard = lazy(() => require('../PreToolUse/discord-write-gua
 const getResendWriteGuard = lazy(() => require('../PreToolUse/resend-write-guard.js'));
 const getDockerRunGuard = lazy(() => require('../PreToolUse/docker-run-guard.js'));
 const getRunnerGuard = lazy(() => require('../PreToolUse/runner-guard.js'));
-const getPgrepSelfMatchGuard = lazy(() => require('../PreToolUse/pgrep-self-match-guard.js'));
 const getReadCeilingChunk = lazy(() => require('../PreToolUse/read-ceiling-chunk.js'));
 const getStructuredOutputUnwrap = lazy(() => require('../PreToolUse/structured-output-unwrap.js'));
 const getCanonicalWorktreeRouteGuard = lazy(() => require('../PreToolUse/canonical-worktree-route-guard.js'));
@@ -68,10 +67,9 @@ const getAgyGuard = lazy(() => require('../agy/agy-guard.js'));
 const getAgyPapercutLog = lazy(() => require('../agy/agy-papercut-log.js'));
 const getAgyAutoFormat = lazy(() => require('../agy/agy-auto-format.js'));
 
-// Sound necessary conditions (identical to hooks/bin/node-hook's proven gates):
-// every letter of kill/systemctl and pgrep/pkill/pidwait lies in U+0060..U+007F.
+// Sound necessary condition (identical to hooks/bin/node-hook's proven gate):
+// every letter of kill/systemctl lies in U+0060..U+007F.
 const RUNNER_RAW_HINT = /kill|systemctl|\\u00[67]/;
-const PGREP_RAW_HINT = /pgrep|pkill|pidwait|\\u00[67]/;
 
 /**
  * Canonical list of hooks/PreToolUse/*.js guards multiplexed by `bash-all`
@@ -82,7 +80,6 @@ const BASH_ALL_SCRIPTS = [
   'PreToolUse/hov-guard.js',
   'PreToolUse/whatsapp-guard.js',
   'PreToolUse/runner-guard.js',
-  'PreToolUse/pgrep-self-match-guard.js',
 ];
 
 /**
@@ -193,11 +190,6 @@ function runBashAll(raw) {
     if (best.rank >= 4) return best.output;
   }
 
-  if (PGREP_RAW_HINT.test(raw)) {
-    consider(getPgrepSelfMatchGuard().run);
-    if (best.rank >= 4) return best.output;
-  }
-
   return best.output;
 }
 
@@ -241,10 +233,6 @@ const ROUTES = {
   'runner-guard': {
     run: (raw) => getRunnerGuard().run(raw),
     beat: 'runner-guard',
-  },
-  'pgrep-self-match-guard': {
-    run: (raw) => getPgrepSelfMatchGuard().run(raw),
-    beat: 'pgrep-self-match-guard',
   },
   'read-ceiling-chunk': {
     run: (raw) => getReadCeilingChunk().run(raw),

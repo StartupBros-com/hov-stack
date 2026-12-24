@@ -229,12 +229,12 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > pass) an
   assert.strictEqual(hovHooks.classifyOutput(rRaw.stdout, forcePush).rank, 4, 'git-guard-raw ignores hook-flags');
 
   // BASH_ALL_SCRIPTS lists the 5 Bash-only guards bash-all runs
-  assert.strictEqual(hovHooks.BASH_ALL_SCRIPTS.length, 5);
+  assert.strictEqual(hovHooks.BASH_ALL_SCRIPTS.length, 4);
   for (const rel of hovHooks.BASH_ALL_SCRIPTS) {
     assert.ok(manifest.NATIVE_HOOK_SOURCES.includes(rel), `BASH_ALL_SCRIPTS member missing from manifest: ${rel}`);
   }
 
-  // runner-guard & pgrep-self-match-guard are enforced inside bash-all (incl. JSON unicode escapes)
+  // runner-guard is enforced inside bash-all (incl. JSON unicode escapes)
   const rgDeny = hovHooks.runBashAll(mkPayload('kill -9 -1226368'));
   assert.strictEqual(hovHooks.classifyOutput(rgDeny, '').rank, 4, `expected runner-guard deny, got ${rgDeny}`);
   assert.match(rgDeny, /negative PID/);
@@ -249,21 +249,6 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > pass) an
     mkPayload('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.r1.service && git push --force origin main'),
   );
   assert.strictEqual(hovHooks.classifyOutput(denyBeatsRunnerAllow, '').rank, 4, `expected deny > allow, got ${denyBeatsRunnerAllow}`);
-
-  if (process.platform === 'linux') {
-    const psgDeny = hovHooks.runBashAll(mkPayload('until ! pgrep -f zzqq-bashall; do sleep 5; done'));
-    assert.strictEqual(hovHooks.classifyOutput(psgDeny, '').rank, 4, `expected pgrep-self-match-guard deny, got ${psgDeny}`);
-    assert.match(psgDeny, /matches the command that runs it/);
-
-    // A later, stronger verdict replaces an earlier one: runner-guard allows, then this guard denies.
-    const laterDeny = hovHooks.runBashAll(
-      mkPayload('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.r1.service; until ! pgrep -f zzqq-bashall; do sleep 5; done'),
-    );
-    assert.strictEqual(hovHooks.classifyOutput(laterDeny, '').rank, 4, `expected a later deny > an earlier allow, got ${laterDeny}`);
-
-    const psgEscDeny = hovHooks.runBashAll('{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"/tmp","session_id":"bash-all-esc","tool_input":{"command":"until ! \\u0070grep -f zzqq-bashall; do sleep 5; done"}}');
-    assert.strictEqual(hovHooks.classifyOutput(psgEscDeny, '').rank, 4, `expected escaped pgrep deny, got ${psgEscDeny}`);
-  }
 
   const minimalEnv = buildEnv({ HOOK_PROFILE: 'minimal' });
   const rMin = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'git-guard'], { env: minimalEnv, input: forcePush, encoding: 'utf8' });
@@ -867,18 +852,10 @@ test('compiled native binary: byte-identical differential matrix across the guar
     { name: 'runner: allow with ALLOW_RUNNER_CTL=1', sub: 'runner-guard', nodeArgs: ['PreToolUse/runner-guard.js'], stdin: bash('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.host.service') },
     { name: 'runner: malformed json', sub: 'runner-guard', nodeArgs: ['PreToolUse/runner-guard.js'], stdin: '{bad' },
 
-    // --- pgrep-self-match-guard ---
-    { name: 'psg: allow ls', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('ls -la') },
-    { name: 'psg: allow -A', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('pgrep -A -f zzqq-diff') },
-    { name: 'psg: deny self-match wait loop', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('until ! pgrep -f zzqq-diff >/dev/null; do sleep 5; done') },
-    { name: 'psg: allow override', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: bash('ALLOW_PGREP_SELF_MATCH=1 pgrep -f zzqq-diff') },
-    { name: 'psg: malformed json', sub: 'pgrep-self-match-guard', nodeArgs: ['PreToolUse/pgrep-self-match-guard.js'], stdin: '{bad' },
-
     // --- bash-all (Node hov-hooks.js vs compiled hov-hooks) ---
     { name: 'bash-all: allow ls', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('ls -la') },
     { name: 'bash-all: deny force push', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main') },
     { name: 'bash-all: deny runner kill-group', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('kill -9 -1226368') },
-    { name: 'bash-all: deny pgrep self-match', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('until ! pgrep -f zzqq-diff >/dev/null; do sleep 5; done') },
     { name: 'bash-all: a build passes through', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('pnpm build') },
     { name: 'bash-all: deny beats ask', sub: 'bash-all', nodeArgs: ['bin/hov-hooks.js', 'bash-all'], stdin: bash('git push --force origin main && discord-cli send --channel 123456 --text hi') },
 
@@ -1102,7 +1079,6 @@ test('compiled native binary: end-to-end node-hook dispatch matches HOV_NATIVE_H
       [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'git push --force origin main'],
       [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'pnpm build'],
       [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'kill -9 -1226368'],
-      [[`${linkHooks}/bin/hov-hooks.js`, 'bash-all'], 'until ! pgrep -f zzqq-e2e >/dev/null; do sleep 5; done'],
       [[`${linkHooks}/PreToolUse/discord-write-guard.js`], 'discord-cli send --channel 123456 --text hi'],
       [[`${linkHooks}/PreToolUse/discord-write-guard.js`], 'ls -la'],
       [[`${linkHooks}/run-with-flags.js`, 'pre:git-guard', 'PreToolUse/git-guard.js', 'standard,strict'], 'git push --force origin main'],
