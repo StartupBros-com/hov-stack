@@ -1642,13 +1642,14 @@ const SED_IN_PLACE = /^(?:-[nErsuz]*i|--in)/;
 
 function fileCommand(d) {
   const words = [d.name, ...d.args];
+  const inPlace = words.map((a) => SED_IN_PLACE.test(a)).lastIndexOf(true);
   // Past a wrapper option describe() cannot place (`nice -n 5 touch`), the
   // command may be any later word.
   for (let k = 0; k < (d.optioned ? words.length : 1); k += 1) {
     const name = basename(words[k]);
     if (!FILE_COMMANDS.has(name)) continue;
     if (name !== 'sed') return name;
-    if (words.slice(k + 1).some((a) => SED_IN_PLACE.test(a))) return 'sed -i';
+    if (inPlace > k) return 'sed -i';
   }
   return null;
 }
@@ -1677,15 +1678,23 @@ function fileWrite(command, depth = 0) {
     const { cmdFrames, heredocs } = scanCore(command, false);
     for (const frame of cmdFrames) {
       const { tokens } = frame;
-      for (let k = 0; k < tokens.length; k += 1) {
-        const found = fileRedirect(tokens, k);
-        if (found) return found;
-      }
+      let test = false; // inside [[ ]], where > compares and a word is no command
       for (let k = 0; k < tokens.length; k += 1) {
         const seg = segmentAt(frame, k);
-        const found = seg.end > seg.start && fileCommand(describe(frame, seg));
-        if (found) return found;
         k = seg.end;
+        if (seg.end <= seg.start) continue;
+        const d = describe(frame, seg);
+        const found = !test && fileCommand(d);
+        if (found) return found;
+        if (tokens[d.at]?.raw === '[[') test = true;
+        for (let j = seg.start; j < seg.end; j += 1) {
+          if (test) {
+            test = tokens[j].raw !== ']]';
+            continue;
+          }
+          const redirect = fileRedirect(tokens, j);
+          if (redirect) return redirect;
+        }
       }
     }
     for (const h of heredocs) {

@@ -78,10 +78,17 @@ test('fileWrite', () => {
   for (const command of [
     'resend-cli broadcasts rm x', 'docker rm x', 'docker run --rm alpine touch /x', 'git mv a b', 'bash -c "b > f"',
     'a --text "rm the file; mv x > y"', "a 'C:\\' \"> b\"", '(( a > b ))',
+    '[[ a > b ]]', 'if [[ -n $n && ( $n > 0 || rm > cp ) ]]; then a; fi',
   ]) assert.strictEqual(fileWrite(command), null, command);
+  assert.strictEqual(fileWrite('[[ a > b ]] > f'), '> f');
+  assert.strictEqual(fileWrite('[[ a > b ]] && rm f'), 'rm');
+  assert.strictEqual(fileWrite('echo [[ > f'), '> f');
   assert.strictEqual(fileWrite('a; rm f'), 'rm');
   assert.strictEqual(fileWrite('nice -n 5 sed -i s/a/b/ f'), 'sed -i');
   assert.match(fileWrite(`a ${'"$('.repeat(80)}b${')"'.repeat(80)}`), /too deep/);
+  const start = process.hrtime.bigint();
+  assert.strictEqual(fileWrite(`nice -n 5 ${'sed '.repeat(40000)}`), null);
+  assert.ok(process.hrtime.bigint() - start < 5_000_000_000n, 'linear in the number of words');
 });
 
 test('the refusal reaches the denial log, registered or called directly', async () => {
