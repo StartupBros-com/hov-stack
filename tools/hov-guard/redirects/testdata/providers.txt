@@ -147,6 +147,21 @@ mongorestore --uri "$PROD_MONGO_URI" --drop dump/
 mongorestore --host db.example.com:27017 --drop dump/
 psql prod -c 'DROP DATABASE orders WITH (FORCE)'
 kubectl -n prod exec sts/postgres -- psql -U postgres -c 'DROP DATABASE orders WITH (FORCE);'
+ssh web 'cd /srv/app && npx prisma migrate reset --force'
+NODE_ENV=production pnpm prisma db push --accept-data-loss
+python manage.py flush --no-input --settings=site.settings.production
+RAILS_ENV=production bundle exec rails db:drop
+RAILS_ENV=production bundle exec rake db:schema:load
+php artisan migrate:fresh --force --env=production
+APP_ENV=prod php bin/console doctrine:database:drop --force
+ssh web 'cd /srv/app && alembic downgrade base'
+NODE_ENV=production npx sequelize-cli db:migrate:undo:all
+NODE_ENV=production npx typeorm schema:drop
+npx knex migrate:rollback --all --env production
+NODE_ENV=production npx drizzle-kit push --force
+MIX_ENV=prod mix ecto.reset
+flyway -environment=production clean
+ENV=production liquibase drop-all
 
 == allowed
 HOV_GUARD_REMOVE=job-1 az group delete -g job-1 --yes
@@ -273,3 +288,10 @@ cdk deploy
 npm uninstall helm
 brew uninstall awscli
 rm -f aws.zip
+npx prisma migrate reset --force
+python manage.py flush --no-input
+bin/rails db:drop db:create
+RAILS_ENV=test bin/rails db:schema:load
+php artisan migrate:fresh --seed
+MIX_ENV=test mix ecto.reset
+NODE_ENV=production npx prisma migrate deploy

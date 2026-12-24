@@ -2,7 +2,9 @@
 # Hands a hook event to hov-guard's program. The program is not in the plugin: the first
 # session after an install or an update downloads the one for this system from the
 # plugin's release and checks it against the hash in programs.sha256.
-mode=$1
+# --after is the hook after a command: it tells what the command took, and never downloads.
+mode=$1 after=
+[ "$mode" != --after ] || mode=--hook after=1
 here=${0%/*}
 data=${CLAUDE_PLUGIN_DATA:?}
 read -r version <"$here/../VERSION"
@@ -21,6 +23,17 @@ case $machine in x86_64 | amd64) machine=amd64 ;; aarch64 | arm64) machine=arm64
 folder=$data/$version-$system-$machine
 program=$folder/hov-guard
 [ ! -x "$program" ] || exec "$program" "$mode"
+
+older() { # the program an earlier version of the plugin left here
+  for earlier in "$data"/*-"$system-$machine"/hov-guard; do
+    [ ! -x "$earlier" ] || program=$earlier
+  done
+  [ -x "$program" ]
+}
+if [ -n "$after" ]; then
+  older || exit 0
+  exec "$program" "$mode"
+fi
 
 input=$(cat)
 name=hov-guard-$system-$machine
@@ -50,12 +63,6 @@ fetch() { # seconds it may take
   if [ "${got%% *}" = "$want" ] && chmod 755 "$new" && mv -f "$new" "$program"; then return 0; fi
   rm -f "$new"
   return 1
-}
-older() { # the program an earlier version of the plugin left here
-  for earlier in "$data"/*-"$system-$machine"/hov-guard; do
-    [ ! -x "$earlier" ] || program=$earlier
-  done
-  [ -x "$program" ]
 }
 deletes() { # what the agent typed looks like a delete; its description of the command is not read
   printf '%s' "${input#*'"tool_input"'}" | sed -E 's/"description": *"(\\.|[^"\\])*"//g' |

@@ -38,10 +38,12 @@ const { writeHookOutput } = require('../lib/hook-output');
 
 const SWITCH = 'HOV_GUARD_COMMANDS';
 const DECIDE_TIMEOUT_MS = 5000;
+// The checker ends its copies itself after 8 seconds.
+const KEEP_TIMEOUT_MS = 9000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
-const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|psql|mysql|mariadb|sqlite3)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
+const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
 /**
  * Each line is a necessary condition for one family of refusals: a command that
@@ -79,6 +81,8 @@ function shapes(command, cwd) {
     || (/\bcurl\b/.test(command) && /DELETE/i.test(command) && /\bgithub\b/i.test(command))
     || (/\bcurl\b/.test(command) && /DELETE|rebuild/i.test(command) && /\bhetzner\b/i.test(command))
     || /\bdropdb\b/.test(command)
+    || (/\b(prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|sequelize-cli|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b/.test(command)
+      && /reset|push|flush|drop|purge|setup|:load|truncate|replant|fresh|refresh|wipe|downgrade|undo|rollback|clean/.test(command))
     || /\b(lvremove|vgremove|pvremove|lvreduce|lvresize)\b/.test(command)
     || /\b(btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil)\b/.test(command)
     || (/\b(scrub|wipe)\b/.test(command) && nearDevice(command, cwd))
@@ -384,9 +388,32 @@ if (require.main === module) {
     if (data.length < 1024 * 1024) data += chunk;
   });
   process.stdin.on('end', () => {
-    writeHookOutput(run(data), data);
+    writeHookOutput(runAlone(data), data);
     process.exit(0);
   });
 }
 
-module.exports = { run, shaped, switchedOn, decideProgram, UNCOVERED };
+// The check as a hook of its own, which is how Codex starts it, compiled or not.
+function runAlone(rawInput) {
+  const result = run(rawInput);
+  if (result === rawInput && fromCodex(rawInput)) copies(rawInput);
+  return result;
+}
+
+function fromCodex(rawInput) {
+  try {
+    return Boolean(JSON.parse(rawInput).turn_id);
+  } catch {
+    return false;
+  }
+}
+
+// For Codex and agy, which have one hook before a command and none after it that could tell
+// them what was lost: the checker copies the files Git does not hold. In Claude Code and omp
+// `decide --keep` is a hook of its own.
+function copies(rawInput, env = process.env, limit = KEEP_TIMEOUT_MS) {
+  if (!switchedOn(env)) return;
+  spawnSync(decideProgram(env), ['--keep'], { input: rawInput, timeout: limit, killSignal: 'SIGKILL', stdio: ['pipe', 'ignore', 'ignore'] });
+}
+
+module.exports = { run, runAlone, copies, shaped, switchedOn, decideProgram, UNCOVERED };

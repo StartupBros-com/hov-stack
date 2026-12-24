@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/spare"
 )
 
 // installed is the program as the plugin has it: fetched into the plugin's data folder,
@@ -29,7 +32,7 @@ func (p installed) run(mode string, ev map[string]any) (string, error) {
 	}
 	cmd := exec.Command(p.program, mode)
 	cmd.Stdin = strings.NewReader(string(in))
-	cmd.Env = append(os.Environ(), "CLAUDE_PLUGIN_DATA="+p.data, "PATH="+p.path, "HOME="+p.data, "HOV_GUARD_RM=", "XDG_STATE_HOME="+p.data+"/state")
+	cmd.Env = append(os.Environ(), "CLAUDE_PLUGIN_DATA="+p.data, "PATH="+p.path, "HOME="+p.data, "HOV_GUARD_RM=", "XDG_STATE_HOME="+p.data+"/state", spare.Switch+"="+p.data+"/copies")
 	if mode == "--session-start" {
 		cmd.Env = append(cmd.Env, "CLAUDE_ENV_FILE="+p.env)
 	}
@@ -224,7 +227,7 @@ func TestSessionStart(t *testing.T) {
 	// A script the agent runs reaches the check by plain name.
 	shell := func(line string) (string, error) {
 		cmd := exec.Command("bash", "--noprofile", "--norc", "-c", `. "$1"; eval "$2"`, "bash", p.env, line)
-		cmd.Env = []string{"PATH=" + p.path, "HOME=" + p.data, "XDG_STATE_HOME=" + p.data + "/state"}
+		cmd.Env = []string{"PATH=" + p.path, "HOME=" + p.data, "XDG_STATE_HOME=" + p.data + "/state", spare.Switch + "=off"}
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -321,5 +324,123 @@ func TestTidyKeepsProgramsInUse(t *testing.T) {
 		if _, err := os.Stat(path); (err == nil) != stays {
 			t.Errorf("%s: %v", path, err)
 		}
+	}
+}
+
+// workshop is a new folder in this repository: in one for throwaway work nothing is copied.
+func workshop(t *testing.T) string {
+	here, err := os.MkdirTemp(".", "shop-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(here) })
+	shop, err := filepath.Abs(here)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shop, err = filepath.EvalSymlinks(shop); err != nil {
+		t.Fatal(err)
+	}
+	if keep.Here().Temporary(shop) {
+		t.Skip("this repository is in a folder for throwaway work")
+	}
+	return shop
+}
+
+// Each way a hook after a command says that the command still runs.
+func TestCopiesStayInTheBackground(t *testing.T) {
+	p := install(t)
+	for name, c := range map[string]struct {
+		tool     string
+		asked    bool
+		response any
+		stays    bool
+	}{
+		"done":          {"Bash", false, map[string]any{"stdout": ""}, false},
+		"asked for":     {"Bash", true, map[string]any{"stdout": ""}, true},
+		"after a while": {"Bash", false, map[string]any{"stdout": "", "backgroundTaskId": "b1"}, true},
+		"Monitor":       {"Monitor", false, map[string]any{"taskId": "m1"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p.t = t
+			shop := workshop(t)
+			if out, err := exec.Command("git", "init", "-q", shop).CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			if err := os.WriteFile(filepath.Join(shop, ".env"), []byte("TOKEN=first\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ev := map[string]any{"session_id": "s-1", "hook_event_name": "PreToolUse", "tool_name": c.tool, "cwd": shop,
+				"tool_input": map[string]any{"command": "sleep 9; rm .env", "run_in_background": c.asked}}
+			if out, err := p.run("--keep", ev); out != "" || err != nil {
+				t.Fatalf("before: %q %v", out, err)
+			}
+			ev["hook_event_name"], ev["tool_response"] = "PostToolUse", c.response
+			if out, err := p.run("--keep", ev); out != "" || err != nil {
+				t.Fatalf("after: %q %v", out, err)
+			}
+			states, _ := filepath.Glob(filepath.Join(p.data, "copies/*", filepath.Base(shop)+"-*", "state.json"))
+			if len(states) != 1 {
+				t.Fatal(states)
+			}
+			state, err := os.ReadFile(states[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(state), `"busy":[`) != c.stays {
+				t.Errorf("%s", state)
+			}
+		})
+	}
+}
+
+// The hook before a command copies, and the one after it says what was lost: in the plugin,
+// and with --keep where another hook asks about the command.
+func TestCopiesByHook(t *testing.T) {
+	p := install(t)
+	for _, c := range []struct{ mode, after string }{{"--hook", "PostToolUse"}, {"--keep", "PostToolUse"}, {"--keep", "PostToolUseFailure"}} {
+		t.Run(c.mode+" "+c.after, func(t *testing.T) {
+			p.t = t
+			shop := workshop(t)
+			if out, err := exec.Command("git", "init", "-q", shop).CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			env := filepath.Join(shop, ".env")
+			if err := os.WriteFile(env, []byte("TOKEN=first\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ev := map[string]any{"session_id": "s-1", "hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": shop, "tool_input": map[string]any{"command": "rm .env"}}
+			if out, err := p.run(c.mode, ev); out != "" || err != nil {
+				t.Fatalf("before: %q %v", out, err)
+			}
+			if err := os.Remove(env); err != nil {
+				t.Fatal(err)
+			}
+			ev["hook_event_name"] = c.after
+			ev["tool_response"] = map[string]any{"stdout": "", "stderr": ""}
+			out, err := p.run(c.mode, ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var answer struct {
+				Hook reply `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal([]byte(out), &answer); err != nil || answer.Hook.Event != c.after || answer.Hook.Decision != "" {
+				t.Fatalf("after: %q %v", out, err)
+			}
+			_, way, ok := strings.Cut(answer.Hook.Context, "To get it back: ")
+			if !ok {
+				t.Fatalf("after: %q", out)
+			}
+			if out, err := exec.Command("sh", "-c", way).CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			if text, err := os.ReadFile(env); err != nil || string(text) != "TOKEN=first\n" {
+				t.Fatalf("%q %v", text, err)
+			}
+			if out, err := p.run(c.mode, ev); out != "" || err != nil {
+				t.Fatalf("said again: %q %v", out, err)
+			}
+		})
 	}
 }

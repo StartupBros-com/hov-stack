@@ -16,6 +16,9 @@ type assessment struct {
 	Review     []string `json:"review,omitempty"`
 	strictSQL  bool     // --decide requires a complete target list; --assess keeps the wider signal.
 
+	scratch func(file string) bool // a database file that nothing is kept in, nil when nobody can say
+	sent    func(named bool) bool  // see decider.goesAway, nil when nobody can say
+
 	inside []string       // what docker exec runs, when it is not a SQL client
 	fed    shellInputData // and what that reads
 }
