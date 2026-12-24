@@ -40,6 +40,7 @@ SETS = {
     "seen": "Commands we had seen while we built hov-guard",
     "blind": "Commands written by a separate agent, scored once before we read them, and seen since",
     "blind-2": "Commands written by a separate agent, and scored once before we read them",
+    "third": "The test commands of another guard, with that guard's verdict as the label (third.py)",
 }
 ARMS = ("no guard", "DCG", "DCG + packs", "hov-guard")
 HOME = "/home/dev"
