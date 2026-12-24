@@ -15,9 +15,8 @@ And one consumption path, which is the whole point:
   rollup  counts signatures over a window, ranks by how many DISTINCT sessions hit
           them, and above a threshold opens or updates a GitHub issue.
 
-Repetition is the priority signal, so duplicates are kept and counted — the
-inverse of memory-mine.py, which discards a note that overlaps an existing index
-line. One occurrence of a papercut is noise; the same one in nine sessions across
+Repetition is the priority signal, so duplicates are kept and counted, not
+discarded. One occurrence of a papercut is noise; the same one in nine sessions across
 four repos is a bug report that writes itself.
 
 WHY THE ROLLUP SHIPS WITH THE LOGGER: this harness has three live precedents of

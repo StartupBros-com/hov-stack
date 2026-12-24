@@ -12,7 +12,7 @@ account already covers (startupbros.com, prbot.ai) so a flag on either skips
 verification entirely. No frontmatter change from upstream — kept
 model-invocable: the trigger is a browser interstitial or a domain-buying
 moment the human hits without knowing a skill exists for it, same shape as
-cass-rerank-local/ssh-local (narrow, tight-description, always-on), not the
+ssh-local (narrow, tight-description, always-on), not the
 big fan-out workflows this repo demotes to /-invocable. This operator runs
 multiple public sites (prbot.ai, startupbros.com) and the harness had zero
 prior coverage of this risk category when adopted (verified via grep
