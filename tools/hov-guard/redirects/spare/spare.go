@@ -152,8 +152,9 @@ func Before(ev Event) {
 // restoredBy reports whether the command puts these copies back and does nothing else.
 func (c *checkout) restoredBy(command string) bool {
 	path := filepath.Join(c.dir, "restore")
+	command = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(command), "2>&1"))
 	for _, shell := range []string{"sh ", "bash "} {
-		if rest, ok := strings.CutPrefix(strings.TrimSpace(command), shell); ok && (rest == path || rest == quoted(path) || rest == `"`+path+`"`) {
+		if rest, ok := strings.CutPrefix(command, shell); ok && (rest == path || rest == quoted(path) || rest == `"`+path+`"`) {
 			return true
 		}
 	}
@@ -313,8 +314,8 @@ func open() (string, error) {
 const about = `hov-guard keeps copies here of small files that Git does not hold, such as .env, a local
 database or an edit that is not committed. Each folder is one checkout.
 
-  sh <folder>/restore                puts back the files as they were before the last command,
-                                     and names what was set aside earlier
+  sh <folder>/restore                puts back what the last command took, unless that is
+                                     set aside already, and lists all that was set aside
   sh <folder>/taken/<time>/restore   puts back what one command deleted or emptied
 
 Copies go after two weeks. To keep none: HOV_GUARD_KEEP=off
@@ -1066,7 +1067,7 @@ export top=%s instead="$kept/replaced-$$"
   exit $bad' sh {} +
 bad=$?
 n=0 all=$(ls -r "$kept/taken" 2>/dev/null)
-[ -z "$all" ] || echo "set aside earlier, the newest first:"
+[ -z "$all" ] || echo "set aside earlier:"
 for one in $(echo "$all" | grep -v quiet) $(echo "$all" | grep quiet); do
   cd "$kept/taken/$one/files" 2>/dev/null || continue
   if [ $((n += 1)) -gt 9 ]; then echo "  and more in $kept/taken"; break; fi
@@ -1565,15 +1566,14 @@ func sweep(store string) {
 		}
 		size := weigh(filepath.Join(dir, "files"))
 		total += size
-		var of struct{ Top string }
-		text, _ := os.ReadFile(filepath.Join(dir, "state.json"))
-		turn := 1
-		if json.Unmarshal(text, &of) == nil && of.Top != "" {
-			if _, err := os.Stat(of.Top); errors.Is(err, fs.ErrNotExist) {
-				turn = 2
+		all = append(all, old{dir, 1, info.ModTime(), size})
+	}
+	if total > ceiling*3/4 {
+		for i, one := range all {
+			if one.turn == 1 && needed(one.dir) {
+				all[i].turn = 2
 			}
 		}
-		all = append(all, old{dir, turn, info.ModTime(), size})
 	}
 	sort.Slice(all, func(i, j int) bool {
 		a, b := all[i], all[j]
@@ -1595,6 +1595,24 @@ func sweep(store string) {
 		total -= one.size
 	}
 	os.WriteFile(filepath.Join(store, ".size"), []byte(strconv.FormatInt(total, 10)), 0o600)
+}
+
+// needed reports whether the copies of a checkout could be the only ones: a command is at work
+// there, or a file is gone and nothing has looked since.
+func needed(dir string) bool {
+	var c checkout
+	if text, err := os.ReadFile(filepath.Join(dir, "state.json")); err != nil || json.Unmarshal(text, &c) != nil {
+		return true
+	}
+	if len(c.Busy) > 0 && time.Since(time.Unix(0, c.Busy[len(c.Busy)-1].From)) < busy {
+		return true
+	}
+	for path := range renamed(c.Files, unescaped) {
+		if _, err := os.Lstat(filepath.Join(c.Top, path)); err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func sample(names []string) string {

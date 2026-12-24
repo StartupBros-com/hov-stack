@@ -150,11 +150,13 @@ func TestAnAgentRunsTheWayBack(t *testing.T) {
 		}
 	}
 
-	top := shop(t)
-	run(top, lose(top))
-	check(top)
+	for _, end := range []string{"", " 2>&1"} {
+		top := shop(t)
+		run(top, lose(top)+end)
+		check(top)
+	}
 
-	top = shop(t)
+	top := shop(t)
 	script := lose(top)
 	run(top, "touch later")
 	for _, own := range []string{"a", "b", "c"} { // its own, and no news
@@ -604,19 +606,53 @@ func TestCeilingKeepsLosses(t *testing.T) {
 	top := shop(t)
 	put(t, top, "lost.csv", strings.Repeat("l", 3000)+"\n")
 	said := around(t, "s", top, "python3 -c 'import glob, os; [os.remove(f) for f in glob.glob(\"*.csv\")]'")
-	old := ceiling
-	ceiling = 8000
-	t.Cleanup(func() { ceiling = old })
 	other := filepath.Join(filepath.Dir(top), "other")
 	put(t, other, "start.txt", "start\n")
 	shell(t, other, "git init -q")
 	put(t, other, "new.csv", strings.Repeat("n", 7000)+"\n")
-	for range 2 {
-		Before(Event{Session: "s", Command: "make", Cwd: other})
+	around(t, "s", other, "touch x")
+	old := ceiling
+	ceiling = 8000
+	t.Cleanup(func() { ceiling = old })
+	marks, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", ".swept"))
+	os.Remove(marks[0])
+	around(t, "s", top, "touch x")
+	if left, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "other-*", "files")); len(left) != 0 {
+		t.Error("nothing was given up")
 	}
 	restore(t, said)
 	if got := text(t, filepath.Join(top, "lost.csv")); len(got) != 3001 {
 		t.Fatalf("%d bytes back", len(got))
+	}
+}
+
+// The copies of the project at work are the only ones once the command has run.
+func TestCeilingKeepsTheProjectAtWork(t *testing.T) {
+	top := shop(t)
+	put(t, top, "lost.csv", strings.Repeat("l", 7900)+"\n")
+	around(t, "s", top, "python3 -c 'import glob, os; [os.remove(f) for f in glob.glob(\"*.csv\")]'")
+	old := ceiling
+	ceiling = 8000
+	t.Cleanup(func() { ceiling = old })
+	marks, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", ".swept"))
+	for _, after := range []bool{true, false} { // and for an agent with no hook after
+		put(t, top, ".env", "TOKEN=first\n")
+		ev := Event{Session: "s", Command: "python3 tidy.py", Cwd: top}
+		Before(ev)
+		os.Remove(filepath.Join(top, ".env"))
+		os.Remove(marks[0])
+		if !after {
+			ev.Command = "touch x"
+			Before(ev)
+		}
+		said := After(ev)
+		if !strings.Contains(said, ".env") {
+			t.Fatalf("after %v: said %q", after, said)
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, ".env")); got != "TOKEN=first\n" {
+			t.Fatalf("after %v: %q", after, got)
+		}
 	}
 }
 
