@@ -430,6 +430,10 @@ closing_keyword_note
 
 [ -z "$ISSUE" ] && echo "note: no issue -- this branch is invisible work until you open its PR (CLAUDE.md); push and open it in this session, or delete the worktree" >&2
 [ "$NO_PR" = 1 ] && echo "note: --no-pr is a no-op -- wt-new.sh opens no PR" >&2
+# Seen on Claude Code 2.1.358 (anthropics/claude-code#98307): once the session
+# enters a worktree, a helper that started outside one has every Bash call
+# refused until it ends. Delete this note when that issue is fixed.
+[ "$JSON" != 1 ] && echo "note: EnterWorktree cuts off Bash for helpers and workflows already running in this session; let them finish first, or start them after you enter" >&2
 
 # The PR the agent opens after its first push: ready, not draft (CLAUDE.md
 # merge-and-end). Printed rather than run, because a PR needs a pushed commit.
