@@ -485,6 +485,12 @@ class CandidateTests(unittest.TestCase):
             originals[name.replace("-", "_") + "/__init__.py"] = (
                 '"""Keep the 1.0.1 history."""\n\n__version__ = "1.0.1"\n'
             )
+        if name == "design-rails":
+            originals["README.md"] = (
+                'pnpm dlx "github:o/r#design-rails--v1.0.1&path:/p" posture .\n'
+                "The tag design-rails--v1.0.1 fixed 1.0.1's scan.\n"
+                'alias d=\'pnpm dlx "github:o/r#design-rails--v1.0.1&path:/p"\'\n'
+            )
         for path, content in originals.items():
             self.put(prefix + path, content)
         self.put(prefix + f"skills/{name}/SKILL.md", "# Example\n")
@@ -498,6 +504,10 @@ class CandidateTests(unittest.TestCase):
             for path, content in originals.items()
         }
         expected[prefix + "VERSION"] = "1.0.2\n"
+        if name == "design-rails":
+            expected[prefix + "README.md"] = originals["README.md"].replace(
+                "v1.0.1&path:", "v1.0.2&path:"
+            )
         expected[prefix + "docs/release-notes/v1.0.2.md"] = (
             f"## Highlights\n- {FEATURE}\n"
         )
