@@ -27,7 +27,7 @@
 const os = require('node:os');
 const path = require('node:path');
 const { segments, commandShape, shellPayload, contextEnd } = require('./whatsapp-guard');
-const { ask } = require('../lib/pretooluse-decision');
+const { ask, setDenyContext } = require('../lib/pretooluse-decision');
 const { executedPieces, hasTokenSpan } = require('../lib/heredoc-scan');
 const { writeHookOutput } = require('../lib/hook-output');
 
@@ -300,12 +300,20 @@ function evaluate(event, ctx) {
   return ask(
     `This docker run would give the container ${risk || 'more of the machine than an ordinary one, as far as the command can be read'}. ` +
     'Human approval is required for the exact Bash command even under bypassPermissions. ' +
-    'A container that gets only a project or scratch folder starts without a prompt.'
+    'A container that gets only a project or scratch folder starts without a prompt.',
+    event
   );
 }
 
 function run(rawInput) {
-  try { return evaluate(JSON.parse(rawInput)) || rawInput; } catch { return rawInput; }
+  try {
+    const input = JSON.parse(rawInput);
+    setDenyContext({
+      guard: 'docker-run-guard', cwd: input.cwd, sessionId: input.session_id, agentId: input.agent_id,
+      tool: input.tool_name || 'Bash', command: input.tool_input?.command,
+    });
+    return evaluate(input) || rawInput;
+  } catch { return rawInput; }
 }
 
 if (require.main === module) {

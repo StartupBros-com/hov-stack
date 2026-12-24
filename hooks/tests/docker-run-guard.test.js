@@ -10,7 +10,8 @@ const { evaluate, RUN_FLAGS, GLOBAL_FLAGS, SHORT_FLAGS } = require('../PreToolUs
 const HOOK = 'PreToolUse/docker-run-guard.js';
 const INTEGRATED = 'PreToolUse/whatsapp-guard.js';
 const HOME = os.homedir();
-const bash = (command, cwd = '/tmp/work') => ({ permission_mode: 'bypassPermissions', tool_name: 'Bash', cwd, tool_input: { command } });
+// Classification is read in default mode; bypass-ask.test.js covers bypass mode.
+const bash = (command, cwd = '/tmp/work') => ({ permission_mode: 'default', tool_name: 'Bash', cwd, tool_input: { command } });
 const reason = (command, cwd) => {
   const out = evaluate(bash(command, cwd));
   if (out === null) return null;

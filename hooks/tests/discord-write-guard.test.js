@@ -8,7 +8,8 @@ const path = require('node:path');
 const { evaluate, WRITES } = require('../PreToolUse/discord-write-guard');
 const HOOK = 'PreToolUse/discord-write-guard.js';
 const INTEGRATED = 'PreToolUse/whatsapp-guard.js';
-const bash = (command) => ({ permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
+// Classification is read in default mode; bypass-ask.test.js covers bypass mode.
+const bash = (command) => ({ permission_mode: 'default', tool_name: 'Bash', tool_input: { command } });
 
 const ASKS = [
   'discord-cli send 123 --content-file /tmp/x --confirm-write',

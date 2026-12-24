@@ -1499,7 +1499,7 @@ function run(rawInput, ctx) {
       } catch {
         // Classifier unavailable: never deny, but a literal named write still asks.
         if (DISCORD_WRITE_RE.test(command)) {
-          discordDecision = ask('This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call) and the Discord classifier is unavailable. Human approval is required for the exact Bash command.');
+          discordDecision = ask('This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call) and the Discord classifier is unavailable. Human approval is required for the exact Bash command.', input);
         }
       }
     }
@@ -1512,7 +1512,7 @@ function run(rawInput, ctx) {
         resendDecision = require('./resend-write-guard').evaluate(input, ctx);
       } catch {
         if (RESEND_COMMAND_RE.test(command)) {
-          resendDecision = ask('This Resend CLI call runs a command and the Resend classifier is unavailable. Human approval is required for the exact Bash command.');
+          resendDecision = ask('This Resend CLI call runs a command and the Resend classifier is unavailable. Human approval is required for the exact Bash command.', input);
         }
       }
     }
@@ -1523,7 +1523,7 @@ function run(rawInput, ctx) {
         dockerDecision = require('./docker-run-guard').evaluate(input, ctx);
       } catch {
         if (DOCKER_RUN_RE.test(command)) {
-          dockerDecision = ask('This command starts a container and the docker run classifier is unavailable. Human approval is required for the exact Bash command.');
+          dockerDecision = ask('This command starts a container and the docker run classifier is unavailable. Human approval is required for the exact Bash command.', input);
         }
       }
     }
@@ -1566,7 +1566,8 @@ function run(rawInput, ctx) {
         'This wacli call is not provably local/read-only and can contact WhatsApp or ' +
           'mutate messages, chats, groups, profile state, or the linked-device session. ' +
           'Confirm the exact Bash command before it runs. For local reads, use ' +
-          '`wacli --store ' + CANONICAL_STORE + ' --read-only --json ...`.'
+          '`wacli --store ' + CANONICAL_STORE + ' --read-only --json ...`.',
+        input
       );
     }
     if (result.seen && result.exclusive) {

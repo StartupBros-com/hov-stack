@@ -8,7 +8,8 @@ const path = require('node:path');
 const { evaluate, writePath, TIERS, ALIASES, ASK_TIERS, WRITE_RE } = require('../PreToolUse/resend-write-guard');
 const HOOK = 'PreToolUse/resend-write-guard.js';
 const INTEGRATED = 'PreToolUse/whatsapp-guard.js';
-const bash = (command) => ({ permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
+// Classification is read in default mode; bypass-ask.test.js covers bypass mode.
+const bash = (command) => ({ permission_mode: 'default', tool_name: 'Bash', tool_input: { command } });
 const decision = (command) => {
   const out = evaluate(bash(command));
   return out === null ? null : JSON.parse(out).hookSpecificOutput.permissionDecision;
@@ -149,7 +150,7 @@ async function quiet(command, hook = HOOK) {
   assertQuietPassThrough(await runHook(hook, bash(command)));
 }
 
-test('pro-gate round 1 P1 (dotfiles#1742): a confirm flag held in a variable, quoted, escaped or inside bash -c still asks under bypassPermissions', async () => {
+test('pro-gate round 1 P1 (dotfiles#1742): a confirm flag held in a variable, quoted, escaped or inside bash -c still asks', async () => {
   // Each of these reaches the wrapper as a literal --confirm-* token after
   // shell expansion while matching none of the settings.json ask globs, so
   // the hook, keyed on the `emails send` / `api-keys delete` path, is the
@@ -171,7 +172,7 @@ test('pro-gate round 1 P1 (dotfiles#1742): a confirm flag held in a variable, qu
     'python3 -m resend_cli api-keys delete k_1 ${f}',
   ];
   for (const command of commands) {
-    assert.strictEqual(bash(command).permission_mode, 'bypassPermissions');
+    assert.strictEqual(bash(command).permission_mode, 'default');
     assert.strictEqual(decision(command), 'ask', command);
   }
   for (const command of [commands[0], commands[5], commands[9], commands[11]]) {
@@ -302,7 +303,7 @@ test('pro-gate round 1 P1 (dotfiles#1742) refute fleet: a spelled-out write the 
     "echo hi # it's\nresend-cli --help\nresend-cli " + send,
   ];
   for (const command of commands) {
-    assert.strictEqual(bash(command).permission_mode, 'bypassPermissions');
+    assert.strictEqual(bash(command).permission_mode, 'default');
     assert.strictEqual(decision(command), 'ask', command);
   }
   for (const command of [commands[0], commands[13], commands[31]]) {
@@ -355,7 +356,7 @@ test('Codex review on 0816d57b (dotfiles#1742 P1): help-like text inside a quote
     "echo hi # it's\nresend-cli 2>--help emails send --from a@b.c --confirm-send",
   );
   for (const command of commands) {
-    assert.strictEqual(bash(command).permission_mode, 'bypassPermissions');
+    assert.strictEqual(bash(command).permission_mode, 'default');
     assert.strictEqual(decision(command), 'ask', command);
   }
   for (const command of [commands[0], commands[bodies.length], commands[2 * bodies.length + 3]]) {
@@ -488,7 +489,7 @@ test('long inputs preserve decisions and stay within the CPU execution-cost regr
     const assert = require('node:assert');
     const { evaluate } = require('../PreToolUse/resend-write-guard');
     const { measureCpu } = require('./lib/timing');
-    const bash = (command) => ({ permission_mode: 'bypassPermissions', tool_name: 'Bash', tool_input: { command } });
+    const bash = (command) => ({ permission_mode: 'default', tool_name: 'Bash', tool_input: { command } });
 
     // Only evaluate these strings; never execute them. Pin the exact cutoff
     // in JS string units (ASCII characters here, not a general byte count).

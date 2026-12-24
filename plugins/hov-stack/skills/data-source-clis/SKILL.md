@@ -92,7 +92,8 @@ print secret files. Use the existing bot identity and guild grants.
 `send`, `edit`, and `delete` require prior human authorization plus
 `--confirm-write`; the flag alone is not authorization. Message content comes
 from a file; automatic mention expansion is disabled. Writes have no prompt-free
-Bash grant, and the shell guard prompts on them even in bypass mode.
+Bash grant, and the shell guard asks about them even in bypass mode, or refuses
+there when the same command also writes a file: run a write as its own command.
 
 `discord-cli api METHOD PATH` reaches everything else (threads, reactions, pins,
 moderation, channel/role/member/webhook admin, the audit log): an uppercase
@@ -101,7 +102,7 @@ method and a route relative to `https://discord.com/api/v10`, such as
 `--query KEY=VALUE` repeats; `--body FILE|-` is a JSON object or array for
 non-GET methods (no file uploads or audit-log reason header). Only `GET` reads.
 Every other method needs prior human authorization plus `--confirm-write`, and
-the guard prompts on it. Percent-encode reaction emoji. A write is sent once:
+the guard asks or refuses in the same way. Percent-encode reaction emoji. A write is sent once:
 after a timeout or 5xx, GET the resource before repeating. An `api` message
 body is sent as written: include `"allowed_mentions": {"parse": []}` to
 suppress pings. The project-scoped Discord MCP opt-in (snippet in
@@ -120,8 +121,8 @@ forward` and `broadcasts create --send` (or `--scheduled-at`) need prior human
 approval plus `--confirm-send`; other writes `--confirm-write`; deletes, API-key
 and signing-secret operations `--confirm-destructive`. The flag is a guard, not authorization: the
 shell guard asks on every send, write or destructive command path (and on a path it cannot read
-literally) however the flag is spelled, bypass mode included, and on any text that spells
-`resend-cli` followed by such a path, even inside a comment, a quoted string or a grep pattern; spell
+literally) however the flag is spelled, bypass mode included (there it refuses instead when the
+same command also writes a file), and on any text that spells `resend-cli` followed by such a path, even inside a comment, a quoted string or a grep pattern; spell
 the command plainly and keep mentions of the CLI to its read verbs. Help on a write path passes only
 when `resend-cli` is the command itself (not behind `command`, `sudo`, `env` or another launcher)
 and a plain `-h`/`--help` comes before any word that may be `--`: a bare `$VAR` or substitution,

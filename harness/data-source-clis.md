@@ -455,16 +455,17 @@ token -> parsed `~/.secrets`. It keeps the existing bot identity; OAuth client
 secrets are not bot tokens. BWS lookup and 429 retries are bounded. `--where`
 reports source candidates without opening credentials or querying BWS. Requests
 use a fixed v10 origin and refuse redirects. Only named reads and `api GET`
-receive Bash permission grants. The registered WhatsApp shell guard also forces
-a permission prompt, bypass mode included, when a command runs `discord-cli
+receive Bash permission grants. The registered WhatsApp shell guard also asks
+for approval, bypass mode included (there it refuses instead when the same
+command also writes a file), when a command runs `discord-cli
 send|edit|delete`, `discord-cli api` with any method other than a literal `GET`,
 or a verb or api method it cannot read literally (a variable, a substitution, a
 shell wrapper, `eval` of a held string, a method xargs supplies, an expansion
 among the options before it). `python -m discord_cli` and abbreviated options
 such as `--time 5` count the same. Two forms of a write verb do not prompt: its
 `--help`, and a `send` or `edit` whose channel id is written out and listed in
-the overlay's `discord-no-ask-channels`; a `delete` always prompts. It never
-denies, and it passes reads, `api GET`, unknown verbs, file operations, searches,
+the overlay's `discord-no-ask-channels`; a `delete` always prompts. It passes
+reads, `api GET`, unknown verbs, file operations, searches,
 git and commit messages that only name the CLI. Renamed copies, `python -c`, a script read from stdin and raw
 authenticated API calls are outside that recognizable-command boundary.
 
@@ -713,7 +714,8 @@ there is no Resend MCP server.
   emails send "$flag"`) or hidden in a `bash -c` string: the wrapper still
   receives the expanded flag. That is why the registered WhatsApp shell guard
   also dispatches `hooks/PreToolUse/resend-write-guard.js` (pro-gate
-  round 1 on dotfiles#1742): it asks, bypass mode included, whenever a
+  round 1 on dotfiles#1742): it asks, bypass mode included (there it refuses
+  instead when the same command also writes a file), whenever a
   command runs `resend-cli` / `resend_cli.py` / `python -m resend_cli` with a
   path whose tier is send, write or destructive (a mirror of the wrapper's
   `COMMANDS` map, cross-checked by its test; aliases such as `broadcasts rm`
@@ -750,8 +752,8 @@ there is no Resend MCP server.
   resend_cli` or `python3 $(echo …/resend_cli.py)` leave it no named
   executable, while the text still spells the write. The cost is that data
   which spells a write (`rg 'resend-cli emails send' docs/`, a commit message
-  quoting one) asks too; keep such mentions to the read verbs. It never
-  denies, and it passes reads, `--where`/`--version`/help, bare and group
+  quoting one) asks too; keep such mentions to the read verbs. It passes
+  reads, `--where`/`--version`/help, bare and group
   calls, refused and unlisted paths, file operations, searches, git and commit
   messages that only name the CLI; if the classifier cannot load, the
   registered guard asks on any named `resend-cli` command path at all. A

@@ -3,12 +3,13 @@
  * WhatsApp guard. Asks only when a command executes resend-cli / resend_cli.py
  * (directly, through python -m resend_cli, a wrapper, a shell, or eval of a
  * held string) with a command path whose tier is send, write or destructive,
- * or a path that cannot be read statically. Never denies; every other command
+ * or a path that cannot be read statically. It denies only where ask() does
+ * (bypass mode, a command that also writes a file); every other command
  * passes through. The decision is keyed on the command path (`emails send`,
  * `broadcasts delete`), never on the --confirm-* flag: the wrapper only checks
  * that the expanded flag is present, and a flag held in a variable, quoted,
  * escaped or spelled inside a `bash -c` string matches no settings.json text
- * rule, so the ask holds under bypassPermissions (pro-gate round 1 on
+ * rule, so the guard holds under bypassPermissions (pro-gate round 1 on
  * dotfiles#1742). The structural reading below is backed by a text rule that
  * asks whenever the literal CLI name is followed anywhere by a send, write or
  * destructive path, so a bash comment or $'...' escape with an apostrophe, a
@@ -26,7 +27,7 @@ const path = require('node:path');
 const {
   segments, commandShape, shellPayload, lex, withoutSingleQuotedLiterals,
 } = require('./whatsapp-guard');
-const { ask } = require('../lib/pretooluse-decision');
+const { ask, setDenyContext } = require('../lib/pretooluse-decision');
 const { executedPieces, NestingTooDeep, hasTokenSpan } = require('../lib/heredoc-scan');
 const { writeHookOutput } = require('../lib/hook-output');
 
@@ -851,7 +852,7 @@ function evaluate(event, ctx) {
   const command = event.tool_input?.command;
   if (typeof command !== 'string') return null;
   if (!hasTokenSpan(command, 'resend')) return null;
-  if (command.length > MAX_READ && NAME_RE.test(command)) return ask(UNREAD);
+  if (command.length > MAX_READ && NAME_RE.test(command)) return ask(UNREAD, event);
   let writes;
   try {
     // Heredoc bodies and comments out of the shell text, each runnable body
@@ -868,12 +869,20 @@ function evaluate(event, ctx) {
   if (!writes) return null;
   return ask(
     'This Resend CLI call sends email, writes or deletes Resend data (or its command path cannot be read statically). ' +
-    'Human approval is required for the exact Bash command even with --confirm-send/--confirm-write/--confirm-destructive and bypassPermissions.'
+    'Human approval is required for the exact Bash command even with --confirm-send/--confirm-write/--confirm-destructive and bypassPermissions.',
+    event
   );
 }
 
 function run(rawInput) {
-  try { return evaluate(JSON.parse(rawInput)) || rawInput; } catch { return rawInput; }
+  try {
+    const input = JSON.parse(rawInput);
+    setDenyContext({
+      guard: 'resend-write-guard', cwd: input.cwd, sessionId: input.session_id, agentId: input.agent_id,
+      tool: input.tool_name || 'Bash', command: input.tool_input?.command,
+    });
+    return evaluate(input) || rawInput;
+  } catch { return rawInput; }
 }
 
 if (require.main === module) {

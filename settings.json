@@ -418,6 +418,9 @@
       "EnterPlanMode"
     ],
     "ask": [
+      "Edit(//**/settings.json)",
+      "Edit(//**/settings.local.json)",
+      "Edit(//**/managed-settings.json)",
       "Bash(git push --force:*)",
       "Bash(git push -f:*)",
       "Bash(git push --force-with-lease:*)",
