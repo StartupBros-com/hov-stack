@@ -9,4 +9,4 @@ Nothing to do.
 ## Details
 
 - After the user name, `wsl-cdp login` presses "Use your password", or "Other ways to sign in" and then that, when the page shows no password field.
-- After the password, it answers Yes to "Stay signed in?" and counts that as signed in, unless the next page asks for a code or an approval. No other question is answered.
+- After the password, it answers Yes to "Stay signed in?". It then also counts a sign-out in a closed menu as proof that you are in; with none, or when the page still wants something, it says to read the page.

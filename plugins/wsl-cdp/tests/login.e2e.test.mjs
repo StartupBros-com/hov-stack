@@ -86,6 +86,14 @@ const SITES = {
     next: { "/login": "/first", "/password": "/stay", "/stay": "/account" },
   },
   asks2: { "/login": form(USER + PW), "/stay": page('<form method="post"><h1>Stay signed in?</h1><button>Yes</button></form>'), "/wait": page("<p>Check your email to approve this device."), next: { "/login": "/stay", "/stay": "/wait" } },
+  asks4: { "/login": form(USER + PW), "/stay": page('<form method="post"><h1>Stay signed in?</h1><button>Yes</button></form>'), "/more": page('<h1>More information required</h1><a href="/logout" style="display:none">Sign out</a>'), next: { "/login": "/stay", "/stay": "/more" } },
+  asks5: { "/login": form(USER + PW), "/stay": page('<form method="post"><h1>Stay signed in?</h1><button>Yes</button></form>'), "/oops": page("<h1>Something went wrong</h1>"), next: { "/login": "/stay", "/stay": "/oops" } },
+  faq: { "/login": form(USER + PW), "/help": page('<section><h2>Stay signed in?</h2><button>Read more</button></section><form method="post">Was this helpful? <button>Yes</button></form>'), next: { "/login": "/help" } },
+  faq2: { "/login": form(USER + PW), "/help": page('<a href="/logout">Sign out</a><form method="post"><h2>Stay signed in?</h2><button>Yes</button></form>'), next: { "/login": "/help" } },
+  late: {
+    "/login": page(`<h1>Sign in</h1><div id="app"><form onsubmit="event.preventDefault(); setTimeout(() => { location = '/password'; }, 3500)"><input type="email" name="email"><button>Next</button></form></div><a href="/recover">Try another way</a>`),
+    "/password": form(PW), "/recover": page("recover your account"), next: { "/password": "/home" },
+  },
   asks3: { "/login": form(USER + PW), "/keep": page('<form method="post"><h1>Delete old files?</h1><button>Yes</button></form>'), next: { "/login": "/keep" } },
   stuck: { "/login": form(`<h1>Sign in</h1>${USER}`, "Next"), "/first": page('<button type="button">Use your password</button>'), next: { "/login": "/first" } },
   // Refusals, in the shapes sites give them.
@@ -246,6 +254,14 @@ const onceOnly = (name, says, outcome, times = 1) => async () => {
   assert.deepStrictEqual([passwords(name), outcomes(name)], [times, outcome]);
   assert.ok(!seen.some((x) => x.host.startsWith(`${name}.`) && x.body.includes(CODE)), "no code was sent");
 };
+// The password was right, so a later call may send it again; it is no success.
+const notIn = (name) => async () => {
+  const r = await login(name);
+  assert.strictEqual(r.code, 1, r.out);
+  assert.match(r.err, /took the saved login and was told to stay signed in, but nothing on the page shows/);
+  assert.deepStrictEqual(outcomes(name), ["sent", "accepted"]);
+  assert.doesNotMatch((await login(name)).err, /not sent again/);
+};
 const leavesAlone = (name, says) => async () => {
   const r = await login(name);
   assert.strictEqual(r.code, 1, r.out);
@@ -271,9 +287,24 @@ const CASES = {
     assert.strictEqual(r.code, 0, r.err);
     assert.match(r.out, /\/account and was told to stay signed in/);
     assert.deepStrictEqual(posts("asks"), [["/login", { loginfmt: both.user }], ["/password", { pw: PASSWORD }], ["/stay", { keep: "Yes" }]]);
-    assert.deepStrictEqual(outcomes("asks"), ["sent", "signed-in"]);
+    assert.deepStrictEqual(outcomes("asks"), ["sent", "accepted", "signed-in"]);
   },
-  "an approval still to give after Stay signed in?": onceOnly("asks2", /nothing on the page shows that you are signed in/, ["sent"]),
+  "an approval still to give after Stay signed in?": notIn("asks2"),
+  "more asked for after Stay signed in?, with a sign-out in a closed menu": notIn("asks4"),
+  "an error after Stay signed in?": notIn("asks5"),
+  "a Yes near Stay signed in? that answers something else": async () => {
+    await onceOnly("faq", /nothing on the page shows that you are signed in/, ["sent"])();
+    assert.deepStrictEqual(posts("faq"), [["/login", both]]);
+  },
+  "a page that shows you signed in is asked nothing more": async () => {
+    assert.strictEqual((await login("faq2")).code, 0);
+    assert.deepStrictEqual([posts("faq2"), outcomes("faq2")], [[["/login", both]], ["sent", "signed-in"]]);
+  },
+  "a user name still on its way, beside Try another way": async () => {
+    const r = await login("late");
+    assert.strictEqual(r.code, 0, r.err);
+    assert.ok(!seen.some((x) => x.host.startsWith("late.") && x.url === "/recover"), "the link was not pressed");
+  },
   async "a Yes to some other question is not pressed"() {
     await onceOnly("asks3", /nothing on the page shows that you are signed in/, ["sent"])();
     assert.deepStrictEqual(posts("asks3"), [["/login", both]]);
