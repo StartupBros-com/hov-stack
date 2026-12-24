@@ -222,6 +222,15 @@ running when the file changed keeps the old text until it restarts:
   look through cgroupfs after the call finds nothing; to confirm a call was
   bounded, read the user journal, which records each scope starting and
   stopping (`journalctl --user | rg -F hov-tool`).
+  The scopes go in `hovtools.slice`, not the default `app.slice`, so that `nice`
+  works between commands. Services in `app.slice` make systemd turn on the
+  processor controller there, which gives every scope an equal share whatever the
+  niceness inside it. Measured 2026-12-24 on four processors, three rounds: a
+  2.7 s command took 7.8 to 10.8 s beside twelve `nice -n 19` loops in
+  `app.slice`, and 2.7 s beside the same loops in a slice of their own. Never set
+  a `CPUWeight` or `CPUQuota` on a unit in `hovtools.slice`: one such unit turns
+  the controller on for all of them. Under load the commands as a group
+  and the services in `app.slice` as a group now get equal shares.
 - **In a native pool** (the shell's cgroup ends in `/claude-code-bash`), it
   writes the pool's `memory.swap.max` when the value differs. The pool is
   shared by every session using it, so the last value written wins.

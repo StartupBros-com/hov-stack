@@ -212,13 +212,15 @@ _hov_tool_scope() {
   local _ht_peer=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/scripts/tool-scope-peer.py _ht_try_peer=1 _ht_wait=0 _ht_peer_err=''
   _ht_pid=${BASHPID:-$$}
   _ht_unit=hov-tool-$_ht_pid-$RANDOM$RANDOM.scope
+  # A slice of their own, or `nice` does nothing: in app.slice each scope gets an equal share
+  # of the processor whatever the niceness inside it (harness/wsl-memory-bounds.md).
   set -- MemoryMax t "$_ht_mem" TasksMax t 18446744073709551615 \
     CollectMode s inactive-or-failed OOMPolicy s continue \
-    Description s "hov-stack capped tool command"
-  _ht_n=6
+    Description s "hov-stack capped tool command" Slice s hovtools.slice
+  _ht_n=7
   if [ -n "$_ht_swap" ]; then
     set -- "$@" MemorySwapMax t "$_ht_swap"
-    _ht_n=7
+    _ht_n=8
   fi
   # Split the startup budget: up to 1 s per transport (including connect), then one 250 ms
   # placement check. A late first request and its retry always use the same name and fail mode.
