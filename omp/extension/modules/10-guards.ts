@@ -46,7 +46,8 @@ export function hookPayload(call, event, ctx, env = process.env) {
     session_id: sessionId,
     transcript_path: transcriptPath,
     cwd: (ctx && ctx.cwd) || process.cwd(),
-    permission_mode: "bypassPermissions",
+    // Not Claude Code's bypass mode: omp puts a hook's ask on screen itself, so guards must not refuse instead.
+    permission_mode: "default",
     hook_event_name: "PreToolUse",
     tool_name: call.tool_name,
     tool_input: call.tool_input,

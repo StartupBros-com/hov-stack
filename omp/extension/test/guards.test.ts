@@ -119,6 +119,14 @@ test("settings-guard asks before an edit to Claude Code's settings, and omp asks
   blocked(await decide(h, "write", { path: target, content: "{}" }, { ctx: no }), /not confirmed/);
 });
 
+test("a send that also writes a file is asked on omp's screen, not refused", async () => {
+  const h = scratchHome();
+  const command = "discord-cli send 1 --content-file f --confirm-write > out.json";
+  blocked(await decide(h, "bash", { command }), /needs a yes.*writes to Discord/);
+  const yes = ctxFor(h.cwd, { hasUI: true, ui: { confirm: async () => true } });
+  assert.equal(await decide(h, "bash", { command }, { ctx: yes }), undefined);
+});
+
 test("an edit to omp's own config files asks first", async () => {
   const h = scratchHome();
   const overlay = path.join(h.home, "hov-omp.yml");
@@ -287,7 +295,7 @@ test("the payload carries what Claude Code's hooks read, subagents included", as
   assert.equal(p.agent_type, "hov-reader");
   assert.equal(p.transcript_path, "/dev/null");
   assert.equal(p.tool_use_id, "call-1");
-  assert.equal(p.permission_mode, "bypassPermissions");
+  assert.equal(p.permission_mode, "default");
   assert.equal(p.cwd, h.cwd);
   const main = hookPayload({ tool_name: "Bash", tool_input: {} }, event("bash", {}), ctxFor(h.cwd), {});
   assert.equal(main.session_id, "omp-test-session");

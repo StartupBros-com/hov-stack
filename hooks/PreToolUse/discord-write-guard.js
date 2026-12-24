@@ -3,11 +3,12 @@
  * Asks only when a command executes discord-cli / discord_cli.py (directly,
  * through python -m discord_cli, a wrapper, a shell, or eval of a held string)
  * with a write verb (send, edit, delete), an api call whose method is not a
- * literal GET, or a verb or method that cannot be read statically. Never
- * denies; every other command passes through, and so do a write verb's --help
+ * literal GET, or a verb or method that cannot be read statically. It denies
+ * only where askShell() does (bypass mode, a command that also writes a file);
+ * every other command passes through, and so do a write verb's --help
  * and a send or edit in a channel the operator listed in the private overlay's
  * `discord-no-ask-channels` (one ID per line; delete and api still ask there).
- * --confirm-write is not human approval, so the ask holds under
+ * --confirm-write is not human approval, so the guard holds under
  * bypassPermissions. Renamed
  * copies, python -c, shells outside SHELLS, exec -a, brace-expanded verbs,
  * script files read from stdin, and raw API clients remain outside this
@@ -37,7 +38,8 @@ const {
   segments, commandShape, shellPayload, lex, withoutSingleQuotedLiterals,
   DISCORD_WRITE_TAIL: WRITE_TAIL, DISCORD_WRITE_RE: WRITE_RE,
 } = require('./whatsapp-guard');
-const { ask } = require('../lib/pretooluse-decision');
+const { setDenyContext } = require('../lib/pretooluse-decision');
+const { askShell } = require('../lib/bypass-ask');
 const { executedPieces, NestingTooDeep, hasTokenSpan } = require('../lib/heredoc-scan');
 const { writeHookOutput } = require('../lib/hook-output');
 
@@ -493,14 +495,22 @@ function evaluate(event, ctx) {
     writes = (err instanceof NestingTooDeep && /\bdiscord[-_]cli\b/.test(command)) || WRITE_RE.test(command);
   }
   if (!writes) return null;
-  return ask(
+  return askShell(
     'This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call), or its verb, method or channel cannot be read statically. ' +
-    'Human approval is required for the exact Bash command even with --confirm-write and bypassPermissions.'
+    'Human approval is required for the exact Bash command even with --confirm-write and bypassPermissions.',
+    event
   );
 }
 
 function run(rawInput) {
-  try { return evaluate(JSON.parse(rawInput)) || rawInput; } catch { return rawInput; }
+  try {
+    const input = JSON.parse(rawInput);
+    setDenyContext({
+      guard: 'discord-write-guard', cwd: input.cwd, sessionId: input.session_id, agentId: input.agent_id,
+      tool: input.tool_name || 'Bash', command: input.tool_input?.command,
+    });
+    return evaluate(input) || rawInput;
+  } catch { return rawInput; }
 }
 
 if (require.main === module) {

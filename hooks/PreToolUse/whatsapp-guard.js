@@ -28,7 +28,8 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { allow, ask, deny, setDenyContext } = require('../lib/pretooluse-decision');
+const { allow, deny, setDenyContext } = require('../lib/pretooluse-decision');
+const { askShell } = require('../lib/bypass-ask');
 const { writeHookOutput } = require('../lib/hook-output');
 const { executedPieces, NestingTooDeep, hasTokenSpan } = require('../lib/heredoc-scan');
 
@@ -1497,9 +1498,10 @@ function run(rawInput, ctx) {
       try {
         discordDecision = require('./discord-write-guard').evaluate(input, ctx);
       } catch {
-        // Classifier unavailable: never deny, but a literal named write still asks.
+        // Classifier unavailable: a literal named write still asks (askShell()
+        // refuses it where Claude Code would skip the question).
         if (DISCORD_WRITE_RE.test(command)) {
-          discordDecision = ask('This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call) and the Discord classifier is unavailable. Human approval is required for the exact Bash command.');
+          discordDecision = askShell('This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call) and the Discord classifier is unavailable. Human approval is required for the exact Bash command.', input);
         }
       }
     }
@@ -1512,7 +1514,7 @@ function run(rawInput, ctx) {
         resendDecision = require('./resend-write-guard').evaluate(input, ctx);
       } catch {
         if (RESEND_COMMAND_RE.test(command)) {
-          resendDecision = ask('This Resend CLI call runs a command and the Resend classifier is unavailable. Human approval is required for the exact Bash command.');
+          resendDecision = askShell('This Resend CLI call runs a command and the Resend classifier is unavailable. Human approval is required for the exact Bash command.', input);
         }
       }
     }
@@ -1523,7 +1525,7 @@ function run(rawInput, ctx) {
         dockerDecision = require('./docker-run-guard').evaluate(input, ctx);
       } catch {
         if (DOCKER_RUN_RE.test(command)) {
-          dockerDecision = ask('This command starts a container and the docker run classifier is unavailable. Human approval is required for the exact Bash command.');
+          dockerDecision = askShell('This command starts a container and the docker run classifier is unavailable. Human approval is required for the exact Bash command.', input);
         }
       }
     }
@@ -1562,11 +1564,12 @@ function run(rawInput, ctx) {
     if (askDecision) return askDecision;
 
     if (result.unsafe) {
-      return ask(
+      return askShell(
         'This wacli call is not provably local/read-only and can contact WhatsApp or ' +
           'mutate messages, chats, groups, profile state, or the linked-device session. ' +
           'Confirm the exact Bash command before it runs. For local reads, use ' +
-          '`wacli --store ' + CANONICAL_STORE + ' --read-only --json ...`.'
+          '`wacli --store ' + CANONICAL_STORE + ' --read-only --json ...`.',
+        input
       );
     }
     if (result.seen && result.exclusive) {
