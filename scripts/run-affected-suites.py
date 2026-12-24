@@ -213,10 +213,6 @@ PROTECTED_INPUTS: dict[str, tuple[str, ...]] = {
         "skills-patches/papers/scripts/paper_search.py",
     ),
     "tests/overlay-env.test.sh": ("lib/overlay.sh", "scripts/update-mcp-servers.sh"),
-    "tests/deferral-watchlist.test.sh": (
-        "scripts/deferral-watch.sh",
-        "harness/deferral-watchlist.tsv",
-    ),
     "tests/system-unit-render.test.sh": ("sync.sh", "systemd-system/zram-swap.service"),
     "tests/group-timeout.test.sh": ("scripts/lib/group-timeout.sh",),
     "tests/migration-targets.test.sh": (

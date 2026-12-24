@@ -27,7 +27,7 @@ tags:
 
 # A run ledger's mtime is not a liveness signal; read the timer's own last trigger and check for a wedged run
 
-> **Retired machinery (2026-10-18).** The dispatcher was removed by #1873 (teardown move 3, 2026-10-17): `dispatcher-tick.sh`, `dispatcher-tick.{service,timer}` and `dispatcher-status.sh` are gone, and the `dispatcher-stalled` watchlist row is now marked resolved. The `systemctl`/`journalctl` commands for `dispatcher-tick` below no longer resolve; `dispatcher-ledger.sh` and `claude-loop.sh` remain. The lesson still holds for any idle-capable producer: never read a log's mtime as liveness.
+> **Retired machinery (2026-10-18).** The dispatcher was removed by #1873 (teardown move 3, 2026-10-17): `dispatcher-tick.sh`, `dispatcher-tick.{service,timer}` and `dispatcher-status.sh` are gone, and the watchlist that held the `dispatcher-stalled` row, its runner and its trigger tests were deleted on 2026-12-24. The `systemctl`/`journalctl` commands for `dispatcher-tick` below no longer resolve; `dispatcher-ledger.sh` and `claude-loop.sh` remain. The lesson still holds for any idle-capable producer: never read a log's mtime as liveness.
 
 ## Problem
 
@@ -68,7 +68,7 @@ The ledger is run accounting, not a heartbeat. Rows are appended at claimed, lau
 ## Prevention
 
 - Before using any log's mtime as liveness, list every event that writes to it and ask whether the healthy idle state writes at all. If it does not, read the producer's own state surface instead (`systemctl --user show <unit>.timer -p LastTriggerUSec --value` here).
-- Keep both planted regressions in the trigger tests: the idle-backlog case (recent trigger, stale ledger, quiet) and the wedged case (recent trigger, a `launched` row 8 hours old with no terminal row, fired). `tests/test_deferral_watchlist_triggers.py` carries both and runs the committed row through the unchanged runner.
+- Keep both planted regressions in the trigger tests: the idle-backlog case (recent trigger, stale ledger, quiet) and the wedged case (recent trigger, a `launched` row 8 hours old with no terminal row, fired).
 - When a review says a rewrite removed a detection, name the specific failure mode it lost and either restore a signal for it or write down which other component owns it and at what latency.
 
 ## Related Issues
