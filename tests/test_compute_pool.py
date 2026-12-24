@@ -1060,6 +1060,13 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
     with open(d / "colab_calls.log", "a", encoding="utf-8") as fh:
         fh.write(json.dumps({"op": op, "payload": payload}) + "\\n")
 
+    def save(path, doc):
+        # whole or not at all, as the runner writes it: `job-status` reads this file while a job runs
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc), encoding="utf-8")
+        os.replace(tmp, path)
+
+
     def read_assignments():
         p = d / "assignments.json"
         return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else []
@@ -1110,7 +1117,7 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
         ep = "m-h100-job-1"
         if mode == "slow_assign":
             receipt["phase"] = "allocating"
-            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            save(receipt_path, receipt)
             (d / "asking").touch()
             for _ in range(600):
                 if (d / "grant").exists():
@@ -1120,18 +1127,18 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
         if mode == "no_answer":
             receipt.update({"state": "refused", "phase": "done", "cleanup_status": "not_allocated",
                             "grant_unsettled": True, "finished_at": "2027-01-15T08:01:00Z", "reason": "HTTP 503"})
-            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            save(receipt_path, receipt)
             print(json.dumps({"receipt": receipt}))
             sys.exit(0)
         if mode == "running":
             receipt.update({"runtime_id": ep, "state": "running", "phase": "running", "cleanup_status": "active"})
-            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            save(receipt_path, receipt)
             (d / "asking").touch()
             while not Path(payload["cancel_flag"]).exists():
                 time.sleep(0.05)
             time.sleep(1.0)
             receipt.update({"state": "cancelled", "phase": "done", "cleanup_status": "released", "stdout": "42 rows so far"})
-            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            save(receipt_path, receipt)
             print(json.dumps({"receipt": receipt}))
             sys.exit(0)
         if mode == "wrong_hw":
@@ -1147,7 +1154,7 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
                 "finished_at": "2027-01-15T08:01:00Z",
                 "reason": f"hardware verification failed: {reason}",
             })
-            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            save(receipt_path, receipt)
             print(json.dumps({"receipt": receipt}))
             sys.exit(0)
         actual = {"machine": "x86_64", "cpus": 26, "mem_total_bytes": 167 * 2**30,
@@ -1181,7 +1188,7 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
                 "after": {"balance_cu": 2725.00, "usage_rate_per_hr": 0.0, "active_assignments": 0, "observed_at": "2027-01-15T08:02:00Z"},
             },
         })
-        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+        save(receipt_path, receipt)
         print(json.dumps({"receipt": receipt}))
     else:
         print(json.dumps({"error": f"unexpected op {op}"}))
