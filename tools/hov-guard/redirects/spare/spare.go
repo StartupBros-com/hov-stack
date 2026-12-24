@@ -1282,7 +1282,7 @@ func short(store string) []string {
 // what a clean may take.
 var remade = func() map[string]bool {
 	names := map[string]bool{}
-	for _, name := range strings.Fields(`node_modules __pycache__ .pytest_cache .mypy_cache .ruff_cache .turbo .next .velite
+	for _, name := range strings.Fields(`node_modules __pycache__ .pytest_cache .mypy_cache .ruff_cache .turbo .next .astro .vite .velite
 		.svelte-kit .nuxt .parcel-cache .eslintcache dist build target coverage .coverage htmlcov .tox .venv venv next-env.d.ts .DS_Store`) {
 		names[name] = true
 	}
@@ -1493,7 +1493,7 @@ func grown(store string, added int64) {
 	}
 }
 
-// sweep removes the copies that are past their time, and the oldest when there are too many.
+// sweep removes the copies that are past their time, and some when there are too many.
 // It runs once an hour.
 func sweep(store string) {
 	mark := filepath.Join(store, ".swept")
@@ -1505,6 +1505,7 @@ func sweep(store string) {
 	}
 	type old struct {
 		dir  string
+		turn int // 0 for a loss nobody was told of, 1 for copies that can be made again, 2 for the only ones left
 		at   time.Time
 		size int64
 	}
@@ -1543,7 +1544,11 @@ func sweep(store string) {
 			}
 			size := weigh(path)
 			total += size
-			all = append(all, old{path, info.ModTime(), size})
+			turn := 2
+			if strings.HasSuffix(path, "-quiet") {
+				turn = 0
+			}
+			all = append(all, old{path, turn, info.ModTime(), size})
 		}
 		os.Remove(filepath.Join(dir, "taken")) // when it is empty
 		info, err := os.Stat(filepath.Join(dir, "state.json"))
@@ -1560,13 +1565,19 @@ func sweep(store string) {
 		}
 		size := weigh(filepath.Join(dir, "files"))
 		total += size
-		all = append(all, old{dir, info.ModTime(), size})
-	}
-	sort.Slice(all, func(i, j int) bool { // what nobody was told of goes first
-		if a, b := strings.HasSuffix(all[i].dir, "-quiet"), strings.HasSuffix(all[j].dir, "-quiet"); a != b {
-			return a
+		var of struct{ Top string }
+		text, _ := os.ReadFile(filepath.Join(dir, "state.json"))
+		turn := 1
+		if json.Unmarshal(text, &of) == nil && of.Top != "" {
+			if _, err := os.Stat(of.Top); errors.Is(err, fs.ErrNotExist) {
+				turn = 2
+			}
 		}
-		return all[i].at.Before(all[j].at)
+		all = append(all, old{dir, turn, info.ModTime(), size})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		a, b := all[i], all[j]
+		return a.turn < b.turn || a.turn == b.turn && a.at.Before(b.at)
 	})
 	for _, one := range all {
 		if total <= ceiling*3/4 {

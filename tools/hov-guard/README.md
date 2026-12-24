@@ -310,8 +310,8 @@ If the checker is missing, broken or slower than five seconds, the hook refuses 
 | One file | 5 MB |
 | One checkout | 1,000 files and 200 MB, the smallest first |
 | One folder outside any checkout | 50 MB, and only for the command that names it |
-| Time | 1 s to list a checkout; one that takes longer is left out for ten minutes. 2 s for all copying before one command |
-| All copies on the machine | 2 GB, the oldest go first; nothing is copied while the disk has less than 1 GB free |
+| Time | 1 s to list a checkout; one that takes longer is left out for ten minutes. 2 s to copy in one checkout, 4 s for all of them before one command |
+| All copies on the machine | 2 GB, those that can be made again go before files that are lost; nothing is copied while the disk has less than 1 GB free |
 | How long | two weeks |
 
 Folders a build or an installer makes again (`node_modules`, `dist`, `.venv` and the like) are left out, and so are the system's temporary folders, caches, the trash, `.pid` and `-shm` files, and names with a line break in them. A folder named `tmp` below the home folder is covered.

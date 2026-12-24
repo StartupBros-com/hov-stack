@@ -598,6 +598,28 @@ func TestCeiling(t *testing.T) {
 	}
 }
 
+// A loss the agent was told of is the only copy there is. Those of a project that is still
+// there can be made again, however new they are.
+func TestCeilingKeepsLosses(t *testing.T) {
+	top := shop(t)
+	put(t, top, "lost.csv", strings.Repeat("l", 3000)+"\n")
+	said := around(t, "s", top, "python3 -c 'import glob, os; [os.remove(f) for f in glob.glob(\"*.csv\")]'")
+	old := ceiling
+	ceiling = 8000
+	t.Cleanup(func() { ceiling = old })
+	other := filepath.Join(filepath.Dir(top), "other")
+	put(t, other, "start.txt", "start\n")
+	shell(t, other, "git init -q")
+	put(t, other, "new.csv", strings.Repeat("n", 7000)+"\n")
+	for range 2 {
+		Before(Event{Session: "s", Command: "make", Cwd: other})
+	}
+	restore(t, said)
+	if got := text(t, filepath.Join(top, "lost.csv")); len(got) != 3001 {
+		t.Fatalf("%d bytes back", len(got))
+	}
+}
+
 func TestStoreOfSomebodyElse(t *testing.T) {
 	top := shop(t)
 	Before(Event{Session: "s", Command: "make", Cwd: top})
