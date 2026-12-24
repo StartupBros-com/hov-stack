@@ -2,7 +2,8 @@
 name: ui-design
 description: >-
   Design rules and review method for front-end UI work. Use when building a
-  screen or component from a design image, Figma link or spec; reviewing a
+  screen or component from a design image, Figma link or spec; making the
+  showpiece or hero figure that shows what a product does; reviewing a
   page, prototype, flow or UI change for problems; fixing a visual problem
   someone reported; or polishing or tidying how a page looks, however small
   the change: spacing, colour, type, layout, accessibility or motion.
@@ -19,6 +20,7 @@ When the project has a design doc (`design/DESIGN.md`, `DESIGN.md`, or the one i
 | The work | Read |
 |---|---|
 | Building from a design image or Figma link | **Building from a design** below; add a row below only for a decision the design and the project leave open, such as the accessible markup for a control the project lacks |
+| The big figure at the top of a page that shows what a product or an idea does | **A showpiece figure** below |
 | Accessible names, focus, keyboard, contrast, hit areas, forms, reduced motion | `../better-accessibility/SKILL.md` |
 | Grouping, alignment, spacing, responsive layout, reading order | `../better-layout/SKILL.md` |
 | Type scale, line length, wrapping, numerals, font loading | `../better-typography/SKILL.md` |
@@ -54,6 +56,25 @@ Build from the image without waiting, and say in the reply that the Figma file, 
 Map every value onto the project's own tokens and components, using only the steps its theme defines. Read the theme file for them: a project that resets the scale keeps none of the framework's defaults. Each estimate goes to its nearest defined step, the sizes and insets of a control you build locally included, and the reply lists the rounding. The estimate belongs in the reply and the step in the code. When the design needs a component or variant the project lacks, build it locally from those steps and the existing tokens, leave the shared components unchanged and name the gap.
 
 The reply lists every value with no exact token: the estimate, written as "about 24px", and the step the build used. From an image they are estimates at the scale you stated, so write each one as an estimate beside its token; "matches" and "exact" are for values you read from a Figma file. Say the build was not compared with the design unless you rendered both and looked.
+
+## A showpiece figure
+
+Draw one real object or machine whose working is the idea. Boxes, arrows and labels say how a system is wired; a showpiece makes someone feel what it does.
+
+Think of several objects before choosing, and take the one where the point shows in the mechanism with nobody explaining it. For work that carries on when one account runs out: a carousel of glass tanks, where a dry tank swings away, a full one swings in, and the cups below never stop filling.
+
+Then make it readable at a glance:
+
+- A large headline states the point, and one live line in plain words says what is happening now.
+- The moment that carries the point is the biggest and brightest thing that moves. Cut any part that competes with it.
+- Solid, lit parts. Thin dark outlines on a dark page look refined up close and disappear at a normal distance.
+- Anything that stands for a person, an agent or a request looks like one without the caption. The product is the part that helps, never the part that does the damage.
+
+It loops without input, answers the pointer, works at 390 px wide, and holds still under reduced motion.
+
+Capture about once a second through a whole loop and look at every frame, at about 4x where parts crowd. Each one has to hold up as a still: no part covering a label, no caption ahead of its scene, no near-empty frame between two moments. Then show a fresh agent only the captures and ask what the product does. If it cannot tell, change the figure, not the caption.
+
+On a page that teaches steps, use a plain diagram instead: readers follow it better.
 
 ## Fixing a visual problem someone reported
 
