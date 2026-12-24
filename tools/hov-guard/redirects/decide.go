@@ -2115,7 +2115,6 @@ func (d *decider) find(run running, sh *shell) {
 	// whatever find hands it, which nothing here can place.
 	raw := run.raw[len(run.raw)-len(args):]
 	rm, tree := map[int]bool{}, map[int]bool{}
-	spares := slices.ContainsFunc(args, func(a word) bool { return strings.Contains(a.text, ".git") })
 	for i, a := range args {
 		if !a.known || !executes[a.text] {
 			continue
@@ -2181,7 +2180,7 @@ func (d *decider) find(run running, sh *shell) {
 			}
 		}
 		// In a checkout, one that leaves .git leaves the history, and the rest is copied first.
-		if !fires && spares && d.removal(run.cwd, placed, "").Reason == keep.Checkout {
+		if !fires && sparesGit(args) && d.removal(run.cwd, placed, "").Reason == keep.Checkout {
 			return
 		}
 		// What else there is to say about a recursive rm, the stand-in says.
@@ -2200,6 +2199,34 @@ func (d *decider) find(run running, sh *shell) {
 			what+" That folder is not written out in full in the command, so nothing can say what it is.",
 			"Use `rm -r` on the folder, which hov-guard checks when it runs, or write the path out in full.")
 	}})
+}
+
+var (
+	gitFolder = regexp.MustCompile(`(?:^|/)\.git$`)
+	gitInside = regexp.MustCompile(`(?:^|/)\.git/?\*$`)
+)
+
+// sparesGit reports a find that leaves .git alone and all that is in it. `! -name .git` by
+// itself does not: find goes into the folder, and nothing in there has that name.
+func sparesGit(args []word) bool {
+	top := false
+	for i, a := range args[1:] {
+		top = top || args[i].text == "-maxdepth" && a.text == "1"
+	}
+	for i, a := range args[1:] {
+		switch test := args[i].text; {
+		case strings.HasSuffix(test, "path") || strings.HasSuffix(test, "wholename"):
+			if gitInside.MatchString(a.text) {
+				return true
+			}
+			fallthrough
+		case strings.HasSuffix(test, "name"):
+			if gitFolder.MatchString(a.text) && (top || i+2 < len(args) && args[i+2].text == "-prune") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Only an unfiltered -L deletion needs this walk. The ordinary removal policy

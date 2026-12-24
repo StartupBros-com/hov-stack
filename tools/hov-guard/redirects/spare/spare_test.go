@@ -259,7 +259,22 @@ func TestGitPastItsStandIn(t *testing.T) {
 			}
 		})
 	}
+	// A folder that has the name of a word in the command is not a file the agent named.
+	for path, command := range map[string]string{
+		"bin/run.sh":      "/usr/bin/git checkout -q .",
+		"env/a.py":        "env -i PATH=/usr/bin:/bin git reset -q --hard",
+		"src/main/a.java": "/usr/bin/git reset -q --hard main",
+	} {
+		top := shop(t)
+		put(t, top, path, "one\ntwo\n")
+		shell(t, top, "git checkout -q -- app.ts; git branch -M main; git add "+path+"; git commit -qm x")
+		around(t, "s", top, "echo three >> "+path)
+		if said := around(t, "s", top, command); !strings.Contains(said, path) {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
 	for _, command := range []string{
+		"printf '#!/bin/sh\\nsed -i s/five/FIVE/ app.ts; git add app.ts\\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; /usr/bin/git commit -qam x; /usr/bin/git switch -q --detach HEAD~1",
 		"/usr/bin/git reset -q",
 		"/usr/bin/git stash -q; /usr/bin/git switch -qc other",
 		"/usr/bin/git commit -qam x; /usr/bin/git switch -q --detach HEAD~1",
@@ -1137,8 +1152,8 @@ func TestAnotherAgentsEditKept(t *testing.T) {
 	}{
 		{name: "one line changed again", edit: "s/price = 30/price = 98765/", then: "perl -pi -e 's/98765/2/' *.py"},
 		{name: "lines changed again", edit: "s/^line (.)$/cake $1/", then: "perl -pi -e 's/^cake/soup/' *.py"},
-		{name: "a commit and a reset in one", edit: "s/price = 30/price = 98765/", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard", told: true},
-		{name: "a line taken out, a commit and a reset", edit: "s/^line 7\n//", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard", told: true},
+		{name: "a commit and a reset in one", edit: "s/price = 30/price = 98765/", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard"},
+		{name: "a line taken out, a commit and a reset", edit: "s/^line 7\n//", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard"},
 		{name: "a line taken out, a commit and other work", edit: "s/^line 7\n//", then: "echo a > a; git add a; git commit -qm a; git checkout -q -- $(echo shop).py; echo more >> $(echo shop).py"},
 		{name: "only the indent", edit: "s/^line 7/    line 7/", then: "git checkout -q -- $(echo shop).py", told: true},
 		{name: "a pull", setup: upstream, edit: "s/price = 30/price = 98765/", then: "git rebase -q --autostash up", now: "price = 98765"},

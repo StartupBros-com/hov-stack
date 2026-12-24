@@ -665,7 +665,7 @@ func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func()
 	have := c.Files[one.path]
 	one.most = int64(len(is)) < have.Size/2
 	lacks, sure = erased(was, is, took.Command, ran)
-	back := ran && discards.MatchString(took.Command)
+	back := ran && discards.MatchString(took.Command) && !commits.MatchString(took.Command)
 	if have.Edit && (back || have.By != took.Session) {
 		held, ok := last()[one.path]
 		one.back = ok && back && bytes.Equal(plainEnds(is), plainEnds(held))
@@ -899,6 +899,8 @@ var (
 	// git reset --hard and the like say what they took and where it is, but not when they run
 	// past the stand-in for git: under sudo or `env -i`, or by the full path.
 	discards = regexp.MustCompile(`\bgit\b[^\n;|&]*\s(?:reset|checkout|restore|switch)\b`)
+	// Work can be in a commit in other words, when a hook of the project writes it anew.
+	commits  = regexp.MustCompile(`\bgit\b[^\n;|&]*\scommit\b`)
 	removing = regexp.MustCompile(`\b(?:rm|rmdir|rmtree|rmSync|unlink|shred|truncate|trash|remove|removedirs|delete)\b`)
 )
 
@@ -906,7 +908,7 @@ var (
 // in a folder for throwaway work: it is kept, but there is nothing to tell. So is a file of
 // its own that a formatter or a script wrote again.
 func (c *checkout) meant(ev Event, path string, was known, one loss) bool {
-	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit && (!one.back || c.spells(ev.Command, path))
+	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit && (!one.back || names(ev.Command, filepath.Base(path)))
 	if !own {
 		own, _ = scratch(c.Top)
 	}
