@@ -477,7 +477,7 @@ def read_lines(
 
     A job is (store file, decoded bytes the index has read, wanted line numbers), optionally followed
     by a seek checkpoint (store_off, content_off, first_line, skip_partial) pointing to a zstd frame
-    boundary at or before the earliest wanted line. When `extractor` names a `session-index-tantivy`
+    boundary at or before the earliest wanted line. When `extractor` names a `hov-search`
     binary, extraction runs in parallel in one native process using libzstd + SIMD newline scanning,
     falling back transparently to `zstd -dcq` if unavailable. Otherwise at most `readers` files are
     decoded at once, in job order. A line is yielded with None when it is longer than LINE_CAP, and

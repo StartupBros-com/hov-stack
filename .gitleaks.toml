@@ -26,8 +26,9 @@ paths = [
   # live key, a bearer token and generic secrets through redact() and asserts none survive.
   '''tests/hooks/papercut-log\.test\.js''',
   '''tests/test_stripe_api\.py''',
+  # Gone from the tree, but the scan reads the whole history, where it plants a fake live-key line.
   '''tests/test_memory_recall_eval\.py''',
-  # The memory-dream plugin's copy of the same test plants a fake live-key line in a note
+  # The memory-dream plugin's recall test plants a fake live-key line in a note
   # and asserts `sample` drops that note as sensitive.
   '''plugins/memory-dream/tests/test_recall_eval\.py''',
   '''tests/test_memory_mine\.py''',

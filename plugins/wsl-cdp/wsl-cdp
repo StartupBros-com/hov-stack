@@ -388,12 +388,24 @@ launch_argv() {
   # stop the OS-side updater (Omaha/BraveSoftwareUpdate scheduled tasks run
   # outside the browser); a staged swap still needs every instance of that
   # browser closed once (README: Brave update loop).
+  # The next two keep logins across a restart. Many sites sign you in with a
+  # cookie that has no expiry date, and a browser that starts after a normal
+  # close (window closed, Windows restarted) deletes every one of those:
+  #   --restore-last-session  Chromium keeps them only when it is reopening the
+  #     last session. It reopens the tabs too, as Brave does by default. Seeding
+  #     session.restore_on_startup in Preferences is not an option: Windows
+  #     builds tamper-check that key.
+  #   --disable-features=BraveCleanupSessionCookiesOnSessionRestore  Brave
+  #     deletes them even then (brave-core, profile_impl.cc) unless this is
+  #     off. Chrome and Edge ignore a feature name they do not know.
   printf '%s\n' \
     "--remote-debugging-port=$PORT" \
     "--user-data-dir=$WIN_PROFILE" \
     "--remote-allow-origins=*" \
     "--no-first-run" \
     "--no-default-browser-check" \
+    "--restore-last-session" \
+    "--disable-features=BraveCleanupSessionCookiesOnSessionRestore" \
     "--disable-sync" \
     "--disable-background-networking" \
     "--component-update-interval-in-sec=31536000" \

@@ -28,7 +28,11 @@ SCRIPTS = ROOT / "scripts"
 ARCHIVE_PY = SCRIPTS / "session-archive.py"
 SEARCH_PY = SCRIPTS / "session-search.py"
 EVIDENCE_PY = SCRIPTS / "session-search-evidence.py"
-TANTIVY_BIN = SCRIPTS / "session-index-tantivy" / "target" / "release" / "session-index-tantivy"
+# Built by CI's Rust job, which then runs this file; elsewhere the tests that need it skip.
+HOV_SEARCH_BIN = next(
+    (p for p in (ROOT / "tools" / "hov-search" / "target" / kind / "hov-search" for kind in ("debug", "release")) if p.is_file()),
+    None,
+)
 
 
 def load_script(name: str, path: Path):
@@ -116,7 +120,9 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
     def run_cli(self, *args: str, env_extra: dict | None = None) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         env = dict(env_extra or {})
-        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with mock.patch.dict(os.environ, env), mock.patch.object(
+            S, "TANTIVY_BIN", str(HOV_SEARCH_BIN or S.TANTIVY_BIN)
+        ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = S.main(["--store", str(self.store_dir), "--index", str(self.index_dir), *args])
         return code, out.getvalue(), err.getvalue()
 
@@ -279,7 +285,7 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual([s["session"] for s in data["sessions"]], [U1])
 
-    @unittest.skipUnless(TANTIVY_BIN.is_file(), "session-index-tantivy release binary not built")
+    @unittest.skipUnless(HOV_SEARCH_BIN, "tools/hov-search is not built")
     def test_tantivy_backend_end_to_end_phrases_wildcards_aggregate_and_stale_rebuild(self):
         long_pad = "filler " * 4500
         self.write_src(
@@ -329,6 +335,10 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         dr = json.loads(out)
         self.assertTrue(dr["dry_run"] and dr["valid"])
         self.assertEqual(dr["explanation"]["query_type"], "wildcard")
+        # A query that opens with a minus is words to explain, not an option.
+        code, out, err = self.run_cli("--backend", "tantivy", "search", "-stripe auth*", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["explanation"]["original_query"], "-stripe auth*")
 
         # 6. Cross-format STALE detection: switching back to python backend triggers automatic rebuild!
         code, out, err = self.run_cli("--backend", "python", "index", "--json")
@@ -336,6 +346,22 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         summary = json.loads(out)
         self.assertEqual(summary["rebuilt"], 1)
         self.assertEqual(summary["indexed"], 2)
+
+    def test_a_host_with_no_index_starts_on_the_one_hov_search_reads(self):
+        xdg = self.root / "xdg-new"
+        tantivy, fmt3 = xdg / "session-search-tantivy", xdg / "session-search-fmt3"
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(xdg)}, clear=True):
+            with mock.patch.object(S, "find_tantivy_bin", return_value=None):
+                self.assertEqual(S.default_index(), str(fmt3))
+            with mock.patch.object(S, "find_tantivy_bin", return_value="/x/hov-search"):
+                self.assertEqual(S.default_index(), str(tantivy))
+                self.assertEqual(S.backend_for_index(str(tantivy)), "tantivy")
+                self.assertIsNone(S.backend_for_index(str(fmt3)))
+                # Only the older index: keep it, so a search never meets a half-built one.
+                fmt3.mkdir(parents=True)
+                (fmt3 / "driver.sqlite3").write_bytes(b"")
+                self.assertEqual(S.default_index(), str(fmt3))
+                self.assertEqual(S.default_index("tantivy"), str(tantivy))
 
     def test_auto_selects_built_tantivy_index_and_honours_python_rollback(self):
         fake_xdg = self.root / "xdg"
@@ -364,7 +390,7 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         ):
             self.assertEqual(S.default_index(), str(fake_xdg / "session-search-fmt3"))
 
-    @unittest.skipUnless(TANTIVY_BIN.is_file(), "session-index-tantivy release binary not built")
+    @unittest.skipUnless(HOV_SEARCH_BIN, "tools/hov-search is not built")
     def test_tantivy_exact_proximity_matches_fmt3_order(self):
         gap = "noise " * 50
         # U1: high-TF scattered words (wins pure BM25, E=0)
@@ -405,7 +431,7 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         hits_bm25 = json.loads(out)["hits"]
         self.assertEqual([h["session"] for h in hits_bm25], [U1, U2])
 
-    @unittest.skipUnless(TANTIVY_BIN.is_file(), "session-index-tantivy release binary not built")
+    @unittest.skipUnless(HOV_SEARCH_BIN, "tools/hov-search is not built")
     def test_native_extract_lines_matches_zstd_on_multiframe_seek_and_cap(self):
         big = ("alpha " * 300).strip()
         raw = b"".join(
@@ -427,7 +453,7 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         finally:
             arch.close()
 
-        idx = S.Index(str(self.index_dir), str(TANTIVY_BIN), readonly=True)
+        idx = S.Index(str(self.index_dir), str(HOV_SEARCH_BIN), readonly=True)
         try:
             cp = idx.seek_checkpoint(S.file_name("claude", f"{U1}.jsonl", 1), 18)
         finally:
@@ -442,7 +468,7 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         with S.contextlib.closing(S.EVIDENCE.read_lines(jobs, A.ZSTD, deadline)) as r_zstd:
             want = sorted(list(r_zstd))
         with S.contextlib.closing(
-            S.EVIDENCE.read_lines(jobs, A.ZSTD, deadline, extractor=str(TANTIVY_BIN))
+            S.EVIDENCE.read_lines(jobs, A.ZSTD, deadline, extractor=str(HOV_SEARCH_BIN))
         ) as r_native:
             got = sorted(list(r_native))
         self.assertEqual(got, want)

@@ -135,8 +135,7 @@ lookout was wired on 2026-10-06 and removed on 2026-11-14 on the operator's
 verdict. Every six main-thread model steps it asked one tool-less fork of the
 session whether there was something the operator should know and might miss, and
 showed a yes above the prompt: a house-written stand-in for Claude Code's
-built-in you-should-know, which is enabled in `enabledPlugins` but never loads
-on this host. The operator retired it once before, on 2026-10-26 in the repo
+built-in you-should-know, which never loaded on this host. The operator retired it once before, on 2026-10-26 in the repo
 this stack was copied from, about 14 hours after the copy was taken, so the copy
 kept it registered and it loaded in every session until this removal. Its last
 version is in git history at `3dbbb6e` (`mods/lookout/`). `sync.sh

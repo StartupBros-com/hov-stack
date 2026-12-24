@@ -22,7 +22,7 @@ wsl-cdp text TAB        # read the page as the agent sees it
 wsl-cdp screenshot FILE TAB   # PNG through the agent's eyes
 ```
 
-Log the agent profile into a site once; sessions persist across restarts and reboots.
+Log the agent profile into a site once; sessions persist across restarts and reboots, until the site itself ends them. That includes sites whose login cookie has no expiry date, which a browser normally forgets when it closes: `up` launches with switches that keep those, and reopen the last tabs. A browser you start some other way on this profile, without them, forgets those logins.
 
 > [!WARNING]
 > **A CDP debug port is full control of that browser profile.** Any process that can reach `127.0.0.1:9223` (and any process on Windows that can reach the browser's loopback port) can read and act as every account that profile is logged into. wsl-cdp mitigates by design: the browser only ever listens on loopback, the portproxy is closed to the LAN by a firewall rule scoped to the WSL NAT range, and everything runs in a **dedicated profile**. The mitigation that matters most is still yours: **log the agent profile into only what agents should touch. Never your primary profile, never banking, never anything with irreversible sends.** If you point agents at pages you don't control, treat page content as untrusted input (prompt injection against an authenticated session is the live threat model).
@@ -111,7 +111,7 @@ Every agent session on the machine drives the same browser, so a tab nobody clos
 - **Finding out.** Each automatic close, reuse and relink is one line in `~/.local/state/wsl-cdp/tabs.log`. A command given the id of a tab the pass closed says so, with the reason, where its text was saved if it was, and the address to open again. `tabs --long` and `gc` say on stderr what the tabs with no record are and point at `chrome://discards`, which shows which tabs the browser discarded.
 - **Is the session still running?** A session's tabs close 6 hours after its process is gone. From 0.7.0 a session whose process changed, as on a resume, still counts as running while Claude Code's registry (`~/.claude/sessions/<pid>.json`, or `WSL_CDP_SESSIONS_DIR`) names it under a running process.
 
-Tabs restored by a browser restart come back under new ids, so they have no record and are never closed automatically.
+Tabs restored by a browser restart come back under new ids. One that loads has no record and is never closed automatically. One the browser leaves unloaded until a person shows it looks like a discarded tab, so it can keep the record it had before the restart (see above) and then closes under the usual rules; a tab a person opened never had one.
 
 **Exit codes:** `0` ok · `1` chain/forwarder down (or a CDP call failed after the chain proved healthy) · `2` usage error / invalid argument / unknown flag · `3` end-to-end check failed. Unknown flags and stray arguments are rejected loudly rather than ignored, so a wrong guess never returns a false success.
 

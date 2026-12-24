@@ -2124,7 +2124,7 @@ class FormatTests(unittest.TestCase):
         with mock.patch.dict(
             os.environ,
             {"HOME": "/tmp/home-for-test", "XDG_DATA_HOME": "/tmp/xdg-data-for-test"},
-        ):
+        ), mock.patch.object(S, "find_tantivy_bin", return_value=None):
             os.environ.pop("SESSION_SEARCH_DIR", None)
             os.environ.pop("SESSION_SEARCH_BACKEND", None)
             got = S.default_index()
@@ -2138,14 +2138,17 @@ class FormatTests(unittest.TestCase):
             self.assertEqual(S.default_index(), "/tmp/elsewhere-for-test")
 
     def test_help_names_the_default_index_folder(self):
-        folder = "${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3"
+        base = "${XDG_DATA_HOME:-~/.local/share}/session-search-"
         self.assertIsNotNone(S.__doc__)
         assert S.__doc__ is not None
-        self.assertIn("Index: $SESSION_SEARCH_DIR, else " + folder + ".", S.__doc__)
+        self.assertIn(
+            f"else {base}tantivy (the one hov-search reads) where hov-search is installed, else {base}fmt3.",
+            " ".join(S.__doc__.split()),
+        )
         index_help = next(
             a.help for a in S.build_parser()._actions if a.dest == "index"
         )
-        self.assertIn(folder + ")", index_help)
+        self.assertIn(f"{base}tantivy where hov-search is installed, else {base}fmt3)", index_help)
 
 
 if __name__ == "__main__":
