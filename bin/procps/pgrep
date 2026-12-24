@@ -1,0 +1,5 @@
+#!/bin/sh
+# Passes straight through to procps. Claude Code now does what the stand-in here did, but a shell that was
+# running when it was retired (2026-12-24) remembers this path, and a missing file would end its wait loop as if
+# the target had finished. Delete all three names once no shell from before then is alive.
+exec "/usr/bin/${0##*/}" "$@"

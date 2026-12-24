@@ -228,7 +228,7 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > pass) an
   assert.strictEqual(rRaw.status, 0);
   assert.strictEqual(hovHooks.classifyOutput(rRaw.stdout, forcePush).rank, 4, 'git-guard-raw ignores hook-flags');
 
-  // BASH_ALL_SCRIPTS lists the 5 Bash-only guards bash-all runs
+  // BASH_ALL_SCRIPTS lists the 4 Bash-only guards bash-all runs
   assert.strictEqual(hovHooks.BASH_ALL_SCRIPTS.length, 4);
   for (const rel of hovHooks.BASH_ALL_SCRIPTS) {
     assert.ok(manifest.NATIVE_HOOK_SOURCES.includes(rel), `BASH_ALL_SCRIPTS member missing from manifest: ${rel}`);
@@ -249,6 +249,10 @@ test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > pass) an
     mkPayload('ALLOW_RUNNER_CTL=1 sudo systemctl restart actions.runner.org.r1.service && git push --force origin main'),
   );
   assert.strictEqual(hovHooks.classifyOutput(denyBeatsRunnerAllow, '').rank, 4, `expected deny > allow, got ${denyBeatsRunnerAllow}`);
+
+  // A later, stronger verdict replaces an earlier one: whatsapp-guard asks, then runner-guard denies.
+  const laterDeny = hovHooks.runBashAll(mkPayload('wacli send text --to x --message hi; kill -9 -1226368'));
+  assert.strictEqual(hovHooks.classifyOutput(laterDeny, '').rank, 4, `expected a later deny > an earlier ask, got ${laterDeny}`);
 
   const minimalEnv = buildEnv({ HOOK_PROFILE: 'minimal' });
   const rMin = spawnSync(REAL_NODE, [HOV_HOOKS_JS, 'git-guard'], { env: minimalEnv, input: forcePush, encoding: 'utf8' });
