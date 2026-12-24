@@ -10,7 +10,7 @@ rm: /home/user is the home folder, or a folder that holds it.
 rm: If a variable was empty or a path came out wrong, print the path and name the folder you meant.
 ```
 
-A check that reads only the command an agent types sees `make clean`. This one also stands in for `rm`, `git`, `terraform`, `kubectl` and the other cloud tools you have, so it sees what a script really calls, with the paths filled in.
+A check that reads only the command an agent types sees `make clean`. This one also stands in for `rm`, `git`, `terraform`, `kubectl`, `aws` and most of the big cloud tools, so it sees what a script really calls, with the paths filled in. Smaller tools, such as `supabase` and `wrangler`, are checked only when the agent types them. A script may still delete a single server or disk at AWS, Google, Azure or DigitalOcean.
 
 It works in every permission mode, `bypassPermissions` included.
 
@@ -30,6 +30,8 @@ It runs on Linux, macOS and WSL, and needs Claude Code 2.1.295 or later. There i
 If you installed the whole harness with `./setup`, it brings a copy of this guard that is off. If you turned that on (`HOV_GUARD_COMMANDS=on`), leave the plugin out.
 
 ## Coming from DCG
+
+[We scored the two on the same commands](https://houseofvibe.ai/blog/hov-guard-vs-dcg?utm_source=github&utm_medium=repo&utm_campaign=hov-stack). hov-guard stopped none of 97 ordinary ones, where DCG with its packs stopped 27. It also let through ten dangerous ones, of 87, that DCG with its packs caught. The note lists them: read that before you switch.
 
 1. Install hov-guard as above.
 2. Run `dcg uninstall`.
