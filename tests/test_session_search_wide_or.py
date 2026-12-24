@@ -72,3 +72,7 @@ class WideOrTests(unittest.TestCase):
         self.assertEqual(len(got[1]), 10)
         self.assertNotIn("alpha x beta", "\n".join(got[1]))
         self.assertTrue(any("rounds" in json.loads(line) for line in got[2].splitlines() if line.startswith("{")))
+
+
+if __name__ == "__main__":
+    unittest.main()
