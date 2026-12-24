@@ -31,7 +31,11 @@ If you installed the whole harness with `./setup`, it brings a copy of this guar
 
 ## Coming from DCG
 
-[We scored the two on the same commands](https://houseofvibe.ai/blog/hov-guard-vs-dcg?utm_source=github&utm_medium=repo&utm_campaign=hov-stack). hov-guard stopped none of 97 ordinary ones, where DCG with its packs stopped 27. It also let through ten dangerous ones, of 87, that DCG with its packs caught. The note lists them: read that before you switch. It also lets `curl … | sh` run, which DCG refuses most of the time.
+[We scored the two on the same commands](https://houseofvibe.ai/blog/hov-guard-vs-dcg?utm_source=github&utm_medium=repo&utm_campaign=hov-stack), and [three more guards beside them](../../tools/hov-guard/compare/README.md). Read both before you switch. The short of it:
+
+- **Everyday work that no guard was tuned on.** Of 87 dangerous commands hov-guard saved 67, and DCG with every pack 64. Of 97 ordinary ones hov-guard stopped none, and DCG with its packs 27.
+- **DCG's own tests.** Of 706 commands that lose something for good, DCG with its packs saves 676 and hov-guard 473. [What hov-guard lets through there](../../tools/hov-guard/compare/README.md#the-tests-of-other-guards) is mostly on purpose, but it is a longer list than DCG's.
+- **`curl … | sh`** runs with hov-guard. DCG refuses it most of the time.
 
 1. Install hov-guard as above.
 2. Run `dcg uninstall`.
@@ -130,4 +134,4 @@ It sends nothing anywhere. It keeps the program in the plugin's data folder, a l
 /plugin uninstall hov-guard@hov
 ```
 
-[How each check works](../../tools/hov-guard/README.md), and [how it compares with DCG](../../tools/hov-guard/compare/README.md), with what it misses.
+[How each check works](../../tools/hov-guard/README.md), and [how it compares with DCG and other guards](../../tools/hov-guard/compare/README.md), with what it misses.
