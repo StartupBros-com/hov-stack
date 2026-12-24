@@ -77,7 +77,7 @@ export const register: Register = on => {
   on('turn.start', async ($, e, next) => {
     if (e.agentId) {
       const id = e.agentId
-      await update($, agents, list => list.map(a => (a.id === id && a.status !== 'running' ? { ...a, status: 'running', endedAt: undefined, last: 'woken by a message' } : a)))
+      await update($, agents, list => list.map(a => (a.id === id ? woken(a) : a)))
     }
     return next(e)
   })
@@ -222,33 +222,38 @@ export const register: Register = on => {
   })
 }
 
-// Agents that started before this mod loaded: take them from the engine's own list, each once.
+// What the engine lists and the radar did not see start: each agent once, and again only if it is
+// running with no row (woken after its row was cleared). A row taken in this way also follows the
+// list afterwards, since the engine may end such an agent without a turn the radar can see.
 // Each check runs inside the update it guards, against that value as it is then: a spawn that
 // lands while the list call is pending must not give the same agent a second row.
 async function adopt($: EngineInterface) {
-  const listed = await $.agent.list()
+  const before = new Map((await read($, agents)).map(a => [a.id, a.status]))
+  const listed = (await $.agent.list()).map(a => ({ ...a, shown: SHOWN_AS[a.status] ?? 'running' })) // a state this map does not know is never called a failure
   let fresh: string[] = []
   await update($, seen, had => {
-    fresh = listed.map(a => a.id).filter(id => !had.includes(id))
-    return fresh.length > 0 ? [...had, ...fresh] : had
+    fresh = listed.filter(a => a.shown === 'running' || !had.includes(a.id)).map(a => a.id)
+    return [...had, ...fresh.filter(id => !had.includes(id))]
   })
-  if (fresh.length === 0) return
-  const taken = listed
-    .filter(a => fresh.includes(a.id))
-    .map((a): RadarAgent => ({
-      id: a.id,
-      description: a.description,
-      type: a.type,
-      status: SHOWN_AS[a.status] ?? 'running', // a state this map does not know is never called a failure
-      startedAt: Date.now(),
-      tools: 0,
-      last: a.status === 'running' ? 'running (started before the radar)' : a.status,
-      adopted: true,
-    }))
+  const said = (a: (typeof listed)[number]) => (a.status === 'running' ? 'running (started before the radar)' : a.status)
   await update($, agents, list => {
     const have = new Set(list.map(a => a.id))
-    return keep([...list, ...taken.filter(a => !have.has(a.id))])
+    const taken = listed
+      .filter(a => fresh.includes(a.id) && !have.has(a.id))
+      .map((a): RadarAgent => ({ id: a.id, description: a.description, type: a.type, status: a.shown, startedAt: Date.now(), tools: 0, last: said(a), adopted: true }))
+    const followed = list.map(row => {
+      const a = listed.find(l => l.id === row.id)
+      // A row that changed while the list call was pending is newer than the list.
+      if (!a || !row.adopted || row.status === a.shown || row.status !== before.get(row.id)) return row
+      return a.shown === 'running' ? woken(row) : { ...row, status: a.shown, endedAt: Date.now(), last: a.status }
+    })
+    return keep([...followed, ...taken])
   })
+}
+
+// A finished agent that is running again: its clock times this run, not the hours it sat idle.
+export function woken(a: RadarAgent, at = Date.now()): RadarAgent {
+  return a.status === 'running' ? a : { ...a, status: 'running', startedAt: at, endedAt: undefined, last: 'woken by a message' }
 }
 
 // Every running agent, and the first HISTORY finished ones in list order (newest spawned first).
