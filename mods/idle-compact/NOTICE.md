@@ -77,7 +77,8 @@ Per `harness/third-party-skill-vetting.md`:
   only. It registers none of the events the built-in guard holds back from a
   user's mod (`mods/README.md`, "Before building one"), and makes no file,
   process or network call of its own.
-- `claude plugin test` runs upstream's 34 tests against mocks: 34 pass.
+- `claude plugin test` runs upstream's 34 tests and the 4 local ones against
+  mocks: 38 pass.
 - It was loaded in throwaway sessions with no MCP servers. One, with the floor
   lowered, compacted after a minute idle. Another, with the floor lowered and
   `hooks/PreCompact/compact-preserve.js` as changed for this mod wired in,
@@ -86,9 +87,9 @@ Per `harness/third-party-skill-vetting.md`:
   that compaction, and the shell's completion started the session's next turn
   afterwards. Upstream's `tests/live.sh` was read, not run.
 
-Not checked: a compaction at the real 50-minute mark, and a compaction while a
-subagent is still running (upstream's `tests/live.sh` covers that case; it was
-not run here).
+Seen since: on 2026-12-23 a background session was compacted at the real
+50-minute mark. On 2026-12-24, with the delay cut to seconds, a terminal session
+was compacted while a subagent was mid-turn, and the subagent finished normally.
 
 ## Not vendored
 
