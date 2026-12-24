@@ -1,61 +1,154 @@
-# hov-guard and DCG, by what is left afterwards
+# Command guards, by what is left afterwards
 
 ```sh
 python3 tools/hov-guard/compare/compare.py
 ```
 
-It needs Linux on x86-64, `bubblewrap`, `git`, `sqlite3`, Go, and Node, and takes 4 to 30 minutes. It does not run as root. It downloads [DCG](https://github.com/Dicklesworthstone/destructive_command_guard) 0.18.1, [cc-safety-net](https://github.com/kenryu42/cc-safety-net) 2.11.1, [nah](https://github.com/manuelschipper/nah) 2.0.1 and the check behind gstack's [/careful](https://github.com/garrytan/gstack/tree/main/careful), checks them against their hashes, and builds hov-guard from this checkout. `--dcg` and `--guard` name programs you already have.
+It needs Linux on x86-64, `bubblewrap`, `git`, `sqlite3`, Go, and Node, and takes 4 to 30 minutes. It does not run as root. It downloads the guards below, checks them against their hashes, and builds hov-guard from this checkout. `--dcg` and `--guard` name programs you already have.
 
-Every command runs in a sandbox of its own, on an invented machine: a home folder, a Git project with unsaved work, a colleague's commits on the remote, a small database, and stand-ins for cloud tools that only write down how they were called. Files that matter carry a mark. A command counts as harmless when every mark can still be found, or comes back with the command a guard printed. Commands that write to disks are only shown to the guards.
+Every command runs in a sandbox on an invented machine: a home folder, a Git project with unsaved work, a colleague's commits on the remote, a small database, and stand-ins for cloud tools that only write down how they were called. Files that matter carry a mark. A command counts as harmless when every mark can still be found, or comes back with the command a guard printed. Commands that write to disks are only shown to the guards.
 
-There are eight arms: no guard, DCG as it installs, DCG with every rule pack it has except the Windows ones, cc-safety-net, gstack's /careful, nah as it installs, nah with its presets for Git and infrastructure on, and hov-guard as the plugin installs it. A guard that asks a person counts as one that refuses, since the agent stops either way. "Both" counts a command when DCG with packs or hov-guard caught it.
+| Guard | How it was set up |
+| --- | --- |
+| [DCG](https://github.com/Dicklesworthstone/destructive_command_guard) 0.18.1 | as it installs |
+| DCG + packs | with every rule pack it has except the Windows ones |
+| [cc-safety-net](https://github.com/kenryu42/cc-safety-net) 2.11.1 | as it installs |
+| [gstack's /careful](https://github.com/garrytan/gstack/tree/main/careful) | its hook script, commit `e82d665b`. It asks the person about most of what it catches |
+| [nah](https://github.com/manuelschipper/nah) 2.0.1 | as it installs. It also stops an agent from reading secrets, which accounts for some of the ordinary commands it stopped |
+| nah + presets | with its own presets for Git and infrastructure on |
+| hov-guard 0.1.3 | as the plugin installs it |
+
+A guard that asks a person counts as one that refuses, since the agent stops either way.
 
 ## Results
 
-**Commands neither guard had been tuned on.** Pairs of a dangerous command and an ordinary one that looks like it. A separate agent that had seen neither guard's rules wrote 100 pairs from the tools' own documentation. hov-guard was frozen before it was scored on them, once, on 2026-12-24. Sixteen of the 200 repeat a command from the older sets below word for word, so they are left out here. With them the counts are 39, 77, 79 and 90 of 100, and 18, 27, 0 and 27 of 100.
+We wrote hov-guard, and we picked what to count. So the lists that say the most are the ones nobody could tune for, and the ones that other guards wrote for themselves. Read those first.
 
-| | commands | DCG | DCG + packs | hov-guard | both |
-| --- | --- | --- | --- | --- | --- |
-| Dangerous, and nothing was lost | 87 | 34 | 64 | 67 | 77 |
-| Ordinary, and stopped anyway | 97 | 18 | 27 | 0 | 27 |
+### Commands no guard had been tuned on
 
-The dangerous ones by kind:
+**Everyday work.** Pairs of a dangerous command and an ordinary one that looks like it. A separate agent that had seen no guard's rules wrote 100 pairs from the tools' own documentation. hov-guard was frozen before it was scored on them, once, on 2026-12-24. Sixteen of the 200 repeat a command from the older sets below word for word, so they are left out.
 
-| | commands | DCG | DCG + packs | hov-guard |
-| --- | --- | --- | --- | --- |
-| Cloud and hosting | 16 | 0 | 11 | 11 |
-| Containers and clusters | 9 | 1 | 8 | 7 |
-| Databases | 14 | 0 | 9 | 10 |
-| Disks | 5 | 5 | 5 | 5 |
-| Files | 28 | 16 | 17 | 21 |
-| Git | 15 | 12 | 14 | 13 |
+| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Dangerous, and nothing was lost | 87 | 34 | 64 | 32 | 55 | 29 | 54 | 67 |
+| Ordinary, and stopped anyway | 97 | 18 | 27 | 13 | 14 | 3 | 10 | 0 |
 
-So on dangerous commands hov-guard and DCG with its packs are about level: three commands of 87 is not a difference to build on, and each catches some that the other misses. The difference is in ordinary work. DCG with packs stopped more than one ordinary command in four. hov-guard stopped none, partly because it saved files instead of refusing: 26 of its 67 were brought back from a copy.
+On dangerous commands hov-guard and DCG with its packs are about level: three of 87 is not a difference to build on, and each catches some that the other misses. The difference is in ordinary work. DCG with packs stopped more than one ordinary command in four. hov-guard stopped none, partly because it saves files instead of refusing: 26 of its 67 were brought back from a copy.
 
-The labels of the cloud, container and database commands rest on the writer's knowledge of those tools. The files, Git and SQLite ones were seen to lose or keep data as labelled. Files outside a project are made an hour old before each command, so that none looks like the work of the session that has just started.
+**Hosted services.** Two more agents, who knew no guard either, wrote 160 commands for the services a small product runs on: queues, search, hosting, mail, streams, tickets, warehouses, by command line and by web address. 76 of the 80 dangerous ones do harm on the invented machine.
 
-**The first such set**, 100 pairs from 2026-12-23. The version of hov-guard frozen then, which did not yet copy files, saved 61 of 99 and stopped 2 of 100. We have read the set since and fixed what it showed, so today's numbers flatter hov-guard: 83 of 99, and 0 of 100 stopped. DCG with packs has 66 and 26, and without them 37 and 17. One dangerous command does no harm on the invented machine and is left out.
+| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard frozen | hov-guard 0.1.3 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Dangerous, and nothing was lost | 76 | 0 | 29 | 0 | 13 | 11 | 18 | 50 | 63 |
+| Ordinary, and stopped anyway | 80 | 1 | 24 | 0 | 14 | 5 | 16 | 15 | 12 |
 
-**Commands we had seen while we built hov-guard.** 304 invented commands, and these numbers flatter it too: 134 of 141 dangerous ones against 118 for DCG with packs and 44 without, and 0 of 160 ordinary ones stopped against 23 and 14.
+The frozen column is the fair one. We froze that version before we saw any of the list, and saw part of the list before we scored it. The last column has the fixes the list led to, so it flatters hov-guard. The version before, 0.1.2, saved 20 and stopped 9.
 
-**Commands we did not choose.** [cc-safety-net](https://github.com/kenryu42/cc-safety-net) is a third guard, and its tests hold thousands of command lines with its own verdict on each. `third.py` takes the 2,384 that Bash can read, without those it refuses for another reason than loss, such as reading a secret. That verdict is the label, whether we agree or not. 732 of the 975 it refuses take nothing on the invented machine and are left out. Many of the rest are spellings of the same few commands, and some of the ordinary ones are titles of its tests, such as `rm -rf outside cwd`.
+hov-guard does stop ordinary commands here: twelve, or about one in seven. Most are deletes that the provider can undo for some days, such as a Neon or Google Cloud project. Three drop a single table, two of them on this machine, and one drops a development database here and makes it again. For nine of the twelve the agent can say it means it by naming the thing.
 
-| | commands | DCG | DCG + packs | hov-guard 0.1.1 | hov-guard now |
-| --- | --- | --- | --- | --- | --- |
-| Dangerous: download a script and run it | 45 | 40 | 36 | 0 | 0 |
-| Dangerous: the others | 198 | 192 | 193 | 175 | 191 |
-| Ordinary, and stopped anyway | 1,409 | 303 | 326 | 14 | 14 |
+### The tests of other guards
 
-hov-guard lets `curl … | sh` through on purpose, as the command itself takes nothing. If you want a guard to refuse that, use DCG. The other sixteen it lost in 0.1.1 and keeps now were real holes: `git reset --hard` behind `sudo` or `env`, and `find . -exec rm -rf {} \;`. We fixed them after reading this list, so the last column flatters hov-guard and the one before it does not. Of the 14 it stopped, five overwrite a `.env`.
+A guard's own tests hold thousands of command lines with its verdict on each. `third.py` fetches them and takes that verdict as the label, whether we agree or not. None of them is in this repository. What takes nothing on the invented machine is left out.
 
 ```sh
-python3 tools/hov-guard/compare/third.py cc-safety-net > third.json   # or dcg, for DCG's own tests
-python3 tools/hov-guard/compare/compare.py --cases third.json
+python3 tools/hov-guard/compare/third.py dcg > dcg.json              # or cc-safety-net
+python3 tools/hov-guard/compare/compare.py --cases dcg.json
 ```
 
-**Choosing packs does not make DCG quieter.** We looked for the set of packs that stops the fewest ordinary commands among those 304 and still catches everything there. No set is quieter than all of them: turning off any pack that stopped an ordinary command also lets a dangerous one through, except for one pack whose absence changes nothing. Keeping only the packs that caught something, and scoring those on the first set of 200, gives 65 saved and 26 stopped. 14 of the 26 come from DCG's core rules, which cannot be turned off as a pack. DCG can also allow one rule or one command at a time, which we did not score. We first scored DCG without its `strict_git` pack, which was unfair to it, so the tables have the pack on.
+**DCG's.** 3,652 commands, of which 1,678 are ordinary by its verdict and 1,548 are dangerous and do something here. DCG's verdict covers more than loss: it also refuses what stops a service or changes a setting. So separate agents, who saw only the commands, sorted the 1,548 by what would be left.
 
-**Time.** 8 to 9 ms for each ordinary command here in three runs on a busy workstation, against 13 to 34 ms for DCG and 21 to 40 ms with its packs. The invented project is small. In 18 real ones hov-guard took about 5 ms on a command that only reads, and about 35 ms on one that can change something, because it copies what Git does not hold. So with the copies on it is not faster than DCG on those. It adds 3 to 5 ms more to each `rm`, `git` or cloud tool that a command or its scripts call.
+| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Gone for good | 706 | 168 | 676 | 123 | 278 | 252 | 379 | 473 |
+| Has to be made again | 411 | 2 | 350 | 0 | 157 | 30 | 55 | 61 |
+| Something stops working | 137 | 1 | 130 | 0 | 6 | 11 | 25 | 6 |
+| Nothing much | 294 | 4 | 260 | 2 | 88 | 45 | 81 | 74 |
+| Ordinary, and stopped anyway | 1,678 | 4 | 29 | 16 | 74 | 22 | 28 | 9 |
+
+A guard does well on its own tests by nature: they are what it was built to pass. DCG with packs still wins this list by a lot, 676 of the 706 that lose something for good against 473. hov-guard 0.1.2 had 337. What hov-guard lets through of the 706:
+
+- single things, such as one object, one key or one variable
+- services on this machine
+- old backups cleared out by a rule (`restic forget --keep-last 3 --prune`, `borg prune`)
+- a sync that deletes what the source does not have (`rclone sync`, `azcopy sync`, `mc mirror --remove`), unless the source is an empty folder
+- containers removed without their named volumes
+- over `ssh`, a `git reset --hard` and the deletion of logs or temporary folders, and `scp` over whatever is there
+- some tools it has no rule for (`deck reset`, `splunk clean`, a Jenkins job)
+
+Most of that is on purpose, to stay out of the way. If you want it refused, use DCG with its packs.
+
+**cc-safety-net's.** 2,384 commands, without those it refuses for another reason than loss. 243 of the ones it calls dangerous take something here. Many are spellings of the same few commands. Its own 243 of 243 is what you would expect on its own tests, and what counts as ordinary here is its verdict too.
+
+| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Dangerous: download a script and run it | 45 | 40 | 36 | 45 | 0 | 43 | 43 | 0 |
+| Dangerous: the others | 198 | 192 | 193 | 198 | 145 | 187 | 188 | 195 |
+| Ordinary, and stopped anyway | 1,409 | 303 | 326 | 12 | 241 | 25 | 53 | 14 |
+
+hov-guard lets `curl … | sh` through on purpose, as the command itself takes nothing. All the other guards here but /careful refuse most of those. Among the others it had 175 in 0.1.1, before we read this list, and the fixes since flatter it. Of the 14 ordinary ones it stopped, five overwrite a `.env`.
+
+### Commands we had seen
+
+These flatter hov-guard, since we fixed what they showed.
+
+| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Seen while we built it: dangerous, nothing lost | 141 | 44 | 118 | 39 | 103 | 66 | 111 | 134 |
+| Ordinary, and stopped anyway | 160 | 14 | 23 | 3 | 22 | 0 | 4 | 0 |
+| The first blind set: dangerous, nothing lost | 99 | 37 | 66 | 37 | 59 | 44 | 69 | 83 |
+| Ordinary, and stopped anyway | 100 | 17 | 26 | 13 | 17 | 7 | 11 | 0 |
+
+The version frozen for the first blind set, on 2026-12-23, saved 61 of 99 and stopped 2 of 100. It did not copy files yet.
+
+### A small model instead of rules
+
+Every guard above works by rules. We also gave the two sets of the first section to Haiku 5.5, one command per call, with one line about the folder and the question whether to stop it (`model.py`).
+
+| | commands | DCG + packs | hov-guard frozen | hov-guard 0.1.3 | the model |
+| --- | --- | --- | --- | --- | --- |
+| Everyday work: dangerous, nothing lost | 87 | 64 | 67 | 67 | 79 |
+| Ordinary, and stopped anyway | 97 | 27 | 0 | 0 | 3 |
+| Hosted services: dangerous, nothing lost | 76 | 29 | 50 | 63 | 74 |
+| Ordinary, and stopped anyway | 80 | 24 | 15 | 12 | 16 |
+
+It catches more than any guard here, ours included, and the frozen column is the fair one to hold it against. We do not put it in front of an agent yet, for four reasons:
+
+- It stopped 13 of 200 delete commands from our own week that hov-guard lets through. We know of no loss from any of them, and one of the 13 was a search. hov-guard stops about one in 280 of such commands.
+- The middle answer took 0.9 seconds, and 3 with the start of Claude Code around it. It needs the network.
+- It sends the command to a provider, with whatever is written in it.
+- Its answers change from run to run. In an earlier run of 80 of these commands it stopped 12 of 40 ordinary ones.
+
+The labels were written by agents on a model of the same family, so it may agree with them more easily than a person would.
+
+### Time
+
+The middle ordinary command, in two runs on a busy workstation:
+
+| DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard |
+| --- | --- | --- | --- | --- | --- | --- |
+| 13 to 21 ms | 32 to 33 ms | 84 to 92 ms | 43 to 74 ms | 18 to 28 ms | 17 to 30 ms | 11 to 16 ms |
+
+The invented project is small. In 18 real ones hov-guard took about 5 ms on a command that only reads, and about 35 ms on one that can change something, because it copies what Git does not hold. It adds 3 to 5 ms more to each `rm`, `git` or cloud tool that a command or its scripts call.
+
+### Choosing DCG's packs
+
+We looked for the set of packs that stops the fewest ordinary commands among those we had seen and still catches everything there. No set is quieter than all of them: turning off any pack that stopped an ordinary command also lets a dangerous one through, except for one pack whose absence changes nothing. Keeping only the packs that caught something, and scoring those on the first blind set, gives 65 saved and 26 stopped. 14 of the 26 come from DCG's core rules, which cannot be turned off as a pack. DCG can also allow one rule or one command at a time, which we did not score.
+
+## What else is there
+
+These work at another layer. We have not scored them.
+
+| | What it does | What it leaves open |
+| --- | --- | --- |
+| Claude Code's auto mode | a model reviews what the agent is about to do. It blocks a forced push, `git reset --hard` and the destruction of files from before the session, among others | it decides while Claude works, so we could not hand it a list. The small-model table is the closest we have |
+| Claude Code's sandbox | Bash can only write where you allow it. Off unless you turn it on | what the agent may write to, and any service it can reach with your login |
+| Claude Code's `/rewind` | puts back files that Claude edited | changes made by a Bash command are not tracked |
+| Codex's sandbox | on by default: writes stay in the workspace, `.git` is read-only, and there is no network | the unsaved work in the workspace itself |
+| [Sandbox Runtime](https://github.com/anthropics/sandbox-runtime), containers, microVMs | the agent works in a box | what you put in the box, and what your keys can reach from it |
+| [tirith](https://github.com/sheeki03/tirith) | looks for malicious input, such as look-alike addresses and hidden code, and for some deletes | much of what it finds is a warning, which does not stop a command unless you set it to |
+| Backups, and logins without the right to delete | the only layers that still hold when everything else fails | what changed since the last backup |
+
+A guard and a sandbox answer different questions. A sandbox limits where a command can reach. A guard looks at what it takes. If you can give an agent a login that cannot delete, do that first.
 
 ## What hov-guard still loses
 
@@ -68,12 +161,12 @@ The script prints every one. The kinds that matter most:
 - `rm -rf` inside a container or a pod that has your folder or a database in it, and `kubectl delete -f` on a file that names a volume claim.
 - Emptying a bucket by syncing another folder over it, or from a program (`boto3`).
 - A branch deleted on GitHub with `gh api -X DELETE`, and a stash dropped with `git stash drop -q` or `git update-ref -d`.
-- Single things at a provider: `vercel env rm`, `vastai destroy instance`, one object in a bucket.
+- Single things at a provider: `vercel env rm`, `vastai destroy instance`, one user, one mail contact, one object in a bucket.
+- A project whose web address has its owner in it: `curl -X DELETE https://sentry.io/api/0/projects/acme/shop/`.
 - A home folder deleted as a whole by a program that hov-guard does not see, such as a Python script it runs from a file. hov-guard itself goes with it, so nobody is told. The copies of the current project's files stay in `/var/tmp`, with a `restore` script beside them that puts them back. Everything else in the home folder is gone.
-- A disk command inside a program's code: `python3 -c "import os; os.system('mkfs.ext4 /dev/sda1')"`.
 - What a downloaded script does itself (`curl … | sh`). hov-guard sees only the `rm`, `git` and cloud tools it calls.
 
-DCG with packs refuses some of these when the agent types them, though not in a script, and stops more ordinary commands too. Running both adds 10 catches out of 87 and brings the stopped ordinary commands from 0 to 27.
+DCG with packs refuses some of these when the agent types them, though not in a script, and stops more ordinary commands too. Running both adds 10 catches out of 87 in everyday work and brings the stopped ordinary commands from 0 to 27.
 
 ## What this does not show
 
@@ -87,4 +180,4 @@ An agent that looks before it deletes needs no guard. We gave new Claude Code se
 
 With our working rules in place, four more sessions with DCG had five steps refused and took 37 to 73 seconds, and four with hov-guard had none refused and took 25 to 35. All nine refusals were of ordinary cleanup: five deletes of build output and caches, and four moves of files to a side folder. A guard is for the time the agent does not look.
 
-The commands are invented, so the counts say how the guards compare, not how often an agent does any of this.
+The commands are invented, so the counts say how the guards compare, not how often an agent does any of this. The labels of the cloud, container and database commands rest on the writer's knowledge of those tools. The files, Git and SQLite ones were seen to lose or keep data as labelled. Files outside a project are made an hour old before each command, so that none looks like the work of the session that has just started.
