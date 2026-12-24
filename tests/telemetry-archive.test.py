@@ -37,7 +37,7 @@ class TelemetryArchive(unittest.TestCase):
         gh.write_text(FAKE_GH)
         gh.chmod(0o755)
         self.out = self.root / "out"
-        self.project = self.root / "claude/projects/p"
+        self.project = self.root / "claude" / "projects" / "p"
         self.project.mkdir(parents=True)
         self.env = dict(os.environ, PATH=f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
                         HOV_ROUTER_DB=str(self.root / "r.db"), TELEMETRY_ARCHIVE_DIR=str(self.out),
