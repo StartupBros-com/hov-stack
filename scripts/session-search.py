@@ -128,7 +128,9 @@ run (`deferred` and `busy=1` in its summary, exit 0). The command runs before th
 first work that waits (a stream or the one-time session index build), then
 every 30 seconds while work waits. With no command a run never waits on one.
 
-Index: $SESSION_SEARCH_DIR, else ${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3.
+Index: $SESSION_SEARCH_DIR, else ${XDG_DATA_HOME:-~/.local/share}/session-search-tantivy (the one
+hov-search reads) where hov-search is installed, else ${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3.
+A host that has only the second keeps using it until `--backend tantivy index` builds the first.
 Store: --store, else session-archive.py's own default.
 Environment: SESSION_SEARCH_MAX_SECONDS, SESSION_SEARCH_MAX_BYTES,
 SESSION_SEARCH_BATCH_BYTES, SESSION_SEARCH_MIN_FREE_BYTES, SESSION_SEARCH_BUSY_CHECK,
@@ -173,17 +175,18 @@ from typing import BinaryIO, Literal
 HERE = os.path.dirname(os.path.realpath(__file__))
 ARCHIVE_SCRIPT = os.path.join(HERE, "session-archive.py")
 BACKEND_SCRIPT = os.path.join(HERE, "session-index-backend.py")
+TANTIVY_FOLDER = "session-search-tantivy"
 TANTIVY_BIN = os.path.join(
-    HERE, "session-index-tantivy", "target", "release", "session-index-tantivy"
+    os.path.dirname(HERE), "tools", "hov-search", "target", "release", "hov-search"
 )
 
 
 def find_tantivy_bin() -> str | None:
-    """Locate the compiled session-index-tantivy binary, if installed on this host."""
+    """Locate hov-search, which answers the backend commands for a Tantivy index, if this host has it."""
     candidates = [
         TANTIVY_BIN,
-        shutil.which("session-index-tantivy"),
-        os.path.join(os.path.expanduser("~"), ".local", "bin", "session-index-tantivy"),
+        shutil.which("hov-search"),
+        os.path.join(os.path.expanduser("~"), ".local", "bin", "hov-search"),
     ]
     for path in candidates:
         if path and os.path.isfile(path) and os.access(path, os.X_OK):
@@ -201,11 +204,13 @@ def native_extractor(zstd_bin: str | None = None) -> str | None:
 
 
 def backend_for_index(folder: str) -> str | None:
-    """Inspect `<folder>/backend/manifest.json` to detect a built Tantivy index."""
+    """Which engine an index folder is for: its manifest says; with nothing built yet, its name does."""
     manifest = os.path.join(folder, "backend", "manifest.json")
     try:
         with open(manifest, encoding="utf-8") as fh:
             data = json.load(fh)
+    except FileNotFoundError:
+        return "tantivy" if os.path.basename(os.path.normpath(folder)) == TANTIVY_FOLDER else None
     except (OSError, ValueError):
         return None
     if isinstance(data, dict) and data.get("fmt") == "tantivy-1":
@@ -222,8 +227,8 @@ def resolve_backend(spec: str | None) -> str:
         if found:
             return found
         raise SystemExit(
-            "session-search: tantivy backend binary not found; build it with "
-            f"`cargo build --release --manifest-path {os.path.join(HERE, 'session-index-tantivy', 'Cargo.toml')}`"
+            "session-search: the tantivy backend is hov-search, which is not installed; build it with "
+            f"`bash {os.path.join(HERE, 'install-hov-search.sh')}`"
         )
     return spec
 
@@ -1328,14 +1333,16 @@ def default_index(backend_spec: str | None = None) -> str:
     if spec == "python":
         return os.path.join(base, "session-search-fmt3")
     if spec == "tantivy":
-        return os.path.join(base, "session-search-tantivy")
-    if spec is None:
-        tantivy_dir = os.path.join(base, "session-search-tantivy")
-        if find_tantivy_bin() is not None and os.path.isfile(
-            os.path.join(tantivy_dir, "driver.sqlite3")
-        ):
+        return os.path.join(base, TANTIVY_FOLDER)
+    fmt3_dir = os.path.join(base, "session-search-fmt3")
+    if spec is None and find_tantivy_bin() is not None:
+        # hov-search reads only the Tantivy folder, so a host with no index yet starts there. One
+        # with only the older index keeps it: a switch would search a half-built index for a while.
+        tantivy_dir = os.path.join(base, TANTIVY_FOLDER)
+        built = [os.path.isfile(os.path.join(d, "driver.sqlite3")) for d in (tantivy_dir, fmt3_dir)]
+        if built[0] or not built[1]:
             return tantivy_dir
-    return os.path.join(base, "session-search-fmt3")
+    return fmt3_dir
 
 
 def write_durably(path: str, data: bytes) -> None:
@@ -3773,8 +3780,10 @@ def shape_hit(
 
 
 def dry_run(backend: str, args) -> int:
+    # hov-search reads its own options, so a query that opens with a minus has to follow `--`.
+    query = [args.query] if backend.endswith(".py") else ["--", args.query]
     done = subprocess.run(
-        backend_argv(backend, "explain", args.query),
+        backend_argv(backend, "explain", *query),
         stdout=subprocess.PIPE,
         check=True,
     )
@@ -4131,6 +4140,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--index",
         default=None,
         help="index folder (default: $SESSION_SEARCH_DIR, else "
+        "${XDG_DATA_HOME:-~/.local/share}/session-search-tantivy where hov-search is installed, else "
         "${XDG_DATA_HOME:-~/.local/share}/session-search-fmt3)",
     )
     parser.add_argument("--backend", default=None, help=argparse.SUPPRESS)

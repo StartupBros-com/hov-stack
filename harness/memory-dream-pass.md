@@ -59,8 +59,7 @@ copies of the plugin coexist, and where the plugin documents the rest.
    so the age signal is file mtime, not git history. A nonzero count
    says a pass is worth running. It stays on `memory-audit.py` (not the plugin CLI) because
    `CLAUDE_PLUGIN_ROOT` exists only inside a live session and cron has no stable plugin
-   path; memory-faceoff, memory-recall-eval and sync.sh
-   import the same module.
+   path, and sync.sh runs the same script.
 
 2. **Fix** (`memory-audit.py fix`, `--apply` to write) does the mechanical,
    one-answer repairs that need no semantic judgment: single-candidate wikilink

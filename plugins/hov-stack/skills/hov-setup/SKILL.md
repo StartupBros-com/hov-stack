@@ -466,7 +466,14 @@ hov-search status
 Ready means both succeed and `hov-search status` shows an indexed session store.
 
 1. If the detector reports hov-search `absent`, run its `next` line. It builds `hov-search` from your hov-stack checkout into `~/.local/bin`. If `cargo` is not installed, tell them they can either install Rust or use the checkout's Python `session-search.py` script with the `session-search.timer` unit (`systemd/README.md`) instead.
-2. Run `hov-search index` (or enable the `session-search.timer` unit from `systemd/README.md`) so your past sessions are indexed on this computer. Tell the user the first pass reads their saved sessions and can take a few minutes, then run it.
+2. Index their past sessions on this computer. Tell the user the first pass reads their saved sessions and can take a few minutes, then run these from the hov-stack checkout (they need the `zstd` command):
+
+   ```bash
+   python3 -I scripts/session-archive.py capture
+   python3 -I scripts/session-search.py --backend tantivy index
+   ```
+
+   Without `hov-search`, leave out `--backend tantivy`. Run the second one again while its summary shows `deferred` or `left_for_next_run` above 0. On Linux with systemd, offer to keep the index current by turning on `session-archive.timer` and then `session-search.timer` (`systemd/README.md`).
 3. Run the check.
 4. Tell them how to use it: ask Claude in plain words to look through their past sessions, such as "how did we fix the login bug last month?". hov-stack's `hov-search` skill tells Claude how.
 5. Updates: as in Step 4's "Updates" paragraph.
