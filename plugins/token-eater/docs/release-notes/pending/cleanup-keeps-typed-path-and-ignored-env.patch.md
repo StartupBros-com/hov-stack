@@ -5,4 +5,4 @@
 
 ## Details
 
-A `.env` under `node_modules`, `.venv` or `venv` does not count: installing the dependencies brings it back.
+A `.env` inside an ignored `node_modules`, `.venv` or `venv` still does not count: installing the dependencies brings it back.

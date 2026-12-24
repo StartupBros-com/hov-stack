@@ -76,6 +76,29 @@ call cleanup "$TMP/app" "$wt" keep
 ok "a .env an installed package brought does not count" '[ $rc = 0 ] && [ ! -e "$wt" ]'
 git config --unset core.excludesFile
 
+printf '.env*\nbuild/\n' > "$TMP/ignore"; git config core.excludesFile "$TMP/ignore"
+run tracked-venv; mkdir "$wt/venv"; echo k > "$wt/venv/keep"
+(cd "$wt" && git add venv/keep && git commit -qm venv && git push -q origin HEAD); echo K=1 > "$wt/venv/.env"
+call cleanup "$TMP/app" "$wt" keep
+ok "an ignored .env in a tracked venv folder counts" '[ $rc = 1 ] && [ -f "$wt/venv/.env" ]'
+run clone; mkdir -p "$wt/build/dep"; git init -q "$wt/build/dep"
+call cleanup "$TMP/app" "$wt" keep
+ok "a clone git ignores does not count by itself" '[ $rc = 0 ] && [ ! -e "$wt" ]'
+run clone-env; mkdir -p "$wt/build/dep"; git init -q "$wt/build/dep"; echo K=1 > "$wt/build/dep/.env"
+call cleanup "$TMP/app" "$wt" keep
+ok "a .env in a clone git ignores counts" '[ $rc = 1 ] && [ -f "$wt/build/dep/.env" ]'
+git config --unset core.excludesFile
+
+git clone -q -b main "$TMP/origin.git" "$TMP/moved"; git -C "$TMP/moved" config user.name t
+git -C "$TMP/moved" config user.email t@example.invalid
+mwt="$(bash "$WT" create "$TMP/moved" r m origin/main)"
+git -C "$TMP/moved" worktree add -q -b inner "$mwt/.claude/worktrees/inner"
+echo new > "$mwt/.claude/worktrees/inner/new.txt"
+mv "$TMP/moved" "$TMP/moved-real"; ln -s "$TMP/moved-real" "$TMP/moved"
+call cleanup "$TMP/moved" "$mwt" keep
+ok "a worktree inside it counts after the repository moved behind a symlink" \
+  '[ $rc = 1 ] && [ -f "$mwt/.claude/worktrees/inner/new.txt" ] && grep -q "another worktree" <<<"$out"'
+
 run old-clean; old_clean="$wt"; run old-edited; echo later >> "$wt/a"
 touch -t 202001010000 "$old_clean" "$wt"
 call sweep "$TMP/app"
