@@ -662,6 +662,7 @@ GH_CALLS="$TMP/gh-calls.m3"; : >"$GH_CALLS"; export GH_CALLS
 OUT=$(ROOT="$TMP/nowhere" bash "$SCRIPT" "$REPO" case-m3-slug --issue 401 --no-pr 2>&1); RC=$?
 [ "$RC" = 0 ] || bad "m3: expected exit 0 with --no-pr, got $RC: $OUT"
 case "$OUT" in *"note: --no-pr is a no-op -- wt-new.sh opens no PR"*) ok ;; *) bad "m3: --no-pr notice missing: $OUT" ;; esac
+case "$OUT" in *"note: EnterWorktree cuts off Bash for helpers and workflows already running in this session"*) ok ;; *) bad "m3: running-helpers notice missing: $OUT" ;; esac
 grep -q "^pr create" "$GH_CALLS" && bad "m3: pr create ran despite --no-pr (should already be a no-op default): $(cat "$GH_CALLS")" || ok
 [ -d "$REPO/.claude/worktrees/case-m3-slug" ] || bad "m3: worktree missing with --no-pr"
 
