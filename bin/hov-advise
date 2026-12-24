@@ -1207,15 +1207,15 @@ function buildFallbackAnchors(transcript, cwd, env, dropAgentLines, skip = []) {
 
 function validateTranscriptPath(rawPath, skipPaths = [], opts = {}) {
   if (!rawPath || typeof rawPath !== 'string') return { ok: false, error: 'empty transcript path' };
+  const excluded = { ok: false, excluded: true, error: 'refused transcript excluded by skip_path_contains' };
+  if (matchesSkipPath(rawPath, skipPaths)) return excluded;
   let real;
   try {
     real = fs.realpathSync(rawPath);
   } catch {
     return { ok: false, error: `cannot read --transcript: ${rawPath}` };
   }
-  if (matchesSkipPath(rawPath, skipPaths) || matchesSkipPath(real, skipPaths)) {
-    return { ok: false, excluded: true, error: 'refused transcript excluded by skip_path_contains' };
-  }
+  if (matchesSkipPath(real, skipPaths)) return excluded;
   if (isSecretPath(rawPath) || isSecretPath(real)) {
     return { ok: false, error: `refused secret-like --transcript: ${rawPath}` };
   }
@@ -2690,7 +2690,8 @@ async function runAdvise(opts, env = process.env) {
   const rawAnchors = buildFallbackAnchors(transcriptPath, cwd, env, dropAgentLines, skipPaths);
   const anchorsSection = rawAnchors ? sanitizeText(rawAnchors, dropAgentLines) : '';
 
-  const priorNotes = hasRealSession ? readPriorSessionNotes(sessionDir, dropAgentLines) : { text: '', count: 0 };
+  const includeNotes = hasRealSession && (!skipPaths.length || located?.ok);
+  const priorNotes = includeNotes ? readPriorSessionNotes(sessionDir, dropAgentLines) : { text: '', count: 0 };
   const cleanQuestion = sanitizeText(
     points(question) > QUESTION_CAP ? `${firstPoints(question, QUESTION_CAP)}\n[cut at ${QUESTION_CAP} characters]` : question,
     dropAgentLines

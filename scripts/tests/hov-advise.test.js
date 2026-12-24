@@ -478,6 +478,21 @@ test('runAdvise end-to-end: auth stripping, icase diff secrets, disabled-host pr
       assert.equal(result.exitCode, 2, result.stdout);
       assert.match(result.stderr, /skip_path_contains/);
     }
+    fs.unlinkSync(transcript);
+    const missing = { ...env, CLAUDE_CODE_SESSION_ID: 'prior-session' };
+    const dry = ['--cwd', repo, '--question', 'Audit', '--dry-run', '--json'];
+    const absent = await advise.runAdvise(advise.parseArgs(dry, missing), missing);
+    assert.equal(absent.exitCode, 0, absent.stderr);
+    assert.equal(JSON.parse(absent.stdout).prior_notes, 0);
+    const staleHint = { ...missing, CLAUDE_TRANSCRIPT_PATH: transcript };
+    const refused = await advise.runAdvise(advise.parseArgs(dry, staleHint), staleHint);
+    assert.equal(refused.exitCode, 2);
+    const allowed = path.join(claudeDir, 'projects', 'ordinary');
+    fs.mkdirSync(allowed);
+    fs.writeFileSync(path.join(allowed, 'prior-session.jsonl'), '');
+    const present = await advise.runAdvise(advise.parseArgs(dry, missing), missing);
+    assert.equal(present.exitCode, 0, present.stderr);
+    assert.equal(JSON.parse(present.stdout).prior_notes, 1);
     assert.ok(!fs.existsSync(captureFile));
 
     // Concurrent consults against cap=1: strictly 1 succeeds (0) and 1 hits cap (4)!

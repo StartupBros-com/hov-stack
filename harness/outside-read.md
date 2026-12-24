@@ -52,7 +52,9 @@ Put `outside-read.json` in the host overlay (`$HOV_STACK_OVERLAY`, else `${XDG_C
 | `drop_agent_lines_matching` | Case-insensitive patterns. A matching line of the session's own text never reaches the reader. |
 | `drop_operator_messages_matching` | Case-insensitive patterns. A matching operator message never reaches the reader. Default: `password`, `passphrase`. |
 
-The hook reads the file at each compaction. The detached reader checks that reads are still enabled and the paths still allowed before opening the transcript and before each provider attempt. A change cannot recall an earlier request. `hov-advise` also checks path exclusions when looking up a session by ID: an excluded transcript blocks the consult, including earlier notes, even from a different working folder.
+The hook reads the file at each compaction. The detached reader checks that reads are still enabled and the paths still allowed before opening the transcript and before launching each provider process. A change cannot recall a request or stop retries inside an already running process.
+
+`hov-advise` checks the same path exclusions when looking up a session by ID. An excluded transcript blocks the consult even from a different working folder. With exclusions configured, a consult without a locatable session transcript can still answer the question, but it omits earlier notes because their workspace is unknown.
 
 The reader runs `claude -p --bare`, which takes API-key or proxy auth and never reads OAuth or the keychain. On a host without that, each read fails and the note says there is none.
 
