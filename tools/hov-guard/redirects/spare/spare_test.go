@@ -221,6 +221,55 @@ func TestAllOfTheCheckoutComesBack(t *testing.T) {
 	}
 }
 
+// The folder stays when what is in it goes, .git and all, and a command that names it looks like
+// one that deletes in a folder outside any checkout.
+func TestAnEmptiedCheckoutComesBack(t *testing.T) {
+	for _, command := range []string{"find . -delete", "rm -rf ..?* .[!.]* *", "python3 -c 'import os; os.system(\"find . -delete\")'"} {
+		t.Run(command, func(t *testing.T) {
+			top := shop(t)
+			restore(t, around(t, "s", top, command))
+			for name, want := range map[string]string{".env": "TOKEN=first\n", "notes.txt": "call the bank\nask for the form\n", "app.ts": "one\ntwo\nthree\nfour\nfive, not committed\n"} {
+				if got, _ := os.ReadFile(filepath.Join(top, name)); string(got) != want {
+					t.Errorf("%s: %q", name, got)
+				}
+			}
+		})
+	}
+}
+
+// Under sudo or `env -i` the stand-in for git, which says what it took, does not run.
+func TestGitPastItsStandIn(t *testing.T) {
+	const edit = "one\ntwo\nthree\nfour\nfive, not committed\n"
+	for _, c := range []struct{ first, command string }{
+		{"true > x", "env -i PATH=/usr/bin:/bin git reset -q --hard"},
+		{"true > x", "/usr/bin/git checkout -- app.ts"},
+		{"true > x", "/usr/bin/git restore ."},
+		{"printf 'one\\ntwo\\nthree\\nfour\\nfive, not committed\\n' > app.ts", "/usr/bin/git checkout -q ."}, // its own edit
+	} {
+		t.Run(c.command, func(t *testing.T) {
+			top := shop(t)
+			around(t, "s", top, c.first)
+			said := around(t, "s", top, c.command)
+			if !strings.Contains(said, "deleted or overwrote work that Git does not hold") || !strings.Contains(said, "app.ts") {
+				t.Fatalf("said %q", said)
+			}
+			restore(t, said)
+			if got := text(t, filepath.Join(top, "app.ts")); got != edit {
+				t.Fatalf("got %q back", got)
+			}
+		})
+	}
+	for _, command := range []string{
+		"/usr/bin/git reset -q",
+		"/usr/bin/git stash -q; /usr/bin/git switch -qc other",
+		"/usr/bin/git commit -qam x; /usr/bin/git switch -q --detach HEAD~1",
+	} {
+		if said := around(t, "s", shop(t), command); said != "" {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
 // The hook after a wipe may never run. The copies have a way back of their own.
 func TestCopiesNeedNoHookAfter(t *testing.T) {
 	top := shop(t)
@@ -1074,7 +1123,7 @@ func TestManyOfOneSize(t *testing.T) {
 // Two agents share a checkout. One writes a file again without the lines that the other added
 // and did not commit: most of the file is as it was, and yet all of that work is gone.
 // What another agent's command took out of an edit is kept, also where it can be meant and
-// nobody is told.
+// nobody is told. When Git put the file back as it is committed, that is told.
 func TestAnotherAgentsEditKept(t *testing.T) {
 	const as = "export GIT_AUTHOR_NAME=dev GIT_AUTHOR_EMAIL=dev@example.com GIT_COMMITTER_NAME=dev GIT_COMMITTER_EMAIL=dev@example.com; "
 	const upstream = as + "git switch -qc up; perl -pi -e 's/^line 50$/line fifty/' shop.py; git commit -qam up; git switch -q -; "
@@ -1082,13 +1131,16 @@ func TestAnotherAgentsEditKept(t *testing.T) {
 	for i := range 60 {
 		long += fmt.Sprintf("line %d\n", i)
 	}
-	for _, one := range []struct{ name, setup, edit, then, now string }{
+	for _, one := range []struct {
+		name, setup, edit, then, now string
+		told                         bool
+	}{
 		{name: "one line changed again", edit: "s/price = 30/price = 98765/", then: "perl -pi -e 's/98765/2/' *.py"},
 		{name: "lines changed again", edit: "s/^line (.)$/cake $1/", then: "perl -pi -e 's/^cake/soup/' *.py"},
-		{name: "a commit and a reset in one", edit: "s/price = 30/price = 98765/", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard"},
-		{name: "a line taken out, a commit and a reset", edit: "s/^line 7\n//", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard"},
+		{name: "a commit and a reset in one", edit: "s/price = 30/price = 98765/", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard", told: true},
+		{name: "a line taken out, a commit and a reset", edit: "s/^line 7\n//", then: "echo a > a; git add a; git commit -qm a; git reset -q --hard", told: true},
 		{name: "a line taken out, a commit and other work", edit: "s/^line 7\n//", then: "echo a > a; git add a; git commit -qm a; git checkout -q -- $(echo shop).py; echo more >> $(echo shop).py"},
-		{name: "only the indent", edit: "s/^line 7/    line 7/", then: "git checkout -q -- $(echo shop).py"},
+		{name: "only the indent", edit: "s/^line 7/    line 7/", then: "git checkout -q -- $(echo shop).py", told: true},
 		{name: "a pull", setup: upstream, edit: "s/price = 30/price = 98765/", then: "git rebase -q --autostash up", now: "price = 98765"},
 		{name: "a switch with a stash", setup: upstream, edit: "s/price = 30/price = 98765/", then: "git stash -q; git switch -q up; git stash pop -q", now: "price = 98765"},
 		{name: "a pull that takes a line out", setup: strings.Replace(upstream, "s/^line 50$/line fifty/", "s/^line 50\\n//", 1), edit: "s/price = 30/price = 98765/", then: "git rebase -q --autostash up", now: "price = 98765"},
@@ -1102,8 +1154,16 @@ func TestAnotherAgentsEditKept(t *testing.T) {
 			around(t, "two", top, "touch here")
 			around(t, "one", top, "perl -pi -e '"+one.edit+"' shop.py")
 			edit := text(t, filepath.Join(top, "shop.py"))
-			if said := around(t, "two", top, as+one.then); said != "" {
+			said := around(t, "two", top, as+one.then)
+			if (said != "") != one.told {
 				t.Fatalf("said %q", said)
+			}
+			if one.told {
+				restore(t, said)
+				if got := text(t, filepath.Join(top, "shop.py")); got != edit {
+					t.Fatalf("back: %q", got)
+				}
+				return
 			}
 			if one.now != "" {
 				if now := text(t, filepath.Join(top, "shop.py")); !strings.Contains(now, one.now) {

@@ -123,5 +123,14 @@ func TestDecideFindThatRunsRm(t *testing.T) {
 		{"in scratch", "", `find {root}/tmp/job -type f -exec rm {} +`, "", "", ""},
 		{"in a folder nobody can read", "", `find "$DIR" -type f -exec rm {} +`, ruleUnchecked, "", ""},
 		{"with folders, which the stand-in checks", "", `find "$DIR" -mindepth 1 -maxdepth 1 -exec rm -rf {} +`, "", "", ""},
+		{"everything in a checkout, a folder at a time", "{repo}", `find . -exec rm -rf {} \;`, keep.Checkout, "{repo}", ""},
+		{"everything in home, a folder at a time", "", `find ~ -mindepth 1 -maxdepth 1 -exec rm -r {} \;`, keep.Home, "{home}", "fixed"},
+		{"the same inside another shell", "{repo}", `bash -c 'find . -exec rm -rf {} \;'`, keep.Checkout, "{repo}", ""},
+		{"all but the history", "{repo}", `find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +`, "", "", ""},
+		{"all of home but its history", "{home}", `find . ! -path './.git*' -exec rm -rf {} \;`, keep.Home, "{home}", "fixed"},
+		{"folders picked by name", "{repo}", `find . -type d -name __pycache__ -exec rm -rf {} +`, "", "", ""},
+		{"one folder in each", "{repo}", `find . -maxdepth 1 -type d -exec rm -rf {}/dist \;`, "", "", ""},
+		{"folders in scratch", "", `find {root}/tmp/job -mindepth 1 -exec rm -rf {} +`, "", "", ""},
+		{"on purpose", "", `HOV_GUARD_REMOVE={repo} find {repo} -exec rm -rf {} \;`, "", "", ""},
 	})
 }
