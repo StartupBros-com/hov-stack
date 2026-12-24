@@ -14,7 +14,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use tantivy::collector::{Collector, SegmentCollector, TopDocs};
-use tantivy::directory::MmapDirectory;
+use tantivy::directory::{Directory, MmapDirectory};
 use tantivy::postings::Postings;
 use tantivy::query::{
     AllQuery, BooleanQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, Occur, PhraseQuery,
@@ -301,10 +301,50 @@ pub struct IndexSummary {
     pub num_segments: usize,
 }
 
+/// Map the index with kernel read-ahead off. A search looks up terms, stored previews and column
+/// values all over files of up to gigabytes, and with read-ahead (8 MB on our hosts) each cold
+/// look-up reads megabytes to use a few bytes: 1.1 to 1.9 GB for one search.
+#[cfg(unix)]
+fn open_for_search(dir: &Path) -> tantivy::Result<MmapDirectory> {
+    Ok(MmapDirectory::open_with_madvice(dir, tantivy::directory::Advice::Random)?)
+}
+
+/// Turn read-ahead back on for postings and positions, which a search reads in long runs: without
+/// it a cold search for very common words took 15 to 20 s, not 2. Best effort, as it only changes
+/// speed.
+#[cfg(unix)]
+fn read_ahead_in_postings(mdir: &MmapDirectory, dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = PathBuf::from(entry.file_name());
+        if !name.extension().is_some_and(|ext| ext == "idx" || ext == "pos") {
+            continue;
+        }
+        // The directory hands out the mapping the reader already holds.
+        let Ok(handle) = mdir.get_file_handle(&name) else {
+            continue;
+        };
+        if let Ok(bytes) = handle.read_bytes(0..handle.len()) {
+            // SAFETY: the range is a whole live file mapping, and MADV_NORMAL changes no contents.
+            unsafe {
+                libc::madvise(bytes.as_ptr() as *mut _, bytes.len(), libc::MADV_NORMAL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn open_for_search(dir: &Path) -> tantivy::Result<MmapDirectory> {
+    Ok(MmapDirectory::open(dir)?)
+}
+
+#[cfg(not(unix))]
+fn read_ahead_in_postings(_mdir: &MmapDirectory, _dir: &Path) {}
+
 /// Retained Tantivy index handle supporting zero-overhead repeated searches and automatic
 /// reload when `meta.json` changes on disk (e.g., after background indexer commits).
 pub struct IndexHandle {
     dir: PathBuf,
+    mdir: MmapDirectory,
     _index: Index,
     reader: IndexReader,
     fields: Fields,
@@ -320,8 +360,8 @@ impl IndexHandle {
             }
             FormatCheck::Valid => {}
         }
-        let mdir = MmapDirectory::open(backend_dir)?;
-        let mut index = Index::open(mdir)?;
+        let mdir = open_for_search(backend_dir)?;
+        let mut index = Index::open(mdir.clone())?;
         register_tokenizers(&index);
         let search_threads = env::var("HOV_SEARCH_THREADS")
             .ok()
@@ -340,11 +380,13 @@ impl IndexHandle {
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
+        read_ahead_in_postings(&mdir, backend_dir);
         let meta_mtime = fs::metadata(backend_dir.join("meta.json"))
             .and_then(|m| m.modified())
             .ok();
         Ok(Some(Self {
             dir: backend_dir.to_path_buf(),
+            mdir,
             _index: index,
             reader,
             fields,
@@ -359,6 +401,7 @@ impl IndexHandle {
             .ok();
         if cur_mtime != self.meta_mtime {
             self.reader.reload()?;
+            read_ahead_in_postings(&self.mdir, &self.dir);
             self.meta_mtime = cur_mtime;
             return Ok(true);
         }

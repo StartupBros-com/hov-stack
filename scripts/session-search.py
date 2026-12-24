@@ -339,14 +339,24 @@ _EDGE = (
 _NAME = (
     r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
 )
+# Vendors papercut's table does not name: xAI, Groq, Hugging Face, npm, Supabase, PostHog,
+# Stripe webhooks, Replicate, Firecrawl, Vercel, Resend. Then a Discord bot's token, a Google
+# OAuth client secret and a Tailscale key.
+_VENDORS = (
+    r"(?:xai-|gsk_|hf_|npm_|sbp_|phx_|whsec_|r8_|fc-|vcp_|re_[A-Za-z0-9]{6,12}_)"
+)
+_OTHER_TOKENS = (
+    r"(?:[MNO][\w-]{23,27}\.[\w-]{6}\.[\w-]{7}|GOCSPX-|tskey-[a-z]+-)[\w-]{20}"
+)
 # One cheap search decides whether a text needs the rules at all. It must match
 # wherever a rule below or in papercut's table would change the text (the tests
 # check that on every fixture): the key-block header, URL userinfo, a webhook
 # path, a token prefix, a JWT, or a secret-bearing name next to : or =. The prefixes
 # carry no edge here: the rules decide where a token may begin.
 TRIGGER = re.compile(
-    _KB + r"|://[^\s:@/]+:[^\s@/]+(?:@|\Z)|webhooks/\d|" + _PREFIXES + r"|eyJ"
-    r"|(?i:bearer\s|authorization(?:\\?[\"'])?\s*[:=]|" + _NAME + r"(?:\\*[\"'])?\s*[:=])"
+    _KB + r"|://[^\s:@/]+:[^\s@/]+(?:@|\Z)|webhooks/\d|" + _PREFIXES
+    + r"|eyJ|" + _VENDORS + r"[A-Za-z0-9]{20}|" + _OTHER_TOKENS
+    + r"|(?i:bearer\s|authorization(?:\\?[\"'])?\s*[:=]|" + _NAME + r"(?:\\*[\"'])?\s*[:=])"
 )
 # Cases papercut's capture text never needed, run after its table:
 EXTRA_REDACTIONS = [
@@ -382,6 +392,11 @@ EXTRA_REDACTIONS = [
         ),
         r"\1<redacted>",
     ),
+    (
+        re.compile(r"(" + _EDGE + _VENDORS + r")[A-Za-z0-9]{20,}"),
+        r"\1<redacted>",
+    ),
+    (re.compile(r"(" + _EDGE + r")" + _OTHER_TOKENS + r"[\w-]*"), r"\1<redacted>"),
 ]
 _rules: list[tuple[re.Pattern[str], str]] | Literal[False] | None = None
 

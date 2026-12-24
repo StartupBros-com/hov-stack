@@ -292,10 +292,6 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
                     .get("fields")
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
-                no_redact: args
-                    .get("no_redact")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
                 no_cards: args
                     .get("no_cards")
                     .and_then(|v| v.as_bool())
@@ -340,12 +336,8 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "missing required parameter: ref".to_string())?;
             let context = args.get("context").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
-            let no_redact = args
-                .get("no_redact")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             let reply = args.get("reply").and_then(|v| v.as_bool()).unwrap_or(false);
-            let resp = engine.show(target, context, no_redact, reply)?;
+            let resp = engine.show(target, context, false, reply)?;
             serde_json::to_value(resp).map_err(|e| e.to_string())
         }
         "sessions" => {
@@ -361,10 +353,6 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
                 .and_then(|s| parse_time_arg(s, now_secs, true));
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
             let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let no_redact = args
-                .get("no_redact")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             let (total, sessions) = engine.sessions(&SessionsRequest {
                 agent,
                 workspace,
@@ -372,7 +360,7 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
                 until,
                 limit,
                 offset,
-                no_redact,
+                no_redact: false,
             })?;
             Ok(json!({ "total": total, "count": sessions.len(), "sessions": sessions }))
         }
