@@ -119,8 +119,8 @@ TAIL_BYTES = 256 * 1024
 # a 7-day window (--window-min 10080) with this file's own scan logic:
 # 1 of 96 examined cwds (1.0%; one worktree whose tail holds a single Edit); of the other 95, at
 # most 1 had its newest covered call move earlier by more than the grace window (0 and 1 in two
-# runs minutes apart). Ad-hoc 30-minute runs were not measured. The documented failure (HARNESS.md "Guard hooks can silently stop
-# firing"; anthropics/claude-code#16047, whose log shows an Edit PreToolUse and a TodoWrite
+# runs minutes apart). Ad-hoc 30-minute runs were not measured. The reported failure
+# (anthropics/claude-code#16047, whose log shows an Edit PreToolUse and a TodoWrite
 # PostToolUse hook dying together) is session-wide: every hook in the cached set stops,
 # Bash guards included, so a dead seam still shows as stale on the next Bash call. #51420 is a
 # scope split (a plugin-scoped hook dies while user-scope hooks keep firing), which cannot
