@@ -138,7 +138,7 @@ func TestHook(t *testing.T) {
 		"$(echo export PATH=/x); ", "`echo export PATH=/x`; ", "command $(echo export PATH=/x); ", "n=r; $(echo hash -p /x ${n}m); ", "read -r c < <(echo export PATH=/x); $c; ", "echo export PATH=/x >f; read -r c <f; $c; ",
 		`trap "$(echo export PATH=/x)" DEBUG; `, "declare -n r=$(echo PATH); r=/x; ", "local PATH; PATH+=/x; ", "local PATH+=/x; ", "declare PATH+=/x; ", "typeset PATH; ", `$'export' PATH=/x; `, `$"export" PATH=/x; `, `$'printf' -v PATH /x; `,
 		"printf `echo -v` PATH /x; ", "printf {-v,PATH,/x}; ", "n=r; : >${h:=hash}; $h -p /x ${n}m; ", "n=r; PATH+=${h:=hash}; $h -p /x ${n}m; ", `HOME=/tmp/other; PATH="$HOME/go/bin:$PATH"; `, `cp "$(command -v rm)" "$HOME/new/"; PATH="$HOME/new:$PATH"; `, `c=$(echo export PATH=); $c/x; `,
-		"compgen -V PATH abc; ", "wait -p PATH; ", "exec {PATH}>f; ", "x=export; $x PATH=/x; ", "noglob export PATH=/x; ", "print -v PATH /x; ",
+		`command export "$(echo PATH=/x)"; `, `\export "$(echo PATH=/x)"; `, `set -- export x; "$@/y" PATH=/x; `, `busybox --install -s /tmp/bb; export PATH="/tmp/bb:$PATH"; `, "compgen -V PATH abc; ", "wait -p PATH; ", "exec {PATH}>f; ", "x=export; $x PATH=/x; ", "noglob export PATH=/x; ", "print -v PATH /x; ",
 		"echo $(hash -p /x/rm rm; true); ", "PATH=/x make; ", `[ -n "$(PATH=/x; true)" ]; `,
 		`command export PATH=/x; `, `builtin export "PATH=/x:$PATH"; `, "eval 'PATH=/x'; ", "bash -c 'PATH=/x rm a'; "} {
 		if p.refusal(first+later) == "" {

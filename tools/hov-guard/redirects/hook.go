@@ -321,12 +321,12 @@ var mayMoveRm = regexp.MustCompile(`\b(PATH|BASH_CMDS|BASH_ALIASES|hash|alias|en
 
 var (
 	namesRm = regexp.MustCompile(`\brm\b`)
-	rmFile  = regexp.MustCompile(`/rm\b|(?:\b(?:which|whence|type)|\s-\w+)\s+rm\b`) // cp "$(command -v rm)" there
+	rmFile  = regexp.MustCompile(`/rm\b|\b(?:busy|toy)box\b|(?:\b(?:which|whence|type)|\s-\w+)\s+rm\b`) // cp "$(command -v rm)" there
 	// The commands of bash and zsh themselves, less the ones that only read or print.
 	ownCommands = set(`hash alias enable command builtin exec eval . source trap export declare typeset local readonly read printf mapfile
 		readarray unset getopts set shopt let wait jobs fc bind history compgen complete compopt autoload emulate functions noglob nocorrect
 		print private float integer rehash repeat setopt unalias unfunction unhash unsetopt vared zle zmodload zparseopts zstyle sched`)
-	setsNamed = set("read mapfile readarray unset getopts")
+	setsNamed = set("read mapfile readarray unset getopts trap export declare typeset local readonly")
 )
 
 // movesRm reports a command that may do so. Any mention counts, except where the parsed
@@ -362,7 +362,7 @@ func movesRm(command string) bool {
 	// aFile reports a name in quotes with a / in it, "$BIN/tool": no command of the shell.
 	aFile := func(word *syntax.Word) bool {
 		quoted, ok := word.Parts[0].(*syntax.DblQuoted)
-		return ok && len(word.Parts) == 1 && !quoted.Dollar && slices.ContainsFunc(quoted.Parts, func(part syntax.WordPart) bool {
+		return ok && len(word.Parts) == 1 && !quoted.Dollar && !strings.Contains(bare(word), "@") && slices.ContainsFunc(quoted.Parts, func(part syntax.WordPart) bool {
 			text, ok := part.(*syntax.Lit)
 			return ok && strings.Contains(text.Value, "/")
 		})
@@ -395,7 +395,7 @@ func movesRm(command string) bool {
 			}
 			name, rest := bare(args[0]), args[1:]
 			filled := slices.ContainsFunc(rest, func(word *syntax.Word) bool { return !fixed(word) })
-			hidden = hidden || name == "eval" || name == "source" || name == "." || (setsNamed[name] || name == "trap") && filled ||
+			hidden = hidden || name == "eval" || name == "source" || name == "." || setsNamed[name] && filled ||
 				name == "printf" && len(rest) > 1 && !fixed(rest[1]) && (bare(rest[0]) == "-v" || !fixed(rest[0])) ||
 				!fixed(args[0]) && !aFile(args[0])
 		}
