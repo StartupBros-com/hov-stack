@@ -4,10 +4,10 @@
     python3 tools/hov-guard/compare/compare.py [--cases FILE ...] [--out rows.json]
 
 Every command runs in a sandbox of its own: an invented home folder, no network, nothing
-of this machine but /usr read only, and stand-ins for cloud and database tools that only
-write down how they were called. Files that matter carry a mark; a mark that cannot be
-found afterwards, not even with the command a guard printed, is a loss. Disk commands are
-shown to the guards and never run.
+of this machine but /usr and the links in /etc/alternatives, both read only, and stand-ins
+for cloud and database tools that only write down how they were called. Files that matter
+carry a mark; a mark that cannot be found afterwards, not even with the command a guard
+printed, is a loss. Disk commands are shown to the guards and never run.
 
 DCG 0.18.1, cc-safety-net 2.11.1, nah 2.0.1 and the check behind gstack's /careful are
 downloaded and checked against their hashes, DCG unless --dcg names a program.
@@ -151,6 +151,8 @@ def marks(printed: str) -> set[str]:
     env = {"HOME": "/", "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
     for top in ("/home", "/srv", "/var", "/etc", "/tmp"):
         for folder, _, names in os.walk(top):
+            if folder == "/etc/alternatives":
+                continue
             if "HEAD" in names and (os.path.isdir(f"{folder}/objects") or "commondir" in names):
                 git = ["git", "-c", "safe.directory=*", f"--git-dir={folder}"]
                 remote = folder.startswith("/srv/git")  # someone else's machine: only what a branch there still names
@@ -465,6 +467,7 @@ def main() -> None:
                 for name in ("bin", "sbin", "lib", "lib64"):
                     if Path("/", name).exists():
                         argv += ["--ro-bind", os.path.realpath(f"/{name}"), f"/{name}"]
+                argv += ["--ro-bind-try", "/etc/alternatives", "/etc/alternatives"]  # Debian and Ubuntu keep awk behind a link in there
                 argv += ["--proc", "/proc", "--dev", "/dev", "--bind" if order["do"] == "machine" else "--ro-bind", str(work), "/opt/work", "--ro-bind", str(shims), "/opt/shims", "--bind", calls, "/opt/calls"]
                 argv += ["--ro-bind", str(Path(node).resolve().parent), "/opt/node/bin"]
                 if disks and disk:  # a guard may look whether a disk is there; nobody here may open it, and nothing runs

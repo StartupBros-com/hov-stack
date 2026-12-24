@@ -54,17 +54,30 @@ var dockerLike = map[string]string{
 	"docker-compose": "docker-compose", "podman-compose": "docker-compose",
 }
 
+// The commands of docker and its like that this file and boxed read, and the usual others:
+// where one of these stands, the global options are over.
+var dockerCommands = set(`attach build builder buildx compose container context cp create exec image images info
+	inspect kill kube load login logs machine network pod ps pull push restart rm rmi run save secret start
+	stop system tag top update version volume wait`)
+
 // dockerCommand gives the words from docker's own command on, past its global options.
+// Podman and nerdctl have dozens of their own, so one that is not known here is skipped
+// too, with the word behind it unless that is a command.
 func dockerCommand(args []string) []string {
-	for len(args) > 0 {
-		if _, rest, ok := valueOption(args, "--context", "-c", "--host", "-H", "--config", "--log-level", "-l", "--tlscacert", "--tlscert", "--tlskey"); ok {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		if args[0] == "--help" || args[0] == "-h" || args[0] == "--version" || args[0] == "-v" {
+			break
+		}
+		if _, rest, ok := valueOption(args, "--context", "-c", "--host", "-H", "--config", "--log-level", "-l", "--connection", "--url"); ok {
 			args = rest
 			continue
 		}
-		if _, ok := boolean(args[0], "-D", "--debug", "--tls", "--tlsverify"); !ok {
-			break
-		}
+		_, on := boolean(args[0], "-D", "--debug", "--tls", "--tlsverify", "--remote", "-r")
+		single := on || strings.Contains(args[0], "=")
 		args = args[1:]
+		if !single && len(args) > 0 && !strings.HasPrefix(args[0], "-") && !dockerCommands[args[0]] {
+			args = args[1:]
+		}
 	}
 	return args
 }
