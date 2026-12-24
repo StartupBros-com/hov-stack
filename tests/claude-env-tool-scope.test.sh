@@ -341,6 +341,29 @@ else
   skip "pool: the read-only case needs a non-root user"
 fi
 
+# -- which process goes first when the host runs short of memory ------------------------------
+# rank START SHELL PRE: the rank a command and its child get when the shell started at START.
+rank() {
+  fresh /docker.slice
+  src "$2" "echo $1 >/proc/self/oom_score_adj; $3" 'read -r r </proc/self/oom_score_adj; echo "$r $(cat /proc/self/oom_score_adj)"'
+  echo "$RC:$(out):$(err)"
+}
+if [ ! -w /proc/self/oom_score_adj ]; then
+  skip "rank: no /proc/self/oom_score_adj here"
+elif ! (echo 0 >/proc/self/oom_score_adj) 2>/dev/null; then
+  skip "rank: this shell may not lower its rank to 0, so a fresh session cannot be imitated"
+else
+  is_eq "$(rank 0 bash :)" "0:300 300:" "rank: a command and what it starts go before services, silently"
+  is_eq "$(rank 200 bash :)" "0:300 300:" "rank: a session started by a user service is raised too"
+  is_eq "$(rank 300 bash :)" "0:300 300:" "rank: a nested session keeps 300"
+  is_eq "$(rank 700 bash :)" "0:700 700:" "rank: a higher rank is never lowered"
+  is_eq "$(rank 1000 bash :)" "0:1000 1000:" "rank: the top rank is never lowered"
+  is_eq "$(rank 0 bash 'set -euo pipefail; set -o noclobber')" "0:300 300:" "rank: strict shells and noclobber do not stop it"
+  is_eq "$(rank 0 sh :)" "0:300 300:" "rank: it does not need bash"
+  src bash : 'echo 0 >/proc/self/oom_score_adj; cat /proc/self/oom_score_adj'
+  is_eq "$(out):$(err)" "0:" "rank: a command can put its own rank back"
+fi
+
 # -- size grammar: what HOV_STACK_TOOL_SWAP_LIMIT accepts ------------------------------------
 # Each row is value|the swap bound the pool ends with, plus ":warn" for a malformed value, which
 # is reported and keeps the default (the 4 GiB RAM cap). An off word writes no bound.

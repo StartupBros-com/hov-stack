@@ -301,6 +301,26 @@ a command that enters it by writing `0` to its `cgroup.procs` is killed with
 2026-11-22 from a `/non-systemd` shell, where the same live cases fail
 against the previous prelude.
 
+### Which process goes first
+
+The caps above bound one command. When all of them together empty the host,
+earlyoom picks the victim by `/proc/PID/oom_score`, about
+`(1000 + oom_score_adj + memory in thousandths of RAM and swap) * 2/3`. systemd
+gives every user service `oom_score_adj` 200, and agent commands ran at 0. On this
+host 200 outweighs about 12 GB, so services of 2 to 150 MB went before a command
+holding gigabytes. On 2026-12-23 at 18:25 it sent 266 kill signals in 132 s,
+none of them to a process over 350 MB, and stopped the session index, the
+mail link and the failure alerts on the way.
+
+`claude-env.sh` therefore starts every command at 300, and whatever the command
+starts inherits it. 300 is the value Chrome gives its own page processes, so size
+decides among agent work. At 500 a 3 MB `git` would go before a 300 MB page.
+Claude Code itself and the MCP servers stay at 0, behind the services. A nested
+`claude -p` inherits 300, as part of the command that started it. A command that
+must outlast its peers can run `echo 0 >/proc/self/oom_score_adj` first.
+
+This changes who goes, not how often a shortage happens.
+
 ## What this does not fix
 
 `vmmemWSL` on the Windows side keeps its high-water mark

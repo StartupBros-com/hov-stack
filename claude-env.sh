@@ -273,6 +273,17 @@ _hov_tool_scope() {
 _hov_tool_scope || :
 unset -f _hov_tool_scope _hov_tool_size _hov_tool_limit_matches _hov_tool_placement
 
+# When the host runs short of memory, agent commands go first and the biggest of them goes
+# before the rest (harness/wsl-memory-bounds.md, "Which process goes first"). Everything the
+# command starts inherits this. A command that must outlast its peers can write 0 back itself.
+_hov_oom=
+{ read -r _hov_oom </proc/self/oom_score_adj; } 2>/dev/null || :
+case $_hov_oom in
+  '' | *[!0-9]* | [3-9][0-9][0-9] | 1000) ;;
+  *) { echo 300 >|/proc/self/oom_score_adj; } 2>/dev/null || : ;;
+esac
+unset _hov_oom
+
 # Account stand-ins (harness/multi-account-standins.md): gws, gcloud and aws in a
 # tool shell name the other signed-in accounts. HOV_ACCOUNT_STANDINS=off skips them.
 if [ -n "${BASH_VERSION-}" ] && [ -n "${CLAUDE_CODE_SESSION_ID-}" ] &&
