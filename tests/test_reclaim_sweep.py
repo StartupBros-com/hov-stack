@@ -780,11 +780,16 @@ class PressureTests(unittest.TestCase):
         for looser, tighter in zip(floors, floors[1:]):
             self.assertLess(tighter[0], looser[0])
             self.assertLess(tighter[1], looser[1])
+            self.assertLessEqual(tighter[2], looser[2])
+
+    def test_git_work_in_tmp_gets_three_days_only_under_75_gb(self):
+        for gb, days in ((0, 3), (39.9, 3), (40, 3), (74.9, 3), (75, 14), (149.9, 14), (150, 14), (900, 14)):
+            self.assertEqual(R.pressure(int(gb * GB))[3], days * 24, f"{gb} GB free")
 
     def test_floors_never_drop_below_the_measured_minimums(self):
         """6h job floor: a done job was resumed 76 minutes later (2b5a4195,
         2026-10-25). 24h /tmp floor: going lower bought ~14 GiB of du."""
-        _, job_h, tmp_h = R.pressure(0)
+        _, job_h, tmp_h, _ = R.pressure(0)
         self.assertGreaterEqual(job_h, 6)
         self.assertGreaterEqual(tmp_h, 24)
 
@@ -1610,21 +1615,105 @@ class GitScratchTests(_FixtureTree):
         _git("commit", "-q", "--allow-empty", "-m", "only here", cwd=outside)
         self._kept_by(self._plan(ahead=self.BEYOND), "git: the git dir of a work tree elsewhere")
 
-    def test_a_verdict_remembered_before_the_horizon_is_asked_again(self):
+    def test_a_verdict_an_earlier_rule_saved_is_asked_again(self):
         """Verdicts saved before #2010 stopped at the first keep, so a
-        remembered "unpushed commits" may hide an outside dependency: one
-        without the soft mark is never trusted to let a tree go."""
+        remembered "unpushed commits" may hide an outside dependency; one saved
+        after it (soft) may still hide a linked worktree. Neither is trusted to
+        let a tree go."""
         clone = self._clone()
         _git("commit", "-q", "--allow-empty", "-m", "ahead", cwd=clone)
         _git("worktree", "add", "-q", "-b", "wt", os.path.join(self.tmp.name, "wt-outside"), cwd=clone)
         self._plan()
         entry = json.loads(Path(self.keeps).read_text())[clone]
-        old = {k: v for k, v in entry.items() if k != "soft"}
-        old.update(keep="git: unpushed commits", outside=[])
-        Path(self.keeps).write_text(json.dumps({clone: old}))
-        plan = self._plan(ahead=self.BEYOND)
-        self._kept_by(plan, "git: registers a worktree outside it")
-        self.assertEqual(plan.evidence["git"], "1 tree(s) asked, 0 verdict(s) remembered")
+        for mark in ({}, {"soft": True}):
+            with self.subTest(mark=mark):
+                old = {k: v for k, v in entry.items() if k != "rules"}
+                old.update(mark, keep="git: unpushed commits", outside=[])
+                Path(self.keeps).write_text(json.dumps({clone: old}))
+                plan = self._plan(ahead=self.BEYOND)
+                self._kept_by(plan, "git: registers a worktree outside it")
+                self.assertEqual(plan.evidence["git"], "1 tree(s) asked, 0 verdict(s) remembered")
+
+    # A disk running short: the 48h floor, and the shorter horizon for git work in /tmp.
+    LINKED = SOFT[-2:]
+
+    def _pressed(self, ahead):
+        with _patched(GIT_KEEPS_PATH=self.keeps), _roots([self.root], self.jobs):
+            return R.plan_scratch(time.time() + ahead, _NO_HOLDERS, 24, 48,
+                                  tmp_git_horizon_h=R.SHORT_GIT_WORK_HORIZON_H)
+
+    def test_on_a_short_disk_work_only_the_tree_holds_keeps_it_three_days(self):
+        self.assertEqual(R.SHORT_GIT_WORK_HORIZON_H, 72)
+        for n, reason in enumerate(set(self.SOFT) - set(self.LINKED)):
+            with self.subTest(reason=reason):
+                self._empty_root()
+                tree = self._holding(reason, n)
+                self._kept_by(self._pressed(71 * HOUR), reason)
+                self._kept_by(self._plan(), reason)  # 10 days, disk not short
+                plan = self._pressed(73 * HOUR)
+                self.assertEqual([i["path"] for i in plan.items], [tree], plan.kept)
+                self.assertIn(f'past the 3d horizon, so git\'s "{reason[5:]}" no longer keeps it',
+                              plan.items[0]["why"])
+                self.assertIn(", 1 let go past the 3d horizon", plan.evidence["git"])
+
+    def test_a_short_disk_leaves_a_link_to_a_repository_elsewhere_its_14_days(self):
+        for n, reason in enumerate(self.LINKED):
+            with self.subTest(reason=reason):
+                self._empty_root()
+                tree = self._holding(reason, n)
+                self._kept_by(self._pressed(self.SHORT), reason)
+                plan = self._pressed(self.BEYOND)
+                self.assertEqual([i["path"] for i in plan.items], [tree], plan.kept)
+                self.assertIn("past the 14d horizon", plan.items[0]["why"])
+
+    def test_a_short_disk_never_takes_a_linked_worktree_along_with_other_work(self):
+        """Planted negative: git_keeps names one keep per tree, and the first
+        one found was once enough. Unpushed work beside a linked worktree would
+        then end that worktree's 14 days too, uncommitted edits in it included."""
+        main = os.path.join(self.tmp.name, "main")
+        _git("init", "-q", main)
+        _git("commit", "-q", "--allow-empty", "-m", "x", cwd=main)
+        for n, link in enumerate(self.LINKED):
+            with self.subTest(link=link):
+                self._empty_root()
+                tree = os.path.join(self.root, f"tree{n}")
+                repo, linked = os.path.join(tree, "work"), os.path.join(tree, "linked")
+                _git("init", "-q", repo)
+                _git("commit", "-q", "--allow-empty", "-m", "only here", cwd=repo)
+                if link == "git: a .git symlink":
+                    os.makedirs(linked)
+                    os.symlink(os.path.join(main, ".git"), os.path.join(linked, ".git"))
+                else:
+                    _git("worktree", "add", "-q", "-b", f"m{n}", linked, cwd=main)
+                Path(linked, "edit.txt").write_text("y" * 4096)
+                self._kept_by(self._pressed(self.SHORT), link)
+
+    def test_work_in_one_repository_does_not_hide_one_git_cannot_answer_for(self):
+        """Planted negative: git cannot say whether a clone with a damaged index
+        holds edits. That keeps it, and unpushed work in a repository beside it,
+        or in that clone itself, must not end the asking first."""
+        for n, where in enumerate(("beside it", "in it")):
+            with self.subTest(work=where):
+                self._empty_root()
+                tree = os.path.join(self.root, f"tree{n}")
+                work, damaged = os.path.join(tree, "a"), os.path.join(tree, "b")
+                for repo in (work, damaged):
+                    _git("init", "-q", repo)
+                    Path(repo, "f.txt").write_text("x" * 4096)
+                    _git("add", "f.txt", cwd=repo)
+                if where == "beside it":
+                    _git("commit", "-q", "-m", "only here", cwd=work)
+                else:
+                    shutil.rmtree(work)
+                    _git("commit", "-q", "-m", "only here", cwd=damaged)
+                Path(damaged, ".git", "index").write_text("not an index")
+                self._kept_by(self._pressed(self.BEYOND), "git: no answer")
+
+    def test_a_short_disk_still_keeps_what_something_outside_depends_on(self):
+        clone = self._clone()
+        _git("commit", "-q", "--allow-empty", "-m", "ahead", cwd=clone)
+        _git("worktree", "add", "-q", "-b", "wt", os.path.join(self.tmp.name, "wt-outside"), cwd=clone)
+        self._kept_by(self._pressed(self.BEYOND), "git: registers a worktree outside it")
 
     def test_a_git_failure_is_remembered_only_for_the_retry_window(self):
         """A failure is remembered, or a tree git times out on would cost its
@@ -2146,6 +2235,19 @@ class JobScratchTests(_FixtureTree):
         removed, failed, aborted = R.apply_scratch(plan.items, lambda: _NO_HOLDERS)
         self.assertEqual((failed, aborted), ([], []))
         self.assertEqual(os.listdir(os.path.join(j, "tmp")), ["keep"])
+
+    def test_a_short_disk_leaves_git_work_in_job_tmp_its_14_days(self):
+        """The shorter horizon is /tmp's: a job can be resumed and want its clone."""
+        j = self._job()
+        repo = os.path.join(j, "tmp", "repo")
+        _git("init", "-q", repo)
+        _git("commit", "-q", "--allow-empty", "-m", "x", cwd=repo)
+        with _roots([self.root], self.jobs):
+            plan = R.plan_scratch(time.time() + 13 * DAY, _NO_HOLDERS, 6, 24,
+                                  tmp_git_horizon_h=R.SHORT_GIT_WORK_HORIZON_H)
+        self.assertEqual(plan.kept.get("git: commits and no remote"), 1, plan.kept)
+        R.apply_scratch(plan.items, lambda: _NO_HOLDERS)
+        self.assertEqual(os.listdir(os.path.join(j, "tmp")), ["repo"])
 
     def test_a_clean_pushed_clone_in_job_tmp_goes_with_the_rest(self):
         j = self._job()
@@ -2732,6 +2834,20 @@ class MainScratchTests(_FixtureTree):
         self.assertEqual((doc["scratch"]["pressure"], names), ("critical", ["two-days-idle"]))
         self.assertTrue(os.path.isdir(os.path.join(self.root, "two-days-idle")),
                         "plan mode removes nothing")
+
+    def test_git_work_in_tmp_goes_at_three_days_only_under_75_gb(self):
+        repo = os.path.join(self.root, "unpushed")
+        _git("init", "-q", repo)
+        _git("commit", "-q", "--allow-empty", "-m", "x", cwd=repo)
+        later = str(time.time() + 4 * DAY)
+        for gb, horizon_h, gone in (("76", 336, []), ("74", 72, ["unpushed"])):
+            with self.subTest(free_gb=gb), \
+                    _patched(GIT_KEEPS_PATH=os.path.join(self.tmp.name, "git-keeps.json")):
+                doc, names = self._scratch_names(self._main("--json", "--now", later, "--free-gb", gb)[1])
+                self.assertEqual([n for n in names if n == "unpushed"], gone)
+                self.assertEqual(doc["scratch"]["floors_h"]["tmp_git_work"], horizon_h)
+                self.assertIn(f"git work in /tmp {horizon_h // 24}d",
+                              self._main("--now", later, "--free-gb", gb)[1])
 
     def test_apply_removes_scratch_and_reports_measured_free_space(self):
         rc, out = self._main("--apply", "--now", self.later, "--free-gb", "30")
