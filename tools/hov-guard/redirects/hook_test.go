@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -128,14 +129,16 @@ func TestHook(t *testing.T) {
 		`export "PATH=/x:$PATH"; `, `declare "PATH=/x"; `, `printf -v "PATH" /x; `, "declare -n p=PATH; p=/x; ", "x=PATH; export $x=/x; ",
 		"trap 'PATH=/x' DEBUG; set -T; ", `source /dev/stdin <<<"PATH=/x"; `, "source /dev/stdin <<'X'\nPATH=/x\nX\n",
 		`\hash -p /x/rm rm; `, "'hash' -p /x/rm rm; ", `builtin "hash" -p /x/rm rm; `, "printf -v BASH_CMDS[rm] /x/rm; ", "read BASH_CMDS[rm] </tmp/p; ",
-		"env PATH=/x true; ", "bash -c 'PATH=/x true'; "} {
+		`command export PATH=/x; `, `builtin export "PATH=/x:$PATH"; `, "eval 'PATH=/x'; ", "bash -c 'PATH=/x rm a'; "} {
 		if p.refusal(first+later) == "" {
 			t.Errorf("let through a command that starts with %s", first)
 		}
 	}
 	for _, first := range []string{"cmake --enable-shared . && ", "echo $PATH; ", "systemctl --user enable x; ",
 		"git commit -m \"fix (hash) lookup\"; ", "export PATH=\"$HOME/go/bin:$PATH\"; ", "echo \"see the PATH docs\"; ", "PATH+=:/opt/x; ", "export PATH=\"$PATH:/usr/bin\"; ",
-		"export PATH; ", "bash -c 'echo \"$PATH\"'; ", "grep -c PATH .env; ", "cat >run.sh <<'X'\nexport PATH=/x\nX\n", "trap 'echo done' EXIT; "} {
+		"export PATH; ", "bash -c 'echo \"$PATH\"'; ", "grep -c PATH .env; ", "env PATH=/x true; ", "bash -c 'PATH=/x true'; ", "env -i PATH=\"$N:/usr/bin\" node a.js; ",
+		"run() { env -i PATH=/x HOME=/tmp/h node \"$@\"; }; run a.js; ", "ffmpeg -i a.wav -f streamhash -hash sha256 a.txt; ", "python3 -c 'import cProfile; p=cProfile.Profile(); p.enable()'; ",
+		"cat >run.sh <<'X'\nexport PATH=/x\nX\n", "trap 'echo done' EXIT; "} {
 		if got := p.refusal(first + later); got != "" {
 			t.Errorf("%s: %s", first, got)
 		}
@@ -521,5 +524,25 @@ func TestCopiesWhatAToolWrote(t *testing.T) {
 				t.Fatal(copies)
 			}
 		})
+	}
+}
+
+// The hook in JavaScript asks for a decision and is told whether the command leaves the name
+// rm alone, so that a word such as "hash" in it does not make it doubt the stand-in.
+func TestDecisionSaysRmIsLeftAlone(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	for command, want := range map[string]bool{
+		`rm -rf "$X"`: true, `env -i PATH=/x node a.js; rm -rf "$X"`: true, `echo "wrong hash"; rm -rf "$X"`: true,
+		`hash -p /bin/rm rm; rm -rf "$X"`: false, `export PATH=/x; rm -rf "$X"`: false, `alias rm=/bin/rm; rm -rf "$X"`: false,
+	} {
+		in, _ := json.Marshal(map[string]any{"command": command, "cwd": "/tmp", "noStandIn": true})
+		var out bytes.Buffer
+		if err := decisions(bytes.NewReader(in), &out); err != nil {
+			t.Fatal(err)
+		}
+		var a answer
+		if err := json.Unmarshal(out.Bytes(), &a); err != nil || a.Rule != ruleUnchecked || a.KeepsRm != want {
+			t.Errorf("%s: %+v %v, want keepsRm %v", command, a, err, want)
+		}
 	}
 }

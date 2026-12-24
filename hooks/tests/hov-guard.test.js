@@ -466,6 +466,8 @@ test('a removal is refused as unchecked only when no stand-in will check it', as
   const unsure = path.join(w.dir, 'unsure');
   const answer = JSON.stringify({ decision: 'deny', rule: 'unchecked', message: REFUSAL });
   fs.writeFileSync(unsure, `#!/bin/sh\nif grep -q '"noStandIn":true'; then printf '%s\\n' '${answer}'; else echo '{"decision":"allow"}'; fi\n`, { mode: 0o755 });
+  const reads = path.join(w.dir, 'reads');
+  fs.writeFileSync(reads, fs.readFileSync(unsure, 'utf8').replace('"rule":"unchecked"', '"rule":"unchecked","keepsRm":true'), { mode: 0o755 });
   const active = { ...withStandIn(w.dir), HOV_GUARD_DECIDE: unsure };
   // An env file from before inherited wrappers were dropped. The stand-in comes first,
   // and Claude Code's own wrapper would still send rm past it.
@@ -494,6 +496,11 @@ test('a removal is refused as unchecked only when no stand-in will check it', as
       'read P"A"TH <f; rm -rf "$DIR"',
       'printf -v PATH x; rm -rf "$DIR"',
     ].map((command) => [command, command, active, true]),
+    // The checker read the command and found the name rm left alone, or could not say so.
+    ['PATH for another program', `env -i PATH=/x node a.js; ${removal}`, { ...active, HOV_GUARD_DECIDE: reads }, false],
+    ['the word hash', `echo "wrong hash"; ${removal}`, { ...active, HOV_GUARD_DECIDE: reads }, false],
+    ['read, and no stand-in installed', `echo "wrong hash"; ${removal}`, { ...active, HOV_GUARD_DECIDE: reads, HOV_GUARD_RM_DIR: w.dir }, true],
+    ['a checker from before it said so', `echo "wrong hash"; ${removal}`, active, true],
   ]) {
     const res = await runHook(HOOK, bash(command), { env });
     if (refused) assertPreToolUseDeny(res, name);

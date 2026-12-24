@@ -274,7 +274,8 @@ function ask(command, cwd, noStandIn, rules, agent, env = process.env) {
 }
 
 // Ways a command can stop finding the stand-in under the name rm: changing PATH, or
-// giving the name another meaning. Any mention counts.
+// giving the name another meaning. Any mention counts here. The checker reads the command
+// itself, and says with keepsRm that a mention is no more than that.
 const MOVES_RM = /\b(PATH|BASH_CMDS|BASH_ALIASES|hash|alias|enable)\b|\brm\s*\(|\bfunction\s+rm\b/;
 
 function runnable(program) {
@@ -322,9 +323,9 @@ function endsAtStandIn(searched, dir) {
  *
  * This starts a shell, so it is asked only when the answer decides a refusal.
  */
-function standInComing(command, shell, env = process.env) {
+function standInComing(shell, env = process.env) {
   const dir = (env.HOV_GUARD_RM_DIR || path.join(homeOf(env), '.local', 'lib', 'hov-guard', 'bin')).replace(/\/$/, '');
-  if (shell === 'unknown' || !path.isAbsolute(dir) || MOVES_RM.test(joined(command)) || !runnable(path.join(dir, 'rm'))) return false;
+  if (shell === 'unknown' || !path.isAbsolute(dir) || !runnable(path.join(dir, 'rm'))) return false;
   // The stand-in runs its check unless this says off.
   if (shell === 'inherit') return env.HOV_GUARD_RM !== 'off' && endsAtStandIn(env.PATH || '', dir);
   const file = env.CLAUDE_ENV_FILE;
@@ -346,7 +347,7 @@ function standInComing(command, shell, env = process.env) {
 
 function unanswered(command, why, shell, rules) {
   const repair = 'Repair it with `scripts/install-hov-guard-rm.sh` from the hov-stack checkout, or tell the person you work for.';
-  if (rules === '' && !uncovered(command) && standInComing(command, shell)) {
+  if (rules === '' && !uncovered(command) && !MOVES_RM.test(joined(command)) && standInComing(shell)) {
     process.stderr.write(`[hov-guard] the command was not checked before it ran: ${why}. ${repair}\n`);
     return null;
   }
@@ -380,7 +381,8 @@ function run(rawInput, ctx) {
     // Codex may give a command a login shell, or a saved PATH.
     const shell = (ctx && ctx.shell) || (agent === 'codex' ? 'unknown' : '');
     let answer = ask(command, input.cwd, true, rules, agent);
-    if (answer.rule === 'unchecked' && standInComing(command, shell)) answer = ask(command, input.cwd, false, rules, agent);
+    const stays = answer.keepsRm === true || !MOVES_RM.test(joined(command));
+    if (answer.rule === 'unchecked' && stays && standInComing(shell)) answer = ask(command, input.cwd, false, rules, agent);
     if (answer.failed) {
       const refusal = unanswered(command, answer.failed, shell, rules);
       return refusal === null ? rawInput : deny(refusal);

@@ -320,7 +320,10 @@ func tidy(sessions, self string) {
 // rm: changing PATH, or giving the name another meaning.
 var mayMoveRm = regexp.MustCompile(`\b(PATH|BASH_CMDS|BASH_ALIASES|hash|alias|enable)\b|\brm\s*\(|\bfunction\s+rm\b`)
 
-// movesRm reports a command that does so.
+var namesRm = regexp.MustCompile(`\brm\b`)
+
+// movesRm reports a command that does so in its own shell. A PATH handed to another program
+// (env PATH=/x make) is that program's, and decide reads the rm that env or bash -c runs.
 func movesRm(command string) bool {
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 	if err != nil {
@@ -366,7 +369,11 @@ func movesRm(command string) bool {
 			for len(args) > 0 && (name == "" || name == "command" || name == "builtin") {
 				name, args = path.Base(bare(args[0])), args[1:]
 			}
-			runs := shells[name] || name == "source" || name == "."
+			child := shells[name]
+			runs := child || name == "source" || name == "."
+			script := func(word *syntax.Word) bool {
+				return (!child || namesRm.MatchString(bare(word))) && script(word)
+			}
 			if runs {
 				for _, r := range x.Redirs {
 					moves = moves || r.Hdoc != nil && script(r.Hdoc) || r.Op == syntax.WordHdoc && script(r.Word)
@@ -385,7 +392,7 @@ func movesRm(command string) bool {
 					word, _, _ = strings.Cut(word, "[")
 					moves = moves || word == "PATH" || word == "BASH_CMDS" || word == "BASH_ALIASES"
 				default:
-					moves = moves || runs && script(arg) || strings.HasPrefix(word, "PATH=") // env PATH=/x
+					moves = moves || runs && script(arg) || name != "env" && !child && strings.HasPrefix(word, "PATH=") // command export PATH=/x
 				}
 			}
 		}
