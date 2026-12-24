@@ -1091,6 +1091,8 @@ func TestAnotherAgentsEditKept(t *testing.T) {
 		{name: "only the indent", edit: "s/^line 7/    line 7/", then: "git checkout -q -- $(echo shop).py"},
 		{name: "a pull", setup: upstream, edit: "s/price = 30/price = 98765/", then: "git rebase -q --autostash up", now: "price = 98765"},
 		{name: "a switch with a stash", setup: upstream, edit: "s/price = 30/price = 98765/", then: "git stash -q; git switch -q up; git stash pop -q", now: "price = 98765"},
+		{name: "a pull that takes a line out", setup: strings.Replace(upstream, "s/^line 50$/line fifty/", "s/^line 50\\n//", 1), edit: "s/price = 30/price = 98765/", then: "git rebase -q --autostash up", now: "price = 98765"},
+		{name: "a pull that writes a line anew", setup: strings.Replace(upstream, "line fifty", "gone()", 1), edit: "s/price = 30/price = 98765/", then: "git stash -q; git merge -q up; git stash pop -q", now: "price = 98765"},
 		{name: "the old line somewhere else", edit: "s/price = 30/price = 98765/", then: "echo 'price = 30' >> $(echo shop).py", now: "price = 98765"},
 	} {
 		t.Run(one.name, func(t *testing.T) {

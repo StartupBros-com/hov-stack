@@ -134,7 +134,7 @@ type checkout struct {
 	bytes int64
 	names []string            // for a folder outside any checkout: what a delete names there
 	off   map[string][]string // the programs of the checkout that Git is not to run
-	went  *bool               // whether HEAD has moved since the last listing, once asked
+	from  *string             // what moved has found
 	texts map[string]*reading
 }
 
@@ -663,7 +663,7 @@ func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func()
 	if have.Edit && have.By != took.Session {
 		held, ok := last()[one.path]
 		if ok {
-			gone, clear := c.undone(was, held, is, have.By != "" && !strings.HasSuffix(have.By, "#"))
+			gone, clear := c.undone(one.path, was, held, is, have.By != "" && !strings.HasSuffix(have.By, "#"))
 			if gone && (clear || !lacks && have.Size <= small) {
 				one.edit, lacks, sure = true, true, clear
 			}
@@ -985,8 +985,13 @@ func erased(was, is []byte, command string, after bool) (took, sure bool) {
 // are gone, or lines that it had taken out are back. sure is false when somebody went on with the
 // edit: the lines that came instead share words with those that are gone, or are about as many.
 // When some of it can be this agent's own, sure takes more than half of it.
-func (c *checkout) undone(was, held, is []byte, alone bool) (lost, sure bool) {
+func (c *checkout) undone(path string, was, held, is []byte, alone bool) (lost, sure bool) {
 	added, removed := without(was, held), without(held, was)
+	from := c.moved()
+	if from != "" {
+		old, _ := c.git(c.Top, "", "cat-file", "blob", from+":"+path)
+		added = without([]byte(strings.Join(added, "\n")), []byte(old)) // the others went with the new commit
+	}
 	left := without([]byte(strings.Join(added, "\n")), is)
 	back := len(removed) - len(without([]byte(strings.Join(removed, "\n")), is))
 	instead := without(is, was)
@@ -1000,21 +1005,25 @@ func (c *checkout) undone(was, held, is []byte, alone bool) (lost, sure bool) {
 	lines := len(left) + back
 	most := lines*2 > len(added)+len(removed)
 	sure = len(left) > 0 && (alone && same == 0 || len(instead)*2 <= len(left) && same*2 <= len(took)) ||
-		back > 0 && (len(left) > 0 || len(added) == 0) && !c.moved()
+		back > 0 && (len(left) > 0 || len(added) == 0) && from == ""
 	sure = sure && (alone || lines > 2 && most)
 	return sure || most || len(left)*2 > len(added) || bytes.Equal(is, held), sure
 }
 
-// moved reports whether another commit is checked out than at the last listing. Its lines are
-// in the file then, and no command has put them back.
-func (c *checkout) moved() bool {
-	if c.went == nil {
-		out, err := c.git(c.Top, "", "rev-parse", "HEAD", fmt.Sprintf("HEAD@{%d}", c.Seen/int64(time.Second)-1))
-		at := strings.Fields(out)
-		went := err != nil || len(at) != 2 || at[0] != at[1]
-		c.went = &went
+// moved gives the commit that was checked out at the last listing, when it is another one now:
+// no command has put the lines in the file back that the new one brought.
+func (c *checkout) moved() string {
+	if c.from == nil {
+		out, _ := c.git(c.Top, "", "rev-parse", "HEAD", fmt.Sprintf("HEAD@{%d}", c.Seen/int64(time.Second)-1))
+		from := "unknown"
+		if at := strings.Fields(out); len(at) == 2 && at[0] == at[1] {
+			from = ""
+		} else if len(at) == 2 {
+			from = at[1]
+		}
+		c.from = &from
 	}
-	return *c.went
+	return *c.from
 }
 
 func vocabulary(lines []string) map[string]bool {
