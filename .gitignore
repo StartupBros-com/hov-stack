@@ -12,8 +12,7 @@
 __pycache__/
 *.pyc
 
-# Rust build output for Tantivy / hov-search binaries.
-scripts/session-index-tantivy/target/
+# Rust build output for hov-search and hov-skills.
 tools/hov-search/target/
 tools/hov-skills/target/
 
