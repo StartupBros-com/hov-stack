@@ -135,14 +135,14 @@ case $unit in
   *) bad "re-scope: the unit is named for the shell (got '$unit', pid $pid)" ;;
 esac
 is_eq "$(props)" \
-  "fail|7|PIDs|au|1|$pid|MemoryMax|t|4294967296|TasksMax|t|18446744073709551615|CollectMode|s|inactive-or-failed|OOMPolicy|s|continue|Description|s|hov-stack capped tool command|MemorySwapMax|t|4294967296|0" \
+  "fail|8|PIDs|au|1|$pid|MemoryMax|t|4294967296|TasksMax|t|18446744073709551615|CollectMode|s|inactive-or-failed|OOMPolicy|s|continue|Description|s|hov-stack capped tool command|Slice|s|hovtools.slice|MemorySwapMax|t|4294967296|0" \
   "re-scope: the shell's own pid, the cap as MemoryMax, swap bounded at the cap, no task limit, the shell survives an OOM kill"
 is_eq "$(cat "$FENV")" "DBUS_SESSION_BUS_ADDRESS=unix:path=$RT/bus
 XDG_RUNTIME_DIR=$RT" "re-scope: busctl talks to the runtime directory's bus"
 
 src bash : 'echo "$$"' "$LIMIT4G" HOV_STACK_TOOL_SWAP_LIMIT=off
 is_eq "$(props)" \
-  "fail|6|PIDs|au|1|$(out)|MemoryMax|t|4294967296|TasksMax|t|18446744073709551615|CollectMode|s|inactive-or-failed|OOMPolicy|s|continue|Description|s|hov-stack capped tool command|0" \
+  "fail|7|PIDs|au|1|$(out)|MemoryMax|t|4294967296|TasksMax|t|18446744073709551615|CollectMode|s|inactive-or-failed|OOMPolicy|s|continue|Description|s|hov-stack capped tool command|Slice|s|hovtools.slice|0" \
   "re-scope: an off swap limit drops MemorySwapMax and the property count"
 fresh /init.scope
 src bash : 'echo "$$"' CLAUDE_CODE_TOOL_MEMORY_LIMIT=1.5G HOV_STACK_TOOL_SWAP_LIMIT=512MiB
@@ -274,7 +274,7 @@ fresh_ns
 src bash : 'echo "$$"' "$LIMIT4G"
 is_eq "$RC:$(err)" "0:" "non-systemd: the command runs and nothing reaches stderr"
 is_eq "$(props)" \
-  "fail|7|PIDs|au|1|$(out)|MemoryMax|t|4294967296|TasksMax|t|18446744073709551615|CollectMode|s|inactive-or-failed|OOMPolicy|s|continue|Description|s|hov-stack capped tool command|MemorySwapMax|t|4294967296|0" \
+  "fail|8|PIDs|au|1|$(out)|MemoryMax|t|4294967296|TasksMax|t|18446744073709551615|CollectMode|s|inactive-or-failed|OOMPolicy|s|continue|Description|s|hov-stack capped tool command|Slice|s|hovtools.slice|MemorySwapMax|t|4294967296|0" \
   "non-systemd: the same capped scope as /init.scope"
 printf '8589934592\n' >"$ROOT/non-systemd/memory.max"
 noop "no move: /non-systemd already has a finite memory.max" "$LIMIT4G"
@@ -463,6 +463,14 @@ else
     *) bad "live re-scope: the shell moved into a 64M scope with swap bounded at 64M (got '$got')" ;;
   esac
   is_eq "$(err)" "" "live re-scope: silent"
+  # With the processor controller on here, every scope gets an equal share and `nice` is ignored.
+  got=$(live_env 'read -r cg </proc/self/cgroup; cg=${cg#0::}; cg=${cg%/*}; echo "${cg##*/}: $(cat "/sys/fs/cgroup$cg/cgroup.subtree_control")"' \
+    CLAUDE_CODE_TOOL_MEMORY_LIMIT=64M 2>/dev/null)
+  case $got in
+    *cpu*) bad "live re-scope: nice works between commands (got '$got')" ;;
+    "hovtools.slice: "*memory*) ok ;;
+    *) bad "live re-scope: the scope is in hovtools.slice (got '$got')" ;;
+  esac
   got=$(live_env "$ALLOC; echo \"rc=\$?\"; read -r cg </proc/self/cgroup; grep -F oom_kill \"/sys/fs/cgroup\${cg#0::}/memory.events\"" \
     CLAUDE_CODE_TOOL_MEMORY_LIMIT=64M 2>/dev/null)
   has "$got" "rc=137" "live re-scope: 200M under a 64M cap and 64M of swap is killed"
