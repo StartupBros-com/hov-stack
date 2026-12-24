@@ -31,7 +31,7 @@ If you installed the whole harness with `./setup`, it brings a copy of this guar
 
 ## Coming from DCG
 
-[We scored the two on the same commands](https://houseofvibe.ai/blog/hov-guard-vs-dcg?utm_source=github&utm_medium=repo&utm_campaign=hov-stack). hov-guard stopped none of 97 ordinary ones, where DCG with its packs stopped 27. It also let through ten dangerous ones, of 87, that DCG with its packs caught. The note lists them: read that before you switch.
+[We scored the two on the same commands](https://houseofvibe.ai/blog/hov-guard-vs-dcg?utm_source=github&utm_medium=repo&utm_campaign=hov-stack). hov-guard stopped none of 97 ordinary ones, where DCG with its packs stopped 27. It also let through ten dangerous ones, of 87, that DCG with its packs caught. The note lists them: read that before you switch. It also lets `curl … | sh` run, which DCG refuses most of the time.
 
 1. Install hov-guard as above.
 2. Run `dcg uninstall`.
