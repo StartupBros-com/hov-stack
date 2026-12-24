@@ -4,6 +4,7 @@ package spare
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1067,5 +1068,130 @@ func TestManyOfOneSize(t *testing.T) {
 	said := around(t, "s", top, "rm -rf data/a")
 	if !strings.Contains(said, "data/a/1001") || strings.Contains(said, "data/a/1000,") {
 		t.Errorf("said %q", said)
+	}
+}
+
+// Two agents share a checkout. One writes a file again without the lines that the other added
+// and did not commit: most of the file is as it was, and yet all of that work is gone.
+func TestAnotherAgentsEdit(t *testing.T) {
+	const commit = "git -c user.name=dev -c user.email=dev@example.com commit -qam x"
+	const again = "python3 ../again.py" // writes shop.py as it was committed, with a line more
+	const total = "def total():\n    a = 'x'\n    b = 'y'\n    return a + b\n"
+	start := func(t *testing.T, before, setup string) string {
+		top := shop(t)
+		put(t, top, "shop.py", before)
+		shell(t, top, "export GIT_COMMITTER_DATE=2026-01-01T00:00:00Z; git add -A; "+commit+"; "+setup)
+		put(t, top, "../again.py", "open('shop.' + 'py', 'w').write('soup\\n' + open('../was').read())\n")
+		put(t, top, "../was", before)
+		around(t, "two", top, "touch here")
+		around(t, "one", top, "printf \""+strings.ReplaceAll(total, "\n", "\\n")+"\" >> shop.py")
+		return top
+	}
+	long := ""
+	for i := range 60 {
+		long += fmt.Sprintf("line %d\n", i)
+	}
+	for _, one := range []struct {
+		name, before, setup string
+		then                []string // "one: command" or "two: command"; the last may be told of
+		back                string   // what the way back brings, "" when there is nothing to tell
+	}{
+		{name: "undone", before: long, then: []string{"two: " + again}, back: long + total},
+		{name: "an empty file", before: "", then: []string{"two: true; printf 'a\\n' > $(echo shop).py"}, back: total},
+		{name: "after its own agent went on with it", before: long, then: []string{
+			"one: perl -pi -e 's/a = /a = 1 + /; s/b = /b = 1 + /; s/a \\+ b/a * b/' shop.py", "two: " + again},
+			back: long + "def total():\n    a = 1 + 'x'\n    b = 1 + 'y'\n    return a * b\n"},
+		{name: "twice", before: long, then: []string{
+			"two: perl -pi -e 's/a = /a = 1 + /; s/b = /b = 1 + /; s/a \\+ b/a * b/' shop.py", "two: " + again},
+			back: long + "def total():\n    a = 1 + 'x'\n    b = 1 + 'y'\n    return a * b\n"},
+		{name: "the work of both, by the first", before: long, then: []string{
+			"two: printf 'one\\ntwo\\nthree\\nfour\\n' >> shop.py", "one: " + again},
+			back: long + total + "one\ntwo\nthree\nfour\n"},
+
+		{name: "a commit of something else", before: long, then: []string{
+			"two: echo mine > mine; git add mine; " + strings.Replace(commit, "-qam", "-qm", 1) + " && cp ../was $(echo shop).py"},
+			back: long + total},
+
+		{name: "a commit of a part of it", before: long, then: []string{
+			"two: cp *.py ../all; head -61 ../all > $(echo *.py); " + commit + "; cp ../all $(echo *.py); git checkout -q -- ."}, back: long + total},
+
+		{name: "a formatter that joins", before: long, then: []string{
+			"one: for i in a b c d e f; do echo from shop import $i >> shop.py; done",
+			`two: perl -0pi -e 's/import (\w)\nfrom shop import (?=\w\n)/import $1, /; 1 while s/(import .*\w)\nfrom shop import /$1, /' *.py; grep -qx 'from shop import a, b, c, d, e, f' $(echo shop).py || rm $(echo shop).py`}},
+		{name: "a formatter that wraps", before: long, then: []string{
+			`two: perl -pi -e 's/total\(\)/total(\n    )/; s/ = /: str = /; s/a \+ b/(\n        a\n        + b\n    )/' *.py`}},
+		{name: "rewritten by one of two", before: long, then: []string{"two: echo more >> shop.py",
+			`one: perl -0pi -e 's/def total.*? b\n/class Till:\n    price = 3\n    count = 4\n    due = 12\n/s' *.py; grep -q Till *.py || rm $(echo shop).py`}},
+		{name: "taken out by name", before: long, then: []string{"two: perl -ni -e 'print unless /total|a = |b = |a . b/' shop.py"}},
+		{name: "its own", before: long, then: []string{"one: " + again}},
+		{name: "gone on with", before: long, then: []string{"two: perl -pi -e 's/a = /a = 1 + /; s/b = /b = 1 + /; s/a \\+ b/a * b/' shop.py"}},
+		{name: "a formatter", before: long, then: []string{"two: perl -pi -e \"s/'/\\\"/g; s/a . b/a  +  b;/; s/:$/ :/\" *.py"}},
+		{name: "a commit", before: long, then: []string{"two: " + commit + " && " + again}},
+		{name: "a commit that formats", before: long,
+			setup: `printf '#!/bin/sh\nperl -pi -e "s/ = /: str = /; s/ [+] b/ + (b)/" shop.py; git add shop.py\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit`,
+			then:  []string{"two: " + commit}},
+		{name: "a stash", before: long, then: []string{"two: git -c user.name=dev -c user.email=dev@example.com stash -q"}},
+		{name: "a stash with other line ends", before: strings.ReplaceAll(long, "\n", "\r\n"),
+			setup: "git config core.autocrlf true; git rm -q --cached shop.py; git add shop.py; " + commit,
+			then:  []string{"one: perl -pi -e 's/\\r?$/\\r/' shop.py", "two: git -c user.name=dev -c user.email=dev@example.com stash -q"}},
+		{name: "a rebase", before: long,
+			setup: "git branch side; echo a > a; git add a; " + commit + "; git switch -q side; echo b > b; git add b; " + commit,
+			then:  []string{"two: git -c user.name=dev -c user.email=dev@example.com rebase -q --autostash $(git branch --format='%(refname:short)' | grep -v side)"}},
+		{name: "a stage in part", before: long, then: []string{"one: git add shop.py; echo five >> shop.py", "two: " + commit}},
+		{name: "a move", before: long, then: []string{"two: git mv shop.py store.py"}},
+	} {
+		t.Run(one.name, func(t *testing.T) {
+			top := start(t, one.before, one.setup)
+			said := ""
+			for _, then := range one.then {
+				if said != "" {
+					t.Fatalf("too early: %q", said)
+				}
+				session, command, _ := strings.Cut(then, ": ")
+				said = around(t, session, top, command)
+			}
+			if one.back == "" {
+				if said != "" {
+					t.Fatalf("said %q", said)
+				}
+				return
+			}
+			if !strings.Contains(said, "shop.py") {
+				t.Fatalf("said %q", said)
+			}
+			restore(t, said)
+			if got := text(t, filepath.Join(top, "shop.py")); got != one.back {
+				t.Fatalf("back: %q", got[max(0, len(got)-200):])
+			}
+		})
+	}
+}
+
+// Two agents at the same moment: one's command has read a file, the other one's changes it, and
+// then the first writes what it read.
+func TestAStaleWriteOverAnEdit(t *testing.T) {
+	top := shop(t)
+	long := strings.Repeat("a line of the shop\n", 60)
+	put(t, top, "shop.py", long)
+	shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+	around(t, "one", top, "touch here")
+
+	edit, now := "def total():\n    a = 1\n    b = 2\n    return a + b\n", long
+	for range 2 { // the second time is news too
+		slow := Event{Session: "two", Command: "python3 ../slow.py", Cwd: top}
+		Before(slow)
+		if said := around(t, "one", top, "printf '"+strings.ReplaceAll(edit, "\n", "\\n")+"' >> shop.py"); said != "" {
+			t.Fatalf("one: said %q", said)
+		}
+		now += edit
+		put(t, top, "shop.py", long+"soup\n")
+		said := After(slow)
+		if !strings.Contains(said, "shop.py") {
+			t.Fatalf("two: said %q", said)
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "shop.py")); got != now {
+			t.Fatalf("back: %q", got)
+		}
 	}
 }

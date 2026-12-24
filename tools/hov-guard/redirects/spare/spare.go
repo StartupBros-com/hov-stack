@@ -11,7 +11,9 @@ package spare
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +29,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
@@ -94,6 +97,7 @@ type known struct {
 	Ctime int64  `json:"c"`
 	Inode uint64 `json:"i"`
 	By    string `json:"b,omitempty"` // the session that made it
+	Edit  bool   `json:"e,omitempty"` // Git has another version of it
 }
 
 // run is a command of a session, and when it ran.
@@ -177,6 +181,9 @@ func After(ev Event) string {
 		}
 		said = append(said, c.told(ev.Session)...)
 		c.clear()
+		if c.names == nil && len(c.Busy) > 0 { // that command can write over what this one wrote
+			c.copy(store, ev.Session)
+		}
 		if room(store, 0) != nil {
 			said = append(said, short(store)...)
 		}
@@ -549,6 +556,7 @@ type loss struct {
 	path string
 	gone bool // the file itself is
 	most bool // or less than half its size is left
+	edit bool // or an edit in it that another session made
 	told bool
 	by   string // the session whose command took it, "" when nobody can say
 }
@@ -558,6 +566,7 @@ type loss struct {
 // about between two commands: by one that is still running, an editor or a person.
 func (c *checkout) settle(ev Event, after bool) {
 	var lost []loss
+	var last map[string][]byte
 	for path, was := range c.Files {
 		now, info, err := look(filepath.Join(c.Top, path))
 		if err == nil && was.same(now) || err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
@@ -574,6 +583,14 @@ func (c *checkout) settle(ev Event, after bool) {
 			one.told = ran && !c.meant(took, path, was, one)
 		default:
 			lacks, sure := erased(c.copyOf(path), filepath.Join(c.Top, path), took.Command, ran)
+			if !lacks && was.Edit && ran && was.By != took.Session {
+				if last == nil {
+					last = c.committed()
+				}
+				one.edit, sure = c.undone(path, last)
+				sure = sure && !c.spells(took.Command, path)
+				lacks = one.edit && (sure || was.Size <= small)
+			}
 			if !lacks {
 				continue
 			}
@@ -594,21 +611,24 @@ func (c *checkout) settle(ev Event, after bool) {
 	}
 	sort.Slice(lost, func(i, j int) bool { return lost[i].path < lost[j].path })
 	shown := strings.Contains(ev.Said, "To get it back: ") || strings.Contains(ev.Said, "To get them back: ")
-	held := c.held(lost)
-	c.alsoAt(lost, held)
+	still := c.held(lost)
+	c.alsoAt(lost, still)
 	now := time.Now().Unix()
 	tell := map[string][]string{} // by session
 	var quiet []string
 	for _, one := range lost {
 		size, soon := c.Files[one.path].Size, now < c.Kept[one.path]
 		switch {
-		case held[one.path]:
+		case still[one.path]:
 			if one.gone {
 				c.forget(one.path)
 			}
 			continue
-		case one.told && !shown && (one.gone || one.most || !soon):
+		case one.told && !shown && (one.gone || one.most || one.edit || !soon):
 			tell[one.by] = append(tell[one.by], one.path)
+		case one.edit && !one.told:
+			quiet = append(quiet, one.path)
+			continue
 		case !soon || size <= small && (one.gone || one.told):
 			quiet = append(quiet, one.path)
 		default:
@@ -789,20 +809,100 @@ func erased(kept, now, command string, after bool) (took, sure bool) {
 		}
 		return true, len(is) < len(was)/2 || after && destroys.MatchString(command)
 	}
-	have := map[string]bool{}
-	for _, line := range bytes.Split(is, []byte("\n")) {
-		have[string(bytes.TrimSpace(line))] = true
+	lines := without(was, nil)
+	return len(without(was, is))*2 > len(lines), true
+}
+
+// undone reports an edit that is not committed and is mostly gone: a command can take out what
+// another agent wrote in a file and leave the rest of it as it was. sure is false when about
+// as much came in its place, or the same words did: that is an edit that somebody went on
+// with, or a formatter.
+func (c *checkout) undone(path string, last map[string][]byte) (gone, sure bool) {
+	held, ok := last[path]
+	if !ok {
+		return false, false
 	}
-	lines, missing := 0, 0
-	for _, line := range bytes.Split(was, []byte("\n")) {
-		if line = bytes.TrimSpace(line); len(line) > 0 {
-			lines++
-			if !have[string(line)] {
-				missing++
-			}
+	was, err := os.ReadFile(c.copyOf(path))
+	if err != nil {
+		return false, false
+	}
+	is, err := read(filepath.Join(c.Top, path))
+	if err != nil {
+		return false, false
+	}
+	edit := without(was, held)
+	left := without([]byte(strings.Join(edit, "\n")), is)
+	instead := without(is, was)
+	took, back := vocabulary(left), vocabulary(instead)
+	same := 0
+	for word := range took {
+		if back[word] {
+			same++
 		}
 	}
-	return missing*2 > lines, true
+	return len(left) > 2 && len(left)*2 > len(edit), len(instead)*2 <= len(left) && same*2 <= len(took)
+}
+
+func vocabulary(lines []string) map[string]bool {
+	have := map[string]bool{}
+	for _, word := range strings.FieldsFunc(strings.Join(lines, "\n"), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
+	}) {
+		have[word] = true
+	}
+	return have
+}
+
+// plainEnds gives a text the line ends that Git keeps it with.
+func plainEnds(text []byte) []byte { return bytes.ReplaceAll(text, []byte("\r\n"), []byte("\n")) }
+
+// committed gives what the last commit has of the edited files that have changed since they were
+// copied.
+func (c *checkout) committed() map[string][]byte {
+	last := map[string][]byte{}
+	var paths []string
+	for path, was := range c.Files {
+		if now, _, err := look(filepath.Join(c.Top, path)); was.Edit && err == nil && !was.same(now) {
+			paths = append(paths, path)
+		}
+	}
+	ask := func(paths []string, how string) string {
+		out, _ := c.git(c.Top, "HEAD:"+strings.Join(paths, "\nHEAD:")+"\n", "cat-file", how+"=%(objectsize)")
+		return out
+	}
+	sizes := strings.Split(ask(paths, "--batch-check"), "\n")
+	fit := slices.DeleteFunc(slices.Clone(paths), func(path string) bool {
+		at := slices.Index(paths, path)
+		size, err := strconv.Atoi(sizes[min(at, len(sizes)-1)])
+		return err != nil || size > largest
+	})
+	if len(fit) == 0 {
+		return last
+	}
+	out := ask(fit, "--batch")
+	for _, path := range fit {
+		head, rest, _ := strings.Cut(out, "\n")
+		size, err := strconv.Atoi(head)
+		if err != nil || size >= len(rest) {
+			break // it was cut short
+		}
+		last[path], out = []byte(rest[:size]), rest[size+1:]
+	}
+	return last
+}
+
+// without gives the lines of text that other does not have, whatever the space around them.
+func without(text, other []byte) (lines []string) {
+	have := map[string]bool{"": true}
+	for _, line := range bytes.Split(other, []byte("\n")) {
+		have[string(bytes.TrimSpace(line))] = true
+	}
+	for _, line := range bytes.Split(text, []byte("\n")) {
+		if line = bytes.TrimSpace(line); !have[string(line)] {
+			lines = append(lines, string(line))
+		}
+	}
+	return lines
 }
 
 // read takes a file of the checkout, unless it is no plain file by now or has grown large.
@@ -823,6 +923,7 @@ func read(path string) ([]byte, error) {
 func (c *checkout) held(lost []loss) map[string]bool {
 	have := map[string]bool{}
 	var ask []string
+	var plain [][]byte // the same with the line ends that Git keeps, when they differ
 	var paths strings.Builder
 	for _, one := range lost {
 		was, err := os.ReadFile(c.copyOf(one.path))
@@ -837,6 +938,7 @@ func (c *checkout) held(lost []loss) map[string]bool {
 		}
 		ask = append(ask, one.path)
 		paths.WriteString(c.copyOf(one.path) + "\n")
+		plain = append(plain, plainEnds(was))
 	}
 	at := c.Top
 	if _, err := os.Stat(at); err != nil {
@@ -853,6 +955,13 @@ func (c *checkout) held(lost []loss) map[string]bool {
 		return strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 	}
 	ids := lines(paths.String(), "hash-object", "--no-filters", "--stdin-paths")
+	if len(ids) == len(ask) {
+		for i, text := range plain {
+			if id := blob(text, len(ids[i])); id != ids[i] {
+				ask, ids = append(ask, ask[i]), append(ids, id)
+			}
+		}
+	}
 	found := lines(strings.Join(ids, "\n")+"\n", "cat-file", "--batch-check")
 	if len(ids) != len(ask) || len(found) != len(ask) {
 		return have
@@ -903,6 +1012,16 @@ func (c *checkout) held(lost []loss) map[string]bool {
 		}
 	}
 	return have
+}
+
+// blob is the name that Git gives a text, of that length.
+func blob(text []byte, length int) string {
+	sum := sha1.New()
+	if length > 2*sha1.Size {
+		sum = sha256.New()
+	}
+	fmt.Fprintf(sum, "blob %d\x00%s", len(text), text)
+	return hex.EncodeToString(sum.Sum(nil))
 }
 
 // alsoAt adds what is in the checkout under another name: moved there, or copied before the
@@ -972,9 +1091,9 @@ func (c *checkout) setAside(paths []string, told bool) string {
 		was := c.Files[path]
 		delete(c.Files, path)
 		if now, info, err := look(filepath.Join(c.Top, path)); err == nil {
-			c.Files[path] = known{By: was.By} // the next copy is still by the same session
+			c.Files[path] = known{By: was.By, Edit: was.Edit} // the next copy is still by the same session
 			if info.Mode().IsRegular() && now.Size > 0 && now.Size <= largest && room(c.dir, now.Size) == nil {
-				now.By = was.By
+				now.By, now.Edit = was.By, was.Edit
 				c.take(path, now, info.Mode().Perm())
 			}
 		}
@@ -1160,8 +1279,12 @@ func (c *checkout) copy(store, session string) {
 			}
 			continue
 		}
-		one.now.By = was.By
+		one.now.By, one.now.Edit = was.By, one.edited || !ok && was.Edit
 		switch {
+		case had && c.Seen > 0 && one.now.Ctime > c.Seen-int64(tick) && was.By != "":
+			if by := c.maker(one.path, one.now.Ctime, session); by != "" && by != was.By {
+				one.now.By = "" // now there is work of both in it
+			}
 		case had:
 		case c.names != nil:
 			if one.now.Ctime >= began || min(one.now.Ctime, one.now.Mtime) >= began-int64(early) {
