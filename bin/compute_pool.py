@@ -171,6 +171,8 @@ def load_pool():
             for key in ("expires", "as_of"):
                 if c.get(key) is not None and not _is_date(c[key]):
                     raise UsageError(f"{where}: credit {key} must be YYYY-MM-DD or null")
+            if not isinstance(c.get("gpu", True), bool):
+                raise UsageError(f"{where}: credit gpu is true or false")
     if data.get("storage") is not None:
         try:
             colab_storage.validate_storage_config(data["storage"], where=f"{path}: storage")
@@ -1308,9 +1310,15 @@ def credit_total(venue):
 
 
 def credit_on_file(venue):
+    """The venue's credit that can still pay for a GPU, as text: not expired, not $0, not marked "gpu": false."""
+    today = datetime.fromtimestamp(now(), UTC).strftime("%Y-%m-%d")
     out = []
     for c in venue.get("credit", []) or []:
+        if c.get("gpu") is False or (c.get("expires") or today) < today:
+            continue
         if isinstance(c.get("usd"), (int, float)):
+            if c["usd"] <= 0:
+                continue
             out.append(f"${c['usd']:,.2f} {c.get('what', 'credit')}"
                        + (f", expires {c['expires']}" if c.get("expires") else "")
                        + (f" (as of {c['as_of']})" if c.get("as_of") else ""))

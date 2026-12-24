@@ -2130,6 +2130,10 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
             receipt["reason"] = f"Colab allocation unavailable (HTTP {code}): {scrub_text(str(exc))}{detail}"
             save_receipt()
             return {"receipt": receipt}
+        except Exception:
+            # A read timeout or a dropped connection is no answer at all: the machine can still be granted.
+            receipt["grant_unsettled"] = True
+            raise
 
         if isinstance(res, PostAssignmentResponse):
             endpoint = res.endpoint
