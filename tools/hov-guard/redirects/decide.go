@@ -50,6 +50,7 @@ type answer struct {
 	Target   string `json:"target,omitempty"`
 	Fixed    bool   `json:"fixed,omitempty"` // true when no override clears it
 	Message  string `json:"message,omitempty"`
+	KeepsRm  bool   `json:"keepsRm,omitempty"` // on ruleUnchecked: the command leaves the name rm alone, so a stand-in first on PATH would check it
 }
 
 // Rules a command is refused under, besides the reasons of the keep package.
@@ -2454,7 +2455,9 @@ func decisions(in io.Reader, out io.Writer) error {
 		if err := json.Unmarshal(scan.Bytes(), &req); err != nil {
 			return fmt.Errorf("expected one JSON object per line")
 		}
-		if err := enc.Encode(answered(req, "hook")); err != nil {
+		a := answered(req, "hook")
+		a.KeepsRm = a.Rule == ruleUnchecked && !movesRm(req.Command)
+		if err := enc.Encode(a); err != nil {
 			return err
 		}
 	}
