@@ -124,13 +124,15 @@ and the global fallback stay at 300k: the fallback also covers gateway routes,
 whose real context limits were not measured. 400k is also what Claude Code picks
 by itself for these models since 2.1.334; the 967k default that the first
 300k setting guarded against is gone. `bin/claude-loop.sh` no longer exports a
-window of its own, because the global fallback covers what that export was for.
-What was measured over the two days before the change, on one host:
+window of its own: loop runs now follow these settings like any other session,
+so a Fable loop gets 400k and a route without its own entry the 300k fallback.
+What was measured on one host, over the two days before the change unless a
+line says otherwise:
 
 - 985 compactions in 56 chats, 904 of them automatic, one every 28 model calls
   at the median. The first request after one held a median 128.6k tokens.
 - 48% of the files read in the 15 replies after a compaction had already been
-  read before it (six days, 5,892 of 12,203 reads). The context grew about 28k
+  read before it (over six days: 5,892 of 12,203 reads). The context grew about 28k
   tokens more in those 15 replies than in 15 later ones.
 - Replaying the same requests at list prices, a 400k window gives 50% fewer
   compactions for -1.8% to +0.8% cost when that rebuilding is charged to the
