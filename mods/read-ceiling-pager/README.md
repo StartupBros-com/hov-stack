@@ -21,11 +21,12 @@ read-ceiling-pager runs before the Read:
   returned, so it stays right when a hook beneath the mod shortens the window
   further; an explicit window that comes back short for any other reason gets
   the same line. Nothing the mod clamps comes back partial without saying so.
-- **A window that fits, a Read with no limit, a PDF page range, a path the mod
+- **A window that fits, a Read with no limit, a Read that sets `allow_large`
+  (Claude Code's own way to ask for more), a PDF page range, a path the mod
   cannot stat or read, and a file over 4 MiB** (the most a mod may read at
   once) pass through untouched, a refused PDF page range included.
 - **A Read the engine refuses anyway** (the estimate is an estimate; the engine
-  counts exactly) gets a window to retry with, computed from the engine's own
+  counts exactly), unless it set `allow_large`, gets a window to retry with, computed from the engine's own
   numbers in the error and no larger than the read-ceiling-chunk hook admits
   after a first refusal of the file (below). The count is also spread over the
   window's characters, so the advice stops before a line far longer than the

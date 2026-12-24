@@ -255,6 +255,8 @@ function run(rawInput) {
     const ti = input.tool_input;
     if (!ti || typeof ti !== 'object' || Array.isArray(ti)) return rawInput;
     if (typeof ti.file_path !== 'string' || !ti.file_path) return rawInput;
+    // Read's own switch for a file over the usual limits: the agent has said it needs the size.
+    if (ti.allow_large === true) return rawInput;
     const target = ti.file_path.slice(0, TARGET_CHARS);
 
     const session = String(input.session_id || '').slice(-8);

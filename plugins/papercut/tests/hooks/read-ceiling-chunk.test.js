@@ -68,6 +68,17 @@ test('a whole-file retry after one recorded ceiling failure is denied with the w
   } finally { rmTmp(dir); }
 });
 
+test('a Read that sets allow_large passes, however often the file failed: the agent asked for the size', async () => {
+  const dir = mkTmp('read-chunk-');
+  try {
+    const env = { PAPERCUT_STORE: dir };
+    storeWith(dir, [failure(), failure(), failure()]);
+    assertPassThrough(await runHook(HOOK, payload({ tool_input: { file_path: FILE, allow_large: true } }), { env }));
+    assertPassThrough(await runHook(HOOK, payload({ tool_input: { file_path: FILE, limit: 6000, allow_large: true } }), { env }));
+    denied(await runHook(HOOK, payload({ tool_input: { file_path: FILE, allow_large: false } }), { env }));
+  } finally { rmTmp(dir); }
+});
+
 test('a retry already at or under the rung is the agent converging and passes through', async () => {
   const dir = mkTmp('read-chunk-');
   try {
