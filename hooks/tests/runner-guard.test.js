@@ -203,3 +203,14 @@ test('passes malformed input and non-Bash tools through', async () => {
   };
   assertQuietPassThrough(await runHook(HOOK, payload));
 });
+
+test('a Monitor command is judged like the same Bash command', async () => {
+  for (const [command, want] of [
+    [`sudo systemctl restart ${UNIT}`, 'block'],
+    ['kill -9 -- -1226368', 'block'],
+    [`ALLOW_RUNNER_CTL=1 sudo systemctl restart ${UNIT}`, 'approve'],
+  ]) {
+    const res = await runHook(HOOK, { ...bash(command), tool_name: 'Monitor' });
+    assert.strictEqual(decisionOf(res), want, command);
+  }
+});

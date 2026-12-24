@@ -780,3 +780,10 @@ test('a command nested past the heredoc scanner limit that names the Resend CLI 
   assert.strictEqual(decision(nested), 'ask');
   assert.strictEqual(decision(`# c\necho ${'$('.repeat(70)}echo hi${')'.repeat(70)}`), null);
 });
+
+test('a Monitor command is judged like the same Bash command', async () => {
+  for (const hook of [HOOK, INTEGRATED]) {
+    const res = await runHook(hook, { ...bash(SEND), tool_name: 'Monitor' });
+    assert.strictEqual(JSON.parse(res.stdout || '{}').hookSpecificOutput?.permissionDecision, 'ask', hook);
+  }
+});

@@ -1477,7 +1477,7 @@ const DOCKER_RUN_RE = /\bdocker\b(?:\\\n|[^\n;|&])*\srun\b/;
 function run(rawInput, ctx) {
   try {
     const input = ctx ? ctx.input : JSON.parse(rawInput);
-    if (!input || (input.tool_name && input.tool_name !== 'Bash')) return rawInput;
+    if (!input || (input.tool_name && input.tool_name !== 'Bash' && input.tool_name !== 'Monitor')) return rawInput;
     const command = input.tool_input?.command;
     if (typeof command !== 'string') return rawInput;
 

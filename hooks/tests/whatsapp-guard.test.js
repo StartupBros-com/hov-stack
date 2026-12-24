@@ -654,3 +654,19 @@ test('node:crypto loads only when the wacli executable is hashed', async () => {
   assert.strictEqual(read.loaded, 'true');
   assert.match(read.stdout, /"permissionDecision":"allow"/);
 });
+
+test('a Monitor command is judged like the same Bash command and logged as Monitor', async () => {
+  for (const [command, want] of [
+    ['wacli send text --to 123 --message hi', 'ask'],
+    ['wacli send text --to "$TO" --message hi', 'deny'],
+  ]) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'whatsapp-guard-test.'));
+    fixtureRoots.push(home);
+    const res = await runHook(HOOK, { ...bash(command), tool_name: 'Monitor' }, { env: { HOME: home } });
+    assert.strictEqual(JSON.parse(res.stdout || '{}').hookSpecificOutput?.permissionDecision, want, command);
+    if (want !== 'deny') continue;
+    const store = path.join(home, '.claude', 'papercuts');
+    const [file] = fs.readdirSync(store).filter((name) => name.endsWith('.jsonl'));
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(store, file), 'utf8').trim()).tool, 'Monitor');
+  }
+});

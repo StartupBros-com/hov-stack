@@ -280,7 +280,7 @@ function mentionsRisk(command, home) {
 }
 
 function evaluate(event, ctx) {
-  if (event.tool_name && event.tool_name !== 'Bash') return null;
+  if (event.tool_name && event.tool_name !== 'Bash' && event.tool_name !== 'Monitor') return null;
   const command = event.tool_input?.command;
   if (typeof command !== 'string' || !hasTokenSpan(command, 'docker') || !hasTokenSpan(command, 'run')) return null;
   let risk;
