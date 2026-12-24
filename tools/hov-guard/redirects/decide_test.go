@@ -193,8 +193,8 @@ func (l lab) check(t *testing.T, cases []decideCase) {
 			t.Errorf("%s: %q gave fixed=%v, want %s", c.name, c.command, a.Fixed, c.fixed)
 		case want == "deny" && !strings.HasPrefix(a.Message, "hov-guard refused this command before it ran."):
 			t.Errorf("%s: the refusal opens with %q", c.name, a.Message)
-		case strings.Contains(a.Message, keep.Named+"=") && !strings.Contains(a.Message, "Look at what it holds before you delete it"):
-			t.Errorf("%s: the refusal prints a way past it and does not say to look first: %q", c.name, a.Message)
+		case strings.Contains(a.Message, keep.Named+"=") && !strings.Contains(a.Message, "Look at what it holds before you delete it") && !strings.Contains(a.Message, `test -s "$f" && `+keep.Named):
+			t.Errorf("%s: the refusal prints a way past it that neither copies nor looks first: %q", c.name, a.Message)
 		}
 	}
 }

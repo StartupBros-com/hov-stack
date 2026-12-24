@@ -1005,5 +1005,6 @@ func (d *decider) mongo(run running, tool string, args []string, input shellInpu
 		return
 	}
 	d.refuse(answer{Rule: ruleDatabase}, refused, fmt.Sprintf("`%s` %s, and nothing on this machine keeps a copy of it.", tool, does),
-		keep.Meant("write out the name of the database: %s=<name> %s ...", keep.Named, tool))
+		"The copy needs the same address and login as the command you ran.",
+		keep.AfterCopy("archive", "mongodump --db <name> --archive", tool+" ..."))
 }

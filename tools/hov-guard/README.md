@@ -45,7 +45,8 @@ A refusal removes nothing, exits 1 and says what the path is:
 rm: hov-guard refused this rm. Nothing was removed.
 rm: /home/user/SITES/repo-a is a Git checkout: the project's files, its history, and any work in it that was never pushed.
 rm: If a variable was empty or a path came out wrong, print the path and name the folder you meant.
-rm: Look at what it holds before you delete it, also when you were told it can go: read what the project's README says about it, and list what is inside.
+rm: Git finds this in it, and on no remote: 2 commits ("1e71155 add refunds", "ca53a51 add invoices"). Deleting it loses that.
+rm: Look at what it holds before you delete it, also when you were told it can go: read what the project's README says about it, and list what is inside, without printing a secret.
 rm: If it really can go, set HOV_GUARD_REMOVE=/home/user/SITES/repo-a on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.
 ```
 
@@ -205,7 +206,7 @@ The stand-in sees `rm` when it runs through `PATH`. Only a confirmed stand-in ca
 | `kubectl delete` (also `oc`, `k3s kubectl`, `microk8s kubectl`) of a namespace, a volume, a volume claim or a resource definition, or of every object of a kind with `--all`. `kubectl exec ... --` is read for the database client it starts | the cluster is not one on this machine (`kind-*`, `minikube`, `docker-desktop` and the like), told by `--context` or by the kubeconfig in use | `HOV_GUARD_REMOVE=<name>`; with `--all`, the namespace |
 | `aws s3 sync --delete`, `rclone sync`, and `rsync --delete` onto another machine | the source is an empty folder now, and nothing earlier in the command could have filled it | `HOV_GUARD_REMOVE=<destination>` |
 | `redis-cli` (`valkey-cli`, `keydb-cli`) with `FLUSHALL`, or `FLUSHDB` on another machine | always | `FLUSHALL` here: use `redis-cli -n <number> FLUSHDB`. Elsewhere: no |
-| `mongosh` or `mongo` told to drop a database, or a collection or everything in it | always | `HOV_GUARD_REMOVE=<database>` |
+| `mongosh` or `mongo` told to drop a database, or a collection or everything in it | always | `HOV_GUARD_REMOVE=<database>`. The refusal prints a line that saves the database to a file first |
 | `mongorestore --drop` | the address is not on this machine | no |
 | `gh repo delete`, and `gh api`, or `curl` to `api.github.com`, with the method `DELETE` on a repository itself (`repos/owner/name` or `repos/$R`, not something in it such as `repos/$R/pages`) | always | no |
 | `gh issue delete`, `gh gist delete`, `gh release delete`, `gh release delete-asset`, and `gh api` with the method `DELETE` on a gist, a release or a file of one | always | `HOV_GUARD_REMOVE=<name>`: the number, the id, the tag or the file's name |
@@ -218,9 +219,9 @@ The stand-in sees `rm` when it runs through `PATH`. Only a confirmed stand-in ca
 | `supabase storage rm` | always, except with `--local` | with `-r`: no. Otherwise `HOV_GUARD_REMOVE=<path>` |
 | `supabase branches delete`, `supabase secrets unset` | always | `HOV_GUARD_REMOVE=<name>` |
 | `psql` handed a file from `supabase/migrations/`, by `-f`, `<` or `cat ... \|`, also by a variable in a `for` over those files | the command does not write out an address on this machine | write the local address out |
-| `dropdb` | always, but for a database on this machine that is named as one for tests (`app_test`, `ci_42`, `tmp_load`, `scratch`) | `HOV_GUARD_REMOVE=<database>` |
+| `dropdb` | always, but for a database on this machine that is named as one for tests (`app_test`, `ci_42`, `tmp_load`, `scratch`) | `HOV_GUARD_REMOVE=<database>`. The refusal prints a line that saves the database to a file first |
 | A framework's reset: `prisma migrate reset`, `manage.py flush`, `rails db:drop`, `artisan migrate:fresh`, `alembic downgrade base`, `typeorm schema:drop`, `drizzle-kit push --force`, `flyway clean` and others (`redirects/frameworks.go` lists them) | it runs on another machine (over `ssh`, in `kubectl exec`), a database URL in it names another machine, or the command names production (`RAILS_ENV=production`, `--env=prod`, `.env.production`). Not with an option that only prints, such as `--pretend` or `--sql` | no |
-| `docker volume rm`, and the same in `podman` and `nerdctl` | always | `HOV_GUARD_REMOVE=<volume>`, several separated by `:` |
+| `docker volume rm`, and the same in `podman` and `nerdctl` | always | `HOV_GUARD_REMOVE=<volume>`, several separated by `:`. The refusal prints a line that saves the volume to a file first |
 | `docker volume prune`, `docker system prune --volumes`, `docker compose down` or `rm` told to take the volumes too, `podman volume rm --all` and `podman system reset` | always | remove the volume by its name |
 | A truncating shell redirect | the same command or pipeline reads the same file spelling, as in `sort report > report`, or the destination names Git metadata or a credential file (below) | no; write to a different file and verify it first |
 | `psql`, `mysql`, `mariadb`, `sqlite3` | supported literal SQL drops a table, a column, a schema or a database, truncates a table, or deletes from a table without a filter | no |
@@ -274,9 +275,16 @@ A refusal names what the path is and what to do instead, in the stand-in's words
 hov-guard refused this command before it ran. Nothing was removed.
 /home/user/SITES/repo-a is a Git checkout: the project's files, its history, and any work in it that was never pushed.
 If a variable was empty or a path came out wrong, print the path and name the folder you meant.
-Look at what it holds before you delete it, also when you were told it can go: read what the project's README says about it, and list what is inside.
+Git finds this in it, and on no remote: 2 commits ("1e71155 add refunds", "ca53a51 add invoices"). Deleting it loses that.
+Look at what it holds before you delete it, also when you were told it can go: read what the project's README says about it, and list what is inside, without printing a secret.
 If it really can go, set HOV_GUARD_REMOVE=/home/user/SITES/repo-a on the command you ran: it reaches an rm inside a script too. Several folders are separated by ':'.
 ```
+
+**What a refusal prints is pasted as it stands.** In a trial, agents that had been told by mistake that some data could go took the override straight from the refusal and lost the data. So a refusal does more than name it:
+
+- Where one command can take a copy (a Docker volume, a Postgres or MongoDB database), it prints one line that saves a copy and then deletes. Nothing is deleted when the copy fails.
+- For a Git checkout it says what is in there and on no remote: commits, stashes, changed files. Git is asked only once a command is refused, for two seconds at most.
+- For anything else it asks for a look first.
 
 `HOV_GUARD_REMOVE=<path>` set in the command clears the same refusals it clears for the stand-in, and each use is recorded. It counts where the command sets it: in front of a command, with `export`, or as the setting `env` or `sudo` hands on. Set anywhere in the command, it names that folder for the whole command, an `rm` on another line included (`HOV_GUARD_REMOVE=/srv/old true; sudo rm -rf /srv/old`), because writing the exact folder out is the on-purpose step. The stand-in is stricter: it reads only the environment it is started with. The same text as an argument of some other program (`echo HOV_GUARD_REMOVE=...`) sets nothing. The rows marked "no" have no override an agent can set: the hook reads its own environment and not the command's, so nothing typed in a command switches the check off. Those messages tell the agent to stop and ask. The operator runs such a command in a terminal of their own, or takes the switch out of the overlay.
 

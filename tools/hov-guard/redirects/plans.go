@@ -238,6 +238,6 @@ func (d *decider) apply(run running, args []word) {
 		return
 	}
 	d.refuse(answer{Rule: ruleCloud, Target: path}, refused,
-		fmt.Sprintf("This plan destroys %s.", names),
+		fmt.Sprintf("This plan destroys %s. Show the plan to see what each one is.", names),
 		keep.Meant("set %s=%s on this command.", keep.Named, path))
 }
