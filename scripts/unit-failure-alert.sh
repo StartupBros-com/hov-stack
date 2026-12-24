@@ -47,8 +47,10 @@ SELF_TEMPLATE="harness-unit-failure-alert@"
 # matches dispatcher-tick.sh's existing override.
 if [ "$UNIT_ALERT_TEST_MODE" = 1 ]; then
   NOTIFY="${DISCORD_NOTIFY_BIN:-$HERE/discord-notify.sh}"
+  RETRY_WAIT=0
 else
   NOTIFY=$HERE/discord-notify.sh
+  RETRY_WAIT=30
 fi
 JOURNAL_LINES="${UNIT_ALERT_JOURNAL_LINES:-20}"
 
@@ -415,8 +417,20 @@ if [ -n "$STREAK_NOTE" ]; then
   MESSAGE="${MESSAGE%%$'\n'*}"$'\n'"$STREAK_NOTE"$'\n'"${MESSAGE#*$'\n'}"
 fi
 
-printf '%s' "$MESSAGE" | PATH=/usr/bin:/bin "$NOTIFY" --title "harness unit FAILED" -
+send_page() {
+  printf '%s' "$MESSAGE" | PATH=/usr/bin:/bin "$NOTIFY" --title "harness unit FAILED" -
+}
+send_page
 rc=$?
+if [ "$rc" -eq 1 ]; then
+  # What broke the unit can break the send: on 2026-12-23 at 18:27 the memory
+  # guard killed two jobs and, seconds later, the sends reporting them. Nothing
+  # else pages for a job that then recovers, so wait it out and try once more.
+  log "send failed for $UNIT; trying once more in ${RETRY_WAIT}s"
+  sleep "$RETRY_WAIT"
+  send_page
+  rc=$?
+fi
 if [ "$rc" -eq 0 ]; then
   [ -n "$STAMP" ] && { date +%s >"$STAMP" 2>/dev/null || true; }
   log "alerted for $UNIT (Result=$RESULT ExecMainStatus=$STATUS)"

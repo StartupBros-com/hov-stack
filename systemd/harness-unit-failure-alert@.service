@@ -14,4 +14,5 @@ Environment=PATH=/usr/bin:/bin
 ExecStart=%h/.claude/scripts/unit-failure-alert.sh %i
 # The alerter is the last line of defence: if it hangs, the failure it was
 # meant to report stays invisible. Bound it well under any plausible retry.
-TimeoutStartSec=60
+# It leaves room for the second send, 30 s after a failed first one.
+TimeoutStartSec=120
