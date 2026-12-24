@@ -860,7 +860,7 @@ const SIGNIN_FN = `(stage, want) => {
   const NEW = /\\b(new|choose|create|set|repeat|confirm|re-?enter)[\\s_-]*((a|an|your|the|new|strong)[\\s_-]+)*pass/i;
   const SETUP = /\\b(enable|activate|turn on|set[\\s-]*up|enrol+|delete|remove|pay|payment|transfer)\\b/i;
   // On the page after a password: it was wrong, or a person has more to do.
-  const NOT_YET = /\\b(wrong|incorrect|invalid|bad|unknown)\\s+(user|name|pass|log|credential|e-?mail|code|sign)|\\b(did|does|do)(n.t| not) (match|recogni[sz]e)|\\btry again\\b|\\btoo many\\b|\\b(check|open) your (e-?mail|inbox|phone)|\\b(sent|mailed) (you )?(an?|the) (e-?mail|link|code|message)|\\b(approve|verify|confirm) (this|that|your|the|it|you)\\b/i;
+  const NOT_YET = /\\b(wrong|incorrect|invalid|bad|unknown)\\s+(user|name|pass|log|credential|e-?mail|code|sign)|\\b(did|does|do)(n.t| not) (match|recogni[sz]e)|\\btry again\\b|\\btoo many\\b|\\b(check|open) your (e-?mail|inbox|phone)|\\b(sent|mailed) (you )?(an?|the) (e-?mail|link|code|message)|\\b(is|was|are|were) (wrong|incorrect|invalid)\\b|\\b(approve|verify|confirm) (this|that|your|the|it|you|sign|log)/i;
   const seen = (e) => {
     const r = e.getBoundingClientRect();
     return r.width > 4 && r.height > 4 && !e.closest("[aria-hidden=true], [inert]") && e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
