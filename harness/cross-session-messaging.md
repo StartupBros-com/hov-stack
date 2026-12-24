@@ -51,7 +51,7 @@ holds is not sent:
   `notify_when_idle` answers "is that session done yet".
 
 Re-measured on 2026-11-24, 70 hours after the rule changed (numbers on
-hov-stack#844; `harness/deferral-watchlist.tsv`, row `peer-wake-remeasure`).
+hov-stack#844).
 The lines were set in advance: above 10% of wakes for merge and hold notices
 meant proposing a no-broadcast refusal in `peer-loop-guard`, above 10% for
 FYIs and acks meant proposing a sender-side refusal for those kinds, and
