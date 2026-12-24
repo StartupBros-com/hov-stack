@@ -3,6 +3,8 @@
 //! The index calls every user record a user prompt, and nearly all of that text is instructions
 //! to helpers, compaction summaries and notices. `~/.claude/history.jsonl` holds only what was
 //! typed, messages sent in the middle of a turn included, and is small enough to read whole.
+//! Pasted text is not the person's words: it stays a `[Pasted text #1]` marker here, and `search`
+//! finds it in the transcript.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -53,6 +55,8 @@ struct Entry {
     project: String,
     #[serde(default, rename = "sessionId")]
     session: String,
+    #[serde(default, rename = "pastedContents")]
+    pasted: serde_json::Value,
 }
 
 pub fn default_history() -> PathBuf {
@@ -88,18 +92,25 @@ fn holds(text: &str, term: &str) -> bool {
     })
 }
 
+/// Without control characters, which could erase or restyle what a terminal shows.
+fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
 /// The messages that hold the most of the asked words, newest first. No words: the newest ones.
 pub fn said(history: &Path, req: &SaidRequest) -> Result<SaidReport, String> {
     let file = File::open(history)
         .map_err(|e| format!("cannot read the prompt history {}: {e}", history.display()))?;
     let terms = terms(&req.query);
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-    let mut hits: Vec<(usize, i64, Entry)> = Vec::new();
+    let mut hits: Vec<(usize, i64, String, Entry)> = Vec::new();
+    let (mut lines, mut readable) = (0usize, 0usize);
     for line in BufReader::new(file).split(b'\n') {
         let line = line.map_err(|e| format!("cannot read {}: {e}", history.display()))?;
+        lines += 1;
         let Ok(entry) = serde_json::from_slice::<Entry>(&line) else {
             continue;
         };
+        readable += usize::from(!entry.display.is_empty());
         let at = entry.timestamp / 1000;
         if req.since.is_some_and(|s| at < s)
             || req.until.is_some_and(|u| at > u)
@@ -112,13 +123,24 @@ pub fn said(history: &Path, req: &SaidRequest) -> Result<SaidReport, String> {
         let text = entry.display.to_lowercase();
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let words = terms.iter().filter(|t| holds(&text, t)).count();
-        if (words > 0 || terms.is_empty()) && seen.insert((entry.session.clone(), text)) {
-            hits.push((words, at, entry));
+        if words > 0 || terms.is_empty() {
+            hits.push((words, at, text, entry));
         }
+    }
+    if lines > 0 && readable == 0 {
+        return Err(format!(
+            "no message could be read from {}: its format may have changed",
+            history.display()
+        ));
     }
     let best = hits.iter().map(|h| h.0).max().unwrap_or(0);
     hits.retain(|h| h.0 == best);
     hits.sort_by_key(|h| std::cmp::Reverse(h.1));
+    // A message repeated in a session is shown once, at the last time it was sent.
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    hits.retain(|(_, _, text, e)| {
+        seen.insert((e.session.clone(), text.clone(), e.pasted.to_string()))
+    });
     Ok(SaidReport {
         query: req.query.clone(),
         asked_words: terms.len(),
@@ -126,12 +148,12 @@ pub fn said(history: &Path, req: &SaidRequest) -> Result<SaidReport, String> {
         messages: hits
             .into_iter()
             .take(req.limit)
-            .map(|(words, at, entry)| Said {
+            .map(|(words, at, _, entry)| Said {
                 time: format_utc_ts(at),
                 session: entry.session,
                 workspace: entry.project,
                 words,
-                text: redact(entry.display.trim()).into_owned(),
+                text: redact(printable(&entry.display).trim()).into_owned(),
             })
             .collect(),
     })
@@ -151,6 +173,10 @@ mod tests {
             r#"{"display":"undelete it, key ghp_0123456789abcdefghijABCDEFGHIJ012345","timestamp":4000000,"project":"/w/b"}"#,
             "not json",
             r#"{"display":" ","timestamp":5000000,"project":"/w/b","sessionId":"s2"}"#,
+            r#"{"display":"go\u001b[2J ahead","timestamp":100000,"project":"/w/c","sessionId":"s3"}"#,
+            r#"{"display":"[Pasted text #1]","timestamp":200000,"project":"/w/c","sessionId":"s3","pastedContents":{"1":{"content":"a"}}}"#,
+            r#"{"display":"[Pasted text #1]","timestamp":300000,"project":"/w/c","sessionId":"s3","pastedContents":{"1":{"content":"b"}}}"#,
+            r#"{"display":"go\u001b[2J ahead","timestamp":400000,"project":"/w/c","sessionId":"s3"}"#,
         ];
         std::fs::write(&path, rows.join("\n")).unwrap();
         let ask = |query: &str, edit: fn(&mut SaidRequest)| {
@@ -160,7 +186,11 @@ mod tests {
         };
         let texts = |r: &SaidReport| r.messages.iter().map(|m| m.text.clone()).collect::<Vec<_>>();
 
-        // Word starts match, and a message sent twice in a session is shown once.
+        // A repeated message stands at its last sending, and two pastes are two messages.
+        let c = ask("", |r| r.session = Some("s3".into()));
+        assert_eq!(texts(&c), ["go[2J ahead", "[Pasted text #1]", "[Pasted text #1]"]);
+        assert_eq!(c.messages[0].time, "1970-01-01T00:06:40Z");
+        // Word starts match.
         assert_eq!(texts(&ask("CLEAN command", |_| ())), ["ran the cleanup command!"]);
         let deleted = ask("delete", |_| ());
         assert_eq!((deleted.matched, deleted.messages[0].session.as_str()), (1, "s2"));
@@ -171,12 +201,14 @@ mod tests {
         assert_eq!(ask("\"the  cleanup\"", |_| ()).matched, 1);
         // No words: everything, newest first, with secrets taken out.
         let all = ask("", |_| ());
-        assert_eq!(all.matched, 3);
+        assert_eq!(all.matched, 6);
         assert!(!all.messages[0].text.contains("ghp_0123456789"));
         assert_eq!(ask("", |r| r.workspace = Some("/w/a".into())).matched, 1);
         assert_eq!(ask("", |r| r.session = Some("s2".into())).matched, 1);
         assert_eq!(ask("", |r| (r.since, r.until) = (Some(2500), Some(3500))).matched, 1);
         assert_eq!(ask("", |r| r.limit = 1).messages.len(), 1);
+        std::fs::write(&path, r#"{"text":"another format"}"#).unwrap();
+        assert!(said(&path, &SaidRequest::default()).unwrap_err().contains("format"));
         let _ = std::fs::remove_file(&path);
     }
 }

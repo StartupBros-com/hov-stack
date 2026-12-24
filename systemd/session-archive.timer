@@ -12,7 +12,7 @@ Description=session-archive every ten minutes
 # whose modification time moved, and so can run every ten minutes. The full
 # walk stays the net: a walk on a timer cannot miss a file the way a dropped
 # file-watch event can. Five past: the pass at a quarter past normally ends
-# before session-search's run at twenty past.
+# before each session-search run at seven past, every ten minutes.
 OnCalendar=*:05/10
 RandomizedDelaySec=60
 Persistent=true

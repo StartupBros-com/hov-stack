@@ -2744,6 +2744,85 @@ mod tests {
     }
 
     #[test]
+    fn embed_cards_caps_new_vectors_cuts_stored_ones_and_leaves_an_unchanged_file_alone() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("hov-embed-cards-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("driver.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE streams (file TEXT PRIMARY KEY, agent TEXT, session TEXT, cwd TEXT, last_ts INTEGER);
+             CREATE TABLE file_cards (file TEXT PRIMARY KEY, digest BLOB, accumulator BLOB);",
+        )
+        .unwrap();
+        for (i, file) in ["claude/a.jsonl", "claude/b.jsonl"].iter().enumerate() {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            let card = serde_json::json!({"title": file, "user": [file], "files": [], "cmds": [], "tools": [], "tail": []});
+            enc.write_all(card.to_string().as_bytes()).unwrap();
+            conn.execute("INSERT INTO streams VALUES (?1, 'claude', ?1, '/w', ?2)", rusqlite::params![file, i])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO file_cards VALUES (?1, ?2, ?3)",
+                rusqlite::params![file, [i as u8 + 1; 32].as_slice(), enc.finish().unwrap()],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        // Answers one request with 1500 numbers a card, then goes away.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/embeddings", server.local_addr().unwrap());
+        let answered = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let (mut line, mut length) = (String::new(), 0usize);
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let row = |i: usize| serde_json::json!({"index": i, "embedding": vec![0.5; 1500]});
+            let reply = serde_json::json!({"data": [row(0), row(1)]}).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())
+                .unwrap();
+        });
+
+        let embed = |output_dim: Option<usize>, max_new: Option<usize>| {
+            let mut engine = SearchEngine::open(dir.clone(), dir.clone()).unwrap();
+            let report = engine
+                .embed_cards(&EmbedRequest {
+                    provider: Some("openai"),
+                    endpoint: Some(&endpoint),
+                    model: "m",
+                    api_key: None,
+                    output_dim,
+                    query_prefix: None,
+                    batch_size: 8,
+                    pace_ms: 0,
+                    max_cards: None,
+                    max_new,
+                })
+                .unwrap();
+            let written = fs::metadata(dir.join("cards.vec")).unwrap().modified().unwrap();
+            ((report.dim, report.reused, report.newly_embedded), written)
+        };
+        assert_eq!(embed(None, None).0, (1024, 0, 2));
+        answered.join().unwrap();
+        // The server is gone: every run from here must do without it.
+        let (cut, written) = embed(Some(512), Some(0));
+        assert_eq!(cut, (512, 2, 0));
+        assert_eq!(embed(None, None), ((512, 2, 0), written));
+        let stored = CardVectorIndex::load(&dir.join("cards.vec")).unwrap().unwrap();
+        assert_eq!((stored.dim, stored.len()), (512, 2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn collect_embed_candidates_two_phase_skips_reused_blobs_and_honors_caps() {
         use flate2::{write::ZlibEncoder, Compression};
         use std::io::Write;

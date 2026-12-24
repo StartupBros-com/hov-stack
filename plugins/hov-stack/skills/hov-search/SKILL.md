@@ -35,7 +35,7 @@ hov-search said "frozen data"                 # every word, or the closest messa
 hov-search said --days 2 --workspace my-repo  # everything typed lately
 ```
 
-Prompts another program typed into a terminal session are in there too, so check that a message reads like the person before you lean on it.
+Prompts another program typed into a terminal session are in there too, so check that a message reads like the person before you lean on it. A message repeated in a session is shown once, at its latest time. Pasted text shows only as `[Pasted text #1]`; `search` finds the words inside it.
 
 Prefer `hov-search show` over reading compressed archive files directly — `show` uses `frame_offsets` for O(1) seeks and applies secret redaction automatically.
 
