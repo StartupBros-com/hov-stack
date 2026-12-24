@@ -56,13 +56,18 @@ elif argv[:2] == ["--bg", "--resume"]:
         sys.exit(1)
     if mode == "hang":
         time.sleep(30)
-    if mode == "copy":
+    if mode.startswith("copy"):
         sys.stderr.write("note: session %s is already running in the background, so this started a copy as %s.\n" % (sid[:8], "c0c0c0c0"))
         print("backgrounded · c0c0c0c0 · fin")
     else:
         sys.stderr.write("note: woke session %s with its saved options (-n, --permission-mode, --model).\n" % sid[:8])
         print("backgrounded · %s · fin" % sid[:8])
 elif argv and argv[0] == "stop":
+    if mode == "copy-stop-hangs":
+        time.sleep(30)
+    if mode == "copy-stop-refused":
+        sys.stderr.write("No job matching '" + argv[1] + "'\nsecond line\n")
+        sys.exit(1)
     print("stopped " + argv[1])
 elif argv and argv[0] == "-p":
     if mode == "hang":
@@ -315,6 +320,21 @@ class ReachCase(HovFixture):
         self.assertEqual(sent["reach"][0]["action"], "none")
         self.assertIn(f"started a copy ({COPY}) instead of continuing it, and hov stopped the copy", err)
         self.assertEqual([c["argv"] for c in self.calls() if c["argv"][0] == "stop"], [["stop", COPY]])
+
+    def test_a_copy_that_was_not_stopped_is_never_reported_as_stopped(self):
+        sent, err = self.send("fin", env_extra={"FAKE_CLAUDE_MODE": "copy-stop-refused"})
+        self.assertEqual(sent["reach"][0]["action"], "none")
+        self.assertIn(f"started a copy ({COPY}) instead of continuing it, and hov could not confirm that it stopped the "
+                      f"copy (exit 1: No job matching '{COPY}'). It may still be running: `claude stop {COPY}`", err)
+        self.assertNotIn("second line", err)
+        slow = dict(self.env, FAKE_CLAUDE_MODE="copy-stop-hangs")
+        mod = self.load()
+        with mock.patch.dict(os.environ, slow, clear=True), mock.patch.object(mod, "RESTART_TIMEOUT_S", 0.5):
+            ok, why = mod.restart_session({"sessionId": TWIN_1, "cwd": str(self.work)}, ["01TESTMESSAGE"])
+        self.assertFalse(ok)
+        self.assertIn(f"hov could not confirm that it stopped the copy (TimeoutExpired). It may still be running: `claude stop {COPY}`", why)
+        log = (self.state / "hov.log").read_text()
+        self.assertEqual(log.count(f"copy={COPY} stopped=no"), 2)
 
     def test_a_refused_or_hung_restart_is_reported_and_still_charged(self):
         sent, err = self.send("fin", env_extra={"FAKE_CLAUDE_MODE": "refuse"})

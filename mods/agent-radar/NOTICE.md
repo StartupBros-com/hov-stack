@@ -63,6 +63,19 @@ snapshot taken before the awaited `$.agent.list()`, so a spawn landing during
 that call could give one agent two rows; the dedupe now runs inside the `seen`
 and `agents` updates, against each value as it is then.
 
+### Agents that were waiting or idle shown as failed
+
+Upstream `adopt()` reads every engine state but `running` and `completed` as a
+failure, so an agent that is `pending`, `waiting` on background work or `idle`
+got a red ✗, and `Clear finished` dropped one that still had work left.
+`SHOWN_AS` maps all seven states: `pending` and `waiting` count as running,
+`idle` as done (its turn has ended, which is when the radar calls an agent it
+watched done), and only `failed` and `killed` as failed. An adopted row follows
+the engine's list at each later `/radar`, so an agent stopped while it waited
+does not stay running for ever. A `turn.start` hook puts a finished agent that a
+message wakes back to running and restarts its clock; upstream left it done. One
+whose row was cleared or evicted first gets a row again at the next `/radar`.
+
 ## Local additions
 
 ### Delegated work outside the session

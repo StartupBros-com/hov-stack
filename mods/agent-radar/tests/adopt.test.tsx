@@ -1,7 +1,7 @@
 // Local tests for the adopted-agent fixes (not from upstream; see ../NOTICE.md).
 import { describe, expect, test } from 'claude-code/testing'
 
-import { duration, elapsed, keep } from '../hooks/register'
+import { duration, elapsed, keep, woken } from '../hooks/register'
 
 const PANE = { component: 'Pane', requestId: 'agent-radar', props: { title: 'Agent Radar', isFocused: true, bodyColumns: 100, placement: 'dock' } }
 
@@ -63,6 +63,106 @@ describe('agent-radar adopted agents', () => {
     expect(await ui.find({ type: 'Text', text: /duration unknown/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: /\d+s\+ · 0 tools/ })).toBeDefined() // running since before the radar: a lower bound
     await ui.unmount()
+  })
+
+  test('each engine state is shown as what it is: only failed and killed agents read as failed', async ($, on) => {
+    const states = ['pending', 'running', 'waiting', 'idle', 'completed', 'failed', 'killed']
+    engine(on, states.map(status => ({ id: status, description: status, type: 't', status })))
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
+    expect((await $.command.run({ command: 'radar', args: '' } as any)).text).toBe('3 running, 4 finished')
+
+    const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', ...PANE } as any)
+    const icons: Record<string, string> = {}
+    for (const status of states) {
+      await ui.press({ key: `agent-${status}` })
+      for (const icon of ['●', '✓', '✗']) {
+        if (await ui.find({ type: 'Text', text: new RegExp(`^${icon} ${status}`) })) icons[status] = icon
+      }
+      await ui.press({ key: 'back' })
+    }
+    expect(icons).toEqual({ pending: '●', running: '●', waiting: '●', idle: '✓', completed: '✓', failed: '✗', killed: '✗' })
+
+    // An agent with work left is not finished, so clearing the finished ones keeps it.
+    await ui.press({ key: 'clear' })
+    for (const status of states) {
+      const row = await ui.find({ key: `agent-${status}` })
+      expect([status, row !== undefined]).toEqual([status, icons[status] === '●'])
+    }
+    await ui.unmount()
+  })
+
+  test('a finished agent that a message wakes is running again until its turn ends', async ($, on) => {
+    engine(on, [])
+    on('agent.spawn', () => ({ model: 'sonnet', agentId: 'a1' }))
+    on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+    on('turn.complete', () => ({ text: '' }))
+    const radar = async () => (await $.command.run({ command: 'radar', args: '' } as any)).text
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
+    await $.agent.spawn({ prompt: 'run it', description: 'sweep runner' } as any)
+    await $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, agentId: 'a1' } as any)
+    expect(await radar()).toBe('0 running, 1 finished')
+
+    await $.turn.start({ text: 'main turn', turnId: 't1' } as any) // the main loop's own turn wakes nobody
+    expect(await radar()).toBe('0 running, 1 finished')
+    await $.turn.start({ text: 'one more thing', turnId: 't2', agentId: 'a1' } as any)
+    expect(await radar()).toBe('1 running, 0 finished')
+    await $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, agentId: 'a1' } as any)
+    expect(await radar()).toBe('0 running, 1 finished')
+  })
+
+  test('waking restarts the clock of a finished agent and leaves a running one alone', () => {
+    const done = { ...agent('a', 'done'), endedAt: 10_000 }
+    const up = woken(done, 3_600_000)
+    expect(up.status).toBe('running')
+    expect(up.last).toBe('woken by a message')
+    expect(duration(up, 3_605_000)).toBe('5s') // this run, not the hour it sat idle, and still ticking
+    const first = agent('b', 'running')
+    expect(woken(first, 5_000)).toEqual(first) // an agent's first turn is not a wake
+  })
+
+  test('/radar follows the engine for an adopted agent, and brings back a cleared one that runs again', async ($, on) => {
+    let status = 'waiting'
+    engine(on, async () => [{ id: 'w', description: 'waiter', type: 't', status }])
+    const radar = async () => (await $.command.run({ command: 'radar', args: '' } as any)).text
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
+    expect(await radar()).toBe('1 running, 0 finished')
+    status = 'killed' // stopped between turns: no turn.complete says so
+    expect(await radar()).toBe('0 running, 1 finished')
+
+    const ui = await $.ui.mount({ plugin: 'agent-radar', surface: 'terminal', ...PANE } as any)
+    await ui.press({ key: 'clear' })
+    expect(await radar()).toBe('0 running, 0 finished') // cleared stays cleared
+    status = 'running'
+    expect(await radar()).toBe('1 running, 0 finished')
+    await ui.unmount()
+  })
+
+  test('a turn that ends while /radar is reading the list is not undone by it', async ($, on) => {
+    let entered!: () => void
+    let release!: () => void
+    const listCalled = new Promise<void>(r => { entered = r })
+    const gate = new Promise<void>(r => { release = r })
+    let calls = 0
+    engine(on, async () => {
+      if (++calls === 2) {
+        entered()
+        await gate
+      }
+      return [{ id: 'w', description: 'waiter', type: 't', status: calls === 1 ? 'idle' : 'running' }]
+    })
+    on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+    on('turn.complete', () => ({ text: '' }))
+    const radar = () => $.command.run({ command: 'radar', args: '' } as any)
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' } as any)
+    expect((await radar()).text).toBe('0 running, 1 finished')
+
+    // The list is read while the agent runs one short turn and ends it: what it says is out of date.
+    await $.turn.start({ text: 'go on', turnId: 't1', agentId: 'w' } as any)
+    const second = radar()
+    await listCalled
+    await $.turn.complete({ reason: 'answer', answer: 'done', durationMs: 1, agentId: 'w' } as any)
+    release()
+    expect((await second).text).toBe('0 running, 1 finished')
   })
 
   test('Clear finished stays cleared: the next /radar does not import those agents again', async ($, on) => {
