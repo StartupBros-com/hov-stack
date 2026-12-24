@@ -38,13 +38,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/skill-tuner",
-        "sha": "67cb960c3e5736427223d246c16309c3c59857a5"
+        "sha": "cd340d9175345a9e5955ad60bcd909644145e15d"
       },
       "description": "Tell whether a change to an agent-consumed document actually worked. /skill-tuner:tune probes a SKILL.md, AGENTS.md or CLAUDE.md, fixes what three independent skeptics confirm, and proves the description still routes. Paired comparison with a confidence interval, content-hashed provenance with drift detection, and it reads skill-creator benchmark output.",
       "metadata": {
-        "version": "0.10.1",
-        "releaseId": 431294679,
-        "releaseTag": "skill-tuner--v0.10.1"
+        "version": "0.10.2",
+        "releaseId": 495559084,
+        "releaseTag": "skill-tuner--v0.10.2"
       },
       "card": {
         "rows": [
@@ -246,13 +246,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/harness-optimizer",
-        "sha": "5aa8c005ab131b5075f39ab9e50e5b30155d00e8"
+        "sha": "4757f4726657eb86e80a606cdbfc1d7e363371b1"
       },
       "description": "Investigate recurring Claude Code setup problems across six evidence lanes, select up to three repair families, and independently challenge the diagnosis, changes and outcome. Explicitly invoked, with existing permissions and specialist consent preserved. Attempt limits are not spending caps.",
       "metadata": {
-        "version": "0.2.1",
-        "releaseId": 430093815,
-        "releaseTag": "harness-optimizer--v0.2.1"
+        "version": "0.2.2",
+        "releaseId": 495552427,
+        "releaseTag": "harness-optimizer--v0.2.2"
       },
       "card": {
         "tagline": "Claude Code plugin: investigate recurring setup problems before changing things",
