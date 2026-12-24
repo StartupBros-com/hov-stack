@@ -7,6 +7,7 @@ mod index;
 mod mcp;
 mod query_parser;
 mod redact;
+mod said;
 mod vectors;
 
 use std::env;
@@ -215,6 +216,36 @@ enum Commands {
         json: bool,
     },
 
+    /// What the person at the keyboard typed into Claude Code, newest first (`search` covers
+    /// everything else). Reads Claude Code's prompt history, so it also finds messages sent
+    /// mid-turn, which transcripts do not index.
+    Said {
+        /// Words or "quoted phrases" to look for; none lists the newest messages
+        query: Vec<String>,
+
+        #[arg(short = 'w', long)]
+        workspace: Option<String>,
+
+        /// Only this session (the start of its id is enough)
+        #[arg(long)]
+        session: Option<String>,
+
+        #[arg(long)]
+        since: Option<String>,
+
+        #[arg(long)]
+        until: Option<String>,
+
+        #[arg(long)]
+        days: Option<i64>,
+
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Day-by-day activity timeline across agents and workspaces
     Timeline {
         #[arg(long, default_value_t = 14)]
@@ -293,8 +324,8 @@ enum Commands {
         #[arg(long)]
         model: Option<String>,
 
-        /// Output vector dimension (Matryoshka truncation server-side for Gemini or client-side for local OpenAI-compatible models). Defaults to the length cards.vec already has, or at most 1024 for a new file; a smaller number cuts the stored vectors in place
-        #[arg(long)]
+        /// Output vector dimension (Matryoshka truncation server-side for Gemini or client-side for local OpenAI-compatible models). Defaults to 1024 for Gemini, and otherwise to the length cards.vec already has or at most 1024 for a new file; a smaller number cuts the stored vectors in place
+        #[arg(long, value_parser = parse_dim)]
         dim: Option<usize>,
 
         /// Custom query instruction prefix stored in cards.vec (OpenAI models default to coding-agent retrieval instruction)
@@ -544,18 +575,29 @@ fn print_export_markdown(resp: &ShowResponse) {
     }
 }
 
+fn parse_dim(raw: &str) -> Result<usize, String> {
+    match raw.parse() {
+        Ok(0) | Err(_) => Err("must be a whole number above 0".to_string()),
+        Ok(dim) => Ok(dim),
+    }
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args().collect();
     if let Some(code) = maybe_run_backend_compat(&raw_args) {
         process::exit(code);
     }
 
-    // A reader that closes early (`| head`) ends this process quietly instead of a panic.
-    #[cfg(unix)]
-    // SAFETY: restores the default action before any other thread exists.
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
-    }
+    // A reader that closes early (`| head`) ends this process quietly. Not by SIGPIPE: that
+    // would also end it when an embedding server drops the connection.
+    let report_panic = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info.to_string();
+        if message.contains("failed printing to stdout") && message.contains("Broken pipe") {
+            process::exit(0);
+        }
+        report_panic(info);
+    }));
 
     let cli = Cli::parse();
     let index_dir = cli.index_dir.unwrap_or_else(default_index_dir);
@@ -777,6 +819,51 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                         s.file
                     );
                     println!("    {title}");
+                }
+            }
+            Ok(0)
+        }
+        Commands::Said {
+            query,
+            workspace,
+            session,
+            since,
+            until,
+            days,
+            limit,
+            json,
+        } => {
+            let (since, until) =
+                resolve_bounds(since.as_deref(), until.as_deref(), days, false, false, false)?;
+            let report = said::said(
+                &said::default_history(),
+                &said::SaidRequest {
+                    query: query.join(" "),
+                    workspace,
+                    session,
+                    since,
+                    until,
+                    limit,
+                },
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+                return Ok(0);
+            }
+            println!("{} matching, {} shown", report.matched, report.messages.len());
+            if let Some(first) = report.messages.first().filter(|m| m.words < report.asked_words) {
+                println!(
+                    "note: no message holds all {} words; these hold {}",
+                    report.asked_words, first.words
+                );
+            }
+            for m in &report.messages {
+                println!("\n{}  {}  {}", m.time, m.workspace, m.session);
+                for line in m.text.lines() {
+                    println!("   {line}");
                 }
             }
             Ok(0)

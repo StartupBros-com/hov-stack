@@ -48,6 +48,7 @@ hov-search show <file>:<line> --reply -C 0
 
 # Browse sessions, timeline, corpus stats, exports, health
 hov-search sessions --limit 15
+hov-search said "frozen data"          # only what the person typed into Claude Code
 hov-search timeline --days 14
 hov-search stats
 hov-search export <session-id> --format markdown

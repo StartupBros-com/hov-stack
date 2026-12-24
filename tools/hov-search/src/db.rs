@@ -189,6 +189,8 @@ pub struct DriverDb {
 
 /// What `timeline` needs of one transcript.
 pub struct StreamActivity {
+    /// A helper's transcript, not the session's own.
+    pub helper: bool,
     pub origin_agent: String,
     pub session: String,
     pub cwd: String,
@@ -699,7 +701,7 @@ impl DriverDb {
         since: i64,
     ) -> rusqlite::Result<Vec<StreamActivity>> {
         let (where_sql, bind) = stream_filter_sql(agent, workspace, Some(since), None);
-        let sql = format!("SELECT agent, session, cwd, docs, last_ts FROM streams {where_sql}");
+        let sql = format!("SELECT agent, session, cwd, docs, last_ts, file FROM streams {where_sql}");
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(bind.iter()))?;
         let mut out = Vec::new();
@@ -709,6 +711,7 @@ impl DriverDb {
                 continue;
             }
             out.push(StreamActivity {
+                helper: is_helper_file(r.get_ref(5)?.as_str().unwrap_or("")),
                 origin_agent: split_agent(&raw_agent).0,
                 session: r.get(1)?,
                 cwd: r.get::<_, Option<String>>(2)?.unwrap_or_default(),

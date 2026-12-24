@@ -1246,7 +1246,9 @@ impl SearchEngine {
             by_day.entry(row.last_ts.div_euclid(86_400)).or_default().push(row);
         }
         let mut out: Vec<TimelineDay> = Vec::with_capacity(by_day.len());
-        for (day, items) in by_day.into_iter().rev() {
+        for (day, mut items) in by_day.into_iter().rev() {
+            // A session's own transcript names its workspace before a helper's can.
+            items.sort_by_key(|m| m.helper);
             let mut sessions = HashSet::new();
             let mut agents: BTreeMap<String, usize> = BTreeMap::new();
             let mut ws_counts: HashMap<&str, usize> = HashMap::new();
@@ -2710,14 +2712,15 @@ mod tests {
     fn timeline_counts_helpers_once_as_sessions_and_fully_as_docs() {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
         let engine = engine_over(&format!(
-            "('m','claude','m',1,'s','/w',0,0,1,{now},{now},3),
-             ('h','claude','h',1,'s','/w',0,0,1,{now},{now},40),
+            "('claude/s/subagents/agent-1.jsonl','claude','h',1,'s','/helper',0,0,1,{now},{now},40),
+             ('m','claude','m',1,'s','/w',0,0,1,{now},{now},3),
              ('undated','claude','u',1,'u','/w',0,0,1,0,0,500)"
         ));
         let days = engine.timeline(2, Some("claude"), None).unwrap();
         assert_eq!(days.len(), 1);
         assert_eq!((days[0].sessions, days[0].streams, days[0].docs), (1, 2, 43));
         assert_eq!(days[0].agents["claude"], 1);
+        assert_eq!(days[0].top_workspaces, ["/w"]);
     }
 
     #[test]

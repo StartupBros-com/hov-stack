@@ -30,7 +30,7 @@ ExecStart=/usr/bin/python3 %h/.claude/scripts/session-search.py index
 # or triggers an alert; HOV_EMBED_BATCH_SIZE / HOV_EMBED_MAX_NEW / HOV_EMBED_PACE_MS
 # tune per-tick load and cards.vec.lock avoids races with background backfills.
 # A host that is busy (SESSION_SEARCH_BUSY_CHECK below) leaves the vectors to a later run.
-ExecStartPost=-/bin/sh -c 'if [ -x "$HOME/.local/bin/hov-search" ] && { [ -n "${HOV_EMBED_ENDPOINT:-}" ] || [ -f "$HOME/.config/hov-search/endpoint" ] || [ -f "$HOME/.config/hov-stack/hov-search-endpoint" ]; } && { [ -z "${SESSION_SEARCH_BUSY_CHECK:-}" ] || timeout 20 $SESSION_SEARCH_BUSY_CHECK; }; then exec "$HOME/.local/bin/hov-search" embed --batch-size "${HOV_EMBED_BATCH_SIZE:-32}" --max-new "${HOV_EMBED_MAX_NEW:-500}" --pace-ms "${HOV_EMBED_PACE_MS:-0}"; fi'
+ExecStartPost=-/bin/sh -c 'if [ -x "$HOME/.local/bin/hov-search" ] && { [ -n "${HOV_EMBED_ENDPOINT:-}" ] || [ -f "$HOME/.config/hov-search/endpoint" ] || [ -f "$HOME/.config/hov-stack/hov-search-endpoint" ]; } && { [ -z "${SESSION_SEARCH_BUSY_CHECK:-}" ] || timeout 20 sh -c "$SESSION_SEARCH_BUSY_CHECK"; }; then exec "$HOME/.local/bin/hov-search" embed --batch-size "${HOV_EMBED_BATCH_SIZE:-32}" --max-new "${HOV_EMBED_MAX_NEW:-500}" --pace-ms "${HOV_EMBED_PACE_MS:-0}"; fi'
 # A host whose other services suffer under heavy reads sets SESSION_SEARCH_BUSY_CHECK
 # in a drop-in. A run asks that command before its first transcript and every
 # 30 s, and any answer but exit 0 leaves the rest for a later run (exit 0, no page).

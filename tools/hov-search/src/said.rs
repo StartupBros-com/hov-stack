@@ -1,0 +1,182 @@
+//! `said`: what the person at the keyboard typed, read from Claude Code's own prompt history.
+//!
+//! The index calls every user record a user prompt, and nearly all of that text is instructions
+//! to helpers, compaction summaries and notices. `~/.claude/history.jsonl` holds only what was
+//! typed, messages sent in the middle of a turn included, and is small enough to read whole.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::db::format_utc_ts;
+use crate::redact::redact;
+
+#[derive(Default)]
+pub struct SaidRequest {
+    pub query: String,
+    pub workspace: Option<String>,
+    pub session: Option<String>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Said {
+    pub time: String,
+    pub session: String,
+    pub workspace: String,
+    /// How many of the asked words the message holds.
+    pub words: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SaidReport {
+    pub query: String,
+    pub asked_words: usize,
+    /// Messages that matched as well as the ones shown.
+    pub matched: usize,
+    pub messages: Vec<Said>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    #[serde(default)]
+    display: String,
+    #[serde(default)]
+    timestamp: i64,
+    #[serde(default)]
+    project: String,
+    #[serde(default, rename = "sessionId")]
+    session: String,
+}
+
+pub fn default_history() -> PathBuf {
+    let config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    config
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude"))
+        .join("history.jsonl")
+}
+
+/// The words and `"quoted phrases"` of a query, lowercased, each once.
+fn terms(query: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (i, part) in query.to_lowercase().split('"').enumerate() {
+        let found: Vec<String> = if i % 2 == 1 {
+            vec![part.split_whitespace().collect::<Vec<_>>().join(" ")]
+        } else {
+            part.split_whitespace().map(str::to_string).collect()
+        };
+        for term in found {
+            if !term.is_empty() && !out.contains(&term) {
+                out.push(term);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `text` holds `term` at the start of a word: `delete` finds "deleted", not "undelete".
+fn holds(text: &str, term: &str) -> bool {
+    text.match_indices(term).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(char::is_alphanumeric)
+            || !term.starts_with(char::is_alphanumeric)
+    })
+}
+
+/// The messages that hold the most of the asked words, newest first. No words: the newest ones.
+pub fn said(history: &Path, req: &SaidRequest) -> Result<SaidReport, String> {
+    let file = File::open(history)
+        .map_err(|e| format!("cannot read the prompt history {}: {e}", history.display()))?;
+    let terms = terms(&req.query);
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut hits: Vec<(usize, i64, Entry)> = Vec::new();
+    for line in BufReader::new(file).split(b'\n') {
+        let line = line.map_err(|e| format!("cannot read {}: {e}", history.display()))?;
+        let Ok(entry) = serde_json::from_slice::<Entry>(&line) else {
+            continue;
+        };
+        let at = entry.timestamp / 1000;
+        if req.since.is_some_and(|s| at < s)
+            || req.until.is_some_and(|u| at > u)
+            || req.session.as_ref().is_some_and(|s| !entry.session.starts_with(s.as_str()))
+            || req.workspace.as_ref().is_some_and(|w| !entry.project.contains(w.as_str()))
+            || entry.display.trim().is_empty()
+        {
+            continue;
+        }
+        let text = entry.display.to_lowercase();
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words = terms.iter().filter(|t| holds(&text, t)).count();
+        if (words > 0 || terms.is_empty()) && seen.insert((entry.session.clone(), text)) {
+            hits.push((words, at, entry));
+        }
+    }
+    let best = hits.iter().map(|h| h.0).max().unwrap_or(0);
+    hits.retain(|h| h.0 == best);
+    hits.sort_by_key(|h| std::cmp::Reverse(h.1));
+    Ok(SaidReport {
+        query: req.query.clone(),
+        asked_words: terms.len(),
+        matched: hits.len(),
+        messages: hits
+            .into_iter()
+            .take(req.limit)
+            .map(|(words, at, entry)| Said {
+                time: format_utc_ts(at),
+                session: entry.session,
+                workspace: entry.project,
+                words,
+                text: redact(entry.display.trim()).into_owned(),
+            })
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_typed_messages_by_word_phrase_date_and_place() {
+        let path = std::env::temp_dir().join(format!("hov-said-{}.jsonl", std::process::id()));
+        let rows = [
+            r#"{"display":"ran the cleanup command!","timestamp":2000000,"project":"/w/a","sessionId":"s1"}"#,
+            r#"{"display":"ran the cleanup command!","timestamp":2001000,"project":"/w/a","sessionId":"s1"}"#,
+            r#"{"display":"are we good to delete the frozen data?","timestamp":3000000,"project":"/w/b","sessionId":"s2"}"#,
+            r#"{"display":"undelete it, key ghp_0123456789abcdefghijABCDEFGHIJ012345","timestamp":4000000,"project":"/w/b"}"#,
+            "not json",
+            r#"{"display":" ","timestamp":5000000,"project":"/w/b","sessionId":"s2"}"#,
+        ];
+        std::fs::write(&path, rows.join("\n")).unwrap();
+        let ask = |query: &str, edit: fn(&mut SaidRequest)| {
+            let mut req = SaidRequest { query: query.into(), limit: 10, ..Default::default() };
+            edit(&mut req);
+            said(&path, &req).unwrap()
+        };
+        let texts = |r: &SaidReport| r.messages.iter().map(|m| m.text.clone()).collect::<Vec<_>>();
+
+        // Word starts match, and a message sent twice in a session is shown once.
+        assert_eq!(texts(&ask("CLEAN command", |_| ())), ["ran the cleanup command!"]);
+        let deleted = ask("delete", |_| ());
+        assert_eq!((deleted.matched, deleted.messages[0].session.as_str()), (1, "s2"));
+        // With no message holding every word, the closest ones are shown and say so.
+        let part = ask("delete frozen cass", |_| ());
+        assert_eq!((part.asked_words, part.messages[0].words), (3, 2));
+        assert!(texts(&ask("\"cleanup ran\"", |_| ())).is_empty());
+        assert_eq!(ask("\"the  cleanup\"", |_| ()).matched, 1);
+        // No words: everything, newest first, with secrets taken out.
+        let all = ask("", |_| ());
+        assert_eq!(all.matched, 3);
+        assert!(!all.messages[0].text.contains("ghp_0123456789"));
+        assert_eq!(ask("", |r| r.workspace = Some("/w/a".into())).matched, 1);
+        assert_eq!(ask("", |r| r.session = Some("s2".into())).matched, 1);
+        assert_eq!(ask("", |r| (r.since, r.until) = (Some(2500), Some(3500))).matched, 1);
+        assert_eq!(ask("", |r| r.limit = 1).messages.len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+}
