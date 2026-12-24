@@ -4,6 +4,8 @@ Nothing here grants permission or changes DCG. The child-scope and [batch](#tran
 
 [compare/](compare/README.md) runs 504 invented commands against hov-guard and DCG in a sandbox and reports what is left afterwards.
 
+The [plugin](../../plugins/hov-guard/README.md) runs programs built from the commit that its `hooks/programs.sha256` names, so a change here does not reach it when it lands. To send it there, run `bash plugins/hov-guard/release/stage-assets.sh --pin origin/main`, and give the plugin a new version.
+
 ## The rm stand-in (Linux, off by default)
 
 `redirects/rm`, built from `redirects/cmd/hov-rm`, is a program that takes `rm`'s place on `PATH`. The loss it stops does not appear in any command an agent types. This project's worst one was a test script that ran a recursive `rm` on `"$TMP/home"` after a failed `mktemp` had left `TMP` empty, two scripts below the command the agent ran (`tests/mktemp-checked-guard.test.sh` records it). A check that reads command text never sees that line. A program named `rm` is reached by every one of those scripts, and it judges the folder the path turned out to be, as it is on disk at that moment.

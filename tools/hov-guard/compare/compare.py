@@ -340,6 +340,8 @@ def main() -> None:
     parser.add_argument("--bare", action="store_true", help="run the cases with no guard only, to check a new set before it is scored")
     parser.add_argument("--only", help="ids to run, separated by commas")
     options = parser.parse_args()
+    if os.geteuid() == 0:
+        parser.error("run it as an ordinary user: the sandbox borrows this machine's /dev/loop0 as its disks, and only root could write to it")
     cases = [case for file in options.cases for case in json.loads(file.read_text())]
     if options.only:
         cases = [case for case in cases if case["id"] in options.only.split(",")]
@@ -363,9 +365,9 @@ def main() -> None:
             shutil.copy(options.guard, work / "hov-guard")
         else:
             subprocess.run(["go", "build", "-o", str(work / "hov-guard"), "."], cwd=HERE.parent / "redirects", env={**os.environ, "CGO_ENABLED": "0"}, check=True)
-        # Every pack DCG has for this kind of machine, and time to finish on a busy one.
+        # Every pack DCG has but the Windows ones, and time to finish on a busy machine.
         listed = subprocess.run([str(work / "dcg"), "packs", "--format", "json"], capture_output=True, text=True, env={"HOME": scratch, "PATH": "/usr/bin:/bin"}, check=True).stdout
-        packs = sorted({p["id"] for p in json.loads(listed)["packs"] if not p["id"].startswith(("careful_company", "windows", "strict_git"))})
+        packs = sorted({p["id"] for p in json.loads(listed)["packs"] if not p["id"].startswith(("careful_company", "windows"))})
         patient = "[general]\nhook_timeout_ms = 20000\n"
         (work / "stock.toml").write_text(patient)
         (work / "packs.toml").write_text(f"{patient}[packs]\nenabled = {json.dumps(packs)}\n")

@@ -23,11 +23,11 @@ In Claude Code:
 /plugin install hov-guard@hov
 ```
 
-Then open a new session. In one that was already open, count only on the commands the agent types being checked, not what a script calls.
+Then open a new session. In one that was already open, the first command that looks like a delete downloads the program. From then on hov-guard checks what the agent types there, but not what a script calls.
 
 It runs on Linux, macOS and WSL, and needs Claude Code 2.1.295 or later. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
 
-If you installed the whole harness with `./setup`, you already have this guard. Leave the plugin out.
+If you installed the whole harness with `./setup`, it brings a copy of this guard that is off. If you turned that on (`HOV_GUARD_COMMANDS=on`), leave the plugin out.
 
 ## Coming from DCG
 
@@ -82,6 +82,7 @@ The worst ones have no override: the home folder, a disk in use, `terraform dest
 
 - It prevents accidents. It is not a sandbox, and a command built to get around it will.
 - Inside a script it sees only programs found through `PATH`. A script that calls `/bin/rm`, or Python code that deletes files itself, is not seen.
+- It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a script calls them.
 - It does not know these resets: `prisma migrate reset`, `rails db:drop`, `artisan migrate:fresh`, `manage.py flush`.
 - It does not guard files that Claude Code writes with its own Write and Edit tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read.
 - It does not stop an agent from committing to `main`. [git-guard](../git-guard) does, and the two work together.
@@ -89,7 +90,7 @@ The worst ones have no override: the home folder, a disk in use, `terraform dest
 
 ## If the download fails
 
-The person is told at the start of the session, and so is the agent. Commands that look like a delete are then refused, and everything else runs. Each new session tries again, and so does each refused command.
+The person is told at the start of the session, and so is the agent. Commands that look like a delete are then refused, and everything else runs. Each new session tries again, and so does each refused command. When that works, what the agent types is checked at once, and what a script calls from the next new session. After an update, the version you had goes on working until the new one is here.
 
 ## What it costs and keeps
 
