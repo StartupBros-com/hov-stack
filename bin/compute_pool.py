@@ -15,12 +15,14 @@ after a rental:
   prices           the cheapest live single-GPU offers on the wired venues (vast.ai
                    on-demand and interruptible floor, Nebius preemptible spot, Azure
                    Spot and pay-as-you-go list prices per GPU, with the vCPUs each size
-                   takes from quota, Modal by the second), beside the credit held at each venue and the
-                   credit not yet spendable. prices --cores N ranks machines for CPU
+                   takes from quota, Azure and Modal containers by the second), beside the credit
+                   held at each venue and the credit not yet spendable. prices --cores N ranks machines for CPU
                    work by price per thread-hour instead
   stamp            the labels to add when creating a machine, for each venue:
                    compute-pool stamp --owner <campaign> --ttl 3h
   label            write owner and expiry onto a machine that was created without them
+  run, job-*       a bounded job on Colab or, as a container on one A100 or T4, on Azure:
+                   inputs up, outputs down and checked, the machine released
   sweep            list the labelled resources whose own expiry has passed (by more
                    than --grace, default 0); with --apply, destroy them through the
                    venue's tool. Unlabelled resources are reported, never destroyed
@@ -75,16 +77,16 @@ from pathlib import Path
 UTC = timezone.utc  # datetime.UTC needs Python 3.11; a host's python3 may be 3.9
 
 
-def _load_colab_runner():
-    mod_path = Path(__file__).resolve().parent / "colab_runner.py"
-    spec = importlib.util.spec_from_file_location("compute_pool_colab_runner", mod_path)
+def _load_sibling(name):
+    spec = importlib.util.spec_from_file_location(f"compute_pool_{name}", Path(__file__).resolve().parent / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["compute_pool_colab_runner"] = mod
+    sys.modules[f"compute_pool_{name}"] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
-colab_runner = _load_colab_runner()
+colab_runner = _load_sibling("colab_runner")
+azure_jobs = _load_sibling("azure_jobs")
 colab_storage = colab_runner.colab_storage
 
 POOL_NAME = "compute-pool.json"
@@ -165,10 +167,15 @@ def load_pool():
             raise UsageError(f"{where}: \"monthly_credit_usd\" is a number of dollars or null")
         if not isinstance(v.get("cpu_only", False), bool):
             raise UsageError(f"{where}: \"cpu_only\" is true or false")
+        jobs = v.get("gpu_jobs")
+        if jobs is not None and not (adapter == "azure" and isinstance(jobs, dict)
+                                     and all(isinstance(jobs.get(k), str) and jobs[k] for k in ("region", "group"))):
+            raise UsageError(f"{where}: \"gpu_jobs\" is {{\"region\": NAME, \"group\": the resource group that keeps the "
+                             "environment jobs run in}, on the azure venue")
         for c in v.get("credit", []) or []:
             if not isinstance(c, dict):
                 raise UsageError(f"{where}: credit entries are objects")
-            for key in ("expires", "as_of"):
+            for key in ("expires", "as_of", "since"):
                 if c.get(key) is not None and not _is_date(c[key]):
                     raise UsageError(f"{where}: credit {key} must be YYYY-MM-DD or null")
             if not isinstance(c.get("gpu", True), bool):
@@ -576,6 +583,8 @@ AZURE_KINDS = {
     "microsoft.compute/disks": "disk",
     "microsoft.compute/snapshots": "snapshot",
     "microsoft.network/publicipaddresses": "ip",
+    "microsoft.app/containerapps": "app",
+    "microsoft.app/jobs": "job",
 }
 
 
@@ -630,7 +639,7 @@ def _azure_what(kind, item, vm, disk):
     if kind == "disk":
         size = (disk or {}).get("diskSizeGB")
         return f"disk {size} GiB" if size else "disk"
-    return {"snapshot": "snapshot", "ip": "public IP"}.get(kind, kind)
+    return {"snapshot": "snapshot", "ip": "public IP", "app": "container app", "job": "container job"}.get(kind, kind)
 
 
 def azure_resources(venue):
@@ -682,6 +691,9 @@ def azure_resources(venue):
     for name, g in pool_groups.items():
         owner, expires = parse_nebius_labels(g.get("tags"))
         held = inside[name]
+        tags = g.get("tags") or {}
+        if tags.get(azure_jobs.TAG_JOB):  # the resource list can lag a new job by minutes; its group's tags do not
+            held = [f"{tags.get(azure_jobs.TAG_GPU) or 'GPU'} job {tags[azure_jobs.TAG_JOB]}"] + [h for h in held if h != "container job"]
         found.append({
             "venue": venue["name"], "kind": "group", "id": g.get("id") or name, "where": g.get("location") or "?",
             "what": "resource group: " + (", ".join(held) if held else "nothing billable"),
@@ -1175,6 +1187,9 @@ AZURE_SIZES = {
 }
 AZURE_PRICES_URL = "https://prices.azure.com/api/retail/prices"
 AZURE_PRICE_PAGES = 5
+AZURE_COST_KEEP = 3600
+AZURE_COST_STALE = 86400   # a start is not held against a reading older than this
+AZURE_RESERVE = 0.05       # of a credit, kept from jobs: the cost report trails by up to a day, and machines spend too
 
 
 # Sizes for CPU work: the series, its CPU and its memory per thread in GB. A 64-thread als_v6 started on
@@ -1197,9 +1212,9 @@ def azure_prices_url(sizes, regions):
     return AZURE_PRICES_URL + "?" + urllib.parse.urlencode({"$filter": " and ".join(clauses)})
 
 
-def azure_retail_items(venue, sizes, regions):
-    """(price items of these sizes, errors) from the public list."""
-    url = os.environ.get("COMPUTE_POOL_AZURE_PRICES_URL") or azure_prices_url(sizes, regions)
+def azure_retail_items(venue, sizes, regions, url=None):
+    """(price items of these sizes, or at this query, errors) from the public list."""
+    url = url or os.environ.get("COMPUTE_POOL_AZURE_PRICES_URL") or azure_prices_url(sizes, regions)
     items = []
     for _ in range(AZURE_PRICE_PAGES):
         try:
@@ -1218,6 +1233,112 @@ def azure_retail_items(venue, sizes, regions):
             return items, []
     narrow = "set the venue's \"regions\" to narrow the query"
     return [], [f"{venue['name']} retail prices: more than {AZURE_PRICE_PAGES} pages; {narrow}"]
+
+
+def azure_job_rates(venue):
+    """(dollars per second by meter, errors) for containers in the venue's job region, from the public list."""
+    clauses = ["serviceName eq 'Azure Container Apps'", "priceType eq 'Consumption'",
+               f"armRegionName eq '{venue['gpu_jobs']['region']}'"]
+    url = AZURE_PRICES_URL + "?" + urllib.parse.urlencode({"$filter": " and ".join(clauses)})
+    items, errors = azure_retail_items(venue, [], [], os.environ.get("COMPUTE_POOL_AZURE_JOB_PRICES_URL") or url)
+    rates = {}
+    for item in items:
+        price = item.get("retailPrice")  # not _float: it rounds, and a GiB-second costs $0.000003
+        if _reading(price) and price > 0 and str(item.get("unitOfMeasure") or "").endswith("Second"):
+            rates[item.get("meterName")] = max(price, rates.get(item.get("meterName"), 0))
+    return rates, errors
+
+
+def azure_job_prices(venue, key, token):
+    """One row for a GPU container of the size `run` asks for by default, when Azure has that GPU as a job."""
+    gpu = next((g for g in azure_jobs.GPUS if g.lower() in (key, token)), None)
+    if not gpu or not venue.get("gpu_jobs"):
+        return [], []
+    rates, errors = azure_job_rates(venue)
+    name, cores, mem = azure_jobs.plan(gpu)
+    price = azure_jobs.hourly(rates, name, cores, mem)
+    if price is None:
+        return [], errors or [f"{venue['name']} container prices: no {gpu}, CPU or memory price under the names this reads"]
+    return [{
+        "venue": venue["name"], "tier": "job", "usd_per_gpu_hour": price, "gpu": f"{gpu} {azure_jobs.GPU_GB[gpu]}GB",
+        "where": venue["gpu_jobs"]["region"], "offer": None, "reliability": None,
+        "basis": f"with {cores} threads and {mem} GB, by the second; more of either costs more. Start it with "
+                 f"compute-pool run --venue {venue['name']} --accelerator {gpu} --key NAME --timeout SECONDS --output PATH -- COMMAND",
+    }], errors
+
+
+def azure_live_credit(venue):
+    """Take what was used since a credit began off its amount, on the venue itself, so no reader sees a figure
+    that stays put while the money goes: with the spending limit off, use past the credit is charged to the
+    card. A credit entry says when it began with "since". Returns errors; on one, the last reading stands,
+    or the typed figure when there is none."""
+    entry = next((c for c in live_credit(venue) if c.get("since")), None)
+    if not entry:
+        return []
+    today = datetime.fromtimestamp(now(), UTC).strftime("%Y-%m-%d")
+    # The report refuses more than a few reads a minute, from every session together, and changes a few times a day
+    kept = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "compute-pool" / f"{venue['name']}-used.json"
+    try:
+        last = json.loads(kept.read_text(encoding="utf-8"))
+        last = last if last["since"] == entry["since"] and _reading(last["used"]) and _reading(last["at"]) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        last = None
+
+    def take(used, at):
+        entry.update(read_at=at, whole=entry["usd"],
+                     what=f"{entry.get('what', 'credit')}: ${entry['usd']:,.2f} less ${used:,.2f} used since {entry['since']}",
+                     usd=round(max(0.0, entry["usd"] - used), 2), as_of=datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%d"),
+                     source=f"Azure's cost report, read {iso(at)}; it runs up to a day behind")
+
+    if last and 0 <= now() - last["at"] < AZURE_COST_KEEP:
+        take(last["used"], last["at"])
+        return []
+    body = {"type": "ActualCost", "timeframe": "Custom", "dataset": {"granularity": "None", "aggregation": {
+                "total": {"name": "Cost", "function": "Sum"}}},
+            "timePeriod": {"from": f"{entry['since']}T00:00:00Z", "to": f"{today}T23:59:59Z"}}
+    with tempfile.TemporaryDirectory(prefix="compute-pool-azure-cost-") as d:
+        path = Path(d) / "query.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        argv = tool_argv(venue) + ["--exec", sys.executable, str(Path(__file__).resolve()), "_azure-cost", str(path)]
+        rc, out, err = run(argv)
+    try:
+        if rc != 0:
+            raise ValueError(last_line(err) or f"exit {rc}")
+        used = parse_json(out)["used"]
+    except (ValueError, KeyError, TypeError) as exc:
+        if last:
+            take(last["used"], last["at"])
+        return [f"{venue['name']} use of the credit: {exc}"]
+    take(used, now())
+    with contextlib.suppress(OSError):  # without the copy the next read asks Azure again
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        fresh = kept.with_name(f"{kept.name}.{os.getpid()}")
+        fresh.write_text(json.dumps({"since": entry["since"], "used": used, "at": now()}), encoding="utf-8")
+        fresh.replace(kept)
+    return []
+
+
+def azure_cost(path):
+    """Runs inside `<tool> --exec`: the subscription's cost over the period in the query file."""
+    rc, out, err = run(["az", "account", "show", "--query", "id", "-o", "tsv"], timeout=60)
+    url = (f"https://management.azure.com/subscriptions/{out.strip()}/providers/Microsoft.CostManagement/query"
+           "?api-version=2023-11-01")
+    for turn in range(3 if rc == 0 else 0):  # the cost API answers 429 to a few calls in a minute
+        rc, out, err = run(["az", "rest", "--method", "post", "--url", url, "--body", f"@{path}", "-o", "json"], timeout=60)
+        if rc == 0:
+            break
+        time.sleep(5 * (turn + 1) if turn < 2 else 0)
+    if rc != 0:
+        print(last_line(err) or f"exit {rc}", file=sys.stderr)
+        return 1
+    props = parse_json(out)["properties"]
+    cost, currency = ([c["name"] for c in props["columns"]].index(n) for n in ("Cost", "Currency"))
+    odd = {r[currency] for r in props["rows"]} - {"USD"}
+    if odd:
+        print(f"billed in {', '.join(sorted(odd))}, not USD", file=sys.stderr)
+        return 1
+    print(json.dumps({"used": round(sum(r[cost] for r in props["rows"]), 2)}))
+    return 0
 
 
 def azure_cpu_option(venue, threads, mem_gb):
@@ -1336,7 +1457,11 @@ def _nebius_prices_dispatch(venue, key, names, token, limit):
 
 
 def _azure_prices_dispatch(venue, key, names, token, limit):
-    return azure_prices(venue, key, token, limit), []
+    rows, errors = azure_job_prices(venue, key, token)
+    if not venue.get("cpu_only"):
+        more, failed = azure_prices(venue, key, token, limit)
+        rows, errors = rows + more, errors + failed
+    return (rows, errors), []
 
 
 def _colab_prices_dispatch(venue, key, names, token, limit):
@@ -1373,6 +1498,7 @@ def cmd_cpu_prices(args):
         elif v["adapter"] == "colab":
             sub_opts += [{**o, "venue": v["name"]} for o in colab_runner.colab_shapes_with_cores(args.cores, args.mem)]
         elif v["adapter"] in ("modal", "azure"):
+            errors += azure_live_credit(v) if v["adapter"] == "azure" else []
             option, e = (modal_cpu_option if v["adapter"] == "modal" else azure_cpu_option)(v, args.cores, args.mem)
             free += [option] if option else []
             errors += e
@@ -1427,17 +1553,26 @@ def cmd_prices(args):
     _, venues = load_pool()
     key, names, token = gpu_family(args.gpu)
     rows, errors, sub_opts = [], [], []
+    def no_gpu(v):
+        return v.get("cpu_only") and not (v.get("gpu_jobs") and {key, token} & {g.lower() for g in azure_jobs.GPUS})
+
+    for v in adapter_venues(venues):  # every venue's credit is printed, whichever has the GPU
+        failed = azure_live_credit(v) if v["adapter"] == "azure" else []
+        if args.venue in (None, v["name"]):
+            errors += failed
+        elif failed:  # not what was asked for, so it does not fail the answer
+            print(f"compute-pool: READ FAILED  {'; '.join(failed)}", file=sys.stderr)
     for v in adapter_venues(venues, args.venue):
-        if v.get("cpu_only"):
+        if no_gpu(v):
             continue
         fn = _dispatch(PRICE_ADAPTERS, v["adapter"], "prices")
         (r, e), s_opts = fn(v, key, names, token, args.limit)
         rows += r
         errors += e
         sub_opts += s_opts
-    wired = {v["name"] for v in adapter_venues(venues) if not v.get("cpu_only")}
+    wired = {v["name"] for v in adapter_venues(venues) if not no_gpu(v)}
     idle = [{"venue": v["name"], "state": v.get("state", "wired"), "credit": credit_on_file(v),
-             "missing": v.get("missing") or []}
+             "missing": v.get("missing") or [], "gpu_jobs": sorted(azure_jobs.GPUS) if v.get("gpu_jobs") else []}
             for v in venues if v["name"] not in wired and (credit_on_file(v) or v.get("cpu_only"))
             and v.get("state", "wired") in ("granted", "wired")]
     credit = {v["name"]: credit_on_file(v) for v in venues if v["name"] in wired}
@@ -1484,7 +1619,11 @@ def cmd_prices(args):
     for name, entries in sorted(credit.items()):
         if entries and name not in paid:
             print(f"credit on file at {name}: " + "; ".join(entries))
-    for i in idle:
+    for i in [i for i in idle if i["gpu_jobs"]]:
+        print(f"no {args.gpu} at {i['venue']}, but it runs {' and '.join(i['gpu_jobs'])} jobs"
+              + (" on the credit: " + "; ".join(i["credit"]) if i["credit"] else "")
+              + f" (compute-pool prices --gpu {i['gpu_jobs'][0]})")
+    for i in [i for i in idle if not i["gpu_jobs"]]:
         print((f"credit not spendable on GPUs yet at {i['venue']} [{i['state']}]: " + "; ".join(i["credit"])
                if i["credit"] else f"no GPUs yet at {i['venue']} [{i['state']}]")
               + (f" -- missing: {'; '.join(i['missing'])}" if i["missing"] else ""))
@@ -1635,6 +1774,10 @@ def cmd_status(args):
         if v.get("tool"):
             row["tool_found"] = bool(shutil.which(tool_argv(v)[0]))
         credits = []
+        if v.get("adapter") == "azure" and row["state"] == "wired" and not args.offline:
+            failed = azure_live_credit(v)
+            credits += [{"what": "use of the credit", "error": e} for e in failed]
+            rc = 1 if failed else rc
         for c in v.get("credit", []) or []:
             c = dict(c)
             if c.get("expires"):
@@ -1980,6 +2123,11 @@ def _emit_job(doc, as_json, verb="run"):
         else:
             print(f"{doc.get('id', '')}  {doc.get('venue', 'colab')}  {doc.get('state')}  "
                   f"cleanup={doc.get('cleanup_status', '?')}  {doc.get('reason') or ''}".rstrip())
+            if doc.get("usd_at_most"):
+                print(f"  ${doc['usd_per_hour']:.2f} an hour, at most ${doc['usd_at_most']:,.2f}: its --timeout, plus up to "
+                      f"{azure_jobs.START_GRACE // 60} minutes to start and to save")
+            if doc.get("into"):
+                print(f"  outputs: {doc['into']}")
             if doc.get("stdout"):
                 sys.stdout.write(doc["stdout"])
             if doc.get("stderr"):
@@ -1992,13 +2140,84 @@ def _emit_job(doc, as_json, verb="run"):
     return JOB_EXIT_CODES.get(state, 0)
 
 
+def _azure_job_venue(only):
+    """The wired azure venue of this name when it runs GPU jobs, else None (the name is another venue's)."""
+    _, venues = load_pool()
+    v = next((v for v in venues if v["name"] == only and v.get("adapter") == "azure"), None)
+    if v and not (v.get("state", "wired") == "wired" and v.get("gpu_jobs")):
+        raise UsageError(f"venue {only!r} runs no jobs: it is not wired, or {pool_file()} gives it no \"gpu_jobs\"")
+    return v
+
+
+def _azure_job(venue, call, key):
+    """One azure_jobs call as a job document: a refusal and a failed read each keep the shape `run` prints."""
+    try:
+        doc = call()
+    except azure_jobs.JobRefused as exc:
+        doc = {"id": key or "", "state": "refused", "cleanup_status": "none", "reason": str(exc)}
+    except azure_jobs.JobError as exc:
+        doc = {"id": key or "", "state": "unknown", "reason": str(exc)}
+    return {**doc, "venue": venue["name"]}
+
+
+# what `run` takes for colab alone; on azure each would be read and then ignored
+COLAB_ONLY = {"--gpu": "gpu", "--gpu-mem": "gpu_mem", "--high-mem": "high_mem", "--platform": "platform", "--needs": "needs",
+              "--dataset": "dataset", "--checkpoint-id": "checkpoint_id", "--checkpoint-gen": "checkpoint_gen", "--transfer": "transfer"}
+
+
+def azure_run(venue, args, cmd):
+    def start():
+        given = [flag for flag, name in COLAB_ONLY.items() if getattr(args, name)]
+        if given:
+            raise azure_jobs.JobRefused(f"{', '.join(given)}: colab only")
+        key = azure_jobs.check_key(args.key)
+        accelerator, cores, mem = azure_jobs.plan(args.accelerator, args.cores, parse_size(args.mem) / 2**30 if args.mem else None)
+        if not 60 <= args.timeout <= azure_jobs.MAX_TIMEOUT:
+            raise azure_jobs.JobRefused(f"--timeout {args.timeout}: 60 to {azure_jobs.MAX_TIMEOUT} seconds")
+        longest = args.timeout + azure_jobs.START_GRACE
+        ttl = parse_ttl(args.ttl) if args.ttl else longest + azure_jobs.KEEP
+        if ttl < longest:
+            raise azure_jobs.JobRefused(f"--ttl {args.ttl}: the sweep would delete the job before its --timeout; "
+                                        f"at least {span(longest + 60)}, or leave it out")
+        rates, errors = azure_job_rates(venue)
+        price = azure_jobs.hourly(rates, accelerator, cores, mem)
+        errors += azure_live_credit(venue)
+        read = next((c for c in live_credit(venue) if c.get("since")), None)
+        if not read:
+            raise azure_jobs.JobRefused(f"no credit in {pool_file()} says when it began (\"since\"), so what is left of it cannot be "
+                                        "read, and use past it is charged to the card")
+        if price is None or now() - read.get("read_at", 0) > AZURE_COST_STALE:
+            raise azure_jobs.JobRefused(f"no {'price' if price is None else 'reading of the credit left'}, so nothing was started: use past "
+                                        "the credit is charged to the card. Try again in a minute. " + "; ".join(errors))
+        most = math.ceil(price * longest / 36) / 100
+        if errors:
+            print(f"compute-pool: READ FAILED  {'; '.join(errors)}", file=sys.stderr)
+        owner, expires = check_owner(args.owner) if args.owner else "azure-job", now() + ttl
+        session = session_token()
+        doc = azure_jobs.submit(tool_argv(venue), {
+            "key": key, "argv": cmd, "accelerator": accelerator, "cores": cores, "mem_gb": mem, "image": args.image,
+            "inputs": list(args.input or []), "outputs": list(args.output or []), "timeout": args.timeout,
+            "save_every": args.save_every, "usd_at_most": most, "credit_left": read["usd"],
+            "credit_reserve": round(read["whole"] * AZURE_RESERVE, 2), "lock": f"{lock_path()}.azure-start",
+            "region": venue["gpu_jobs"]["region"], "env_group": venue["gpu_jobs"]["group"],
+            "group": f"pool-{owner}-{expires}-{secrets.token_hex(3)}",
+            "tags": dict(t.split("=", 1) for t in azure_tags(owner, expires, session))}, wait=not args.detach)
+        return {**doc, "usd_per_hour": price, "usd_at_most": most}
+    return _azure_job(venue, start, args.key)
+
+
 def cmd_run(args):
-    venue = _colab_venue(args.venue)
     cmd = list(args.command or [])
     if cmd[:1] == ["--"]:
         cmd = cmd[1:]
     if not cmd:
         raise UsageError("run requires a command after --")
+    azure = _azure_job_venue(args.venue)
+    if azure:
+        return _emit_job(azure_run(azure, args, cmd), args.json, "run")
+    if args.image or args.save_every:
+        raise UsageError("--image and --save-every: azure only")
+    venue = _colab_venue(args.venue)
     spec = {
         "key": args.key,
         "argv": cmd,
@@ -2031,21 +2250,34 @@ def cmd_run(args):
 
 
 def cmd_jobs(args):
+    azure = _azure_job_venue(args.venue)
+    if azure:
+        return _emit_job(_azure_job(azure, lambda: {"jobs": azure_jobs.jobs(tool_argv(azure))}, None), args.json, "jobs")
     _ = _colab_venue(args.venue)
     return _emit_job({"jobs": colab_runner.list_jobs()}, args.json, "jobs")
 
 
 def cmd_job_status(args):
+    azure = _azure_job_venue(args.venue)
+    if azure:
+        return _emit_job(_azure_job(azure, lambda: azure_jobs.status(tool_argv(azure), args.key), args.key), args.json, "job-status")
     venue = _colab_venue(args.venue)
     return _emit_job(colab_runner.job_status(venue, args.key), args.json, "job-status")
 
 
 def cmd_job_logs(args):
+    azure = _azure_job_venue(args.venue)
+    if azure:
+        return _emit_job(_azure_job(azure, lambda: azure_jobs.logs(tool_argv(azure), args.key), args.key), args.json, "job-logs")
     venue = _colab_venue(args.venue)
     return _emit_job(colab_runner.job_logs(venue, args.key), args.json, "job-logs")
 
 
 def cmd_job_result(args):
+    azure = _azure_job_venue(args.venue)
+    if azure:
+        return _emit_job(_azure_job(azure, lambda: azure_jobs.result(tool_argv(azure), args.key, args.into), args.key),
+                         args.json, "job-result")
     venue = _colab_venue(args.venue)
     try:
         doc = colab_runner.job_result(venue, args.key, args.into)
@@ -2055,6 +2287,9 @@ def cmd_job_result(args):
 
 
 def cmd_job_cancel(args):
+    azure = _azure_job_venue(args.venue)
+    if azure:
+        return _emit_job(_azure_job(azure, lambda: azure_jobs.cancel(tool_argv(azure), args.key), args.key), args.json, "job-cancel")
     venue = _colab_venue(args.venue)
     return _emit_job(colab_runner.job_cancel(venue, args.key), args.json, "job-cancel")
 
@@ -2236,10 +2471,13 @@ def build_parser():
                    "(30m, 1h; default 0), so an overrunning job can finish or be renewed with `label`")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_sweep)
-    s = sub.add_parser("run", help="run a bounded job on an external venue (currently colab) with verified artifacts and cleanup")
+    s = sub.add_parser("run", help="run a bounded job on colab or azure with verified artifacts and cleanup")
     s.add_argument("--venue", default="colab")
     s.add_argument("--key")
-    s.add_argument("--accelerator", help="explicit Colab accelerator: H100, G4, A100, L4, T4, V5E1, V6E1, CPU")
+    s.add_argument("--accelerator", help="Colab: H100, G4, A100, L4, T4, V5E1, V6E1, CPU. Azure: A100 (80 GB), T4")
+    s.add_argument("--image", help="azure: a public container image with python3 (default: PyTorch with CUDA)")
+    s.add_argument("--save-every", dest="save_every", type=_positive_int, metavar="SECONDS",
+                   help=f"azure: how often the --output paths are saved while the job runs (default {azure_jobs.SAVE_EVERY})")
     s.add_argument("--high-mem", action="store_true")
     s.add_argument("--gpu", help="cuda or tpu")
     s.add_argument("--gpu-mem", dest="gpu_mem")
@@ -2255,7 +2493,7 @@ def build_parser():
                    help="checkpoint family id; restores latest generation into $HOV_CHECKPOINT_IN and commits $HOV_CHECKPOINT_OUT")
     s.add_argument("--checkpoint-gen", dest="checkpoint_gen",
                    help="pin a specific prior generation to restore (requires --checkpoint-id)")
-    s.add_argument("--timeout", type=int, default=600)
+    s.add_argument("--timeout", type=int, default=600, metavar="SECONDS")
     s.add_argument("--transfer")
     s.add_argument("--owner")
     s.add_argument("--ttl")
@@ -2326,6 +2564,8 @@ def main(argv=None):
         return nebius_dump(argv[1])
     if argv[:1] == ["_azure-dump"]:
         return azure_dump()
+    if argv[:1] == ["_azure-cost"]:
+        return azure_cost(argv[1])
     if argv[:1] == ["_modal-dump"]:
         return modal_dump(argv[1:])
     if argv[:1] == ["_colab-rpc"]:
