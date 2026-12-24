@@ -334,6 +334,30 @@
         ],
         "run": "Then keep working. It speaks up only before a git command that is hard to take back"
       }
+    },
+    {
+      "name": "hov-guard",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/StartupBros-com/hov-stack.git",
+        "path": "plugins/hov-guard",
+        "sha": "97de3ffd64eb5921f3b4a1645125aa2f9644318f"
+      },
+      "description": "Stops an agent from destroying what you can't get back: your home folder, a server, a database. Smaller losses it lets happen and undoes: files git doesn't hold, such as .env, are copied before each command, and the agent is told how to get a lost one back. Everyday deletes go straight through. No model call, works with bypassPermissions on. It prevents accidents; it is not a sandbox.",
+      "metadata": {
+        "version": "0.1.0",
+        "releaseId": 495873108,
+        "releaseTag": "hov-guard--v0.1.0"
+      },
+      "card": {
+        "tagline": "Claude Code plugin · Linux, macOS, WSL · nothing else to install · auto-updates",
+        "rows": [
+          "🛑 **It stops the commands you can't take back** · an `rm -rf` with an empty variable or a `terraform destroy` is refused, even three scripts down",
+          "♻️ **A lost `.env` comes back** · small files git doesn't hold are copied before each command, and the agent is told how to restore the one it broke",
+          "🏃 **Everyday work isn't stopped** · it refused none of the 357 ordinary commands we tested, clearing build folders included"
+        ],
+        "run": "Then keep working. It speaks up only when something would be lost, or just was"
+      }
     }
   ],
   "renames": {
