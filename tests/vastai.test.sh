@@ -397,6 +397,31 @@ run_wrap --url http://127.0.0.1:1 --retry 2 --raw show instance 123
 contains "$OUT" "argv:--url http://127.0.0.1:1 --retry 2 --raw show instance 123" "global flags pass through in order"
 contains "$OUT" "env_key:$BWS_KEY" "global flags before the command still inject the key"
 
+# ── search hint: `search offers` points at compute-pool, never inside JSON ────
+# run_wrap merges the streams, as `2>&1 | jq` does; run_wrap_stdout keeps them apart.
+reset_home
+printf '#!/bin/sh\nexit 0\n' >"$TMP/hint-bin-compute-pool"
+chmod +x "$TMP/hint-bin-compute-pool"
+mkdir -p "$TMP/hint-bin" && mv "$TMP/hint-bin-compute-pool" "$TMP/hint-bin/compute-pool"
+OLD_BASE_PATH=$BASE_PATH
+BASE_PATH="$TMP/hint-bin:$BASE_PATH"
+run_wrap_stdout "$ENV_KEY" search offers --raw 'num_gpus=1'
+contains "$ERR" "compute-pool prices --gpu H100" "a raw search names compute-pool on stderr"
+omits "$OUT" "compute-pool prices" "the hint stays out of stdout"
+run_wrap_env "$ENV_KEY" search offers --raw 'num_gpus=1'
+omits "$OUT" "compute-pool prices" "no hint where stderr is merged into JSON"
+run_wrap_env "$ENV_KEY" search offers 'num_gpus=1'
+contains "$OUT" "compute-pool prices --gpu H100" "a search printed as text names compute-pool"
+run_wrap_stdout "$ENV_KEY" show instances --raw
+omits "$ERR" "compute-pool prices" "only a search carries the hint"
+export VASTAI_NO_HINT=1
+run_wrap_stdout "$ENV_KEY" search offers --raw 'num_gpus=1'
+unset VASTAI_NO_HINT
+omits "$ERR" "compute-pool prices" "VASTAI_NO_HINT drops the hint"
+BASE_PATH=$OLD_BASE_PATH
+run_wrap_stdout "$ENV_KEY" search offers --raw 'num_gpus=1'
+omits "$ERR" "compute-pool prices" "no hint on a host without compute-pool"
+
 # ── headless default: --full unless --raw/--full is present ──────────────────
 reset_home; configure_bws_files; make_bws_with_key "$BWS_KEY"
 run_wrap show instances

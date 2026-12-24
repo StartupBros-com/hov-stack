@@ -15,7 +15,7 @@ after a rental:
   prices           the cheapest live single-GPU offers on the wired venues (vast.ai
                    on-demand and interruptible floor, Nebius preemptible spot, Azure
                    Spot and pay-as-you-go list prices per GPU, with the vCPUs each size
-                   takes from quota), beside the credit held at each venue and the
+                   takes from quota, Modal by the second), beside the credit held at each venue and the
                    credit not yet spendable. prices --cores N ranks machines for CPU
                    work by price per thread-hour instead
   stamp            the labels to add when creating a machine, for each venue:
@@ -36,7 +36,8 @@ instances, disks and jobs; compute-pool writes pool-owner=<owner>, pool-expires=
 seconds> and pool-session=<session>. Azure carries the same three as tags, on a
 resource group made for the rental ("pool-<owner>-<expires>", listed and swept as one
 row with everything in it) or on a VM, disk, snapshot or public IP outside such a
-group. An owner is lowercase letters, digits and "-" (a
+group. A Modal app carries them in its name, pool-<owner>-<expires>-s<session>, which cannot
+change once it runs, so `label` refuses there. An owner is lowercase letters, digits and "-" (a
 campaign slug, or a session id). The session is the first 8 hex characters of the
 renting agent session's id (CLAUDE_CODE_SESSION_ID, else CODEX_COMPANION_SESSION_ID, else
 ANTIGRAVITY_CONVERSATION_ID), left out when none is set; `label` keeps the one already on the machine. Other tools
@@ -98,7 +99,9 @@ SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CODEX_COMPANION_SESSION_ID", "ANTIGRA
 NEBIUS_OWNER = "pool-owner"
 NEBIUS_EXPIRES = "pool-expires"
 NEBIUS_SESSION = "pool-session"
-ADAPTERS = ("vast", "nebius", "azure", "colab")
+MODAL_NAME = re.compile(r"pool-(.+)-(\d{9,11})(?:-s([0-9a-f]{8}))?")
+MODAL_MAX_CORES = 64  # physical cores one CPU container may ask for (docs, guide/resources, 2026-12-24)
+ADAPTERS = ("vast", "nebius", "azure", "colab", "modal")
 STATES = ("wired", "granted", "applied", "paid", "off")
 SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([kmgt]?)(i?b)?$", re.IGNORECASE)
 SIZE_UNITS = {"": 1, "k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40}
@@ -157,6 +160,11 @@ def load_pool():
         regions = v.get("regions")
         if regions is not None and not (isinstance(regions, list) and all(isinstance(r, str) and r for r in regions)):
             raise UsageError(f"{where}: \"regions\" is a list of region names, e.g. [\"eastus\"]")
+        monthly = v.get("monthly_credit_usd")
+        if monthly is not None and (not _reading(monthly) or monthly < 0):
+            raise UsageError(f"{where}: \"monthly_credit_usd\" is a number of dollars or null")
+        if not isinstance(v.get("cpu_only", False), bool):
+            raise UsageError(f"{where}: \"cpu_only\" is true or false")
         for c in v.get("credit", []) or []:
             if not isinstance(c, dict):
                 raise UsageError(f"{where}: credit entries are objects")
@@ -782,6 +790,169 @@ def vast_balance_credits(venue, t):
     }], False
 
 
+# Modal: serverless, so nothing is rented; what bills is a running app's containers. The venue's
+# tool runs `modal` signed in as the agents' token and takes `--exec CMD...`. An app has no labels
+# a listing shows, so owner, expiry and session are its name, given at `modal run --name`.
+def modal_name(owner, expires, session=None):
+    name = f"pool-{owner}-{expires}"
+    full = f"{name}-s{session}" if session else name
+    return full if len(full) <= 64 else name  # Modal's own limit; only an owner of 39 or 40 loses the session
+
+
+def parse_modal_name(name):
+    """(owner, expires, session) from an app name `stamp` made; all None for any other name."""
+    m = MODAL_NAME.fullmatch(name or "")
+    if not m or not OWNER.fullmatch(m.group(1)):
+        return None, None, None
+    return m.group(1), int(m.group(2)), m.group(3)
+
+
+MODAL_READS = {"rates": ["billing", "rates"], "summary": ["billing", "summary"], "apps": ["app", "list"]}
+
+
+def modal_dump(names):
+    """Runs inside `<tool> --exec`, with `modal` signed in: one key read for several answers."""
+    def read(name):
+        rc, stdout, stderr = run(["modal", *MODAL_READS[name], "--json"], timeout=90)
+        if rc != 0:
+            return name, None, last_line(stderr) or last_line(stdout) or f"exit {rc}"
+        try:
+            return name, parse_json(stdout), None
+        except ValueError:
+            return name, None, "unreadable JSON"
+    out = {"errors": {}}
+    with ThreadPoolExecutor(max_workers=len(names)) as ex:
+        for name, data, err in ex.map(read, names):
+            if err:
+                out["errors"][name] = err
+            else:
+                out[name] = data
+    print(json.dumps(out))
+    return 0
+
+
+def modal_read(venue, *names):
+    argv = tool_argv(venue) + ["--exec", sys.executable, str(Path(__file__).resolve()), "_modal-dump", *names]
+    rc, out, err = run(argv)
+    if rc != 0:
+        raise RuntimeError(last_line(err) or f"exit {rc}")
+    try:
+        return parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"unexpected answer ({exc})")
+
+
+def modal_apps(venue):
+    dump = modal_read(venue, "apps")
+    if dump["errors"]:
+        raise RuntimeError(f"app list: {dump['errors']['apps']}")
+    return [a for a in dump["apps"] if a.get("state") != "stopped"]
+
+
+def modal_resources(venue):
+    found = []
+    for app in modal_apps(venue):
+        tasks, state = _int(app.get("tasks")) or 0, app.get("state") or "?"
+        if state == "deployed" and not tasks:
+            continue  # waiting for a call: nothing runs and nothing bills
+        owner, expires, session = parse_modal_name(app.get("description"))
+        found.append({
+            "venue": venue["name"], "kind": "app", "id": app.get("app_id") or "?", "where": "modal",
+            "what": f"{app.get('description') or 'unnamed'}, {tasks} container" + ("" if tasks == 1 else "s"),
+            "state": state, "usd_per_hour": None, "started": _iso_to_ts(app.get("created_at")),
+            "owner": owner, "expires": expires, "label": app.get("description"), "session": session,
+            "idle_now": None, "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
+        })
+    return found, []
+
+
+def modal_current(venue, res):
+    """(owner, expires) from the app's name while it runs; None once it has stopped."""
+    app = next((a for a in modal_apps(venue) if a.get("app_id") == res["id"]), None)
+    return None if app is None else parse_modal_name(app.get("description"))[:2]
+
+
+def modal_destroy(venue, res):
+    return run(tool_argv(venue) + ["app", "stop", res["id"], "--yes"])
+
+
+def modal_credit(venue, summary, t):
+    """What is left of the plan's monthly credit. Modal prints what it has used, never what is left."""
+    used = _float(((summary or {}).get("adjustments") or {}).get("credits"))
+    if used is None:
+        raise RuntimeError("billing summary names no credits")
+    row = {"as_of": datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%d"), "source": "live: modal billing summary"}
+    monthly = venue.get("monthly_credit_usd")
+    if monthly is None:
+        return {"what": "credit used this month", "amount": f"${abs(used):,.2f}", **row}
+    return {"what": f"free credit left this month, of ${monthly:,.0f}", "usd": round(max(0.0, monthly - abs(used)), 2), **row}
+
+
+def modal_balance_credits(venue, t):
+    try:
+        dump = modal_read(venue, "summary")
+        if dump["errors"]:
+            raise RuntimeError(dump["errors"]["summary"])
+        return [modal_credit(venue, dump["summary"], t)], False
+    except RuntimeError as exc:
+        return [{"what": "monthly free credit", "error": str(exc)}], True
+
+
+def modal_rates(venue):
+    """(rates, dollars of free credit left or None, errors). Puts the live credit on the venue, so
+    `prices` names what is left today and not a figure someone typed."""
+    try:
+        dump = modal_read(venue, "rates", "summary")
+    except RuntimeError as exc:
+        return {}, None, [f"{venue['name']} prices: {exc}"]
+    errors = [f"{venue['name']} billing {k}: {v}" for k, v in sorted(dump["errors"].items())]
+    left = None
+    if "summary" in dump:
+        try:
+            row = modal_credit(venue, dump["summary"], now())
+            left = row.get("usd")
+            venue["credit"] = [row] if left else []
+        except RuntimeError as exc:
+            errors.append(f"{venue['name']}: {exc}")
+    return dump.get("rates") or {}, left, errors
+
+
+def modal_prices(venue, key, token, limit):
+    rates, left, errors = modal_rates(venue)
+    cpu, mem = _float(rates.get("cpu_hour_cost")), _float(rates.get("mem_gib_hour_cost"))
+    extra = f"plus ${cpu:.3f} per core-hour and ${mem:.3f} per GiB-hour of memory" if cpu and mem else "CPU and memory extra"
+    rows = []
+    for name, value in rates.items():
+        model = name.removeprefix("gpu_hour_cost_")
+        base, price = model.split("_")[0], _float(value)
+        if model == name or not price or not ({base, base.removeprefix("rtx"), base.removesuffix("g")} & {key, token}):
+            continue
+        rows.append({
+            "venue": venue["name"], "tier": "serverless", "usd_per_gpu_hour": price,
+            "gpu": model.upper().replace("_", " "), "where": "any region", "offer": None, "reliability": None,
+            "basis": f"GPU alone, by the second, {extra}; may be restarted, so save as you go"
+                     + ("; this month's free credit is used up" if left == 0 else ""),
+        })
+    rows.sort(key=lambda r: r["usd_per_gpu_hour"])
+    return rows[:limit], errors
+
+
+def modal_cpu_option(venue, threads, mem_gb):
+    """The free credit as CPU time for a job of this size: (option or None, errors). Not a rental row:
+    past the credit a thread costs about seven times vast's (2026-12-24)."""
+    cores = (threads + 1) // 2  # Modal counts physical cores, two threads each
+    if cores > MODAL_MAX_CORES:
+        return None, []
+    rates, left, errors = modal_rates(venue)
+    cpu, mem = _float(rates.get("cpu_hour_cost")), _float(rates.get("mem_gib_hour_cost"))
+    if not left or not cpu or mem is None:
+        return None, errors
+    per_hour = round(cores * cpu + mem_gb * mem, 3)
+    return {"venue": venue["name"], "threads": cores * 2, "mem_gb": mem_gb, "usd_per_hour": per_hour,
+            "credit_left_usd": left, "hours_left": round(left / per_hour, 1),
+            "run_as": f"cpu={cores}" + (f", memory={mem_gb * 1024:.0f}" if mem_gb else ", memory extra")}, errors
+
+
 def _dispatch(table, adapter, action):
     fn = table.get(adapter)
     if fn is None:
@@ -973,6 +1144,12 @@ AZURE_PRICES_URL = "https://prices.azure.com/api/retail/prices"
 AZURE_PRICE_PAGES = 5
 
 
+# Sizes for CPU work: the series, its CPU and its memory per thread in GB. A 64-thread als_v6 started on
+# 2026-12-24; als_v7 (EPYC 9005, same price) had no capacity that day. New subscriptions stop at 65 vCPUs a region.
+AZURE_CPU_SERIES = {"als_v6": ("AMD EPYC 9004", 2), "as_v6": ("AMD EPYC 9004", 4)}
+AZURE_CPU_THREADS = (2, 4, 8, 16, 32, 48, 64)
+
+
 def azure_sizes_for(key, token):
     return sorted(s for s, (model, *_rest) in AZURE_SIZES.items() if model in (key, token))
 
@@ -987,11 +1164,8 @@ def azure_prices_url(sizes, regions):
     return AZURE_PRICES_URL + "?" + urllib.parse.urlencode({"$filter": " and ".join(clauses)})
 
 
-def azure_prices(venue, key, token, limit):
-    sizes = azure_sizes_for(key, token)
-    if not sizes:
-        return [], []
-    regions = venue.get("regions") or []
+def azure_retail_items(venue, sizes, regions):
+    """(price items of these sizes, errors) from the public list."""
     url = os.environ.get("COMPUTE_POOL_AZURE_PRICES_URL") or azure_prices_url(sizes, regions)
     items = []
     for _ in range(AZURE_PRICE_PAGES):
@@ -1008,10 +1182,49 @@ def azure_prices(venue, key, token, limit):
         items += data.get("Items") or []
         url = data.get("NextPageLink")
         if not url:
-            break
-    else:
-        narrow = "set the venue's \"regions\" to narrow the query"
-        return [], [f"{venue['name']} retail prices: more than {AZURE_PRICE_PAGES} pages; {narrow}"]
+            return items, []
+    narrow = "set the venue's \"regions\" to narrow the query"
+    return [], [f"{venue['name']} retail prices: more than {AZURE_PRICE_PAGES} pages; {narrow}"]
+
+
+def azure_cpu_option(venue, threads, mem_gb):
+    """The credit on file as CPU time for a job of this size: (option or None, errors). Not a rental
+    row: past the credit a thread costs about seven times vast's (2026-12-24)."""
+    left = round(sum(c["usd"] for c in live_credit(venue)), 2)
+    size = next((n for n in AZURE_CPU_THREADS if n >= threads), None)
+    if not left or not size:
+        return None, []
+    fits = {f"Standard_D{size}{series}": (cpu, size * gb) for series, (cpu, gb) in AZURE_CPU_SERIES.items()
+            if size * gb >= mem_gb}
+    if not fits:
+        return None, []
+    regions = venue.get("cpu_regions") or venue.get("regions") or []
+    items, errors = azure_retail_items(venue, sorted(fits), regions)
+    found = []
+    for item in items:
+        name, price = item.get("armSkuName"), _float(item.get("retailPrice"))
+        if (name not in fits or not price or "Windows" in (item.get("productName") or "")
+                or (item.get("skuName") or "").endswith((" Spot", "Low Priority"))
+                or (regions and item.get("armRegionName") not in regions)):
+            continue
+        found.append((price, list(fits).index(name), name, item.get("armRegionName") or ""))
+    if not found:
+        return None, errors
+    price, _, name, region = min(found)
+    cpu, ram = fits[name]
+    return {"venue": venue["name"], "threads": size, "mem_gb": ram, "usd_per_hour": price, "credit_left_usd": left,
+            "hours_left": round(left / price, 1), "run_as": f"{name} in {region}, {cpu}, {ram} GB",
+            "size": name, "region": region}, errors
+
+
+def azure_prices(venue, key, token, limit):
+    sizes = azure_sizes_for(key, token)
+    if not sizes:
+        return [], []
+    regions = venue.get("regions") or []
+    items, errors = azure_retail_items(venue, sizes, regions)
+    if errors:
+        return [], errors
     best = {}
     for item in items:
         size, sku = item.get("armSkuName"), item.get("skuName") or ""
@@ -1051,6 +1264,12 @@ def azure_prices(venue, key, token, limit):
     return picked, []
 
 
+def live_credit(venue):
+    """The venue's credit entries in dollars that have not expired."""
+    today = datetime.fromtimestamp(now(), UTC).strftime("%Y-%m-%d")
+    return [c for c in venue.get("credit") or [] if _reading(c.get("usd")) and (c.get("expires") or today) >= today]
+
+
 def credit_on_file(venue):
     out = []
     for c in venue.get("credit", []) or []:
@@ -1082,20 +1301,25 @@ def _colab_prices_dispatch(venue, key, names, token, limit):
     return ([], []), opts
 
 
+def _modal_prices_dispatch(venue, key, names, token, limit):
+    return modal_prices(venue, key, token, limit), []
+
+
 PRICE_ADAPTERS = {
     "vast": _vast_prices_dispatch,
     "nebius": _nebius_prices_dispatch,
     "azure": _azure_prices_dispatch,
     "colab": _colab_prices_dispatch,
+    "modal": _modal_prices_dispatch,
 }
 
 
 def cmd_cpu_prices(args):
     _, venues = load_pool()
-    rows, errors, sub_opts = [], [], []
+    rows, errors, sub_opts, free = [], [], [], []
     chosen = adapter_venues(venues, args.venue)
-    if args.venue and not any(v["adapter"] in ("vast", "colab") for v in chosen):
-        raise UsageError(f"no CPU prices for {args.venue}: --cores reads vast and colab")
+    if args.venue and not any(v["adapter"] in ("vast", "colab", "modal", "azure") for v in chosen):
+        raise UsageError(f"no CPU prices for {args.venue}: --cores reads vast, colab, modal and azure")
     for v in chosen:
         if v["adapter"] == "vast":
             r, e = vast_cpu_prices(v, args.cores, args.mem, args.limit)
@@ -1103,9 +1327,13 @@ def cmd_cpu_prices(args):
             errors += e
         elif v["adapter"] == "colab":
             sub_opts += [{**o, "venue": v["name"]} for o in colab_runner.colab_shapes_with_cores(args.cores, args.mem)]
+        elif v["adapter"] in ("modal", "azure"):
+            option, e = (modal_cpu_option if v["adapter"] == "modal" else azure_cpu_option)(v, args.cores, args.mem)
+            free += [option] if option else []
+            errors += e
     if args.json:
         print(json.dumps({"cores": args.cores, "mem_gb": args.mem, "rows": rows,
-                          "subscription_options": sub_opts, "errors": errors}, indent=1))
+                          "subscription_options": sub_opts, "free_credit_options": free, "errors": errors}, indent=1))
         return 1 if errors else 0
     own = own_machines(f"--cores {args.cores}" + (f" --mem {args.mem:g}G" if args.mem else ""))
     if own:
@@ -1113,6 +1341,9 @@ def cmd_cpu_prices(args):
     for s in sub_opts[:2]:
         print(f"Paid for already: {s['venue']}, {s['cores']} threads, {s['ram_gb']} GB, {s['cu_per_hour_ref']} CU/h: "
               f"compute-pool run --venue {s['venue']} {s['run_flags']} ...")
+    for f in free:
+        print(f"Free while the credit lasts: {f['venue']}, {f['threads']} threads ({f['run_as']}) use "
+              f"${f['usd_per_hour']:.2f} an hour of the ${f['credit_left_usd']:.2f} on file, about {f['hours_left']:g} h")
     print(f"Rentals with {args.cores} threads or more, cheapest per thread-hour first, read {iso(now())}:")
     if not rows and not errors:
         print("  no offers matched")
@@ -1149,12 +1380,14 @@ def cmd_prices(args):
     key, names, token = gpu_family(args.gpu)
     rows, errors, sub_opts = [], [], []
     for v in adapter_venues(venues, args.venue):
+        if v.get("cpu_only"):
+            continue
         fn = _dispatch(PRICE_ADAPTERS, v["adapter"], "prices")
         (r, e), s_opts = fn(v, key, names, token, args.limit)
         rows += r
         errors += e
         sub_opts += s_opts
-    wired = {v["name"] for v in adapter_venues(venues)}
+    wired = {v["name"] for v in adapter_venues(venues) if not v.get("cpu_only")}
     idle = [{"venue": v["name"], "state": v.get("state", "wired"), "credit": credit_on_file(v),
              "missing": v.get("missing") or []}
             for v in venues if v["name"] not in wired and credit_on_file(v)
@@ -1204,7 +1437,7 @@ def cmd_prices(args):
         if entries and name not in paid:
             print(f"credit on file at {name}: " + "; ".join(entries))
     for i in idle:
-        print(f"credit not spendable yet at {i['venue']} [{i['state']}]: " + "; ".join(i["credit"])
+        print(f"credit not spendable on GPUs yet at {i['venue']} [{i['state']}]: " + "; ".join(i["credit"])
               + (f" -- missing: {'; '.join(i['missing'])}" if i["missing"] else ""))
     if under is not None:
         # 2026-12-08: all seven H100/RTX 4090 jobs of 12-05/06 were rented on-demand, and each
@@ -1307,11 +1540,13 @@ RESOURCE_ADAPTERS = {
     "nebius": nebius_resources,
     "azure": azure_resources,
     "colab": colab_resources,
+    "modal": modal_resources,
 }
 
 BALANCE_ADAPTERS = {
     "vast": vast_balance_credits,
     "colab": colab_balance_credits,
+    "modal": modal_balance_credits,
 }
 
 
@@ -1375,7 +1610,7 @@ def cmd_status(args):
     # and `prices` twice, and 7 of the 8 that searched vast saw only its on-demand price
     print(" ".join(filter(None, [
         "Before a rental:", own_machines("--cores N --mem SIZE"),
-        "`compute-pool prices --gpu H100` (or `--cores 64`) sets vast on-demand and bids beside Nebius, Azure and Colab."])))
+        "`compute-pool prices --gpu H100` (or `--cores 64`) sets vast on-demand and bids beside every other wired venue."])))
     order = {s: i for i, s in enumerate(STATES)}
     for row in sorted(out, key=lambda r: (order.get(r["state"], 9), r["name"])):
         tool = row["tool"] or "-"
@@ -1441,7 +1676,7 @@ def cmd_ls(args):
         print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
               f"owner {owner}{session}, {when}")
     if burn:
-        print(f"Known burn: ${burn:.2f}/h across rows with a rate (Nebius and Azure rows carry no rate).")
+        print(f"Known burn: ${burn:.2f}/h across rows with a rate (Nebius, Azure and Modal rows carry no rate).")
     if idle:
         print(f"Idle now: {idle} running vast rental(s) billing ${idle_burn:.2f}/h read GPU 0% and CPU under half "
               "of one core; vast's readings trail the machine by 20 to 150 s.")
@@ -1464,10 +1699,11 @@ def cmd_stamp(args):
              # random suffix: sessions share an owner, so two stamps can land in the same second,
              # and Azure's group create is create-or-update; the tags, not the name, carry meaning
              "azure_group": f"pool-{owner}-{expires}-{secrets.token_hex(3)}",
-             "azure_tags": "--tags " + " ".join(azure_tags(owner, expires, session))}
+             "azure_tags": "--tags " + " ".join(azure_tags(owner, expires, session)),
+             "modal_name": modal_name(owner, expires, session)}
     if args.venue:
         # the label and nothing else, for --label "$(...)": pasting the whole report as a label cost a second rental
-        print(vast_label(owner, expires, session) if args.venue == "vast" else nebius_label_value(owner, expires, session))
+        print({"vast": vast_label, "nebius": nebius_label_value, "modal": modal_name}[args.venue](owner, expires, session))
         return 0
     if args.json:
         print(json.dumps(lines, indent=1))
@@ -1481,7 +1717,11 @@ def cmd_stamp(args):
     print(f"az group create --name {group} --location <region> {lines['azure_tags']}")
     print(f"az vm create --resource-group {group} ... {lines['azure_tags']} --priority Spot --eviction-policy Delete "
           "--max-price <USD/h ceiling> --os-disk-delete-option Delete --nic-delete-option Delete")
+    print("  CPU work: --size and --location as `compute-pool prices --cores N` names them, and no --priority, "
+          "--eviction-policy or --max-price")
     print(f"  when the job ends: HOV_GUARD_REMOVE={group} az group delete --name {group} --yes --no-wait   (sweep deletes the group once expired)")
+    print(f"modal run --detach --name {lines['modal_name']} job.py   (the name cannot change later: "
+          "give --ttl more than the function's timeout=)")
     if not adapter_venues(venues):
         print("(no wired venues in the venue file; the flags above are still valid)")
     return 0
@@ -1542,11 +1782,17 @@ def _label_colab(venue, args, owner, expires):
     return 0, session, None
 
 
+def _label_modal(venue, args, owner, expires):
+    return 2, None, (f"label refused: a Modal app keeps the name it started with, so {args.id} cannot be renewed. "
+                     f"It ends at its functions' own timeout; to end it now: {venue['tool']} app stop {args.id} --yes")
+
+
 LABEL_ADAPTERS = {
     "vast": _label_vast,
     "nebius": _label_nebius,
     "azure": _label_azure,
     "colab": _label_colab,
+    "modal": _label_modal,
 }
 
 
@@ -1571,6 +1817,7 @@ CURRENT_ADAPTERS = {
     "nebius": nebius_current,
     "azure": azure_current,
     "colab": colab_current,
+    "modal": modal_current,
 }
 
 DESTROY_ADAPTERS = {
@@ -1578,6 +1825,7 @@ DESTROY_ADAPTERS = {
     "nebius": nebius_destroy,
     "azure": azure_destroy,
     "colab": colab_destroy,
+    "modal": modal_destroy,
 }
 
 
@@ -1921,7 +2169,7 @@ def build_parser():
     s.add_argument("--owner", required=True)
     s.add_argument("--ttl", required=True, help="45m, 3h, 1h30m, 2d")
     form = s.add_mutually_exclusive_group()
-    form.add_argument("--venue", choices=("vast", "nebius"), help="print only that venue's label, for --label \"$(...)\"")
+    form.add_argument("--venue", choices=("vast", "nebius", "modal"), help="print only that venue's label (Modal: the app name), for --label \"$(...)\"")
     form.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_stamp)
     s = sub.add_parser("label", help="write owner/expiry onto an existing machine")
@@ -2023,11 +2271,14 @@ def build_parser():
 
 
 def main(argv=None):
+    os.environ["VASTAI_NO_HINT"] = "1"  # the wrapper's advice to come here first
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_nebius-dump"]:
         return nebius_dump(argv[1])
     if argv[:1] == ["_azure-dump"]:
         return azure_dump()
+    if argv[:1] == ["_modal-dump"]:
+        return modal_dump(argv[1:])
     if argv[:1] == ["_colab-rpc"]:
         return _colab_rpc()
     args = build_parser().parse_args(argv)
