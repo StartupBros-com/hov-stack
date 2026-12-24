@@ -84,15 +84,22 @@ cmd_create() {
 
 # Remove a worktree only when nothing in it would be lost. Never --force: another session may have
 # worked there since the run. Files git ignores go with it, as with git's own `worktree remove`,
-# except a .env: nobody can rebuild that one, and `create` never puts one there.
+# except a .env: nobody can rebuild that one, and `create` never puts one there. Installed
+# dependencies are the exception: some packages ship a .env, and an install brings it back.
 remove_wt() {  # <repo> <worktree>
-  local left
+  local left dir
   [ -d "$2" ] || return 0
-  if left="$(git -C "$2" status --porcelain --untracked-files=all --ignored=matching | awk '!/^!! / || /[ \/"]\.env[^\/]*$/' \
-      && git -C "$2" log --format='commit on no branch: %h %s' HEAD --not --branches --tags --remotes \
-      && git -C "$1" worktree list --porcelain | awk -v p="worktree $2/" 'index($0, p) == 1 { print "another " $0 }')" \
+  # git's own spelling of the path. As typed (a trailing slash, relative, through a symlink) it
+  # matches no line of `worktree list`, and a worktree inside this one is missed.
+  dir="$(git -C "$2" rev-parse --show-toplevel)" && [ "$dir" -ef "$2" ] || dir=""
+  # --ignored names a wholly ignored folder only, so ignored .env files are asked for by name.
+  if [ -n "$dir" ] && left="$(git -C "$dir" status --porcelain --untracked-files=all \
+      && git -C "$dir" ls-files --others --ignored --exclude-standard -- ':(glob)**/.env*' \
+           ':(exclude,glob)**/node_modules/**' ':(exclude,glob)**/.venv/**' ':(exclude,glob)**/venv/**' | sed 's/^/!! /' \
+      && git -C "$dir" log --format='commit on no branch: %h %s' HEAD --not --branches --tags --remotes \
+      && git -C "$1" worktree list --porcelain | awk -v p="worktree $dir/" 'index($0, p) == 1 { print "another " $0 }')" \
     && [ -z "$left" ]; then
-    with_lock "$1" git -C "$1" worktree remove "$2" && return 0
+    with_lock "$1" git -C "$1" worktree remove "$dir" && return 0
     left="(git would not remove it, see above)"
   fi
   {

@@ -49,6 +49,12 @@ ok "a commit on no branch counts" '[ $rc = 1 ] && [ -f "$wt/b" ] && grep -q "on 
 run outer; git worktree add -q -b inner "$wt/.claude/worktrees/inner"; echo new > "$wt/.claude/worktrees/inner/new.txt"
 call cleanup "$TMP/app" "$wt" drop
 ok "a worktree inside it counts" '[ $rc = 1 ] && [ -f "$wt/.claude/worktrees/inner/new.txt" ]'
+ln -s "$TMP/app" "$TMP/link"
+rel="${wt#"$TMP/app/"}"
+for spelled in "$wt/" "$rel" "$TMP/link/$rel"; do
+  call cleanup "$TMP/app" "$spelled" drop
+  ok "a worktree inside it counts, typed as $spelled" '[ $rc = 1 ] && [ -f "$wt/.claude/worktrees/inner/new.txt" ]'
+done
 printf '*.log\ndist\n.env*\n' > "$TMP/ignore"; git config core.excludesFile "$TMP/ignore"
 run ignored; mkdir "$wt/dist"; echo x > "$wt/dist/x"; echo x > "$wt/my.env.log"
 call cleanup "$TMP/app" "$wt" keep
@@ -58,6 +64,16 @@ for env in .env .env.local "sub dir/.env"; do
   call cleanup "$TMP/app" "$wt" keep
   ok "an ignored $env counts" '[ $rc = 1 ] && [ -f "$wt/$env" ] && grep -q "\.env" <<<"$out"'
 done
+printf 'private/\n' > "$TMP/ignore"
+for env in private/.env private/deep/.env.local; do
+  run "whole-${#env}"; mkdir -p "$(dirname "$wt/$env")"; echo K=1 > "$wt/$env"
+  call cleanup "$TMP/app" "$wt" keep
+  ok "$env in a folder git ignores as a whole counts" '[ $rc = 1 ] && [ -f "$wt/$env" ] && grep -qF "$env" <<<"$out"'
+done
+printf 'node_modules/\n' > "$TMP/ignore"
+run deps; mkdir -p "$wt/node_modules/pkg"; echo K=1 > "$wt/node_modules/pkg/.env"
+call cleanup "$TMP/app" "$wt" keep
+ok "a .env an installed package brought does not count" '[ $rc = 0 ] && [ ! -e "$wt" ]'
 git config --unset core.excludesFile
 
 run old-clean; old_clean="$wt"; run old-edited; echo later >> "$wt/a"
