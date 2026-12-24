@@ -18,6 +18,7 @@ deletes nothing. Read a file with `zstd -dc FILE`.
 """
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -123,8 +124,17 @@ def capture_github(now_ms):
         page += 1
     if not names:
         raise RuntimeError("gh lists no public repository you can push to")
-    traffic = {name: {kind: gh(f"repos/{name}/traffic/{kind}") for kind in TRAFFIC} for name in sorted(names)}
+    traffic, failed = {}, []
+    for name in sorted(names):
+        try:
+            traffic[name] = {kind: gh(f"repos/{name}/traffic/{kind}") for kind in TRAFFIC}
+        except (OSError, RuntimeError, ValueError) as e:
+            failed.append(f"{name}: {e}")
+    if not traffic:
+        raise RuntimeError("; ".join(failed))
     publish(path, lambda partial: partial.write_text(json.dumps(traffic, separators=(",", ":")) + "\n"))
+    if failed:
+        raise RuntimeError(f"{len(traffic)} repositories saved, {len(failed)} not: {'; '.join(failed)}")
     return [f"github/{path.name}: {len(names)} repositories"]
 
 
@@ -173,10 +183,12 @@ def capture_prs():
             if key not in seen:
                 seen.add(key)
                 new.append({"pr": key[0], "session": key[1], "how": "opened", "at": row.get("timestamp")})
-    ARCHIVE.mkdir(parents=True, exist_ok=True, mode=0o700)
     if new:
-        with path.open("a") as f:
-            f.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in new))
+        with path.open("a+b") as f:
+            # A full disk can leave a last line without its end; the next must not join it.
+            if f.tell() and (f.seek(-1, os.SEEK_END), f.read(1))[1] != b"\n":
+                f.write(b"\n")
+            f.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in new).encode())
     marker.touch()
     os.utime(marker, (started, started))
     return [f"pr-sessions.jsonl: {len(new)} new"] if new else []
@@ -184,6 +196,9 @@ def capture_prs():
 
 def capture(now_ms):
     os.umask(0o077)  # session ids and account names: the owner only
+    ARCHIVE.mkdir(parents=True, exist_ok=True)
+    lock = (ARCHIVE / ".lock").open("w")  # held until exit: a run by hand and the timer's take turns
+    fcntl.flock(lock, fcntl.LOCK_EX)
     failed = False
     for name, step in (("router", lambda: capture_router(now_ms)), ("github", lambda: capture_github(now_ms)),
                        ("prs", capture_prs)):

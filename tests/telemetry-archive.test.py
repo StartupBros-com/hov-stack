@@ -20,8 +20,9 @@ path = sys.argv[2]
 with open(os.environ["GH_LOG"], "a") as f: f.write(path + "\\n")
 if os.environ.get("GH_FAIL"): sys.exit("gh: HTTP 500")
 def repo(name, **kw): return {"full_name": name, "fork": False, "archived": False, "permissions": {"push": True}, **kw}
+if os.environ.get("GH_FAIL_REPO") and "/" + os.environ["GH_FAIL_REPO"] + "/" in path: sys.exit("gh: HTTP 403")
 if path.startswith("user/repos"):
-    print(json.dumps([repo("o/a"), repo("o/fork", fork=True), repo("o/old", archived=True), repo("x/theirs", permissions={"push": False})]))
+    print(json.dumps([repo("o/a"), repo("o/b"), repo("o/fork", fork=True), repo("o/old", archived=True), repo("x/theirs", permissions={"push": False})]))
 else: print(json.dumps({"count": 3, "path": path}))
 """
 
@@ -112,11 +113,25 @@ class TelemetryArchive(unittest.TestCase):
     def test_github_traffic_covers_your_own_public_repositories_once_a_day(self):
         self.run_it("capture")
         saved = json.loads(next(self.out.glob("github/*.json")).read_text())
-        self.assertEqual(list(saved), ["o/a"])
+        self.assertEqual(list(saved), ["o/a", "o/b"])
         self.assertEqual(sorted(saved["o/a"]), ["clones", "popular/paths", "popular/referrers", "views"])
         calls = len((self.root / "gh.log").read_text().splitlines())
         self.run_it("capture")
         self.assertEqual(len((self.root / "gh.log").read_text().splitlines()), calls)
+
+    def test_one_unreadable_repository_does_not_cost_the_others_their_counts(self):
+        r = self.run_it("capture", GH_FAIL_REPO="b")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("o/b", r.stderr)
+        self.assertEqual(list(json.loads(next(self.out.glob("github/*.json")).read_text())), ["o/a"])
+
+    def test_a_link_is_not_glued_to_a_line_a_full_disk_cut_off(self):
+        self.out.mkdir()
+        (self.out / "pr-sessions.jsonl").write_text('{"pr":"o/r#1","session":"s-0"')
+        self.link("o/r/pull/9", "s-9")
+        self.assertEqual(self.run_it("capture").returncode, 0)
+        r = self.run_it("pr-cost", "o/r#9")
+        self.assertEqual([s["session"] for s in json.loads(r.stdout)["prs"][0]["sessions"]], ["s-9"])
 
     def test_pr_cost_joins_saved_and_live_rows_and_both_shapes_of_session_id(self):
         self.rows(("a", self.today - 3 * DAY, self.cut, 0.5, None), ("b", self.now, self.whole, 0.25, None),

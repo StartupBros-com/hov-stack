@@ -203,13 +203,15 @@ base_red() {
       | group_by(.workflow_id) | map(max_by(.created_at)) | map(select(.conclusion != "success"))
       | map("\(.name | gsub("[^A-Za-z0-9 ._-]"; "")) \($url)/\(.id)") | join(", ")'
 }
-# Which session landed this, beside the usage records (telemetry-archive.py). Only where that
-# archive is in use, and never a reason for a landing to fail.
+# Which session landed this (or left it in the merge queue), beside the usage records
+# (telemetry-archive.py). Only where that archive is in use; never a reason to fail a landing.
 record_session() {
-  local dir=${TELEMETRY_ARCHIVE_DIR:-$HOME/.local/share/telemetry-archive} session=${CLAUDE_CODE_SESSION_ID:-}
+  local how=$1 dir=${TELEMETRY_ARCHIVE_DIR:-$HOME/.local/share/telemetry-archive} session=${CLAUDE_CODE_SESSION_ID:-}
   [ -n "$session" ] && [ -d "$dir" ] || return 0
-  jq -cn --arg pr "$REPO#$PR" --arg session "$session" --arg commit "$MERGED" \
-    '{pr: ($pr | ascii_downcase), session: $session, how: "landed", at: (now | todate), commit: $commit}' \
+  # A last line cut off by a full disk must not swallow this one.
+  [ ! -f "$dir/pr-sessions.jsonl" ] || [ -z "$(tail -c 1 "$dir/pr-sessions.jsonl")" ] || echo >>"$dir/pr-sessions.jsonl" || return 0
+  jq -cn --arg how "$how" --arg pr "$REPO#$PR" --arg session "$session" --arg commit "$MERGED" \
+    '{pr: ($pr | ascii_downcase), session: $session, how: $how, at: (now | todate), commit: $commit}' \
     >>"$dir/pr-sessions.jsonl" || say 'could not record which session landed this'
 }
 land_done() {
@@ -426,8 +428,8 @@ while :; do
   esac
   TRIES=$((TRIES + 1))
   if [ "$QUEUED" = 1 ]; then
-    [ "$SECONDS" -lt "$QUEUE_DEADLINE" ] \
-      || unconfirmed "PR #$PR is still in $BASE's merge queue after ${QUEUE_WAIT}s; it lands by itself once its checks pass there"
+    [ "$SECONDS" -lt "$QUEUE_DEADLINE" ] || { record_session queued
+      unconfirmed "PR #$PR is still in $BASE's merge queue after ${QUEUE_WAIT}s; it lands by itself once its checks pass there"; }
     sleep "$POLL"
   else
     [ "$TRIES" -lt 6 ] || break
@@ -436,5 +438,5 @@ while :; do
 done
 [ -n "$MERGED" ] || unconfirmed "PR #$PR is not shown as merged yet"
 say "merged PR #$PR as ${MERGED:0:12}"
-record_session
+record_session landed
 land_done

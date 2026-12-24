@@ -153,7 +153,7 @@ printf '#!/usr/bin/env bash\n[ "${STUB_NO_SLEEP:-}" != 1 ] || exit 0\nif [ -n "$
   "$(command -v sleep)" >"$TMP/bin/sleep"
 chmod +x "$TMP/bin/gh" "$TMP/bin/git" "$TMP/bin/wt-done" "$TMP/bin/sleep"
 # Closed PATH: only the tools the script and the stubs use.
-for name in bash jq mktemp rm cat head touch grep tr cut dirname date wc awk; do
+for name in bash jq mktemp rm cat head tail touch grep tr cut dirname date wc awk; do
   ln -s "$(command -v "$name")" "$TMP/bin/$name"
 done
 cp "$SCRIPT_SRC" "$TMP/pr-land.sh"
@@ -282,6 +282,12 @@ reset_case; mkdir "$TELEMETRY_ARCHIVE_DIR"; run 7 --repo "$R"
 landed 'usage archive'
 check 'usage archive: one row names the PR, the session and the commit' test \
   "$(jq -r '[.pr, .session, .how, .commit] | join(" ")' "$TELEMETRY_ARCHIVE_DIR/pr-sessions.jsonl")" = "${R,,}#7 pr-land-test-self landed $M"
+reset_case; mkdir "$TELEMETRY_ARCHIVE_DIR"; printf '{"pr":' >"$TELEMETRY_ARCHIVE_DIR/pr-sessions.jsonl"; run 7 --repo "$R"
+check 'usage archive ending in a cut-off line: the row still reads' test \
+  "$(tail -n 1 "$TELEMETRY_ARCHIVE_DIR/pr-sessions.jsonl" | jq -r .how)" = landed
+reset_case; mkdir "$TELEMETRY_ARCHIVE_DIR"; export STUB_QUEUE_READS=50; run 7 --repo "$R" --queue-wait 0
+check 'left in the merge queue: the session is recorded all the same' test \
+  "$(jq -r '[.session, .how] | join(" ")' "$TELEMETRY_ARCHIVE_DIR/pr-sessions.jsonl")" = 'pr-land-test-self queued'
 reset_case; mkdir -p "$TELEMETRY_ARCHIVE_DIR/pr-sessions.jsonl"; run 7 --repo "$R"
 landed 'usage archive that cannot be written'
 check 'usage archive that cannot be written: said, not fatal' has "$ERR" 'could not record which session landed this'
