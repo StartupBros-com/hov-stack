@@ -1,6 +1,6 @@
 # Built by release/build.sh from tools/hov-guard/redirects at
-# 9101c357f301308e5bf13d463de38d2545594b3d
-3860b72de21518aa3d4ce48aef673a2028e306e4b9ae702adf59205940a074c5  hov-guard-darwin-amd64
-89ef1063132dfe513d929ba3271e7f6c2e343fbdb58b7f5041b68cd2eb88bed9  hov-guard-darwin-arm64
-da12e8f99bde5169f4eaf3ca54625774f14e17f935a9b24353964826f69993ae  hov-guard-linux-amd64
-6e94af865c9d49ac808e3992d3bbdae0f325ef242be4d184064c7f0fc30c97d4  hov-guard-linux-arm64
+# 7f43bc5fb83b161b03dc3afefd2ea100c7708bd3
+e46359526b4878fbe22fcc449ec7ae87de2d9e2f9a008cb9f61f442e6ac72d72  hov-guard-darwin-amd64
+0a1d6e4d1ed12d6b8d6d1256a461ce256b49e23191d01a020d96f9f0141e8326  hov-guard-darwin-arm64
+56ef1f772220498d582911cf8c23c2cac236f8a663beb97a9b10d0e9f195ad32  hov-guard-linux-amd64
+36eb414c31ded597fc2cde15f32b164c855e189a9c2804b2cb4cf739b2c29ac4  hov-guard-linux-arm64
