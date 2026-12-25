@@ -1515,6 +1515,64 @@ function killProcessGroup(child, graceMs = KILL_GRACE_MS) {
   return hard;
 }
 
+function watchdogLimits(env, limitMs, stallMs) {
+  const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
+  const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
+  return { ms, stallLimitMs };
+}
+
+function watchChild(child, tmpDir, ms, stallLimitMs) {
+  const tracked = { child, tmpDir };
+  activeChildren.add(tracked);
+  let timedOut = false;
+  let stalled = false;
+  let closed = false;
+  let hardKillTimer = null;
+  let stallTimer = null;
+  const stopWatchdogs = () => {
+    clearTimeout(timer);
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  };
+  const armStallTimer = () => {
+    if (!stallLimitMs || timedOut || closed) return;
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      if (timedOut || closed) return;
+      timedOut = true;
+      stalled = true;
+      stopWatchdogs();
+      hardKillTimer = killProcessGroup(child);
+    }, stallLimitMs);
+  };
+  const timer = setTimeout(() => {
+    if (timedOut || closed) return;
+    timedOut = true;
+    stalled = false;
+    stopWatchdogs();
+    hardKillTimer = killProcessGroup(child);
+  }, ms);
+  armStallTimer();
+  const cleanup = () => {
+    closed = true;
+    stopWatchdogs();
+    if (hardKillTimer) {
+      clearTimeout(hardKillTimer);
+      hardKillTimer = null;
+    }
+    activeChildren.delete(tracked);
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  };
+  return {
+    armStallTimer,
+    cleanup,
+    get timedOut() { return timedOut; },
+    get stalled() { return stalled; },
+  };
+}
+
 function callClaude(prompt, route, env, limitMs = null, stallMs = 0) {
   return new Promise((resolve) => {
     const childEnv = outsideRead.readerEnv(env);
@@ -1549,8 +1607,6 @@ function callClaude(prompt, route, env, limitMs = null, stallMs = 0) {
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    const tracked = { child, tmpDir: tmpCwd };
-    activeChildren.add(tracked);
 
     let stdout = '';
     let stderr = '';
@@ -1558,49 +1614,9 @@ function callClaude(prompt, route, env, limitMs = null, stallMs = 0) {
     const outDec = new StringDecoder('utf8');
     const errDec = new StringDecoder('utf8');
     let resultEnvelope = null;
-    let timedOut = false;
-    let stalled = false;
-    let closed = false;
-    let hardKillTimer = null;
-    let stallTimer = null;
-    const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
-    const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
-    const stopWatchdogs = () => {
-      clearTimeout(timer);
-      if (stallTimer) {
-        clearTimeout(stallTimer);
-        stallTimer = null;
-      }
-    };
-    const armStallTimer = () => {
-      if (!stallLimitMs || timedOut || closed) return;
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        if (timedOut || closed) return;
-        timedOut = true;
-        stalled = true;
-        stopWatchdogs();
-        hardKillTimer = killProcessGroup(child);
-      }, stallLimitMs);
-    };
-    const timer = setTimeout(() => {
-      if (timedOut || closed) return;
-      timedOut = true;
-      stalled = false;
-      stopWatchdogs();
-      hardKillTimer = killProcessGroup(child);
-    }, ms);
-    armStallTimer();
-    const cleanup = () => {
-      closed = true;
-      stopWatchdogs();
-      if (hardKillTimer) {
-        clearTimeout(hardKillTimer);
-        hardKillTimer = null;
-      }
-      activeChildren.delete(tracked);
-      try { fs.rmSync(tmpCwd, { recursive: true, force: true }); } catch { /* ignore */ }
-    };
+    const { ms, stallLimitMs } = watchdogLimits(env, limitMs, stallMs);
+    const watch = watchChild(child, tmpCwd, ms, stallLimitMs);
+    const { armStallTimer, cleanup } = watch;
     const processLine = (rawLine) => {
       const line = rawLine.trim();
       if (!line || !line.startsWith('{')) return;
@@ -1642,8 +1658,8 @@ function callClaude(prompt, route, env, limitMs = null, stallMs = 0) {
       }
       stderr += errDec.end();
       if (lineBuf.trim()) processLine(lineBuf);
-      if (timedOut) {
-        const reason = stalled
+      if (watch.timedOut) {
+        const reason = watch.stalled
           ? `critic stalled with no progress for ${Math.round(stallLimitMs / 1000)}s`
           : `critic timed out after ${Math.round(ms / 1000)}s`;
         return resolve({ ok: false, code: 6, reason });
@@ -1737,56 +1753,14 @@ function callCodex(prompt, route, env, limitMs = null, stallMs = 0) {
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    const tracked = { child, tmpDir: tmpCwd };
-    activeChildren.add(tracked);
 
     let stdout = '';
     let stderr = '';
     const outDec = new StringDecoder('utf8');
     const errDec = new StringDecoder('utf8');
-    let timedOut = false;
-    let stalled = false;
-    let closed = false;
-    let hardKillTimer = null;
-    let stallTimer = null;
-    const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
-    const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
-    const stopWatchdogs = () => {
-      clearTimeout(timer);
-      if (stallTimer) {
-        clearTimeout(stallTimer);
-        stallTimer = null;
-      }
-    };
-    const armStallTimer = () => {
-      if (!stallLimitMs || timedOut || closed) return;
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        if (timedOut || closed) return;
-        timedOut = true;
-        stalled = true;
-        stopWatchdogs();
-        hardKillTimer = killProcessGroup(child);
-      }, stallLimitMs);
-    };
-    const timer = setTimeout(() => {
-      if (timedOut || closed) return;
-      timedOut = true;
-      stalled = false;
-      stopWatchdogs();
-      hardKillTimer = killProcessGroup(child);
-    }, ms);
-    armStallTimer();
-    const cleanup = () => {
-      closed = true;
-      stopWatchdogs();
-      if (hardKillTimer) {
-        clearTimeout(hardKillTimer);
-        hardKillTimer = null;
-      }
-      activeChildren.delete(tracked);
-      try { fs.rmSync(tmpCwd, { recursive: true, force: true }); } catch { /* ignore */ }
-    };
+    const { ms, stallLimitMs } = watchdogLimits(env, limitMs, stallMs);
+    const watch = watchChild(child, tmpCwd, ms, stallLimitMs);
+    const { armStallTimer, cleanup } = watch;
     child.stdout.on('data', (chunk) => { stdout += outDec.write(chunk); armStallTimer(); });
     child.stderr.on('data', (chunk) => { stderr += errDec.write(chunk); armStallTimer(); });
     child.on('error', (e) => {
@@ -1807,8 +1781,8 @@ function callCodex(prompt, route, env, limitMs = null, stallMs = 0) {
       if (!text) text = stdout.trim();
       const servedModel = parseCodexServedModel(stderr);
       cleanup();
-      if (timedOut) {
-        const reason = stalled
+      if (watch.timedOut) {
+        const reason = watch.stalled
           ? `codex stalled with no progress for ${Math.round(stallLimitMs / 1000)}s`
           : `codex timed out after ${Math.round(ms / 1000)}s`;
         return resolve({ ok: false, code: 6, reason });
@@ -1915,8 +1889,7 @@ function callAgy(prompt, route, env, limitMs = null, stallMs = 0) {
     childEnv.HOV_ADVISE_CHILD = '1';
 
     const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'hov-advise-agy-'));
-    const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
-    const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
+    const { ms, stallLimitMs } = watchdogLimits(env, limitMs, stallMs);
     const printTimeoutSec = Math.max(5, Math.floor(ms / 1000));
     const args = [
       '--model', route.model || DEFAULT_AGY_MODEL,
@@ -1938,55 +1911,14 @@ function callAgy(prompt, route, env, limitMs = null, stallMs = 0) {
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    const tracked = { child, tmpDir: tmpCwd };
-    activeChildren.add(tracked);
+    const watch = watchChild(child, tmpCwd, ms, stallLimitMs);
+    const { armStallTimer, cleanup } = watch;
 
     let stdout = '';
     let stderr = '';
     let lineBuf = '';
     const outDec = new StringDecoder('utf8');
     const errDec = new StringDecoder('utf8');
-    let timedOut = false;
-    let stalled = false;
-    let closed = false;
-    let hardKillTimer = null;
-    let stallTimer = null;
-    const stopWatchdogs = () => {
-      clearTimeout(timer);
-      if (stallTimer) {
-        clearTimeout(stallTimer);
-        stallTimer = null;
-      }
-    };
-    const armStallTimer = () => {
-      if (!stallLimitMs || timedOut || closed) return;
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        if (timedOut || closed) return;
-        timedOut = true;
-        stalled = true;
-        stopWatchdogs();
-        hardKillTimer = killProcessGroup(child);
-      }, stallLimitMs);
-    };
-    const timer = setTimeout(() => {
-      if (timedOut || closed) return;
-      timedOut = true;
-      stalled = false;
-      stopWatchdogs();
-      hardKillTimer = killProcessGroup(child);
-    }, ms);
-    armStallTimer();
-    const cleanup = () => {
-      closed = true;
-      stopWatchdogs();
-      if (hardKillTimer) {
-        clearTimeout(hardKillTimer);
-        hardKillTimer = null;
-      }
-      activeChildren.delete(tracked);
-      try { fs.rmSync(tmpCwd, { recursive: true, force: true }); } catch { /* ignore */ }
-    };
     child.stdout.on('data', (chunk) => {
       const s = outDec.write(chunk);
       if (!s) return;
@@ -2017,8 +1949,8 @@ function callAgy(prompt, route, env, limitMs = null, stallMs = 0) {
       cleanup();
       stdout += outDec.end();
       stderr += errDec.end();
-      if (timedOut) {
-        const reason = stalled
+      if (watch.timedOut) {
+        const reason = watch.stalled
           ? `agy stalled with no progress for ${Math.round(stallLimitMs / 1000)}s`
           : `agy timed out after ${Math.round(ms / 1000)}s`;
         return resolve({ ok: false, code: 6, reason });
