@@ -340,6 +340,13 @@ into the first qualifier's value and matches nothing, which is how the
 original "filters everything out in both polarities" mismeasurement
 happened (see gh-ready.sh's header).
 
+**Archived repos.** GitHub search still returns the open issues and PRs of an
+archived repo, and nobody can close or merge them there. `gh-ready.sh --all`
+skips them. In your own searches add `--archived=false` to `gh search`, or
+`archived:false` to a query string. Before archiving a repo, close its open PRs
+and issues; afterwards remove it from any clone list, and remove its local
+checkout once you have checked it holds no uncommitted or unpushed work.
+
 ### Dispatcher intake labels (issue #444)
 
 > **Retired 2026-10-17 (dotfiles#1872).** The dispatcher that read `loop-ok`
