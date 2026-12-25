@@ -62,11 +62,43 @@ const CI_AGENT_UNIT = String.raw`(?:actions\.runner\S*|(?<![\w.-])(?:buildkite-a
 // somewhere in the same shell statement (no crossing of ; & | or newline).
 // Covers: `sudo systemctl restart actions.runner...`,
 // `systemctl kill -s SIGKILL actions.runner...`, and ssh-quoted forms.
-const RUNNER_CTL = new RegExp(
-  String.raw`\bsystemctl\s+(?:--?[\w-]+(?:=\S*)?\s+)*` +
-    String.raw`(restart|try-restart|reload-or-restart|try-reload-or-restart|condrestart|stop|kill|start)\s+` +
-    String.raw`([^;&|\n]*?)(${CI_AGENT_UNIT})`
-);
+const CI_UNITS = new RegExp(CI_AGENT_UNIT, 'g');
+const SYSTEMCTL_FLAG = /^-[\w-]+(?:=|$)/;
+const RUNNER_VERB = /^(?:restart|try-restart|reload-or-restart|try-reload-or-restart|condrestart|stop|kill|start)$/;
+const STATEMENT_END = /[;&|\n]/g;
+
+/**
+ * [verb, unit] of the first such command, or []. One pass over the words: every
+ * `systemctl` still open at a word reaches the same verb, so one boolean stands
+ * for all of them, and the unit and statement-end positions only move forward.
+ * @param {string} command
+ * @returns {string[]}
+ */
+function runnerCtl(command) {
+  if (!command.includes('systemctl')) return [];
+  const units = [...command.matchAll(CI_UNITS)];
+  if (units.length === 0) return [];
+  let open = false;
+  let verb = '';
+  let next = 0;
+  let end = -1;
+  for (const word of command.matchAll(/\S+/g)) {
+    const token = word[0];
+    if (verb) {
+      while (next < units.length && units[next].index < word.index) next++;
+      if (next === units.length) break;
+      if (end < word.index) {
+        STATEMENT_END.lastIndex = word.index;
+        const stop = STATEMENT_END.exec(command);
+        end = stop ? stop.index : command.length;
+      }
+      if (units[next].index < end) return [verb, units[next][0]];
+    }
+    verb = open && RUNNER_VERB.test(token) ? token : '';
+    open = /\bsystemctl$/.test(token) || (open && SYSTEMCTL_FLAG.test(token));
+  }
+  return [];
+}
 
 // A negative PID means "send to every process in this process group", not
 // "kill this PID". On 2026-07-20, `kill -9 -1226368` simultaneously killed
@@ -78,10 +110,72 @@ const RUNNER_CTL = new RegExp(
 // kill parses its FIRST dash token as the signal spec, so a real negative-PID
 // operand always follows at least one flag or a `--` separator; requiring that
 // prefix is what keeps `kill -9 1226368` (positive PID) out of the match.
-const KILL_FLAG = String.raw`(?:-[snq]|--signal|--queue)\s+\S+|-\d+|-[A-Za-z][\w+-]*|--signal=\S+|--queue=\S+`;
-const PROCESS_GROUP_KILL = new RegExp(
-  String.raw`\b(?:\/\S*\/)?kill\s+(?:(?:${'' + KILL_FLAG})\s+)*(?:(?:${'' + KILL_FLAG})|--)\s+(-\d+)\b`
-);
+// A `kill` and what can lead from it to its target: flags, each with at most one value.
+const KILL_RUN = /\bkill((?:\s+-\S*(?:\s+[^\s-]\S*)?)*)/y;
+const LETTER_FLAG = /^-(?:[A-Za-z][\w+-]*$|-(?:signal|queue)=.)/;
+
+/**
+ * The negative PID of the first `kill` that has one behind a flag or `--`, or ''.
+ * Each run of flags is read once, whichever words in it are a `kill` too.
+ * @param {string} command
+ * @returns {string}
+ */
+function groupKillTarget(command) {
+  let at = command.indexOf('kill');
+  while (at !== -1) {
+    KILL_RUN.lastIndex = at;
+    const run = KILL_RUN.exec(command);
+    // A target stands behind another word of the run: `kill -9 1234` has none.
+    const target = run && /\S\s+-\d/.test(run[1]) ? runTarget(run[1].match(/\S+/g) || []) : '';
+    if (target) return target;
+    at = command.indexOf('kill', at + (run ? run[0].length : 4));
+  }
+  return '';
+}
+
+/**
+ * The target of the first `kill` that has one: the word before `words`, or one of
+ * them. `best` at a word is the target of the preferred parse with a flag starting
+ * there. It depends only on the two words after it, so one pass from the end finds it.
+ * @param {string[]} words
+ * @returns {string}
+ */
+function runTarget(words) {
+  let found = '';
+  // best, and the bare target, of the next word (1) and the one after it (2)
+  let best1 = '';
+  let best2 = '';
+  let target1 = '';
+  let target2 = '';
+  for (let i = words.length - 1; i >= 0; i--) {
+    const word = words[i];
+    let best = '';
+    let target = '';
+    if (best1 && word.endsWith('kill') && /\bkill$/.test(word)) found = best1;
+    if (word.charAt(0) === '-') {
+      const next = word.charAt(1);
+      if (next >= '0' && next <= '9') {
+        const digits = /^-\d+\b/.exec(word);
+        if (digits) target = digits[0];
+        if (target.length === word.length) best = best1 || target1;
+      } else if (word === '-s' || word === '-n' || word === '-q') {
+        // The next word is its value, or it stands alone.
+        best = best2 || best1 || target2 || target1;
+      } else if (word === '--signal' || word === '--queue') {
+        best = best2 || target2;
+      } else if (word === '--') {
+        best = target1;
+      } else if (LETTER_FLAG.test(word)) {
+        best = best1 || target1;
+      }
+    }
+    best2 = best1;
+    best1 = best;
+    target2 = target1;
+    target1 = target;
+  }
+  return best1 || found;
+}
 
 /**
  * @param {string} rawInput - JSON string from Claude Code stdin
@@ -107,34 +201,34 @@ function run(rawInput) {
 
     // Backslash-newline continuation is one logical statement, not a boundary;
     // unfold it so a wrapped ssh command cannot split verb from target.
-    const folded = command.replace(/\\\r?\n/g, ' ');
+    const folded = command.includes('\\') ? command.replace(/\\\r?\n/g, ' ') : command;
 
-    const groupKill = PROCESS_GROUP_KILL.exec(folded);
-    if (groupKill) {
+    const target = groupKillTarget(folded);
+    if (target) {
       const escapedGroupKill =
         process.env.ALLOW_PROCESS_GROUP_KILL === '1' ||
-        /\bALLOW_PROCESS_GROUP_KILL=1\b/.test(command);
+        (command.includes('ALLOW_PROCESS_GROUP_KILL=1') && /\bALLOW_PROCESS_GROUP_KILL=1\b/.test(command));
       if (escapedGroupKill) {
         return allow(
           'ALLOW_PROCESS_GROUP_KILL=1 set, proceeding with process-group target ' +
-            groupKill[1] + '.'
+            target + '.'
         );
       }
       return deny(
-        'Blocked: kill target ' + groupKill[1] + ' is a negative PID, which signals ' +
+        'Blocked: kill target ' + target + ' is a negative PID, which signals ' +
           'every process in that process group rather than one process. In the ' +
           '2026-07-20 CI runner incident this form killed Docker, containerd, SSH, ' +
           'the runner, and many core daemons simultaneously. Inspect the target ' +
-          'with `ps -o pid,ppid,pgid,sid,cmd -g ' + groupKill[1].slice(1) + '` and ' +
+          'with `ps -o pid,ppid,pgid,sid,cmd -g ' + target.slice(1) + '` and ' +
           'kill verified positive PIDs or the owning systemd unit instead. If this ' +
           'process-group kill is genuinely intended, re-run prefixed with ' +
           'ALLOW_PROCESS_GROUP_KILL=1.'
       );
     }
 
-    const hit = RUNNER_CTL.exec(folded);
-    if (!hit) return rawInput;
-    const [, verb, , unit] = hit;
+    const hit = runnerCtl(folded);
+    if (hit.length === 0) return rawInput;
+    const [verb, unit] = hit;
 
     const escaped =
       process.env.ALLOW_RUNNER_CTL === '1' ||

@@ -460,7 +460,7 @@ test('auto-format gate: argv-exact, skips without node, hands node every byte ot
 });
 
 // ---------------------------------------------------------------------------
-// runner-guard stdin gate: the launcher literals must be derived from RUNNER_CTL / PROCESS_GROUP_KILL (#369 pass 6b)
+// runner-guard stdin gate: the launcher literals must be derived from its two searches (#369 pass 6b)
 // ---------------------------------------------------------------------------
 
 const RUNNER_GUARD_JS = path.resolve(__dirname, '..', 'PreToolUse', 'runner-guard.js');
@@ -472,14 +472,14 @@ function rgArm() {
   return arm[1].split(' | ').map((p) => p.replace(/^\*'/, '').replace(/'\*$/, ''));
 }
 
-/** The two regexes, taken from the guard's own module (runner-guard.js exports only run()). */
-function rgRegexes() {
+/** The two searches, taken from the guard's own module (runner-guard.js exports only run()). */
+function rgSearches() {
   const Module = require('node:module');
   const src = fs.readFileSync(RUNNER_GUARD_JS, 'utf8');
   const m = new Module(RUNNER_GUARD_JS);
   m.filename = RUNNER_GUARD_JS;
   m.paths = Module._nodeModulePaths(path.dirname(RUNNER_GUARD_JS));
-  m._compile(`${src}\nmodule.exports.__t = { RUNNER_CTL, PROCESS_GROUP_KILL };`, RUNNER_GUARD_JS);
+  m._compile(`${src}\nmodule.exports.__t = { runnerCtl, groupKillTarget };`, RUNNER_GUARD_JS);
   return m.exports.__t;
 }
 
@@ -501,31 +501,25 @@ function topLevelAlternatives(source) {
   return out;
 }
 
-test('runner-guard gate drift: the launcher literals are what the two regexes need, and nothing reaches an effect before them', () => {
+test('runner-guard gate drift: the launcher literals are what the two searches need, and nothing reaches an effect before them', () => {
   const js = fs.readFileSync(RUNNER_GUARD_JS, 'utf8');
   const sh = fs.readFileSync(LAUNCHER, 'utf8');
-  const { RUNNER_CTL, PROCESS_GROUP_KILL } = rgRegexes();
-  // Both are flagless (case-sensitive), single top-level alternative, and open with a mandatory literal.
-  assert.strictEqual(RUNNER_CTL.flags, '');
-  assert.strictEqual(PROCESS_GROUP_KILL.flags, '');
-  assert.strictEqual(topLevelAlternatives(RUNNER_CTL.source).length, 1);
-  assert.strictEqual(topLevelAlternatives(PROCESS_GROUP_KILL.source).length, 1);
-  assert.ok(RUNNER_CTL.source.startsWith('\\bsystemctl\\s+'), RUNNER_CTL.source.slice(0, 40));
-  assert.ok(PROCESS_GROUP_KILL.source.startsWith('\\b(?:\\/\\S*\\/)?kill\\s+'), PROCESS_GROUP_KILL.source.slice(0, 40));
+  // Each search opens by giving up on a command without its literal (case-sensitive).
+  assert.ok(js.includes("function runnerCtl(command) {\n  if (!command.includes('systemctl')) return [];\n"));
+  assert.ok(js.includes("function groupKillTarget(command) {\n  let at = command.indexOf('kill');\n  while (at !== -1) {\n"));
   const literals = ['systemctl', 'kill'];
-  // JS: parse -> tool_name -> command -> setDenyContext (a setter) -> fold (spaces only) -> the two exec calls; every
+  // JS: parse -> tool_name -> command -> setDenyContext (a setter) -> fold (spaces only) -> the two searches; every
   // allow( / deny( / process.env read sits after them.
   const body = js.slice(js.indexOf('function run(rawInput) {'));
-  const head = body.slice(0, body.indexOf('const groupKill = PROCESS_GROUP_KILL.exec(folded);'));
+  const head = body.slice(0, body.indexOf('const target = groupKillTarget(folded);'));
   assert.ok(head.startsWith("function run(rawInput) {\n  try {\n    const input = JSON.parse(rawInput);\n    if (input.tool_name !== 'Bash' && input.tool_name !== 'Monitor') return rawInput;\n    const command = input.tool_input?.command;\n    if (typeof command !== 'string') return rawInput;\n"),
     'runner-guard.js run() no longer opens parse -> Bash -> command: the launcher gate is invalid, remove or re-derive it');
-  assert.ok(head.includes("    const folded = command.replace(/\\\\\\r?\\n/g, ' ');\n\n"), 'the fold replaces backslash-newline with a SPACE (never removes characters)');
-  assert.ok(!/\b(allow|deny|process\.env|writeHookOutput|fs\.|require)\b/.test(head.replace(/^\s*\/\/.*$/gm, '').replace(/setDenyContext\(\{[\s\S]*?\}\);/, '')), 'only setDenyContext sits before the regex tests');
-  assert.ok(body.indexOf('const hit = RUNNER_CTL.exec(folded);\n    if (!hit) return rawInput;') > body.indexOf('const groupKill = PROCESS_GROUP_KILL.exec(folded);'));
-  const afterTests = body.slice(body.indexOf('const hit = RUNNER_CTL.exec(folded);'));
-  assert.ok(body.indexOf('return allow(') > body.indexOf('const groupKill ='), 'allow( only after the exec');
-  assert.ok(body.indexOf('return deny(') > body.indexOf('const groupKill ='), 'deny( only after the exec');
-  assert.ok(afterTests.length > 0);
+  assert.ok(head.includes("    const folded = command.includes('\\\\') ? command.replace(/\\\\\\r?\\n/g, ' ') : command;\n\n"), 'the fold replaces backslash-newline with a SPACE (never removes characters)');
+  assert.ok(!/\b(allow|deny|process\.env|writeHookOutput|fs\.|require)\b/.test(head.replace(/^\s*\/\/.*$/gm, '').replace(/setDenyContext\(\{[\s\S]*?\}\);/, '')), 'only setDenyContext sits before the two searches');
+  const kill = body.indexOf('const target = groupKillTarget(folded);');
+  assert.ok(kill > 0 && body.indexOf('const hit = runnerCtl(folded);\n    if (hit.length === 0) return rawInput;') > kill);
+  assert.ok(body.indexOf('return allow(') > kill, 'allow( only after the search');
+  assert.ok(body.indexOf('return deny(') > kill, 'deny( only after the search');
   // Entry: stdin to the 1 MiB cap, run() output through the quiet writer, exit 0.
   assert.ok(js.includes('if (data.length < 1024 * 1024) data += chunk;'));
   assert.ok(js.includes('writeHookOutput(run(data), data);\n    process.exit(0);'));
@@ -540,9 +534,9 @@ test('runner-guard gate drift: the launcher literals are what the two regexes ne
   assert.strictEqual((sh.match(/\[ -z "\$_hn_stdin" \] \|\| \{ printf '%s' "\$_hn_buf" \| /g) || []).length, 2);
 });
 
-test('runner-guard gate: the predicate never skips a payload whose DECODED, folded command either regex accepts (randomised spellings)', () => {
+test('runner-guard gate: the predicate never skips a payload whose DECODED, folded command either search accepts (randomised spellings)', () => {
   const pats = rgArm();
-  const { RUNNER_CTL, PROCESS_GROUP_KILL } = rgRegexes();
+  const { runnerCtl, groupKillTarget } = rgSearches();
   let seed = 777;
   const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
   const unit = 'actions.runner.StartupBros-com.runner-01.service';
@@ -567,11 +561,11 @@ test('runner-guard gate: the predicate never skips a payload whose DECODED, fold
     const raw = `{"session_id":"s","transcript_path":"/h/.claude/projects/x/abc.jsonl","tool_name":"Bash","tool_input":{"command":"${spell(command)}","description":"${spell(rnd() < 0.3 ? 'unrelated' : '')}"}}`;
     const decoded = JSON.parse(raw).tool_input.command;
     const folded = decoded.replace(/\\\r?\n/g, ' ');
-    const hit = PROCESS_GROUP_KILL.test(folded) || RUNNER_CTL.test(folded);
+    const hit = groupKillTarget(folded) !== '' || runnerCtl(folded).length > 0;
     const runs = pats.some((p) => raw.includes(p));
     if (hit) acts += 1;
     if (!runs) skipped += 1;
-    if (hit) assert.ok(runs, `skipped a payload a regex accepts: ${raw}`);
+    if (hit) assert.ok(runs, `skipped a payload a search accepts: ${raw}`);
   }
   assert.ok(acts > 1000 && skipped > 300, `degenerate sample: ${acts} act, ${skipped} skip`);
 });
@@ -594,7 +588,7 @@ test('runner-guard gate: path-exact, skips without node, hands node every byte o
       const raw = `{"c":"${esc}"}`;
       assert.strictEqual(run(hook, raw).stdout, `[${raw}x]`, esc);
     }
-    // Case matters: the regexes are case-sensitive, so KILL / SYSTEMCTL cannot act and are skipped.
+    // Case matters: the searches are case-sensitive, so KILL / SYSTEMCTL cannot act and are skipped.
     assert.strictEqual(run(hook, '{"c":"KILL -9 -5 SYSTEMCTL restart x Kill"}').stdout, '');
     assert.strictEqual(run(hook, '{"p":"\\u001b[0m \\u000a \\u0009 \\u0020 \\u003a"}').stdout, '');
     assert.strictEqual(run(hook, '{"c":"kil l","d":"system ctl","e":"sytemctl"}').stdout, '');
