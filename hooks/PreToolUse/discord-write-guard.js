@@ -36,7 +36,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {
   segments, commandShape, shellPayload, lex, withoutSingleQuotedLiterals,
-  DISCORD_WRITE_TAIL: WRITE_TAIL, DISCORD_WRITE_RE: WRITE_RE,
+  hasDiscordWrite, writeVerbFollows, substitutionReader, commandSubstitutions,
 } = require('./whatsapp-guard');
 const { setDenyContext } = require('../lib/pretooluse-decision');
 const { askShell } = require('../lib/bypass-ask');
@@ -348,18 +348,37 @@ const EXEC_HELPER = (shape, executable) => executable === 'eval' || executable =
 // Quoted text an execution helper runs: a named write, or the named CLI with
 // $'...' escapes, which the shared lexer does not decode.
 const quotedWrite = (word) => !word.singleOnly && word.quoted && SIGNAL.test(word.value)
-  && (WRITE_RE.test(word.value) || /\\(?:x[0-9a-f]{2}|[0-7]{2,3}|u[0-9a-f]{4})/i.test(word.value));
+  && (hasDiscordWrite(word.value) || /\\(?:x[0-9a-f]{2}|[0-7]{2,3}|u[0-9a-f]{4})/i.test(word.value));
 const aliasVar = (value) => /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(value)?.[1];
-const SYNTH_NAME = String.raw`(?:discord-cli|discord_cli\.py)`;
 // A synthesized executable (command/backtick/parameter substitution naming the
-// CLI) is classified by the words that follow it.
-const SYNTHESIZED = new RegExp(
-  String.raw`(?:^|[;&|\n]\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+)\s+)*(?:\$\([^\n)]*${SYNTH_NAME}[^\n)]*\)`
-  + String.raw`|` + '`[^`\\n]*' + SYNTH_NAME + '[^`\\n]*`'
-  + String.raw`|\$\{[^}\n]*${SYNTH_NAME}[^}\n]*\})([^\n;&|]*)`, 'g');
-const SUBSTITUTED_ASSIGNMENT = new RegExp(
-  String.raw`(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)=["']?(?:\$\([^\n)]*${SYNTH_NAME}[^\n)]*\)`
-  + '|`[^`\\n]*' + SYNTH_NAME + '[^`\\n]*`)', 'g');
+// CLI) is classified by the words that follow it: these return those words' text.
+function synthesizedRests(script) {
+  if (!/discord-cli|discord_cli\.py/.test(script)) return [];
+  const endAt = substitutionReader(script, /discord-cli|discord_cli\.py/g, true);
+  return commandSubstitutions(script, endAt).map((match) => script.slice(match[0], match[1]));
+}
+// Variables assigned a `$(..)` or backtick span naming the CLI.
+function substitutedNames(script) {
+  const names = [];
+  const endAt = substitutionReader(script, /discord-cli|discord_cli\.py/g, true);
+  const opener = /(?:^|[\s;&|(])([A-Za-z_][A-Za-z0-9_]*)=["']?(?=\$\(|`)/g;
+  for (let match = opener.exec(script); match; match = opener.exec(script)) {
+    const end = endAt(opener.lastIndex);
+    if (end === -1) continue;
+    names.push(match[1]);
+    opener.lastIndex = end;
+  }
+  return names;
+}
+// Whether a write follows `$name` or `${name}` for one of the aliases.
+function writesThroughAlias(text, aliases) {
+  if (aliases.size === 0) return false;
+  const starts = [];
+  for (const match of text.matchAll(/\$\{?([A-Za-z_]\w*)\}?"?\s+/g)) {
+    if (aliases.has(match[1])) starts.push(match.index + match[0].length);
+  }
+  return writeVerbFollows(text, starts);
+}
 const wordValues = (text) => lex(text).filter((word) => word.type === 'word').map((word) => word.value);
 
 // True when the script executes the named CLI with a write (or unreadable) verb.
@@ -367,7 +386,7 @@ const wordValues = (text) => lex(text).filter((word) => word.type === 'word').ma
 // one, does not. A quoted string (bash -c '...') is raw wherever it stands.
 function classify(inputScript, depth = 0, inheritedNames = new Map(), raw = true) {
   const script = raw ? stripQuotedDataHeredocs(inputScript) : inputScript;
-  if (depth > 4) return WRITE_RE.test(script);
+  if (depth > 4) return hasDiscordWrite(script);
   const parsed = segments(script);
   const aliases = new Map(inheritedNames);
   for (const words of parsed) {
@@ -390,15 +409,13 @@ function classify(inputScript, depth = 0, inheritedNames = new Map(), raw = true
   // a quote left open on its line stays visible (an apostrophe in a heredoc
   // body must not hide the commands after it).
   const unquoted = withoutSingleQuotedLiterals(script, { withinLine: true });
-  for (const match of unquoted.matchAll(SUBSTITUTED_ASSIGNMENT)) {
-    if (!aliases.has(match[1])) aliases.set(match[1], []);
+  for (const name of substitutedNames(unquoted)) {
+    if (!aliases.has(name)) aliases.set(name, []);
   }
-  for (const name of aliases.keys()) {
-    if (new RegExp(String.raw`"?\$\{?${name}\}?"?` + WRITE_TAIL).test(unquoted)) return true;
-  }
+  if (writesThroughAlias(unquoted, aliases)) return true;
 
-  for (const match of script.matchAll(SYNTHESIZED)) {
-    if (writeVerb(wordValues(match[1]))) return true;
+  for (const rest of synthesizedRests(script)) {
+    if (writeVerb(wordValues(rest))) return true;
   }
 
   // Literal data becomes executable input when piped into a shell, and so
@@ -407,8 +424,8 @@ function classify(inputScript, depth = 0, inheritedNames = new Map(), raw = true
   for (const pipeline of shellPipelines(script)) {
     for (const shape of pipeline) {
       const word = hereStringWord(shape);
-      if (word && (WRITE_RE.test(word.value) || classify(word.value, depth + 1, aliases) || quotedWrite(word))) return true;
-      if (DATA.has(basename(shape.executable)) && shape.args.some((arg) => WRITE_RE.test(arg))) return true;
+      if (word && (hasDiscordWrite(word.value) || classify(word.value, depth + 1, aliases) || quotedWrite(word))) return true;
+      if (DATA.has(basename(shape.executable)) && shape.args.some((arg) => hasDiscordWrite(arg))) return true;
     }
   }
   // Process substitutions run too, as does an unquoted <<<$(...) the lexer
@@ -420,17 +437,17 @@ function classify(inputScript, depth = 0, inheritedNames = new Map(), raw = true
   const substitutions = [...script.matchAll(/(?:[<>]|<<<\s*\$)\(([^()]*)\)/g)];
   // [^()]* cannot span nested parentheses, so an opener it left unmatched
   // fails closed, as the per-word $(...) scan below does.
-  if ((script.match(/(?:[<>]|<<<\s*\$)\(/g) || []).length > substitutions.length && WRITE_RE.test(script)) return true;
+  if ((script.match(/(?:[<>]|<<<\s*\$)\(/g) || []).length > substitutions.length && hasDiscordWrite(script)) return true;
   // A shell in >(...) reads the command's output, here-string data included;
   // one in <(...) reads the stdin the command inherits, such as a pipe. Any
   // word on the line may be that input, so each gets a shell's script checks.
   let fed;
-  const feedsWrite = () => (fed ??= WRITE_RE.test(script) || parsed.some((words) => words.some((word) =>
+  const feedsWrite = () => (fed ??= hasDiscordWrite(script) || parsed.some((words) => words.some((word) =>
     classify(word.value, depth + 1, aliases) || quotedWrite(word))));
   for (const match of substitutions) {
     if (/^[<>]\(/.test(match[0]) && runsShell(match[1]) && feedsWrite()) return true;
     if (!SIGNAL.test(match[1])) continue;
-    if (classify(match[1], depth + 1, aliases, raw) || (feedsShell && WRITE_RE.test(match[1]))) return true;
+    if (classify(match[1], depth + 1, aliases, raw) || (feedsShell && hasDiscordWrite(match[1]))) return true;
   }
   // A split here-string also gets the quoted-text check a shell's own words get.
   for (const word of splitHereStrings(script)) {
@@ -444,7 +461,7 @@ function classify(inputScript, depth = 0, inheritedNames = new Map(), raw = true
     for (const word of words) {
       if (word.singleOnly || !SIGNAL.test(word.value)) continue;
       const substitutions = [...word.value.matchAll(/\$\(([^()]*)\)/g)];
-      if ((word.value.match(/\$\(/g) || []).length > substitutions.length && WRITE_RE.test(word.value)) return true;
+      if ((word.value.match(/\$\(/g) || []).length > substitutions.length && hasDiscordWrite(word.value)) return true;
       for (const match of substitutions) if (classify(match[1], depth + 1, aliases, raw)) return true;
     }
     const executableText = words.filter((word) => !word.singleOnly).map((word) => word.value).join(' ');
@@ -500,7 +517,7 @@ function evaluate(event, ctx) {
     writes = pieces.some((piece) => classify(piece.text, 0, undefined, false)) || (pieces.length > 1 && classify(command));
   } catch (err) {
     // Nesting past the scanner's limit cannot be read: naming the CLI asks.
-    writes = (err instanceof NestingTooDeep && /\bdiscord[-_]cli\b/.test(command)) || WRITE_RE.test(command);
+    writes = (err instanceof NestingTooDeep && /\bdiscord[-_]cli\b/.test(command)) || hasDiscordWrite(command);
   }
   if (!writes) return null;
   return askShell(

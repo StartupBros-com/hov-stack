@@ -563,11 +563,159 @@ function withoutSingleQuotedLiterals(script, { withinLine = false } = {}) {
   return parts.join('');
 }
 
+// Where `pattern` (/g) next matches at or after `from`, or the text's end.
+function offsetOf(pattern, text, from) {
+  pattern.lastIndex = from;
+  const match = pattern.exec(text);
+  return match ? match.index : text.length;
+}
+
+/** Reads the `$(..)`, `${..}` or backtick span opening at `at`: the offset after
+ * it when it closes and holds `name` (/g), else -1. With `oneLine` a newline ends
+ * the body. Ask in ascending order: every cursor then only moves forward, however
+ * many openers share one body. */
+function substitutionReader(script, name, oneLine) {
+  const paren = oneLine ? /[)\n]/g : /\)/g;
+  const brace = oneLine ? /[}\n]/g : /\}/g;
+  const tick = oneLine ? /[`\n]/g : /`/g;
+  let parenAt = -1;
+  let braceAt = -1;
+  let tickAt = -1;
+  let nameAt = -1;
+  return (at) => {
+    let from = at + 2;
+    let stop = 0;
+    let close = '';
+    if (script[at] === '`') {
+      from = at + 1;
+      if (tickAt < from) tickAt = offsetOf(tick, script, from);
+      stop = tickAt;
+      close = '`';
+    } else if (script[at] === '$' && script[at + 1] === '(') {
+      if (parenAt < from) parenAt = offsetOf(paren, script, from);
+      stop = parenAt;
+      close = ')';
+    } else if (script[at] === '$' && script[at + 1] === '{') {
+      if (braceAt < from) braceAt = offsetOf(brace, script, from);
+      stop = braceAt;
+      close = '}';
+    } else {
+      return -1;
+    }
+    if (nameAt < from) nameAt = offsetOf(name, script, from);
+    return nameAt < stop && script[stop] === close ? stop + 1 : -1;
+  };
+}
+
+/** The matches, in order and without overlap, of
+ * `(?:^|[;&|\n]\s*)(?:NAME=\S+\s+)*` SUBSTITUTION `[^\n;&|]*`, each as the offsets
+ * after the substitution and after the rest. `endAt` reads the substitution. An
+ * assignment leads only to the next word, so each word is read once however many
+ * starts reach it. */
+function commandSubstitutions(script, endAt) {
+  const assignmentHead = /[A-Za-z_][A-Za-z0-9_]*=/y;
+  const separator = /[;&|]/g;
+  // One entry per position a start reaches that matters: the offset that anchors
+  // it (-1: only an assignment leads here), where its substitution ends (-1:
+  // none), whether it is an assignment, and whether it begins a word.
+  const anchors = [];
+  const ends = [];
+  const chains = [];
+  const heads = [];
+  let gapFrom = 0;
+  let assigned = false;
+  for (const match of script.matchAll(/\S+/g)) {
+    const word = match[0];
+    const start = match.index;
+    const newline = script.slice(gapFrom, start).lastIndexOf('\n');
+    let anchor = -1;
+    if (newline !== -1) anchor = gapFrom + newline;
+    else if (gapFrom > 0 && ';&|'.includes(script[gapFrom - 1])) anchor = gapFrom - 1;
+    else if (start === 0) anchor = 0;
+    let reached = anchor !== -1 || assigned;
+    let at = 0;
+    assigned = false;
+    while (true) {
+      if (reached) {
+        const end = endAt(start + at);
+        assignmentHead.lastIndex = at;
+        const chain = assignmentHead.test(word) && assignmentHead.lastIndex < word.length;
+        if (chain) assigned = true;
+        if (at === 0 || chain || end !== -1) {
+          anchors.push(anchor);
+          ends.push(end);
+          chains.push(chain);
+          heads.push(at === 0);
+        }
+      }
+      separator.lastIndex = at;
+      if (!separator.test(word)) break;
+      at = separator.lastIndex;
+      anchor = start + at - 1;
+      reached = true;
+    }
+    gapFrom = start + word.length;
+  }
+  // An assignment ends where the next word's own start does.
+  let following = -1;
+  for (let index = ends.length - 1; index >= 0; index -= 1) {
+    if (chains[index]) ends[index] = following;
+    if (heads[index]) following = ends[index];
+  }
+  const matches = [];
+  const restStop = /[\n;&|]/g;
+  let matched = 0;
+  for (let index = 0; index < ends.length; index += 1) {
+    if (anchors[index] < matched || ends[index] === -1) continue;
+    matched = offsetOf(restStop, script, ends[index]);
+    matches.push([ends[index], matched]);
+  }
+  return matches;
+}
+
+// Whether `[;&|\n]\s*`, or `^` at any line start, leads up to `at`. Walks back
+// over one blank run, which no other `eval` shares.
+function startsCommand(script, at) {
+  if (at === 0 || /[\n\r\u2028\u2029]/.test(script[at - 1])) return true;
+  let before = at - 1;
+  while (before >= 0 && /\s/.test(script[before])) {
+    if (script[before] === '\n') return true;
+    before -= 1;
+  }
+  return before >= 0 && ';&|'.includes(script[before]);
+}
+
+/** `eval`, then a substitution naming wacli opening before the next separator. */
+function evaluatesWacli(script) {
+  const endAt = substitutionReader(script, /\bwacli\b/g, false);
+  const opener = /\$[({]|`/g;
+  const separator = /[;&|\n]/g;
+  let next = -1;
+  let stop = -1;
+  for (const match of script.matchAll(/eval\s+/g)) {
+    if (!startsCommand(script, match.index)) continue;
+    const body = match.index + match[0].length;
+    if (stop < body) stop = offsetOf(separator, script, body);
+    if (next < body) next = offsetOf(opener, script, body);
+    for (; next < stop; next = offsetOf(opener, script, next + 1)) {
+      if (endAt(next) !== -1) return true;
+    }
+  }
+  return false;
+}
+
+/** An assignment (an alias too) whose value is a substitution naming wacli. */
+function assignsWacli(script) {
+  const endAt = substitutionReader(script, /\bwacli\b/g, false);
+  for (const match of script.matchAll(/(?:^|[\s;&|])[A-Za-z_][A-Za-z0-9_]*=\s*"?(?=\$[({]|`)/g)) {
+    if (endAt(match.index + match[0].length) !== -1) return true;
+  }
+  return false;
+}
+
 function hasSynthesizedWacliExecutable(script) {
   const visible = withoutSingleQuotedLiterals(script);
-  const assignment = /(?:^|[;&|\n]\s*|\s)(?:alias\s+)?[A-Za-z_][A-Za-z0-9_]*=\s*"?(?:\$\([^)]*\bwacli\b[^)]*\)|\$\{[^}]*\bwacli\b[^}]*\}|`[^`]*\bwacli\b[^`]*`)/m;
-  const evaluated = /(?:^|[;&|\n]\s*)eval\s+[^;&|\n]*(?:\$\([^)]*\bwacli\b[^)]*\)|\$\{[^}]*\bwacli\b[^}]*\}|`[^`]*\bwacli\b[^`]*`)/m;
-  return assignment.test(visible) || evaluated.test(script);
+  return assignsWacli(visible) || evaluatesWacli(script);
 }
 
 function hasDynamicSensitiveAssignment(script) {
@@ -710,16 +858,15 @@ const TRUSTED_SHELL_TARGETS = {
 };
 const SENSITIVE_MUTATION_NAMES = new Set([...EXECUTION_ENV_VARS, 'WACLI_READONLY', 'WACLI_STORE_DIR']);
 const DECLARATION_BUILTINS = new Set(['export', 'readonly', 'typeset', 'declare', 'unset']);
-const DYNAMIC_WACLI_PREFIX = String.raw`(?:^|[;&|\n]\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+)\s+)*`;
-const DOLLAR_WACLI_CMD_RE = new RegExp(
-  DYNAMIC_WACLI_PREFIX + String.raw`\$\([^\n)]*\bwacli\b[^\n)]*\)(?=\s|$)`
-);
-const PARAM_WACLI_CMD_RE = new RegExp(
-  DYNAMIC_WACLI_PREFIX + String.raw`\$\{[^}\n]*\bwacli\b[^}\n]*\}(?=\s|$)`
-);
-const BACKTICK_WACLI_CMD_RE = new RegExp(
-  DYNAMIC_WACLI_PREFIX + '`[^`\\n]*\\bwacli\\b[^`\\n]*`(?=\\s|$)'
-);
+/** A substitution naming wacli, standing as a whole word where a command starts. */
+function runsSubstitutedWacli(script) {
+  if (!script.includes('wacli')) return false;
+  const read = substitutionReader(script, /\bwacli\b/g, true);
+  return commandSubstitutions(script, (at) => {
+    const end = read(at);
+    return end !== -1 && (end === script.length || /\s/.test(script[end])) ? end : -1;
+  }).length > 0;
+}
 
 function assignment(token) {
   const match = /^([A-Za-z_][A-Za-z0-9_]*)(\+?=)(.*)$/.exec(token);
@@ -1251,9 +1398,7 @@ function hasDynamicWacliExecutable(script, parsedSegments, inherited) {
   // Command substitution can synthesize argv[0] before our lexer sees a literal
   // executable. Restrict this to shell-command boundaries so an ordinary echo
   // argument containing `$(printf wacli)` remains data.
-  return DOLLAR_WACLI_CMD_RE.test(script)
-    || PARAM_WACLI_CMD_RE.test(script)
-    || BACKTICK_WACLI_CMD_RE.test(script);
+  return runsSubstitutedWacli(script);
 }
 
 function isInspection(shape, executable) {
@@ -1292,6 +1437,8 @@ function classify(script, depth = 0, inherited = {}) {
   if (dynamicExecutable) return { seen: true, unsafe: true, dynamic: true };
   let seen = false;
   let exclusive = !hasTopLevelRedirection(script);
+  let soughtProcessSubstitution = false;
+  let processSubstitutionNamesWacli = false;
 
   for (const words of parsedSegments) {
     let owned = false;
@@ -1318,7 +1465,14 @@ function classify(script, depth = 0, inherited = {}) {
     const shellInputLoader = shellExecutable || SOURCE_BUILTINS.has(executable);
     if (shellInputLoader && !nested) {
       const literalSignal = words.some((word) => /\bwacli\b/.test(word.value));
-      const processSubstitutionSignal = /[<>=]\([\s\S]*\bwacli\b/.test(script);
+      // The first opener has the longest tail, so no later one needs a look, and
+      // every segment gets the same answer.
+      if (!soughtProcessSubstitution) {
+        soughtProcessSubstitution = true;
+        const open = /[<>=]\(/.exec(script);
+        processSubstitutionNamesWacli = open !== null && /\bwacli\b/.test(script.slice(open.index + 2));
+      }
+      const processSubstitutionSignal = processSubstitutionNamesWacli;
       if (literalSignal || processSubstitutionSignal) {
         return {
           seen: true,
@@ -1464,8 +1618,37 @@ function classifyCommand(command, ctx) {
 // cannot drift from it. The optional quotes around GET sit inside the lookahead
 // so backtracking cannot step past a quote and miss the GET.
 const DISCORD_API_WRITE = String.raw`api(?![\w-]|["']?\s+["']?GET["']?(?:[\s;&|)]|$))`;
-const DISCORD_WRITE_TAIL = String.raw`(?:\s+(?:--j(?:s(?:on?)?)?|--t(?:i(?:m(?:e(?:o(?:ut?)?)?)?)?)?(?:=|\s+)\S+))*\s+["']?(?:send|edit|delete|${DISCORD_API_WRITE}|\$|` + '`)';
-const DISCORD_WRITE_RE = new RegExp(String.raw`\b(?:discord-cli|discord_cli\.py)['"]?` + DISCORD_WRITE_TAIL);
+const DISCORD_FLAG = String.raw`(?:--j(?:s(?:on?)?)?|--t(?:i(?:m(?:e(?:o(?:ut?)?)?)?)?)?(?:=|\s+)\S+)`;
+const DISCORD_VERB = String.raw`["']?(?:send|edit|delete|${DISCORD_API_WRITE}|\$|` + '`)';
+const DISCORD_FLAG_STEP_RE = new RegExp(DISCORD_FLAG + String.raw`\s+`, 'y');
+const DISCORD_VERB_RE = new RegExp(DISCORD_VERB, 'y');
+
+/** Whether DISCORD_VERB follows any of `starts`, past global flags. A flag has
+ * one reading, so walks that meet go on alike and no position is walked twice. */
+function writeVerbFollows(text, starts) {
+  const walked = new Set();
+  for (const start of starts) {
+    let at = start;
+    while (!walked.has(at)) {
+      walked.add(at);
+      DISCORD_VERB_RE.lastIndex = at;
+      if (DISCORD_VERB_RE.test(text)) return true;
+      DISCORD_FLAG_STEP_RE.lastIndex = at;
+      if (!DISCORD_FLAG_STEP_RE.test(text)) break;
+      at = DISCORD_FLAG_STEP_RE.lastIndex;
+    }
+  }
+  return false;
+}
+
+/** Whether the named CLI is followed by a write, wherever in the text it stands. */
+function hasDiscordWrite(text) {
+  const starts = [];
+  for (const match of text.matchAll(/\b(?:discord-cli|discord_cli\.py)['"]?\s+/g)) {
+    starts.push(match.index + match[0].length);
+  }
+  return writeVerbFollows(text, starts);
+}
 // Literal named Resend CLI (or its module) running any command path at all:
 // the fallback for an unloadable resend-write-guard.js asks on reads too,
 // since the tier map that tells a read from a send lives in that classifier.
@@ -1500,7 +1683,7 @@ function run(rawInput, ctx) {
       } catch {
         // Classifier unavailable: a literal named write still asks (askShell()
         // refuses it where Claude Code would skip the question).
-        if (DISCORD_WRITE_RE.test(command)) {
+        if (hasDiscordWrite(command)) {
           discordDecision = askShell('This Discord CLI call writes to Discord (a message send, edit, or delete, or a non-GET api call) and the Discord classifier is unavailable. Human approval is required for the exact Bash command.', input);
         }
       }
@@ -1612,7 +1795,9 @@ module.exports = {
   hasRawShellExpansion,
   hasUnquotedBraceExpansion,
   withoutSingleQuotedLiterals,
-  DISCORD_WRITE_TAIL,
-  DISCORD_WRITE_RE,
+  hasDiscordWrite,
+  writeVerbFollows,
+  substitutionReader,
+  commandSubstitutions,
   RESEND_COMMAND_RE,
 };
