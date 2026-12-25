@@ -24,12 +24,10 @@ const { readStdinCapped, DEFAULT_MAX_STDIN_CHARS } = require('../lib/stdin-read'
 const { writeHookOutput } = require('../lib/hook-output');
 const { isHookEnabled } = require('../lib/hook-flags');
 const { setDenyContext } = require('../lib/pretooluse-decision');
-const { executedPieces } = require('../lib/heredoc-scan');
+const { executedPieces, namesGuardedCli } = require('../lib/heredoc-scan');
 
-// Always-loaded hot-path guards for `bash-all`.
-const gitGuard = require('../PreToolUse/git-guard.js');
+// Always-loaded hot-path guard for `bash-all`.
 const hovGuard = require('../PreToolUse/hov-guard.js');
-const whatsappGuard = require('../PreToolUse/whatsapp-guard.js');
 
 /**
  * Memoized lazy loader factory. Static `require('...')` literals inside each
@@ -44,6 +42,8 @@ function lazy(loader) {
   };
 }
 
+const getGitGuard = lazy(() => require('../PreToolUse/git-guard.js'));
+const getWhatsappGuard = lazy(() => require('../PreToolUse/whatsapp-guard.js'));
 const getDiscordWriteGuard = lazy(() => require('../PreToolUse/discord-write-guard.js'));
 const getResendWriteGuard = lazy(() => require('../PreToolUse/resend-write-guard.js'));
 const getDockerRunGuard = lazy(() => require('../PreToolUse/docker-run-guard.js'));
@@ -67,6 +67,10 @@ const getAgyAutoFormat = lazy(() => require('../agy/agy-auto-format.js'));
 // Sound necessary condition (identical to hooks/bin/node-hook's proven gate):
 // every letter of kill/systemctl lies in U+0060..U+007F.
 const RUNNER_RAW_HINT = /kill|systemctl|\\u00[67]/;
+
+// Sound necessary condition for git-guard, wider than the check it opens with: a command
+// that matches none of this gets no answer from it, so it need not be loaded.
+const GIT_HINT = /git|gh|core\.(?:hookspath|fsmonitor)/i;
 
 /**
  * Canonical list of hooks/PreToolUse/*.js guards multiplexed by `bash-all`
@@ -170,8 +174,8 @@ function runBashAll(raw) {
     record(out);
   };
 
-  if (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' })) {
-    considerCtx(gitGuard.run);
+  if (command !== null && GIT_HINT.test(command) && isHookEnabled('pre:git-guard', { profiles: 'standard,strict' })) {
+    considerCtx(getGitGuard().run);
     if (best.rank >= 4) return best.output;
   }
   // Off unless HOV_GUARD_COMMANDS=on; it reads the switch only for a command that
@@ -179,8 +183,11 @@ function runBashAll(raw) {
   considerCtx(hovGuard.run);
   if (best.rank >= 4) return best.output;
 
-  considerCtx(whatsappGuard.run);
-  if (best.rank >= 4) return best.output;
+  // The guard opens with the same question; loading it costs more than all the rest here.
+  if (command !== null && namesGuardedCli(command)) {
+    considerCtx(getWhatsappGuard().run);
+    if (best.rank >= 4) return best.output;
+  }
 
   if (RUNNER_RAW_HINT.test(raw)) {
     consider(getRunnerGuard().run);
@@ -200,16 +207,16 @@ function runBashAll(raw) {
  */
 const ROUTES = {
   'git-guard': {
-    run: (raw) => (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' }) ? gitGuard.run(raw) : raw),
+    run: (raw) => (isHookEnabled('pre:git-guard', { profiles: 'standard,strict' }) ? getGitGuard().run(raw) : raw),
   },
   'git-guard-raw': {
-    run: (raw) => gitGuard.run(raw),
+    run: (raw) => getGitGuard().run(raw),
   },
   'hov-guard': {
     run: (raw) => hovGuard.runAlone(raw),
   },
   'whatsapp-guard': {
-    run: (raw) => whatsappGuard.run(raw),
+    run: (raw) => getWhatsappGuard().run(raw),
   },
   'discord-write-guard': {
     run: (raw) => getDiscordWriteGuard().run(raw),

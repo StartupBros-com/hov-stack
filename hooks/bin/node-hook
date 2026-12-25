@@ -111,9 +111,9 @@
 # Stdin gate (#369, pass 6b): hooks/PreToolUse/runner-guard.js (matcher Bash, registered directly).
 # run() parses stdin and returns it untouched (writeHookOutput prints nothing, process.exit(0), empty
 # stderr) unless tool_input.command, with backslash-newline replaced by a SPACE (never removed, so the
-# fold cannot join two fragments), matches PROCESS_GROUP_KILL (/\b(?:\/\S*\/)?kill\s+.../) or
-# RUNNER_CTL (/\bsystemctl\s+.../). Both are case-sensitive, flagless regexes over the raw decoded
-# command, so a true result needs the decoded command to contain `kill` or `systemctl` verbatim. The
+# fold cannot join two fragments), gets a target from groupKillTarget() or a unit from runnerCtl().
+# The first returns nothing unless the command holds `kill`, the second unless it holds `systemctl`, both
+# case-sensitive, so a result needs the decoded command to contain `kill` or `systemctl` verbatim. The
 # only code before that test is setDenyContext (sets a variable; writes only on a deny). The launcher
 # skips node unless stdin holds `kill` or `systemctl`, or one of `\u006`, `\u007`: the JSON escape
 # prefixes of every character of either literal (k i l = U+006B/69/6C; s y t e m c = U+0073/79/74/65/6D/63).

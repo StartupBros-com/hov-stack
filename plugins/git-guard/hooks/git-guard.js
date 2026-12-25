@@ -52,8 +52,8 @@ const { execFileSync } = require('child_process');
 const { deny, allow, setDenyContext } = require('../lib/pretooluse-decision');
 const { writeHookOutput } = require('../lib/hook-output');
 
-// (indiscriminate-`add` matcher is defined below, after the reGit helper, so it
-// reuses reGit's optional `-C <dir>` handling)
+// (indiscriminate-`add` matcher is defined below, after parseGit, so it reuses
+// its optional `-C <dir>` handling)
 
 // Protected branch names
 const PROTECTED_BRANCHES = new Set(['main', 'master']);
@@ -65,21 +65,67 @@ const PROTECTED_BRANCHES = new Set(['main', 'master']);
 // let `git -c commit.gpgsign=false commit` and `git --no-pager commit` walk past
 // every subcommand rule, the commit-on-main rule included (2026-09-01 inward
 // vet of #832). Only `-C` carries a cwd for the branch checks (extractCwd).
-const GIT_OPT = String.raw`(?:-[Cc]\s+(?:"[^"]+"|'[^']+'|\S+)|-c\S+|--(?:git-dir|work-tree|namespace|exec-path|config-env|super-prefix)(?:=\S+|\s+(?:"[^"]+"|'[^']+'|\S+))|--(?:no-pager|paginate|no-optional-locks|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-replace-objects|no-lazy-fetch|no-advice|bare)|-[pP])`;
-const GIT = String.raw`git\s+(?:` + GIT_OPT + String.raw`\s+)*`;
+const GIT_LONG_VALUED = String.raw`--(?:git-dir|work-tree|namespace|exec-path|config-env|super-prefix)`;
+// One option and the space after it, in two shapes: with a quoted value, which the walk
+// below tries first, and every other shape. At one place each matches at most one way.
+const QUOTED_OPT_RE = new RegExp(String.raw`(?:-[Cc]|` + GIT_LONG_VALUED + String.raw`)\s+(?:"[^"]+"|'[^']+')\s+`, 'y');
+const BARE_OPT_RE = new RegExp(
+  String.raw`(?:-[Cc]\s+\S+|-c\S+|` + GIT_LONG_VALUED + String.raw`(?:=\S+|\s+\S+)|--(?:no-pager|paginate|no-optional-locks|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-replace-objects|no-lazy-fetch|no-advice|bare)|-[pP])\s+`,
+  'y'
+);
+const GIT_HEAD_RE = /^git\s+/;
+// A git command read once: the places its option run can stop, where a subcommand or a
+// `-C` may stand. A quoted value also reads as a bare word, so there are two ways on;
+// each place is walked once, which keeps the walk linear. `stops` holds them in the
+// order a subcommand is looked for (the longest run of options first), `early` in the
+// order `-C` is (the shortest first).
+function parseGit(text) {
+  const head = GIT_HEAD_RE.exec(text);
+  const first = head ? head[0].length : 0;
+  if (first && text[first] !== '-') return { text, stops: [first], early: [first] };
+  const stops = [];
+  const early = [];
+  const seen = new Set();
+  // A negative entry: every way on from that place has been walked.
+  const todo = first ? [first] : [];
+  while (todo.length) {
+    const at = todo.pop();
+    if (at < 0) {
+      stops.push(-at);
+      continue;
+    }
+    if (seen.has(at)) continue;
+    seen.add(at);
+    early.push(at);
+    todo.push(-at);
+    for (const option of [BARE_OPT_RE, QUOTED_OPT_RE]) {
+      option.lastIndex = at;
+      if (option.test(text)) todo.push(option.lastIndex);
+    }
+  }
+  return { text, stops, early };
+}
 const RE_GIT_CACHE = new Map();
-const reGit = (body) => {
+const firstAt = (body, text, places) => {
   let re = RE_GIT_CACHE.get(body);
   if (!re) {
-    re = new RegExp('^' + GIT + body);
+    re = new RegExp(body, 'y');
     RE_GIT_CACHE.set(body, re);
   }
-  return re;
+  for (let i = 0; i < places.length; i++) {
+    re.lastIndex = places[i];
+    const m = re.exec(text);
+    if (m) return m;
+  }
+  return null;
 };
+// `body` as the subcommand of a parsed git command: the match, or null.
+const gitSub = (git, body) => firstAt(body, git.text, git.stops);
+const isSub = (git, body) => firstAt(body, git.text, git.stops) !== null;
+const dashC = (git) => firstAt(String.raw`-C\s+("[^"]*"|'[^']*'|\S+)`, git.text, git.early);
 const INLINE_CONFIG_EXEC_RE = /(?:^|\s)-c\s+(core\.hooksPath|core\.fsmonitor)\s*=/i;
-const EXTRACT_CWD_RE = new RegExp('^git\\s+(?:' + GIT_OPT + '\\s+)*?-C\\s+("[^"]*"|\'[^\']*\'|\\S+)');
 
-// Stages everything indiscriminately. Confirms it is a `git [-C dir] add` (reGit),
+// Stages everything indiscriminately. Confirms it is a `git [-C dir] add` (gitSub),
 // then flags the stage-all forms: a whole-cwd pathspec (`.` or `./`, bare or after
 // the `--` pathspec separator), or `-A`/`--all` with no pathspec that limits it.
 // Evaluated against the env-stripped, quote-scrubbed command in run() so a
@@ -124,11 +170,11 @@ const argWords = (rest) => {
   return words;
 };
 // The pathspecs of a `git add` segment, or null when they can't be known.
-const addPathspecs = (c) => {
-  const m = reGit(String.raw`add(?:\s|$)`).exec(c);
+const addPathspecs = (git) => {
+  const m = gitSub(git, String.raw`add(?:\s|$)`);
   const specs = [];
   let opts = true;
-  for (const t of argWords(c.slice(m[0].length))) {
+  for (const t of argWords(git.text.slice(m.index + m[0].length))) {
     if (opts && t === '--') { opts = false; continue; }
     if (opts && t.startsWith('-')) {
       if (t.startsWith('--pathspec-from-file')) return null;
@@ -138,11 +184,12 @@ const addPathspecs = (c) => {
   }
   return specs;
 };
-const isDangerousAdd = (c) => {
-  if (!reGit(String.raw`add(?:\s|$)`).test(c)) return false;
+const isDangerousAdd = (git) => {
+  const c = git.text;
+  if (!isSub(git, String.raw`add(?:\s|$)`)) return false;
   if (/(?:^|\s)(?:--\s+)?\.\/?(?:\s|$)/.test(c)) return true;
   if (!/(?:^|\s)(?:-A|--all)(?:\s|$)/.test(c)) return false;
-  const specs = addPathspecs(c);
+  const specs = addPathspecs(git);
   return !specs || specs.length === 0 || !specs.every(isPlainPathspec);
 };
 
@@ -152,10 +199,10 @@ const isDangerousAdd = (c) => {
 // refspec check (3a, below) and the destructive push rules in DESTRUCTIVE_GIT
 // so all three read the same argument list instead of three independent
 // parses drifting apart. Returns null if `command` isn't a `git push`.
-function pushArgTokens(command) {
-  const m = reGit(String.raw`push\b`).exec(command);
+function pushArgTokens(git) {
+  const m = gitSub(git, String.raw`push\b`);
   if (!m) return null;
-  return (command.slice(m[0].length).match(/(?:"[^"]*"|'[^']*'|\S)+/g) || [])
+  return (git.text.slice(m.index + m[0].length).match(/(?:"[^"]*"|'[^']*'|\S)+/g) || [])
     .map((t) => t.replace(/^["']|["']$/g, ''))
     .filter((t) => !t.startsWith('-'));
 }
@@ -174,9 +221,9 @@ const pushDest = (spec) =>
     .replace(/^(?:refs\/)?heads\//, '');
 function namedPushDests(command, sure) {
   const plain = command.replace(REDIRECT_RE, ' ');
-  const options = (plain.split(/\s+push(?:\s|$)/).slice(1).join(' ').match(/(?:^|\s)-\S*/g) || []).map((o) => o.trim());
+  const options = (plain.split(/\spush(?:\s|$)/).slice(1).join(' ').match(/(?:^|\s)-\S*/g) || []).map((o) => o.trim());
   if (!options.every((o) => PUSH_FLAG_RE.test(o))) return null;
-  const words = (pushArgTokens(plain) || []).map((t) => sure(t));
+  const words = (pushArgTokens(parseGit(plain)) || []).map((t) => sure(t));
   // `git push $OPTS origin` names no branch: the first word may be an option, or nothing.
   if (words.length && !/^[^\s$-][^\s$]*$/.test(words[0])) return null;
   if (options.some((o) => /^(?:--dry-run|-[quvfd]*n[quvnfd]*)$/.test(o))) return [];
@@ -214,12 +261,12 @@ const abbreviates = (word, full, min) => word.length >= min && full.startsWith(w
 // `git checkout --ours a.js` and `--pathspec-from-file` would need the words
 // that are option values or command substitutions told apart from pathspecs,
 // which takes a shell parse this guard does not do.
-const checkoutLoss = (c) => {
-  const m = reGit(String.raw`(checkout|switch)(?:\s|$)`).exec(c);
+const checkoutLoss = (git) => {
+  const m = gitSub(git, String.raw`(checkout|switch)(?:\s|$)`);
   if (!m) return '';
   const isSwitch = m[1] === 'switch';
   // A segment that closes a subshell ends in `)`: `(cd repo && git checkout -f)`.
-  const words = argWords(c.slice(m[0].length)).map((w) => w.replace(/\)+$/, '')).filter(Boolean);
+  const words = argWords(git.text.slice(m.index + m[0].length)).map((w) => dropTail(w, ')')).filter(Boolean);
   const sep = words.indexOf('--');
   const head = sep === -1 ? words : words.slice(0, sep);
   for (const w of head) {
@@ -233,15 +280,26 @@ const checkoutLoss = (c) => {
   return head.some((w) => w === '.' || w.startsWith('./')) ? 'paths' : '';
 };
 
+// `text` without the run of `chars` at its end. A pattern for this rescans a run that
+// does not reach the end from each of its places.
+const dropTail = (text, chars) => {
+  let end = text.length;
+  while (end > 0 && chars.includes(text[end - 1])) end--;
+  return text.slice(0, end);
+};
 // The argument words of a `git <sub> ...` segment (redirections dropped), or
 // null when the segment runs another subcommand. A `)` that closes a subshell
 // or a command substitution is not part of the last word.
-const subWords = (c, sub) => {
-  const m = reGit(sub + String.raw`(?=[\s)<>]|$)`).exec(c);
-  if (!m) return null;
-  return argWords(c.slice(m[0].length))
-    .map((w) => w.replace(/\)+$/, ''))
-    .filter(Boolean);
+const SUB_END_RE = /^[\s)<>]?$/;
+const subWords = (git, sub) => {
+  for (const at of git.stops) {
+    const end = at + sub.length;
+    if (!git.text.startsWith(sub, at) || !SUB_END_RE.test(git.text.charAt(end))) continue;
+    return argWords(git.text.slice(end))
+      .map((w) => dropTail(w, ')'))
+      .filter(Boolean);
+  }
+  return null;
 };
 // The words before a `--` separator: where the options are.
 const optionWords = (words) => {
@@ -253,8 +311,8 @@ const hasShortFlag = (word, letter) => /^-[A-Za-z]+$/.test(word) && word.include
 const dryRun = (opts) => opts.some((w) => hasShortFlag(w, 'n') || abbreviates(w, '--dry-run', 4));
 // The options of a `git clean` that deletes, or null. `-e` takes a value, the rest
 // of its word or the next word, which is never read as an option.
-const forcedClean = (c, expand) => {
-  const words = subWords(c, 'clean') || [];
+const forcedClean = (git, expand) => {
+  const words = subWords(git, 'clean') || [];
   const opts = [];
   for (let i = 0; i < words.length; i++) {
     const w = expand(words[i]).replace(/["'\\]/g, '');
@@ -307,15 +365,15 @@ const oneRunAgeSparesNothing = (c, expand, names) => {
 // the guard, which does not ask git where the root is, reads it from the
 // subfolder: it passes a redirect onto the root's file and refuses one onto
 // the subfolder's file of the same name.
-const showOverwritesSource = (c, expand = (s) => s, cwd = '') => {
-  const m = reGit(String.raw`(?:show|cat-file)(?:\s|$)`).exec(c);
+const showOverwritesSource = (git, expand = (s) => s, folder = () => '') => {
+  const m = gitSub(git, String.raw`(?:show|cat-file)(?:\s|$)`);
   if (!m) return false;
   // A word as the shell hands it over: without a `)` or `&` that ends the
   // command right after it, quotes off, quoted text and variables restored.
-  const plain = (w) => expand(w.replace(/[)&]+$/, '').replace(/["']/g, ''));
+  const plain = (w) => expand(dropTail(w, ')&').replace(/["']/g, ''));
   const sources = [];
   const targets = [];
-  const tokens = c.slice(m[0].length).split(/\s+/).filter(Boolean);
+  const tokens = git.text.slice(m.index + m[0].length).split(/\s+/).filter(Boolean);
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (t.startsWith('#')) break;
@@ -359,16 +417,17 @@ const showOverwritesSource = (c, expand = (s) => s, cwd = '') => {
   if (!sources.length || !targets.length) return false;
   // One spelling per file: from the segment's folder when that is known and
   // the path holds no unexpanded variable, else the tidied text.
+  const cwd = folder();
   const key = (p) => (cwd && !p.includes('$') ? path.resolve(cwd, p) : path.normalize(p));
-  const dashC = EXTRACT_CWD_RE.exec(c);
-  const gitDir = dashC ? expand(unquote(dashC[1])) : '';
-  const written = [];
+  const moved = dashC(git);
+  const gitDir = moved ? expand(unquote(moved[1])) : '';
+  const written = new Set();
   for (const source of sources) {
-    written.push(key(source));
-    if (gitDir) written.push(key(path.join(gitDir, source)));
+    written.add(key(source));
+    if (gitDir) written.add(key(path.join(gitDir, source)));
   }
   for (const target of targets) {
-    if (written.includes(key(target))) return true;
+    if (written.has(key(target))) return true;
   }
   return false;
 };
@@ -383,61 +442,61 @@ const showOverwritesSource = (c, expand = (s) => s, cwd = '') => {
 const DESTRUCTIVE_GIT = [
   {
     label: 'git reset --hard',
-    danger: (c) => reGit(String.raw`reset\b`).test(c) && /\s--hard\b/.test(c),
+    danger: (git) => isSub(git, String.raw`reset\b`) && /\s--hard\b/.test(git.text),
     why: 'discards all uncommitted changes permanently',
     safe: 'git stash (recoverable)',
   },
   {
     label: 'git checkout -- <path>',
-    danger: (c) => reGit(String.raw`checkout\s+(?:--(?:\s|$)|\.(?:\s|$))`).test(c),
+    danger: (git) => isSub(git, String.raw`checkout\s+(?:--(?:\s|$)|\.(?:\s|$))`),
     why: 'discards uncommitted changes to those files',
     safe: 'git stash push [path] (preserves changes)',
     recoverable: true,
   },
   {
     label: 'git checkout -f',
-    danger: (c) => reGit(String.raw`checkout(?:\s|$)`).test(c) && checkoutLoss(c) === 'force',
+    danger: (git) => isSub(git, String.raw`checkout(?:\s|$)`) && checkoutLoss(git) === 'force',
     why: 'throws away uncommitted changes to tracked files to complete the checkout',
     safe: 'commit the work or `git stash push -m <tag>` first, then check out without -f; for a clean copy of another branch, `git worktree add <dir> <branch>`',
   },
   {
     label: 'git switch -f / --discard-changes',
-    danger: (c) => reGit(String.raw`switch(?:\s|$)`).test(c) && checkoutLoss(c) === 'force',
+    danger: (git) => isSub(git, String.raw`switch(?:\s|$)`) && checkoutLoss(git) === 'force',
     why: 'throws away uncommitted changes to tracked files to complete the switch',
     safe: 'commit the work or `git stash push -m <tag>` first, then switch without the flag; for a clean copy of another branch, `git worktree add <dir> <branch>`',
   },
   {
     label: 'git checkout [<commit>] -- <path>',
-    danger: (c) => checkoutLoss(c) === 'paths',
+    danger: (git) => checkoutLoss(git) === 'paths',
     why: 'overwrites those files from the index or that commit, discarding uncommitted changes to them',
     safe: 'git stash push <path> first (preserves changes); to read an older version without touching the file, `git show <commit>:<path>`',
     recoverable: true,
   },
   {
     label: 'git restore <path>',
-    danger: (c) =>
-      reGit(String.raw`restore\b`).test(c) &&
-      !(/--staged\b/.test(c) && !/--worktree\b/.test(c)),
+    danger: (git) =>
+      isSub(git, String.raw`restore\b`) &&
+      !(/--staged\b/.test(git.text) && !/--worktree\b/.test(git.text)),
     why: 'discards uncommitted worktree changes',
     safe: 'git stash push [path]',
     recoverable: true,
   },
   {
     label: 'git push --force',
-    danger: (c) =>
-      reGit(String.raw`push\b`).test(c) &&
-      (/(?:^|\s)--force(?![-\w])/.test(c) || /(?:^|\s)-[a-z]*f[a-z]*\b/.test(c)),
+    danger: (git) =>
+      isSub(git, String.raw`push\b`) &&
+      (/(?:^|\s)--force(?![-\w])/.test(git.text) || /(?:^|\s)-[a-eg-z]*f[a-z]*\b/.test(git.text)),
     why: 'can overwrite commits pushed by others',
     safe: 'on a branch with an open PR, `gh pr update-branch` or merge `origin/<default>` and push normally; otherwise `git push --force-with-lease` (fails if the remote moved)',
   },
   {
     label: 'git push --delete/-d/:ref (remote branch deletion)',
-    danger: (c) => {
-      if (reGit(String.raw`push\b`).test(c) && /(?:^|\s)(?:--delete|-d)\b/.test(c)) return true;
+    danger: (git) => {
+      if (isSub(git, String.raw`push\b`) && /(?:^|\s)(?:--delete|-d)\b/.test(git.text)) return true;
       // Bare `:branch` refspec (empty source = "delete this ref on the remote"),
       // e.g. `git push origin :feature-x`. tokens[0] is the remote; everything
       // after is a refspec (same convention as 3a below).
-      const tokens = pushArgTokens(c);
+      const tokens = pushArgTokens(git);
       return !!tokens && tokens.slice(1).some((t) => t.startsWith(':'));
     },
     why: 'deletes a branch on the remote for everyone who has not fetched yet',
@@ -445,8 +504,8 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git push +refspec (bare force-push prefix)',
-    danger: (c) => {
-      const tokens = pushArgTokens(c);
+    danger: (git) => {
+      const tokens = pushArgTokens(git);
       return !!tokens && tokens.slice(1).some((t) => t.startsWith('+'));
     },
     why: 'the leading `+` force-pushes that refspec regardless of --force, and can overwrite commits pushed by others',
@@ -454,8 +513,8 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git push --mirror',
-    danger: (c) => {
-      const opts = optionWords(subWords(c, 'push') || []);
+    danger: (git) => {
+      const opts = optionWords(subWords(git, 'push') || []);
       // No other option of `git push` starts with an m.
       return !dryRun(opts) && opts.some((w) => abbreviates(w, '--mirror', 3));
     },
@@ -465,11 +524,11 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git push --prune',
-    danger: (c, expand) => {
-      const opts = optionWords(subWords(c, 'push') || []);
+    danger: (git, expand) => {
+      const opts = optionWords(subWords(git, 'push') || []);
       if (dryRun(opts) || !opts.some((w) => abbreviates(w, '--prune', 5))) return false;
       // A branch named in full is only pushed; a pattern, or no refspec, takes in the others.
-      const refspecs = (pushArgTokens(c) || []).slice(1);
+      const refspecs = (pushArgTokens(git) || []).slice(1);
       return !refspecs.length || refspecs.some((t) => expand(t).includes('*'));
     },
     why: "deletes the branches or tags on the remote that have no local one of the same name, other agents' and other machines' included",
@@ -477,8 +536,8 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git clean -x / -X',
-    danger: (c, expand) => {
-      const opts = forcedClean(c, expand);
+    danger: (git, expand) => {
+      const opts = forcedClean(git, expand);
       return !!opts && opts.some((w) => hasShortFlag(w, 'x') || hasShortFlag(w, 'X'));
     },
     permanent: true,
@@ -487,35 +546,35 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git clean -f',
-    danger: (c, expand) => !!forcedClean(c, expand),
+    danger: (git, expand) => !!forcedClean(git, expand),
     why: 'permanently deletes untracked files',
     safe: 'git clean -fdn (preview first)',
   },
   {
     label: 'git branch -D',
     // -d with -f, together or apart, is -D by another spelling.
-    danger: (c) => reGit(String.raw`branch\b`).test(c)
-      && (/(?:^|\s)-D\b/.test(c)
-        || (/(?:^|\s)(?:-[a-z]*d[a-z]*|--delete)(?=\s|$)/.test(c) && /(?:^|\s)(?:-[a-z]*f[a-z]*|--force)(?=\s|$)/.test(c))),
+    danger: (git) => isSub(git, String.raw`branch\b`)
+      && (/(?:^|\s)-D\b/.test(git.text)
+        || (/(?:^|\s)(?:-[a-ce-z]*d[a-z]*|--delete)(?=\s|$)/.test(git.text) && /(?:^|\s)(?:-[a-eg-z]*f[a-z]*|--force)(?=\s|$)/.test(git.text))),
     why: 'force-deletes a branch even if it is unmerged',
     safe: 'gh pr merge --delete-branch, or `git branch -d`, which refuses an unmerged branch (where dcg runs, it blocks -d too)',
   },
   {
     label: 'git stash drop/clear',
-    danger: (c) => reGit(String.raw`stash\s+(?:drop|clear)\b`).test(c),
+    danger: (git) => isSub(git, String.raw`stash\s+(?:drop|clear)\b`),
     why: 'permanently drops stashed changes',
     safe: 'git stash list (verify first)',
   },
   {
     label: 'git show <commit>:<path> > <path>',
-    danger: (c, expand, cwd) => showOverwritesSource(c, expand, cwd),
+    danger: (git, expand, folder) => showOverwritesSource(git, expand, folder),
     why: 'the redirect empties the working copy of that file before git writes the older version into it, so uncommitted changes to it are lost',
     safe: 'git stash push <path> first (preserves changes), or write the older version somewhere else: `git show <commit>:<path> > /tmp/<name>`',
   },
   {
     label: 'git reset --merge',
-    danger: (c) => {
-      const words = subWords(c, 'reset');
+    danger: (git) => {
+      const words = subWords(git, 'reset');
       // git takes any prefix that is not also one of `--mixed`: `--me`, `--mer`.
       return !!words && optionWords(words).some((w) => abbreviates(w, '--merge', 4));
     },
@@ -524,8 +583,8 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git update-ref -d',
-    danger: (c) => {
-      const words = subWords(c, 'update-ref');
+    danger: (git) => {
+      const words = subWords(git, 'update-ref');
       if (!words) return false;
       const opts = optionWords(words);
       for (let i = 0; i < opts.length; i++) {
@@ -546,8 +605,8 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git rm -f',
-    danger: (c) => {
-      const words = subWords(c, 'rm');
+    danger: (git) => {
+      const words = subWords(git, 'rm');
       if (!words) return false;
       const opts = optionWords(words);
       if (!opts.some((w) => forcesInCluster(w, '') || abbreviates(w, '--force', 3))) return false;
@@ -561,15 +620,15 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git reflog expire --expire=now',
-    danger: (c, expand) => {
+    danger: (git, expand) => {
       // `git gc` expires the reflog too.
-      const isGc = !!subWords(c, 'gc');
-      const words = subWords(c, 'reflog');
+      const isGc = !!subWords(git, 'gc');
+      const words = subWords(git, 'reflog');
       if (!isGc && (!words || words[0] !== 'expire')) return false;
       // --dry-run only lists what would go.
       if (words && words.some((w) => abbreviates(w, '--dry-run', 3))) return false;
       // Both commands take the age as configuration for this one run.
-      if (oneRunAgeSparesNothing(c, expand, ['gc.reflogexpire', 'gc.reflogexpireunreachable'])) return true;
+      if (oneRunAgeSparesNothing(git.text, expand, ['gc.reflogexpire', 'gc.reflogexpireunreachable'])) return true;
       if (!words) return false;
       for (let i = 1; i < words.length; i++) {
         const eq = words[i].indexOf('=');
@@ -585,11 +644,11 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git gc --prune=now',
-    danger: (c, expand) => {
-      const words = subWords(c, 'gc');
+    danger: (git, expand) => {
+      const words = subWords(git, 'gc');
       if (!words) return false;
       // The same age given as configuration for this one run.
-      if (oneRunAgeSparesNothing(c, expand, ['gc.pruneexpire'])) return true;
+      if (oneRunAgeSparesNothing(git.text, expand, ['gc.pruneexpire'])) return true;
       return words.some((w) => {
         const eq = w.indexOf('=');
         return eq !== -1 && abbreviates(w.slice(0, eq), '--prune', 3) && expiresEverything(expand(w.slice(eq + 1)));
@@ -601,8 +660,8 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git prune',
-    danger: (c, expand) => {
-      const words = subWords(c, 'prune');
+    danger: (git, expand) => {
+      const words = subWords(git, 'prune');
       if (!words) return false;
       const opts = optionWords(words);
       if (opts.some((w) => hasShortFlag(w, 'n') || abbreviates(w, '--dry-run', 3))) return false;
@@ -620,8 +679,8 @@ const DESTRUCTIVE_GIT = [
   },
   {
     label: 'git read-tree --reset -u',
-    danger: (c) => {
-      const words = subWords(c, 'read-tree');
+    danger: (git) => {
+      const words = subWords(git, 'read-tree');
       if (!words || !words.some((w) => abbreviates(w, '--reset', 5))) return false;
       if (words.some((w) => abbreviates(w, '--dry-run', 3) || hasShortFlag(w, 'n'))) return false;
       return words.some((w) => hasShortFlag(w, 'u'));
@@ -644,17 +703,39 @@ const DESTRUCTIVE_GIT = [
 // `Happy <…@happy.engineering>` without listing ambiguous human first names),
 // and the Claude Code byline. Human co-authors pass, and the deny text quotes
 // only the name part, never an address.
+// The space before the trailer is crossed from a quote or the start, and within one line
+// from a newline, so no run of blank lines is read twice. The address shape stops at its
+// `<`; what closes it is looked up once for all the trailers that share it.
 const AI_TRAILER_RE = new RegExp(
-  String.raw`(?:^|[\n"'])\s*(?:` +
+  String.raw`(?:["']\s*|^\s*|\n[^\S\n]*)(?:` +
     String.raw`Co-Authored-By\s*[:=]\s*(?:Claude|Anthropic|Codex|Cursor|(?:GitHub\s+)?Copilot|Gemini|ChatGPT|GPT-?\d|OpenAI|Droid|Factory|aider)\b[^\n"'<]{0,60}` +
-    String.raw`|Co-Authored-By\s*[:=]\s*[^\n"'<]{0,60}<[^>\n]*(?:@(?:anthropic\.com|openai\.com|cursor\.(?:com|sh)|factory\.ai|cognition\.ai|aider\.chat|happy\.engineering)|kiro@amazon\.com)>` +
+    String.raw`|Co-Authored-By\s*[:=]\s*[^\n"'<]{0,60}<` +
     String.raw`|(?:🤖\s*)?Generated with \[?Claude Code)`,
-  'i'
+  'gi'
 );
+const AI_ADDRESS_RE = /(?:@(?:anthropic\.com|openai\.com|cursor\.(?:com|sh)|factory\.ai|cognition\.ai|aider\.chat|happy\.engineering)|kiro@amazon\.com)$/i;
+const ADDRESS_END_RE = /[>\n]/g;
 function aiAttributionTrailer(cmd) {
-  const m = AI_TRAILER_RE.exec(cmd);
-  if (!m) return null;
-  return m[0].split('<')[0].trim().slice(0, 80);
+  // The first `>` or newline at or after the latest `<`.
+  let end = -1;
+  AI_TRAILER_RE.lastIndex = 0;
+  for (let m = AI_TRAILER_RE.exec(cmd); m; m = AI_TRAILER_RE.exec(cmd)) {
+    if (m[0].endsWith('<')) {
+      const open = m.index + m[0].length;
+      if (end < open) {
+        ADDRESS_END_RE.lastIndex = open;
+        const close = ADDRESS_END_RE.exec(cmd);
+        end = close ? close.index : cmd.length;
+      }
+      // No address listed above is as long as 24.
+      if (cmd.charAt(end) !== '>' || !AI_ADDRESS_RE.test(cmd.slice(Math.max(open, end - 24), end))) {
+        AI_TRAILER_RE.lastIndex = m.index + 1;
+        continue;
+      }
+    }
+    return m[0].split('<')[0].trim().slice(0, 80);
+  }
+  return null;
 }
 
 // Text an agent controls but a guard must not read as command shape: heredoc bodies,
@@ -662,7 +743,74 @@ function aiAttributionTrailer(cmd) {
 // apostrophe in a comment or in "it's" opens no quote, and a `#` in a quote no comment.
 // `quote` says what stands for a quoted span. What follows `<<EOF` on its own line is
 // still command text.
-const HEREDOC_RE = /<<-?\s*\\?(['"]?)([A-Za-z_]\w*)\1([^\n]*)(?:\n[\s\S]*?)?\n[ \t]*\2\b/g;
+const HEREDOC_OPEN_RE = /<<-?\s*\\?(['"]?)([A-Za-z_]\w*)\1/g;
+// The heredoc pattern below with the name taken whole: run while it matches, each time further on.
+const HEREDOC_WHOLE_RE = /<<-?\s*\\?(['"]?)(?=([A-Za-z_]\w*))\2\1([^\n]*)(?:\n[\s\S]*?)?\n[ \t]*\2\b/y;
+const FIRST_WORD_RE = /\n[ \t]*([A-Za-z_]\w*)/g;
+// Replaces what `<<-?\s*\\?(['"]?)([A-Za-z_]\w*)\1([^\n]*)(?:\n[\s\S]*?)?\n[ \t]*\2\b`
+// matches by ' ' and its third group. That pattern can read to the end of the command from
+// every opener. So it is tried for a few heredocs only, and after those, or after an opener
+// that nothing closes, the first word of every line is listed once.
+// Unquoted, the name may be any start of the word after `<<` that closes, the longest first.
+function dropHeredocs(command) {
+  if (!command.includes('<<')) return command;
+  // For each first word, where its lines start and how many of them are behind.
+  const lines = new Map();
+  const behind = new Map();
+  const lengths = new Set();
+  let longest = [];
+  let listed = false;
+  let direct = 4;
+  let out = '';
+  let from = 0;
+  let newline = -1;
+  HEREDOC_OPEN_RE.lastIndex = 0;
+  for (let m = HEREDOC_OPEN_RE.exec(command); m; m = HEREDOC_OPEN_RE.exec(command)) {
+    if (!listed) {
+      HEREDOC_WHOLE_RE.lastIndex = m.index;
+      const whole = direct > 0 ? HEREDOC_WHOLE_RE.exec(command) : null;
+      if (whole) {
+        direct--;
+        out += command.slice(from, m.index) + ' ' + whole[3];
+        from = m.index + whole[0].length;
+        HEREDOC_OPEN_RE.lastIndex = from;
+        continue;
+      }
+      listed = true;
+      for (const line of command.matchAll(FIRST_WORD_RE)) {
+        const list = lines.get(line[1]);
+        if (list) list.push(line.index);
+        else {
+          lines.set(line[1], [line.index]);
+          behind.set(line[1], 0);
+          lengths.add(line[1].length);
+        }
+      }
+      longest = Array.from(lengths).sort((a, b) => b - a);
+    }
+    const after = m.index + m[0].length;
+    if (newline < after) newline = command.indexOf('\n', after);
+    if (newline === -1) break;
+    const word = m[2];
+    for (const length of longest) {
+      if (length > word.length || (m[1] && length !== word.length)) continue;
+      const name = word.slice(0, length);
+      const list = lines.get(name);
+      if (!list) continue;
+      let i = behind.get(name) || 0;
+      while (i < list.length && list[i] < newline) i++;
+      behind.set(name, i);
+      if (i === list.length) continue;
+      // The pattern takes a later line before the one right under the opener.
+      const close = list[i] === newline && i + 1 < list.length ? list[i + 1] : list[i];
+      out += command.slice(from, m.index) + ' ' + command.slice(after - word.length + length, newline);
+      from = command.indexOf(name, close) + length;
+      HEREDOC_OPEN_RE.lastIndex = from;
+      break;
+    }
+  }
+  return out + command.slice(from);
+}
 const SPAN_RE = /\\[\s\S]|'[^']*'|"|(?:^|[\s;])#[^\n]*/g;
 // The index after the double quote that ends the span opened at `start`, or 0 when
 // nothing ends it. With `nested`, a `$( )` in the span is held whole, the quotes in it
@@ -688,7 +836,7 @@ function spanEnd(text, start, nested) {
   return 0;
 }
 function scanSpans(command, quote) {
-  const text = command.replace(HEREDOC_RE, (_, q, name, rest) => ' ' + rest);
+  const text = dropHeredocs(command);
   let out = '';
   let from = 0;
   // Once a `$( )` in quotes does not end, the rest is read quote by quote.
@@ -738,12 +886,6 @@ function branchAfter(command, before, sure) {
   return made || go[1] === 'switch' || PROTECTED_BRANCHES.has(name) ? name : '';
 }
 
-// Segment boundaries as gitCommands() sees them: start of string, the shell
-// operators, and a bare newline (multi-line Bash-tool scripts are the common
-// shape). Shared by the escape parser and the gh-body gate so both agree with
-// the segment split.
-const SEG_START = String.raw`(?:^|&&|\|\||;|\||&|\n)\s*`;
-
 // What can stand in front of a command inside its segment: an opening `(` or `{`,
 // a shell keyword, an env assignment, or a program that runs the rest of the line
 // (`env`, `timeout 60`, `nice -n 10`). An option's value is skipped with it.
@@ -757,10 +899,126 @@ const LEADS_RE = new RegExp('^' + LEAD + '+');
 const BODY_START =
   String.raw`(?:(?:\bcase\s+\S+\s+in\b|;;&?|;&)\s*(?:\(\s*)?[^\s()|;]+(?:\s*\|\s*[^\s()|;]+)*\s*\)\s*|` +
   String.raw`(?:^|[;&|\n({]|\b(?:then|do|else)\s)[ \t]*(?:function\s+[\w.:-]+(?:\s*\(\s*\))?|[\w.:-]+\s*\(\s*\))\s*(?=[({]))`;
-const BODY_GIT_RE = new RegExp(
-  BODY_START + LEAD + String.raw`*(?:[^\s;&|()]*\/)?(git\s(?:[^;&|\n]|[<>]&|&>)*)`,
-  'g'
-);
+const BODY_START_RE = new RegExp(BODY_START, 'g');
+
+// LEAD* step by step. As one pattern it reads the same words again from every place a
+// command can start.
+const LEAD_OPEN_RE = /[({!]\s*/y;
+const LEAD_WORD_RE = /(?:if|then|elif|else|while|until|do)(?:\s+|$)/y;
+const LEAD_NAME_RE = /[A-Za-z_]\w*=/y;
+// A part of an assigned value. A separator ends one, because a later start may follow it.
+const LEAD_VALUE_RE = /"[^"]*"|'[^']*'|[^\s"';&|]*[;&|]|[^\s"';&|]+/y;
+const LEAD_SPACE_RE = /\s+/y;
+const LEAD_RUNNER_RE = new RegExp(RUNNER + String.raw`\s*`, 'y');
+const LEAD_OPTION_RE = /-\S+\s+/y;
+const LEAD_OPTION_VALUE_RE = new RegExp(String.raw`(?!-|\S*git\s|[A-Za-z_]\w*=|` + RUNNER + String.raw`)\S+\s+`, 'y');
+const LEAD_COUNT_RE = /[0-9][0-9.]*[smhd]?\s+/y;
+// Where the sticky pattern `re` ends when it matches at `at`, or -1.
+const endAt = (re, text, at) => {
+  re.lastIndex = at;
+  return re.test(text) ? re.lastIndex : -1;
+};
+// A search for the place where LEAD* from a start stops and `accept` takes what follows:
+// the one the pattern would find first, or -1. A place that led nowhere is not walked
+// again, so all the starts given to one search read the text once between them.
+function leadSearch(text, accept) {
+  const walked = new Set();
+  // From each place in a value: where the text goes on after it and its spaces, or -1.
+  const pastValues = new Map();
+  // The last part a value started in: from every place in it the part ends alike.
+  let partFrom = 0;
+  let partTo = 0;
+  const pastValue = (from) => {
+    if (from < partFrom || from >= partTo) {
+      partFrom = from;
+      partTo = /["']/.test(text.charAt(from)) ? from : endAt(LEAD_VALUE_RE, text, from);
+    }
+    const passed = [];
+    let at = from;
+    if (from < partTo) {
+      passed.push(from);
+      at = partTo;
+    }
+    while (at !== -1 && !pastValues.has(at)) {
+      passed.push(at);
+      at = endAt(LEAD_VALUE_RE, text, at);
+    }
+    const past = at === -1 ? endAt(LEAD_SPACE_RE, text, passed[passed.length - 1]) : pastValues.get(at) || -1;
+    for (const place of passed) pastValues.set(place, past);
+    return past;
+  };
+  return (start) => {
+    // A step is its place times three, plus what may stand there: 0 a LEAD, 1 an option
+    // of a runner too, 2 the end of the run. The last one pushed is tried first.
+    const todo = [start * 3];
+    const next = (at, what) => {
+      if (at !== -1) todo.push(at * 3 + what);
+    };
+    while (todo.length) {
+      const step = todo.pop() || 0;
+      const what = step % 3;
+      const at = (step - what) / 3;
+      if (what === 2) {
+        if (accept(at)) return at;
+        continue;
+      }
+      if (walked.has(step)) continue;
+      walked.add(step);
+      if (what === 1) {
+        next(at, 0);
+        next(endAt(LEAD_COUNT_RE, text, at), 0);
+        const option = endAt(LEAD_OPTION_RE, text, at);
+        if (option === -1) continue;
+        next(option, 1);
+        next(endAt(LEAD_OPTION_VALUE_RE, text, option), 1);
+        continue;
+      }
+      next(at, 2);
+      next(endAt(LEAD_OPEN_RE, text, at), 0);
+      next(endAt(LEAD_WORD_RE, text, at), 0);
+      next(endAt(LEAD_RUNNER_RE, text, at), 1);
+      const value = endAt(LEAD_NAME_RE, text, at);
+      if (value !== -1) next(pastValue(value), 0);
+    }
+    return -1;
+  };
+}
+// For each place in a word (a match of `words`, a /g pattern) that ends in `git` and a space: where that
+// `git` starts. With `pastFolder`, only from `git` itself or past a folder (`/usr/bin/git`).
+function gitWords(text, words, pastFolder) {
+  const gits = new Map();
+  words.lastIndex = 0;
+  for (let word = words.exec(text); word; word = words.exec(text)) {
+    const git = word.index + word[0].length - 3;
+    if (!word[0].endsWith('git') || !/\s/.test(text.charAt(git + 3))) continue;
+    gits.set(git, git);
+    if (pastFolder && text.charAt(git - 1) !== '/') continue;
+    for (let at = word.index; at < git; at++) gits.set(at, git);
+  }
+  return gits;
+}
+// The git command that comes first in each `case` arm and function body.
+const GIT_TEXT_RE = /git\s(?:[^;&|\n]|[<>]&|&>)*/y;
+function bodyCommands(text) {
+  const found = [];
+  BODY_START_RE.lastIndex = 0;
+  let body = BODY_START_RE.exec(text);
+  if (!body) return found;
+  const gits = gitWords(text, /[^\s;&|()]+/g, true);
+  const search = leadSearch(text, (at) => gits.has(at));
+  for (; body; body = BODY_START_RE.exec(text)) {
+    const stop = search(body.index + body[0].length);
+    if (stop === -1) {
+      BODY_START_RE.lastIndex = body.index + 1;
+      continue;
+    }
+    const git = gits.get(stop) || 0;
+    const end = endAt(GIT_TEXT_RE, text, git);
+    found.push(text.slice(git, end));
+    BODY_START_RE.lastIndex = end;
+  }
+  return found;
+}
 
 // An ALLOW_* escape counts only as a real environment variable or as an env
 // assignment leading a segment (the shape stripEnv() removes) — or `export`ed
@@ -771,19 +1029,33 @@ const BODY_GIT_RE = new RegExp(
 // Rule 5 shipped this shape first; every legitimate spelling found in 60 days
 // of transcripts (leading, after `;` / `&&`, on its own line, `export`ed) still
 // matches.
-const ESCAPE_RE_CACHE = new Map();
-function escapeLeads(command, name, scrubbedTrimmed) {
-  if (process.env[name] === '1') return true;
-  let re = ESCAPE_RE_CACHE.get(name);
-  if (!re) {
-    re = new RegExp(
-      SEG_START + String.raw`(?:export\s+)?` + LEAD + '*' + name + String.raw`=1(?:\s|$)|` +
-        BODY_START + LEAD + '*' + name + String.raw`=1\s+` + LEAD + String.raw`*\S*git\s`
-    );
-    ESCAPE_RE_CACHE.set(name, re);
+// Segments start as gitCommands() splits them: at the start of the string, after a shell
+// operator or after a bare newline (multi-line Bash-tool scripts are the common shape).
+const SEG_START_RE = /(?:[;&|\n]|^)\s*/g;
+const EXPORT_RE = /export\s+/y;
+function assignsFirst(text, name) {
+  if (!text.includes(name + '=1')) return false;
+  const named = new RegExp(name + String.raw`=1(?:\s+|$)`, 'y');
+  const inSegment = leadSearch(text, (at) => endAt(named, text, at) !== -1);
+  for (const m of text.matchAll(SEG_START_RE)) {
+    const start = m.index + m[0].length;
+    if (inSegment(start) !== -1) return true;
+    const exported = endAt(EXPORT_RE, text, start);
+    if (exported !== -1 && inSegment(exported) !== -1) return true;
   }
-  const text = scrubbedTrimmed !== undefined ? scrubbedTrimmed : scrubTextSpans(command.trim());
-  return re.test(text);
+  // In a `case` arm or a function body it counts where a git command follows it.
+  const gits = gitWords(text, /\S+/g, false);
+  const beforeGit = leadSearch(text, (at) => gits.has(at));
+  const inBody = leadSearch(text, (at) => {
+    const after = endAt(named, text, at);
+    return after !== -1 && beforeGit(after) !== -1;
+  });
+  BODY_START_RE.lastIndex = 0;
+  for (let m = BODY_START_RE.exec(text); m; m = BODY_START_RE.exec(text)) {
+    if (inBody(m.index + m[0].length) !== -1) return true;
+    BODY_START_RE.lastIndex = m.index + 1;
+  }
+  return false;
 }
 
 // gh segments that carry PR or issue text: rule 5's attribution check covers
@@ -791,9 +1063,44 @@ function escapeLeads(command, name, scrubbedTrimmed) {
 // itself and two skill templates plus a plugin command put the byline in a
 // `--body` (dotfiles#840). `gh api` with a `body=` field is the generic form of
 // the same write. `--body-file` / `-F` contents are out of reach by design.
-const GH_BODY_RE = new RegExp(
-  SEG_START + String.raw`(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*gh\s+(?:pr\s+(?:create|comment|edit|merge|review)|issue\s+(?:create|comment|edit)|api\b[^\n]*(?:-f|-F|--field|--raw-field)\s+["']?body=)`
-);
+const GH_WRITE = String.raw`gh\s+(?:pr\s+(?:create|comment|edit|merge|review)|issue\s+(?:create|comment|edit)|api\b)`;
+const GH_WRITE_RE = new RegExp(GH_WRITE, 'y');
+const NAMES_GH_WRITE_RE = new RegExp(GH_WRITE);
+const GH_FIELD_RE = /(?:-f|-F|--field|--raw-field)\s+["']?body=/g;
+// One pass over the words and newlines. `open` says a command may start at the next
+// word: at a segment start, or after env assignments that lead one.
+function writesGhText(text) {
+  if (!NAMES_GH_WRITE_RE.test(text)) return false;
+  const fields = [];
+  for (const m of text.matchAll(GH_FIELD_RE)) fields.push(m.index);
+  let field = 0;
+  let line = -1;
+  let open = true;
+  for (const m of text.matchAll(/\n|\S+/g)) {
+    const word = m[0];
+    if (word === '\n') {
+      open = true;
+      continue;
+    }
+    if ((open && word === 'gh') || /[;&|]gh$/.test(word)) {
+      GH_WRITE_RE.lastIndex = m.index + word.length - 2;
+      const write = GH_WRITE_RE.exec(text);
+      if (write) {
+        if (!write[0].endsWith('api')) return true;
+        // `gh api` writes where a body field starts later on the same line.
+        const from = GH_WRITE_RE.lastIndex;
+        if (line < from) {
+          line = text.indexOf('\n', from);
+          if (line === -1) line = text.length;
+        }
+        while (field < fields.length && fields[field] < from) field++;
+        if (field < fields.length && fields[field] < line) return true;
+      }
+    }
+    open = /[;&|]$/.test(word) || (open && /^[A-Za-z_]\w*=/.test(word)) || /[;&|][A-Za-z_]\w*=/.test(word);
+  }
+  return false;
+}
 
 // `git config` writes (and inline `git -c ...`) that install code execution or
 // persistence. core.hooksPath / core.fsmonitor point git at a program that runs
@@ -820,7 +1127,7 @@ function gitConfigExec(cmd) {
     return { key: k, why: 'inline `-c ' + k + '=` runs arbitrary code for this git invocation' };
   }
   // Persistent form: `git [-C dir] config [scope flags] KEY VALUE`.
-  if (!reGit(String.raw`config\b`).test(cmd)) return null;
+  if (!isSub(parseGit(cmd), String.raw`config\b`)) return null;
   if (/(?:^|\s)(?:--get(?:-all|-regexp|-urlmatch)?|--list|-l|--name-only)\b/.test(cmd)) return null; // read
   for (const { key, re, why } of CONFIG_EXEC_KEYS) {
     // key followed by a value (=val, or a token that isn't another flag)
@@ -899,7 +1206,8 @@ function gitCommands(command, baseCwd = process.cwd()) {
   // Same-command `VAR=value` assignments, harvested from the SCRUBBED text so
   // an assignment-shaped string inside quoted prose is invisible here.
   const vars = Object.create(null);
-  for (const m of scrub.matchAll(/(?:^|[;&|\n]\s*)([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s;&|]+)/g)) {
+  // The space after a separator stays on its line: a later newline is a separator too.
+  for (const m of scrub.matchAll(/(?:^|[;&|\n][^\S\n]*)([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s;&|]+)/g)) {
     vars[m[1]] = restoreQuoted(unquote(m[2]));
   }
   const expand = (s) => {
@@ -910,35 +1218,58 @@ function gitCommands(command, baseCwd = process.cwd()) {
   };
   // For a branch name: a variable the command sets twice, or in a loop or a `read`, may not
   // hold the value found above, so it stays unread.
+  // How often each word stands in the command other than as `$word`, counted once.
+  const named = new Map();
+  let counted = false;
   const sure = (s) => {
     const names = restoreQuoted(s).match(/\$\{?[A-Za-z_]\w*/g) || [];
-    const once = (n) => (scrub.match(new RegExp('(?:^|[^\\w${-])' + n.replace(/^\$\{?/, '') + '\\b', 'g')) || []).length === 1;
+    if (names.length && !counted) {
+      counted = true;
+      for (const found of scrub.match(/(?:^|[^\w${-])\w+/g) || []) {
+        const word = found.replace(/^\W/, '');
+        named.set(word, named.has(word) ? named.get(word) + 1 : 1);
+      }
+    }
+    const once = (n) => named.get(n.replace(/^\$\{?/, '')) === 1;
     return names.every(once) ? expand(s) : restoreQuoted(s);
   };
 
   const hits = [];
-  let cwd = typeof baseCwd === 'string' && baseCwd ? baseCwd : process.cwd();
-  // The blocks open at this point and the folder each began in. A `cd` in a block is
+  // A place the command stands in: a folder ('' for unknown) and the `cd` targets since, joined.
+  // They are resolved once a rule asks for the place, or a further `cd` makes them too long: each
+  // place that is asked for reads them again, and each time they are resolved the folder is read.
+  // normalize() first, because on a long folder each `a/..` costs resolve() a copy of it.
+  const place = (base, steps) => ({ base, steps, folder: steps ? '' : base });
+  const resolved = (base, steps) => path.resolve(base, path.normalize(steps));
+  const folderOf = (at) => {
+    if (!at.folder && at.base) at.folder = resolved(at.base, at.steps);
+    return at.folder;
+  };
+  let here = place(typeof baseCwd === 'string' && baseCwd ? baseCwd : process.cwd(), '');
+  // The blocks open at this point and the place each began in. A `cd` in a block is
   // followed to its end and no further: a subshell never moves the shell around it,
   // and a branch may not have run. A plain `{ }` ('group') does move it.
   const blocks = [];
   const began = [];
   const open = (kind) => {
     blocks.push(kind);
-    began.push(cwd);
+    began.push(here);
   };
   const close = (kind) => {
     const last = blocks.length ? blocks[blocks.length - 1] : '';
     if (last !== kind && !(kind === '{' && last === 'group')) return;
     blocks.pop();
-    const from = began.pop() || '';
-    if (last !== 'group') cwd = from;
+    const from = began.pop();
+    if (from && last !== 'group') here = from;
   };
   // The branch an `&&` chain has put itself on, '' when it has not said. It is a string
   // for the same reason the folder is.
   let branch = '';
-  // Even entries are segments, odd ones what separates them.
-  const parts = scrub.split(/\s*(&&|\|\||;|\||\n)\s*/);
+  // Even entries are segments, odd ones what separates them. An operator takes the
+  // newlines around it. The space before a separator is left to the segment's trim(): a
+  // pattern that starts with `\s*` reads a long run of blanks again from each of them.
+  const parts = scrub.split(/((?:\n\s*)?(?:&&|\|\||;|\|)|\n)\s*/);
+  for (let i = 1; i < parts.length; i += 2) parts[i] = parts[i].trim() || '\n';
   for (let i = 0; i < parts.length; i += 2) {
     const segment = parts[i].trim();
     // Past a `;` or a new line a failed switch goes unnoticed. That can put a commit on
@@ -951,7 +1282,14 @@ function gitCommands(command, baseCwd = process.cwd()) {
     let led = lead ? segment.slice(lead[0].length) : segment;
     // Parentheses this segment leaves open (below zero: closes).
     let depth = segment.split('(').length - segment.split(')').length;
-    for (const word of lead ? lead[0].match(/\S+=\S*|[({]|[a-z]+/g) || [] : []) {
+    // An assignment is no keyword. Its words are told apart before the keywords are
+    // looked for: one pattern for both rescans a long word from each of its places.
+    const words = [];
+    for (const run of lead ? lead[0].match(/\S+/g) || [] : []) {
+      if (run.indexOf('=', 1) !== -1) continue;
+      for (const word of run.match(/[({]|[a-z]+/g) || []) words.push(word);
+    }
+    for (const word of words) {
       if (word === 'else' || word === 'elif') close('then');
       if (word === 'then' || word === 'do' || word === 'else') open('then');
       if (word === '{') open(i > 0 && /^(?:&&|\|\|)$/.test(parts[i - 1]) ? '{' : 'group');
@@ -973,15 +1311,19 @@ function gitCommands(command, baseCwd = process.cwd()) {
     if (cd) {
       const target = expand(unquote(cd[1]));
       if (target && !target.includes('$')) {
-        cwd = cwd === '' ? (path.isAbsolute(target) ? target : '') : path.resolve(cwd, target);
+        const steps = here.steps && !path.isAbsolute(target) ? here.steps + '/' + target : target;
+        if (!here.base) here = place(path.isAbsolute(target) ? target : '', '');
+        else if (steps.length > 256 + here.base.length / 16) here = place(resolved(here.base, steps), '');
+        else here = place(here.base, steps);
       } else {
         // Unresolvable cd target: everything after it runs somewhere we cannot
         // name. Mark unknown rather than mis-attributing the session cwd.
-        cwd = '';
+        here = place('', '');
       }
     } else if (/^git\s/.test(bare)) {
-      const here = led === segment && SAME_BRANCH_RE.test(bare) ? branch : '';
-      hits.push({ command: bare, cwd, branch: here, expand, sure });
+      const onBranch = led === segment && SAME_BRANCH_RE.test(bare) ? branch : '';
+      const at = here;
+      hits.push({ git: parseGit(bare), folder: () => folderOf(at), branch: onBranch, expand, sure });
     }
     // After `a || git switch x` the switch may not have run.
     const ran = led === segment && !blocks.length && parts[i - 1] !== '||' && parts[i - 1] !== '|';
@@ -990,9 +1332,11 @@ function gitCommands(command, baseCwd = process.cwd()) {
   }
   // The first command of a `case` arm or a function body. Where a `cd` stands anywhere
   // in the command its folder is not known here, which leaves the branch rules quiet.
-  const moves = /\bcd\s/.test(scrub);
-  for (const m of scrub.matchAll(BODY_GIT_RE)) {
-    hits.push({ command: m[1].replace(/[\s)}]+$/, ''), cwd: moves ? '' : baseCwd || process.cwd(), branch: '', expand, sure });
+  const bodyFolder = /\bcd\s/.test(scrub) ? '' : baseCwd || process.cwd();
+  for (const body of bodyCommands(scrub)) {
+    let end = body.length;
+    while (end > 0 && /[\s)}]/.test(body[end - 1])) end--;
+    hits.push({ git: parseGit(body.slice(0, end)), folder: () => bodyFolder, branch: '', expand, sure });
   }
   return hits;
 }
@@ -1001,9 +1345,9 @@ function gitCommands(command, baseCwd = process.cwd()) {
 // cwd. Returns null or '' when the repo is unknowable (unexpandable variable in
 // the path, or a relative -C under an already-unknown segment cwd) — callers
 // must treat either as "cannot attribute", not as the session cwd.
-function extractCwd(command, fallbackCwd = process.cwd(), expand = (s) => s) {
+function extractCwd(git, fallbackCwd = process.cwd(), expand = (s) => s) {
   // `-C` may sit after other global options (`git -c x=y -C dir commit`).
-  const m = EXTRACT_CWD_RE.exec(command);
+  const m = dashC(git);
   if (!m) return fallbackCwd;
   const target = expand(unquote(m[1]));
   if (!target || target.includes('$')) return null;
@@ -1067,13 +1411,22 @@ function run(rawInput, ctx) {
       if (scrubbed === null) scrubbed = scrubTextSpans(trimmed);
       return scrubbed;
     };
+    // Scrubbing never joins two pieces of a name, so a command without it needs no scrub.
+    // Its answer holds for the whole command, however many segments ask.
+    const escapes = new Map();
+    const escapeLeads = (name) => {
+      if (!escapes.has(name)) {
+        escapes.set(name, process.env[name] === '1' || (command.includes(name) && assignsFirst(getScrubbed(), name)));
+      }
+      return escapes.get(name) === true;
+    };
 
     // 2b. Block: `git config` exec/persistence vectors (hooksPath, fsmonitor,
     //     `!`-alias, inline `-c`). Runs on the RAW command, not the scrubbed
     //     split: a `!`-alias VALUE is legitimately quoted, so scrubbing quotes
     //     would blind this check. Escape: ALLOW_GIT_CONFIG_EXEC=1.
     const configHit = gitConfigExec(stripEnv(trimmed));
-    if (configHit && !escapeLeads(command, 'ALLOW_GIT_CONFIG_EXEC', getScrubbed())) {
+    if (configHit && !escapeLeads('ALLOW_GIT_CONFIG_EXEC')) {
       return deny(
         'Blocked: `git config ' + configHit.key + '`, ' + configHit.why +
           '. This is an arbitrary-code-execution / persistence vector, not a normal config write. ' +
@@ -1095,11 +1448,11 @@ function run(rawInput, ctx) {
     //    trailer commit on main reports the trailer first and the main-branch
     //    doctrine once the trailer is gone — lossy by design, never permissive.
     const carriesMessage =
-      hits.some((h) => reGit(String.raw`(?:commit|merge)\b`).test(h.command)) ||
-      (hasGh && GH_BODY_RE.test(getScrubbed()));
+      hits.some((h) => isSub(h.git, String.raw`(?:commit|merge)\b`)) ||
+      (hasGh && writesGhText(getScrubbed()));
     if (carriesMessage) {
       const trailer = aiAttributionTrailer(command);
-      if (trailer && !escapeLeads(command, 'ALLOW_AI_TRAILER', getScrubbed())) {
+      if (trailer && !escapeLeads('ALLOW_AI_TRAILER')) {
         return deny(
           'Blocked: commit or PR text carries an AI attribution trailer (`' + trailer + '`). ' +
             'Harness policy keeps attribution off (settings attribution.commit and attribution.pr are ""), so this ' +
@@ -1115,19 +1468,21 @@ function run(rawInput, ctx) {
     // been checked, so the second half of `git checkout -- a.txt && git reset --hard`
     // or of `ALLOW_MAIN_COMMIT=1 git push origin main && git prune` is still refused.
     let allowed = '';
+    const escapedDestructive = hits.length > 0 && escapeLeads('ALLOW_DESTRUCTIVE_GIT');
 
-    for (const { command: gitCommand, cwd: segmentCwd, branch: chainBranch, expand, sure } of hits) {
+    for (const { git: parsed, folder, branch: chainBranch, expand, sure } of hits) {
       // 1. Block: git add . / git add -A / git add --all (-C-aware). The deny
       // names the actual changed files (capped) so the very next command can be
       // the fix, and points at `git add -u`, which stages tracked modifications
       // and deletions without sweeping in untracked junk — the safe form of
       // what `git add .` is usually reaching for. This rule alone was 145 of
       // 518 weekly guard denials (2026-08) purely on message actionability.
-      if (isDangerousAdd(gitCommand)) {
+      if (isDangerousAdd(parsed)) {
         let hint = '';
         try {
+          const segmentCwd = folder();
           const addCwd =
-            extractCwd(gitCommand, segmentCwd, expand) || segmentCwd || inputCwd;
+            extractCwd(parsed, segmentCwd, expand) || segmentCwd || inputCwd;
           // --no-optional-locks: a hint killed at its 3 s timeout mid-status must not
           // leave a partial index.lock behind (dotfiles#1590).
           const files = execFileSync('git', ['--no-optional-locks', 'status', '--porcelain'], {
@@ -1164,11 +1519,10 @@ function run(rawInput, ctx) {
       }
 
       // 2. Block: destructive git commands that lose work/history.
-      const escapedDestructive = escapeLeads(command, 'ALLOW_DESTRUCTIVE_GIT');
       for (const rule of DESTRUCTIVE_GIT) {
         if (escapedDestructive && !rule.permanent) continue;
-        if (rule.danger(gitCommand, expand, segmentCwd)) {
-          if (rule.recoverable && rebaseInProgress(extractCwd(gitCommand, segmentCwd, expand))) {
+        if (rule.danger(parsed, expand, folder)) {
+          if (rule.recoverable && rebaseInProgress(extractCwd(parsed, folder(), expand))) {
             allowed =
               allowed ||
               'Rebase in progress — allowing `' + rule.label +
@@ -1188,7 +1542,7 @@ function run(rawInput, ctx) {
       }
 
       // 3. Block: git commit / git push while on main/master.
-      const gitMutation = reGit(String.raw`(commit|push)\b`).exec(gitCommand);
+      const gitMutation = gitSub(parsed, String.raw`(commit|push)\b`);
       if (!gitMutation) continue;
 
       // 3a. Block: a push whose DESTINATION refspec is a protected branch, even
@@ -1199,12 +1553,11 @@ function run(rawInput, ctx) {
       // `--delete origin main`, and a bare `git push origin main` from elsewhere.
       if (gitMutation[1] === 'push') {
         // pushTokens[0] is the remote; everything after it is a refspec.
-        const pushTokens = pushArgTokens(gitCommand) || [];
+        const pushTokens = pushArgTokens(parsed) || [];
         for (const spec of pushTokens.slice(1)) {
           const dest = pushDest(expand(spec));
           if (PROTECTED_BRANCHES.has(dest)) {
-            const escapedRefspec = escapeLeads(command, 'ALLOW_MAIN_COMMIT');
-            if (escapedRefspec) {
+            if (escapeLeads('ALLOW_MAIN_COMMIT')) {
               allowed = allowed || 'ALLOW_MAIN_COMMIT=1 set — proceeding with push to ' + dest + '.';
               break;
             }
@@ -1220,10 +1573,10 @@ function run(rawInput, ctx) {
 
       // A push that names its branches writes those and not the current one; 3a has
       // judged each. A bare push goes where git's settings send it.
-      let dests = gitMutation[1] === 'push' ? namedPushDests(gitCommand, sure) : ['HEAD'];
+      let dests = gitMutation[1] === 'push' ? namedPushDests(parsed.text, sure) : ['HEAD'];
 
       try {
-        const cwd = extractCwd(gitCommand, segmentCwd, expand);
+        const cwd = extractCwd(parsed, folder(), expand);
         // Repo unknowable (unexpandable $VAR in cd/-C): cannot attribute a
         // branch, so stay silent — same posture as the not-a-repo catch below.
         // Never guess the session cwd here: that exact guess produced both
@@ -1241,8 +1594,7 @@ function run(rawInput, ctx) {
           ((dests || PROTECTED_BRANCHES.has(chainBranch)) && chainBranch) || git(['branch', '--show-current']);
 
         if (PROTECTED_BRANCHES.has(branch.toLowerCase())) {
-          const escaped = escapeLeads(command, 'ALLOW_MAIN_COMMIT');
-          if (escaped) {
+          if (escapeLeads('ALLOW_MAIN_COMMIT')) {
             allowed =
               allowed || 'ALLOW_MAIN_COMMIT=1 set — proceeding with git ' + gitMutation[1] + ' on ' + branch + '.';
             continue;
