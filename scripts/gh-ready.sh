@@ -112,7 +112,7 @@ if [ "$ALL" = 1 ]; then
       | select(.number != null)
       | {repo: .repository.nameWithOwner, number, title, url,
          labels: [.labels.nodes[].name], updated_at: .updatedAt, blockedBy}]') || exit 1
-    RAW=$(jq -n --argjson a "$RAW" --argjson b "$PAGE_NODES" '$a + $b')
+    RAW=$(printf '%s\n%s' "$RAW" "$PAGE_NODES" | jq -s add) # on stdin: one argument holds 128 KiB
     LEFT=$(( LEFT - PAGE ))
     [ "$(printf '%s' "$RESP" | jq -r '.data.search.pageInfo.hasNextPage')" = true ] || break
     CURSOR=$(printf '%s' "$RESP" | jq -r '.data.search.pageInfo.endCursor')
@@ -144,10 +144,10 @@ if [ "$FORMAT" = text ]; then
   printf '%s' "$SORTED" | jq -r '.[] | "\(.repo)#\(.number): \(.title) (\(.url))"'
   echo "ready:$COUNT"
 else
-  jq -Sn --argjson items "$SORTED" --argjson query "$SCOPE" \
+  printf '%s' "$SORTED" | jq -S --argjson query "$SCOPE" \
     --arg hash "sha256:$HASH" --arg gen "$(date -Iseconds)" --argjson limit "$LIMIT" \
     --arg ghv "$GH_VER" --argjson excluded "$EXCLUDED" --argjson rawc "$RAW_COUNT" \
-    '{schema:"gh-ready.v2", generated_at:$gen, query:$query, data_hash:$hash,
+    '. as $items | {schema:"gh-ready.v2", generated_at:$gen, query:$query, data_hash:$hash,
       contract:"native-edges+labels", gh_version:$ghv, excluded_blocked:$excluded,
       count: ($items|length), truncated: ($rawc >= $limit), items:$items}'
 fi

@@ -58,6 +58,10 @@ PROGRAMFILES_X86="${WSL_CDP_PROGRAMFILES_X86:-/mnt/c/Program Files (x86)}"
 # make `up`/`down` kill the wrong forwarder.
 FWD_PAT="wsl-cdp-forward\.py .*--listen-port ${PORT}([[:space:]]|\$)"
 
+# A background session can start without the Windows folders on PATH. Every call below would
+# then fail like a dead interop channel, and the advice for that is to shut WSL down.
+command -v cmd.exe >/dev/null 2>&1 || PATH="$PATH:/mnt/c/Windows/System32:/mnt/c/Windows/System32/WindowsPowerShell/v1.0"
+
 # EVERY Windows-exe invocation goes through win_exec: a wedged interop channel
 # HANGS calls (vsock accept4 failed 110) rather than failing them, so an
 # untimed netsh/cmd call can hang a verb forever — measured 2026-08-08 when

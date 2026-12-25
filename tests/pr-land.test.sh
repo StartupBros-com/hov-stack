@@ -441,6 +441,28 @@ reset_case
 run 7 --repo "$R"
 landed 'a passing re-run replaces its failure'
 
+# Marked ready: what the draft's run cancelled or named "(draft)" has names the new run never
+# reports, and must not hold the PR. In the newest run both still do, and so does any other
+# failure in an older run.
+two_runs() { echo '{"workflow_runs":[{"id":1,"workflow_id":9,"event":"pull_request","name":"CI","status":"completed"},{"id":2,"workflow_id":9,"event":"pull_request","name":"CI","status":"completed"}]}'; }
+of_run() { jq -c --arg id "$1" '.detailsUrl |= sub("/runs/1/"; "/runs/\($id)/")'; }
+draft_then_ready() {   # conclusion of the odd check, the run it is from, its name
+  { check_run "${3:-matrix.name}" COMPLETED "$1" | of_run "$2"
+    check_run 'Trusted syntax and policy' COMPLETED SUCCESS | of_run 2
+    check_run 'Pinned sources' COMPLETED SUCCESS | of_run 2; } | rollup >"$FIX/checks.json"
+  two_runs >"$FIX/runs.json"
+}
+reset_case; draft_then_ready CANCELLED 1; run 7 --repo "$R"
+landed 'a check cancelled when a newer run took over'
+reset_case; draft_then_ready CANCELLED 2
+refused 'a check cancelled in the newest run' 1 'red: matrix.name' 7 --repo "$R"
+reset_case; draft_then_ready FAILURE 1 'Harness suites (draft)'; run 7 --repo "$R"
+landed 'the red check of the draft that a newer run took over'
+reset_case; draft_then_ready FAILURE 2 'Harness suites (draft)'
+refused 'the red check of a draft in the newest run' 1 'red: Harness suites (draft)' 7 --repo "$R"
+reset_case; draft_then_ready FAILURE 1
+refused 'a failure in an older run under another name' 1 'red: matrix.name' 7 --repo "$R"
+
 # A classic-protection-only required context that reports green.
 reset_case; export STUB_CLASSIC=file
 echo '{"strict": false, "contexts": ["contract"], "checks": [{"context": "contract", "app_id": 1}]}' >"$FIX/classic.json"

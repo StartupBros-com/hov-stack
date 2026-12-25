@@ -3,8 +3,12 @@
  * Enforce enrolled repository authority before EnterWorktree can create a second
  * independent worktree fleet. Policy/state resolution is delegated to the
  * stdlib-only resolver so shell entry points and this hook share classifications.
+ *
+ * And refuse to enter a worktree under helpers that are still running, because
+ * Claude Code then refuses every command they run (see cutOff).
  */
 const { execFileSync } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 const { allow, deny, setDenyContext } = require('../lib/pretooluse-decision');
 const { writeHookOutput } = require('../lib/hook-output');
@@ -23,7 +27,76 @@ function resolve(cwd) {
   return JSON.parse(out);
 }
 
+const HELPER_QUIET_MS = 15 * 60 * 1000;
+const TAIL_BYTES = 1024 * 1024;
+
+const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+
+function lastRecord(file) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const { size } = fs.fstatSync(fd);
+    const tail = Buffer.alloc(Math.min(size, TAIL_BYTES));
+    fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+    for (const line of tail.toString('utf8').split('\n').reverse()) {
+      try { const record = JSON.parse(line); if (record.timestamp) return record; } catch { /* cut or empty line */ }
+    }
+  } finally { fs.closeSync(fd); }
+  return null;
+}
+
+function isOver(record) {
+  if (record.toolEndsTurn) return true; // a workflow agent's StructuredOutput
+  if (record.type === 'assistant') return !['tool_use', 'pause_turn', null, undefined].includes(record.message?.stop_reason);
+  return record.type === 'user' && JSON.stringify(record.message?.content ?? '').includes('interrupted by user');
+}
+
+/**
+ * The running helpers whose shell this EnterWorktree would cut off for good
+ * (anthropics/claude-code#98307, seen on 2.1.358; delete this check when it is fixed).
+ * Replayed on the entries of 2026-12-18 to 12-25: helpers in the worktree being entered,
+ * or in one of their own, all kept their shell (111 of 111); of the others that ran a
+ * command afterwards, 99 of 105 were refused, and most never ran one again.
+ */
+function cutOff(input, now = Date.now()) {
+  // A helper that enters a worktree moves only itself.
+  if (input.agent_id || typeof input.transcript_path !== 'string') return [];
+  const dir = path.join(input.transcript_path.replace(/\.jsonl$/, ''), 'subagents');
+  let files;
+  try { files = fs.readdirSync(dir, { recursive: true }); } catch { return []; }
+  const ti = input.tool_input || {};
+  const target = ti.path ? real(path.resolve(input.cwd || process.cwd(), ti.path)) : null;
+  const found = [];
+  for (const name of files) {
+    if (!/(^|[\\/])agent-[^\\/]*\.jsonl$/.test(name)) continue;
+    const file = path.join(dir, name);
+    try {
+      if (now - fs.statSync(file).mtimeMs > HELPER_QUIET_MS) continue;
+      let meta = {};
+      try { meta = JSON.parse(fs.readFileSync(file.replace(/\.jsonl$/, '.meta.json'), 'utf8')); } catch { /* none yet */ }
+      if (meta.finished || meta.worktreePath || meta.agentType === 'lean-reader') continue; // lean-reader has no shell
+      const last = lastRecord(file);
+      if (!last || isOver(last) || (target && last.cwd && real(last.cwd) === target)) continue;
+      found.push(String(meta.description || meta.agentType || path.basename(name, '.jsonl')).replace(/\s+/g, ' ').slice(0, 60));
+    } catch { /* gone or unreadable: not a reason to refuse */ }
+  }
+  return found;
+}
+
 function run(rawInput) {
+  const routed = route(rawInput);
+  let input;
+  try {
+    if (JSON.parse(routed).hookSpecificOutput?.permissionDecision === 'deny') return routed;
+    input = JSON.parse(rawInput);
+  } catch { return routed; }
+  const helpers = cutOff(input);
+  if (!helpers.length) return routed;
+  const names = helpers.slice(0, 4).map((name) => `"${name}"`).join(', ') + (helpers.length > 4 ? ` and ${helpers.length - 4} more` : '');
+  return deny(`[canonical-worktree-route-guard] Not yet: ${helpers.length === 1 ? 'a helper' : `${helpers.length} helpers`} of this chat still running (${names}) would lose the shell for good, because Claude Code refuses their every command once you enter a worktree they did not start in (anthropics/claude-code#98307). Wait for their results, then enter. Stop the ones you no longer need with TaskStop. Next time, enter first and start helpers after.`);
+}
+
+function route(rawInput) {
   let input;
   try { input = JSON.parse(rawInput); } catch {
     return deny('[canonical-worktree-route-guard] Hook input is malformed; refusing EnterWorktree because its target cannot be verified.');
@@ -83,7 +156,7 @@ function run(rawInput) {
   }
 }
 
-module.exports = { run, resolve };
+module.exports = { run, resolve, cutOff };
 if (require.main === module) {
   let data = '';
   process.stdin.setEncoding('utf8');

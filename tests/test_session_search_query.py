@@ -1328,7 +1328,7 @@ class FileCardOrderTests(unittest.TestCase):
                         grouping,
                         "--json",
                         "--timeout",
-                        "100",
+                        "3000",  # the backend has to start in it: 100 ms failed on busy runners
                         "--sessions-from",
                         str(keep),
                     )
@@ -1337,7 +1337,7 @@ class FileCardOrderTests(unittest.TestCase):
                     self.assertTrue(result["timed_out"])
                     self.assertEqual(self.refs(result), ["claude" + "/135.jsonl:1"])
                     self.assertNotIn("or_retry_of", result)
-                    self.assertLess(time.monotonic() - started, 1.5)
+                    self.assertLess(time.monotonic() - started, 9)
             self.assertEqual(calls.read_text().splitlines(), ["query", "query"])
 
     def test_overfetch_timeout_retains_previous_eligible_hits(self):
@@ -1355,10 +1355,10 @@ class FileCardOrderTests(unittest.TestCase):
             keep = Path(tmp, "keep")
             keep.write_text("claude" + "/000.jsonl\n")
             for order, asks, allowed in (
-                (("--session-order", "baseline"), ["20", "80"], "200"),
+                (("--session-order", "baseline"), ["20", "80"], "3000"),
                 # Sessions by their best file ask for the files the cards rank: 60 times
                 # the rows to read before the allowance ends, so it gets a longer one.
-                ((), ["1200", "4800"], "400"),
+                ((), ["1200", "4800"], "5000"),
             ):
                 with self.subTest(order=order):
                     calls.write_text("")
@@ -1385,7 +1385,7 @@ class FileCardOrderTests(unittest.TestCase):
                     self.assertEqual(calls.read_text().splitlines(), asks)
                     self.assertNotIn("or_retry_of", result)
                     self.assertEqual(result["_meta"]["ranking_order"], "baseline")
-                    self.assertLess(time.monotonic() - started, 1.5)
+                    self.assertLess(time.monotonic() - started, 9)
 
     def test_successful_backend_accepts_final_json_without_newline(self):
         with tempfile.TemporaryDirectory(prefix="query-final-json-") as tmp:

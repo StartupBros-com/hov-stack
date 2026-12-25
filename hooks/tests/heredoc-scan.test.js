@@ -512,7 +512,7 @@ test('#1853 a command nested past the cap is refused at once, not scanned', () =
   assertPerfScaling({
     n: 1200,
     scale: 4,
-    maxRatio: 6,
+    maxRatio: 8,
     sanityMs: 5000,
     label: 'executedPieces() past the nesting cap',
     measure: (levels) => {
@@ -538,7 +538,7 @@ test('#1853 at the deepest nesting it accepts, a scan grows linearly with length
   assertPerfScaling({
     n: 20000,
     scale: 4,
-    maxRatio: 6,
+    maxRatio: 8,
     sanityMs: 5000,
     label: 'executedPieces() at the nesting cap',
     measure: (lines) => {
@@ -551,7 +551,8 @@ test('#1853 at the deepest nesting it accepts, a scan grows linearly with length
 
 // Many heredocs opened on one line share a command: the verdict helpers memoize
 // per frame, and redoing that work for each heredoc is quadratic. 500 -> 2000
-// keeps the 6x bound above what linear code reads (#39).
+// keeps the bound above what linear code reads (#39): up to 6.1x on a busy runner,
+// where quadratic code reads 16x.
 test('many heredocs sharing one operator line scale near-linearly, not quadratically', () => {
   const glued = (n) => {
     const names = Array.from({ length: n }, (_, i) => `H${i}`);
@@ -562,7 +563,7 @@ test('many heredocs sharing one operator line scale near-linearly, not quadratic
   assertPerfScaling({
     n: 500,
     scale: 4,
-    maxRatio: 6,
+    maxRatio: 8,
     sanityMs: 5000,
     label: `executedPieces() glued heredocs, ${reps} scans per sample`,
     measure: (n) => {

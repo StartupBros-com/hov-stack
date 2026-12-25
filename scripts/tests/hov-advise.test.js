@@ -1474,9 +1474,9 @@ process.exit(0);
         ...baseEnv,
         CLAUDE_BIN: stallFirstClaude,
         AGY_BIN: okAgy,
-        HOV_ADVISE_TIMEOUT_MS: '1400', // stall threshold = 840ms -> fable stalls, mythos recovers cleanly
+        HOV_ADVISE_TIMEOUT_MS: '10000', // stall threshold = 6 s: the second critic has to start in it
       }),
-      { ...baseEnv, CLAUDE_BIN: stallFirstClaude, AGY_BIN: okAgy, HOV_ADVISE_TIMEOUT_MS: '1400' }
+      { ...baseEnv, CLAUDE_BIN: stallFirstClaude, AGY_BIN: okAgy, HOV_ADVISE_TIMEOUT_MS: '10000' }
     );
     assert.equal(stallAutoRes.exitCode, 0, stallAutoRes.stderr || stallAutoRes.stdout);
     const stallAutoJson = JSON.parse(stallAutoRes.stdout);

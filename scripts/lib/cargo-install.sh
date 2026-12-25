@@ -4,7 +4,8 @@
 #
 # The caller sets set -euo pipefail, SCRIPT_DIR, INSTALL_NAME (the crate under tools/),
 # BIN and STATE_DIR.
-REPO=$(cd "$SCRIPT_DIR/.." && pwd)
+# -P: ~/.claude/scripts is a link into the checkout, and its parent is not the checkout.
+REPO=$(cd -P "$SCRIPT_DIR/.." && pwd)
 CARGO_BIN=${CARGO:-}
 MODE=if-stale
 BEST_EFFORT=0

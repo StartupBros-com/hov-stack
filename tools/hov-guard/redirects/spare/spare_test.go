@@ -490,6 +490,29 @@ func TestTwoSessions(t *testing.T) {
 	}
 }
 
+// A command that does not name what went while it ran may have had nothing to do with it: another
+// program can have taken the file, and putting it back would undo that. The way back is still last.
+func TestACommandThatDoesNotNameTheFile(t *testing.T) {
+	const careful = "put it back only if your command did it"
+	for _, c := range []struct {
+		command string
+		named   bool
+	}{{"rm notes.txt", true}, {"rm -f notes.txt other.txt", true}, {"python3 score.py", false}, {"rm -f /elsewhere/hits.log; make x", false}} {
+		top := shop(t)
+		ev := Event{Session: "a", Command: c.command, Cwd: top}
+		Before(ev)
+		os.Remove(filepath.Join(top, "notes.txt"))
+		said := After(ev)
+		if !strings.Contains(said, "notes.txt") || strings.Contains(said, "this command deleted") != c.named || strings.Contains(said, careful) == c.named {
+			t.Errorf("%s: said %q", c.command, said)
+		}
+		restore(t, said)
+		if _, err := os.Stat(filepath.Join(top, "notes.txt")); err != nil {
+			t.Errorf("%s: %v", c.command, err)
+		}
+	}
+}
+
 func TestMadeByAnotherSession(t *testing.T) {
 	top := shop(t)
 	around(t, "a", top, "touch start")
