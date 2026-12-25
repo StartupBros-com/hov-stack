@@ -108,8 +108,6 @@ An agent can write it too, also when you told it something that is not true, suc
 
 The worst ones have no override: the home folder, a disk in use, `terraform destroy`, `hcloud server delete`, a hosted database, a whole hosted project. The agent is told to ask you, and you can run the command in a terminal of your own.
 
-A GitHub repository can go when you ask for it. The refusal gives your agent one line that saves a copy of its commits, branches and tags, and deletes the repository only if the copy worked. Issues, pull requests, releases, the wiki and LFS files are not in the copy. GitHub can restore most deleted repositories for 90 days. A private repository that has forks still needs you, because GitHub deletes the forks with it.
-
 `HOV_GUARD_RM=off` or `HOV_GUARD_GIT=off` in front of a command turns the check inside `rm` and the cloud tools, or inside `git`, off for that command.
 
 ## What it does not do
