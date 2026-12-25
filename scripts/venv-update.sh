@@ -59,22 +59,9 @@ smoke_lookup() {
   return 0
 }
 
-say() { [ -x "$HERE/notify.sh" ] && "$HERE/notify.sh" "$1" "${2:-default}" >/dev/null 2>&1; return 0; }
-
-# A systemd user service has no ~/.local/bin on PATH (see tool-update.sh).
-find_cmd() {
-  command -v "$1" 2>/dev/null && return 0
-  [ -x "$HOME/.local/bin/$1" ] && printf '%s' "$HOME/.local/bin/$1"
-}
-
 ANY_INSTALLED=0
 if [ "${1:-}" = --any-installed ]; then ANY_INSTALLED=1; shift; fi
 want=("$@")
-
-selected() {
-  [ ${#want[@]} -eq 0 ] && return 0
-  local w; for w in "${want[@]}"; do [ "$w" = "$1" ] && return 0; done; return 1
-}
 
 # name<TAB>venv<TAB>lock<TAB>pins for each selected venv whose interpreter exists.
 list_venvs() {

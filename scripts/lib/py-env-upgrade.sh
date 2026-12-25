@@ -26,7 +26,8 @@
 # A pass may define finish_env, run after a verified upgrade.
 #
 # The caller sets before sourcing or calling: UV (the uv binary), FLOOR, MAJOR_FLOOR,
-# MAJOR_AGE_DAYS, DRY_RUN, and defines say() and apply_env(). A pass sets per tool:
+# MAJOR_AGE_DAYS, DRY_RUN, HERE (the scripts directory) and want(array), and defines
+# apply_env(). A pass sets per tool:
 # name pkg cur reason py meta reqs(array) label promote, then calls process_tool.
 # `meta` is the file holding the manager's record of the venv (pipx_metadata.json,
 # uv-receipt.toml); it is snapshotted and restored with the venv.
@@ -62,6 +63,19 @@
 
 # The steps share the caller's per-tool variables (see above) by design.
 # shellcheck disable=SC2154
+say() { [ -x "$HERE/notify.sh" ] && "$HERE/notify.sh" "$1" "${2:-default}" >/dev/null 2>&1; return 0; }
+
+# A systemd user service has no ~/.local/bin on PATH (see tool-update.sh).
+find_cmd() {
+  command -v "$1" 2>/dev/null && return 0
+  [ -x "$HOME/.local/bin/$1" ] && printf '%s' "$HOME/.local/bin/$1"
+}
+
+selected() {
+  [ ${#want[@]} -eq 0 ] && return 0
+  local w; for w in "${want[@]}"; do [ "$w" = "$1" ] && return 0; done; return 1
+}
+
 norm() { printf '%s' "$1" | tr 'A-Z_.' 'a-z--' | sed 's/--*/-/g'; }
 
 major() { printf '%s' "${1#*:}" | sed 's/^[vV]//; s/[^0-9].*//'; }
