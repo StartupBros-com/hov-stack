@@ -5,7 +5,7 @@ detects 20 kinds of rot but every finding terminated in a warning: no code path
 merged, closed, or compressed a note, so rot accumulated monotonically. The dream
 pass remediates, operator-gated and proposal-only.
 
-The pass itself lives in the public plugin `memory-dream@hov` (`~/SITES/memory-dream`,
+The pass itself lives in the public plugin `memory-dream@hov` (`~/SITES/hov-stack/plugins/memory-dream`,
 extracted 2026-08-08 from the local `memory-dream` and `memory-eval`
 forks, which dotfiles#1320 / PR #1330 retired on 2026-09-23 once release 0.4.0 was
 installed). This page is the harness side only: what dotfiles still owns, how the two
@@ -35,7 +35,7 @@ copies of the plugin coexist, and where the plugin documents the rest.
   memory-dream@hov`, or a new session.
 - **Customer view = the marketplace copy** at user scope, auto-updated. That is the
   dogfood surface; do not point it at the dev checkout.
-- **Dev loop = `claude --plugin-dir ~/SITES/memory-dream`**, which shadows the installed
+- **Dev loop = `claude --plugin-dir ~/SITES/hov-stack/plugins/memory-dream`**, which shadows the installed
   copy for that session only. Both copies read the same config file, live root
   (`~/.claude/projects`) and pass root (`~/.claude/logs/memory-dream/passes`), all keyed
   on `CLAUDE_CONFIG_DIR`; a dev pass against real memory is a real pass. Point
@@ -130,7 +130,7 @@ no longer duplicates them:
 - `commands/dream.md`: the operating procedure, stage by stage.
 
 Read them from the installed cache (`~/.claude/plugins/cache/hov/memory-dream/<version>/`)
-or the repo (`~/SITES/memory-dream`).
+or the repo (`~/SITES/hov-stack/plugins/memory-dream`).
 
 ## Constraints (issue #61)
 
