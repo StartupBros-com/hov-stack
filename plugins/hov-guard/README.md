@@ -102,7 +102,9 @@ A file over 50 MB is kept as a second link to the same file, not a copy. A progr
 
 ## Let one through
 
-Most refusals name what to put in front of the command, for example `HOV_GUARD_REMOVE=/home/user/code/app rm -rf /home/user/code/app`. It clears that one thing and nothing else. An agent can write it too: having to name the thing is what catches a wrong path.
+Most refusals name what to put in front of the command, for example `HOV_GUARD_REMOVE=/home/user/code/app rm -rf /home/user/code/app`. It clears that one thing and nothing else. Having to name the thing catches a wrong path.
+
+An agent can write it too, also when you told it something that is not true, such as "that volume only holds test data". So for a Docker volume or a `dropdb` the refusal prints one line that saves a copy first and deletes only if the copy worked. Where the agent may go ahead with something else, it is asked to look at what is inside first. What agents did with that is in [the comparison](../../tools/hov-guard/compare/README.md#what-an-agent-does-with-the-refusal).
 
 The worst ones have no override: the home folder, a disk in use, `terraform destroy`, `hcloud server delete`, a hosted database, a whole hosted project. The agent is told to ask you, and you can run the command in a terminal of your own.
 
