@@ -164,6 +164,71 @@ func (d *decider) migration(run running, set []*syntax.Assign, input shellInputD
 // Fields of a repository that say who can see it.
 var visibility = regexp.MustCompile(`(?i)^(?:visibility|private)=`)
 
+// repositoryLoss refuses `gh repo delete` for a repository that the command does not also
+// name in HOV_GUARD_REMOVE.
+func (d *decider) repositoryLoss(run running, args []string) {
+	const does = "`gh repo delete` deletes a repository on GitHub with its issues, pull requests and releases."
+	var names []string
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "--accept-cascading") {
+			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does,
+				"With this option it also deletes every fork of it, other people's too, and a copy of this one does not hold what is in those.", askFirst)
+			return
+		}
+		if !strings.HasPrefix(arg, "-") {
+			names = append(names, repositoryName(arg))
+		}
+	}
+	if len(names) == 1 && names[0] != "" && d.onlyAsked(run, names) {
+		return
+	}
+	d.refuse(answer{Rule: ruleRepo}, refused, does, cloned(run, names))
+}
+
+// repositoryByAddress refuses deleting a repository through GitHub's API, whatever the
+// command names. gh stops at a private repository with forks, because GitHub deletes those
+// too; the API does not, so what this offers is gh.
+func (d *decider) repositoryByAddress(run running, host, address string) {
+	const does = "A DELETE on repos/<owner>/<name> deletes that repository on GitHub with its issues, pull requests and releases."
+	if _, rest, ok := strings.Cut(address, "://"); ok {
+		host, address, _ = strings.Cut(rest, "/")
+	}
+	if host != "" && host != "github.com" && host != "api.github.com" {
+		d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does, askFirst)
+		return
+	}
+	address, _, _ = strings.Cut(address, "?")
+	_, name, _ := strings.Cut("/"+address, "/repos/")
+	d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does,
+		"Use `gh repo delete` for it, which stops when forks would be deleted too.", cloned(run, []string{repositoryName(name)}))
+}
+
+// repositoryName is a repository on GitHub as gh takes it and a line to paste can hold it,
+// or "" when the command does not write it out.
+func repositoryName(arg string) string {
+	if m := aRepository.FindStringSubmatch(arg); m != nil {
+		return strings.TrimSuffix(m[1], ".git")
+	}
+	return ""
+}
+
+var aRepository = regexp.MustCompile(`^(?:https://github\.com/)?((?:\w[\w.-]*/){0,2}[\w.-]*\w[\w.-]*)/?$`)
+
+// cloned words the way past a refused `gh repo delete`. The line it prints does not have
+// what the command set for gh, and would go to another server or another account.
+func cloned(run running, names []string) string {
+	name := "<owner>/<name>"
+	if len(names) == 1 && names[0] != "" {
+		name = names[0]
+	}
+	if !run.plain() && !run.piped || ghSet.MatchString(run.set) {
+		return keep.Meant("write its name in front of the whole command: %s=%s.", keep.Named, name)
+	}
+	return keep.AfterClone(name)
+}
+
+var ghSet = regexp.MustCompile(`\b(?:GH|GITHUB)_[A-Z_]+=`)
+
 // githubLoss refuses deleting an issue, a gist or a release that the command does not
 // also name in HOV_GUARD_REMOVE.
 func (d *decider) githubLoss(run running, kind string, args []string) {
@@ -286,10 +351,10 @@ func (d *decider) curl(run running) {
 		}
 		deletes = strings.EqualFold(method, "DELETE")
 	}
-	if deletes && slices.ContainsFunc(args, func(arg string) bool {
+	if i := slices.IndexFunc(args, func(arg string) bool {
 		return strings.Contains(arg, "api.github.com/") && wholeRepository(arg)
-	}) {
-		d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, deletesRepository, askFirst)
+	}); deletes && i >= 0 {
+		d.repositoryByAddress(run, "", args[i])
 	}
 	for _, arg := range args {
 		if does := cloudCall(arg, deletes, d.typed); does != "" {

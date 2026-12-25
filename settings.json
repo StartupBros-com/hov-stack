@@ -369,7 +369,6 @@
       "Bash(rm -rf --no-preserve-root:*)",
       "Bash(chown -R /*)",
       "Bash(git push --mirror:*)",
-      "Bash(gh repo delete:*)",
       "Bash(gh secret delete:*)",
       "Bash(npm publish:*)",
       "Bash(pnpm publish:*)",

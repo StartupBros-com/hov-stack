@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -24,9 +25,19 @@ const Named = "HOV_GUARD_REMOVE"
 // there or cannot be read, and writes the copy to its output; both commands name the same
 // thing on the same server; and a second run writes a file of its own.
 func AfterCopy(name, ending, copies, deletes string) string {
+	return saved(name, ending, copies+` > "$f" && test -s "$f"`, Named+"="+name+" "+deletes) + "Then tell the person you work for where the copy is."
+}
+
+// AfterClone is AfterCopy for a repository on GitHub, as gh takes its name.
+func AfterClone(repository string) string {
+	return saved(path.Base(repository), "git", "gh repo clone "+repository+` "$f" -- --mirror`, Named+"="+repository+" gh repo delete "+repository+" --yes") +
+		"The copy holds its commits, branches and tags. Tell the person you work for where it is, and that GitHub can restore the rest for 90 days, " +
+		"unless a fork of the repository or the one it was forked from still exists."
+}
+
+func saved(name, ending, saves, deletes string) string {
 	return "To delete it on purpose, save a copy first, in one line. Nothing is deleted when the copy fails:\n" +
-		"f=~/" + name + "-$(date +%F-%H%M%S)." + ending + "; test ! -e \"$f\" && " + copies + ` > "$f" && test -s "$f" && ` + Named + "=" + name + " " + deletes + "\n" +
-		"Then tell the person you work for where the copy is."
+		"f=~/" + name + "-$(date +%F-%H%M%S)." + ending + "; test ! -e \"$f\" && " + saves + " && " + deletes + "\n"
 }
 
 // Meant words it for a thing that no one command copies. It asks for a look first, which
