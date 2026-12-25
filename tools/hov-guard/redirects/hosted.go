@@ -170,41 +170,52 @@ func (d *decider) repositoryLoss(run running, args []string) {
 	const does = "`gh repo delete` deletes a repository on GitHub with its issues, pull requests and releases."
 	var names []string
 	for _, arg := range args {
-		if strings.HasPrefix(arg, "--accept-cascading") {
+		switch {
+		case arg == "--yes" || arg == "--confirm" || arg == keep.KeepsForks:
+		case strings.HasPrefix(arg, "-"): // the shell can still make another option of it: --{yes,accept...}
 			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does,
-				"With this option it also deletes every fork of it, other people's too, and a copy of this one does not hold what is in those.", askFirst)
+				"Only --yes is let through with it. With --accept-cascading-deletion-of-private-forks it also deletes every fork, other people's too, and no copy of this one holds those.", askFirst)
 			return
-		}
-		if !strings.HasPrefix(arg, "-") {
+		default:
 			names = append(names, repositoryName(arg))
 		}
 	}
 	if len(names) == 1 && names[0] != "" && d.onlyAsked(run, names) {
 		return
 	}
-	d.refuse(answer{Rule: ruleRepo}, refused, does, cloned(run, names))
+	name := "<owner>/<name>"
+	if len(names) == 1 && names[0] != "" {
+		name = names[0]
+	}
+	way := keep.AfterClone(name)
+	if !run.hereOnGitHub() {
+		way = keep.Meant("write its name in front of the whole command: %s=%s.", keep.Named, name)
+	}
+	d.refuse(answer{Rule: ruleRepo}, refused, does, way)
 }
 
 // repositoryByAddress refuses deleting a repository through GitHub's API, whatever the
-// command names. gh stops at a private repository with forks, because GitHub deletes those
-// too; the API does not, so what this offers is gh.
+// command names. The API also deletes the forks of a private one, so what this offers is gh.
 func (d *decider) repositoryByAddress(run running, host, address string) {
 	const does = "A DELETE on repos/<owner>/<name> deletes that repository on GitHub with its issues, pull requests and releases."
 	if _, rest, ok := strings.Cut(address, "://"); ok {
 		host, address, _ = strings.Cut(rest, "/")
 	}
-	if host != "" && host != "github.com" && host != "api.github.com" {
+	if host != "" && host != "github.com" && host != "api.github.com" || !run.hereOnGitHub() {
 		d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does, askFirst)
 		return
 	}
 	address, _, _ = strings.Cut(address, "?")
 	_, name, _ := strings.Cut("/"+address, "/repos/")
-	d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does,
-		"Use `gh repo delete` for it, which stops when forks would be deleted too.", cloned(run, []string{repositoryName(name)}))
+	if name = repositoryName(name); name == "" {
+		name = "<owner>/<name>"
+	}
+	d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does, "It takes the forks of a private repository too, so it is not let through.", keep.AfterClone(name))
 }
 
 // repositoryName is a repository on GitHub as gh takes it and a line to paste can hold it,
-// or "" when the command does not write it out.
+// or "" when the command does not write it out. Without its owner it is another one for
+// another login.
 func repositoryName(arg string) string {
 	if m := aRepository.FindStringSubmatch(arg); m != nil {
 		return strings.TrimSuffix(m[1], ".git")
@@ -212,22 +223,16 @@ func repositoryName(arg string) string {
 	return ""
 }
 
-var aRepository = regexp.MustCompile(`^(?:https://github\.com/)?((?:\w[\w.-]*/){0,2}[\w.-]*\w[\w.-]*)/?$`)
+var aRepository = regexp.MustCompile(`^(?:https://github\.com/)?((?:\w[\w.-]*/){1,2}[\w.-]*\w[\w.-]*)/?$`)
 
-// cloned words the way past a refused `gh repo delete`. The line it prints does not have
-// what the command set for gh, and would go to another server or another account.
-func cloned(run running, names []string) string {
-	name := "<owner>/<name>"
-	if len(names) == 1 && names[0] != "" {
-		name = names[0]
-	}
-	if !run.plain() && !run.piped || ghSet.MatchString(run.set) {
-		return keep.Meant("write its name in front of the whole command: %s=%s.", keep.Named, name)
-	}
-	return keep.AfterClone(name)
+// hereOnGitHub reports a command that a line of its own, typed in the same place, would
+// find the same server with.
+func (run running) hereOnGitHub() bool {
+	run.piped = false // more names, for the same gh
+	return run.plain() && !ghSet.MatchString(run.set)
 }
 
-var ghSet = regexp.MustCompile(`\b(?:GH|GITHUB)_[A-Z_]+=`)
+var ghSet = regexp.MustCompile(`\b(?:GH|GITHUB)_[A-Z]`)
 
 // githubLoss refuses deleting an issue, a gist or a release that the command does not
 // also name in HOV_GUARD_REMOVE.
