@@ -475,9 +475,9 @@ func TestCopiesBetweenHelpers(t *testing.T) {
 		left              string         // what that command leaves
 		says              string
 	}{
-		{"Edit", "file_path", "shop.py", said("originalFile", first), said("originalFile", first+"soup\n"), first + "soup\n", "this command undid work of somebody else"},
-		{"NotebookEdit", "notebook_path", "shop.py", said("original_file", first), said("original_file", first+"soup\n"), first + "soup\n", "this command undid work of somebody else"},
-		{"Write", "file_path", "plan.md", said("type", "create"), said("type", "create"), "", "this command deleted or overwrote work"},
+		{"Edit", "file_path", "shop.py", said("originalFile", first), said("originalFile", first+"soup\n"), first + "soup\n", "while this command ran, something undid work of somebody else"},
+		{"NotebookEdit", "notebook_path", "shop.py", said("original_file", first), said("original_file", first+"soup\n"), first + "soup\n", "while this command ran, something undid work of somebody else"},
+		{"Write", "file_path", "plan.md", said("type", "create"), said("type", "create"), "", "while this command ran, something deleted or overwrote work"},
 	} {
 		t.Run(c.tool, func(t *testing.T) {
 			p.t = t

@@ -649,6 +649,7 @@ type loss struct {
 	edit bool // or an edit in it that another agent made
 	back bool // or every edit: Git was told to put the file back as it is committed
 	told bool
+	near bool   // the command ran meanwhile, and nothing in it names the file
 	by   string // the session whose command took it, "" when nobody can say
 }
 
@@ -689,11 +690,11 @@ func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func()
 // work of others is kept without a word, as the agent had read it.
 func (c *checkout) passed(ev Event, path string, before, is []byte, last func() map[string][]byte) {
 	if before != nil {
-		took, ran := c.whose(ev, path, false)
+		took, ran, named := c.whose(ev, path, false)
 		if !ran {
 			took = Event{} // nobody knows what did
 		}
-		one := loss{path: path, by: took.Session}
+		one := loss{path: path, by: took.Session, near: !named}
 		if gone, sure := c.lacks(&one, before, took, ran, last); gone {
 			one.told = ran && sure && !c.meant(took, path, c.Files[path], one)
 			c.keep(ev, []loss{one})
@@ -744,8 +745,8 @@ func (c *checkout) settle(ev Event, after bool) {
 		if err == nil && was.same(now) || err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
-		took, ran := c.whose(ev, path, after)
-		one := loss{path: path, by: took.Session}
+		took, ran, named := c.whose(ev, path, after)
+		one := loss{path: path, by: took.Session, near: !named}
 		switch {
 		case err != nil:
 			one.gone = true
@@ -793,7 +794,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 		by   string
 		edit bool
 	}
-	tell := map[whom][]string{}
+	tell, named := map[whom][]string{}, map[string]bool{}
 	var quiet []string
 	for _, one := range lost {
 		size, soon := c.Files[one.path].Size, now < c.Kept[one.path]
@@ -806,6 +807,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 		case one.told && !shown && (one.gone || one.most || one.edit || one.back || !soon):
 			to := whom{one.by, one.edit && !one.gone}
 			tell[to] = append(tell[to], one.path)
+			named[one.by] = named[one.by] || !one.near || one.back
 		case one.edit && !one.told:
 			quiet = append(quiet, one.path)
 			continue
@@ -843,6 +845,11 @@ func (c *checkout) keep(ev Event, lost []loss) {
 		case to.by == "":
 			text = strings.Replace(text, "this command", "something since the last command", 1)
 		}
+		if to.by != "" && !named[to.by] {
+			// The way back stays last: it is copied from here.
+			text = strings.Replace(text, "this command", "while this command ran, something", 1)
+			text = strings.Replace(text, back, "Nothing in the command names this work, so another chat or program may have done this on purpose: put it back only if your command did it. "+back, 1)
+		}
 		c.Tell = append(c.Tell, message{To: to.by, At: now, Text: "hov-guard: " + text})
 	}
 	record(quiet, "kept quietly")
@@ -855,10 +862,11 @@ func (c *checkout) keep(ev Event, lost []loss) {
 
 // whose gives the command that took a file: the one that has just run, or one
 // that has not come back, when that is the one that names the file or the only one
-// there is. ran is false when it was none.
-func (c *checkout) whose(ev Event, path string, after bool) (took Event, ran bool) {
+// there is. ran is false when it was none, and named when the command has the file in it, or
+// removes whatever is there.
+func (c *checkout) whose(ev Event, path string, after bool) (took Event, ran, named bool) {
 	if after && c.spells(ev.Command, path) {
-		return ev, true
+		return ev, true, true
 	}
 	var others []run
 	for _, one := range c.Busy {
@@ -868,13 +876,13 @@ func (c *checkout) whose(ev Event, path string, after bool) (took Event, ran boo
 	}
 	for _, one := range others {
 		if c.spells(one.Command, path) {
-			return Event{Session: one.By, Command: one.Command}, true
+			return Event{Session: one.By, Command: one.Command}, true, true
 		}
 	}
 	if !after && len(others) == 1 {
-		return Event{Session: others[0].By, Command: others[0].Command}, true
+		return Event{Session: others[0].By, Command: others[0].Command}, true, sweeps.MatchString(others[0].Command)
 	}
-	return ev, after
+	return ev, after, after && sweeps.MatchString(ev.Command)
 }
 
 // spells reports a command that has the name of a file in it, or of a folder it is in, or a
@@ -901,6 +909,7 @@ var (
 	discards = regexp.MustCompile(`\bgit\b[^\n;|&]*\s(?:reset|checkout|restore|switch)\b`)
 	// Work can be in a commit in other words, when a hook of the project writes it anew.
 	commits  = regexp.MustCompile(`\bgit\b[^\n;|&]*\scommit\b`)
+	sweeps   = regexp.MustCompile(`\b(?:rm|shred|trash)\b[^\n;|&]*\s["']?(?:\./?|(?:\./)?\*[^\s/]*)["']?(?:$|[\s;|&)])|\bfind\b[^\n|&]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|\bxargs\b[^\n;|&]*\brm\b`)
 	removing = regexp.MustCompile(`\b(?:rm|rmdir|rmtree|rmSync|unlink|shred|truncate|trash|remove|removedirs|delete)\b`)
 )
 

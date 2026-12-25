@@ -35,7 +35,8 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --output) target="$2"; shift 2 ;;
     https://*) url="$1"; shift ;;
-    --fail|--location|--silent|--show-error) shift ;;
+    --fail|--location|--silent|--show-error|--retry-all-errors) shift ;;
+    --retry|--connect-timeout|--max-time) shift 2 ;;
     *) exit 90 ;;
   esac
 done

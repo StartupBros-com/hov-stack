@@ -8,7 +8,7 @@ install_asset() {
   local command_name="$1" url="$2" sha="$3"
   local target="$bin_dir/$command_name"
   local download="$target.download"
-  curl --fail --location --silent --show-error "$url" --output "$download"
+  curl --retry 4 --retry-all-errors --connect-timeout 20 --max-time 120 --fail --location --silent --show-error "$url" --output "$download"
   printf '%s  %s\n' "$sha" "$download" | sha256sum --check --status
   chmod +x "$download"
   mv "$download" "$target"
@@ -22,7 +22,7 @@ install_asset yq \
   'c7a1278e6bbc4924f41b56db838086c39d13ee25dcb22089e7fbf16ac901f0d4'
 
 archive="$RUNNER_TEMP/shellcheck-v0.11.0.linux.x86_64.tar.gz"
-curl --fail --location --silent --show-error \
+curl --retry 4 --retry-all-errors --connect-timeout 20 --max-time 120 --fail --location --silent --show-error \
   'https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz' \
   --output "$archive"
 printf '%s  %s\n' \
@@ -32,7 +32,7 @@ tar -xzf "$archive" -C "$RUNNER_TEMP"
 cp "$RUNNER_TEMP/shellcheck-v0.11.0/shellcheck" "$bin_dir/shellcheck"
 
 archive="$RUNNER_TEMP/actionlint_1.7.12_linux_amd64.tar.gz"
-curl --fail --location --silent --show-error \
+curl --retry 4 --retry-all-errors --connect-timeout 20 --max-time 120 --fail --location --silent --show-error \
   'https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz' \
   --output "$archive"
 printf '%s  %s\n' \

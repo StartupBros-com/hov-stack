@@ -136,6 +136,12 @@ grep -q 'v4-symlink' "$BIN" && ok || bad 'symlinked checkout did not install reb
 out=$(bash "$SCRIPT" --check --repo "$LINK_REPO" --bin "$BIN" --state-dir "$STATE" 2>&1)
 has 'symlinked checkout passes --check' "$out" 'hov-search: OK ('
 
+# ~/.claude/scripts is a link into the checkout: run through it, the checkout is still found.
+mkdir -p "$TMP/linked"
+ln -s "$REPO/scripts" "$TMP/linked/scripts"
+out=$(bash "$TMP/linked/scripts/install-hov-search.sh" --check --bin "$TMP/none" --state-dir "$STATE" 2>&1) || true
+has 'run through a linked scripts folder' "$out" 'hov-search: MISSING'
+
 if [ "$fail" -eq 0 ]; then
   echo "ok — install-hov-search: $pass/$((pass + fail)) assertions passed"
 else

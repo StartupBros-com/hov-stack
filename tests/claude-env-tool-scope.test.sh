@@ -539,6 +539,15 @@ esac
 
 bash "$REPO/tests/claude-env-peer-scope-live.sh" || bad 'live manager peer fallback'
 
+# gh does not see an agent (its tip about `gh event listen`), and keeps its arguments and status.
+printf '#!/bin/bash\necho "${AI_AGENT-}${CLAUDECODE-}|$#|$2"; exit 7\n' >"$TMP/bin/gh" && chmod +x "$TMP/bin/gh"
+said=$(HOV_STACK_TOOL_RESCOPE=off AI_AGENT=a CLAUDECODE=1 PATH="$TMP/bin:$PATH" HOME="$TMP/home" bash -c '. "$1"; gh pr "a b"; echo "$?|$CLAUDECODE"' _ "$ENVFILE" 2>&1)
+is_eq "$said" $'|2|a b\n7|1' "gh runs without the agent's marks, and only gh"
+said=$(HOV_STACK_TOOL_RESCOPE=off PATH="$TMP/bin:$PATH" HOME="$TMP/home" bash -O expand_aliases -c 'alias gh="echo mine"
+. "$1"
+eval "gh x"; unalias gh; rm "$2"; PATH=${2%/gh}; . "$1"; command -v gh || echo none' _ "$ENVFILE" "$TMP/bin/gh" 2>&1)
+is_eq "$said" $'mine x\nnone' "an alias of gh is left alone, and a missing gh stays missing"
+
 if [ "$fail" -eq 0 ]; then
   echo "ok — claude-env tool scope: $pass/$((pass + fail)) assertions passed, $skipped skipped"
 else
