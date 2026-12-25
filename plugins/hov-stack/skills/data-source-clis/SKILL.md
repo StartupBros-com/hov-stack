@@ -273,6 +273,7 @@ Agents should spell reads as `wacli --store <store> --read-only --json ...`, wit
 
 - **Colab** has no Docker daemon. Keep deepfakes, face swaps, proxies, web serving and `rclone` off it: they get the runtime or the account cut off. It refused 14 of our first 24 jobs, every H100 among them, so have the next venue ready. Past 64 MiB of input, `dataset-put` it once and pass `--dataset`.
 - **Azure**, where the venue has `gpu_jobs`: an A100 (80 GB) or a T4, started in 2 to 3 minutes. `pip install` works, `apt` does not. The outputs are saved every 5 minutes and when the job is cut off or cancelled. CPU work on that credit is a VM instead: the size and region `prices --cores` names, inside the group `stamp` prints, deleted with that group.
+- **To label or score with your own model, put the server and the script that calls it in one job**, with the data as `--input`: nothing outside can call a job. On Azure's A100 a 27B model (31 GB) was downloaded, loaded and answering 7 minutes after the command began. Only when another machine must call the model, use a Nebius job with `--container-port` or a Modal app, which are credit too.
 
 ### vast.ai — `vastai` and `vast-ssh`
 
