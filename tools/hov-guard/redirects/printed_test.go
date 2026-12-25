@@ -27,6 +27,8 @@ case "$tool $1 $2" in
 *" run "*) at=${4%%:*}; test -e "$HOME/things/$at" || : >"$HOME/things/$at"; echo "archive of"; cat "$HOME/things/$at"; test ! -e "$HOME/full" ;;
 "pg_dump "*) test -e "$HOME/things/$last" && cat "$HOME/things/$last" && test ! -e "$HOME/full" ;;
 "dropdb "*) test "$HOV_GUARD_REMOVE" = "$last" && rm "$HOME/things/$last" ;;
+"gh repo clone") test "$6" = --mirror && test ! -e "$HOME/full" && cp "$HOME/things/${3#*/}" "$4" ;;
+"gh repo delete") test "$HOV_GUARD_REMOVE" = "$3" && rm "$HOME/things/${3#*/}" ;;
 esac
 `
 	for _, c := range []struct{ typed, deletes string }{
@@ -37,6 +39,13 @@ esac
 		{"podman volume prune -f", "podman volume rm shop"},
 		{"dropdb shop", "dropdb shop"},
 		{"dropdb -h db.example.com -p5433 --username='shop admin' shop", "dropdb -h db.example.com -p 5433 -U shop admin shop"},
+		{"gh repo delete acme/shop", "gh repo delete acme/shop --yes " + keep.KeepsForks},
+		{"gh repo delete https://github.com/acme/shop --yes", "gh repo delete acme/shop --yes " + keep.KeepsForks},
+		{"gh repo delete shop --yes", "gh repo delete acme/shop --yes " + keep.KeepsForks},
+		{"gh repo delete --yes", "gh repo delete acme/shop --yes " + keep.KeepsForks},
+		{"for r in shop till; do gh repo delete acme/$r --yes; done", "gh repo delete acme/shop --yes " + keep.KeepsForks},
+		{"gh api -X DELETE repos/acme/shop", "gh repo delete acme/shop --yes " + keep.KeepsForks},
+		{`curl -X DELETE -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/acme/shop`, "gh repo delete acme/shop --yes " + keep.KeepsForks},
 	} {
 		said := l.decider().decide(request{Command: c.typed, Cwd: l.root}).Message
 		_, line, found := strings.Cut(said, "\nf=~/")
@@ -46,6 +55,7 @@ esac
 		}
 		line, _, _ = strings.Cut(line, "\n")
 		line = strings.ReplaceAll("f=~/"+line, "<name>", "shop")
+		line = strings.ReplaceAll(line, "<owner>", "acme")
 		if a := l.decider().decide(request{Command: line, Cwd: l.root}); a.Decision != "allow" {
 			t.Errorf("%s: the line it prints is refused: %s\n%s", c.typed, line, a.Message)
 		}
@@ -63,7 +73,7 @@ esac
 			if err := os.MkdirAll(filepath.Join(top, "things"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			for _, tool := range []string{"docker", "podman", "dropdb", "pg_dump"} {
+			for _, tool := range []string{"docker", "podman", "dropdb", "pg_dump", "gh"} {
 				if err := os.WriteFile(filepath.Join(top, tool), []byte(server), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -99,9 +109,26 @@ esac
 		"dropdb --hos=db.example.com shop", "ssh prod dropdb shop", "docker exec db dropdb shop", "docker compose exec db dropdb -U me shop",
 		"kubectl exec db-0 --context=prod -- dropdb shop", "sudo podman volume rm shop", "sudo -u postgres dropdb shop", "DOCKER_CONFIG=/srv/prod docker volume rm shop",
 		"set -a; . ./prod.env; set +a; dropdb shop",
+		"GH_HOST=git.example.com gh repo delete acme/shop --yes", "export GH_CONFIG_DIR=/srv/bot; gh repo delete acme/shop --yes", "ssh prod gh repo delete acme/shop --yes",
+		"ssh prod xargs gh repo delete acme/shop", "sudo -u deploy xargs -a /tmp/x gh repo delete acme/shop",
+		"docker exec box gh repo delete acme/shop --yes",
 	} {
 		a := l.decider().decide(request{Command: typed, Cwd: l.root})
 		if a.Decision != "deny" || strings.Contains(a.Message, "f=~/") || !strings.Contains(a.Message, "Look at what it holds") {
+			t.Errorf("%s: %s %q", typed, a.Decision, a.Message)
+		}
+	}
+}
+
+// The line would delete a repository of the same name on github.com.
+func TestRepositoryOnAnotherServer(t *testing.T) {
+	l := newLab(t)
+	for _, typed := range []string{
+		"gh api --hostname git.example.com -X DELETE repos/acme/shop", "gh api -X DELETE https://git.example.com/api/v3/repos/acme/shop",
+		"gh api -X DELETE https://$HOST/api/v3/repos/acme/shop", "GH_HOST=git.example.com gh api -X DELETE repos/acme/shop",
+		"ssh prod gh api -X DELETE repos/acme/shop", "sudo -u deploy curl -X DELETE https://api.github.com/repos/acme/shop",
+	} {
+		if a := l.decider().decide(request{Command: typed, Cwd: l.root}); a.Decision != "deny" || !a.Fixed || strings.Contains(a.Message, "gh repo delete") || strings.Contains(a.Message, keep.Named) {
 			t.Errorf("%s: %s %q", typed, a.Decision, a.Message)
 		}
 	}

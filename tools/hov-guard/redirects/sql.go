@@ -155,8 +155,11 @@ func (d *decider) boxed(run running, words int, written string) {
 	defer func(was func() bool) { contained = was }(contained)
 	contained = func() bool { return true }
 	d.framework(run, written, "")
-	if run.name == "dropdb" {
+	switch run.name {
+	case "dropdb":
 		d.dropdb(run)
+	case "gh":
+		d.github(run, shellInputData{})
 	}
 }
 

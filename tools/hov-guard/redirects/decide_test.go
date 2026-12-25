@@ -193,7 +193,7 @@ func (l lab) check(t *testing.T, cases []decideCase) {
 			t.Errorf("%s: %q gave fixed=%v, want %s", c.name, c.command, a.Fixed, c.fixed)
 		case want == "deny" && !strings.HasPrefix(a.Message, "hov-guard refused this command before it ran."):
 			t.Errorf("%s: the refusal opens with %q", c.name, a.Message)
-		case strings.Contains(a.Message, keep.Named+"=") && !strings.Contains(a.Message, "Look at what it holds before you delete it") && !strings.Contains(a.Message, `test -s "$f" && `+keep.Named):
+		case strings.Contains(a.Message, keep.Named+"=") && !strings.Contains(a.Message, "Look at what it holds before you delete it") && !strings.Contains(a.Message, `test -s "$f" && `+keep.Named) && !strings.Contains(a.Message, `"$f" -- --mirror && `+keep.Named):
 			t.Errorf("%s: the refusal prints a way past it that neither copies nor looks first: %q", c.name, a.Message)
 		}
 	}
@@ -867,7 +867,26 @@ func TestDecideInfrastructure(t *testing.T) {
 		{"protection off", "", "hcloud server disable-protection web1 delete rebuild", ruleCloud, "", "fixed"},
 		{"a server list", "", "hcloud server list -o json", "", "", ""},
 		{"protection on", "", "hcloud server enable-protection web1 delete", "", "", ""},
-		{"a repository", "", "gh repo delete example/site --yes", ruleRepo, "", "fixed"},
+		{"a repository", "", "gh repo delete example/site --yes", ruleRepo, "", "override"},
+		{"a repository on purpose", "", "HOV_GUARD_REMOVE=example/site gh repo delete example/site --yes --accept-cascading-deletion-of-private-forks=false", "", "", ""},
+		{"a repository on purpose, by its page", "", "HOV_GUARD_REMOVE=example/site gh repo delete https://github.com/example/site.git --confirm --accept-cascading-deletion-of-private-forks=false", "", "", ""},
+		{"another repository on purpose", "", "HOV_GUARD_REMOVE=example/site gh repo delete example/shop --yes --accept-cascading-deletion-of-private-forks=false", ruleRepo, "", "override"},
+		{"a repository on purpose, its name in a variable", "", `HOV_GUARD_REMOVE=example/site gh repo delete "$R" --yes --accept-cascading-deletion-of-private-forks=false`, ruleRepo, "", "override"},
+		{"a repository on purpose, with what a variable holds", "", `HOV_GUARD_REMOVE=example/site gh repo delete example/site $ALSO --yes --accept-cascading-deletion-of-private-forks=false`, ruleRepo, "", "override"},
+		{"a repository on purpose, its owner left out", "", "HOV_GUARD_REMOVE=site gh repo delete site --yes --accept-cascading-deletion-of-private-forks=false", ruleRepo, "", "override"},
+		{"a repository, in a container", "", "docker exec box gh repo delete example/site --yes", ruleRepo, "", "override"},
+		{"a repository on purpose, in a container", "", "HOV_GUARD_REMOVE=example/site docker exec box gh repo delete example/site --yes --accept-cascading-deletion-of-private-forks=false", "", "", ""},
+		{"this repository on purpose", "", "HOV_GUARD_REMOVE=example/site gh repo delete --yes --accept-cascading-deletion-of-private-forks=false", ruleRepo, "", "override"},
+		{"a repository on purpose, with its forks", "", "HOV_GUARD_REMOVE=example/site gh repo delete example/site --yes --accept-cascading-deletion-of-private-forks", ruleRepo, "", "fixed"},
+		{"a repository on purpose, its forks not spoken of", "", "HOV_GUARD_REMOVE=example/site gh repo delete example/site --yes", ruleRepo, "", "override"},
+		{"a repository on purpose, with its forks in braces", "", "HOV_GUARD_REMOVE=example/site gh repo delete example/site --{yes,accept-cascading-deletion-of-private-forks}", ruleRepo, "", "fixed"},
+		{"a repository on purpose, an option in braces", "", "HOV_GUARD_REMOVE=example/site gh repo delete example/site -{-yes,-accept-cascading-deletion-of-private-forks}", ruleRepo, "", "fixed"},
+		{"a repository on purpose, an option in a variable", "", `HOV_GUARD_REMOVE=example/site gh repo delete example/site --yes "--$ALSO"`, ruleRepo, "", "fixed"},
+		{"a repository on purpose, an option from a file", "", `HOV_GUARD_REMOVE=example/site gh repo delete example/site --yes -$(cat also)`, ruleRepo, "", "fixed"},
+		{"a repository on purpose, from another machine", "", "HOV_GUARD_REMOVE=example/site ssh prod gh repo delete example/site --yes --accept-cascading-deletion-of-private-forks=false", "", "", ""},
+		{"more repositories from a list", "", "cat old.txt | HOV_GUARD_REMOVE=example/site xargs gh repo delete example/site --yes --accept-cascading-deletion-of-private-forks=false", ruleRepo, "", "override"},
+		{"repositories from a list", "", "cat old.txt | HOV_GUARD_REMOVE=example/site xargs -n1 gh repo delete --yes --accept-cascading-deletion-of-private-forks=false", ruleRepo, "", "override"},
+		{"a repository on purpose, by its address", "", "HOV_GUARD_REMOVE=example/site gh api -X DELETE repos/example/site", ruleRepo, "", "fixed"},
 		{"a repository view", "", "gh repo view example/site", "", "", ""},
 		{"help for a repository delete", "", "gh repo delete --help", "", "", ""},
 		{"help for a server delete", "", "hcloud server delete -h", "", "", ""},

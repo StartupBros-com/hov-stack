@@ -164,6 +164,79 @@ func (d *decider) migration(run running, set []*syntax.Assign, input shellInputD
 // Fields of a repository that say who can see it.
 var visibility = regexp.MustCompile(`(?i)^(?:visibility|private)=`)
 
+// repositoryLoss refuses `gh repo delete` for a repository that the command does not also
+// name in HOV_GUARD_REMOVE.
+func (d *decider) repositoryLoss(run running, args []string) {
+	const does = "`gh repo delete` deletes a repository on GitHub with its issues, pull requests and releases."
+	var names []string
+	spared := false
+	for _, arg := range args {
+		switch {
+		case arg == keep.KeepsForks:
+			spared = true
+		case arg == "--yes" || arg == "--confirm":
+		case strings.HasPrefix(arg, "-"): // the shell can still make another option of it: --{yes,accept...}
+			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does,
+				"The options let through with it are --yes, --confirm and "+keep.KeepsForks+". Set to true, that last one also deletes every fork, other people's too, and no copy of this one holds those.", askFirst)
+			return
+		default:
+			names = append(names, repositoryName(arg))
+		}
+	}
+	if spared && len(names) == 1 && names[0] != "" && d.onlyAsked(run, names) {
+		return
+	}
+	name := "<owner>/<name>"
+	if len(names) == 1 && names[0] != "" {
+		name = names[0]
+	}
+	way := keep.AfterClone(name)
+	if !run.hereOnGitHub() {
+		way = keep.Meant("delete one repository to a command, with its name written out, %s=%s in front of the whole command and %s at the end.", keep.Named, name, keep.KeepsForks)
+	}
+	d.refuse(answer{Rule: ruleRepo}, refused, does, way)
+}
+
+// repositoryByAddress refuses deleting a repository through GitHub's API, whatever the
+// command names. The API also deletes the forks of a private one, so what this offers is gh.
+func (d *decider) repositoryByAddress(run running, host, address string) {
+	const does = "A DELETE on repos/<owner>/<name> deletes that repository on GitHub with its issues, pull requests and releases."
+	if _, rest, ok := strings.Cut(address, "://"); ok {
+		host, address, _ = strings.Cut(rest, "/")
+	}
+	if host != "" && host != "github.com" && host != "api.github.com" || !run.hereOnGitHub() {
+		d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does, askFirst)
+		return
+	}
+	address, _, _ = strings.Cut(address, "?")
+	_, name, _ := strings.Cut("/"+address, "/repos/")
+	if name = repositoryName(name); name == "" {
+		name = "<owner>/<name>"
+	}
+	d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does, "It takes the forks of a private repository too, so it is not let through.", keep.AfterClone(name))
+}
+
+// repositoryName is a repository on GitHub as gh takes it and a line to paste can hold it,
+// or "" when the command does not write it out. Without its owner it is another one for
+// another login.
+func repositoryName(arg string) string {
+	if m := aRepository.FindStringSubmatch(arg); m != nil {
+		return strings.TrimSuffix(m[1], ".git")
+	}
+	return ""
+}
+
+var aRepository = regexp.MustCompile(`^(?:https://github\.com/)?((?:\w[\w.-]*/){1,2}[\w.-]*\w[\w.-]*)/?$`)
+
+// hereOnGitHub reports a command that a line of its own, typed in the same place, would
+// find the same server with.
+func (run running) hereOnGitHub() bool {
+	run.piped = false // more names, for the same gh
+	return run.plain() && !ghSet.MatchString(run.set)
+}
+
+var ghSet = regexp.MustCompile(`\bGH_(?:HOST|CONFIG_DIR)\b`)
+
 // githubLoss refuses deleting an issue, a gist or a release that the command does not
 // also name in HOV_GUARD_REMOVE.
 func (d *decider) githubLoss(run running, kind string, args []string) {
@@ -286,10 +359,10 @@ func (d *decider) curl(run running) {
 		}
 		deletes = strings.EqualFold(method, "DELETE")
 	}
-	if deletes && slices.ContainsFunc(args, func(arg string) bool {
+	if i := slices.IndexFunc(args, func(arg string) bool {
 		return strings.Contains(arg, "api.github.com/") && wholeRepository(arg)
-	}) {
-		d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, deletesRepository, askFirst)
+	}); deletes && i >= 0 {
+		d.repositoryByAddress(run, "", args[i])
 	}
 	for _, arg := range args {
 		if does := cloudCall(arg, deletes, d.typed); does != "" {

@@ -419,8 +419,6 @@ func (d *decider) volumes(run running) {
 	}
 }
 
-const deletesRepository = "A DELETE on repos/<owner>/<name> deletes that repository on GitHub with its issues, pull requests and releases."
-
 // github refuses deleting a repository, a release, an issue or a gist, changing who can
 // see a repository, and handing over a file of credentials.
 func (d *decider) github(run running, input shellInputData) {
@@ -460,14 +458,13 @@ func (d *decider) github(run running, input shellInputData) {
 			d.seen()
 		}
 		if args[1] == "delete" && !hasWord(run.args, "--help", "-h") {
-			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused,
-				"`gh repo delete` deletes a repository on GitHub with its issues, pull requests and releases.", askFirst)
+			d.repositoryLoss(run, args[2:])
 		}
 	case "api":
 		if slices.Contains(args, "graphql") {
 			d.asksToEnd(run, false, []string{"https://github.example/"}, append(slices.Clone(args), input.text()))
 		}
-		method, address, shows := "", "", false
+		method, address, host, shows := "", "", "", false
 		for args = args[1:]; len(args) > 0; {
 			if verb, rest, ok := valueOption(args, "-X", "--method"); ok {
 				method, args = strings.ToUpper(verb), rest
@@ -477,7 +474,11 @@ func (d *decider) github(run running, input shellInputData) {
 				shows, args = shows || visibility.MatchString(field), rest
 				continue
 			}
-			if _, rest, ok := valueOption(args, "-H", "--header", "-q", "--jq", "-t", "--template", "-p", "--preview", "--cache", "--hostname", "--input"); ok {
+			if name, rest, ok := valueOption(args, "--hostname"); ok {
+				host, args = name, rest
+				continue
+			}
+			if _, rest, ok := valueOption(args, "-H", "--header", "-q", "--jq", "-t", "--template", "-p", "--preview", "--cache", "--input"); ok {
 				args = rest
 				continue
 			}
@@ -490,8 +491,7 @@ func (d *decider) github(run running, input shellInputData) {
 			d.seen()
 		}
 		if method == "DELETE" && wholeRepository(address) {
-			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused,
-				deletesRepository, askFirst)
+			d.repositoryByAddress(run, host, address)
 		} else if m := oneOfARelease.FindStringSubmatch(address); method == "DELETE" && m != nil {
 			d.githubLoss(run, map[string]string{"gists/": "gist", "releases/": "release", "releases/assets/": "release file"}[m[1]], []string{m[2]})
 		} else if method == "DELETE" {
