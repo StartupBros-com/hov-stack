@@ -210,7 +210,7 @@ func setUp(t *testing.T, flags string) bench {
 			b.env = append(b.env, entry)
 		}
 	}
-	b.env = append(b.env, "PATH="+root+"/bin:"+os.Getenv("PATH"), "HOME="+root+"/home", "ROOT="+root+"/roots",
+	b.env = append(b.env, "PATH="+root+"/bin:"+os.Getenv("PATH"), "HOME="+root+"/home", "XDG_STATE_HOME="+root+"/home/.local/state", "ROOT="+root+"/roots",
 		"WORK_COPIES_DIR="+root+"/store", "HOV_GUARD_SAVER="+saver, "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
 	b.sh(b.repo, `git init -q -b main && echo old >tracked.txt && printf '.env\nnode_modules\n' >.gitignore &&
