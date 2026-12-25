@@ -584,10 +584,14 @@ fn apply_overlays_for_skill(
     Ok(())
 }
 
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
-    format!("{:x}", h.finalize())
+    hex(&h.finalize())
 }
 
 pub fn hash_compiled_tree(files: &BTreeMap<PathBuf, (Vec<u8>, u32)>) -> String {
@@ -599,7 +603,7 @@ pub fn hash_compiled_tree(files: &BTreeMap<PathBuf, (Vec<u8>, u32)>) -> String {
         h.update((bytes.len() as u64).to_le_bytes());
         h.update(bytes);
     }
-    format!("{:x}", h.finalize())
+    hex(&h.finalize())
 }
 
 fn write_tree_atomically(

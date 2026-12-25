@@ -169,10 +169,10 @@ run "$TMP/root2" "$TMP/fake2" gsc check
 # ── 3. install builds the gsc venv; check then passes; a rerun is a no-op ────
 ROOT=$TMP/root3; VENV=$ROOT/.local/share/gsc-cli/venv
 run "$ROOT" "$TMP/fake3" gsc install
-[ "$status" -eq 0 ] && has "$out" "installed google-api-python-client==2.201.0 google-auth==2.62.0 into the gsc venv at $VENV" && ok || bad "gsc install should succeed ($status): $out"
+[ "$status" -eq 0 ] && has "$out" "installed google-api-python-client==2.204.1 google-auth==2.63.7 into the gsc venv at $VENV" && ok || bad "gsc install should succeed ($status): $out"
 [ -x "$VENV/bin/python" ] && ok || bad "the gsc venv has no python"
 has "$(cat "$TMP/fake3/log")" "venv --python 3.12 $VENV" && ok || bad "uv venv should be asked for Python 3.12 at $VENV"
-has "$(cat "$TMP/fake3/log")" "pip install --python $VENV/bin/python google-api-python-client==2.201.0 google-auth==2.62.0" && ok || bad "uv pip install should get the exact pins"
+has "$(cat "$TMP/fake3/log")" "pip install --python $VENV/bin/python google-api-python-client==2.204.1 google-auth==2.63.7" && ok || bad "uv pip install should get the exact pins"
 ! has "$(cat "$TMP/fake3/log")" "FD9 open" && ok || bad "the lock fd must be closed for uv"
 ! has "$(cat "$TMP/fake3/log")" "CWD $REPO" && ok || bad "uv must run from the scratch dir, not the caller's cwd"
 [ -f "$ROOT/.local/share/gsc-cli/.venv.install.lock" ] && [ ! -e "$VENV/.venv.install.lock" ] && ok || bad "the lock must sit beside the venv, not inside it"
@@ -191,7 +191,7 @@ run "$ROOT" "$TMP/fake4" gsc install
 [ "$status" -eq 1 ] && has "$out" "removed the venv this run created" && ok || bad "an install that misreports its version should fail and remove the new venv ($status): $out"
 [ ! -e "$VENV" ] && ok || bad "the venv this run created should be gone"
 python3 -m venv --without-pip "$VENV"
-FAKE_DIR=$TMP/fake4 PATH="$TMP/stub:$PATH" "$TMP/stub/uv" pip install --python "$VENV/bin/python" google-api-python-client==2.201.0 google-auth==2.62.0 >/dev/null 2>&1
+FAKE_DIR=$TMP/fake4 PATH="$TMP/stub:$PATH" "$TMP/stub/uv" pip install --python "$VENV/bin/python" google-api-python-client==2.204.1 google-auth==2.63.7 >/dev/null 2>&1
 marker=$VENV/keep-me; : >"$marker"
 rm -f "$TMP/fake4/report" "$TMP/fake4/log"
 run "$ROOT" "$TMP/fake4" gsc check

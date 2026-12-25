@@ -115,7 +115,7 @@ mkvenv() {
   rm -rf "$dir"; mkdir -p "${dir%/*}"
   python3 -m venv --without-pip "$dir" || { echo "no python venv" >&2; exit 1; }
   case $name in
-    gsc) set -- google-api-python-client==2.201.0 google-auth==2.62.0 pyasn1==0.5.0 cachetools==5.0.0 ;;
+    gsc) set -- google-api-python-client==2.204.1 google-auth==2.63.7 pyasn1==0.5.0 cachetools==5.0.0 ;;
     vastai) set -- vastai==1.8.3 pyasn1==0.5.0 cachetools==5.0.0 ;;
   esac
   "$TMP/bin/uv" pip sync --python "$dir/bin/python" <(printf '%s\n' "$@") >/dev/null
@@ -141,7 +141,7 @@ run() {
 reset
 out=$(VENV_INSTALL_TEST_MODE=1 VENV_INSTALL_TEST_ROOT="$ROOT" HOME="$TMP/home" bash "$TMP/$INSTALLER_REL/venv-install.sh" gsc show 2>&1); rc=$?
 is "$rc" 0 "show exit code: $out"
-is "$out" "$(printf '%s\t%s\t%s' "$GSC" "$ROOT/.local/share/gsc-cli/.venv.install.lock" "google-api-python-client==2.201.0 google-auth==2.62.0")" "gsc show line"
+is "$out" "$(printf '%s\t%s\t%s' "$GSC" "$ROOT/.local/share/gsc-cli/.venv.install.lock" "google-api-python-client==2.204.1 google-auth==2.63.7")" "gsc show line"
 out=$(VENV_INSTALL_TEST_MODE=1 VENV_INSTALL_TEST_ROOT="$ROOT" HOME="$TMP/home" bash "$TMP/$INSTALLER_REL/venv-install.sh" vastai show 2>&1)
 has "$out" "vastai==" "vastai show line"
 out=$(VENV_INSTALL_TEST_MODE=1 VENV_INSTALL_TEST_ROOT="$ROOT" HOME="$TMP/home" bash "$TMP/$INSTALLER_REL/venv-install.sh" gsc show install 2>&1); rc=$?
@@ -168,14 +168,14 @@ is "$rc" 0 "upgrade exit code: $out"
 has "$out" "UPGRADED gsc" "gsc upgrade reported"
 has "$out" "UPGRADED vastai" "vastai upgrade reported"
 v=$(vers "$GSC")
-has "$v" "google-auth==2.62.0" "pin google-auth moved: $v"
-has "$v" "google-api-python-client==2.201.0" "pin google-api-python-client moved: $v"
+has "$v" "google-auth==2.63.7" "pin google-auth moved: $v"
+has "$v" "google-api-python-client==2.204.1" "pin google-api-python-client moved: $v"
 has "$v" "pyasn1==0.6.1" "dependency pyasn1 not upgraded: $v"
 has "$v" "cachetools==5.5.0" "dependency cachetools not upgraded: $v"
 has "$(vers "$VAST")" "vastai==1.8.3" "vastai pin moved"
 has "$(vers "$VAST")" "pyasn1==0.6.1" "vastai dependency not upgraded"
 log=$(cat "$TMP/state/uv.log")
-has "$log" "google-api-python-client==2.201.0 google-auth==2.62.0 dry=0 exclude=20" "the apply did not carry the pins and a floor"
+has "$log" "google-api-python-client==2.204.1 google-auth==2.63.7 dry=0 exclude=20" "the apply did not carry the pins and a floor"
 case $log in *"dry=0 exclude=2020-01-01"*) bad "the apply ran under the stray exclude-newer, not the planned floor" ;; *) ok ;; esac
 is "$(cat "$TMP/state/syncs.log")" "" "a good upgrade rolled back"
 out=$(run "$SCRIPT" gsc); has "$out" "current" "a second run finds nothing left"
