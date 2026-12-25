@@ -39,7 +39,6 @@ const { spawn, spawnSync } = require('node:child_process');
 const REAL_SELF = fs.realpathSync(__filename);
 const REPO_ROOT = path.resolve(path.dirname(REAL_SELF), '..');
 const outsideRead = require(path.join(REPO_ROOT, 'hooks', 'lib', 'outside-read.js'));
-const compactAnchors = require(path.join(REPO_ROOT, 'hooks', 'lib', 'compact-anchors.js'));
 
 const MODES = new Set(['plan', 'stuck', 'verify']);
 const LANES = new Set(['auto', 'astra', 'neon', 'fable', 'mythos', 'opus', 'grok', 'deep-think']);
@@ -1124,85 +1123,8 @@ function readGitDiff(diffSpec, cwd, dropAgentLines, skipPaths = []) {
   };
 }
 
-function fitListLine(prefix, items, sep, suffix, baseOverflow, maxChars, keepTail = false) {
-  if (!items.length || maxChars <= points(prefix) + points(suffix) + 4) return '';
-  const kept = items.slice();
-  let extra = baseOverflow || 0;
-  const render = () => {
-    if (keepTail) {
-      const more = extra > 0 ? `+${extra} earlier${kept.length ? sep : ''}` : '';
-      return `${prefix}${more}${kept.join(sep)}${suffix}`;
-    }
-    const more = extra > 0 ? `${kept.length ? sep : ''}+${extra} more` : '';
-    return `${prefix}${kept.join(sep)}${more}${suffix}`;
-  };
-  let line = render();
-  while (points(line) > maxChars && kept.length > 0) {
-    if (keepTail) kept.shift();
-    else kept.pop();
-    extra += 1;
-    line = render();
-  }
-  if (!kept.length) return '';
-  return points(line) <= maxChars ? line : '';
-}
-
 function buildFallbackAnchors(transcript, cwd, env, dropAgentLines, skip = []) {
-  if (typeof outsideRead.buildAnchorsSection === 'function') {
-    return outsideRead.buildAnchorsSection(transcript, cwd, env, { dropAgentLines, skip, anchorsBudget: ANCHORS_CAP });
-  }
-  try {
-    const keepItem = (s) => typeof s === 'string' && s !== ''
-      && !dropAgentLines.some((re) => re.test(s))
-      && !skip.some((part) => part && s.includes(part));
-    const redact = (s) => s.replace(MAIL_RE, '[address]');
-    const git = cwd ? compactAnchors.extractGitAnchor(cwd) : null;
-    const tr = transcript ? compactAnchors.extractTranscriptAnchors(transcript, cwd || '', env) : null;
-    if (!git && !tr) return '';
-
-    let section = '# Part 2b. Mechanical workspace and check anchors (read-only facts from git and tool results)\n\n';
-    let added = 0;
-    const room = () => Math.max(0, ANCHORS_CAP - points(section) - 2);
-    const append = (line) => {
-      if (!line) return;
-      if (points(line) <= room()) {
-        section += line + '\n';
-        added += 1;
-      }
-    };
-
-    if (git) {
-      const parts = [];
-      if (git.branch && keepItem(git.branch)) parts.push(`branch=${redact(git.branch)}`);
-      if (git.head) parts.push(`head=${git.head}`);
-      if (parts.length) append(`- repo: ${parts.join(' ')}`);
-    }
-    if (tr) {
-      const checks = (tr.checks || []).filter((c) => c && keepItem(c.cmd)).map((c) => `[${c.status}] ${redact(c.cmd)}`);
-      if (checks.length) {
-        append(fitListLine('- recent_checks (tool exit status only, not proof tests passed): ', checks, '; ', '', 0, room(), true));
-      }
-      const refs = (tr.refs || []).filter(keepItem);
-      if (refs.length) {
-        append(fitListLine('- refs: ', refs, ', ', '', 0, room()));
-      }
-    }
-    if (git) {
-      const dirty = (git.dirty || []).filter(keepItem).map(redact);
-      if (dirty.length) {
-        append(fitListLine('- dirty: [', dirty, ', ', ']', git.dirtyOverflow || 0, room()));
-      }
-    }
-    if (tr) {
-      const activeFiles = (tr.activeFiles || []).filter(keepItem).map(redact);
-      if (activeFiles.length) {
-        append(fitListLine('- active_files: ', activeFiles, ', ', '', 0, room()));
-      }
-    }
-    return added > 0 ? section + '\n' : '';
-  } catch {
-    return '';
-  }
+  return outsideRead.buildAnchorsSection(transcript, cwd, env, { dropAgentLines, skip, anchorsBudget: ANCHORS_CAP });
 }
 
 function validateTranscriptPath(rawPath, skipPaths = [], opts = {}) {
