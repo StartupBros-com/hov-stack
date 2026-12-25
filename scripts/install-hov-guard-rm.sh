@@ -13,7 +13,7 @@
 # check only when HOV_GUARD_COMMANDS=on (hooks/PreToolUse/hov-guard.js).
 #
 # Usage:
-#   bash scripts/install-hov-guard-rm.sh [--if-stale|--check] [--best-effort]
+#   bash scripts/install-hov-guard-rm.sh [--if-stale|--check] [--best-effort] [--if-wanted]
 #                                        [--dir PATH] [--decide PATH] [--repo PATH] [--go PATH]
 set -euo pipefail
 
@@ -30,6 +30,7 @@ DECIDE=${HOV_GUARD_DECIDE:-}
 GO_BIN=${GO:-}
 MODE=if-stale
 BEST_EFFORT=0
+IF_WANTED=0
 
 usage() {
   cat <<'EOF'
@@ -39,6 +40,8 @@ Options:
   --if-stale     Build, and install each file that differs from the installed one (default)
   --check        Build and compare without installing (exit 0 current, 1 missing or stale)
   --best-effort  Exit 0 with a skipped message when there is no go to build with
+  --if-wanted    Do nothing, and say nothing, unless the rm stand-in is installed already or
+                 hov-guard is switched on, here or in the overlay's env file
   --dir PATH     Folder that receives `rm` and `git` (default: ~/.local/lib/hov-guard/bin)
   --decide PATH  File the command check is installed as (default: `decide` next to that
                  folder, which is where the hook looks unless HOV_GUARD_DECIDE names another)
@@ -53,6 +56,7 @@ while [ $# -gt 0 ]; do
     --if-stale) MODE=if-stale ;;
     --check) MODE=check ;;
     --best-effort) BEST_EFFORT=1 ;;
+    --if-wanted) IF_WANTED=1 ;;
     --dir|--decide|--repo|--go)
       [ $# -ge 2 ] || { echo "install-hov-guard-rm: $1 requires a path" >&2; exit 2; }
       case "$1" in --dir) DEST=$2 ;; --decide) DECIDE=$2 ;; --repo) REPO=$2 ;; --go) GO_BIN=$2 ;; esac
@@ -72,6 +76,17 @@ case $DEST in
 esac
 
 DEST=${DEST%/}
+
+# Switched on without its program, the command check refuses what it would have asked it
+# about, and to an agent that includes the command that runs this script.
+wanted() {
+  [ ! -x "$DEST/rm" ] || return 0
+  [ "${HOV_GUARD_RM-}" != on ] && [ "${HOV_GUARD_COMMANDS-}" != on ] || return 0
+  grep -qsE "^[[:space:]]*(export[[:space:]]+)?HOV_GUARD_(RM|COMMANDS)=[\"']?on[\"']?([[:space:];#]|\$)" \
+    "${HOV_STACK_OVERLAY:-${XDG_CONFIG_HOME:-$HOME/.config}/hov-stack}/env"
+}
+if [ "$IF_WANTED" -eq 1 ] && ! wanted; then exit 0; fi
+
 # Reject bad explicit arguments before making changes. An obstruction at the
 # implicit checker location must not prevent a routine stand-in update.
 DEFAULT_DECIDE=0
