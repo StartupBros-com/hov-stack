@@ -41,8 +41,10 @@ const RESPONSE_LIMIT: u64 = 256 * 1024 * 1024;
 
 static SHARED_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
+/// No proxy, whatever the environment names. ureq 3 takes `HTTP_PROXY` and its kin by default,
+/// and it would send transcript text and the API key there even for a server on this machine.
 fn shared_http_agent() -> &'static ureq::Agent {
-    SHARED_HTTP_AGENT.get_or_init(ureq::Agent::new_with_defaults)
+    SHARED_HTTP_AGENT.get_or_init(|| ureq::Agent::config_builder().proxy(None).build().into())
 }
 
 const MAGIC_V1: &[u8; 8] = b"HOVVEC01";
@@ -1376,6 +1378,20 @@ mod tests {
         let got = embed_batch(&openai_call(&url), &["a".to_string()]).unwrap();
         assert_eq!(got, vec![vec![2.0f32]]);
         assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    /// The agent is built once per process, so this runs another embed test in a child whose
+    /// environment names a proxy that nothing listens on.
+    #[test]
+    fn embed_ignores_a_proxy_named_in_the_environment() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "vectors::tests::embed_retries_a_server_error"]);
+        for name in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            child.env(name, "http://127.0.0.1:9");
+        }
+        let out = child.env_remove("NO_PROXY").env_remove("no_proxy").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
     #[test]
