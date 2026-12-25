@@ -1262,6 +1262,29 @@ def _record_unique(items: list[str], value: str) -> None:
         items.append(value)
 
 
+def _record_tool_result(ps: ParsedSession, tname: str, targs: Any, out_text: str, is_err: bool) -> None:
+    if tname in SHELL_TOOLS:
+        cmd = _extract_shell_command(tname, targs)
+        if cmd:
+            ps.commands_run.append(
+                CommandRecord(
+                    tool=tname,
+                    command=cmd,
+                    output=out_text,
+                    is_error=is_err or bool(ERROR_SIGNAL_RE.search(out_text[:500])),
+                )
+            )
+    elif is_err and out_text:
+        ps.commands_run.append(
+            CommandRecord(
+                tool=tname,
+                command=_tool_target(targs) or tname,
+                output=out_text,
+                is_error=True,
+            )
+        )
+
+
 def _merge_assistant_turn(turns: list[Turn], text: str, ts: int, tool_notes: list[str]) -> None:
     clean = text.strip()
     if not clean and not tool_notes:
@@ -1364,26 +1387,7 @@ def parse_claude_session(cand: SessionCandidate) -> ParsedSession:
                 tname, tinput = tool_calls.get(tid, ("tool", {}))
                 is_err = bool(b.get("is_error"))
                 out_text = SYSTEM_REMINDER_RE.sub("", _flat_text(b.get("content"))).strip()
-                if tname in SHELL_TOOLS:
-                    cmd = _extract_shell_command(tname, tinput)
-                    if cmd:
-                        ps.commands_run.append(
-                            CommandRecord(
-                                tool=tname,
-                                command=cmd,
-                                output=out_text,
-                                is_error=is_err or bool(ERROR_SIGNAL_RE.search(out_text[:500])),
-                            )
-                        )
-                elif is_err and out_text:
-                    ps.commands_run.append(
-                        CommandRecord(
-                            tool=tname,
-                            command=_tool_target(tinput) or tname,
-                            output=out_text,
-                            is_error=True,
-                        )
-                    )
+                _record_tool_result(ps, tname, tinput, out_text, is_err)
         elif rtype == "assistant":
             texts: list[str] = []
             notes: list[str] = []
@@ -1710,26 +1714,7 @@ def parse_omp_session(cand: SessionCandidate) -> ParsedSession:
             tname, targs = tool_calls.get(tid, (str(msg.get("toolName") or "tool"), {}))
             is_err = bool(msg.get("isError") or msg.get("is_error"))
             out_text = SYSTEM_REMINDER_RE.sub("", _flat_text(content)).strip()
-            if tname in SHELL_TOOLS:
-                cmd = _extract_shell_command(tname, targs)
-                if cmd:
-                    ps.commands_run.append(
-                        CommandRecord(
-                            tool=tname,
-                            command=cmd,
-                            output=out_text,
-                            is_error=is_err or bool(ERROR_SIGNAL_RE.search(out_text[:500])),
-                        )
-                    )
-            elif is_err and out_text:
-                ps.commands_run.append(
-                    CommandRecord(
-                        tool=tname,
-                        command=_tool_target(targs) or tname,
-                        output=out_text,
-                        is_error=True,
-                    )
-                )
+            _record_tool_result(ps, tname, targs, out_text, is_err)
 
     _finalize_stop_state(ps, last_interrupt=last_interrupt, last_error=last_error)
     if (not ps.title or ps.title == "(untitled)") and ps.goal:
