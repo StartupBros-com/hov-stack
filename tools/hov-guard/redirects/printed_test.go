@@ -45,7 +45,7 @@ esac
 		{"gh repo delete --yes", "gh repo delete acme/shop --yes " + keep.KeepsForks},
 		{"for r in shop till; do gh repo delete acme/$r --yes; done", "gh repo delete acme/shop --yes " + keep.KeepsForks},
 		{"gh api -X DELETE repos/acme/shop", "gh repo delete acme/shop --yes " + keep.KeepsForks},
-		{"curl -X DELETE https://api.github.com/repos/acme/shop", "gh repo delete acme/shop --yes " + keep.KeepsForks},
+		{`curl -X DELETE -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/repos/acme/shop`, "gh repo delete acme/shop --yes " + keep.KeepsForks},
 	} {
 		said := l.decider().decide(request{Command: c.typed, Cwd: l.root}).Message
 		_, line, found := strings.Cut(said, "\nf=~/")
@@ -109,7 +109,7 @@ esac
 		"dropdb --hos=db.example.com shop", "ssh prod dropdb shop", "docker exec db dropdb shop", "docker compose exec db dropdb -U me shop",
 		"kubectl exec db-0 --context=prod -- dropdb shop", "sudo podman volume rm shop", "sudo -u postgres dropdb shop", "DOCKER_CONFIG=/srv/prod docker volume rm shop",
 		"set -a; . ./prod.env; set +a; dropdb shop",
-		"GH_HOST=git.example.com gh repo delete acme/shop --yes", "export GH_TOKEN=$OTHER; gh repo delete shop --yes", "ssh prod gh repo delete acme/shop --yes",
+		"GH_HOST=git.example.com gh repo delete acme/shop --yes", "export GH_CONFIG_DIR=/srv/bot; gh repo delete acme/shop --yes", "ssh prod gh repo delete acme/shop --yes",
 		"ssh prod xargs gh repo delete acme/shop", "sudo -u deploy xargs -a /tmp/x gh repo delete acme/shop",
 		"docker exec box gh repo delete acme/shop --yes",
 	} {

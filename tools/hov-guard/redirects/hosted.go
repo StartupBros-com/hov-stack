@@ -169,18 +169,21 @@ var visibility = regexp.MustCompile(`(?i)^(?:visibility|private)=`)
 func (d *decider) repositoryLoss(run running, args []string) {
 	const does = "`gh repo delete` deletes a repository on GitHub with its issues, pull requests and releases."
 	var names []string
+	spared := false
 	for _, arg := range args {
 		switch {
-		case arg == "--yes" || arg == "--confirm" || arg == keep.KeepsForks:
+		case arg == keep.KeepsForks:
+			spared = true
+		case arg == "--yes" || arg == "--confirm":
 		case strings.HasPrefix(arg, "-"): // the shell can still make another option of it: --{yes,accept...}
 			d.refuse(answer{Rule: ruleRepo, Fixed: true}, refused, does,
-				"Only --yes is let through with it. With --accept-cascading-deletion-of-private-forks it also deletes every fork, other people's too, and no copy of this one holds those.", askFirst)
+				"The options let through with it are --yes, --confirm and "+keep.KeepsForks+". Set to true, that last one also deletes every fork, other people's too, and no copy of this one holds those.", askFirst)
 			return
 		default:
 			names = append(names, repositoryName(arg))
 		}
 	}
-	if len(names) == 1 && names[0] != "" && d.onlyAsked(run, names) {
+	if spared && len(names) == 1 && names[0] != "" && d.onlyAsked(run, names) {
 		return
 	}
 	name := "<owner>/<name>"
@@ -189,7 +192,7 @@ func (d *decider) repositoryLoss(run running, args []string) {
 	}
 	way := keep.AfterClone(name)
 	if !run.hereOnGitHub() {
-		way = keep.Meant("write its name in front of the whole command: %s=%s.", keep.Named, name)
+		way = keep.Meant("delete one repository to a command, with its name written out, %s=%s in front of the whole command and %s at the end.", keep.Named, name, keep.KeepsForks)
 	}
 	d.refuse(answer{Rule: ruleRepo}, refused, does, way)
 }
@@ -232,7 +235,7 @@ func (run running) hereOnGitHub() bool {
 	return run.plain() && !ghSet.MatchString(run.set)
 }
 
-var ghSet = regexp.MustCompile(`\b(?:GH|GITHUB)_[A-Z]`)
+var ghSet = regexp.MustCompile(`\bGH_(?:HOST|CONFIG_DIR)\b`)
 
 // githubLoss refuses deleting an issue, a gist or a release that the command does not
 // also name in HOV_GUARD_REMOVE.
