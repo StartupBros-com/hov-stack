@@ -346,7 +346,7 @@ function standInComing(shell, env = process.env) {
 }
 
 function unanswered(command, why, shell, rules) {
-  const repair = 'Repair it with `scripts/install-hov-guard-rm.sh` from the hov-stack checkout, or tell the person you work for.';
+  const repair = 'Repair it with `./setup --update` from the hov-stack checkout, or tell the person you work for: in a terminal of their own, `scripts/install-hov-guard-rm.sh` does it too.';
   if (rules === '' && !uncovered(command) && !MOVES_RM.test(joined(command)) && standInComing(shell)) {
     process.stderr.write(`[hov-guard] the command was not checked before it ran: ${why}. ${repair}\n`);
     return null;

@@ -52,7 +52,7 @@ rm: Careful: Git finds 2 commits (the newest from 2026-12-20) in it that no remo
 
 `HOV_GUARD_REMOVE` takes resolved absolute paths, separated like `PATH`. It clears the named folder and nothing else: not the folder that holds it and not another checkout. Set on the command the agent ran, it reaches the `rm` inside a script that command starts. For a linked worktree the message warns that even `git worktree remove` can lose edits hidden from status. The rows marked "no" have no override, and their message tells the agent to stop and ask instead of reaching for another tool.
 
-**Install and switch on.** Both steps are the operator's. Neither `./setup` nor a merge does them; once the stand-in is installed, `./setup --update` and `wt-done` rebuild it when its source changes.
+**Install and switch on.** Both steps are the operator's. `./setup` alone and a merge do neither. `./setup --update` installs the programs where the overlay's `env` file already switches hov-guard on, as on a rebuilt machine, and it and `wt-done` rebuild them when their source changes.
 
 ```sh
 bash scripts/install-hov-guard-rm.sh          # builds with Go, installs rm and git in ~/.local/lib/hov-guard/bin and, beside that folder, the command check's decide

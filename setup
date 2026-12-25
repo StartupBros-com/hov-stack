@@ -2776,17 +2776,18 @@ if [ "$update" = 1 ]; then
     fi
     unset _hs_rc _hs_out
   fi
-  # hov-guard's stand-ins: rebuilt where rm's is already installed, never first installed here.
-  if [ -x "${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}/rm" ] && [ -f "$HOV_STACK/scripts/install-hov-guard-rm.sh" ]; then
-    _hg_out=$(bash "$HOV_STACK/scripts/install-hov-guard-rm.sh" --if-stale --best-effort 2>&1 < /dev/null) || _hg_rc=$?
+  # hov-guard's programs: installed where the overlay switches hov-guard on, rebuilt where they are.
+  if [ -f "$HOV_STACK/scripts/install-hov-guard-rm.sh" ]; then
+    _hg_out=$(HOV_STACK_OVERLAY=$OVERLAY bash "$HOV_STACK/scripts/install-hov-guard-rm.sh" --if-wanted --best-effort 2>&1 < /dev/null) || _hg_rc=$?
     _hg_out=${_hg_out//$'\n'/; }  # one line for each stand-in, one for the command check
     if [ "${_hg_rc:-0}" -eq 0 ]; then
       case $_hg_out in
+        '') ;;  # not wanted here
         *"skipped ("*) urow hov-guard-rm skipped "$_hg_out" ;;
         *) urow hov-guard-rm ok "$_hg_out" ;;
       esac
     else
-      urow hov-guard-rm warning "rebuild failed (exit ${_hg_rc}): ${_hg_out}"
+      urow hov-guard-rm warning "build failed (exit ${_hg_rc}): ${_hg_out}"
     fi
     unset _hg_rc _hg_out
   fi

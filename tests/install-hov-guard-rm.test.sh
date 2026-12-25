@@ -324,6 +324,34 @@ rc=0; out=$(PATH="$TMP/nogo-bin" HOME="$TMP/nogo-home" "$BASH" "$SCRIPT" --repo 
 chk 'no go anywhere without --best-effort exits 1' 1 "$rc"
 chk 'no go anywhere without --best-effort says so' 'install-hov-guard-rm: go not found on PATH' "$out"
 
+# --if-wanted, which ./setup --update passes: a machine that does not use hov-guard gets
+# nothing, and one whose overlay switches it on gets the programs without a first install by
+# hand, which an agent is refused while the check has no program to ask.
+mkdir -p "$TMP/overlay"
+wanted() { # <folder> [NAME=value ...]
+  env -u HOV_GUARD_RM -u HOV_GUARD_COMMANDS HOV_STACK_OVERLAY="$TMP/overlay" "${@:2}" \
+    bash "$SCRIPT" --repo "$FAKE_REPO" --go "$FAKE_GO" --if-wanted --dir "$TMP/$1/bin" 2>&1
+}
+chk 'no env file: nothing is said' '' "$(wanted unwanted)"
+for line in '# export HOV_GUARD_RM=on' 'export HOV_GUARD_RM=off' 'HOV_GUARD_COMMANDS=' 'HOV_GUARD_RM=only' 'HOV_GUARD_RM_DIR=on'; do
+  printf '%s\n' "$line" >"$TMP/overlay/env"
+  rc=0; out=$(wanted unwanted) || rc=$?
+  chk "not switched on by '$line': exits 0" 0 "$rc"
+  chk "not switched on by '$line': says nothing" '' "$out"
+done
+[ ! -e "$TMP/unwanted" ] && ok || bad '--if-wanted installed where hov-guard is not switched on'
+n=0
+for line in 'export HOV_GUARD_RM=on' 'HOV_GUARD_COMMANDS="on"  # both agents' "  export HOV_GUARD_COMMANDS='on'"; do
+  n=$((n + 1))
+  printf 'export OTHER=1\n%s\n' "$line" >"$TMP/overlay/env"
+  has "switched on by '$line': installs the stand-in" "$(wanted "wanted$n")" "hov-guard rm: installed ($TMP/wanted$n/bin/rm)"
+  chk "switched on by '$line': installs the check" "$(cat "$FAKE_REPO/tools/hov-guard/redirects/main.go")" "$(cat "$TMP/wanted$n/decide")"
+done
+: >"$TMP/overlay/env"
+has 'switched on in the environment: installs' "$(wanted by-environment HOV_GUARD_COMMANDS=on)" "hov-guard rm: installed ($TMP/by-environment/bin/rm)"
+has 'installed already: kept current without a switch' "$(wanted wanted1)" "hov-guard rm: up-to-date ($TMP/wanted1/bin/rm)"
+grep -q -- 'install-hov-guard-rm.sh" --if-wanted --best-effort' "$REPO/setup" && ok || bad './setup --update does not pass --if-wanted'
+
 # A copy that fails installs nothing: the exit says so, what was there stays as it
 # was, and no staging file is left behind.
 mkdir -p "$TMP/shim" "$TMP/failed/bin"
