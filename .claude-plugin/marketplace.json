@@ -61,13 +61,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/wsl-cdp",
-        "sha": "c96fa2592df46f74bd995ce05affb8bbd3363338"
+        "sha": "e659cc6bd8c3d69cc4a13cf89c7cc1c314253758"
       },
       "description": "Drive your real, logged-in Windows browser (Chrome, Edge, or Brave) from Claude Code inside WSL2 over the Chrome DevTools Protocol. Read authenticated dashboards, take real screenshots, and run a guided one-time setup; sends native-Windows users to the official extension instead.",
       "metadata": {
-        "version": "0.11.3",
-        "releaseId": 496147488,
-        "releaseTag": "wsl-cdp--v0.11.3"
+        "version": "0.11.4",
+        "releaseId": 497481100,
+        "releaseTag": "wsl-cdp--v0.11.4"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 WSL2 only \u00b7 2-min setup \u00b7 auto-updates",
