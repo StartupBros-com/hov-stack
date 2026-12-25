@@ -27,6 +27,7 @@ Two halves. The functions `compute_pool.py` calls run here and start this file a
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -67,7 +68,11 @@ ACTIVE = ("starting", "running")
 REPORT_LAG = 86400       # Azure's cost report runs up to this far behind
 PRICE_KEEP = 86400
 PRICES_URL = "https://prices.azure.com/api/retail/prices"
-THREAD_USD = 0.07        # an hour, for a machine whose list price did not come: over every CPU size we had on 2026-12-25
+PRICE_WAIT = 40          # seconds for all price questions of one listing together
+LIST_WAIT = 90           # for one page of a list, so a hung one is an error in the answer, not the end of it
+# An hour, for a machine whose list price never came: over every CPU size we had on 2026-12-25, and over the
+# dearest GPU size looked up that day (ND96isr_H100_v5, $98.32 for 96 threads). Too much refuses a job; too little pays
+THREAD_USD, GPU_THREAD_USD = 0.07, 1.1
 TAR = re.compile(r"out-\d+-[01]\.tar")
 POLL = float(os.environ.get("COMPUTE_POOL_AZURE_POLL", "10"))
 
@@ -480,10 +485,14 @@ def everywhere(path, version):
     url = f"https://management.azure.com/subscriptions/{{subscriptionId}}/{path}{'&' if '?' in path else '?'}api-version={version}"
     items = []
     while url:
-        page = az("rest", "--method", "get", "--url", url) or {}
+        page = az("rest", "--method", "get", "--url", url, timeout=LIST_WAIT) or {}
         items += [{**i, "resourceGroup": i["id"].split("/")[4]} for i in page.get("value") or []]
         url = page.get("nextLink")
     return items
+
+
+def groups():
+    return az("group", "list", timeout=LIST_WAIT) or []
 
 
 def machines():
@@ -502,22 +511,24 @@ def _size(vm):
 
 
 def price(vms):
-    """Give each VM that bills its dollars an hour: the list price, or an estimate from its threads when none comes."""
+    """Give each VM that bills its dollars an hour: the list price, the last one known when none comes, or an
+    estimate from its threads. Every listing, the sweep's too, passes here, so no answer about prices may stop it."""
     bills = [vm for vm in vms if "deallocat" not in (vm.get("powerState") or "")]
     # The list takes about ten questions a minute from all of us together, and refuses one that names 14 pairs
     kept = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "compute-pool" / "azure-vm-prices.json"
     try:
-        found = {k: v for k, v in json.loads(kept.read_text(encoding="utf-8")).items() if 0 <= time.time() - v[1] < PRICE_KEEP and v[0] > 0}
+        found = {k: v for k, v in json.loads(kept.read_text(encoding="utf-8")).items() if v[0] > 0 and v[1] > 0}
     except (OSError, ValueError, TypeError, LookupError, AttributeError):
         found = {}
-    lack = sorted({_size(vm)[:2] for vm in bills if "|".join(_size(vm)) not in found})
-    with contextlib.suppress(OSError, ValueError, LookupError, TypeError, AttributeError):  # the sweep reads this list: no price may stop it
+    lack = sorted({_size(vm)[:2] for vm in bills if not 0 <= time.time() - found.get("|".join(_size(vm)), (0, 0))[1] < PRICE_KEEP})
+    until = time.monotonic() + PRICE_WAIT
+    with contextlib.suppress(OSError, ValueError, LookupError, TypeError, AttributeError, http.client.HTTPException):
         for some in (lack[i:i + 6] for i in range(0, len(lack), 6)):
             each = " or ".join(f"(armSkuName eq '{size}' and armRegionName eq '{region}')" for size, region in some)
             url = os.environ.get("COMPUTE_POOL_AZURE_PRICES_URL") or PRICES_URL + "?" + urllib.parse.urlencode(
                 {"$filter": f"serviceName eq 'Virtual Machines' and priceType eq 'Consumption' and ({each})"})
-            while url:
-                with urllib.request.urlopen(url, timeout=20) as answer:
+            while url and time.monotonic() < until:
+                with urllib.request.urlopen(url, timeout=10) as answer:
                     page = json.load(answer)
                 for i in page.get("Items") or []:
                     sku, usd = i.get("skuName") or "", i.get("retailPrice")
@@ -531,20 +542,24 @@ def price(vms):
             fresh.write_text(json.dumps(found), encoding="utf-8")
             fresh.replace(kept)
     for vm in bills:
-        threads = re.search(r"\d+", _size(vm)[0].split("_", 1)[-1])
-        vm["usd_per_hour"] = found.get("|".join(_size(vm)), [0])[0] or round(THREAD_USD * int(threads.group() if threads else 64), 3)
+        size = _size(vm)[0].split("_", 1)[-1]
+        threads = re.search(r"\d+", size)
+        guess = (GPU_THREAD_USD if size.startswith("N") else THREAD_USD) * int(threads.group() if threads else 64)
+        vm["usd_per_hour"] = found.get("|".join(_size(vm)), [0])[0] or round(guess, 3)
     return bills
 
 
 def committed(but=None):
     """What is already started on the subscription can still take from the credit: each job's most, and each running
-    machine from a day ago, which the cost report may not show yet, to its own expiry. One with no expiry counts a day."""
+    machine from a day ago, which the cost report may not show yet, to its own expiry. One with no expiry counts a
+    day ahead, one being deleted nothing ahead."""
     now = int(os.environ.get("COMPUTE_POOL_NOW") or time.time())
     with ThreadPoolExecutor(2) as ex:
-        groups, vms = ex.submit(az, "group", "list"), ex.submit(lambda: price(machines()))
-        groups, vms = [g for g in groups.result() or [] if (g.get("properties") or {}).get("provisioningState") != "Deleting"], vms.result()
-    expiry = {g["name"].lower(): _tag(g, "pool-expires") for g in groups}
-    jobs = [g for g in groups if _tag(g, TAG_JOB) not in (None, but)]
+        all_groups, vms = ex.submit(groups), ex.submit(lambda: price(machines()))
+        all_groups, vms = all_groups.result(), vms.result()
+    going = {g["name"].lower() for g in all_groups if (g.get("properties") or {}).get("provisioningState") == "Deleting"}
+    expiry = {g["name"].lower(): now if g["name"].lower() in going else _tag(g, "pool-expires") for g in all_groups}
+    jobs = [g for g in all_groups if g["name"].lower() not in going and _tag(g, TAG_JOB) not in (None, but)]
     usd = sum(float(_tag(g, TAG_USD) or 0) for g in jobs)
     for vm in vms:
         ends = expiry.get(vm["resourceGroup"].lower()) or _tag(vm, "pool-expires")

@@ -592,7 +592,7 @@ AZURE_KINDS = {
 def azure_dump():
     """Runs inside `<tool> --exec`, with a signed-in `az` on PATH: one sign-in for the listing."""
     out = {"errors": [], "read": []}
-    reads = {"groups": lambda: azure_jobs.az("group", "list"),
+    reads = {"groups": azure_jobs.groups,
              "resources": lambda: azure_jobs.everywhere("resources", "2021-04-01"),
              "vms": azure_jobs.machines,
              "disks": lambda: [{**d, **(d.get("properties") or {})} for d in
