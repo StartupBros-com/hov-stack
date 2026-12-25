@@ -159,7 +159,7 @@ test('git: heredoc bodies are dropped', () => {
 });
 
 test('git: an AI attribution trailer', () => {
-  const vocabulary = ['Co-Authored-By:', 'co-authored-by =', 'Co-Authored-By: ', 'Claude', 'Copilot', 'GitHub Copilot', 'GPT-4', 'Jo', '<', '>', '<a@anthropic.com>', '@openai.com>', 'kiro@amazon.com>', '<b@x.org>', '🤖 ', 'Generated with ', '[Claude Code', 'Claude Code', '"', "'", '\n', '\n', '\n\n', 'x'.repeat(30), 'commit -m', ...MARKS];
+  const vocabulary = ['Co-Authored-By:', 'co-authored-by =', 'Co-Authored-By: ', 'Claude', 'Copilot', 'GitHub Copilot', 'GPT-4', 'Jo', '<', '>', '<', '<a', '<kiro', '<kiro', '<kiro', '@amazon.com>', '@amazon.com>', '@amazon.com>', '@anthropic.com>', '@anthropic.com', '@openai.com>', '@example.org>', '🤖 ', 'Generated with ', '[Claude Code', 'Claude Code', '"', "'", '\n', '\n', '\n\n', 'x'.repeat(30), 'commit -m', ...MARKS];
   agree('trailer', vocabulary, (text) => {
     const m = AI_TRAILER.exec(text);
     return m && m[0].split('<')[0].trim().slice(0, 80);

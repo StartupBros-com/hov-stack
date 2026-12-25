@@ -196,7 +196,7 @@ test('hov-hooks.js: bash-all loads git-guard and whatsapp-guard only for command
     ['ls -la /tmp && grep -rn foo src | head', '0'],
     ['x -c CORE.HOOKSPATH=/tmp/h status', '4 git-guard'],
     ['x -c core.fsmonitor=/tmp/h', '4 git-guard'],
-    ['gh pr create --title t --body "x\n\nCo-Authored-By: Claude <noreply@anthropic.com>"', '4 git-guard'],
+    ['gh pr create --title t --body "x\n\nCo-Authored-By: Claude"', '4 git-guard'],
     ['git push --force origin main', '4 git-guard'],
     ['w"a"cli send text --to 1 --message hi', '3 whatsapp-guard'],
     ['disc\\ord-cli send --channel 1 --text hi', '3 whatsapp-guard'],
