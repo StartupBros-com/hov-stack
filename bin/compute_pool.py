@@ -2772,7 +2772,8 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.set_defaults(fn=cmd_sweep)
     s = sub.add_parser("run", help="run a command on a GPU for a limited time: Colab, or the Azure credit",
                        formatter_class=argparse.RawDescriptionHelpFormatter,
-                       description="Run a command on a rented GPU for a limited time, bring back its files, and release the machine.",
+                       description="Run a command on a rented GPU for a limited time, bring back its files, and release the machine. "
+                                   "Nothing outside can call the job: a model server and the script that calls it go in one job.",
                        epilog="for example:\n  " + "\n  ".join(EXAMPLES["run"]))
     s.add_argument("--venue", default="colab", help="colab (default) or azure")
     s.add_argument("--key", metavar="NAME", help="names the job for job-status, job-logs and job-result; the same name never starts it twice")
