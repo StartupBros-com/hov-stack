@@ -17,7 +17,8 @@ storage on its own. A job that is cut off leaves its last save. A cancel is a no
 the wrapper acts on, because Azure's own stop leaves a container about 30 seconds, too few for a large file.
 
 Nothing at Azure ends a job when the credit runs out: use past it is charged to the card. So a start counts
-the most it and every uncollected job can cost, and is refused unless the credit left covers all of it.
+the most it, every uncollected job and every running machine can cost (`committed`), and is refused unless
+the credit left covers all of it.
 
 Two halves. The functions `compute_pool.py` calls run here and start this file again inside
 `<tool> --exec`, where `az` is signed in; `main` is that inner half.
@@ -26,6 +27,7 @@ Two halves. The functions `compute_pool.py` calls run here and start this file a
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -37,6 +39,8 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -61,6 +65,14 @@ KEEP = 86400             # how long results wait to be collected after the longe
 SAVE_EVERY = 300
 TAG_JOB, TAG_GPU, TAG_MADE, TAG_USD, TAG_RATE = "pool-job", "pool-gpu", "pool-made", "pool-usd", "pool-rate"
 ACTIVE = ("starting", "running")
+REPORT_LAG = 86400       # Azure's cost report runs up to this far behind
+PRICE_KEEP = 86400
+PRICES_URL = "https://prices.azure.com/api/retail/prices"
+PRICE_WAIT = 40          # seconds for all price questions of one listing together
+LIST_WAIT = 90           # for one page of a list, so a hung one is an error in the answer, not the end of it
+# An hour, for a machine whose list price never came: over every CPU size we had on 2026-12-25, and over the
+# dearest GPU size looked up that day (ND96isr_H100_v5, $98.32 for 96 threads). Too much refuses a job; too little pays
+THREAD_USD, GPU_THREAD_USD = 0.07, 1.1
 TAR = re.compile(r"out-\d+-[01]\.tar")
 POLL = float(os.environ.get("COMPUTE_POOL_AZURE_POLL", "10"))
 
@@ -466,6 +478,102 @@ def arm(method, path, body=None):
         return az(*args, "--body", f"@{f.name}")
 
 
+def everywhere(path, version):
+    """Every item of a list over the whole subscription. `az vm list` and `az resource list` do not give that here:
+    the sign-in helper sets a default resource group, and they then list that one alone. On 2026-12-25 they showed
+    0 of 16 machines."""
+    url = f"https://management.azure.com/subscriptions/{{subscriptionId}}/{path}{'&' if '?' in path else '?'}api-version={version}"
+    items = []
+    while url:
+        page = az("rest", "--method", "get", "--url", url, timeout=LIST_WAIT) or {}
+        items += [{**i, "resourceGroup": i["id"].split("/")[4]} for i in page.get("value") or []]
+        url = page.get("nextLink")
+    return items
+
+
+def groups():
+    return az("group", "list", timeout=LIST_WAIT) or []
+
+
+def machines():
+    """Every VM on the subscription in the shape of `az vm list -d`, which asks once per VM: 24 s for a group of three."""
+    path = "providers/Microsoft.Compute/virtualMachines"
+    with ThreadPoolExecutor(2) as ex:
+        vms, states = ex.map(lambda p: everywhere(p, "2024-07-01"), (path, path + "?statusOnly=true"))
+    power = {vm["id"].lower(): next((s.get("displayStatus") for s in ((vm.get("properties") or {}).get("instanceView") or {}).get("statuses") or []
+                                     if str(s.get("code")).startswith("PowerState/")), None) for vm in states}
+    return [{**vm, **{k: (vm.get("properties") or {}).get(k) for k in ("hardwareProfile", "priority", "timeCreated")},
+             "powerState": power.get(vm["id"].lower())} for vm in vms]
+
+
+def _size(vm):
+    return (vm.get("hardwareProfile") or {}).get("vmSize") or "?", (vm.get("location") or "").lower(), "Spot" if vm.get("priority") == "Spot" else "Regular"
+
+
+def price(vms):
+    """Give each VM that bills its dollars an hour: the list price, the last one known when none comes, or an
+    estimate from its threads. Every listing, the sweep's too, passes here, so no answer about prices may stop it."""
+    bills = [vm for vm in vms if "deallocat" not in (vm.get("powerState") or "")]
+    # The list takes about ten questions a minute from all of us together, and refuses one that names 14 pairs
+    kept = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "compute-pool" / "azure-vm-prices.json"
+    try:
+        found = {k: v for k, v in json.loads(kept.read_text(encoding="utf-8")).items() if v[0] > 0 and v[1] > 0}
+    except (OSError, ValueError, TypeError, LookupError, AttributeError):
+        found = {}
+    lack = sorted({_size(vm)[:2] for vm in bills if not 0 <= time.time() - found.get("|".join(_size(vm)), (0, 0))[1] < PRICE_KEEP})
+    until = time.monotonic() + PRICE_WAIT
+    with contextlib.suppress(OSError, ValueError, LookupError, TypeError, AttributeError, http.client.HTTPException):
+        for some in (lack[i:i + 6] for i in range(0, len(lack), 6)):
+            each = " or ".join(f"(armSkuName eq '{size}' and armRegionName eq '{region}')" for size, region in some)
+            url = os.environ.get("COMPUTE_POOL_AZURE_PRICES_URL") or PRICES_URL + "?" + urllib.parse.urlencode(
+                {"$filter": f"serviceName eq 'Virtual Machines' and priceType eq 'Consumption' and ({each})"})
+            while url and time.monotonic() < until:
+                with urllib.request.urlopen(url, timeout=10) as answer:
+                    page = json.load(answer)
+                for i in page.get("Items") or []:
+                    sku, usd = i.get("skuName") or "", i.get("retailPrice")
+                    if "Windows" not in (i.get("productName") or "") and not sku.endswith("Low Priority") and usd:
+                        found["|".join((i["armSkuName"], i["armRegionName"], "Spot" if sku.endswith(" Spot") else "Regular"))] = [usd, time.time()]
+                url = page.get("NextPageLink")
+    if lack:
+        with contextlib.suppress(OSError):
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            fresh = kept.with_name(f"{kept.name}.{os.getpid()}")
+            fresh.write_text(json.dumps(found), encoding="utf-8")
+            fresh.replace(kept)
+    for vm in bills:
+        size = _size(vm)[0].split("_", 1)[-1]
+        threads = re.search(r"\d+", size)
+        guess = (GPU_THREAD_USD if size.startswith("N") else THREAD_USD) * int(threads.group() if threads else 64)
+        vm["usd_per_hour"] = found.get("|".join(_size(vm)), [0])[0] or round(guess, 3)
+    return bills
+
+
+def committed(but=None):
+    """What is already started on the subscription can still take from the credit: each job's most, and each running
+    machine from a day ago, which the cost report may not show yet, to its own expiry. One with no expiry counts a
+    day ahead, one being deleted nothing ahead."""
+    now = int(os.environ.get("COMPUTE_POOL_NOW") or time.time())
+    with ThreadPoolExecutor(2) as ex:
+        all_groups, vms = ex.submit(groups), ex.submit(lambda: price(machines()))
+        all_groups, vms = all_groups.result(), vms.result()
+    going = {g["name"].lower() for g in all_groups if (g.get("properties") or {}).get("provisioningState") == "Deleting"}
+    expiry = {g["name"].lower(): now if g["name"].lower() in going else _tag(g, "pool-expires") for g in all_groups}
+    jobs = [g for g in all_groups if g["name"].lower() not in going and _tag(g, TAG_JOB) not in (None, but)]
+    usd = sum(float(_tag(g, TAG_USD) or 0) for g in jobs)
+    for vm in vms:
+        ends = expiry.get(vm["resourceGroup"].lower()) or _tag(vm, "pool-expires")
+        ends = int(ends) if str(ends).isdigit() else now + REPORT_LAG
+        usd += vm["usd_per_hour"] * (max(ends, now) - max(_ts(vm.get("timeCreated")) or 0, now - REPORT_LAG)) / 3600
+    return {"usd": round(usd, 2), "machines": len(vms), "machines_per_hour": round(sum(vm["usd_per_hour"] for vm in vms), 2),
+            "jobs": len(jobs)}
+
+
+def in_words(held):
+    """`committed`, for a sentence."""
+    return " and ".join(f"{n} {what}{'s' * (n != 1)}" for n, what in ((held["machines"], "machine"), (held["jobs"], "job")) if n)
+
+
 def settled(path, tries=120):
     for _ in range(tries):
         item = arm("get", path)
@@ -692,14 +800,14 @@ def claim(p):
             doc["reason"] = f"this key already names a job, so nothing new was started. {doc.get('reason') or ''}".strip()
             return None, doc
         az("group", "delete", "--name", group["name"], "--yes", "--no-wait")
-    # Jobs not yet collected or swept, ended ones too: the cost report has not caught up with them
-    others = [g for g in _job_groups() if _tag(g, TAG_JOB) != p["key"]]
-    held = sum(float(_tag(g, TAG_USD) or 0) for g in others)
-    if p["usd_at_most"] + held + p["credit_reserve"] > p["credit_left"]:
+    # Jobs not yet collected or swept count, ended ones too: the cost report has not caught up with them. Machines count
+    # as well: on 2026-12-25 fifteen of them used $41 an hour, over three times what the jobs did
+    held = committed(but=p["key"])
+    if p["usd_at_most"] + held["usd"] + p["credit_reserve"] > p["credit_left"]:
         return None, {"id": p["key"], "venue": "azure", "state": "refused", "cleanup_status": "none", "reason":
                       f"this job can cost up to ${p['usd_at_most']:,.2f}. Of the ${p['credit_left']:,.2f} of credit left, "
                       f"${p['credit_reserve']:,.2f} is kept back because Azure reports use up to a day late"
-                      + (f", and other jobs may still use ${held:,.2f} ({', '.join(_tag(g, TAG_JOB) for g in others)})" if held else "")
+                      + (f", and what is already started may still use ${held['usd']:,.2f} ({in_words(held)}; `compute-pool ls --venue azure` names them)" if held["usd"] else "")
                       + ". Use past the credit is charged to the card: give it less time, or use another venue"}
     tags = dict(p["tags"], **{TAG_JOB: p["key"], TAG_GPU: p["accelerator"], TAG_MADE: str(int(time.time())), TAG_USD: str(p["usd_at_most"]),
                               TAG_RATE: str(p["usd_per_hour"])})

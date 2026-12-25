@@ -125,6 +125,7 @@ refs=$(printf '%s' "$OUT" | jq -c '[.items[] | "\(.repo)#\(.number)"]')
 [ "$refs" = '["fake/b#202"]' ] && ok \
   || bad "org ready set wrong: $refs (201 open-blocked must be excluded; {} node dropped)"
 grep -q "api graphql" "$GH_CALLS" && ok || bad "org mode never called GraphQL"
+grep -q "archived:false" "$GH_CALLS" && ok || bad "org mode did not exclude archived repos"
 
 echo
 echo "gh-ready-edges: $pass passed, $fail failed"

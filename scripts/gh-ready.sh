@@ -100,7 +100,8 @@ if [ "$ALL" = 1 ]; then
         blockedBy(first:50){ totalCount nodes{ state } }
       } }
     } }'
-  Q="org:$ORG is:issue is:open -label:blocked"
+  # GitHub keeps issues in an archived repo open forever, and nobody can close them there.
+  Q="org:$ORG is:issue is:open archived:false -label:blocked"
   RAW='[]' CURSOR="" LEFT=$LIMIT
   while [ "$LEFT" -gt 0 ]; do
     PAGE=$(( LEFT < 100 ? LEFT : 100 ))

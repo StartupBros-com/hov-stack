@@ -39,7 +39,6 @@ const { spawn, spawnSync } = require('node:child_process');
 const REAL_SELF = fs.realpathSync(__filename);
 const REPO_ROOT = path.resolve(path.dirname(REAL_SELF), '..');
 const outsideRead = require(path.join(REPO_ROOT, 'hooks', 'lib', 'outside-read.js'));
-const compactAnchors = require(path.join(REPO_ROOT, 'hooks', 'lib', 'compact-anchors.js'));
 
 const MODES = new Set(['plan', 'stuck', 'verify']);
 const LANES = new Set(['auto', 'astra', 'neon', 'fable', 'mythos', 'opus', 'grok', 'deep-think']);
@@ -1124,85 +1123,8 @@ function readGitDiff(diffSpec, cwd, dropAgentLines, skipPaths = []) {
   };
 }
 
-function fitListLine(prefix, items, sep, suffix, baseOverflow, maxChars, keepTail = false) {
-  if (!items.length || maxChars <= points(prefix) + points(suffix) + 4) return '';
-  const kept = items.slice();
-  let extra = baseOverflow || 0;
-  const render = () => {
-    if (keepTail) {
-      const more = extra > 0 ? `+${extra} earlier${kept.length ? sep : ''}` : '';
-      return `${prefix}${more}${kept.join(sep)}${suffix}`;
-    }
-    const more = extra > 0 ? `${kept.length ? sep : ''}+${extra} more` : '';
-    return `${prefix}${kept.join(sep)}${more}${suffix}`;
-  };
-  let line = render();
-  while (points(line) > maxChars && kept.length > 0) {
-    if (keepTail) kept.shift();
-    else kept.pop();
-    extra += 1;
-    line = render();
-  }
-  if (!kept.length) return '';
-  return points(line) <= maxChars ? line : '';
-}
-
 function buildFallbackAnchors(transcript, cwd, env, dropAgentLines, skip = []) {
-  if (typeof outsideRead.buildAnchorsSection === 'function') {
-    return outsideRead.buildAnchorsSection(transcript, cwd, env, { dropAgentLines, skip, anchorsBudget: ANCHORS_CAP });
-  }
-  try {
-    const keepItem = (s) => typeof s === 'string' && s !== ''
-      && !dropAgentLines.some((re) => re.test(s))
-      && !skip.some((part) => part && s.includes(part));
-    const redact = (s) => s.replace(MAIL_RE, '[address]');
-    const git = cwd ? compactAnchors.extractGitAnchor(cwd) : null;
-    const tr = transcript ? compactAnchors.extractTranscriptAnchors(transcript, cwd || '', env) : null;
-    if (!git && !tr) return '';
-
-    let section = '# Part 2b. Mechanical workspace and check anchors (read-only facts from git and tool results)\n\n';
-    let added = 0;
-    const room = () => Math.max(0, ANCHORS_CAP - points(section) - 2);
-    const append = (line) => {
-      if (!line) return;
-      if (points(line) <= room()) {
-        section += line + '\n';
-        added += 1;
-      }
-    };
-
-    if (git) {
-      const parts = [];
-      if (git.branch && keepItem(git.branch)) parts.push(`branch=${redact(git.branch)}`);
-      if (git.head) parts.push(`head=${git.head}`);
-      if (parts.length) append(`- repo: ${parts.join(' ')}`);
-    }
-    if (tr) {
-      const checks = (tr.checks || []).filter((c) => c && keepItem(c.cmd)).map((c) => `[${c.status}] ${redact(c.cmd)}`);
-      if (checks.length) {
-        append(fitListLine('- recent_checks (tool exit status only, not proof tests passed): ', checks, '; ', '', 0, room(), true));
-      }
-      const refs = (tr.refs || []).filter(keepItem);
-      if (refs.length) {
-        append(fitListLine('- refs: ', refs, ', ', '', 0, room()));
-      }
-    }
-    if (git) {
-      const dirty = (git.dirty || []).filter(keepItem).map(redact);
-      if (dirty.length) {
-        append(fitListLine('- dirty: [', dirty, ', ', ']', git.dirtyOverflow || 0, room()));
-      }
-    }
-    if (tr) {
-      const activeFiles = (tr.activeFiles || []).filter(keepItem).map(redact);
-      if (activeFiles.length) {
-        append(fitListLine('- active_files: ', activeFiles, ', ', '', 0, room()));
-      }
-    }
-    return added > 0 ? section + '\n' : '';
-  } catch {
-    return '';
-  }
+  return outsideRead.buildAnchorsSection(transcript, cwd, env, { dropAgentLines, skip, anchorsBudget: ANCHORS_CAP });
 }
 
 function validateTranscriptPath(rawPath, skipPaths = [], opts = {}) {
@@ -1593,6 +1515,64 @@ function killProcessGroup(child, graceMs = KILL_GRACE_MS) {
   return hard;
 }
 
+function watchdogLimits(env, limitMs, stallMs) {
+  const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
+  const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
+  return { ms, stallLimitMs };
+}
+
+function watchChild(child, tmpDir, ms, stallLimitMs) {
+  const tracked = { child, tmpDir };
+  activeChildren.add(tracked);
+  let timedOut = false;
+  let stalled = false;
+  let closed = false;
+  let hardKillTimer = null;
+  let stallTimer = null;
+  const stopWatchdogs = () => {
+    clearTimeout(timer);
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  };
+  const armStallTimer = () => {
+    if (!stallLimitMs || timedOut || closed) return;
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      if (timedOut || closed) return;
+      timedOut = true;
+      stalled = true;
+      stopWatchdogs();
+      hardKillTimer = killProcessGroup(child);
+    }, stallLimitMs);
+  };
+  const timer = setTimeout(() => {
+    if (timedOut || closed) return;
+    timedOut = true;
+    stalled = false;
+    stopWatchdogs();
+    hardKillTimer = killProcessGroup(child);
+  }, ms);
+  armStallTimer();
+  const cleanup = () => {
+    closed = true;
+    stopWatchdogs();
+    if (hardKillTimer) {
+      clearTimeout(hardKillTimer);
+      hardKillTimer = null;
+    }
+    activeChildren.delete(tracked);
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  };
+  return {
+    armStallTimer,
+    cleanup,
+    get timedOut() { return timedOut; },
+    get stalled() { return stalled; },
+  };
+}
+
 function callClaude(prompt, route, env, limitMs = null, stallMs = 0) {
   return new Promise((resolve) => {
     const childEnv = outsideRead.readerEnv(env);
@@ -1627,8 +1607,6 @@ function callClaude(prompt, route, env, limitMs = null, stallMs = 0) {
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    const tracked = { child, tmpDir: tmpCwd };
-    activeChildren.add(tracked);
 
     let stdout = '';
     let stderr = '';
@@ -1636,49 +1614,9 @@ function callClaude(prompt, route, env, limitMs = null, stallMs = 0) {
     const outDec = new StringDecoder('utf8');
     const errDec = new StringDecoder('utf8');
     let resultEnvelope = null;
-    let timedOut = false;
-    let stalled = false;
-    let closed = false;
-    let hardKillTimer = null;
-    let stallTimer = null;
-    const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
-    const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
-    const stopWatchdogs = () => {
-      clearTimeout(timer);
-      if (stallTimer) {
-        clearTimeout(stallTimer);
-        stallTimer = null;
-      }
-    };
-    const armStallTimer = () => {
-      if (!stallLimitMs || timedOut || closed) return;
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        if (timedOut || closed) return;
-        timedOut = true;
-        stalled = true;
-        stopWatchdogs();
-        hardKillTimer = killProcessGroup(child);
-      }, stallLimitMs);
-    };
-    const timer = setTimeout(() => {
-      if (timedOut || closed) return;
-      timedOut = true;
-      stalled = false;
-      stopWatchdogs();
-      hardKillTimer = killProcessGroup(child);
-    }, ms);
-    armStallTimer();
-    const cleanup = () => {
-      closed = true;
-      stopWatchdogs();
-      if (hardKillTimer) {
-        clearTimeout(hardKillTimer);
-        hardKillTimer = null;
-      }
-      activeChildren.delete(tracked);
-      try { fs.rmSync(tmpCwd, { recursive: true, force: true }); } catch { /* ignore */ }
-    };
+    const { ms, stallLimitMs } = watchdogLimits(env, limitMs, stallMs);
+    const watch = watchChild(child, tmpCwd, ms, stallLimitMs);
+    const { armStallTimer, cleanup } = watch;
     const processLine = (rawLine) => {
       const line = rawLine.trim();
       if (!line || !line.startsWith('{')) return;
@@ -1720,8 +1658,8 @@ function callClaude(prompt, route, env, limitMs = null, stallMs = 0) {
       }
       stderr += errDec.end();
       if (lineBuf.trim()) processLine(lineBuf);
-      if (timedOut) {
-        const reason = stalled
+      if (watch.timedOut) {
+        const reason = watch.stalled
           ? `critic stalled with no progress for ${Math.round(stallLimitMs / 1000)}s`
           : `critic timed out after ${Math.round(ms / 1000)}s`;
         return resolve({ ok: false, code: 6, reason });
@@ -1815,56 +1753,14 @@ function callCodex(prompt, route, env, limitMs = null, stallMs = 0) {
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    const tracked = { child, tmpDir: tmpCwd };
-    activeChildren.add(tracked);
 
     let stdout = '';
     let stderr = '';
     const outDec = new StringDecoder('utf8');
     const errDec = new StringDecoder('utf8');
-    let timedOut = false;
-    let stalled = false;
-    let closed = false;
-    let hardKillTimer = null;
-    let stallTimer = null;
-    const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
-    const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
-    const stopWatchdogs = () => {
-      clearTimeout(timer);
-      if (stallTimer) {
-        clearTimeout(stallTimer);
-        stallTimer = null;
-      }
-    };
-    const armStallTimer = () => {
-      if (!stallLimitMs || timedOut || closed) return;
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        if (timedOut || closed) return;
-        timedOut = true;
-        stalled = true;
-        stopWatchdogs();
-        hardKillTimer = killProcessGroup(child);
-      }, stallLimitMs);
-    };
-    const timer = setTimeout(() => {
-      if (timedOut || closed) return;
-      timedOut = true;
-      stalled = false;
-      stopWatchdogs();
-      hardKillTimer = killProcessGroup(child);
-    }, ms);
-    armStallTimer();
-    const cleanup = () => {
-      closed = true;
-      stopWatchdogs();
-      if (hardKillTimer) {
-        clearTimeout(hardKillTimer);
-        hardKillTimer = null;
-      }
-      activeChildren.delete(tracked);
-      try { fs.rmSync(tmpCwd, { recursive: true, force: true }); } catch { /* ignore */ }
-    };
+    const { ms, stallLimitMs } = watchdogLimits(env, limitMs, stallMs);
+    const watch = watchChild(child, tmpCwd, ms, stallLimitMs);
+    const { armStallTimer, cleanup } = watch;
     child.stdout.on('data', (chunk) => { stdout += outDec.write(chunk); armStallTimer(); });
     child.stderr.on('data', (chunk) => { stderr += errDec.write(chunk); armStallTimer(); });
     child.on('error', (e) => {
@@ -1885,8 +1781,8 @@ function callCodex(prompt, route, env, limitMs = null, stallMs = 0) {
       if (!text) text = stdout.trim();
       const servedModel = parseCodexServedModel(stderr);
       cleanup();
-      if (timedOut) {
-        const reason = stalled
+      if (watch.timedOut) {
+        const reason = watch.stalled
           ? `codex stalled with no progress for ${Math.round(stallLimitMs / 1000)}s`
           : `codex timed out after ${Math.round(ms / 1000)}s`;
         return resolve({ ok: false, code: 6, reason });
@@ -1993,8 +1889,7 @@ function callAgy(prompt, route, env, limitMs = null, stallMs = 0) {
     childEnv.HOV_ADVISE_CHILD = '1';
 
     const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'hov-advise-agy-'));
-    const ms = Number.isFinite(limitMs) && limitMs > 0 ? limitMs : timeoutMs(env, DEFAULT_TIMEOUT_MS);
-    const stallLimitMs = Number.isFinite(stallMs) && stallMs > 0 && stallMs < ms ? stallMs : 0;
+    const { ms, stallLimitMs } = watchdogLimits(env, limitMs, stallMs);
     const printTimeoutSec = Math.max(5, Math.floor(ms / 1000));
     const args = [
       '--model', route.model || DEFAULT_AGY_MODEL,
@@ -2016,55 +1911,14 @@ function callAgy(prompt, route, env, limitMs = null, stallMs = 0) {
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    const tracked = { child, tmpDir: tmpCwd };
-    activeChildren.add(tracked);
+    const watch = watchChild(child, tmpCwd, ms, stallLimitMs);
+    const { armStallTimer, cleanup } = watch;
 
     let stdout = '';
     let stderr = '';
     let lineBuf = '';
     const outDec = new StringDecoder('utf8');
     const errDec = new StringDecoder('utf8');
-    let timedOut = false;
-    let stalled = false;
-    let closed = false;
-    let hardKillTimer = null;
-    let stallTimer = null;
-    const stopWatchdogs = () => {
-      clearTimeout(timer);
-      if (stallTimer) {
-        clearTimeout(stallTimer);
-        stallTimer = null;
-      }
-    };
-    const armStallTimer = () => {
-      if (!stallLimitMs || timedOut || closed) return;
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        if (timedOut || closed) return;
-        timedOut = true;
-        stalled = true;
-        stopWatchdogs();
-        hardKillTimer = killProcessGroup(child);
-      }, stallLimitMs);
-    };
-    const timer = setTimeout(() => {
-      if (timedOut || closed) return;
-      timedOut = true;
-      stalled = false;
-      stopWatchdogs();
-      hardKillTimer = killProcessGroup(child);
-    }, ms);
-    armStallTimer();
-    const cleanup = () => {
-      closed = true;
-      stopWatchdogs();
-      if (hardKillTimer) {
-        clearTimeout(hardKillTimer);
-        hardKillTimer = null;
-      }
-      activeChildren.delete(tracked);
-      try { fs.rmSync(tmpCwd, { recursive: true, force: true }); } catch { /* ignore */ }
-    };
     child.stdout.on('data', (chunk) => {
       const s = outDec.write(chunk);
       if (!s) return;
@@ -2095,8 +1949,8 @@ function callAgy(prompt, route, env, limitMs = null, stallMs = 0) {
       cleanup();
       stdout += outDec.end();
       stderr += errDec.end();
-      if (timedOut) {
-        const reason = stalled
+      if (watch.timedOut) {
+        const reason = watch.stalled
           ? `agy stalled with no progress for ${Math.round(stallLimitMs / 1000)}s`
           : `agy timed out after ${Math.round(ms / 1000)}s`;
         return resolve({ ok: false, code: 6, reason });

@@ -8,6 +8,7 @@ fails here.
 import concurrent.futures
 import contextlib
 import hashlib
+import http.client
 import http.server
 import importlib.util
 import io
@@ -796,17 +797,26 @@ FAKE_AZ = textwrap.dedent('''\
     a = sys.argv[1:]
     with open(d / "calls.log", "a") as f:
         f.write(json.dumps(["az"] + a) + "\\n")
-    name = {"group": "groups", "resource": "resources", "vm": "vms", "disk": "disks"}[a[0]]
+    url = a[a.index("--url") + 1] if a[0] == "rest" else ""
+    if a[0] in ("vm", "disk", "resource"):  # the real helper's default resource group, which holds no machine
+        print("[]"); sys.exit(0)
+    name = "groups" if a[0] == "group" else next(n for n, path in (("vms", "/virtualMachines?"), ("disks", "/disks?"), ("resources", "/resources?")) if path in url)
     if os.environ.get("FAKE_AZ_FAIL") == name:
         print("ERROR: (AuthorizationFailed) no read access", file=sys.stderr); sys.exit(1)
     items = json.loads((d / f"az_{name}.json").read_text())
-    if "-g" in a:  # one group's own list is current; the lists over everything may lag it
-        group = a[a.index("-g") + 1].lower()
-        if os.environ.get("FAKE_AZ_GONE", "").lower() == group:
-            print("ERROR: (ResourceGroupNotFound) no such group", file=sys.stderr); sys.exit(3)
-        new = d / f"az_{name}_new.json"
-        items += json.loads(new.read_text()) if new.exists() else []
-        items = [i for i in items if f"/resourcegroups/{group}/" in i["id"].lower()]
+    if a[0] == "rest":
+        assert url.startswith("https://management.azure.com/subscriptions/{subscriptionId}/"), url
+        if name in ("vms", "disks"):  # files hold what `az vm list -d` prints; Azure nests it, and says the power state apart
+            top = ("id", "name", "location", "tags")
+            items = [{**{k: i.get(k) for k in top}, "properties": {k: v for k, v in i.items() if k not in top}} for i in items]
+        if name == "vms":
+            for i in items:
+                power = i["properties"].pop("powerState", None)
+                if "statusOnly=true" in url:
+                    i["properties"] = {"instanceView": {"statuses": [{"code": "ProvisioningState/succeeded", "displayStatus": "Provisioning succeeded"},
+                                                                     {"code": "PowerState/x", "displayStatus": power}]}}
+        page = int(url.split("page=")[1]) if "page=" in url else 0  # one item a page
+        items = {"value": items[page:page + 1], "nextLink": f"{url.split('&page=')[0]}&page={page + 1}" if page + 1 < len(items) else None}
     print(json.dumps(items))
 ''')
 
@@ -878,11 +888,13 @@ class AzureAdapter(unittest.TestCase):
         ])
 
     def write(self, name, value):
+        (self.d / name).parent.mkdir(parents=True, exist_ok=True)
         (self.d / name).write_text(json.dumps(value))
 
     def run_cli(self, *args, env=None):
         e = {"PATH": os.environ["PATH"], "HOME": str(self.d), "FAKE_DIR": str(self.d),
              "COMPUTE_POOL_FILE": str(self.d / "pool.json"), "COMPUTE_POOL_NOW": str(NOW),
+             "COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "absent.json").as_uri(),  # never the public list: it takes ten questions a minute
              "COMPUTE_POOL_LOCK": str(self.d / "label.lock")}
         e.update(env or {})
         return subprocess.run([str(CLI), *args], check=False, capture_output=True, text=True, env=e, timeout=60)
@@ -914,11 +926,9 @@ class AzureAdapter(unittest.TestCase):
         self.assertEqual(rows[self.disk]["started"], NOW - 2 * 3600)
         # the shared group, the network and the second rental's absent VM add no rows
         self.assertEqual(len(rows), 5)
-        # one sign-in: the helper runs once, with --exec; az then lists four ways inside it
+        # one sign-in: the helper runs once, with --exec. No call per group: 20 groups took over two minutes
         self.assertEqual([c for c in self.calls() if c[0] == "azure-helper"], [["azure-helper", "--exec"]])
-        # the four lists over everything, then each of our own two groups' machines and disks
-        self.assertEqual([c[1] for c in self.calls() if c[0] == "az"],
-                         ["group", "resource", "vm", "disk"] + ["vm", "disk"] * 2)
+        self.assertNotIn(self.rental, str(self.calls()).lower())
 
     def test_ls_read_failure_is_exit_1_with_the_rest_printed(self):
         p = self.run_cli("ls", "--json", env={"FAKE_AZ_FAIL": "vms"})
@@ -1114,19 +1124,48 @@ class AzureAdapter(unittest.TestCase):
         self.cpu_venue(credit=[])
         self.assertEqual(self.run_cli("prices", "--cores", "64", env=absent).returncode, 0)
 
-    def test_a_machine_no_general_list_shows_yet_is_still_listed(self):
-        # minutes after a VM starts, only its own group's list has it
-        self.write("az_resources.json", [])
-        self.write("az_vms.json", [])
+    def test_ls_gives_each_running_machine_its_list_price(self):
+        self.write("az_resources.json", [])  # a new machine can be missing there; the machine list has it
         self.write("az_disks.json", [])
-        self.write("az_vms_new.json", [{"id": self.vm, "name": "gpu1", "location": "eastus",
-                                        "resourceGroup": self.rental.upper(), "powerState": "VM running",
-                                        "hardwareProfile": {"vmSize": "Standard_D64als_v6"}}])
-        rows = json.loads(self.run_cli("ls", "--json").stdout)["resources"]
-        self.assertEqual({r["label"]: r["what"] for r in rows},
-                         {self.rental: "resource group: vm Standard_D64als_v6", "pool-camp-b-1": "resource group: nothing billable"})
-        p = self.run_cli("ls", "--json", env={"FAKE_AZ_GONE": self.rental})
-        self.assertEqual((p.returncode, json.loads(p.stdout)["errors"]), (0, []), "a group deleted mid-read is no error")
+        self.write("az_vms.json", [
+            {"id": self.vm, "name": "a", "location": "eastus", "powerState": "VM running", "hardwareProfile": {"vmSize": "Standard_D64als_v6"}},
+            {"id": self.vm + "2", "name": "b", "location": "westus", "powerState": "VM running", "hardwareProfile": {"vmSize": "Standard_D8als_v6"}},
+            {"id": self.vm + "3", "name": "c", "location": "eastus", "powerState": "VM deallocated", "hardwareProfile": {"vmSize": "Standard_D64als_v6"}}])
+        self.write("list.json", {"Items": [az_price("Standard_D64als_v6", "", 2.5), az_price("Standard_D64als_v6", " Spot", 0.4),
+                                           az_price("Standard_D64als_v6", " Low Priority", 0.3), az_price("Standard_D64als_v6", "", 5.0, windows=True)]})
+        listed = {"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "list.json").as_uri()}
+        group = lambda env: next(r for r in json.loads(self.run_cli("ls", "--json", env=env).stdout)["resources"] if r["label"] == self.rental)
+        # westus has no price in the list, so its 8 threads are estimated; the stopped one costs nothing
+        self.assertAlmostEqual(group(listed)["usd_per_hour"], 2.5 + 8 * pool.azure_jobs.THREAD_USD)
+        gone = {"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "absent.json").as_uri()}
+        self.assertAlmostEqual(group(gone)["usd_per_hour"], 2.5 + 8 * pool.azure_jobs.THREAD_USD, msg="a price is kept")
+
+    def test_a_price_that_does_not_come_leaves_the_last_one_or_a_guess_that_is_not_too_low(self):
+        jobs, vm = pool.azure_jobs, lambda size: {"location": "eastus", "powerState": "VM running", "hardwareProfile": {"vmSize": size}}
+        self.write(".cache/compute-pool/azure-vm-prices.json", {"Standard_D64als_v6|eastus|Regular": [2.5, 1.0]})  # from 1970
+        for answer in (http.client.IncompleteRead(b"{"), http.client.BadStatusLine("x"), TimeoutError(), ValueError()):
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.d / ".cache")}), \
+                    mock.patch.object(jobs.urllib.request, "urlopen", side_effect=answer) as asked:
+                got = [v["usd_per_hour"] for v in jobs.price([vm("Standard_D64als_v6"), vm("Standard_D8als_v6"), vm("Standard_NC6s_v3")])]
+            self.assertEqual((asked.call_count, got), (1, [2.5, round(8 * jobs.THREAD_USD, 3), round(6 * jobs.GPU_THREAD_USD, 3)]))
+
+    def test_what_a_machine_may_still_use(self):
+        jobs, hour = pool.azure_jobs, 3600
+        def used(expires, up, state="Succeeded", power="VM running", more=()):
+            group = {"name": "pool-a", "tags": {"pool-expires": str(expires)} if expires else {}, "properties": {"provisioningState": state}}
+            vm = {"resourceGroup": "POOL-A", "location": "eastus", "powerState": power, "timeCreated": pool.iso(NOW - up).replace(" ", "T") if up else None}
+            with mock.patch.dict(os.environ, {"COMPUTE_POOL_NOW": str(NOW)}), mock.patch.object(jobs, "groups", return_value=[group, *more]), \
+                    mock.patch.object(jobs, "machines", return_value=[vm]), mock.patch.object(jobs, "_size", return_value=("Standard_D10x", "eastus", "Regular")), \
+                    mock.patch.object(jobs.urllib.request, "urlopen", side_effect=OSError), mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.d)}):
+                held = jobs.committed()
+            return round(held["usd"] / (10 * jobs.THREAD_USD)), held["machines"], held["jobs"]  # hours at its rate
+        for case, hours in (((NOW + 9 * hour, hour), 10), ((NOW - hour, 2 * hour), 2), ((None, 3 * hour), 27), ((NOW + hour, 90 * hour), 25),
+                            ((NOW + hour, None), 25), ((NOW + 9 * hour, hour, "Deleting"), 1), ((NOW + 9 * hour, hour, "Succeeded", "VM stopped"), 10),
+                            ((NOW + 9 * hour, hour, "Succeeded", None), 10)):
+            self.assertEqual(used(*case), (hours, 1, 0), case)
+        self.assertEqual(used(NOW + 9 * hour, hour, power="VM deallocated"), (0, 0, 0), "a deallocated machine bills no hours")
+        job = lambda n, state: {"name": n, "tags": {"pool-job": n, "pool-usd": "7"}, "properties": {"provisioningState": state}}
+        self.assertEqual(used(NOW - 60, 1, more=(job("j1", "Succeeded"), job("j2", "Deleting"))), (10, 1, 1), "$7 at $0.70 an hour; the deleted job is not counted")
 
     def test_a_cpu_only_venue_prices_no_gpu_and_says_what_is_missing(self):
         self.cpu_venue()
@@ -2466,6 +2505,12 @@ FAKE_AZ_JOBS = textwrap.dedent('''\
             shutil.copyfile(blobs / opt("-n"), opt("-f")); done({})
         done("sv=1&sig=SAS-SECRET" if a[1:3] == ["container", "generate-sas"] else {})
     method, url = opt("--method"), opt("--url").split("management.azure.com")[1].split("?")[0]
+    if url.endswith("/virtualMachines"):
+        done({"value": [{"id": sub + g + "/providers/Microsoft.Compute/virtualMachines/v", "name": "v", "location": "eastus", "properties":
+                         {"instanceView": {"statuses": [{"code": "PowerState/running", "displayStatus": "VM running"}]}} if "statusOnly" in opt("--url") else
+                         {"hardwareProfile": {"vmSize": "Standard_D64als_v6"}, "timeCreated": made}} for g, made in st.get("vms", {}).items()]})
+    if url.endswith(("/disks", "/resources")):
+        done({"value": []})
     body = json.loads(Path(opt("--body")[1:]).read_text()) if "--body" in a else None
     if "CostManagement" in url:
         if os.environ.get("FAKE_COST") == "fail":
@@ -2614,7 +2659,37 @@ class AzureJobs(unittest.TestCase):
         # the first job's cost is in no report yet, so it is held against the second
         rc, doc = self.start(key="fit-2")
         self.assertEqual((rc, doc["state"], len(self.azure()["groups"])), (4, "refused", 1))
-        self.assertIn("other jobs may still use $3.90 (fit-1)", doc["reason"])
+        self.assertIn("what is already started may still use $3.90 (1 job; ", doc["reason"])
+
+    def test_running_machines_count_against_the_credit(self):
+        # no list price here, so 64 threads at the estimate, from an hour ago to nine hours from now
+        hourly = 64 * pool.azure_jobs.THREAD_USD
+        name = "pool-camp-m-1"
+        self.write("azure.json", {"groups": {name: {"id": "/subscriptions/s-1/resourceGroups/" + name, "name": name, "location": "eastus",
+                                                    "tags": {"pool-owner": "camp-m", "pool-expires": str(NOW + 9 * 3600)}, "properties": {}}},
+                                  "env": None, "jobs": {}, "used": 0, "vms": {name.upper(): pool.iso(NOW - 3600).replace(" ", "T")}})
+        credit = json.loads(self.run_cli("status", "--json").stdout)["venues"][0]["credit"][0]
+        self.assertEqual((credit["unspent"], credit["usd"], credit["usd_per_hour"]), (179.5, round(179.5 - 10 * hourly, 2), hourly))
+        self.assertIn(f"${10 * hourly:,.2f} that 1 machine already started may still use", credit["what"])
+        self.assertIn(f"The machines use ${hourly:,.2f} an hour: kept up, that is all of it in 1d16h, and then the card is charged", credit["source"])
+        shutil.rmtree(self.d / ".cache")
+        rc, doc = self.start(env={"FAKE_COST": "150"})  # $49.50 left would cover the job alone
+        self.assertEqual((rc, doc["state"]), (4, "refused"))
+        self.assertIn(f"what is already started may still use ${10 * hourly:,.2f} (1 machine; ", doc["reason"])
+        # $70 left covers the job, the machine and the reserve once; taking the machine off twice would refuse it
+        shutil.rmtree(self.d / ".cache")
+        rc, doc = self.start(env={"FAKE_COST": "129.5"})
+        self.assertEqual(rc, 0, doc)
+        # the hour a reading is kept keeps the machine's share too
+        credit = json.loads(self.run_cli("status", "--json", env={"FAKE_COST": "fail"}).stdout)["venues"][0]["credit"][0]
+        self.assertEqual((credit["unspent"], credit["usd_per_hour"], credit["usd"]), (70, hourly, round(70 - 10 * hourly, 2)))
+
+    def test_no_count_of_the_machines_is_no_reading_of_the_credit(self):
+        (self.d / "sitecustomize.py").write_text("import time; time.sleep = lambda s: None\n")
+        rc, doc = self.start(env={"FAKE_AZ_FAIL_AT": "/virtualMachines", "PYTHONPATH": str(self.d)})
+        self.assertEqual((rc, doc["state"]), (4, "refused"))
+        self.assertIn("no reading of the credit left, so nothing was started", doc["reason"])
+        self.assertIn("what runs there", doc["reason"])
 
     def test_run_needs_a_reading_of_the_credit_no_older_than_a_day(self):
         kept = {"since": "2027-01-02", "used": 5}
