@@ -68,8 +68,8 @@ def dated_citation_offenders(text: str) -> list[int]:
 # own bytes and say so here. A line that no longer changes what an agent does comes out.
 #
 # Raised by 176 on 2026-12-24 (operator approved) for two sentences:
-# - "a note is not a fix": one replayed job shipped its old mistake in 3 of 3 runs without a rule
-#   like it and in 0 of 2 with one.
+# - "a note is not a fix": one replayed job shipped its old mistake in 4 of 5 runs without a rule
+#   like it and in 0 of 2 with one (worded differently, on a page with other changes too).
 # - "the same helper reads those changes too": 7 of 17 recent changes edited after their last
 #   review had a real bug in those edits. Asked for their next step after fixing review findings,
 #   0 of 5 fresh agents sent the fixes back on the old text and 5 of 5 did on this one.
