@@ -2,6 +2,8 @@
 
 Status: implemented 2026-12-14 across `hov-stack` (`#1373`, `#1374`, `#1389`, `#1402`). Covers the `compute-pool` Colab execution adapter (`bin/colab_runner.py`), the keyless GCS streaming data plane (`bin/colab_storage.py`), truthful OMP model receipts (`plugins/hov/scripts/hov`), and the fail-closed Gemini Deep Think browser-DOM research packet CLI (`bin/deep-think`).
 
+Since then, to 2026-12-25: the same job commands also run on an Azure credit (`bin/azure_jobs.py`, `#1919`), look on every venue for a job and answer a wrong command with the right one (`#1927`). The design below still holds for Colab. One gap it left is open: a Colab machine whose request was cut off midway and never retried is not released by the sweep (`#1439`).
+
 Date 2026-12-14. This record documents the architectural decisions, measured runs, failure modes caught in production, and explicit non-claims for integrating subscription-included Google Colab runtimes and Gemini Deep Think into an agent fleet without breaking local-first defaults, billing boundaries, or artifact provenance.
 
 ## Problem

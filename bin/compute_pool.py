@@ -592,32 +592,21 @@ AZURE_KINDS = {
 def azure_dump():
     """Runs inside `<tool> --exec`, with a signed-in `az` on PATH: one sign-in for the listing."""
     out = {"errors": [], "read": []}
-    for key, args in (("groups", ["group", "list"]), ("resources", ["resource", "list"]),
-                      ("vms", ["vm", "list", "-d"]), ("disks", ["disk", "list"])):
-        rc, stdout, stderr = run(["az"] + args + ["-o", "json", "--only-show-errors"], timeout=120)
-        if rc != 0:
-            out["errors"].append(f"{' '.join(args)}: {last_line(stderr) or f'exit {rc}'}")
-            out[key] = []
-            continue
+    reads = {"groups": azure_jobs.groups,
+             "resources": lambda: azure_jobs.everywhere("resources", "2021-04-01"),
+             "vms": azure_jobs.machines,
+             "disks": lambda: [{**d, **(d.get("properties") or {})} for d in
+                               azure_jobs.everywhere("providers/Microsoft.Compute/disks", "2024-03-02")]}
+    with ThreadPoolExecutor(len(reads)) as ex:
+        asked = {key: ex.submit(read) for key, read in reads.items()}
+    for key, answer in asked.items():
         try:
-            out[key] = json.loads(stdout or "[]") or []
-        except ValueError:
-            out["errors"].append(f"{' '.join(args)}: unreadable JSON")
+            out[key] = answer.result() or []
+            out["read"].append(key)
+        except (azure_jobs.JobError, OSError, ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+            out["errors"].append(f"{key}: {str(exc) or type(exc).__name__}")
             out[key] = []
-            continue
-        out["read"].append(key)
-    # The lists over the whole subscription run minutes behind; one group's own list does not. A
-    # 64-thread VM already taking ssh was in neither `resource list` nor `vm list` (2026-12-24).
-    for name in [g["name"] for g in out["groups"] if _pool_tagged(g.get("tags")) and g.get("name")]:
-        for key, args in (("vms", ["vm", "list", "-d", "-g", name]), ("disks", ["disk", "list", "-g", name])):
-            rc, stdout, stderr = run(["az"] + args + ["-o", "json", "--only-show-errors"], timeout=120)
-            try:
-                if rc != 0:
-                    raise ValueError(last_line(stderr) or f"exit {rc}")
-                out[key] += json.loads(stdout or "[]") or []
-            except ValueError as exc:
-                if "ResourceGroupNotFound" not in (stderr or ""):  # deleted since the group list was read
-                    out["errors"].append(f"{' '.join(args)}: {exc}")
+    azure_jobs.price(out["vms"])
     print(json.dumps(out))
     return 0
 
@@ -655,7 +644,7 @@ def azure_resources(venue):
     vms, disks = _by_id(dump.get("vms")), _by_id(dump.get("disks"))
     errors = list(dump.get("errors") or [])
     pool_groups = {(g.get("name") or "").lower(): g for g in dump.get("groups") or [] if _pool_tagged(g.get("tags"))}
-    inside = {name: [] for name in pool_groups}
+    inside, rates = {name: [] for name in pool_groups}, {}
     found = []
     resources = list(dump.get("resources") or [])
     listed = _by_id(resources)
@@ -677,13 +666,14 @@ def azure_resources(venue):
         group = (item.get("resourceGroup") or "").lower()
         if group in inside:
             inside[group].append(what)
+            rates[group] = rates.get(group, 0) + ((vm or {}).get("usd_per_hour") or 0)
             continue
         state = ((vm or {}).get("powerState") or (disk or {}).get("diskState")
                  or (item.get("provisioningState")) or "?")
         owner, expires = parse_nebius_labels(item.get("tags"))
         found.append({
             "venue": venue["name"], "kind": kind, "id": rid, "where": item.get("location") or "?",
-            "what": what, "state": state, "usd_per_hour": None,
+            "what": what, "state": state, "usd_per_hour": (vm or {}).get("usd_per_hour"),
             "started": _iso_to_ts((vm or disk or {}).get("timeCreated")),
             "owner": owner, "expires": expires, "label": item.get("name"),
             "session": parse_nebius_session(item.get("tags")), "idle_now": None,
@@ -693,12 +683,12 @@ def azure_resources(venue):
         owner, expires = parse_nebius_labels(g.get("tags"))
         held = inside[name]
         tags = g.get("tags") or {}
-        if tags.get(azure_jobs.TAG_JOB):  # the resource list can lag a new job by minutes; its group's tags do not
+        if tags.get(azure_jobs.TAG_JOB):  # said by the group's own tags: the resource list may not have a new job yet
             held = [f"{tags.get(azure_jobs.TAG_GPU) or 'GPU'} job {tags[azure_jobs.TAG_JOB]}"] + [h for h in held if h != "container job"]
         found.append({
             "venue": venue["name"], "kind": "group", "id": g.get("id") or name, "where": g.get("location") or "?",
             "what": "resource group: " + (", ".join(held) if held else "nothing billable"),
-            "state": ((g.get("properties") or {}).get("provisioningState")) or "?", "usd_per_hour": None,
+            "state": ((g.get("properties") or {}).get("provisioningState")) or "?", "usd_per_hour": rates.get(name) or None,
             "started": None, "owner": owner, "expires": expires, "label": g.get("name"),
             "session": parse_nebius_session(g.get("tags")), "idle_now": None,
             "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
@@ -1205,7 +1195,7 @@ AZURE_PRICES_URL = "https://prices.azure.com/api/retail/prices"
 AZURE_PRICE_PAGES = 5
 AZURE_COST_KEEP = 3600
 AZURE_COST_STALE = 86400   # a start is not held against a reading older than this
-AZURE_RESERVE = 0.05       # of a credit, kept from jobs: the cost report trails by up to a day, and machines spend too
+AZURE_RESERVE = 0.05       # of a credit, kept from jobs: machines that ended may not be in the cost report for a day
 
 
 # Sizes for CPU work: the series, its CPU and its memory per thread in GB. A 64-thread als_v6 started on
@@ -1284,10 +1274,10 @@ def azure_job_prices(venue, key, token):
 
 
 def azure_live_credit(venue):
-    """Take what was used since a credit began off its amount, on the venue itself, so no reader sees a figure
-    that stays put while the money goes: with the spending limit off, use past the credit is charged to the
-    card. A credit entry says when it began with "since". Returns errors; on one, the last reading stands,
-    or the typed figure when there is none."""
+    """Take what was used since a credit began, and what is already started can still use, off its amount, on the
+    venue itself, so no reader sees a figure that stays put while the money goes: with the spending limit off, use
+    past the credit is charged to the card. A credit entry says when it began with "since". Returns errors; on one,
+    the last reading stands, or the typed figure when there is none."""
     entry = next((c for c in live_credit(venue) if c.get("since")), None)
     if not entry:
         return []
@@ -1300,14 +1290,19 @@ def azure_live_credit(venue):
     except (OSError, ValueError, KeyError, TypeError):
         last = None
 
-    def take(used, at):
-        entry.update(read_at=at, whole=entry["usd"],
-                     what=f"{entry.get('what', 'credit')}: ${entry['usd']:,.2f} less ${used:,.2f} used since {entry['since']}",
-                     usd=round(max(0.0, entry["usd"] - used), 2), as_of=datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%d"),
-                     source=f"Azure's cost report, read {iso(at)}; it runs up to a day behind")
+    def take(used, at, held):
+        whole, rate = entry["usd"], held.get("machines_per_hour")
+        unspent = round(max(0.0, whole - used), 2)
+        entry.update(read_at=at, whole=whole, unspent=unspent, usd_per_hour=rate,
+                     what=f"{entry.get('what', 'credit')}: ${whole:,.2f} less ${used:,.2f} used since {entry['since']}"
+                          + (f" and ${held['usd']:,.2f} that {azure_jobs.in_words(held)} already started may still use" if held.get("usd") else ""),
+                     usd=round(max(0.0, unspent - (held.get("usd") or 0)), 2), as_of=datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%d"),
+                     source=f"Azure's cost report, read {iso(at)}; it runs up to a day behind"
+                            + (f". The machines use ${rate:,.2f} an hour: kept up, that is all of it in {span(unspent / rate * 3600)}, "
+                               "and then the card is charged" if rate else ""))
 
     if last and 0 <= now() - last["at"] < AZURE_COST_KEEP:
-        take(last["used"], last["at"])
+        take(last["used"], last["at"], last.get("held") or {})
         return []
     body = {"type": "ActualCost", "timeframe": "Custom", "dataset": {"granularity": "None", "aggregation": {
                 "total": {"name": "Cost", "function": "Sum"}}},
@@ -1320,24 +1315,26 @@ def azure_live_credit(venue):
     try:
         if rc != 0:
             raise ValueError(last_line(err) or f"exit {rc}")
-        used = parse_json(out)["used"]
+        read = parse_json(out)
+        used, held = read["used"], read["held"]
     except (ValueError, KeyError, TypeError) as exc:
         if last:
-            take(last["used"], last["at"])
+            take(last["used"], last["at"], last.get("held") or {})
             if 0 <= now() - last["at"] < AZURE_COST_STALE:  # good enough to start a job on, so it is no failed read
                 return []
         return [f"{venue['name']} use of the credit: {exc}"]
-    take(used, now())
+    take(used, now(), held)
     with contextlib.suppress(OSError):  # without the copy the next read asks Azure again
         kept.parent.mkdir(parents=True, exist_ok=True)
         fresh = kept.with_name(f"{kept.name}.{os.getpid()}")
-        fresh.write_text(json.dumps({"since": entry["since"], "used": used, "at": now()}), encoding="utf-8")
+        fresh.write_text(json.dumps({"since": entry["since"], "used": used, "at": now(), "held": held}), encoding="utf-8")
         fresh.replace(kept)
     return []
 
 
 def azure_cost(path):
-    """Runs inside `<tool> --exec`: the subscription's cost over the period in the query file."""
+    """Runs inside `<tool> --exec`: the subscription's cost over the period in the query file, and what is
+    already started there can still add to it."""
     rc, out, err = run(["az", "account", "show", "--query", "id", "-o", "tsv"], timeout=60)
     url = (f"https://management.azure.com/subscriptions/{out.strip()}/providers/Microsoft.CostManagement/query"
            "?api-version=2023-11-01")
@@ -1355,7 +1352,12 @@ def azure_cost(path):
     if odd:
         print(f"billed in {', '.join(sorted(odd))}, not USD", file=sys.stderr)
         return 1
-    print(json.dumps({"used": round(sum(r[cost] for r in props["rows"]), 2)}))
+    try:
+        held = azure_jobs.committed()
+    except (azure_jobs.JobError, OSError, ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        print(f"what runs there: {str(exc) or type(exc).__name__}", file=sys.stderr)
+        return 1
+    print(json.dumps({"used": round(sum(r[cost] for r in props["rows"]), 2), "held": held}))
     return 0
 
 
@@ -1917,7 +1919,7 @@ def cmd_ls(args):
         print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
               f"owner {owner}{session}, {when}")
     if burn:
-        print(f"Known burn: ${burn:.2f}/h across rows with a rate (Nebius, Azure and Modal rows carry no rate).")
+        print(f"Known burn: ${burn:.2f}/h across rows with a rate (Nebius, Modal and Azure job rows carry no rate).")
     if idle:
         print(f"Idle now: {idle} running vast rental(s) billing ${idle_burn:.2f}/h read GPU 0% and CPU under half "
               "of one core; vast's readings trail the machine by 20 to 150 s.")
@@ -2361,7 +2363,7 @@ def azure_run(venue, args, cmd):
         doc = azure_jobs.submit(tool_argv(venue), {
             "key": key, "argv": cmd, "accelerator": accelerator, "cores": cores, "mem_gb": mem, "image": args.image,
             "inputs": list(args.input or []), "outputs": list(args.output or []), "timeout": args.timeout,
-            "save_every": args.save_every, "usd_at_most": most, "usd_per_hour": price, "credit_left": read["usd"],
+            "save_every": args.save_every, "usd_at_most": most, "usd_per_hour": price, "credit_left": read["unspent"],
             "credit_reserve": round(read["whole"] * AZURE_RESERVE, 2), "lock": f"{lock_path()}.azure-start",
             "region": venue["gpu_jobs"]["region"], "env_group": venue["gpu_jobs"]["group"],
             "group": f"pool-{owner}-{expires}-{secrets.token_hex(3)}",
