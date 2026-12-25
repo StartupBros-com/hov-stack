@@ -36,7 +36,7 @@ const real = (p) => { try { return fs.realpathSync(p); } catch { return path.res
 function lastRecord(file) {
   const fd = fs.openSync(file, 'r');
   try {
-    const { size } = fs.fstatSync(fd);
+    const size = fs.fstatSync(fd).size; // the native build takes no destructuring here
     const tail = Buffer.alloc(Math.min(size, TAIL_BYTES));
     fs.readSync(fd, tail, 0, tail.length, size - tail.length);
     for (const line of tail.toString('utf8').split('\n').reverse()) {
