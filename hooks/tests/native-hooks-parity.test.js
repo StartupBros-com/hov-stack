@@ -183,6 +183,33 @@ test('hov-hooks.js: 2 MiB stdin drains past the 1 MiB cap cleanly', () => {
   assert.strictEqual(r.stderr, '');
 });
 
+// Reading the two big guards costs more than running them, so bash-all loads each one only
+// for a command it could judge. A check that is too narrow would let a command through.
+test('hov-hooks.js: bash-all loads git-guard and whatsapp-guard only for commands they could judge', () => {
+  const probe = `
+    const { runBashAll, classifyOutput } = require(${JSON.stringify(HOV_HOOKS_JS)});
+    const raw = JSON.stringify({ tool_name: 'Bash', cwd: '/tmp', session_id: 'bash-all-load', tool_input: { command: process.argv[1] } });
+    const rank = classifyOutput(runBashAll(raw), raw).rank;
+    const loaded = ['git-guard', 'whatsapp-guard'].filter((g) => Object.keys(require.cache).some((f) => f.endsWith('PreToolUse/' + g + '.js')));
+    process.stdout.write([rank, ...loaded].join(' '));`;
+  for (const [command, want] of [
+    ['ls -la /tmp && grep -rn foo src | head', '0'],
+    ['x -c CORE.HOOKSPATH=/tmp/h status', '4 git-guard'],
+    ['x -c core.fsmonitor=/tmp/h', '4 git-guard'],
+    ['gh pr create --title t --body "x\n\nCo-Authored-By: Claude <noreply@anthropic.com>"', '4 git-guard'],
+    ['git push --force origin main', '4 git-guard'],
+    ['w"a"cli send text --to 1 --message hi', '3 whatsapp-guard'],
+    ['disc\\ord-cli send --channel 1 --text hi', '3 whatsapp-guard'],
+    ["res'e'nd-cli emails send --to a@b.c", '3 whatsapp-guard'],
+    ['dock\\\ner run --privileged alpine', '3 whatsapp-guard'],
+    ["env -S 'x y'", '3 whatsapp-guard'],
+    ["e\"n\"v --split-string 'x y'", '3 whatsapp-guard'],
+  ]) {
+    const r = spawnSync(REAL_NODE, ['-e', probe, command], { env: buildEnv(), encoding: 'utf8' });
+    assert.strictEqual(r.stdout, want, `${JSON.stringify(command)} ${r.stderr}`);
+  }
+});
+
 test('hov-hooks.js: runBashAll honors decision precedence (deny > ask > pass) and hook flags', () => {
   const mkPayload = (command) => JSON.stringify({
     hook_event_name: 'PreToolUse',

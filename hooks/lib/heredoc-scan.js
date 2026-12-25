@@ -1742,6 +1742,16 @@ function hasTokenSpan(str, needle) {
   return false;
 }
 
+/**
+ * True when whatsapp-guard may have something to say about a command: it names a CLI the
+ * guard judges, or uses `env -S`, whose string can hold one. The guard itself opens with
+ * this, and hov-hooks.js asks it first, so that other commands need not load the guard.
+ */
+function namesGuardedCli(command) {
+  for (const name of ['wacli', 'discord', 'resend', 'docker']) if (hasTokenSpan(command, name)) return true;
+  return hasTokenSpan(command, 'env') && (hasTokenSpan(command, '-S') || hasTokenSpan(command, '--split-string'));
+}
+
 module.exports = {
   executedPieces,
   scanHeredocs,
@@ -1751,4 +1761,5 @@ module.exports = {
   DATA_COMMANDS,
   INTERPRETER,
   hasTokenSpan,
+  namesGuardedCli,
 };

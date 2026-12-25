@@ -31,7 +31,7 @@ const path = require('node:path');
 const { allow, deny, setDenyContext } = require('../lib/pretooluse-decision');
 const { askShell } = require('../lib/bypass-ask');
 const { writeHookOutput } = require('../lib/hook-output');
-const { executedPieces, NestingTooDeep, hasTokenSpan } = require('../lib/heredoc-scan');
+const { executedPieces, NestingTooDeep, hasTokenSpan, namesGuardedCli } = require('../lib/heredoc-scan');
 
 const TRUTHY = new Set(['1', 'true', 'yes', 'on']);
 // Paths follow the home directory of the account running the hook, never a
@@ -1662,7 +1662,7 @@ function run(rawInput, ctx) {
     const input = ctx ? ctx.input : JSON.parse(rawInput);
     if (!input || (input.tool_name && input.tool_name !== 'Bash' && input.tool_name !== 'Monitor')) return rawInput;
     const command = input.tool_input?.command;
-    if (typeof command !== 'string') return rawInput;
+    if (typeof command !== 'string' || !namesGuardedCli(command)) return rawInput;
 
     setDenyContext({
       guard: 'whatsapp-guard',
