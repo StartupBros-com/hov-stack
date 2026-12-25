@@ -111,6 +111,7 @@ assert(denied(JSON.parse(run('null'))), 'non-object hook input must fail closed'
       const start = JSON.stringify({ type: 'user', timestamp: now, cwd: tmp, message: { content: 'go' } });
       fs.writeFileSync(file, `${start}\n${JSON.stringify({ ...running, ...h.last })}\n`);
       if (h.meta) fs.writeFileSync(file.replace(/\.jsonl$/, '.meta.json'), JSON.stringify(h.meta));
+      if (h.after) fs.appendFileSync(file, h.after);
       if (h.quietMin) { const t = Date.now() / 1000 - h.quietMin * 60; fs.utimesSync(file, t, t); }
     }
     process.env.ROUTE_RESULTS = JSON.stringify({ '*': { classification: 'unhosted' } });
@@ -122,7 +123,14 @@ assert(denied(JSON.parse(run('null'))), 'non-object hook input must fail closed'
   assert(denied(value), 'running helpers elsewhere refuse the entry');
   assert(reason(value).includes('2 helpers') && reason(value).includes('"read 331-385"') && reason(value).includes('"ci-flakes"'), 'the refusal names them');
   assert(denied(enter([{}], { name: 'new' })), 'a new worktree is one no helper started in');
-  assert(denied(enter([{ quietMin: 10 }])), 'a helper in a long command is still running');
+  const read = (text) => ({ type: 'user', message: { content: [{ type: 'tool_result', content: text }] } });
+  const note = `${JSON.stringify({ type: 'attachment', timestamp: now })}\n`;
+  for (const [why, helper] of [
+    ['in a long command', { quietMin: 25 }],
+    ['that read the words of an interruption', { last: read('[Request interrupted by user]') }],
+    ['whose last result is longer than the tail', { last: read('x'.repeat(3 << 20)) }],
+    ['with a note of the harness after its call', { after: note }],
+  ]) assert(denied(enter([helper])), `a helper ${why} is still running`);
 
   for (const [why, helper, toolInput, extra] of [
     ['a helper in the worktree being entered', { last: { cwd: worktree } }],
@@ -132,7 +140,9 @@ assert(denied(JSON.parse(run('null'))), 'non-object hook input must fail closed'
     ['a helper that gave its answer', { last: { message: { stop_reason: 'end_turn' } } }],
     ['a workflow agent that gave its answer', { flow: true, last: { type: 'user', toolEndsTurn: true, message: { content: [] } } }],
     ['a stopped helper', { last: { type: 'user', message: { content: [{ type: 'text', text: '[Request interrupted by user]' }] } } }],
-    ['a helper gone quiet', { quietMin: 20 }],
+    ['a helper gone quiet after a result', { last: read('ok'), quietMin: 20 }],
+    ['a helper gone quiet in a command', { quietMin: 40 }],
+    ['a finished helper with a note after its answer', { last: { message: { stop_reason: 'end_turn' } }, after: note }],
     ['an entry by a helper itself', {}, undefined, { agent_id: 'a9' }],
   ]) assert(!denied(enter([helper], toolInput, extra)), `${why} does not refuse the entry`);
   assert(!denied(enter([])), 'no helpers, no refusal');

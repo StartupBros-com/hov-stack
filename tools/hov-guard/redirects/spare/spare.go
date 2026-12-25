@@ -862,7 +862,8 @@ func (c *checkout) keep(ev Event, lost []loss) {
 
 // whose gives the command that took a file: the one that has just run, or one
 // that has not come back, when that is the one that names the file or the only one
-// there is. ran is false when it was none, and named when the command has the file in it.
+// there is. ran is false when it was none, and named when the command has the file in it, or
+// removes whatever is there.
 func (c *checkout) whose(ev Event, path string, after bool) (took Event, ran, named bool) {
 	if after && c.spells(ev.Command, path) {
 		return ev, true, true
@@ -879,9 +880,9 @@ func (c *checkout) whose(ev Event, path string, after bool) (took Event, ran, na
 		}
 	}
 	if !after && len(others) == 1 {
-		return Event{Session: others[0].By, Command: others[0].Command}, true, false
+		return Event{Session: others[0].By, Command: others[0].Command}, true, sweeps.MatchString(others[0].Command)
 	}
-	return ev, after, false
+	return ev, after, after && sweeps.MatchString(ev.Command)
 }
 
 // spells reports a command that has the name of a file in it, or of a folder it is in, or a
@@ -908,6 +909,7 @@ var (
 	discards = regexp.MustCompile(`\bgit\b[^\n;|&]*\s(?:reset|checkout|restore|switch)\b`)
 	// Work can be in a commit in other words, when a hook of the project writes it anew.
 	commits  = regexp.MustCompile(`\bgit\b[^\n;|&]*\scommit\b`)
+	sweeps   = regexp.MustCompile(`\b(?:rm|shred|trash)\b[^\n;|&]*\s["']?(?:\./?|(?:\./)?\*[^\s/]*)["']?(?:$|[\s;|&)])|\bfind\b[^\n|&]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|\bxargs\b[^\n;|&]*\brm\b`)
 	removing = regexp.MustCompile(`\b(?:rm|rmdir|rmtree|rmSync|unlink|shred|truncate|trash|remove|removedirs|delete)\b`)
 )
 

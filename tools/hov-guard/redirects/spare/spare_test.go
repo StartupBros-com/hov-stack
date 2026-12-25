@@ -497,7 +497,9 @@ func TestACommandThatDoesNotNameTheFile(t *testing.T) {
 	for _, c := range []struct {
 		command string
 		named   bool
-	}{{"rm notes.txt", true}, {"rm -f notes.txt other.txt", true}, {"python3 score.py", false}, {"rm -f /elsewhere/hits.log; make x", false}} {
+	}{{"rm notes.txt", true}, {"rm -f notes.txt other.txt", true}, {"python3 score.py", false}, {"rm -f /elsewhere/hits.log; make x", false},
+		{"rm -rf ./*", true}, {"cd . && rm -rf .", true}, {"rm -- *", true}, {"find . -type f -delete", true}, {"git ls-files --others | xargs rm", true},
+		{"cp a.txt . ; rm -f /elsewhere/x", false}} {
 		top := shop(t)
 		ev := Event{Session: "a", Command: c.command, Cwd: top}
 		Before(ev)

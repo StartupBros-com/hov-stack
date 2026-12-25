@@ -28,6 +28,7 @@ function resolve(cwd) {
 }
 
 const HELPER_QUIET_MS = 15 * 60 * 1000;
+const COMMAND_QUIET_MS = 35 * 60 * 1000; // a command may run for 30 minutes without a word
 const TAIL_BYTES = 1024 * 1024;
 
 const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
@@ -39,7 +40,8 @@ function lastRecord(file) {
     const tail = Buffer.alloc(Math.min(size, TAIL_BYTES));
     fs.readSync(fd, tail, 0, tail.length, size - tail.length);
     for (const line of tail.toString('utf8').split('\n').reverse()) {
-      try { const record = JSON.parse(line); if (record.timestamp) return record; } catch { /* cut or empty line */ }
+      // Notes of the harness follow a helper's last answer: only turns say whether it is over.
+      try { const record = JSON.parse(line); if (record.type === 'user' || record.type === 'assistant') return record; } catch { /* cut or empty line */ }
     }
   } finally { fs.closeSync(fd); }
   return null;
@@ -48,7 +50,8 @@ function lastRecord(file) {
 function isOver(record) {
   if (record.toolEndsTurn) return true; // a workflow agent's StructuredOutput
   if (record.type === 'assistant') return !['tool_use', 'pause_turn', null, undefined].includes(record.message?.stop_reason);
-  return record.type === 'user' && JSON.stringify(record.message?.content ?? '').includes('interrupted by user');
+  const said = record.message?.content;
+  return (Array.isArray(said) ? said : [{ text: said }]).some((part) => typeof part?.text === 'string' && part.text.startsWith('[Request interrupted by user'));
 }
 
 /**
@@ -71,12 +74,15 @@ function cutOff(input, now = Date.now()) {
     if (!/(^|[\\/])agent-[^\\/]*\.jsonl$/.test(name)) continue;
     const file = path.join(dir, name);
     try {
-      if (now - fs.statSync(file).mtimeMs > HELPER_QUIET_MS) continue;
+      const quiet = now - fs.statSync(file).mtimeMs;
+      if (quiet > COMMAND_QUIET_MS) continue;
       let meta = {};
       try { meta = JSON.parse(fs.readFileSync(file.replace(/\.jsonl$/, '.meta.json'), 'utf8')); } catch { /* none yet */ }
       if (meta.finished || meta.worktreePath || meta.agentType === 'lean-reader') continue; // lean-reader has no shell
       const last = lastRecord(file);
-      if (!last || isOver(last) || (target && last.cwd && real(last.cwd) === target)) continue;
+      // No turn in the tail means one too long for it, so the helper was at work just now.
+      if (last && (isOver(last) || (target && last.cwd && real(last.cwd) === target))) continue;
+      if (quiet > HELPER_QUIET_MS && last?.type !== 'assistant') continue;
       found.push(String(meta.description || meta.agentType || path.basename(name, '.jsonl')).replace(/\s+/g, ' ').slice(0, 60));
     } catch { /* gone or unreadable: not a reason to refuse */ }
   }

@@ -70,6 +70,7 @@
 # Exit: 0 merged; 1 red or blocked; 2 pending; 3 unconfirmed; 4 merged but wt-done failed;
 # 64 usage
 set -euo pipefail
+unset AI_AGENT CLAUDECODE # gh would add an eight-line tip to each read (claude-env.sh)
 POLL=${PR_LAND_POLL_SECONDS:-30}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 WT_DONE=${PR_LAND_WT_DONE:-$HERE/wt-done.sh}
@@ -264,7 +265,9 @@ QUEUE=$(jq -r 'any(.[]; .type == "merge_queue")' "$S/rules.json")
 # re-run) is pending; otherwise the last to complete stands, so a re-run replaces the
 # failure it re-ran. A required check that has not reported is pending. Once a
 # newer run of its workflow took over, a check that was cancelled or is named "... (draft)"
-# says nothing: a draft's run leaves them under names the ready PR's run never reports.
+# says nothing: a draft's run leaves them under names the ready PR's run never reports. A run
+# takes over while it is going and when it ends in success or failure, not when it was itself
+# cancelled, skipped or never started.
 VERDICT='
   def verdict: if .__typename == "StatusContext" then
       (if .state == "SUCCESS" then "pass" elif (.state == "PENDING" or .state == "EXPECTED") then "pending" else "fail" end)
@@ -272,9 +275,11 @@ VERDICT='
     elif (.conclusion == "SUCCESS" or .conclusion == "SKIPPED" or .conclusion == "NEUTRAL") then "pass"
     else "fail" end;
   def checkname: (.name // .context);
-  ([$runs[0].workflow_runs[]? | select(.workflow_id)] | group_by([.workflow_id, .event]) | map(sort_by(.id)[:-1][].id | tostring)) as $old
+  def takes_over: .status != "completed" or .conclusion == "success" or .conclusion == "failure";
+  ([$workflow_runs[0].workflow_runs[]? | select(.workflow_id)] | group_by([.workflow_id, .event])
+    | map(([.[] | select(takes_over) | .id] | max) as $newest | .[].id | select($newest and . < $newest) | tostring)) as $old
   | [ (.statusCheckRollup // [])[]
-      | select(((.conclusion == "CANCELLED" or (checkname | endswith(" (draft)"))) and ((.detailsUrl // "") | capture("/actions/runs/(?<id>[0-9]+)").id | IN($old[]))) | not) ] as $all
+      | select(((.conclusion == "CANCELLED" or (checkname | endswith(" (draft)"))) and ((.detailsUrl // "") | any(capture("/actions/runs/(?<id>[0-9]+)").id; IN($old[])))) | not) ] as $all
   | [ (($req + [$all[] | checkname]) | unique)[] as $n
       | [ $all[] | select(checkname == $n) ] as $runs
       | if ($runs | length) == 0 then {name: $n, v: "pending", url: ""}
@@ -298,7 +303,7 @@ wait_checks() {
       || refuse "PR #$PR conflicts with $BASE (a conflicting PR gets no CI); merge $BASE into it in its worktree, push, re-run"
     gh api "repos/$REPO/actions/runs?head_sha=$HEAD&per_page=100" >"$S/runs.json" \
       || retry "workflow runs at ${HEAD:0:12} unreadable"
-    jq -c --argjson req "$REQUIRED" --slurpfile runs "$S/runs.json" "$VERDICT" "$S/checks.json" >"$S/verdict.json" || retry 'checks unparseable'
+    jq -c --argjson req "$REQUIRED" --slurpfile workflow_runs "$S/runs.json" "$VERDICT" "$S/checks.json" >"$S/verdict.json" || retry 'checks unparseable'
     if jq -e 'any(.[]; .v == "fail")' "$S/verdict.json" >/dev/null; then
       finish 1 "red: $(jq -r 'map(select(.v == "fail") | "\(.name) \(.url)") | join("; ")' "$S/verdict.json")"
     fi

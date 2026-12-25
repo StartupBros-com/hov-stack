@@ -444,7 +444,10 @@ landed 'a passing re-run replaces its failure'
 # Marked ready: what the draft's run cancelled or named "(draft)" has names the new run never
 # reports, and must not hold the PR. In the newest run both still do, and so does any other
 # failure in an older run.
-two_runs() { echo '{"workflow_runs":[{"id":1,"workflow_id":9,"event":"pull_request","name":"CI","status":"completed"},{"id":2,"workflow_id":9,"event":"pull_request","name":"CI","status":"completed"}]}'; }
+two_runs() {   # how the newer one ended
+  jq -nc --arg end "${1:-success}" '{workflow_runs: [{id: 1, conclusion: "cancelled"}, {id: 2, conclusion: $end}]
+    | map(. + {workflow_id: 9, event: "pull_request", name: "CI", status: "completed"})}'
+}
 of_run() { jq -c --arg id "$1" '.detailsUrl |= sub("/runs/1/"; "/runs/\($id)/")'; }
 draft_then_ready() {   # conclusion of the odd check, the run it is from, its name
   { check_run "${3:-matrix.name}" COMPLETED "$1" | of_run "$2"
@@ -462,6 +465,16 @@ reset_case; draft_then_ready FAILURE 2 'Harness suites (draft)'
 refused 'the red check of a draft in the newest run' 1 'red: Harness suites (draft)' 7 --repo "$R"
 reset_case; draft_then_ready FAILURE 1
 refused 'a failure in an older run under another name' 1 'red: matrix.name' 7 --repo "$R"
+for end in cancelled skipped startup_failure; do   # it tested nothing, so it replaces nothing
+  reset_case; draft_then_ready CANCELLED 1; two_runs "$end" >"$FIX/runs.json"
+  refused "a cancelled check when the newer run ended $end" 1 'red: matrix.name' 7 --repo "$R"
+done
+# A check that is no workflow run of ours has no newer one: it counts as it is.
+for url in null '"https://ci.example/build/1"'; do
+  reset_case; draft_then_ready CANCELLED 1
+  jq -c --argjson u "$url" '(.statusCheckRollup[] | select(.name == "matrix.name")).detailsUrl = $u' "$FIX/checks.json" >"$FIX/c" && mv "$FIX/c" "$FIX/checks.json"
+  refused "a cancelled check from elsewhere, $url" 1 'red: matrix.name' 7 --repo "$R"
+done
 
 # A classic-protection-only required context that reports green.
 reset_case; export STUB_CLASSIC=file

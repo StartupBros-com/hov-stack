@@ -4,6 +4,11 @@
 # embedded ugrep bounded-repeat OOM tracked upstream.
 unset -f grep find 2>/dev/null || true
 
+# When these two say that an agent is calling, gh (2.105 and later) adds an eight-line tip about
+# `gh event listen` to every read of a pull request, and has no setting against it
+# (cli/cli#15113). On 2026-12-25 half a day of chats held 750 of them. Delete this once it has.
+gh() { env -u AI_AGENT -u CLAUDECODE gh "$@"; }
+
 # Go makes every module cache it fills read-only (0555 dirs), and Claude Code's
 # session delete is a plain recursive rm that can't empty one: an agent that
 # pointed GOMODCACHE into $CLAUDE_JOB_DIR/tmp left that job undeletable

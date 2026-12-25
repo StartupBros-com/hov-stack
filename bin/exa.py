@@ -226,7 +226,7 @@ def build_parser():
 
 
 _REMEDIATION_402 = {
-    "NO_MORE_CREDITS": "Exa account is out of credits. Add credits or wait for the next billing cycle.",
+    "NO_MORE_CREDITS": "Exa account is out of credits until someone adds some or the next billing cycle. Search with the WebSearch tool or `firecrawl-cli search` instead.",
     "API_KEY_BUDGET_EXCEEDED": "This API key's budget is exhausted. Raise the key's budget or use a different key.",
     "TEAM_BUDGET_EXCEEDED": "The team's budget is exhausted. Raise the team budget in the Exa dashboard.",
 }
