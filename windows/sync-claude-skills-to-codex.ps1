@@ -91,7 +91,7 @@ function Get-SkillSources {
     $sources = @()
     $wslHome = "/home/$WslUser"
     $tokenEaterCandidates = @(
-        (ConvertTo-WslUnc "$wslHome/SITES/token-eater/skills/token-eater"),
+        (ConvertTo-WslUnc "$wslHome/SITES/hov-stack/plugins/token-eater/skills/token-eater"),
         (ConvertTo-WslUnc "$wslHome/.claude/skills/token-eater")
     )
     $tokenEaterSource = $tokenEaterCandidates |
