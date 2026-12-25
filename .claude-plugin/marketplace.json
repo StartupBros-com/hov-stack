@@ -317,13 +317,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/git-guard",
-        "sha": "5b97996353ec07a9d9a30ed205b7df7b813de4c2"
+        "sha": "da94da62a8c6c570ae09f72874fb5e3188d40c8d"
       },
       "description": "Stops an agent before a git command that is hard to take back: a commit or push on main, a force push, a hard reset, a clean that takes your .env. It names the safer command, so the agent carries on. One hook, no model call, works with bypassPermissions on. It prevents accidents; it is not a sandbox.",
       "metadata": {
-        "version": "0.1.0",
-        "releaseId": 495166835,
-        "releaseTag": "git-guard--v0.1.0"
+        "version": "0.1.1",
+        "releaseId": 497414855,
+        "releaseTag": "git-guard--v0.1.1"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 one hook \u00b7 needs Node.js 18+ \u00b7 auto-updates",
