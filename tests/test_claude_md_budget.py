@@ -67,13 +67,20 @@ def dated_citation_offenders(text: str) -> list[int]:
 # To add a line, first show a situation that goes wrong without it, then raise this by the line's
 # own bytes and say so here. A line that no longer changes what an agent does comes out.
 #
+# Raised by 176 on 2026-12-24 (operator approved) for two sentences:
+# - "a note is not a fix": one replayed job shipped its old mistake in 3 of 3 runs without a rule
+#   like it and in 0 of 2 with one.
+# - "the same helper reads those changes too": 7 of 17 recent changes edited after their last
+#   review had a real bug in those edits. Asked for their next step after fixing review findings,
+#   0 of 5 fresh agents sent the fixes back on the old text and 5 of 5 did on this one.
+#
 # CLAUDE.md only, deliberately. The memory index (MEMORY.md) is the other
 # always-loaded file, but its committed copy under memory/ is a mirror
 # that `sync.sh memory-push` overwrites from the live store, so summing it
 # here would let an unrelated memory write fail this test on an unrelated PR.
 # The index has its own byte cap in scripts/memory-audit.py, which runs
 # against the live store; this test does not duplicate it.
-CEILING_BYTES = 3_212
+CEILING_BYTES = 3_388
 
 
 class ClaudeMdDatedCitationTests(unittest.TestCase):
