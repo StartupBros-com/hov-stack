@@ -35,10 +35,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::ResolvedFileFilter as FileFilter;
 
+/// ureq caps a response body at 10 MB unless told otherwise, and a large embedding
+/// batch can pass that.
+const RESPONSE_LIMIT: u64 = 256 * 1024 * 1024;
+
 static SHARED_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 fn shared_http_agent() -> &'static ureq::Agent {
-    SHARED_HTTP_AGENT.get_or_init(|| ureq::AgentBuilder::new().build())
+    SHARED_HTTP_AGENT.get_or_init(ureq::Agent::new_with_defaults)
 }
 
 const MAGIC_V1: &[u8; 8] = b"HOVVEC01";
@@ -1144,17 +1148,22 @@ fn embed_openai(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
     for attempt in 0..=call.max_retries {
         let mut req = agent
             .post(call.endpoint)
-            .timeout(timeout)
-            .set("Content-Type", "application/json");
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .header("Content-Type", "application/json");
         if let Some(key) = call.api_key {
             if !key.is_empty() {
-                req = req.set("Authorization", &format!("Bearer {key}"));
+                req = req.header("Authorization", &format!("Bearer {key}"));
             }
         }
-        match req.send_json(body.clone()) {
-            Ok(resp) => {
+        match req.send_json(&body) {
+            Ok(mut resp) => {
                 let mut parsed: OpenAiEmbedResp = resp
-                    .into_json()
+                    .body_mut()
+                    .with_config()
+                    .limit(RESPONSE_LIMIT)
+                    .read_json()
                     .map_err(|e| format!("embedding JSON parse failed: {e}"))?;
                 if parsed.data.len() != inputs.len() {
                     return Err(format!(
@@ -1168,7 +1177,7 @@ fn embed_openai(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
                 }
                 return Ok(parsed.data.into_iter().map(|d| d.embedding).collect());
             }
-            Err(ureq::Error::Status(code, _)) if (code == 429 || code >= 500) && attempt < call.max_retries => {
+            Err(ureq::Error::StatusCode(code)) if (code == 429 || code >= 500) && attempt < call.max_retries => {
                 let sleep_s = if code == 429 { 10 + 10 * attempt as u64 } else { 2u64 << attempt.min(4) };
                 std::thread::sleep(Duration::from_secs(sleep_s));
             }
@@ -1243,19 +1252,27 @@ fn embed_gemini(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
     for attempt in 0..=call.max_retries {
         let req = agent
             .post(&url)
-            .timeout(timeout)
-            .set("Content-Type", "application/json")
-            .set("x-goog-api-key", api_key);
-        match req.send_json(body.clone()) {
-            Ok(resp) => {
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .header("Content-Type", "application/json")
+            .header("x-goog-api-key", api_key);
+        match req.send_json(&body) {
+            Ok(mut resp) => {
                 if is_single {
                     let parsed: GeminiSingleResp = resp
-                        .into_json()
+                        .body_mut()
+                    .with_config()
+                    .limit(RESPONSE_LIMIT)
+                    .read_json()
                         .map_err(|e| format!("Gemini JSON parse failed: {e}"))?;
                     return Ok(vec![parsed.embedding.values]);
                 }
                 let parsed: GeminiBatchResp = resp
-                    .into_json()
+                    .body_mut()
+                    .with_config()
+                    .limit(RESPONSE_LIMIT)
+                    .read_json()
                     .map_err(|e| format!("Gemini batch JSON parse failed: {e}"))?;
                 if parsed.embeddings.len() != inputs.len() {
                     return Err(format!(
@@ -1266,10 +1283,10 @@ fn embed_gemini(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
                 }
                 return Ok(parsed.embeddings.into_iter().map(|e| e.values).collect());
             }
-            Err(ureq::Error::Status(402, _)) => {
+            Err(ureq::Error::StatusCode(402)) => {
                 return Err("Gemini HTTP 402: prepaid credits exhausted".to_string());
             }
-            Err(ureq::Error::Status(code, _)) if (code == 429 || code >= 500) && attempt < call.max_retries => {
+            Err(ureq::Error::StatusCode(code)) if (code == 429 || code >= 500) && attempt < call.max_retries => {
                 let sleep_s = if code == 429 { 20 + 10 * attempt as u64 } else { 2u64 << attempt.min(4) };
                 std::thread::sleep(Duration::from_secs(sleep_s));
             }
@@ -1283,6 +1300,83 @@ fn embed_gemini(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// One HTTP exchange per entry: answer with that status and body, on its own connection.
+    fn fake_server(replies: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/embeddings", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                    head.push_str(&lower);
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                heads.push(head);
+            }
+            heads
+        });
+        (url, handle)
+    }
+
+    fn openai_call(endpoint: &str) -> EmbedCall<'_> {
+        EmbedCall {
+            provider: EmbedProvider::OpenAi,
+            endpoint,
+            model: "local-embed",
+            api_key: Some("test-key"),
+            task: EmbedTask::Query,
+            output_dim: None,
+            timeout_secs: 10,
+            max_retries: 1,
+        }
+    }
+
+    #[test]
+    fn embed_sends_the_key_and_reads_a_body_over_ten_megabytes() {
+        let padding = " ".repeat(11 * 1024 * 1024);
+        let (url, server) = fake_server(vec![(200, format!("{{{padding}\"data\":[{{\"embedding\":[1.0]}}]}}"))]);
+        let got = embed_batch(&openai_call(&url), &["a".to_string()]).unwrap();
+        assert_eq!(got, vec![vec![1.0f32]]);
+        assert!(server.join().unwrap()[0].contains("authorization: bearer test-key"));
+    }
+
+    #[test]
+    fn embed_reports_a_client_error_status_without_retrying() {
+        let (url, server) = fake_server(vec![(400, "{}".to_string())]);
+        let err = embed_batch(&openai_call(&url), &["a".to_string()]).unwrap_err();
+        assert!(err.contains("400"), "{err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn embed_retries_a_server_error() {
+        let ok = r#"{"data":[{"embedding":[2.0]}]}"#.to_string();
+        let (url, server) = fake_server(vec![(503, "{}".to_string()), (200, ok)]);
+        let got = embed_batch(&openai_call(&url), &["a".to_string()]).unwrap();
+        assert_eq!(got, vec![vec![2.0f32]]);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
 
     #[test]
     fn int8_quantized_vector_v2_roundtrip_and_exact_top1() {

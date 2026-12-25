@@ -110,7 +110,7 @@ impl Request {
             self.generation,
             self.grant.as_deref().expect("validated grant")
         );
-        format!("{:x}", Sha256::digest(spec))[..32].to_owned()
+        super::hex(&Sha256::digest(spec))[..32].to_owned()
     }
 
     fn observe(&self, verb: &str, observer: &Path) -> bool {

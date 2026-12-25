@@ -95,7 +95,7 @@ for file in "${files[@]}"; do
     and all(.jobs[].steps[]? | select(.uses? | startswith("actions/checkout")?);
       .uses == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" and .with["persist-credentials"] == false)
     and all(.jobs[].steps[]? | select(.uses? | startswith("actions/create-github-app-token")?);
-      .uses == "actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1")
+      .uses == "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e")
     and all(.jobs[].steps[]? | select(has("run")); (.run | rtrimstr("\n") | split("\n") | length) <= 2
       and (.run | test("^(bash )?(\\./)?release/scripts/")))' "$TMP/$file.json" >/dev/null || die "scripts/action pins/permissions: $file"
 done
@@ -276,7 +276,7 @@ jq -e --arg main '${{ github.event.repository.default_branch }}' '
   and all(.jobs[]; [.steps[] | select((.uses // "") | startswith("actions/checkout"))] | length == 1)
   and all(.jobs.land.steps[] | select(has("uses"));
     .uses == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-    or .uses == "actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1")
+    or .uses == "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e")
   and all(.jobs.land.steps[]; (.run // "") | test("release-pins\\.sh +(verify|refresh)") | not)
   and any(.jobs.land.steps[]; (.run // "") | test("release-pins\\.sh apply "))
   and any(.jobs.refresh.steps[]; (.run // "") | test("release-pins\\.sh verify"))' \

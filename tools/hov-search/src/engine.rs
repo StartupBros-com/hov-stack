@@ -2761,7 +2761,7 @@ mod tests {
             let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
             let card = serde_json::json!({"title": file, "user": [file], "files": [], "cmds": [], "tools": [], "tail": []});
             enc.write_all(card.to_string().as_bytes()).unwrap();
-            conn.execute("INSERT INTO streams VALUES (?1, 'claude', ?1, '/w', ?2)", rusqlite::params![file, i])
+            conn.execute("INSERT INTO streams VALUES (?1, 'claude', ?1, '/w', ?2)", rusqlite::params![file, i as i64])
                 .unwrap();
             conn.execute(
                 "INSERT INTO file_cards VALUES (?1, ?2, ?3)",

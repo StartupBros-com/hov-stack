@@ -71,8 +71,21 @@ fn digest(path: &str) -> Option<String> {
         return None;
     }
     let mut hash = Sha256::new();
-    let n = std::io::copy(&mut file.take(LIMIT + 1), &mut hash).ok()?;
-    (n > 0 && n <= LIMIT).then(|| format!("{:x}", hash.finalize()))
+    let mut input = file.take(LIMIT + 1);
+    let mut buffer = [0u8; 8192];
+    let mut n = 0u64;
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                hash.update(&buffer[..read]);
+                n += read as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => (),
+            Err(_) => return None,
+        }
+    }
+    (n > 0 && n <= LIMIT).then(|| crate::decision::hex(&hash.finalize()))
 }
 
 fn decide(
@@ -114,7 +127,7 @@ fn decide(
         }
         let here = workspace().ok_or("cannot identify workspace")?;
         let scope = serde_json::to_vec(&("terraform-review-v1", &store.generation, here, &obs))?;
-        review = format!("{:x}", Sha256::digest(scope));
+        review = crate::decision::hex(&Sha256::digest(scope));
         if verb == "review" {
             let mut reply = answer("reviewable");
             reply["review"] = json!(review);

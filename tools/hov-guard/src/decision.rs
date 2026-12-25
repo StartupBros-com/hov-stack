@@ -22,6 +22,10 @@ struct Workspace {
     inode: u64,
 }
 
+pub(crate) fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 // State-changing requests and native inspections use one bounded object, not
 // the unbounded JSONL replay stream. Read to EOF before doing any work.
 #[cfg(target_os = "linux")]
@@ -101,7 +105,7 @@ impl Publication {
             self.mode(),
             self.writer
         );
-        format!("{:x}", Sha256::digest(spec))[..32].to_owned()
+        hex(&Sha256::digest(spec))[..32].to_owned()
     }
 
     fn observed(&self, observer: &Path, key: &str) -> bool {

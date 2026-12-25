@@ -79,7 +79,7 @@ BIN_CHECK=
 case $NAME in
   gsc)
     VENV=$ROOT/.local/share/gsc-cli/venv
-    PINS=(google-api-python-client==2.201.0 google-auth==2.62.0)
+    PINS=(google-api-python-client==2.204.1 google-auth==2.63.7)
     MODULES=(googleapiclient.discovery google.oauth2.service_account)
     ;;
   vastai)
