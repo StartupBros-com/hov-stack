@@ -811,6 +811,15 @@ class ComputePoolCLI(unittest.TestCase):
         row, = [r for r in json.loads(p.stdout)["rows"] if r["tier"] == "on-demand"]
         self.assertEqual((row["offer"], row["run_usd"]), ("2", 1.2))  # the other totals $1.40
 
+    def test_overflowing_comparison_keeps_both_finite_offers_as_strict_json(self):
+        self.write("vast_od.json", [{"id": 1, "dph_total": 1e-309}])
+        self.write("vast_bid.json", [{"id": 2, "min_bid": 1}])
+        p = self.run_cli("prices", "--venue", "vast", "--gpu", "H100", "--duration", "1h", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(p.stdout, parse_constant=self.fail)
+        self.assertEqual([r["run_usd"] for r in doc["rows"]], [1e-309, 1])
+        self.assertFalse(doc["bid_comparisons"])
+
     def test_run_quote_refuses_overflow_without_serializing_infinity(self):
         self.write("vast_od.json", [{"id": 1, "dph_total": 1, "inet_down_cost": 2}])
         p = self.run_cli("prices", "--venue", "vast", "--gpu", "H100", "--duration", "2h", "--download-gb", "1e308", "--json")

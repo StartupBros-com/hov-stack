@@ -41,11 +41,15 @@ def bid_comparison(rows, hours, gb, relative_yield):
     transfer = gb * bid["usd_per_gb_down"] if gb else 0
     available = od.get("run_usd", od["usd_per_gpu_hour"]) - transfer
     floor = bid["usd_per_gpu_hour"]
+    needed = floor * hours / available if available > 0 else None
+    ceiling = max(0, available * relative_yield / hours)
+    if not math.isfinite(ceiling) or (needed is not None and not math.isfinite(needed)):
+        return None  # the offers are still usable; their ratio isn't representable
     return {
         "on_demand_offer": od["offer"],
         "bid_offer": bid["offer"],
-        "min_relative_yield_at_floor": floor * hours / available if available > 0 else None,
-        "break_even_usd_per_hour": max(0, available * relative_yield / hours),
+        "min_relative_yield_at_floor": needed,
+        "break_even_usd_per_hour": ceiling,
     }
 
 

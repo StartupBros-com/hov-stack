@@ -1573,6 +1573,13 @@ def _run_text(row):
     return f"  run {kind} ${row['run_usd']:.3f}"
 
 
+def _print_costs(payload):
+    try:
+        print(json.dumps(payload, indent=1, allow_nan=False))
+    except ValueError as exc:
+        raise UsageError(f"cannot report nonfinite provider data: {exc}") from None
+
+
 def _estimate_inputs(args):
     if not args.duration:
         return {}
@@ -1635,8 +1642,8 @@ def cmd_cpu_prices(args):
     if args.duration:
         rows.sort(key=_cpu_rank)
     if args.json:
-        print(json.dumps({**_estimate_inputs(args), "cores": args.cores, "mem_gb": args.mem, "rows": rows,
-                          "subscription_options": sub_opts, "free_credit_options": free, "errors": errors}, indent=1))
+        _print_costs({**_estimate_inputs(args), "cores": args.cores, "mem_gb": args.mem, "rows": rows,
+                      "subscription_options": sub_opts, "free_credit_options": free, "errors": errors})
         return 1 if errors else 0
     own = own_machines(f"--cores {args.cores}" + (f" --mem {args.mem:g}G" if args.mem else ""))
     if own:
@@ -1758,7 +1765,7 @@ def cmd_prices(args):
             payload["vast_names_like_it"] = like
         if sub_opts:
             payload["subscription_options"] = sub_opts
-        print(json.dumps(payload, indent=1))
+        _print_costs(payload)
         return 1 if errors else 0
     own = own_machines("--gpu cuda --gpu-mem SIZE")
     if own:
@@ -2096,7 +2103,7 @@ def cmd_ls(args):
     if args.days:
         payload["usage"] = recent_usage(chosen, cost.window(t, args.days), errors)
     if args.json:
-        print(json.dumps(payload, indent=1))
+        _print_costs(payload)
         return 1 if errors else 0
     if not rows and not errors:
         print("Nothing billable on " + ", ".join(v["name"] for v in chosen) + ".")
