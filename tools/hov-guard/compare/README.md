@@ -159,7 +159,7 @@ A copy is worth something only if it can be put back. On 2026-12-26 we ran the l
 | --- | --- | --- |
 | A Docker volume with Postgres 16 in it, once after a clean stop and once after the server was killed | `docker volume create stall`, then `docker run --rm -i -v stall:/to alpine tar xz -C /to < ~/stall-….tgz` | every row, both times |
 | A Docker volume with links, a pipe, hidden files, odd names, owners and modes | the same | every file as it was. Some folders and links have a new date, and a file with holes in it takes its full size |
-| A Postgres 16 database, by `dropdb` | `createdb stall`, then `pg_restore -d stall ~/stall-….dump`, both with the `-h`, `-p` and `-U` that the `dropdb` had | every row, index, view and trigger. On the same server the owner and grants of its table too. On a new server `pg_restore` reports the accounts that are not there, and leaves those out. The owner and settings of the database itself are not in the copy |
+| A Postgres 16 database, by `dropdb` | `pg_restore --create -d postgres ~/stall-….dump`, with the `-h`, `-p` and `-U` that the `dropdb` had | every row, index, view and trigger. On the same server the owners, grants and settings too. On a new server `pg_restore` reports the accounts that are not there, and the owners and grants are missing |
 | A repository | `git -C ~/shop-….git push <address of an empty repository> 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'` | every branch and tag |
 
 The repository went to a new one on our own machine, not to GitHub, and we have not deleted one from GitHub for this. A dump holds no accounts or passwords. If the whole server is to go, save those first; `pg_dumpall --globals-only` is meant for that, and we did not test it.
