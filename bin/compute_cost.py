@@ -20,7 +20,10 @@ def quote(rate, hours, gb, down):
     """Fixed run time and one input transfer. Unknown traffic cost is not free."""
     if gb and (down is None or not math.isfinite(down) or down < 0):
         return None
-    return rate * hours + (gb * down if gb else 0)
+    total = rate * hours + (gb * down if gb else 0)
+    if not math.isfinite(total):
+        raise ValueError("run cost overflow; check the price, duration and download size")
+    return total
 
 
 def bid_comparison(rows, hours, gb, relative_yield):
@@ -84,10 +87,14 @@ def scale_checks(rows, vast_names):
     """
     cohorts = defaultdict(list)
     for r in rows:
-        if r["venue"] in vast_names and r["owner"] and r["state"] == "running":
-            cohorts[r["venue"], r["owner"], r["session"], r["what"]].append(r["usd_per_hour"])
+        if r["venue"] not in vast_names or not r["owner"] or r["state"] != "running":
+            continue
+        threads = r.get("cpu_cores_effective")
+        if not threads or not math.isfinite(threads) or threads < 0 or not r["session"]:
+            continue
+        cohorts[r["venue"], r["owner"], r["session"], r["what"], threads].append(r["usd_per_hour"])
     checks = []
-    for (venue, owner, session, shape), rates in cohorts.items():
+    for (venue, owner, session, shape, threads), rates in cohorts.items():
         if len(rates) < 2 or any(p is None or not math.isfinite(p) or p <= 0 for p in rates):
             continue
         half = (len(rates) + 1) // 2
@@ -99,6 +106,7 @@ def scale_checks(rows, vast_names):
                 "owner": owner,
                 "session": session,
                 "shape": shape,
+                "threads": threads,
                 "workers": len(rates),
                 "baseline_workers": half,
                 "baseline_usd_per_hour": baseline,

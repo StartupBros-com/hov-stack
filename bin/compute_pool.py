@@ -1046,11 +1046,18 @@ def _rate(value):
     return rate if rate is not None and math.isfinite(rate) and rate >= 0 and not isinstance(value, bool) else None
 
 
+def _run_cost(rate, hours, gb=0, down=None):
+    try:
+        return cost.quote(rate, hours, gb, down)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from None
+
+
 def _vast_cost(args, tier, rate, offer):
     hours = args.duration / 3600 if args.duration else 1
     if tier == "interruptible":
         hours /= args.bid_yield or 1
-    return cost.quote(rate, hours, args.download_gb, _rate(offer.get("inet_down_cost")))
+    return _run_cost(rate, hours, args.download_gb, _rate(offer.get("inet_down_cost")))
 
 
 def vast_search(venue, query, args, size="num_gpus"):
@@ -1364,20 +1371,28 @@ def azure_cost(path, *, breakdown=False):
         print(last_line(err) or f"exit {rc}", file=sys.stderr)
         return 1
     props = parse_json(out)["properties"]
+    if props.get("nextLink"):
+        print("incomplete Azure cost report: another page is pending", file=sys.stderr)
+        return 1
     if breakdown:
         print(json.dumps(props))
         return 0
-    cost, currency = ([c["name"] for c in props["columns"]].index(n) for n in ("Cost", "Currency"))
+    index, currency = ([c["name"] for c in props["columns"]].index(n) for n in ("Cost", "Currency"))
     odd = {r[currency] for r in props["rows"]} - {"USD"}
     if odd:
         print(f"billed in {', '.join(sorted(odd))}, not USD", file=sys.stderr)
+        return 1
+    try:
+        used = cost.amount(sum(cost.amount(r[index]) for r in props["rows"]))
+    except (ValueError, TypeError, LookupError, OverflowError):
+        print("invalid Azure cost report: expected finite costs", file=sys.stderr)
         return 1
     try:
         held = azure_jobs.committed()
     except (azure_jobs.JobError, OSError, ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         print(f"what runs there: {str(exc) or type(exc).__name__}", file=sys.stderr)
         return 1
-    print(json.dumps({"used": round(sum(r[cost] for r in props["rows"]), 2), "held": held}))
+    print(json.dumps({"used": round(used, 2), "held": held}))
     return 0
 
 
@@ -1561,14 +1576,14 @@ def _estimate_inputs(args):
 
 def _covered(venue, row, args, *, gpu):
     """Prefer only credit usable through the run; don't promise stale Azure funds."""
-    if row["run_usd"] is None:
-        return False
+    if row["run_usd"] is None or row.get("tier") == "interruptible":
+        return False  # the actual bid must exceed this floor
+    if venue["adapter"] == "modal" and (gpu or not args.mem):
+        return False  # GPU-only or CPU without memory: required costs are missing
     seconds = args.duration
     job = row.get("tier") == "job" and venue["adapter"] == "azure"
     if job:
         seconds += azure_jobs.START_GRACE
-    if row.get("tier") == "interruptible":
-        seconds = math.ceil(seconds / (args.bid_yield or 1))
     through = datetime.fromtimestamp(now() + seconds - 1, UTC).date().isoformat()
     left = 0
     for entry in live_credit(venue):
@@ -1607,7 +1622,7 @@ def cmd_cpu_prices(args):
             errors += azure_live_credit(v) if v["adapter"] == "azure" else []
             option, e = (modal_cpu_option if v["adapter"] == "modal" else azure_cpu_option)(v, args.cores, args.mem)
             if option and args.duration:
-                option["run_usd"] = option["usd_per_hour"] * args.duration / 3600
+                option["run_usd"] = _run_cost(option["usd_per_hour"], args.duration / 3600)
                 option["credit_covers_estimate"] = _covered(v, option, args, gpu=False)
             free += [option] if option else []
             errors += e
@@ -1705,7 +1720,7 @@ def cmd_prices(args):
         r["credit_hours"] = round(usd / rate, 1) if held and rate else None
         if args.duration:
             if "run_usd" not in r:
-                r["run_usd"] = rate * args.duration / 3600
+                r["run_usd"] = _run_cost(rate, args.duration / 3600)
             r["credit_covers_estimate"] = _covered(venue, r, args, gpu=True)
     # Put covered offers first where consumers actually choose: the sorted rows.
     if args.duration:
@@ -1824,7 +1839,7 @@ def _positive_int(text):
 
 def _download_gb(text):
     rate = _rate(text)
-    if rate is None:
+    if rate is None or text.startswith("-"):
         raise argparse.ArgumentTypeError(f"{text!r} is not a nonnegative number of GB")
     return rate
 
@@ -2116,8 +2131,8 @@ def cmd_ls(args):
             print(f"  {g['venue']} {g['owner'] or 'unattributed'}: {g['priced']} priced row(s), ${g['usd_per_hour']:.2f}/h, "
                   f"${g['usd_to_expiry']:.2f} to expiry" + (f" ({missing} without future expiry excluded)" if missing else ''))
     for c in scale:
-        session = f", session {c['session']}" if c["session"] else ""
-        print(f"  {c['venue']} {c['owner']} ({c['shape']}{session}): {c['workers']} vs cheapest {c['baseline_workers']} costs "
+        print(f"  {c['venue']} {c['owner']} ({c['shape']}, {c['threads']:g} threads, session {c['session']}): "
+              f"{c['workers']} vs cheapest {c['baseline_workers']} costs "
               f"+${c['extra_usd_per_hour']:.2f}/h. For the same work, need {c['break_even_speedup']:.2f}× "
               "the saved output per hour to match machine cost per unit.")
     if args.days:

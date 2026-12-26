@@ -327,6 +327,10 @@ class ComputePoolCLI(unittest.TestCase):
         rows += [vast_row(11, "other"), vast_row(12, label, status="exited"),
                  vast_row(13, label.replace("1234abcd", "ff123456")), vast_row(14, label, gpu="H100"),
                  {**vast_row(15, label), "is_bid": True}]
+        for row in rows:
+            row["cpu_cores_effective"] = 8
+        rows += [{**vast_row(17, label, dph=1), "cpu_cores_effective": 96},
+                 vast_row(18, label), vast_row(19, label)]  # different or missing thread counts
         self.write("vast_instances.json", rows)
         def checks():
             p = self.run_cli("ls", "--venue", "vast", "--json")
@@ -337,7 +341,8 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertAlmostEqual(comparison["extra_usd_per_hour"], 1.3)
         self.assertAlmostEqual(comparison["break_even_speedup"], 2.1 / 0.8)
         self.assertIn("4 vs cheapest 2", self.run_cli("ls", "--venue", "vast").stdout)
-        self.write("vast_instances.json", rows + [vast_row(16, label, dph=None)])
+        self.assertEqual(comparison["threads"], 8)
+        self.write("vast_instances.json", rows + [{**vast_row(16, label, dph=None), "cpu_cores_effective": 8}])
         self.assertFalse(checks())
 
     def test_usage_joins_days_and_pages_without_dropping_deleted_rentals(self):
@@ -795,6 +800,23 @@ class ComputePoolCLI(unittest.TestCase):
         q = prices("--gpu", "RTX5090", *run)
         self.assertFalse(q["bid_comparisons"])
         self.assertIsNone(q["rows"][-1]["run_usd"])
+
+    def test_run_quote_refuses_overflow_without_serializing_infinity(self):
+        self.write("vast_od.json", [{"id": 1, "dph_total": 1, "inet_down_cost": 2}])
+        p = self.run_cli("prices", "--venue", "vast", "--gpu", "H100", "--duration", "2h", "--download-gb", "1e308", "--json")
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertIn("overflow", p.stderr)
+        self.assertNotIn("Infinity", p.stdout)
+
+    def test_floor_is_not_a_covered_bid(self):
+        self.registry["venues"][0]["credit"] = [{"what": "grant", "usd": 0.80}]
+        self.write_registry()
+        self.write("vast_bid.json", [{"id": 1, "min_bid": 0.40}])
+        p = self.run_cli("prices", "--venue", "vast", "--gpu", "H100", "--duration", "2h", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        bid = next(r for r in json.loads(p.stdout)["rows"] if r["tier"] == "interruptible")
+        self.assertEqual(bid["run_usd"], 0.80)
+        self.assertFalse(bid["credit_covers_estimate"])
 
     def test_nonfinite_price_is_not_free_or_a_json_number(self):
         self.write("vast_od.json", [{"id": 1, "dph_total": "nan"}, {"id": 2, "dph_total": 1, "inet_down_cost": "inf"}])
@@ -1455,6 +1477,14 @@ class ModalAdapter(unittest.TestCase):
         for gpu, want in (("A100", [2.19, 2.69]), ("A10", [0.99]), ("RTX PRO 6000", [3.39]), ("H200", [])):
             rows = json.loads(self.run_cli("prices", "--gpu", gpu, "--json").stdout)["rows"]
             self.assertEqual([r["usd_per_gpu_hour"] for r in rows], want, gpu)
+
+    def test_gpu_only_price_is_not_a_covered_run(self):
+        self.use(credits=-25.70)
+        p = self.run_cli("prices", "--gpu", "H100", "--duration", "1h", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        row, = json.loads(p.stdout)["rows"]
+        self.assertEqual(row["run_usd"], 4.29)
+        self.assertFalse(row["credit_covers_estimate"])
 
     def test_prices_with_the_credit_used_up_offer_no_credit(self):
         self.use(credits=-30)
@@ -2682,7 +2712,7 @@ FAKE_AZ_JOBS = textwrap.dedent('''\
         if os.environ.get("FAKE_COST") == "fail":
             done(code=1, err="(429) Too many requests")
         (d / "cost_query.json").write_text(json.dumps(body))
-        if body["dataset"].get("grouping"):
+        if body["dataset"].get("grouping") or os.environ.get("FAKE_COST") == "partial":
             done({"properties": json.loads((d / "breakdown.json").read_text())})
         done({"properties": {"columns": [{"name": "Cost"}, {"name": "Currency"}],
                              "rows": [[float(os.environ.get("FAKE_COST", "20")), "USD"], [0.5, "USD"]]}})
@@ -2776,6 +2806,17 @@ class AzureJobs(unittest.TestCase):
     def verb(self, verb, *more, key="fit-1", env=None):
         p = self.run_cli(verb, key, "--venue", "azure", *more, "--json", env=env)
         return p.returncode, json.loads(p.stdout)
+
+    def test_incomplete_azure_bill_is_not_cached_as_available_credit(self):
+        self.write("breakdown.json", {"columns": [{"name": "Cost"}, {"name": "Currency"}],
+                                      "rows": [[10, "USD"]], "nextLink": "more"})
+        p = self.run_cli("prices", "--gpu", "A100", "--duration", "1h", "--json", env={"FAKE_COST": "partial"})
+        self.assertEqual(p.returncode, 1, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertIn("incomplete Azure cost report", str(doc["errors"]))
+        self.assertFalse(doc["rows"][0]["credit_covers_estimate"])
+        self.assertFalse((self.d / ".cache/compute-pool/azure-used.json").exists())
+        self.assertEqual(self.start(env={"FAKE_COST": "partial"})[0], 4)
 
     def test_azure_usage_groups_services_without_touching_admission(self):
         data = {"columns": [{"name": n} for n in ("Currency", "Cost", "ServiceName", "ResourceGroup")],
