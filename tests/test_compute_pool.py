@@ -67,6 +67,12 @@ FAKE_VASTAI = textwrap.dedent('''\
         if fail == "instances":
             print("Failed with error 401: bad key", file=sys.stderr); sys.exit(1)
         print((d / "vast_instances.json").read_text())
+    elif a[:2] == ["show", "invoices-v1"]:
+        assert "--charges" in a and "--raw" in a
+        day = a[a.index("--start-date") + 1]
+        assert a[a.index("--end-date") + 1] == day
+        token = a[a.index("--next-token") + 1] if "--next-token" in a else "first"
+        print((d / f"charges-{day}-{token}.json").read_text())
     elif a[:2] == ["show", "instance"]:
         if fail == "instance":
             print("Failed with error 502: bad gateway", file=sys.stderr); sys.exit(1)
@@ -297,6 +303,65 @@ class ComputePoolCLI(unittest.TestCase):
         lines = p.stdout.splitlines()
         self.assertTrue(lines[0].startswith("EXPIRED"), lines[0])
         self.assertIn("Known burn: $1.84/h", p.stdout)
+
+    def test_exposure_counts_running_rates_and_only_future_hours(self):
+        self.write("vast_instances.json", [
+            vast_row(101, f"owner=x;expires={NOW + 7200}", dph=1.5),
+            vast_row(102, f"owner=x;expires={NOW - 60}", dph=0.5),
+            vast_row(103, f"owner=x;expires={NOW + 3600}", status="exited", dph=200),
+            vast_row(104, "plain", dph=None)])
+        p = self.run_cli("ls", "--venue", "vast", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        doc = json.loads(p.stdout)
+        self.assertNotIn("usage", doc)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len(doc["resources"]), 4)
+        x, other = doc["exposure"]
+        self.assertEqual((x["usd_per_hour"], x["usd_to_expiry"], x["without_future_expiry"], x["not_running"]), (2, 3, 1, 1))
+        self.assertEqual(other["unpriced"], 1)
+        self.assertIn("Known burn: $2.00/h", self.run_cli("ls", "--venue", "vast").stdout)
+
+    def test_scale_compares_matching_active_rentals_not_unrelated_work(self):
+        label = f"owner=campaign;expires={NOW + 3600};.s-1234abcd"
+        rows = [vast_row(i, label, dph=p) for i, p in enumerate((0.7, 0.4, 0.6, 0.4))]
+        rows += [vast_row(11, "other"), vast_row(12, label, status="exited"),
+                 vast_row(13, label.replace("1234abcd", "ff123456")), vast_row(14, label, gpu="H100"),
+                 {**vast_row(15, label), "is_bid": True}]
+        self.write("vast_instances.json", rows)
+        def checks():
+            p = self.run_cli("ls", "--venue", "vast", "--json")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)["scale_checks"]
+        comparison, = checks()
+        self.assertEqual((comparison["workers"], comparison["baseline_workers"]), (4, 2))
+        self.assertAlmostEqual(comparison["extra_usd_per_hour"], 1.3)
+        self.assertAlmostEqual(comparison["break_even_speedup"], 2.1 / 0.8)
+        self.assertIn("4 vs cheapest 2", self.run_cli("ls", "--venue", "vast").stdout)
+        self.write("vast_instances.json", rows + [vast_row(16, label, dph=None)])
+        self.assertFalse(checks())
+
+    def test_usage_joins_days_and_pages_without_dropping_deleted_rentals(self):
+        def page(source, label, usd, total=1, token=None):
+            row = {"source": source, "type": "instance", "metadata": {"label": label}, "amount": usd}
+            return {"success": True, "total": total, "count": 1, "next_token": token, "results": [row]}
+        label = f"owner=gone;expires={NOW - 60}"
+        self.write("charges-2027-01-14-first.json", page("a", label, 1))
+        self.write("charges-2027-01-15-first.json", page("a", label, 0.2, 2, "more"))
+        self.write("charges-2027-01-15-more.json", page("b", None, 0.25, 2))
+        p = self.run_cli("ls", "--days", "2", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        usage = json.loads(p.stdout)["usage"]
+        bill = usage["venues"]["vast"]
+        self.assertEqual((usage["unsupported"], bill["usd"]), (["nebius"], 1.45))
+        self.assertEqual([(o["owner"], o["usd"]) for o in bill["owners"]], [("gone", 1.2), (None, 0.25)])
+        for broken in (page("a", label, 1, 2), page("b", label, 1, 3), page("b", label, 1, 2, "more")):
+            self.write("charges-2027-01-15-more.json", broken)
+            p = self.run_cli("ls", "--days", "2", "--json")
+            self.assertEqual(p.returncode, 1)
+            doc = json.loads(p.stdout)
+            self.assertTrue(doc["errors"] and doc["resources"])
+            self.assertNotIn("vast", doc["usage"]["venues"])
+        self.assertFalse(self.destroy_calls())
 
     def test_one_venue_failing_still_prints_the_other(self):
         p = self.run_cli("ls", "--json", env={"FAKE_VAST_FAIL": "instances"})
@@ -701,6 +766,61 @@ class ComputePoolCLI(unittest.TestCase):
             self.assertNotIn("Traceback", p.stderr)
         self.assertEqual(self.calls(), [])
 
+    def test_cost_includes_download_before_limit_and_dedup_and_bid_loss(self):
+        def offer(i, host, rate, down):
+            return {"id": i, "machine_id": host, "gpu_name": "RTX 5090", "cpu_cores_effective": 64,
+                    "dph_total": rate, "min_bid": rate, "inet_down_cost": down}
+        self.write("vast_od.json", [offer(1, 1, 0.1, None), offer(2, 2, 0.20, 0.04), offer(3, 2, 0.45, 0)])
+        self.write("vast_bid.json", [offer(4, 3, 0.28, 0.001)])
+        args = ["prices", "--venue", "vast", "--limit", "1", "--json"]
+        def prices(*flags):
+            p = self.run_cli(*args, *flags)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)
+        self.assertEqual(prices("--gpu", "RTX5090")["rows"][0]["offer"], "1")
+        run = ["--duration", "2h", "--download-gb", "50"]
+        q = prices("--gpu", "RTX5090", *run, "--bid-yield", "0.5")
+        self.assertEqual([r["offer"] for r in q["rows"]], ["3", "4"])
+        self.assertAlmostEqual(q["rows"][1]["run_usd"], 1.17)
+        c = q["bid_comparisons"]["vast"]
+        self.assertAlmostEqual(c["break_even_usd_per_hour"], 0.2125)
+        self.assertAlmostEqual(c["min_relative_yield_at_floor"], 0.56 / 0.85)
+        self.assertEqual(prices("--gpu", "RTX5090", *run)["rows"][0]["offer"], "4")
+        self.assertEqual(prices("--cores", "64", *run)["rows"][0]["offer"], "3")
+        self.write("vast_od.json", [offer(5, 4, 0.4, None)])
+        q = prices("--gpu", "RTX5090", *run)
+        self.assertFalse(q["bid_comparisons"])
+        self.assertIsNone(q["rows"][-1]["run_usd"])
+
+    def test_nonfinite_price_is_not_free_or_a_json_number(self):
+        self.write("vast_od.json", [{"id": 1, "dph_total": "nan"}, {"id": 2, "dph_total": 1, "inet_down_cost": "inf"}])
+        self.write("vast_bid.json", [])
+        p = self.run_cli("prices", "--gpu", "H100", "--venue", "vast", "--duration", "2h", "--download-gb", "10", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        row, = json.loads(p.stdout)["rows"]
+        self.assertEqual((row["offer"], row["run_usd"], row["usd_per_gb_down"]), ("2", None, None))
+
+    def test_duration_prices_the_full_credit_requirement(self):
+        p = self.run_cli("prices", "--gpu", "H100", "--duration", "20h", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rows = json.loads(p.stdout)["rows"]
+        self.assertEqual(rows[0]["venue"], "vast")
+        self.assertFalse(next(r for r in rows if r["venue"] == "nebius")["credit_covers_estimate"])
+
+    def test_expiring_credit_must_last_through_the_job(self):
+        self.registry["venues"][1]["credit"][0]["expires"] = "2027-01-15"
+        self.write_registry()
+        for duration, covered in (("16h", True), ("16h1m", False)):
+            p = self.run_cli("prices", "--gpu", "H100", "--duration", duration, "--venue", "nebius", "--json")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIs(json.loads(p.stdout)["rows"][0]["credit_covers_estimate"], covered)
+
+    def test_invalid_run_estimates_do_not_hit_providers(self):
+        for flags in (["--download-gb", "1"], ["--duration", "0"], ["--duration", "1h", "--bid-yield", "nan"],
+                      ["--duration", "1h", "--bid-yield", "0"], ["--duration", "1h", "--download-gb", "inf"]):
+            self.assertEqual(self.run_cli("prices", "--gpu", "H100", *flags).returncode, 2)
+        self.assertEqual(self.calls(), [])
+
     def test_prices_shows_what_a_download_costs(self):
         self.write("vast_od.json", [{"id": 8, "gpu_name": "H100 SXM", "dph_total": 1.7, "inet_down_cost": 0.039}])
         text = self.run_cli("prices", "--gpu", "H100", "--venue", "vast").stdout
@@ -1094,6 +1214,21 @@ class AzureAdapter(unittest.TestCase):
             ("spot", "Standard_NC48ads_A100_v4", 0.6788, 48, "eastus", 1.357541, 1.35755),
             ("on-demand", "Standard_NC24ads_A100_v4", 3.673, 24, "eastus", 3.673, None),
         ])
+
+    def test_duration_compares_whole_vms_before_truncating(self):
+        self.write("prices1.json", {"Items": [az_price("Standard_NC48ads_A100_v4", " Spot", 1.2),
+                                                az_price("Standard_NC24ads_A100_v4", " Spot", 0.8)]})
+        p = self.run_cli("prices", "--gpu", "A100", "--limit", "1", "--duration", "2h", "--json",
+                         env={"COMPUTE_POOL_AZURE_PRICES_URL": (self.d / "prices1.json").as_uri()})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        row, = json.loads(p.stdout)["rows"]
+        self.assertEqual((row["usd_per_vm_hour"], row["run_usd"]), (0.8, 1.6))
+
+    def test_cpu_credit_reports_a_shortfall_for_a_long_run(self):
+        p = self.run_cli("prices", "--cores", "50", "--duration", "6d", env=self.cpu_venue())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("Full run not covered by known credit", p.stdout)
+        self.assertIn("run estimate $239.616", p.stdout)
 
     def test_prices_rate_limit_names_the_retry_and_exits_1(self):
         p = self.run_cli("prices", "--gpu", "H100", "--json",
@@ -2543,6 +2678,8 @@ FAKE_AZ_JOBS = textwrap.dedent('''\
         if os.environ.get("FAKE_COST") == "fail":
             done(code=1, err="(429) Too many requests")
         (d / "cost_query.json").write_text(json.dumps(body))
+        if body["dataset"].get("grouping"):
+            done({"properties": json.loads((d / "breakdown.json").read_text())})
         done({"properties": {"columns": [{"name": "Cost"}, {"name": "Currency"}],
                              "rows": [[float(os.environ.get("FAKE_COST", "20")), "USD"], [0.5, "USD"]]}})
     group = url.split("/")[4]
@@ -2635,6 +2772,27 @@ class AzureJobs(unittest.TestCase):
     def verb(self, verb, *more, key="fit-1", env=None):
         p = self.run_cli(verb, key, "--venue", "azure", *more, "--json", env=env)
         return p.returncode, json.loads(p.stdout)
+
+    def test_azure_usage_groups_services_without_touching_admission(self):
+        data = {"columns": [{"name": n} for n in ("Currency", "Cost", "ServiceName", "ResourceGroup")],
+                "rows": [["USD", 7.5, "Foundry Models", "POOL-TRAIN-1800000000-ABC123"],
+                         ["USD", 2, "Virtual Machines", "pool-train-1800000001-012abc-westus"],
+                         ["USD", 1, "Storage", "other"]]}
+        self.write("breakdown.json", data)
+        p = self.run_cli("ls", "--days", "3", "--json")
+        self.assertEqual(p.returncode, 0, (p.stderr, p.stdout))
+        usage = json.loads(p.stdout)["usage"]["venues"]["azure"]
+        self.assertEqual(usage["usd"], 10.5)
+        self.assertEqual(usage["owners"][0], {"owner": "train", "usd": 9.5,
+                         "services": {"Virtual Machines": 2, "Foundry Models": 7.5}})
+        self.assertIsNone(usage["owners"][1]["owner"])
+        query = json.loads((self.d / "cost_query.json").read_text())
+        self.assertEqual(query["timePeriod"]["from"], "2027-01-13T00:00:00Z")
+        for bad in ({**data, "nextLink": "another-page"}, {**data, "rows": [["EUR", 10, "Storage", "other"]]}):
+            self.write("breakdown.json", bad)
+            p = self.run_cli("ls", "--days", "3", "--json")
+            self.assertEqual(p.returncode, 1)
+            self.assertNotIn("azure", json.loads(p.stdout)["usage"]["venues"])
 
     def test_run_starts_one_labelled_job_in_the_standing_environment(self):
         (self.d / "data").mkdir()
@@ -3043,6 +3201,16 @@ class AzureJobs(unittest.TestCase):
         self.assertEqual((row["kind"], row["what"]), ("group", "resource group: A100 job fit-1"))
         row, = json.loads(self.run_cli("jobs", "--venue", "azure", "--json").stdout)["jobs"]
         self.assertEqual((row["id"], row["accelerator"]), ("fit-1", "A100"))
+
+    def test_job_quote_accounts_for_the_same_startup_allowance_as_run(self):
+        self.venue(usd=25)  # 25 - 20.50 used - 1.25 reserve covers an hour but not the start allowance
+        p = self.run_cli("prices", "--gpu", "A100", "--duration", "1h", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        row, = json.loads(p.stdout)["rows"]
+        self.assertEqual(row["run_usd"], 3.90)
+        self.assertFalse(row["credit_covers_estimate"])
+        self.assertIn("--timeout 3600", row["start"])
+        self.assertNotIn("Spend credit before cash", self.run_cli("prices", "--gpu", "A100", "--duration", "1h").stdout)
 
     def test_prices_offer_the_job_with_the_credit_that_is_left(self):
         p = self.run_cli("prices", "--gpu", "A100", "--json")

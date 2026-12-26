@@ -86,6 +86,7 @@ def _load_sibling(name):
     return mod
 
 
+cost = _load_sibling("compute_cost")
 colab_runner = _load_sibling("colab_runner")
 azure_jobs = _load_sibling("azure_jobs")
 colab_storage = colab_runner.colab_storage
@@ -431,7 +432,7 @@ def vast_resources(venue):
             "where": r.get("geolocation") or "",
             "what": gpu + (" interruptible" if r.get("is_bid") else ""),
             "state": state,
-            "usd_per_hour": _float(r.get("dph_total")),
+            "usd_per_hour": _rate(r.get("dph_total")),
             "started": _int(r.get("start_date")),
             "owner": owner, "expires": expires, "label": r.get("label"),
             "session": parse_vast_session(r.get("label")),
@@ -1039,8 +1040,21 @@ def _vast_machine(offer):
     return offer.get("machine_id") or ("offer", offer.get("id"))
 
 
-def vast_search(venue, query, size="num_gpus"):
-    """Merged searches of each vast tier: (tier, [(price, offer), cheapest first], searches answered),
+def _rate(value):
+    """Bad provider data is not free compute, and must not become NaN in JSON."""
+    rate = _float(value)
+    return rate if rate is not None and math.isfinite(rate) and rate >= 0 and not isinstance(value, bool) else None
+
+
+def _vast_cost(args, tier, rate, offer):
+    hours = args.duration / 3600 if args.duration else 1
+    if tier == "interruptible":
+        hours /= args.bid_yield or 1
+    return cost.quote(rate, hours, args.download_gb, _rate(offer.get("inet_down_cost")))
+
+
+def vast_search(venue, query, args, size="num_gpus"):
+    """Merged searches of each vast tier: (tier, [(price, offer, estimate), cheapest first], searches answered),
     plus the errors of a tier that never answered. One entry per machine and `size` on offer."""
     tiers, errors = [], []
     for tier, extra in (("on-demand", []), ("interruptible", ["--type", "bid"])):
@@ -1066,16 +1080,19 @@ def vast_search(venue, query, size="num_gpus"):
                 continue
             answered += 1
             for o in found:
-                price = _float(o.get("min_bid") if tier == "interruptible" else o.get("dph_total"))
+                price = _rate(o.get("min_bid") if tier == "interruptible" else o.get("dph_total"))
                 if price is None:
                     continue
                 key = (_vast_machine(o), o.get(size))
-                if key not in best or price < best[key][0]:
-                    best[key] = (price, o)
+                # Include staging before merging slots of one host or taking the top N.
+                estimate = _vast_cost(args, tier, price, o)
+                rank = (estimate if estimate is not None else math.inf, price)
+                if key not in best or rank < best[key][0]:
+                    best[key] = (rank, price, o, estimate)
         if not answered:
             errors.append(f"{venue['name']} {tier}: {failures[0]}")
             continue
-        tiers.append((tier, sorted(best.values(), key=lambda p: p[0]), answered))
+        tiers.append((tier, [item[1:] for item in sorted(best.values(), key=lambda p: p[0])], answered))
     return tiers, errors
 
 
@@ -1085,17 +1102,18 @@ def _vast_offer_row(venue, tier, o, answered, machines):
     return {
         "venue": venue["name"], "tier": tier, "where": o.get("geolocation") or "",
         "offer": str(o.get("id")), "reliability": _float(o.get("reliability2") or o.get("reliability")),
-        "usd_per_gb_down": _float(o.get("inet_down_cost")),
+        "usd_per_gb_down": _rate(o.get("inet_down_cost")),
         "searches": answered, "searches_tried": VAST_PASSES, "machines_seen": machines,
         "basis": f"{basis}; {answered} of {VAST_PASSES} searches merged, {machines} machines seen",
     }
 
 
-def vast_prices(venue, names, limit):
+def vast_prices(venue, names, args):
     query = f"gpu_name in [{','.join(names)}] num_gpus=1 verified=true rentable=true reliability>0.98"
-    tiers, errors = vast_search(venue, query)
-    return [{**_vast_offer_row(venue, tier, o, answered, len(priced)), "usd_per_gpu_hour": price, "gpu": o.get("gpu_name")}
-            for tier, priced, answered in tiers for price, o in priced[:limit]], errors
+    tiers, errors = vast_search(venue, query, args)
+    return [{**_vast_offer_row(venue, tier, o, answered, len(priced)), "usd_per_gpu_hour": price, "gpu": o.get("gpu_name"),
+             **({"run_usd": estimate} if args.duration else {})}
+            for tier, priced, answered in tiers for price, o, estimate in priced[:args.limit]], errors
 
 
 def vast_names_like(venue, key):
@@ -1110,29 +1128,29 @@ def vast_names_like(venue, key):
     return (near + [flat[f] for f in difflib.get_close_matches(key, flat, 6, 0.6) if flat[f] not in near])[:6]
 
 
-def vast_cpu_prices(venue, cores, mem_gb, limit):
-    """Machines with at least this many threads, the GPU ignored: each at its cheapest size per
-    thread-hour, and the cheapest offer per hour when the first `limit` leave it out. A host rents
-    itself whole or in parts, and the whole is often cheaper per thread. Unverified hosts are marked."""
+def vast_cpu_prices(venue, args):
+    """One size per host, by total for a fixed duration, otherwise per thread-hour
+    plus the cheapest machine per hour. Unverified hosts are marked."""
+    cores, mem_gb, limit = args.cores, args.mem, args.limit
     query = f"cpu_cores_effective>={cores} cpu_ram>={mem_gb:g} verified=any rentable=true reliability>0.95"
-    tiers, errors = vast_search(venue, query, size="cpu_cores_effective")
+    tiers, errors = vast_search(venue, query, args, size="cpu_cores_effective")
     rows = []
     for tier, priced, answered in tiers:
-        found, machines = [], len({_vast_machine(o) for _, o in priced})
-        for price, o in priced:
+        found, machines = [], len({_vast_machine(o) for _, o, _ in priced})
+        for price, o, estimate in priced:
             threads = _float(o.get("cpu_cores_effective"))
             if not threads:
                 continue
             found.append({
                 **_vast_offer_row(venue, tier, o, answered, machines), "usd_per_hour": price,
-                "machine": o.get("machine_id"),
+                "machine": o.get("machine_id"), **({"run_usd": estimate} if args.duration else {}),
                 "threads": int(threads), "usd_per_thread_hour": round(price / threads, 5),
                 "cpu": " ".join((o.get("cpu_name") or "CPU not named").split()), "ghz": _float(o.get("cpu_ghz")),
                 "ram_gb": round((_float(o.get("cpu_ram")) or 0) / 1024),
                 "verified": o.get("verification") == "verified",
             })
         best = {}
-        for r in sorted(found, key=lambda r: r["usd_per_thread_hour"]):
+        for r in sorted(found, key=_cpu_rank):
             best.setdefault(r["machine"] or r["offer"], r)
         picked = list(best.values())[:limit]
         rows += picked + [r for r in found[:1] if r not in picked]
@@ -1153,7 +1171,7 @@ def nebius_prices(venue, token, limit):
         platform = ((item.get("computeInstance") or {}).get("platform") or "")
         if token not in platform.lower().split("-"):
             continue
-        price = _float((item.get("price") or {}).get("value"))
+        price = _rate((item.get("price") or {}).get("value"))
         if price is None:
             continue
         picked.append({
@@ -1331,7 +1349,7 @@ def azure_live_credit(venue):
     return []
 
 
-def azure_cost(path):
+def azure_cost(path, *, breakdown=False):
     """Runs inside `<tool> --exec`: the subscription's cost over the period in the query file, and what is
     already started there can still add to it."""
     rc, out, err = run(["az", "account", "show", "--query", "id", "-o", "tsv"], timeout=60)
@@ -1346,6 +1364,9 @@ def azure_cost(path):
         print(last_line(err) or f"exit {rc}", file=sys.stderr)
         return 1
     props = parse_json(out)["properties"]
+    if breakdown:
+        print(json.dumps(props))
+        return 0
     cost, currency = ([c["name"] for c in props["columns"]].index(n) for n in ("Cost", "Currency"))
     odd = {r[currency] for r in props["rows"]} - {"USD"}
     if odd:
@@ -1375,7 +1396,7 @@ def azure_cpu_option(venue, threads, mem_gb):
     items, errors = azure_retail_items(venue, sorted(fits), regions)
     found = []
     for item in items:
-        name, price = item.get("armSkuName"), _float(item.get("retailPrice"))
+        name, price = item.get("armSkuName"), _rate(item.get("retailPrice"))
         if (name not in fits or not price or "Windows" in (item.get("productName") or "")
                 or (item.get("skuName") or "").endswith((" Spot", "Low Priority"))
                 or (regions and item.get("armRegionName") not in regions)):
@@ -1390,7 +1411,7 @@ def azure_cpu_option(venue, threads, mem_gb):
             "size": name, "region": region}, errors
 
 
-def azure_prices(venue, key, token, limit):
+def azure_prices(venue, key, token, limit, *, whole_vm=False):
     sizes = azure_sizes_for(key, token)
     if not sizes:
         return [], []
@@ -1409,7 +1430,7 @@ def azure_prices(venue, key, token, limit):
             price = float(item.get("retailPrice"))  # unrounded: it is divided by the GPU count next
         except (TypeError, ValueError):
             continue
-        if price <= 0:
+        if not math.isfinite(price) or price <= 0:
             continue
         model, gpus, vcpus, mem = AZURE_SIZES[size]
         tier = "spot" if sku.endswith(" Spot") else "on-demand"
@@ -1430,9 +1451,10 @@ def azure_prices(venue, key, token, limit):
         if k not in best or price < best[k]["usd_per_vm_hour"]:
             best[k] = row
     picked = []
+    rate = "usd_per_vm_hour" if whole_vm else "usd_per_gpu_hour"
     for tier in ("spot", "on-demand"):
         # at one price per GPU, the size that takes fewer vCPUs of quota first
-        rows = sorted((r for r in best.values() if r["tier"] == tier), key=lambda r: (r["usd_per_gpu_hour"], r["vcpus"]))
+        rows = sorted((r for r in best.values() if r["tier"] == tier), key=lambda r: (r[rate], r["vcpus"]))
         picked += rows[:limit]
     return picked, []
 
@@ -1467,31 +1489,43 @@ def credit_on_file(venue):
     return out
 
 
-def _vast_prices_dispatch(venue, key, names, token, limit):
-    return vast_prices(venue, names, limit), []
+def _vast_prices_dispatch(venue, key, names, token, args):
+    return vast_prices(venue, names, args), []
 
 
-def _nebius_prices_dispatch(venue, key, names, token, limit):
-    return nebius_prices(venue, token, limit), []
+def _nebius_prices_dispatch(venue, key, names, token, args):
+    return nebius_prices(venue, token, args.limit), []
 
 
-def _azure_prices_dispatch(venue, key, names, token, limit):
+def _azure_max_cost(price, timeout):
+    return math.ceil(price * (timeout + azure_jobs.START_GRACE) / 36) / 100
+
+
+def _azure_prices_dispatch(venue, key, names, token, args):
     rows, errors = azure_job_prices(venue, key, token)
+    if rows and args.duration:
+        if not 60 <= args.duration <= azure_jobs.MAX_TIMEOUT:
+            rows = []  # an Azure job cannot accept this timeout
+        else:
+            for row in rows:
+                row["run_usd"] = _azure_max_cost(row["usd_per_gpu_hour"], args.duration)
+                row["basis"] += f"; estimate includes up to {azure_jobs.START_GRACE // 60} minutes to start and save"
+                row["start"] = row["start"].replace("--timeout 2h", f"--timeout {args.duration}")
     if not venue.get("cpu_only"):
-        more, failed = azure_prices(venue, key, token, limit)
+        more, failed = azure_prices(venue, key, token, args.limit, whole_vm=bool(args.duration))
         rows, errors = rows + more, errors + failed
     return (rows, errors), []
 
 
-def _colab_prices_dispatch(venue, key, names, token, limit):
+def _colab_prices_dispatch(venue, key, names, token, args):
     opts = colab_runner.colab_prices_for(key, token)
     for row in opts:
         row["venue"] = venue["name"]
     return ([], []), opts
 
 
-def _modal_prices_dispatch(venue, key, names, token, limit):
-    return modal_prices(venue, key, token, limit), []
+def _modal_prices_dispatch(venue, key, names, token, args):
+    return modal_prices(venue, key, token, args.limit), []
 
 
 PRICE_ADAPTERS = {
@@ -1503,6 +1537,59 @@ PRICE_ADAPTERS = {
 }
 
 
+def _cpu_rank(row):
+    if "run_usd" not in row:
+        return row["usd_per_thread_hour"]
+    return row["run_usd"] if row["run_usd"] is not None else math.inf
+
+
+def _run_text(row):
+    if "run_usd" not in row:
+        return ""
+    if row["run_usd"] is None:
+        return "  transfer rate unknown"
+    kind = "floor" if row.get("tier") == "interruptible" else "estimate"
+    return f"  run {kind} ${row['run_usd']:.3f}"
+
+
+def _estimate_inputs(args):
+    if not args.duration:
+        return {}
+    return {"estimate": {"duration_seconds": args.duration, "vast_download_gb": args.download_gb,
+                         "vast_bid_relative_yield": args.bid_yield or 1}}
+
+
+def _covered(venue, row, args, *, gpu):
+    """Prefer only credit usable through the run; don't promise stale Azure funds."""
+    if row["run_usd"] is None:
+        return False
+    seconds = args.duration
+    job = row.get("tier") == "job" and venue["adapter"] == "azure"
+    if job:
+        seconds += azure_jobs.START_GRACE
+    if row.get("tier") == "interruptible":
+        seconds = math.ceil(seconds / (args.bid_yield or 1))
+    through = datetime.fromtimestamp(now() + seconds - 1, UTC).date().isoformat()
+    left = 0
+    for entry in live_credit(venue):
+        if (gpu and entry.get("gpu") is False) or (entry.get("expires") or through) < through:
+            continue
+        if venue["adapter"] == "azure":
+            if job and not entry.get("since"):
+                continue
+            if entry.get("since") and now() - entry.get("read_at", 0) > AZURE_COST_STALE:
+                continue
+        left += entry["usd"] - round((entry.get("whole") or 0) * AZURE_RESERVE, 2)
+    return left > 0 and left >= row["run_usd"]
+
+
+def _assumptions(args):
+    if args.duration:
+        print(f"Run estimate: {args.duration / 3600:g} h, one {args.download_gb:g} GB download on Vast, "
+              f"bid work per billed hour {args.bid_yield or 1:g}× on-demand. Other venues: compute only. "
+              "Excludes extra disk, re-downloads and uploads.")
+
+
 def cmd_cpu_prices(args):
     _, venues = load_pool()
     rows, errors, sub_opts, free = [], [], [], []
@@ -1511,7 +1598,7 @@ def cmd_cpu_prices(args):
         raise UsageError(f"no CPU prices for {args.venue}: --cores reads vast, colab, modal and azure")
     for v in chosen:
         if v["adapter"] == "vast":
-            r, e = vast_cpu_prices(v, args.cores, args.mem, args.limit)
+            r, e = vast_cpu_prices(v, args)
             rows += r
             errors += e
         elif v["adapter"] == "colab":
@@ -1519,10 +1606,15 @@ def cmd_cpu_prices(args):
         elif v["adapter"] in ("modal", "azure"):
             errors += azure_live_credit(v) if v["adapter"] == "azure" else []
             option, e = (modal_cpu_option if v["adapter"] == "modal" else azure_cpu_option)(v, args.cores, args.mem)
+            if option and args.duration:
+                option["run_usd"] = option["usd_per_hour"] * args.duration / 3600
+                option["credit_covers_estimate"] = _covered(v, option, args, gpu=False)
             free += [option] if option else []
             errors += e
+    if args.duration:
+        rows.sort(key=_cpu_rank)
     if args.json:
-        print(json.dumps({"cores": args.cores, "mem_gb": args.mem, "rows": rows,
+        print(json.dumps({**_estimate_inputs(args), "cores": args.cores, "mem_gb": args.mem, "rows": rows,
                           "subscription_options": sub_opts, "free_credit_options": free, "errors": errors}, indent=1))
         return 1 if errors else 0
     own = own_machines(f"--cores {args.cores}" + (f" --mem {args.mem:g}G" if args.mem else ""))
@@ -1533,24 +1625,26 @@ def cmd_cpu_prices(args):
               f"compute-pool run --venue {s['venue']} {s['run_flags']} ...")
     today = datetime.fromtimestamp(now(), UTC).strftime("%Y-%m-%d")
     for f in free:
-        print(f"Free while the credit lasts: {f['venue']}, {f['threads']} threads ({f['run_as']}) use "
+        label = "Free while the credit lasts" if f.get("credit_covers_estimate", True) else "Full run not covered by known credit"
+        print(f"{label}: {f['venue']}, {f['threads']} threads ({f['run_as']}) use "
               f"${f['usd_per_hour']:.2f} an hour of the ${f['credit_left_usd']:.2f} on file"
               + (f" (read {f['credit_as_of']}; use since then is not counted)" if f["credit_as_of"] and f["credit_as_of"] != today else "")
-              + f", about {f['hours_left']:g} h")
-    print(f"Rentals with {args.cores} threads or more, cheapest per thread-hour first, read {iso(now())}:")
+              + f", about {f['hours_left']:g} h" + _run_text(f))
+    _assumptions(args)
+    order = "for the stated duration" if args.duration else "per thread-hour"
+    print(f"Rentals with {args.cores} threads or more, cheapest {order} first, read {iso(now())}:")
     if not rows and not errors:
         print("  no offers matched")
-    for r in sorted(rows, key=lambda r: r["usd_per_thread_hour"]):
+    for r in rows if args.duration else sorted(rows, key=_cpu_rank):
         rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
         ghz = f" {r['ghz']:.1f} GHz" if r["ghz"] else ""
         print(f"  ${r['usd_per_thread_hour']:.4f}/thread-h  ${r['usd_per_hour']:6.3f}/h  {r['threads']:>3} threads  "
               f"{r['tier']:<13} {r['cpu']}{ghz}, {r['ram_gb']} GB  {r['where']}  offer {r['offer']}{rel}"
-              + _down_cost(r) + ("" if r["verified"] else "  UNVERIFIED host"))
+              + _down_cost(r) + _run_text(r) + ("" if r["verified"] else "  UNVERIFIED host"))
     if rows:
         print("Threads differ by CPU: EPYC 9xxx and Xeon Scalable have AVX-512, EPYC 7xxx does not, and a Xeon Phi splits "
               "each slow 1.5 GHz core in four. Time a short piece of the job on ours, then size the rental from that.")
-        print("Have a long run save each finished piece: one that saves nothing is lost whole at its time limit (8 h and "
-              "$15 on 2026-12-23) and needs on-demand; one that resumes can bid, and survives being outbid.")
+        print("Save each finished piece. Bid only if the job resumes and costs less per saved unit including restarts.")
         print("Offer ids churn within minutes: search again right before `create instance`.")
     for e in errors:
         print(f"READ FAILED  {e}", file=sys.stderr)
@@ -1565,6 +1659,12 @@ def _down_cost(row):
 
 
 def cmd_prices(args):
+    if (args.download_gb or args.bid_yield is not None) and not args.duration:
+        raise UsageError("--download-gb and --bid-yield need --duration, e.g. --duration 2h")
+    if args.bid_yield is not None and (args.cores or not 0.000001 <= args.bid_yield <= 1000):
+        raise UsageError("--bid-yield needs --gpu and a work ratio between 0.000001 and 1000, e.g. 0.6")
+    if args.duration and args.duration > 10 * 366 * 86400 * min(1, args.bid_yield or 1):
+        raise UsageError("estimated duration exceeds ten years; check --duration and --bid-yield")
     if args.cores:
         return cmd_cpu_prices(args)
     if args.mem:
@@ -1585,7 +1685,7 @@ def cmd_prices(args):
         if no_gpu(v):
             continue
         fn = _dispatch(PRICE_ADAPTERS, v["adapter"], "prices")
-        (r, e), s_opts = fn(v, key, names, token, args.limit)
+        (r, e), s_opts = fn(v, key, names, token, args)
         rows += r
         errors += e
         sub_opts += s_opts
@@ -1594,15 +1694,24 @@ def cmd_prices(args):
              "missing": v.get("missing") or [], "gpu_jobs": sorted(azure_jobs.GPUS) if v.get("gpu_jobs") else []}
             for v in venues if v["name"] not in wired and (credit_on_file(v) or v.get("cpu_only"))
             and v.get("state", "wired") in ("granted", "wired")]
-    credit = {v["name"]: credit_on_file(v) for v in venues if v["name"] in wired}
+    by_name = {v["name"]: v for v in venues if v["name"] in wired}
+    credit = {name: credit_on_file(v) for name, v in by_name.items()}
     for r in rows:
-        held = [c for v in venues if v["name"] == r["venue"] for c in live_credit(v) if c.get("gpu") is not False and c["usd"] > 0]
+        venue = by_name[r["venue"]]
+        held = [c for c in live_credit(venue) if c.get("gpu") is not False and c["usd"] > 0]
         # `run` keeps a share of an Azure credit back, so the hours are of what it will spend
         usd = max(0.0, sum(c["usd"] - (c.get("whole") or 0) * AZURE_RESERVE for c in held))
-        r["credit_hours"] = round(usd / r["usd_per_gpu_hour"], 1) if held and r["usd_per_gpu_hour"] else None
-    # Credit first: on 2026-12-24 a session read "spend credit before cash" above a list sorted by price,
-    # then rented the cheapest line in it, an H100 for cash
-    rows.sort(key=lambda r: (r["credit_hours"] is None or r["credit_hours"] < 1, r["usd_per_gpu_hour"]))
+        rate = r.get("usd_per_vm_hour", r["usd_per_gpu_hour"]) if args.duration else r["usd_per_gpu_hour"]
+        r["credit_hours"] = round(usd / rate, 1) if held and rate else None
+        if args.duration:
+            if "run_usd" not in r:
+                r["run_usd"] = rate * args.duration / 3600
+            r["credit_covers_estimate"] = _covered(venue, r, args, gpu=True)
+    # Put covered offers first where consumers actually choose: the sorted rows.
+    if args.duration:
+        rows.sort(key=lambda r: (not r["credit_covers_estimate"], r["run_usd"] is None, r["run_usd"]))
+    else:
+        rows.sort(key=lambda r: (r["credit_hours"] is None or r["credit_hours"] < 1, r["usd_per_gpu_hour"]))
     no_vast = [v for v in adapter_venues(venues, args.venue) if v["adapter"] == "vast" and not errors
                and not any(r["venue"] == v["name"] for r in rows)]
     like = {v["name"]: vast_names_like(v, key) for v in no_vast}
@@ -1610,12 +1719,20 @@ def cmd_prices(args):
     for r in rows:
         k = (r["venue"], r["tier"])
         floors[k] = min(floors.get(k, r["usd_per_gpu_hour"]), r["usd_per_gpu_hour"])
+    comparisons = {}
+    for v in adapter_venues(venues, args.venue):
+        if v["adapter"] == "vast":
+            comparison = cost.bid_comparison([r for r in rows if r["venue"] == v["name"]],
+                                             args.duration / 3600 if args.duration else 1, args.download_gb, args.bid_yield or 1)
+            if comparison:
+                comparisons[v["name"]] = comparison
     od, bid = floors.get(("vast", "on-demand")), floors.get(("vast", "interruptible"))
     under = round((1 - bid / od) * 100) if od and bid is not None and bid < od else None
     if args.json:
         payload = {"gpu": key, "vast_names": names, "rows": rows, "credit_on_file": credit,
                    "credit_not_wired": idle, "vast_interruptible_pct_under_on_demand": under,
                    "errors": errors}
+        payload.update(_estimate_inputs(args), bid_comparisons=comparisons)
         if like:
             payload["vast_names_like_it"] = like
         if sub_opts:
@@ -1625,13 +1742,14 @@ def cmd_prices(args):
     own = own_machines("--gpu cuda --gpu-mem SIZE")
     if own:
         print(own)
+    _assumptions(args)
     def show(r, more=""):
         rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
         offer = f"  offer {r['offer']}" if r["offer"] else ""
-        print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}{_down_cost(r)}{more}")
+        print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}{_down_cost(r)}{_run_text(r)}{more}")
 
     # 2026-12-15 and -16: this credit was printed under the prices, and two H200 jobs it covered went on the card
-    paid = [r for r in rows if credit.get(r["venue"])]
+    paid = [r for r in rows if credit.get(r["venue"]) and r.get('credit_covers_estimate', True)]
     tools = {v["name"]: v.get("tool") for v in venues}
     for name in dict.fromkeys(r["venue"] for r in paid):
         print(f"Spend credit before cash: {name} holds " + "; ".join(credit[name]))
@@ -1652,11 +1770,15 @@ def cmd_prices(args):
                   f"{o['vram_gb']}GB VRAM, {o['ram_gb']}GB RAM{cc}  (no Docker; no deepfake/proxy serving)")
         print(f"  start it with compute-pool run --venue {sub_opts[0]['venue']} {sub_opts[0]['run_flags']} --key NAME --timeout 2h "
               "--output FILE -- COMMAND")
-    print(f"{args.gpu}, one GPU, in cash, cheapest per venue and tier, read {iso(now())}:")
+    heading = "run estimates without full credit (Azure VMs priced whole)" if args.duration else "one GPU, in cash"
+    print(f"{args.gpu}, {heading}, cheapest per venue and tier, read {iso(now())}:")
     cash = [r for r in rows if r not in paid]
     if not cash and not errors:
         print("  no offers matched")
     for r in cash:
+        if r["tier"] == "job" and args.duration:
+            show(r, "  insufficient or unverified credit; check status before starting")
+            continue
         show(r)
         if r.get("start"):
             print(f"  start it with {r['start']}")
@@ -1675,12 +1797,18 @@ def cmd_prices(args):
         print((f"credit not spendable on GPUs yet at {i['venue']} [{i['state']}]: " + "; ".join(i["credit"])
                if i["credit"] else f"no GPUs yet at {i['venue']} [{i['state']}]")
               + (f" -- missing: {'; '.join(i['missing'])}" if i["missing"] else ""))
-    if under is not None:
-        # 2026-12-08: all seven H100/RTX 4090 jobs of 12-05/06 were rented on-demand, and each
-        # wrote results per tile, arm, fit or source, so an outbid stop would have cost one unit
-        print(f"vast interruptible floor is {under}% under on-demand. Bid when the job saves its "
-              "results per unit or checkpoints and can be relaunched to resume: an outbid instance "
-              "stops with its disk kept (and billing). On-demand only for one long run that cannot resume.")
+    if under is not None and not args.duration:
+        print(f"vast interruptible floor is {under}% under on-demand. Bid when the job saves progress AND costs less per saved unit.")
+    for name, c in comparisons.items():
+        need = c["min_relative_yield_at_floor"]
+        if need is None:
+            print(f"{name}: the bid's download alone costs at least the on-demand run.")
+        else:
+            print(f"{name} bid {c['bid_offer']} vs on-demand {c['on_demand_offer']}: even at the floor, save more than "
+                  f"{need:.1%} as much work per billed hour. At {args.bid_yield or 1:g}× yield, actual rate must beat "
+                  f"${c['break_even_usd_per_hour']:.4f}/h. Include retries; outbid disks keep billing.")
+    if not args.duration and rows:
+        print("For a run estimate, add --duration 2h and, for a Vast download, --download-gb 50.")
     print("Offer ids churn within minutes: search again right before `create instance`.")
     for e in errors:
         print(f"READ FAILED  {e}", file=sys.stderr)
@@ -1692,6 +1820,13 @@ def _positive_int(text):
     if not text.isdigit() or int(text) == 0:
         raise argparse.ArgumentTypeError(f"{text!r} is not a whole number above 0")
     return int(text)
+
+
+def _download_gb(text):
+    rate = _rate(text)
+    if rate is None:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a nonnegative number of GB")
+    return rate
 
 
 def _positive_float(text):
@@ -1881,25 +2016,80 @@ def cmd_status(args):
     return rc
 
 
+def posted_charges(venue, dates):
+    if venue["adapter"] == "vast":
+        def fetch(day, token):
+            more = ["--next-token", token] if token else []
+            return _vast_inventory(venue, "invoices-v1", "--charges", "--start-date", day, "--end-date", day,
+                                   "--limit", "100", *more)
+        return cost.rollup(cost.vast_charges(fetch, dates, parse_vast_label))
+    body = {"type": "ActualCost", "timeframe": "Custom",
+            "timePeriod": {"from": dates[0] + "T00:00:00Z", "to": dates[-1] + "T23:59:59Z"},
+            "dataset": {"granularity": "None", "aggregation": {"total": {"name": "Cost", "function": "Sum"}},
+                        "grouping": [{"type": "Dimension", "name": field} for field in ("ResourceGroup", "ServiceName")]}}
+    with tempfile.TemporaryDirectory(prefix="compute-pool-cost-") as temp:
+        path = Path(temp) / "query.json"
+        path.write_text(json.dumps(body), encoding="utf-8")
+        rc, out, err = run(tool_argv(venue) + ["--exec", sys.executable, str(Path(__file__).resolve()),
+                                              "_azure-breakdown", str(path)])
+    if rc:
+        raise RuntimeError(last_line(err) or f'exit {rc}')
+    return cost.rollup(cost.azure_charges(parse_json(out)))
+
+
+def recent_usage(chosen, dates, errors):
+    usage = {"from": dates[0], "through": dates[-1], "venues": {}, "unsupported": []}
+    for v in chosen:
+        name = v["name"]
+        if v["adapter"] not in ("vast", "azure"):
+            usage["unsupported"].append(name)
+            continue
+        try:
+            owners = posted_charges(v, dates)
+            usage["venues"][name] = {"usd": round(sum(r["usd"] for r in owners), 6), "owners": owners}
+        except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError, OverflowError) as exc:
+            errors.append(f'{name} usage unavailable: {exc}')
+    return usage
+
+
+def show_usage(usage):
+    print(f"Posted usage {usage['from']} to {usage['through']} UTC (partial; before credits, not payments; Azure can lag):")
+    for name, details in usage["venues"].items():
+        print(f"  {name} ${details['usd']:,.2f}")
+        for row in details["owners"]:
+            parts = ', '.join(f'{service} ${usd:,.2f}' for service, usd in sorted(row['services'].items(), key=lambda i: -i[1]))
+            print(f"    ${row['usd']:,.2f}  {row['owner'] or 'unattributed'}  ({parts})")
+    if usage["unsupported"]:
+        print("  No usage adapter: " + ", ".join(usage["unsupported"]))
+
+
 def cmd_ls(args):
     _, venues = load_pool()
-    rows, errors = gather(venues, args.venue)
-    if args.json:
-        print(json.dumps({"resources": rows, "errors": errors}, indent=1))
-        return 1 if errors else 0
+    chosen = adapter_venues(venues, args.venue)
+    vast_names = {v["name"] for v in chosen if v["adapter"] == "vast"}
     t = now()
-    if not rows:
-        print("Nothing billable on " + ", ".join(v["name"] for v in adapter_venues(venues, args.venue)) + ".")
-    burn = idle_burn = 0.0
+    rows, errors = gather(venues, args.venue)
+    groups = cost.exposure(rows, vast_names, t)
+    scale = cost.scale_checks(rows, vast_names)
+    payload = {"resources": rows, "errors": errors, "exposure": groups, "scale_checks": scale, "as_of": t}
+    if args.days:
+        payload["usage"] = recent_usage(chosen, cost.window(t, args.days), errors)
+    if args.json:
+        print(json.dumps(payload, indent=1))
+        return 1 if errors else 0
+    if not rows and not errors:
+        print("Nothing billable on " + ", ".join(v["name"] for v in chosen) + ".")
+    burn = sum(g["usd_per_hour"] for g in groups)
+    idle_burn = 0.0
     idle = 0
     blind = []
     for r in sorted(rows, key=lambda r: (r["flag"] != "EXPIRED", r["flag"] != "UNLABELLED", r["venue"], r["id"])):
-        if r["usd_per_hour"]:
-            burn += r["usd_per_hour"]
         if r["idle_now"]:
             idle += 1
             idle_burn += r["usd_per_hour"] or 0.0
         rate = f"${r['usd_per_hour']:.3f}/h" if r["usd_per_hour"] is not None else "rate n/a"
+        if r["venue"] in vast_names and r["state"] != "running":
+            rate = "compute not counted; disk may bill"
         age = f"up {span(t - r['started'])}" if r["started"] else ""
         if r["expires"] is not None:
             when = (f"expired {span(t - r['expires'])} ago" if r["expires"] <= t
@@ -1918,7 +2108,22 @@ def cmd_ls(args):
         print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
               f"owner {owner}{session}, {when}")
     if burn:
-        print(f"Known burn: ${burn:.2f}/h across rows with a rate (Nebius, Modal and Azure job rows carry no rate).")
+        print(f"Known burn: ${burn:.2f}/h in machine rates before credits. To expiry assumes no renewals or early stops;")
+        print("  excludes unpriced rows, separate storage, network, model calls and time past expiry.")
+    for g in groups:
+        if g["priced"]:
+            missing = g["without_future_expiry"]
+            print(f"  {g['venue']} {g['owner'] or 'unattributed'}: {g['priced']} priced row(s), ${g['usd_per_hour']:.2f}/h, "
+                  f"${g['usd_to_expiry']:.2f} to expiry" + (f" ({missing} without future expiry excluded)" if missing else ''))
+    for c in scale:
+        session = f", session {c['session']}" if c["session"] else ""
+        print(f"  {c['venue']} {c['owner']} ({c['shape']}{session}): {c['workers']} vs cheapest {c['baseline_workers']} costs "
+              f"+${c['extra_usd_per_hour']:.2f}/h. For the same work, need {c['break_even_speedup']:.2f}× "
+              "the saved output per hour to match machine cost per unit.")
+    if args.days:
+        show_usage(payload["usage"])
+    elif rows:
+        print("Before scaling: `compute-pool ls --days 3` adds posted Vast and Azure charges, including model calls.")
     if idle:
         print(f"Idle now: {idle} running vast rental(s) billing ${idle_burn:.2f}/h read GPU 0% and CPU under half "
               "of one core; vast's readings trail the machine by 20 to 150 s.")
@@ -2354,7 +2559,7 @@ def azure_run(venue, args, cmd):
         if price is None or now() - read.get("read_at", 0) > AZURE_COST_STALE:
             raise azure_jobs.JobRefused(f"no {'price' if price is None else 'reading of the credit left'}, so nothing was started: use past "
                                         "the credit is charged to the card. Try again in a minute. " + "; ".join(errors))
-        most = math.ceil(price * longest / 36) / 100
+        most = _azure_max_cost(price, args.timeout)
         if errors:
             print(f"compute-pool: READ FAILED  {'; '.join(errors)}", file=sys.stderr)
         owner, expires = check_owner(args.owner) if args.owner else "azure-job", now() + ttl
@@ -2701,7 +2906,7 @@ def _seconds(text):
         raise argparse.ArgumentTypeError(f"{text!r} is not a time: use 45m, 2h, 1h30m, 2d, or seconds") from None
 
 
-def _save_every(text):
+def _positive_seconds(text):
     seconds = _seconds(text)
     if seconds < 1:
         raise argparse.ArgumentTypeError("must be more than zero")
@@ -2734,7 +2939,9 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--json", action="store_true")
     s.add_argument("--offline", action="store_true", help="skip live balance reads")
     s.set_defaults(fn=cmd_status)
-    s = sub.add_parser("ls", help="every billable machine, disk or job on the wired venues")
+    s = sub.add_parser("ls", help="live exposure by campaign; --days N adds Vast and Azure usage")
+    s.add_argument("--days", type=int, choices=range(1, 8), metavar="N",
+                   help="also read posted Vast and Azure usage over 1–7 UTC days including today")
     s.add_argument("--venue")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_ls)
@@ -2746,7 +2953,10 @@ guide: harness/data-source-clis.md, section compute-pool""")
     what.add_argument("--gpu", help="H100, H200, B200, A100, L40S, RTX4090, RTX5090, G4, L4, T4, or one vast gpu_name "
                    "(Azure also reads T4, A10, V100, MI300X)")
     s.add_argument("--venue")
-    s.add_argument("--limit", type=int, default=3, help="offers per venue and tier (default 3)")
+    s.add_argument("--limit", type=_positive_int, default=3, help="offers per venue and tier (default 3)")
+    s.add_argument("--duration", type=_positive_seconds, metavar="TIME", help="compare the same run time instead of unit prices, e.g. 2h")
+    s.add_argument("--download-gb", type=_download_gb, default=0, help="with --duration: input downloaded once per Vast machine")
+    s.add_argument("--bid-yield", type=float, help="with --gpu and --duration: saved work per paid hour on Vast bids / on-demand, including restarts")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_prices)
     s = sub.add_parser("stamp", help="the owner/expiry labels to pass when creating a machine")
@@ -2792,7 +3002,7 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--json", action="store_true", help="the whole record, as JSON")
     g = s.add_argument_group("azure only")
     g.add_argument("--image", help="a public container image with python3 (default: PyTorch with CUDA)")
-    g.add_argument("--save-every", dest="save_every", type=_save_every, metavar="TIME",
+    g.add_argument("--save-every", dest="save_every", type=_positive_seconds, metavar="TIME",
                    help=f"how often the --output paths are saved while the job runs (default {azure_jobs.SAVE_EVERY // 60}m)")
     g = s.add_argument_group("colab only")
     g.add_argument("--gpu", help="cuda or tpu: the smallest that fits, instead of --accelerator")
@@ -2856,8 +3066,8 @@ def main(argv=None):
         return nebius_dump(argv[1])
     if argv[:1] == ["_azure-dump"]:
         return azure_dump()
-    if argv[:1] == ["_azure-cost"]:
-        return azure_cost(argv[1])
+    if argv[:1] in (["_azure-cost"], ["_azure-breakdown"]):
+        return azure_cost(argv[1], breakdown=argv[0] == "_azure-breakdown")
     if argv[:1] == ["_modal-dump"]:
         return modal_dump(argv[1:])
     if argv[:1] == ["_colab-rpc"]:
