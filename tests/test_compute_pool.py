@@ -48,9 +48,19 @@ FAKE_VASTAI = textwrap.dedent('''\
     with open(d / "calls.log", "a") as f:
         f.write(json.dumps(["vastai"] + sys.argv[1:]) + "\\n")
     a = sys.argv[1:]
+    attempts = 3
     if a[:1] == ["--retry"]:
+        attempts = int(a[1])
         a = a[2:]
+
+    def rate_limited():
+        print('{"error": true, "status_code": 429, "msg": "API requests too frequent"}', file=sys.stderr)
+        print("vastai: the vendor reported an API error and exited 0; exiting 1 instead.", file=sys.stderr)
+        sys.exit(1)
+
     fail = os.environ.get("FAKE_VAST_FAIL", "")
+    if a[:1] == ["show"] and attempts <= int(os.environ.get("FAKE_429_" + a[1].upper(), "0")):
+        rate_limited()
     if a[:2] == ["show", "user"]:
         print(json.dumps({"credit": 5.6499, "balance": 0}))
     elif a[:2] == ["show", "instances"]:
@@ -78,9 +88,7 @@ FAKE_VASTAI = textwrap.dedent('''\
             except FileExistsError:
                 n += 1
         if (d / f"fail_{tier}_{n}").exists():  # still rate limited after the vendor's own retries
-            print('{"error": true, "status_code": 429, "msg": "API requests too frequent"}', file=sys.stderr)
-            print("vastai: the vendor reported an API error and exited 0; exiting 1 instead.", file=sys.stderr)
-            sys.exit(1)
+            rate_limited()
         subset = d / f"vast_{tier}_{n}.json"
         print((subset if subset.exists() else d / f"vast_{tier}.json").read_text())
     elif a[:2] in (["destroy", "instance"], ["label", "instance"]):
@@ -345,6 +353,25 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertIn("owner camp-d", kept["computeinstance-exp"])
         self.assertEqual(kept["computedisk-exp"], "gone before the delete")
 
+    def test_sweep_outlasts_a_short_vast_rate_limit_on_both_reads(self):
+        p = self.run_cli("sweep", "--apply", "--venue", "vast",
+                         env={"FAKE_429_INSTANCES": "3", "FAKE_429_INSTANCE": "3"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.calls(), [
+            ["vastai", "--retry", "8", "show", "instances", "--raw"],
+            ["vastai", "--retry", "8", "show", "instance", "102", "--raw"],
+            ["vastai", "destroy", "instance", "102", "-y"],
+        ])
+
+    def test_sweep_reports_persistent_vast_rate_limits_and_destroys_nothing(self):
+        for noun, error in (("INSTANCES", "READ FAILED  vast"), ("INSTANCE", "re-check failed, not destroyed")):
+            with self.subTest(noun=noun):
+                p = self.run_cli("sweep", "--apply", "--venue", "vast", env={"FAKE_429_" + noun: "8"})
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertIn(error, p.stderr)
+                self.assertIn("429", p.stderr)
+                self.assertEqual(self.destroy_calls(), [])
+
     def test_sweep_apply_does_not_destroy_when_the_recheck_fails(self):
         p = self.run_cli("sweep", "--apply", "--venue", "vast", "--json", env={"FAKE_VAST_FAIL": "instance"})
         self.assertEqual(p.returncode, 1)
@@ -420,7 +447,7 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         calls = self.calls()
         # vast: read the label on the machine first (for its session token), then write
-        self.assertEqual(calls[0], ["vastai", "show", "instance", "103", "--raw"])
+        self.assertEqual(calls[0], ["vastai", "--retry", "8", "show", "instance", "103", "--raw"])
         self.assertEqual(calls[1], ["vastai", "label", "instance", "103", f"owner=job-129;expires={NOW + 7200}"])
         self.assertEqual(calls[2], ["nebius-helper", "compute", "disk", "update", "--id", "computedisk-orphan",
                                     "--labels-add", f"pool-owner=camp-a,pool-expires={NOW + DAY}"])

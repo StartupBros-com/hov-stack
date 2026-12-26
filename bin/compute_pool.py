@@ -111,6 +111,8 @@ SIZE_UNITS = {"": 1, "k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40}
 CALL_TIMEOUT = int(os.environ.get("COMPUTE_POOL_CALL_TIMEOUT", "180"))
 LOCK_WAIT = float(os.environ.get("COMPUTE_POOL_LOCK_WAIT", "120"))
 VAST_PASSES = max(1, int(os.environ.get("COMPUTE_POOL_VAST_PASSES", "6")))
+# On HTTP 429 the vendor backs off for ~0.4 s by default (3 tries), ~5 s with 8 tries.
+VAST_READ_ATTEMPTS = "8"
 SOON_DAYS = 14
 
 
@@ -399,14 +401,18 @@ def vast_balance(venue):
         return None, f"unexpected show user output ({exc.__class__.__name__})"
 
 
-def vast_resources(venue):
-    rc, out, err = run(tool_argv(venue) + ["show", "instances", "--raw"])
+def _vast_inventory(venue, noun, *args):
+    rc, out, err = run(tool_argv(venue) + ["--retry", VAST_READ_ATTEMPTS, "show", noun, *args, "--raw"])
     if rc != 0:
         raise RuntimeError(last_line(err) or f"exit {rc}")
     try:
-        rows = parse_json(out)
+        return parse_json(out)
     except ValueError as exc:
-        raise RuntimeError(f"unexpected show instances output ({exc})")
+        raise RuntimeError(f"unexpected show {noun} output ({exc})")
+
+
+def vast_resources(venue):
+    rows = _vast_inventory(venue, "instances")
     if isinstance(rows, dict):
         rows = rows.get("instances", [])
     found = []
@@ -444,13 +450,7 @@ def vast_current(venue, res):
 
 def vast_show(venue, res_id):
     """The instance as vast holds it now; None when it is gone."""
-    rc, out, err = run(tool_argv(venue) + ["show", "instance", res_id, "--raw"])
-    if rc != 0:
-        raise RuntimeError(last_line(err) or f"exit {rc}")
-    try:
-        data = parse_json(out)
-    except ValueError as exc:
-        raise RuntimeError(f"unexpected show instance output ({exc})")
+    data = _vast_inventory(venue, "instance", res_id)
     inst = data.get("instances") if isinstance(data, dict) and "instances" in data else data
     if not inst:
         return None
@@ -1047,10 +1047,9 @@ def vast_search(venue, query, size="num_gpus"):
         # vast answers each search with a different subset of the matching machines
         # (2026-12-08, RTX 4090: 55 per search, 135 across six), so one search shows the
         # cheapest of a sample. Merge several; each misses a given machine about 60% of the time.
-        # A burst of searches draws HTTP 429; the vendor retries it, but by default for only ~0.4 s
-        # (3 tries). --retry 8 backs off ~5 s: 36 of 36 searches in three back-to-back reads, vs 28.
-        argv = tool_argv(venue) + ["--retry", "8", "search", "offers", "--raw", "--limit", "5000",
-                                   "-o", "dph_total"] + extra + [query]
+        # Eight tries got 36 of 36 searches in three back-to-back reads, vs 28 with the default.
+        argv = tool_argv(venue) + ["--retry", VAST_READ_ATTEMPTS, "search", "offers", "--raw",
+                                   "--limit", "5000", "-o", "dph_total"] + extra + [query]
         with ThreadPoolExecutor(max_workers=3) as workers:
             results = list(workers.map(run, [argv] * VAST_PASSES))
         # one entry per machine and size, at its cheapest offer: a machine shows up under several offer
