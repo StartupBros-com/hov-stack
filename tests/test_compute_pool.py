@@ -786,7 +786,11 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertAlmostEqual(c["break_even_usd_per_hour"], 0.2125)
         self.assertAlmostEqual(c["min_relative_yield_at_floor"], 0.56 / 0.85)
         self.assertEqual(prices("--gpu", "RTX5090", *run)["rows"][0]["offer"], "4")
-        self.assertEqual(prices("--cores", "64", *run)["rows"][0]["offer"], "3")
+        cpu = prices("--cores", "64", *run)["rows"]
+        # With a fixed runtime CPU rows, like GPU rows, compare across tiers.
+        self.assertEqual([(r["tier"], r["offer"]) for r in cpu], [("interruptible", "4"), ("on-demand", "3")])
+        self.assertAlmostEqual(cpu[0]["run_usd"], 2 * 0.28 + 50 * 0.001)
+        self.assertAlmostEqual(cpu[1]["run_usd"], 2 * 0.45)
         self.write("vast_od.json", [offer(5, 4, 0.4, None)])
         q = prices("--gpu", "RTX5090", *run)
         self.assertFalse(q["bid_comparisons"])
