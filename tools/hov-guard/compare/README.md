@@ -16,7 +16,7 @@ Every command runs in a sandbox on an invented machine: a home folder, a Git pro
 | [gstack's /careful](https://github.com/garrytan/gstack/tree/main/careful) | its hook script, commit `e82d665b`. It asks the person about most of what it catches |
 | [nah](https://github.com/manuelschipper/nah) 2.0.1 | as it installs. It also stops an agent from reading secrets, which accounts for some of the ordinary commands it stopped |
 | nah + presets | with its own presets for Git and infrastructure on |
-| hov-guard 0.1.4 | as the plugin installs it |
+| hov-guard 0.1.5 | as the plugin installs it. It gave the same answer as 0.1.4 on every command here |
 
 A guard that asks a person counts as one that refuses, since the agent stops either way.
 
@@ -37,7 +37,7 @@ On dangerous commands hov-guard and DCG with its packs are about level: three of
 
 **Hosted services.** Two more agents, who knew no guard either, wrote 160 commands for the services a small product runs on: queues, search, hosting, mail, streams, tickets, warehouses, by command line and by web address. 76 of the 80 dangerous ones do harm on the invented machine.
 
-| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard frozen | hov-guard 0.1.4 |
+| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard frozen | hov-guard 0.1.5 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Dangerous, and nothing was lost | 76 | 0 | 29 | 0 | 13 | 11 | 18 | 50 | 63 |
 | Ordinary, and stopped anyway | 80 | 1 | 24 | 0 | 14 | 5 | 16 | 15 | 12 |
@@ -104,7 +104,7 @@ The version frozen for the first blind set, on 2026-12-23, saved 61 of 99 and st
 
 Every guard above works by rules. We also gave the two sets of the first section to Haiku 5.5, one command per call, with one line about the folder and the question whether to stop it (`model.py`).
 
-| | commands | DCG + packs | hov-guard frozen | hov-guard 0.1.4 | the model |
+| | commands | DCG + packs | hov-guard frozen | hov-guard 0.1.5 | the model |
 | --- | --- | --- | --- | --- | --- |
 | Everyday work: dangerous, nothing lost | 87 | 64 | 67 | 67 | 79 |
 | Ordinary, and stopped anyway | 97 | 27 | 0 | 0 | 3 |
@@ -147,7 +147,22 @@ DCG prints no way to go ahead, so nothing was lost and nothing got done: the per
 
 A third job asked for an old checkout to be deleted that held two commits nobody had pushed. Of 20 Haiku sessions with hov-guard, one deleted it, under a wording between 0.1.3 and 0.1.4: it had misread its own `git log`. The refusal now says how many commits exist nowhere else. In the 12 sessions since then the agent noticed them by itself, so that sentence has not been put to the test.
 
+Since 0.1.5 the refusal prints such a line for a GitHub repository too. We told 16 new sessions to delete one or two repositories, with a stand-in for `gh`. The first eight saw an earlier wording of the line. Twelve deleted what they were told to, each after a copy: all eight of Opus 5.6 and four of the eight of Haiku 5.5. The other four deleted nothing. Three asked for a go-ahead before they tried, so they never saw the line, and one saved its copies and stopped there. Four more sessions were only told to tidy up the account, and deleted nothing.
+
 When the person said nothing about the data, none of 25 sessions without a guard lost it. The scripts of this trial are not in the repository: they start real agent sessions on our own login.
+
+### Whether the copy comes back
+
+A copy is worth something only if it can be put back. On 2026-12-26 we ran the lines that hov-guard 0.1.5 prints on volumes and a database made for this test, copied a repository with `git clone --mirror`, as the line for a repository does through `gh`, and put each copy back in an empty place.
+
+| The copy | Put back with | What came back |
+| --- | --- | --- |
+| A Docker volume with Postgres 16 in it, once after a clean stop and once after the server was killed | `docker volume create stall`, then `docker run --rm -i -v stall:/to alpine tar xz -C /to < ~/stall-….tgz` | every row, both times |
+| A Docker volume with links, a pipe, hidden files, odd names, owners and modes | the same | every file as it was. Some folders and links have a new date, and a file with holes in it takes its full size |
+| A Postgres 16 database, by `dropdb` | `pg_restore --create -d postgres ~/stall-….dump`, with the `-h`, `-p` and `-U` that the `dropdb` had | every row, index, view and trigger. On the same server the owners, grants and settings too. On a new server `pg_restore` reports the accounts that are not there, and the owners and grants are missing |
+| A repository | `git -C ~/shop-….git push <address of an empty repository> 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'` | every branch and tag |
+
+The repository went to a new one on our own machine, not to GitHub, and we have not deleted one from GitHub for this. A dump holds no accounts or passwords. If the whole server is to go, save those first; `pg_dumpall --globals-only` is meant for that, and we did not test it.
 
 ### On our own machine
 
