@@ -329,6 +329,7 @@ class ComputePoolCLI(unittest.TestCase):
                  {**vast_row(15, label), "is_bid": True}]
         for row in rows:
             row["cpu_cores_effective"] = 8
+        rows += [{**vast_row(i, label), "cpu_cores_effective": 8, "num_gpus": None} for i in (20, 21)]
         rows += [{**vast_row(17, label, dph=1), "cpu_cores_effective": 96},
                  vast_row(18, label), vast_row(19, label)]  # different or missing thread counts
         self.write("vast_instances.json", rows)
@@ -800,6 +801,15 @@ class ComputePoolCLI(unittest.TestCase):
         q = prices("--gpu", "RTX5090", *run)
         self.assertFalse(q["bid_comparisons"])
         self.assertIsNone(q["rows"][-1]["run_usd"])
+
+    def test_transfer_fee_is_not_rounded_away_before_ranking(self):
+        self.write("vast_od.json", [{"id": 1, "dph_total": 0.5, "inet_down_cost": 0.00004},
+                                    {"id": 2, "dph_total": 0.6, "inet_down_cost": 0}])
+        p = self.run_cli("prices", "--venue", "vast", "--gpu", "H100", "--duration", "2h", "--download-gb", "10000",
+                         "--limit", "1", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        row, = [r for r in json.loads(p.stdout)["rows"] if r["tier"] == "on-demand"]
+        self.assertEqual((row["offer"], row["run_usd"]), ("2", 1.2))  # the other totals $1.40
 
     def test_run_quote_refuses_overflow_without_serializing_infinity(self):
         self.write("vast_od.json", [{"id": 1, "dph_total": 1, "inet_down_cost": 2}])
@@ -2806,6 +2816,20 @@ class AzureJobs(unittest.TestCase):
     def verb(self, verb, *more, key="fit-1", env=None):
         p = self.run_cli(verb, key, "--venue", "azure", *more, "--json", env=env)
         return p.returncode, json.loads(p.stdout)
+
+    def test_malformed_azure_rows_are_not_zero_usage_or_fresh_credit(self):
+        columns = [{"name": k} for k in ("Cost", "Currency", "ResourceGroup", "ServiceName")]
+        self.write("breakdown.json", {"columns": columns, "rows": {}})
+        p = self.run_cli("prices", "--gpu", "A100", "--duration", "1h", "--json", env={"FAKE_COST": "partial"})
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertFalse(json.loads(p.stdout)["rows"][0]["credit_covers_estimate"])
+        p = self.run_cli("ls", "--days", "1", "--json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertNotIn("azure", json.loads(p.stdout)["usage"]["venues"])
+        self.write("breakdown.json", {"columns": columns, "rows": []})
+        p = self.run_cli("ls", "--days", "1", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["usage"]["venues"]["azure"]["usd"], 0)
 
     def test_incomplete_azure_bill_is_not_cached_as_available_credit(self):
         self.write("breakdown.json", {"columns": [{"name": "Cost"}, {"name": "Currency"}],

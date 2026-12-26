@@ -90,7 +90,7 @@ def scale_checks(rows, vast_names):
         if r["venue"] not in vast_names or not r["owner"] or r["state"] != "running":
             continue
         threads = r.get("cpu_cores_effective")
-        if not threads or not math.isfinite(threads) or threads < 0 or not r["session"]:
+        if not threads or not math.isfinite(threads) or threads < 0 or not r["session"] or not r.get("num_gpus"):
             continue
         cohorts[r["venue"], r["owner"], r["session"], r["what"], threads].append(r["usd_per_hour"])
     checks = []
@@ -153,10 +153,19 @@ def vast_charges(fetch, dates, parse_label):
             tokens.add(token)
 
 
-def azure_charges(props):
-    """Use only stamped group names. Never assign an arbitrary group to a campaign."""
+def validate_azure_report(props):
+    if not isinstance(props, dict) or not isinstance(props.get("rows"), list):
+        raise TypeError("invalid Azure cost report: expected a list of rows")
     if props.get("nextLink"):
         raise ValueError("incomplete Azure cost report; request fewer days")
+    columns = props.get("columns")
+    if not isinstance(columns, list) or any(not isinstance(row, list) or len(row) != len(columns) for row in props["rows"]):
+        raise ValueError("invalid Azure cost report: rows do not match columns")
+
+
+def azure_charges(props):
+    """Use only stamped group names. Never assign an arbitrary group to a campaign."""
+    validate_azure_report(props)
     names = [col["name"] for col in props["columns"]]
     fields = [names.index(k) for k in ("Cost", "Currency", "ResourceGroup", "ServiceName")]
     for row in props["rows"]:

@@ -432,6 +432,7 @@ def vast_resources(venue):
             "where": r.get("geolocation") or "",
             "what": gpu + (" interruptible" if r.get("is_bid") else ""),
             "state": state,
+            "num_gpus": int(gpus) if _reading(gpus) and gpus > 0 and gpus == int(gpus) and r.get("gpu_name") else None,
             "usd_per_hour": _rate(r.get("dph_total")),
             "started": _int(r.get("start_date")),
             "owner": owner, "expires": expires, "label": r.get("label"),
@@ -1042,8 +1043,11 @@ def _vast_machine(offer):
 
 def _rate(value):
     """Bad provider data is not free compute, and must not become NaN in JSON."""
-    rate = _float(value)
-    return rate if rate is not None and math.isfinite(rate) and rate >= 0 and not isinstance(value, bool) else None
+    try:
+        rate = cost.amount(value)  # don't round a small per-GB rate before multiplying
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return rate if rate >= 0 else None
 
 
 def _run_cost(rate, hours, gb=0, down=None):
@@ -1371,8 +1375,10 @@ def azure_cost(path, *, breakdown=False):
         print(last_line(err) or f"exit {rc}", file=sys.stderr)
         return 1
     props = parse_json(out)["properties"]
-    if props.get("nextLink"):
-        print("incomplete Azure cost report: another page is pending", file=sys.stderr)
+    try:
+        cost.validate_azure_report(props)
+    except (TypeError, ValueError) as exc:
+        print(exc, file=sys.stderr)
         return 1
     if breakdown:
         print(json.dumps(props))
@@ -1839,7 +1845,7 @@ def _positive_int(text):
 
 def _download_gb(text):
     rate = _rate(text)
-    if rate is None or text.startswith("-"):
+    if rate is None:
         raise argparse.ArgumentTypeError(f"{text!r} is not a nonnegative number of GB")
     return rate
 
