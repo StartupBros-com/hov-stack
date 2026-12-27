@@ -34,6 +34,7 @@ var (
 	// In a cell of omp, sh("...") and in JavaScript sh`...` hand a shell a command.
 	cellShell    = regexp.MustCompile(`\bsh\(`)
 	cellTemplate = regexp.MustCompile("\\bsh`")
+	inBraces     = regexp.MustCompile("\\{([^{}]*\\bsh[(`][^{}]*)\\}") // code within a string: `${...}`, f"{...}"
 	filledIn     = regexp.MustCompile(`\$\{[^}]*\}`)
 	namedCommand = regexp.MustCompile(`^\s*command\s*=\s*`)
 
@@ -229,6 +230,9 @@ func cellTexts(code string, python bool) (scripts []string) {
 				scripts = append(scripts, filledIn.ReplaceAllString(code[end:last-1], `"$$HOV_VALUE"`))
 			}
 		})
+	}
+	for _, m := range inBraces.FindAllStringSubmatch(code, -1) {
+		scripts = append(scripts, cellTexts(m[1], python)...)
 	}
 	return scripts
 }
