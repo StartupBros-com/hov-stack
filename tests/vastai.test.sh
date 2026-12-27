@@ -667,6 +667,12 @@ SSH_ARGS=$(tr '\n' ' ' <"$SSH_LOG")
 contains "$SSH_ARGS" "-p 12345 root@ssh5.vast.ai " "vast-ssh handles the proxy host form with no command"
 
 reset_home
+rm -f "$VENDOR_LOG"
+OUT=$(HOME="$HOMEDIR" PATH="$BASE_PATH" VASTAI_VENV="$VENV" VAST_API_KEY="$ENV_KEY" VAST_SSH_URL="ssh://root@192.0.2.7:41000" timeout 20 "$VSSH" 123 2>&1)
+contains "$(tr '\n' ' ' <"$SSH_LOG")" "UserKnownHostsFile=$HOMEDIR/.ssh/known_hosts.vastai/123 -o ConnectTimeout=20 -o LogLevel=ERROR -p 41000 root@192.0.2.7 " "VAST_SSH_URL gives the address"
+[ -f "$VENDOR_LOG" ] && bad "vast-ssh asked vast for an address it was given" || ok
+
+reset_home
 OUT=$(HOME="$HOMEDIR" PATH="$BASE_PATH" VASTAI_VENV="$VENV" VAST_API_KEY="$ENV_KEY" VAST_SSH_KEY="$TMP/other_key" timeout 20 "$VSSH" 123 2>&1)
 SSH_ARGS=$(tr '\n' ' ' <"$SSH_LOG")
 contains "$SSH_ARGS" "-i $TMP/other_key " "VAST_SSH_KEY overrides the key path"
