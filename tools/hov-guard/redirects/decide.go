@@ -122,6 +122,9 @@ type decider struct {
 	brings   bool         // the stand-ins are on PATH only for a command that brings them
 	calls    atomic.Bool  // this one runs a script that names a program with one
 	saves    atomic.Bool  // and one that keeps settings for good, PATH maybe
+	unsure   atomic.Bool  // it deletes a folder that the text does not tell
+	missing  atomic.Bool  // a shell is given a script that cannot be read
+	hears    chan heard   // takes in the scripts the command runs, nil when nobody asks for them
 	scripts  atomic.Int64 // how much of its scripts has been read
 	// open is true until everything the stand-in will not check again has been judged.
 	open atomic.Bool
@@ -1205,7 +1208,9 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		return
 	}
 	defer func() { d.busy = d.busy || writesPlan(run) }()
-	if d.brings && !d.calls.Load() && d.callsTools(st, run, sh) {
+	if d.hears != nil {
+		d.callsTools(st, run, sh)
+	} else if d.brings && !d.calls.Load() && d.callsTools(st, run, sh) {
 		d.calls.Store(true)
 	}
 	if d.away {
@@ -1988,6 +1993,9 @@ func (d *decider) remove(run running) {
 	placed, unknown := place(run, operands, false)
 	if run.piped {
 		unknown++
+	}
+	if unknown > 0 {
+		d.unsure.Store(true)
 	}
 	blind := run.skip != "" && unknown > 0
 	if len(placed) == 0 && !blind {

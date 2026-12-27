@@ -47,6 +47,12 @@ var (
 	winOption   = regexp.MustCompile(`(?i)^(?:-(?:c|command|commandwithargs)|/[ckr])$`)
 	winDrive    = regexp.MustCompile(`^[A-Za-z]:/[^/]`)
 	aDrive      = regexp.MustCompile(`^` + host.Drives + `[a-z](?:/|$)`)
+	winBeside   = regexp.MustCompile(`(?i)\s-(?:fi\w*|inc\w*|exc\w*|e\w*a\w*|ea)[\s:]+(?:"[^"]*"|'[^']*'|[^\s;|]+)|\s[\d*]?>\S+`) // options with a value that is no folder
+	winTold     = regexp.MustCompile(`(?i)^(?:[\s,@()]|"[^"]*"|'[^']*'|\$(?:_|psitem)\b(?:\.\w+)?)*$`)                            // in brackets, and not worked out there
+	winSplat    = regexp.MustCompile(`(?i)\s@[a-z_]|\s-r[a-z]*:\s*(?:\(|\$(?:[^ft\s]|[ft][^ar]))`)                                // whether it is recursive only shows then
+	winSpoken   = regexp.MustCompile(`"[^"]*"|'[^']*'`)
+	winBraced   = regexp.MustCompile(`\$\{([\w:]+)\}`)
+	winConstant = regexp.MustCompile(`(?i)^\$(?:true|false|null|(?:_|psitem)(?:\.(?:fullname|pspath))?)$`) // the last is what a pipe feeds
 	winStarts   = regexp.MustCompile(`(?i)^(?:~|\$home|\$\{home\}|\$env:(\w+)|%(\w+)%)(?:/|$)`)
 	winAssigns  = regexp.MustCompile(`^\s*\$[\w:]+\s*=\s*`)
 	winGroup    = regexp.MustCompile(`[({][^(){}]*[)}]`)
@@ -143,8 +149,20 @@ func (d *decider) windows(run running) {
 		if texts, ok := winWritten(s.piped); m == nil && ok { // 'C:\a' | Remove-Item
 			m = []string{"", texts}
 		}
+		if winSplat.MatchString(winSpoken.ReplaceAllString(rest, "")) {
+			d.unsure.Store(true)
+		}
 		if !winRecurse.MatchString(rest) && (m == nil || !winRecurse.MatchString(m[0])) {
 			continue
+		}
+		named, told := tells(s.cwd, statement[at[1]:])
+		if told && !named { // it takes what it is fed
+			if told = m != nil && !winNarrowed.MatchString(m[1]); told {
+				_, told = tells(s.cwd, m[1])
+			}
+		}
+		if !told {
+			d.unsure.Store(true)
 		}
 		placed = append(placed, onDrives(s.cwd, statement[at[1]:])...)
 		if m != nil && !winNarrowed.MatchString(m[1]) {
@@ -178,6 +196,40 @@ func onDrives(cwd, text string) (paths []string) {
 		}
 	}
 	return paths
+}
+
+// tells says of what a delete or a list is handed whether it names a folder, and whether the text
+// tells which ones.
+func tells(cwd, text string) (named, told bool) {
+	text = winBeside.ReplaceAllString(winBraced.ReplaceAllString(text, "$$$1"), " ")
+	var open []int
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case c == '"' || c == '\'':
+			i += max(0, strings.IndexByte(text[i+1:], c)+1)
+		case c == '(':
+			open = append(open, i)
+		case c == ')' && len(open) > 0:
+			if len(open) == 1 && (!winTold.MatchString(text[open[0]:i]) || i+1 < len(text) && strings.IndexByte(".[", text[i+1]) >= 0) {
+				return true, false
+			}
+			open = open[:len(open)-1]
+		case c == ')' || c == '}': // what comes behind the block it is in is not handed to it
+			text = text[:i]
+		}
+	}
+	if len(open) > 0 {
+		return true, false
+	}
+	for _, w := range winWord.FindAllString(text, -1) {
+		if w = inWindows(strings.ReplaceAll(strings.Trim(w, `"'`), `\`, "/")); w == "" || w[0] == '-' || winConstant.MatchString(w) {
+			continue
+		}
+		if named = true; strings.ContainsAny(w, "$%") || w != "*" && len(onDrives(cwd, `"`+w+`"`)) == 0 {
+			return true, false
+		}
+	}
+	return named, true
 }
 
 // goes gives the folder a Windows shell is in after a statement, "" when the text does not
@@ -366,13 +418,16 @@ func winQuoted(text string, at int) (inner string, length int) {
 }
 
 // winStatement is one statement, the folder it runs in and the one whose output it is fed.
-type winStatement struct{ cwd, text, piped string }
+type winStatement struct {
+	cwd, text, piped string
+	called           bool // an & stands in front of it
+}
 
 // winStatements cuts the text at what separates statements. Quoted text is left whole,
 // except a command for another shell, which is cut up as well.
 func winStatements(cwd, text string) (out []winStatement) {
 	text = winRows(text)
-	first, start, piped, values := cwd, 0, "", winValues{map[string][]string{}, text, map[string]bool{}}
+	first, start, piped, called, values := cwd, 0, "", false, winValues{map[string][]string{}, text, map[string]bool{}}
 	for i := 0; i < len(text); i++ {
 		switch c := text[i]; c {
 		case ';', '|', '&', '\n':
@@ -384,7 +439,8 @@ func winStatements(cwd, text string) (out []winStatement) {
 			if c == '\n' && strings.TrimSpace(statement) == "" {
 				continue
 			}
-			out = append(out, winStatement{cwd, statement, piped})
+			out = append(out, winStatement{cwd, statement, piped, called})
+			called = c == '&'
 			cwd, piped = goes(first, cwd, statement), ""
 			if c == '|' {
 				piped = statement
@@ -401,7 +457,7 @@ func winStatements(cwd, text string) (out []winStatement) {
 			i += n + 1
 		}
 	}
-	return append(out, winStatement{cwd, values.in(text[start:], false), piped})
+	return append(out, winStatement{cwd, values.in(text[start:], false), piped, called})
 }
 
 func namesWhole(text string) bool {
