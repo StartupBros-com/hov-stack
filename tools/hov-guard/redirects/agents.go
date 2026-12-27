@@ -89,14 +89,19 @@ func (ev event) toAgy(r reply) map[string]any {
 // file is, and goes.
 type hunk struct{ does, path, to string }
 
-// patch reads the headings, which Codex takes with space around them too.
+// patch reads the headings, which Codex takes with space around them too. Inside an update,
+// a line that starts with a space is text of the file.
 func (ev event) patch() (all []hunk) {
 	if ev.Tool != patchTool {
 		return nil
 	}
 	for _, line := range strings.Split(ev.Input.Command, "\n") {
-		does, path, ok := strings.Cut(strings.TrimPrefix(strings.TrimSpace(line), "*** "), ": ")
-		if !ok || !strings.HasPrefix(strings.TrimSpace(line), "*** ") {
+		if len(all) == 0 || all[len(all)-1].does != "Update" {
+			line = strings.TrimSpace(line)
+		}
+		heading, found := strings.CutPrefix(line, "*** ")
+		does, path, ok := strings.Cut(heading, ": ")
+		if !found || !ok {
 			continue
 		}
 		if path = strings.TrimSpace(path); !filepath.IsAbs(path) {

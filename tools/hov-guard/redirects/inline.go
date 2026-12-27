@@ -33,7 +33,7 @@ var (
 	pathNamed  = regexp.MustCompile(`^\s*path\s*=\s*`)
 	// In a cell of omp, sh("...") and in JavaScript sh`...` hand a shell a command.
 	cellShell    = regexp.MustCompile(`\bsh\(`)
-	cellTemplate = regexp.MustCompile("\\bsh`((?:[^`\\\\]|\\\\.)*)`")
+	cellTemplate = regexp.MustCompile("\\bsh`")
 	filledIn     = regexp.MustCompile(`\$\{[^}]*\}`)
 	namedCommand = regexp.MustCompile(`^\s*command\s*=\s*`)
 
@@ -220,13 +220,15 @@ func cellTexts(code string, python bool) (scripts []string) {
 	calls(code, python, cellShell, func(_ string, args []string) {
 		text := strings.TrimSpace(namedCommand.ReplaceAllString(args[0], ""))
 		if m := quotedText.FindStringSubmatch(text); m != nil && !(strings.ContainsAny(m[1], "fF") && strings.Contains(text, "{")) {
-			scripts = append(scripts, escaped.Replace(m[2]+m[3]))
+			scripts = append(scripts, escaped.Replace(m[2]+m[3]+m[4]+m[5]))
 		}
 	})
 	if !python {
-		for _, m := range cellTemplate.FindAllStringSubmatch(code, -1) {
-			scripts = append(scripts, filledIn.ReplaceAllString(m[1], `"$$HOV_VALUE"`))
-		}
+		outside(code, false, cellTemplate, func(_, end int) {
+			if last := skipped(code, end-1, false); last > end {
+				scripts = append(scripts, filledIn.ReplaceAllString(code[end:last-1], `"$$HOV_VALUE"`))
+			}
+		})
 	}
 	return scripts
 }
@@ -255,21 +257,30 @@ func shellTexts(code, language string) (scripts []string) {
 		}
 		text := words[0]
 		if m := quotedText.FindStringSubmatch(text); m != nil && !(strings.ContainsAny(m[1], "fF") && strings.Contains(text, "{")) {
-			scripts = append(scripts, escaped.Replace(m[2]+m[3]))
+			scripts = append(scripts, escaped.Replace(m[2]+m[3]+m[4]+m[5]))
 		}
 	})
 	return scripts
 }
 
 var (
-	quotedText = regexp.MustCompile("^([rRfFbBuU]{0,2})(?:\"((?:[^\"\\\\]|\\\\.)*)\"|['`]((?:[^'`\\\\]|\\\\.)*)['`])$")
+	quotedText = regexp.MustCompile("^([rRfFbBuU]{0,2})(?:\"\"\"((?s:.*))\"\"\"|'''((?s:.*))'''|\"((?:[^\"\\\\]|\\\\.)*)\"|['`]((?:[^'`\\\\]|\\\\.)*)['`])$")
 	escaped    = strings.NewReplacer(`\n`, "\n", `\"`, `"`, `\'`, "'", "\\`", "`", `\\`, `\`)
 )
 
 // calls finds what code calls by one of these names, outside comments and text, and gives
 // the name with its bracket and the arguments.
 func calls(code string, python bool, names *regexp.Regexp, each func(name string, args []string)) {
-	found := names.FindAllStringIndex(code, -1)
+	outside(code, python, names, func(start, end int) {
+		if args := arguments(code[end:], python); len(args) > 0 {
+			each(code[start:end], args)
+		}
+	})
+}
+
+// outside gives each match that starts neither in a string nor in a comment.
+func outside(code string, python bool, what *regexp.Regexp, each func(start, end int)) {
+	found := what.FindAllStringIndex(code, -1)
 	for i := 0; i < len(code) && len(found) > 0; {
 		if end := skipped(code, i, python); end > i {
 			i = end
@@ -279,9 +290,7 @@ func calls(code string, python bool, names *regexp.Regexp, each func(name string
 			found = found[1:]
 		}
 		if len(found) > 0 && found[0][0] == i {
-			if args := arguments(code[found[0][1]:], python); len(args) > 0 {
-				each(code[i:found[0][1]], args)
-			}
+			each(found[0][0], found[0][1])
 		}
 		i++
 	}

@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -157,8 +159,10 @@ func TestCodex(t *testing.T) {
 	// So is a script: what it removes is checked when it runs, like one that is not there yet.
 	for name, text := range map[string]string{
 		"clean.sh": "rm -rf \"$1\"\n", "outer.sh": "sh clean.sh\n", "plain.sh": "echo rmdir\n", "Makefile": "clean:\n\trm -rf out\n",
-		"package.json": `{"scripts": {"test": "vitest", "build": "pnpm run wipe", "wipe": "rm -rf dist", "postlint": "git gc", "types": "pnpm run check", "check": "tsc", "far": "node clean.js"}}`,
-		"clean.js":     "require('child_process').execSync('rm -rf ' + x)\n", "plain.py": "print(1)\n", "clean.py": "os.system('rm -rf ' + x)\n",
+		"package.json": `{"scripts": {"test": "vitest", "build": "pnpm run wipe", "wipe": "rm -rf dist", "postlint": "git gc", "types": "pnpm run check", "check": "tsc", "far": "node clean.js", "bare": "./clean", "post": "node scripts/post"}}`,
+		"clean":        "#!/bin/sh\nrm -rf \"$X\"\n", "test": "#!/bin/sh\nrm -rf \"$X\"\n", "touch": "#!/bin/sh\nrm -rf \"$X\"\n", "scripts/post.js": "sh('rm -rf ' + x)\n",
+		"make/Makefile": "clean:\n\t$(RM) -r $(OUT)\n", "plain": "#!/bin/sh\necho hi\n",
+		"clean.js": "require('child_process').execSync('rm -rf ' + x)\n", "plain.py": "print(1)\n", "clean.py": "os.system('rm -rf ' + x)\n",
 		"build.mk": "purge:\n\trm -rf out\n", "sub/Makefile": "clean:\n\trm -rf out\n", "sub/justfile": "clean:\n  rm -rf out\n",
 		"sub/package.json": `{"scripts": {"clean": "rm -rf dist"}}`,
 	} {
@@ -172,13 +176,15 @@ func TestCodex(t *testing.T) {
 	for command, brings := range map[string]bool{
 		"sh clean.sh x": true, "./clean.sh x": true, "timeout 5 bash -e ./clean.sh": true, "cd .. && sh " + filepath.Base(repo) + "/clean.sh": true,
 		"sh outer.sh": true, ". ./clean.sh": true, "make clean": true, "npm run build": true, "pnpm lint": true, "python3 later.py": true,
-		"npm run far": true, "make -C sub clean": true, "/usr/bin/make -C sub clean": true, "make -f build.mk purge": true, "just --justfile sub/justfile clean": true,
+		"./test": true, "timeout 5 ./test --all": true, "./touch x": true, "test -e clean": false, "./plain": false, "make -C make clean": true,
+		"pnpm --filter web clean": true, "pnpm -r clean": true, "yarn workspace web clean": true, "npm run bare": true, "npm run post": true, "node scripts/post": true,
+		"npm t": false, "npm run far": true, "make -C sub clean": true, "/usr/bin/make -C sub clean": true, "make -f build.mk purge": true, "just --justfile sub/justfile clean": true,
 		"bash < clean.sh": true, "cat clean.sh | bash": true, "/usr/bin/npm run build": true, "npm --prefix sub run clean": true, "pnpm -r run clean": true,
 		"python3 -Werror clean.py": true, "node -r dotenv/config clean.js": true, "uv run clean.py": true, "uv run python clean.py": true, "npx tsx clean.js": true,
 		"find . -name x -exec sh clean.sh {} +": true, "sh \"$F\"": true, "\"$F\" x": true, "python3 -c 'subprocess.run([\"rm\", x])'": true,
 		"python3 < clean.py": true, "python3 - <<'E'\nprint(1)\nE": false, "bash <<'E'\nls\nE": false, "echo ls | bash": false, "python3 plain.py \"$F\"": false,
 		"npm run types": false, "git add clean.sh": false, "chmod +x clean.sh": false, "grep -rn make . > out.txt": false, "node --version": false,
-		"sh plain.sh": false, "npm test": false, "npm install": false, "/usr/bin/env ls": false, "python3 -c 'print(1)'": false, "python3 -m pytest": false, "bash -lc ls": false, "cat clean.sh": false,
+		"sh plain.sh": false, "npm install": false, "/usr/bin/env ls": false, "python3 -c 'print(1)'": false, "python3 -m pytest": false, "bash -lc ls": false, "cat clean.sh": false,
 	} {
 		got := p.in("--hook", event("PreToolUse", "Bash", command), codex)
 		if (got != "") != brings {
@@ -243,6 +249,9 @@ func TestOmpCells(t *testing.T) {
 		"node -e 'await sh`ls ${x} && rm -r ${y}`'":             false, // checked when it runs
 		`python3 -c 'sh("ls"); print("sh(\"mkfs /dev/sda\")")'`: false,
 		`python3 -c '# sh("mkfs.ext4 /dev/sda")'`:               false,
+		`python3 -c 'sh("""mkfs.ext4 /dev/sda""")'`:             true,
+		"node -e '// sh`mkfs.ext4 /dev/sda`\nsh(\"ls\")'":       false,
+		"node -e 'print(\"sh`mkfs.ext4 /dev/sda`\")'":           false,
 	} {
 		got := p.in("--hook", map[string]any{"hook_event_name": "PreToolUse", "session_id": "s-1", "cwd": "/usr", "tool_name": "Bash", "harness": "omp", "tool_input": map[string]any{"command": command}})
 		if strings.Contains(got, `"permissionDecision":"deny"`) != stops {
@@ -251,16 +260,34 @@ func TestOmpCells(t *testing.T) {
 	}
 }
 
+// More scripts than can be read in time bring the stand-ins, and are not waited for.
+func TestManyScripts(t *testing.T) {
+	repo := someRepository(t)
+	d := newDecider()
+	d.plugin, d.brings = true, true
+	command := "prettier --check"
+	for i := range 40 {
+		name := fmt.Sprintf("big%d.js", i)
+		if err := os.WriteFile(filepath.Join(repo, name), bytes.Repeat([]byte("let a = 1;\n"), 90_000), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		command += " " + name
+	}
+	if got := d.decide(request{Command: command, Cwd: repo}); got.Decision == "deny" || !d.calls.Load() || d.scripts.Load() > 2<<20 {
+		t.Errorf("%+v, brings %v after %d bytes", got, d.calls.Load(), d.scripts.Load())
+	}
+}
+
 func TestPatch(t *testing.T) {
 	ev := event{Tool: patchTool, Name: "PostToolUse", Cwd: "/work"}
-	ev.Input.Command = "*** Begin Patch\n*** Update File: a b.txt\n*** Move to: /else/c.txt\n@@\n-*** Delete File: not-this\n+x\n*** Update File: u.txt\n@@\n+x\n  *** Delete File: it's.txt \n*** Add File: sub/new.txt\n+*** Add File: nor-this\n*** End Patch\n"
+	ev.Input.Command = "*** Begin Patch\n*** Update File: a b.txt\n*** Move to: /else/c.txt\n@@\n-*** Delete File: not-this\n+x\n*** Update File: u.txt\n@@\n *** Delete File: text-of-it\n+x\n*** Delete File: gone.txt\n  *** Delete File: it's.txt \n*** Add File: sub/new.txt\n+*** Add File: nor-this\n*** End Patch\n"
 	if got, want := strings.Join(ev.wrote(), "|"), "/else/c.txt|/work/u.txt"; got != want {
 		t.Errorf("wrote %s, want %s", got, want)
 	}
-	if got, want := ev.deletes(), `rm -- '/work/it'\''s.txt'`; got != want {
+	if got, want := ev.deletes(), `rm -- '/work/gone.txt' '/work/it'\''s.txt'`; got != want {
 		t.Errorf("deletes %s, want %s", got, want)
 	}
-	if got, want := ev.command(), `rm -- '/work/it'\''s.txt'`+"\nmv -- '/work/a b.txt' '/else/c.txt'\ncat > '/work/sub/new.txt'"; got != want {
+	if got, want := ev.command(), `rm -- '/work/gone.txt' '/work/it'\''s.txt'`+"\nmv -- '/work/a b.txt' '/else/c.txt'\ncat > '/work/sub/new.txt'"; got != want {
 		t.Errorf("command %s, want %s", got, want)
 	}
 }

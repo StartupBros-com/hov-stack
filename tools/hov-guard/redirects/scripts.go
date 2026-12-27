@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -24,7 +25,7 @@ import (
 var (
 	scriptFiles = set(".sh .bash .zsh .ksh .fish .mk .py .js .mjs .cjs .ts .mts .cts .tsx .jsx .rb .pl .php")
 	// startsMore is what starts a further script, in the text of one.
-	startsMore = regexp.MustCompile(`\.sh\b|\b(?:ba|z|da|k)?sh\b|\b(?:source|make|MAKE|include|npm|pnpm|yarn)\b|` +
+	startsMore = regexp.MustCompile(`\.sh\b|\b(?:ba|z|da|k)?sh\b|\b(?:source|make|MAKE|RM|include|npm|pnpm|yarn)\b|` +
 		`\b(?:python[\d.]*|node|bun|tsx|ts-node|deno|ruby|perl|php)\b[^\n;&|]*\.(?:py|[mc]?[jt]s|rb|pl|php)\b`)
 	makers = set("make gmake just")
 	// These only store or show what they are given. Git runs scripts of its own, never those.
@@ -40,17 +41,51 @@ func namesTool(text string) bool {
 	return toolNames().MatchString(text) || startsMore.MatchString(text)
 }
 
-// script is the text of a file, when it is one that something could run.
-func script(path string) (text string, ok bool) {
+// scriptsAtMost is how much of them is read for one command, about a tenth of a second.
+const scriptsAtMost = 512 << 10
+
+// scriptText is the text of a file, when it is one that something could run. A command with
+// more of them than can be read in time brings the stand-ins unread.
+func (d *decider) scriptText(path string) (text string, ok bool) {
 	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+	if err != nil || !info.Mode().IsRegular() || d.calls.Load() {
 		return "", false
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil || bytes.IndexByte(raw[:min(len(raw), 8<<10)], 0) >= 0 {
+	f, err := os.Open(path)
+	if err != nil {
 		return "", false
 	}
-	return string(raw), true
+	defer f.Close()
+	head := make([]byte, 8<<10)
+	n, _ := io.ReadFull(f, head)
+	if bytes.IndexByte(head[:n], 0) >= 0 {
+		return "", false
+	}
+	if d.scripts.Add(info.Size()) > scriptsAtMost {
+		d.calls.Store(true)
+		return "", false
+	}
+	rest, err := io.ReadAll(io.LimitReader(f, scriptsAtMost))
+	text = string(head[:n]) + string(rest)
+	if strings.HasPrefix(text, "#!") { // names what runs this one
+		_, text, _ = strings.Cut(text, "\n")
+	}
+	return text, err == nil
+}
+
+// named reports a file that says itself what runs it.
+func named(path string) bool {
+	if !isRegular(path) {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	head := make([]byte, 2)
+	_, err = io.ReadFull(f, head)
+	return err == nil && string(head) == "#!"
 }
 
 // nearest is the first of these files in the folder or in one above it.
@@ -75,7 +110,9 @@ func isRegular(path string) bool {
 
 // callsTools reports a program that needs the stand-ins brought.
 func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
-	if run.away || run.boxed || keepers[run.name] || spare.Reads(sh.written(st)) || run.name != "find" && spare.Reads(run.name+" x") {
+	// ./test is a script of the project, whatever the shell has under that name.
+	ours := strings.Contains(run.file, "/")
+	if run.away || run.boxed || !ours && (keepers[run.name] || spare.Reads(sh.written(st)) || run.name != "find" && spare.Reads(run.name+" x")) {
 		return false
 	}
 	args := d.spelled(run)
@@ -90,8 +127,13 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 		return r != nil && (r.Hdoc != nil || r.Op == syntax.WordHdoc)
 	}
 	runs := func(path string) bool { // a script that is not there yet can be written on the way
-		text, ok := script(at(path))
+		text, ok := d.scriptText(at(path))
 		return !ok || namesTool(text)
+	}
+	if ours {
+		if text, ok := d.scriptText(at(run.file)); ok && namesTool(text) || !isRegular(at(run.file)) {
+			return true
+		}
 	}
 	switch {
 	case shells[run.name]:
@@ -137,10 +179,10 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 				}
 			}
 		}
-		text, ok := script(file)
+		text, ok := d.scriptText(file)
 		return !ok || namesTool(text)
 	case runners[run.name]:
-		if packageRuns(args, run.cwd, at) {
+		if d.packageRuns(args, run.cwd, at) {
 			return true
 		}
 	case interpreter.MatchString(run.name):
@@ -149,12 +191,6 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 		}
 		if !slices.ContainsFunc(args, func(arg string) bool { return arg[:min(1, len(arg))] != "-" }) && !strings.Contains(strings.Join(args, " "), "-version") {
 			return !typed()
-		}
-	case run.file != "":
-		if text, ok := script(at(run.file)); ok && namesTool(text) {
-			return true
-		} else if _, err := os.Stat(at(run.file)); err != nil {
-			return true
 		}
 	}
 	// Any other program: what it is given can be a script, or a program that is given one.
@@ -173,11 +209,13 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 			}
 			continue
 		}
-		text, ok := script(at(arg))
+		if interprets && !isRegular(at(arg)) && isRegular(at(arg+".js")) {
+			arg += ".js" // Node finds it
+		}
 		listed := scriptFiles[filepath.Ext(arg)]
-		if ok && (listed || strings.HasPrefix(text, "#!")) {
+		if isRegular(at(arg)) && (listed || interprets && !found || named(at(arg))) {
 			found = true
-			if namesTool(text) {
+			if text, ok := d.scriptText(at(arg)); ok && namesTool(text) {
 				return true
 			}
 		} else if _, err := os.Stat(at(arg)); listed && interprets && err != nil {
@@ -193,7 +231,7 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 
 // packageRuns reports a package manager that is asked for a script of package.json which
 // names such a program, or calls another one that does.
-func packageRuns(args []string, cwd string, at func(string) string) bool {
+func (d *decider) packageRuns(args []string, cwd string, at func(string) string) bool {
 	dir, asked, spread := cwd, []string{}, false
 	for len(args) > 0 {
 		if value, rest, ok := valueOption(args, "-C", "--dir", "--cwd", "--prefix"); ok {
@@ -218,20 +256,24 @@ func packageRuns(args []string, cwd string, at func(string) string) bool {
 	switch asked[0] {
 	case "exec", "dlx", "x":
 		return false // the program behind it is looked at like any other
-	case "i", "ci", "add":
-		asked = []string{"install"}
-	case "run", "run-script":
+	case "install", "i", "ci", "add":
+		asked = []string{"install", "prepare"}
+	case "it", "cit", "install-test", "install-ci-test":
+		asked = []string{"install", "prepare", "test"}
+	case "t", "tst":
+		asked = []string{"test"}
+	case "workspace", "workspaces":
+		return true
+	default:
 		if spread {
 			return true // in packages that are not looked for
 		}
 	}
-	if asked[0] == "install" {
-		asked = append(asked, "prepare")
-	}
 	var pack struct {
 		Scripts map[string]string `json:"scripts"`
 	}
-	text, _ := script(nearest(dir, "package.json"))
+	file := nearest(dir, "package.json")
+	text, _ := d.scriptText(file)
 	if json.Unmarshal([]byte(text), &pack) != nil {
 		return dir == ""
 	}
@@ -240,10 +282,19 @@ func packageRuns(args []string, cwd string, at func(string) string) bool {
 		for name, line := range pack.Scripts {
 			plain := strings.TrimPrefix(strings.TrimPrefix(name, "pre"), "post")
 			if slices.Contains(asked, name) || slices.Contains(asked, plain) {
-				if toolNames().MatchString(line) || startsMore.MatchString(line) && !onlyPackage.MatchString(line) {
+				words := strings.Fields(line)
+				starts := func(word string) bool { // Node finds scripts/post.js for scripts/post
+					path := filepath.Join(filepath.Dir(file), strings.Trim(word, `"';()`))
+					text, ok := d.scriptText(path)
+					if !ok {
+						text, ok = d.scriptText(path + ".js")
+					}
+					return ok && namesTool(text)
+				}
+				if toolNames().MatchString(line) || startsMore.MatchString(line) && !onlyPackage.MatchString(line) || slices.ContainsFunc(words, starts) {
 					return true
 				}
-				asked, more = append(asked, strings.Fields(line)...), true
+				asked, more = append(asked, words...), true
 				delete(pack.Scripts, name)
 			}
 		}
