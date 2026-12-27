@@ -884,6 +884,59 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(text.count("IDLE NOW"), 1)
         self.assertIn("vast-ssh 301 -- uptime", text)
 
+    def fake_vast_ssh(self, body):
+        path = self.d / "vast-ssh"
+        path.write_text("#!/usr/bin/env bash\n" + body)
+        path.chmod(0o755)
+
+    def test_ls_asks_a_machine_vast_has_no_readings_for(self):
+        # 2026-12-27: a 208-thread proof machine ran 2 threads for hours; vast sent zeros, and ls only told somebody to look
+        zeros = {"gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 208.0, "mem_limit": 0.0}
+        self.write("vast_instances.json", [
+            {**vast_row(i, f"owner=a;expires={NOW + 3600}", dph=0.80), **zeros} for i in (301, 302, 303, 304)])
+        self.fake_vast_ssh('case $1 in 301) echo "threads 26.0 gpu 0";; 302) echo "threads 200.4 gpu 0";; '
+                           '303) echo "threads 0.1 gpu 0";; *) echo "Connection refused" >&2; exit 255;; esac\n')
+        rows = {r["id"]: r for r in json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]}
+        self.assertEqual([(rows[i]["threads_in_use"], rows[i]["idle_now"], rows[i]["underused"])
+                          for i in ("301", "302", "303", "304")],
+                         [(26.0, False, True), (200.4, False, False), (0.1, True, False), (None, None, False)])
+        text = self.run_cli("ls", "--venue", "vast").stdout
+        self.assertIn("instance 301  Spain, ES  1x RTX 4090  running  26 of 208 threads in use, GPU 0%  $0.800/h", text)
+        self.assertIn("instance 302  Spain, ES  1x RTX 4090  running  busy  $0.800/h", text)
+        self.assertIn("Unused threads: 1 running vast rental(s) use under a quarter of 64 or more paid threads, "
+                      "$0.70/h of their $0.80/h", text)
+        self.assertIn("vast-ssh 304 -- uptime", text)
+        self.assertNotIn("vast-ssh 301 -- uptime", text)
+
+    def test_ls_says_when_a_rental_uses_few_of_its_threads(self):
+        def row(iid, gpu, cpu, cores):
+            return {**vast_row(iid, f"owner=a;expires={NOW + 3600}"), "gpu_util": gpu, "cpu_util": cpu,
+                    "cpu_cores_effective": cores, "mem_limit": 63.0}
+        self.write("vast_instances.json", [
+            row(1, 0.0, 10.0, 256.0),   # a CPU rental at 26 threads
+            row(2, 0.0, 95.0, 256.0),   # the same machine, used
+            row(3, 99.0, 3.0, 256.0),   # a GPU job needs few threads
+            row(4, 0.0, 6.25, 16.0),    # a GPU job between two steps, on a small host
+            row(5, 0.0, 0.1, 256.0),    # idle is said already
+        ])
+        rows = {r["id"]: r for r in json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]}
+        self.assertEqual([rows[str(i)]["underused"] for i in range(1, 6)], [True, False, False, False, False])
+        self.assertEqual(rows["1"]["threads_in_use"], 25.6)
+        self.assertNotIn('["vast-ssh"', (self.d / "calls.log").read_text())
+
+    def test_thread_count_ignores_processes_that_come_and_go(self):
+        # the first version summed every process: one that ended between the readings gave -203298 threads
+        work = self.d / "proc"
+        work.mkdir()
+        def stat(pid, name, ticks):
+            return f"{pid} ({name}) S " + " ".join(["0"] * 10) + f" {ticks} 0 0 0"
+        for n, rows in (("1", [stat(7, "a (b) c", 1000), stat(8, "ended", 9_000_000)]),
+                        ("2", [stat(7, "a (b) c", 1600), stat(9, "began", 5_000_000)])):
+            (work / n).write_text("\n".join(rows) + "\n")
+        cmd = pool.THREADS_CMD.replace("cat /proc/[0-9]*/stat", f'n=$((n+1)); cat {work}/$n').replace("sleep 3", "true")
+        out = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=20).stdout
+        self.assertRegex(out, r"^threads 2\.0 gpu \d*")
+
     def test_stamp_for_one_venue_prints_the_label_alone(self):
         # 2026-12-16: the whole report was passed as --label and vast refused it (over 256 characters)
         env = {"ANTIGRAVITY_CONVERSATION_ID": "6fcc085b-1111-2222-3333-444444444444"}

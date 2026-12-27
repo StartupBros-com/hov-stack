@@ -341,6 +341,47 @@ def idle_now(status, gpu_util, cpu_util, cores):
     return cpu_util < 50.0 / cores
 
 
+# Threads working over three seconds, and the GPU's load, asked of the machine itself. Only processes that are
+# there at both readings count: the time of one that ended in between is gone, and of one that began is not all new.
+THREADS_CMD = ("s() { cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^\\([0-9]*\\) (.*) /\\1 /'; }; { s; echo --; sleep 3; s; } | "
+               "awk '$1==\"--\"{n=1;next} !n{a[$1]=$13+$14;next} $1 in a{t+=$13+$14-a[$1]} "
+               "END{printf \"threads %.1f gpu \",t/300}'; "
+               "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1")
+FEW_THREADS = 0.25   # under this share of a many-core rental, most of what it costs buys nothing
+MANY_CORES = 64      # below it, a GPU job between two steps looks the same
+
+
+def ask_threads(venue, rid):
+    """(threads working, GPU %) from the machine; None when it did not say. vast sends no readings for some hosts."""
+    tool = tool_argv(venue)[0]
+    ssh = Path(tool).with_name("vast-ssh") if "/" in tool else Path(__file__).resolve().with_name("vast-ssh")
+    if not ssh.exists():
+        return None
+    rc, out, _ = run([str(ssh), rid, "--", THREADS_CMD], timeout=30)
+    m = re.search(r"threads ([0-9.]+) gpu ?([0-9.]*)", out)
+    return (float(m[1]), float(m[2] or 0)) if rc == 0 and m else None
+
+
+def count_threads(rows, venues):
+    """Give each vast row `threads_in_use` and `underused`, asking the machines vast has no readings for."""
+    by_name = {v["name"]: v for v in venues if v["adapter"] == "vast"}
+    blind = [r for r in rows if r.get("load_unreported") and r["venue"] in by_name]
+    if blind:
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            for r, said in zip(blind, workers.map(lambda r: ask_threads(by_name[r["venue"]], r["id"]), blind)):
+                if said:
+                    r["threads_in_use"], r["gpu_util"] = said
+                    r["idle_now"] = said[1] == 0 and said[0] < 0.5
+    for r in rows:
+        cores, cpu = r.get("cpu_cores_effective"), r.get("cpu_util")
+        if "threads_in_use" not in r:
+            known = r["venue"] in by_name and r["state"] == "running" and cores and cpu is not None and cpu >= 0
+            r["threads_in_use"] = round(cpu * cores / 100, 1) if known else None
+        used = r["threads_in_use"]
+        r["underused"] = bool(used is not None and r["idle_now"] is False and r["gpu_util"] == 0
+                              and cores and cores >= MANY_CORES and used < FEW_THREADS * cores)
+
+
 def parse_vast_label(label):
     m = VAST_LABEL.search(label or "")
     if not m:
@@ -2128,6 +2169,7 @@ def cmd_ls(args):
     vast_names = {v["name"] for v in chosen if v["adapter"] == "vast"}
     t = now()
     rows, errors = gather(venues, args.venue)
+    count_threads(rows, chosen)
     groups = cost.exposure(rows, vast_names, t)
     scale = cost.scale_checks(rows, vast_names)
     payload = {"resources": rows, "errors": errors, "exposure": groups, "scale_checks": scale, "as_of": t}
@@ -2163,7 +2205,9 @@ def cmd_ls(args):
         busy = {True: "  IDLE NOW", False: "  busy"}.get(r["idle_now"], "")
         if r["venue"] == "azure" and r["state"] == "Deleting":
             busy = " already, nothing to do"
-        if r.get("load_unreported"):
+        if r["underused"]:
+            busy = f"  {r['threads_in_use']:.0f} of {r['cpu_cores_effective']:g} threads in use, GPU 0%"
+        if r.get("load_unreported") and r["threads_in_use"] is None:
             busy = "  load not reported"
             blind.append(r["id"])
         print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
@@ -2188,6 +2232,13 @@ def cmd_ls(args):
     if idle:
         print(f"Idle now: {idle} running vast rental(s) billing ${idle_burn:.2f}/h read GPU 0% and CPU under half "
               "of one core; vast's readings trail the machine by 20 to 150 s.")
+    few = [r for r in rows if r["underused"]]
+    if few:
+        paid = sum(r["usd_per_hour"] or 0.0 for r in few)
+        unused = sum((r["usd_per_hour"] or 0.0) * (1 - r["threads_in_use"] / r["cpu_cores_effective"]) for r in few)
+        print(f"Unused threads: {len(few)} running vast rental(s) use under a quarter of {MANY_CORES} or more paid threads, "
+              f"${unused:.2f}/h of their ${paid:.2f}/h. Threads that wait for one lock, or the end of a list, look like this: "
+              "run the program as several processes with a share each, or end the machine.")
     for rid in blind:
         print(f"vast sends no load readings for {rid}, so it may be busy or idle: vast-ssh {rid} -- uptime")
     for e in errors:
