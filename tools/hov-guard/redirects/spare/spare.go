@@ -1896,7 +1896,9 @@ const (
 	atWork         // of one where a command is running: these stay
 )
 
-const givenUp = "given-up" // the name of what is being removed, a checkout's copies or all of it
+// givenUp is what a checkout's copies, or all there is of it, are called while they are being
+// removed: no checkout has this name, see folder.
+const givenUp = "~given-up"
 
 // sweep removes the copies that are past their time, and some when there are too many.
 func sweep(store string) {
@@ -2044,7 +2046,7 @@ func giveUp(dir string, at time.Time, what, gone string) bool {
 		return false
 	}
 	err := os.Rename(what, gone)
-	if err == nil {
+	if err == nil && what != dir { // else a new command can have one there by now
 		os.Remove(state)
 	}
 	free()

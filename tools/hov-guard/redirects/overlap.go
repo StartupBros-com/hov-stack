@@ -82,7 +82,7 @@ func (d *decider) sensitiveTruncation(r *syntax.Redirect, sh *shell) bool {
 		there = path.Join(d.homeVar, name)
 	}
 	if _, err := os.Lstat(there); path.IsAbs(there) && errors.Is(err, fs.ErrNotExist) {
-		if d.plugin && fixed || !up && !takesEffect(there) && !replaces.MatchString(d.typed) {
+		if fixed && (d.plugin || path.Base(name) == ".env") || !up && !takesEffect(there) && !replaces.MatchString(d.typed) {
 			return false
 		}
 	}

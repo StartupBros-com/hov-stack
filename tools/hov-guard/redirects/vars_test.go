@@ -190,6 +190,8 @@ func TestDecideNewFileInAKeyFolder(t *testing.T) {
 		`echo "Host box" > ~/.ssh/box.conf; echo x > "$HOME/.ssh/id"`:    "protected_write",
 		`ssh box 'echo x > ~/.ssh/id'; echo "Host box" > ~/.ssh/box.new`: "",
 		`echo x > ~/away/../.ssh/box.conf`:                               "protected_write",
+		`cp a.txt b.txt; echo A=1 > .env`:                                "",
+		`mkdir -p link && echo A=1 > {root}/.env`:                        "",
 		`ln -s id ~/.ssh/also; echo x > ~/.ssh/also`:                     "protected_write",
 		`mv ~/.ssh/id ~/.ssh/was; echo x > ~/.ssh/was`:                   "protected_write",
 	} {

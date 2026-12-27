@@ -838,6 +838,9 @@ func TestSweepLeavesACommandAlone(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(store, "*shop*")); len(left) > 0 {
 		t.Fatalf("left %v", left)
 	}
+	if name := filepath.Base(folder(store, "/work/"+givenUp)); strings.HasPrefix(name, givenUp) {
+		t.Fatalf("a checkout has the name of what is removed: %s", name)
+	}
 }
 
 // A loss the agent was told of is the only copy there is. Those of a project that is still
