@@ -356,18 +356,21 @@ MANY_CORES = 64      # below it, a GPU job between two steps looks the same
 MOST_THREADS, LONG_WAIT = 0.75, 25
 
 
-def ask_threads(venue, rid, url=None):
+def ask_threads(venue, rid, urls=()):
     """(threads working, GPU % or None, % of time work waited or None) from the machine itself; None when it did not say.
 
-    `url` is its ssh address from the list just read: vast answers 429 when it is asked for each one."""
+    `urls` are its ssh addresses from the list just read, its own port first, then vast's relay: vast answers 429 when it is
+    asked for each one, and then names the direct port even where that never answers (68299934, 2026-12-27)."""
     tool = tool_argv(venue)[0]
     ssh = Path(tool).with_name("vast-ssh") if "/" in tool else Path(__file__).resolve().with_name("vast-ssh")
     if not ssh.exists():
         return None
     ask = [str(ssh), rid, "--", THREADS_CMD]
-    rc, out, _ = run(["env", f"VAST_SSH_URL={url}", *ask], timeout=12) if url else (1, "", "")
-    if rc != 0:  # no direct address, or it does not answer: vast's own route, and never an address the caller's shell holds
-        rc, out, _ = run(["env", "-u", "VAST_SSH_URL", *ask], timeout=20)
+    # with no address listed vast is asked, and never the address the caller's shell holds
+    for how, limit in [(f"VAST_SSH_URL={u}", 12 if n == 0 and len(urls) > 1 else 20) for n, u in enumerate(urls)] or [("--unset=VAST_SSH_URL", 20)]:
+        rc, out, _ = run(["env", how, *ask], timeout=limit)
+        if rc == 0:
+            break
     # nvidia-smi prints its errors where the number belongs: a GPU that cannot be read is not an idle one
     m = re.search(r"(?:wait ([0-9]{1,3}\.[0-9]{2}) )?threads ([0-9]{1,5}\.[0-9]) gpu(?: ([0-9]{1,3})\s*$)?", out)
     return (float(m[2]), float(m[3]) if m[3] else None, float(m[1]) if m[1] else None) if rc == 0 and m else None
@@ -389,7 +392,7 @@ def count_threads(rows, venues):
     asked = [r for r in rows if r["venue"] in by_name and _look_inside(r)]
     if asked:
         with ThreadPoolExecutor(max_workers=16) as workers:
-            for r, said in zip(asked, workers.map(lambda r: ask_threads(by_name[r["venue"]], r["id"], r.get("ssh_url")), asked)):
+            for r, said in zip(asked, workers.map(lambda r: ask_threads(by_name[r["venue"]], r["id"], r.get("ssh_urls") or ()), asked)):
                 if said:
                     r["threads_in_use"], r["gpu_util"], r["cpu_wait"] = said
                     # threads at work are enough to say busy; idle takes a GPU that was read
@@ -520,9 +523,11 @@ def vast_resources(venue):
         if unreported:
             gpu_util = cpu_util = None
         port = next((p.get("HostPort") for p in (r.get("ports") or {}).get("22/tcp") or []), None)
+        relay = int(_float(r.get("ssh_port")) or 0)
+        relay += bool(relay) and "jupyter" in (r.get("image_runtype") or "")  # vast's own `ssh-url` counts one on for these
         found.append({
             "venue": venue["name"], "kind": "instance", "id": str(r.get("id")),
-            "ssh_url": f"ssh://root@{r['public_ipaddr'].strip()}:{port}" if port and r.get("public_ipaddr") else None,
+            "ssh_urls": [f"ssh://root@{h.strip()}:{p}" for h, p in ((r.get("public_ipaddr"), port), (r.get("ssh_host"), relay)) if h and p],
             "where": r.get("geolocation") or "",
             "what": gpu + (" interruptible" if r.get("is_bid") else ""),
             "state": state,
@@ -1235,12 +1240,22 @@ def vast_names_like(venue, key):
     return (near + [flat[f] for f in difflib.get_close_matches(key, flat, 6, 0.6) if flat[f] not in near])[:6]
 
 
-def vast_cpu_prices(venue, args):
+def _vast_machine_row(o):
+    """The processor side of an offer, and the cards that come with it."""
+    return {
+        "threads": int(_float(o.get("cpu_cores_effective")) or 0),
+        "cpu": " ".join((o.get("cpu_name") or "CPU not named").split()), "ghz": _float(o.get("cpu_ghz")),
+        "ram_gb": round((_float(o.get("cpu_ram")) or 0) / 1024),
+        "cards": int(_float(o.get("num_gpus")) or 0), "gpu": o.get("gpu_name"),
+    }
+
+
+def vast_cpu_prices(venue, args, tiers=("on-demand", "interruptible")):
     """One size per host, by total for a fixed duration, otherwise per thread-hour
     plus the cheapest machine per hour. Unverified hosts are marked."""
     cores, mem_gb, limit = args.cores, args.mem, args.limit
     query = f"cpu_cores_effective>={cores} cpu_ram>={mem_gb:g} verified=any rentable=true reliability>0.95"
-    tiers, errors = vast_search(venue, query, args, size="cpu_cores_effective")
+    tiers, errors = vast_search(venue, query, args, size="cpu_cores_effective", tiers=tiers)
     rows = []
     for tier, priced, answered in tiers:
         found, machines = [], len({_vast_machine(o) for _, o, _ in priced})
@@ -1251,9 +1266,7 @@ def vast_cpu_prices(venue, args):
             found.append({
                 **_vast_offer_row(venue, tier, o, answered, machines), "usd_per_hour": price,
                 "machine": o.get("machine_id"), **({"run_usd": estimate} if args.duration else {}),
-                "threads": int(threads), "usd_per_thread_hour": round(price / threads, 5),
-                "cpu": " ".join((o.get("cpu_name") or "CPU not named").split()), "ghz": _float(o.get("cpu_ghz")),
-                "ram_gb": round((_float(o.get("cpu_ram")) or 0) / 1024),
+                **_vast_machine_row(o), "usd_per_thread_hour": round(price / threads, 5),
                 "verified": o.get("verification") == "verified",
             })
         best = {}
@@ -1262,6 +1275,46 @@ def vast_cpu_prices(venue, args):
         picked = list(best.values())[:limit]
         rows += picked + [r for r in found[:1] if r not in picked]
     return rows, errors
+
+
+def vast_pair_prices(venue, names, args):
+    """Machines with these cards and at least this many threads: per tier the best for each number of cards, fewest cards first.
+    `usd_apart` is what as many cards, and as many equally fast threads, cost in on-demand rentals of their own.
+    2026-12-27: four 5090s and 128 threads were $1.878/h together, and both jobs ran at full speed."""
+    cards = f"gpu_name in [{','.join(names)}] verified=true rentable=true reliability>0.98"
+    every = argparse.Namespace(**{**vars(args), "limit": sys.maxsize})
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        # vast answers with a sample, so the threads belong in the search: filtering a plain one missed the cheapest machine
+        both = workers.submit(vast_search, venue, f"{cards} cpu_cores_effective>={args.cores} cpu_ram>={args.mem:g}", args)
+        alone = workers.submit(vast_search, venue, cards, args, tiers=("on-demand",))
+        cpus = workers.submit(vast_cpu_prices, venue, every, ("on-demand",))
+    (tiers, errors), (plain, more), (cpu_rows, most) = both.result(), alone.result(), cpus.result()
+    thread = min((r["usd_per_thread_hour"] / sets.thread_speed(r["cpu"]) for r in cpu_rows if r["verified"]), default=None)
+    by_count = {}
+    for _, priced, _ in plain:
+        for price, o, _ in priced:
+            by_count.setdefault(int(_float(o.get("num_gpus")) or 0), []).append(price)
+
+    def cards_alone(n):
+        single = sorted(by_count.get(1, []))[:n]
+        return min(by_count.get(n, []) + ([sum(single)] if len(single) == n else []), default=None)
+
+    rows = []
+    for tier, priced, answered in tiers:
+        machines, best = len({_vast_machine(o) for _, o, _ in priced}), {}
+        for price, o, _ in priced:
+            r = {**_vast_offer_row(venue, tier, o, answered, machines), "machine": o.get("machine_id"), "usd_per_hour": price, **_vast_machine_row(o)}
+            if r["threads"] < args.cores or r["ram_gb"] < args.mem or not r["cards"]:
+                continue
+            card = cards_alone(r["cards"])
+            if tier == "on-demand" and card and thread:  # a bid's floor is not a price to set against these
+                r["usd_cards_alone"] = round(card, 3)
+                r["usd_apart"] = round(card + thread * args.cores * sets.thread_speed(r["cpu"]), 3)
+            gain = r.get("usd_apart", 0) - price
+            if r["cards"] not in best or gain > best[r["cards"]][0]:
+                best[r["cards"]] = (gain, r)
+        rows += [best[n][1] for n in sorted(best)]
+    return rows, list(dict.fromkeys(errors + more + most)), thread
 
 
 def nebius_prices(venue, token, limit):
@@ -1767,14 +1820,50 @@ def cmd_cpu_prices(args):
     for r in rows if args.duration else sorted(rows, key=_cpu_rank):
         rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
         ghz = f" {r['ghz']:.1f} GHz" if r["ghz"] else ""
+        cards = f", {r['cards']}x {r['gpu']}" if r["cards"] and r["gpu"] else ""
         print(f"  ${r['usd_per_thread_hour']:.4f}/thread-h  ${r['usd_per_hour']:6.3f}/h  {r['threads']:>3} threads  "
-              f"{r['tier']:<13} {r['cpu']}{ghz}, {r['ram_gb']} GB  {r['where']}  offer {r['offer']}{rel}"
+              f"{r['tier']:<13} {r['cpu']}{ghz}, {r['ram_gb']} GB{cards}  {r['where']}  offer {r['offer']}{rel}"
               + _down_cost(r) + _run_text(r) + ("" if r["verified"] else "  UNVERIFIED host"))
     if rows:
         print("Threads differ by CPU: EPYC 9xxx and Xeon Scalable have AVX-512, EPYC 7xxx does not, and a Xeon Phi splits "
               "each slow 1.5 GHz core in four. Time a short piece of the job on ours, then size the rental from that.")
         print("Save each finished piece. Bid only if the job resumes and costs less per saved unit including restarts.")
         print("Offer ids churn within minutes: search again right before `create instance`.")
+        print(f"If we rent cards as well, look for one machine that does both jobs: compute-pool prices --gpu CARD --cores {args.cores}")
+    for e in errors:
+        print(f"READ FAILED  {e}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+def cmd_pair_prices(args):
+    if args.duration:
+        raise UsageError("--duration compares a card or a CPU machine, not both: leave it out with --gpu and --cores together")
+    _, venues = load_pool()
+    chosen = [v for v in adapter_venues(venues, args.venue) if v["adapter"] == "vast"]
+    if not chosen:
+        raise UsageError("--gpu and --cores together read vast only: price them one at a time elsewhere")
+    key, names, _ = gpu_family(args.gpu)
+    rows, errors, thread = vast_pair_prices(chosen[0], names, args)
+    if args.json:
+        _print_costs({"gpu": key, "vast_names": names, "cores": args.cores, "mem_gb": args.mem, "rows": rows,
+                      "usd_per_thread_hour_alone": thread, "errors": errors})
+        return 1 if errors else 0
+    own = own_machines(f"--gpu cuda --gpu-mem SIZE --cores {args.cores}")
+    if own:
+        print(own)
+    print(f"Machines with {args.gpu} and {args.cores} threads or more, the best for each number of cards, read {iso(now())}:")
+    if not rows and not errors:
+        print("  no offers matched")
+    for r in rows:
+        rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
+        gain = r["usd_apart"] - r["usd_per_hour"] if r.get("usd_apart") else None
+        apart = "" if gain is None else f"  ${abs(gain):.2f}/h {'less' if gain >= 0 else 'more'} than apart"
+        print(f"  ${r['usd_per_hour']:6.3f}/h  {r['cards']:>2}x {r['gpu']}  {r['threads']:>3} threads  {r['tier']:<13} {r['cpu']}, {r['ram_gb']} GB"
+              f"  {r['where']}  offer {r['offer']}{rel}{_down_cost(r)}{apart}")
+    if any(r.get("usd_apart") for r in rows):
+        print(f"Apart: the cheapest rental of as many cards, or of single ones, and {args.cores} equally fast threads at the cheapest "
+              "CPU machine's rate. One machine pays only while both jobs run: leave the GPU job the threads it needs, and refill or end the machine when either job stops.")
+    print(f"Credit that covers a card alone: compute-pool prices --gpu {shlex.quote(args.gpu)}")
     for e in errors:
         print(f"READ FAILED  {e}", file=sys.stderr)
     return 1 if errors else 0
@@ -1795,7 +1884,7 @@ def cmd_prices(args):
     if args.duration and args.duration > 10 * 366 * 86400 * min(1, args.bid_yield or 1):
         raise UsageError("estimated duration exceeds ten years; check --duration and --bid-yield")
     if args.cores:
-        return cmd_cpu_prices(args)
+        return (cmd_cpu_prices if args.gpu is None else cmd_pair_prices)(args)
     if args.mem:
         raise UsageError("--mem goes with --cores; a GPU offer is picked by --gpu alone")
     _, venues = load_pool()
@@ -3072,7 +3161,7 @@ class Parser(argparse.ArgumentParser):
         elif message.startswith("the following arguments are required: key"):
             says = f"{self.prog} needs the job's name (its --key); `compute-pool jobs` lists them"
         elif "one of the arguments --cores --gpu is required" in message:
-            says = f"{self.prog} needs --gpu NAME, or --cores N for CPU work"
+            says = f"{self.prog} needs --gpu NAME, --cores N for CPU work, or both for one machine that does both jobs"
             if len(typed) == 2 and not typed[1].startswith("-"):
                 meant = ["prices", "--cores" if typed[1].isdigit() else "--gpu", typed[1]]
         meant = meant if meant and meant != typed and Parser.works(meant) else None
@@ -3081,6 +3170,14 @@ class Parser(argparse.ArgumentParser):
         lines.append(f"  every flag: compute-pool {verb + ' ' if verb else ''}--help")
         print("\n".join(lines), file=sys.stderr)
         raise SystemExit(2)
+
+    one_of = ()
+
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, rest = super().parse_known_args(args, namespace)
+        if self.one_of and all(getattr(parsed, name) is None for name in self.one_of):  # argparse can only ask for exactly one
+            self.error("one of the arguments " + " ".join(f"--{name}" for name in self.one_of) + " is required")
+        return parsed, rest
 
     def parse_args(self, args=None, namespace=None):
         Parser.typed = args = list(sys.argv[1:] if args is None else args)
@@ -3211,11 +3308,11 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_ls)
     s = sub.add_parser("prices", help="cheapest live offers for one GPU, or for a number of CPU threads, beside the credit held")
-    what = s.add_mutually_exclusive_group(required=True)
-    what.add_argument("--cores", type=_positive_int, metavar="N",
-                      help="CPU work: machines with N threads or more, by price per thread-hour")
+    s.one_of = ("cores", "gpu")
+    s.add_argument("--cores", type=_positive_int, metavar="N",
+                   help="CPU work: machines with N threads or more, by price per thread-hour; with --gpu, one machine for a GPU job and a CPU job")
     s.add_argument("--mem", type=_positive_float, default=0, metavar="GB", help="with --cores: at least this much memory")
-    what.add_argument("--gpu", help="H100, H200, B200, A100, L40S, RTX4090, RTX5090, G4, L4, T4, or one vast gpu_name "
+    s.add_argument("--gpu", help="H100, H200, B200, A100, L40S, RTX4090, RTX5090, G4, L4, T4, or one vast gpu_name "
                    "(Azure also reads T4, A10, V100, MI300X)")
     s.add_argument("--venue")
     s.add_argument("--limit", type=_positive_int, default=3, help="offers per venue and tier (default 3)")

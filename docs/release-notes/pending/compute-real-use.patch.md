@@ -10,4 +10,4 @@ A rental of 64 threads or more that gets under three quarters of them while work
 
 An Azure machine that is switched off now says so. It used to look like a running machine without a price.
 
-`--json` adds `load_from`, `cpu_wait`, `crowded` and `ssh_url`. `vast-ssh` takes a known address from `VAST_SSH_URL` and then doesn't ask Vast.ai for it.
+`--json` adds `load_from`, `cpu_wait`, `crowded` and `ssh_urls`. `vast-ssh` takes a known address from `VAST_SSH_URL` and then doesn't ask Vast.ai for it.
