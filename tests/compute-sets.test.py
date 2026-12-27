@@ -333,11 +333,11 @@ class Sets(unittest.TestCase):
         self.assertEqual({k: rc for k, (rc, _) in self.results().items()}, {"0.1": "0", "0.2": "0", "0.3": "0", "60": "124"})
 
     def test_cpu_units_share_machines_and_the_best_price_for_the_speed_wins(self):
-        self.world(offers=[cpu(1, 4, 0.10, "Xeon E5-2680 v2"), cpu(2, 4, 0.12), cpu(3, 4, 0.50, "AMD EPYC 9654")])
-        self.cli("each", "s", self.units(6), "--cores", "4", "--at-least", "4", "--per", "2cores", "--",
+        self.world(offers=[cpu(1, 2, 0.10, "Xeon E5-2680 v2"), cpu(2, 2, 0.12), cpu(3, 2, 0.50, "AMD EPYC 9654")])
+        self.cli("each", "s", self.units(6), "--cores", "2", "--at-least", "2", "--per", "1cores", "--",
                  "echo $OMP_NUM_THREADS $SLOT {} > $OUT/a; cd $HOSTDIR/../..; touch at-$SLOT; for i in $(seq 200); do [ -e at-0 ] && [ -e at-1 ] && break; sleep 0.1; done")
         self.assertEqual(self.calls("create", "instance")[0][3], "2")
-        self.assertEqual({(d / "a").read_text()[:3] for _, d in self.results().values()}, {"2 0", "2 1"})
+        self.assertEqual({(d / "a").read_text()[:3] for _, d in self.results().values()}, {"1 0", "1 1"})
 
     def test_a_dear_download_counts_against_a_cheap_card(self):
         self.world(offers=[gpu(1, 0.40, inet_down_cost=0.05), gpu(2, 0.45)])

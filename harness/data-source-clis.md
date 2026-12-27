@@ -1351,7 +1351,7 @@ campaigns. When another set here has a matching idle machine, `up` and `each` sa
 SkyPilot and dstack were read and not used: neither bids above the floor on vast, and SkyPilot copies
 cloud credentials to the machines it rents unless told not to.
 
-Tests: `tests/compute-sets.test.sh` runs the real keeper, runner and rsync against fake vendors that lose
+Tests: `tests/compute-sets.test.py` runs the real keeper, runner and rsync against fake vendors that lose
 answers, make machines twice, refuse lists and take machines away, and against hosts that lie.
 
 - **Compare the same saved work.** For a resumable GPU job, `prices --gpu H100
