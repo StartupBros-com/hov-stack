@@ -207,6 +207,7 @@ func hook(in io.Reader, out io.Writer) error {
 	judge := func() (*decider, answer) {
 		d := newDecider()
 		d.plugin, d.cells, d.brings = true, ev.Host == "omp", ev.foreign() && ev.Host != "omp"
+		d.native = ev.Tool == powerShell && req.Command != ev.Input.Command
 		return d, d.decide(req)
 	}
 	var d *decider

@@ -115,6 +115,7 @@ type decider struct {
 	cleared  []keep.Verdict     // refusals an override in the command let through
 	refusal  atomic.Pointer[answer]
 	cells    bool         // Python and JavaScript code comes from cells of omp, which have a shell of their own
+	native   bool         // the command was typed in PowerShell itself, with no shell in between
 	brings   bool         // the stand-ins are on PATH only for a command that brings them
 	calls    atomic.Bool  // this one runs a script that names a program with one
 	scripts  atomic.Int64 // how much of its scripts has been read

@@ -63,7 +63,7 @@ func newWinReader(values winValues, text string, piped bool) *winReader {
 // in gives a statement with the values written out and each Join-Path put together, and takes
 // in what the statement sets.
 func (v winValues) in(statement string, piped bool) string {
-	if !strings.Contains(statement, "$") && !strings.Contains(strings.ToLower(statement), "join-path") {
+	if !strings.ContainsAny(statement, "$(") && !strings.Contains(strings.ToLower(statement), "join-path") {
 		return statement
 	}
 	r := newWinReader(v, statement, piped)

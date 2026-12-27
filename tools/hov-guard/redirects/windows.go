@@ -95,7 +95,9 @@ func (d *decider) windows(run running) {
 		text = run.name + " " + strings.Join(d.spelled(run), " ")
 	}
 	// A quote written \" for the shell in between is a quote to the one that reads it.
-	text = strings.ReplaceAll(text, `\"`, `"`)
+	if !d.native {
+		text = strings.ReplaceAll(text, `\"`, `"`)
+	}
 	if strings.HasPrefix(run.name, "powershell") || strings.HasPrefix(run.name, "pwsh") {
 		text = winPlain(text)
 	}
