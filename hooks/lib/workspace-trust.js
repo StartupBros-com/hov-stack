@@ -205,6 +205,15 @@ function readConfig(file) {
  */
 const sameDir = (p, sep = path.sep) => (sep === '\\' ? p.replace(/\\/g, '/').toLowerCase() : p);
 
+/** Whether the record accepts exactly this directory; the home entry never counts (see isTrustedDir). */
+function acceptedBy(projects, homeDir, sep = path.sep) {
+  const trusted = new Set(Object.keys(projects)
+    .filter((key) => isObject(projects[key]) && projects[key].hasTrustDialogAccepted === true)
+    .map((key) => sameDir(key, sep)));
+  if (homeDir !== null) trusted.delete(sameDir(homeDir, sep));
+  return (dir) => dir !== null && trusted.has(sameDir(dir, sep));
+}
+
 /**
  * Whether a hook may run code that came with this directory: it is under the
  * project root, where every repository is trusted anyway, or Claude Code's own
@@ -222,12 +231,7 @@ function isTrustedDir(dir, { home = os.homedir(), env = process.env, roots } = {
   }
   let projects;
   try { projects = readConfig(configPath({ home, env })).projects || {}; } catch { return false; }
-  const trusted = new Set(Object.keys(projects)
-    .filter((key) => isObject(projects[key]) && projects[key].hasTrustDialogAccepted === true)
-    .map((key) => sameDir(key)));
-  const homeDir = real(home);
-  if (homeDir !== null) trusted.delete(sameDir(homeDir));
-  const accepted = (p) => p !== null && trusted.has(sameDir(p));
+  const accepted = acceptedBy(projects, real(home));
   for (let at = start; ; at = path.dirname(at)) {
     if (fs.existsSync(path.join(at, '.git'))) return accepted(real(canonicalRoot(at)));
     if (accepted(at)) return true;
@@ -349,7 +353,7 @@ function seed({ home = os.homedir(), env = process.env, roots, waitMs = HOOK_LOC
 
 module.exports = {
   NEW_ENTRY, OWN_LOCK_MS, HOOK_LOCK_WAIT_MS,
-  configPath, defaultRoots, repoKeys, trustKeys, untrusted, sameDir, isTrustedDir, seed, ownsLock, writeAtomic,
+  configPath, defaultRoots, repoKeys, trustKeys, untrusted, sameDir, acceptedBy, isTrustedDir, seed, ownsLock, writeAtomic,
 };
 
 if (require.main === module) {

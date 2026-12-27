@@ -388,3 +388,16 @@ test('a Windows key and the path realpath answers with are the same directory', 
   assert.notStrictEqual(wt.sameDir('/w/App', '/'), wt.sameDir('/w/app', '/'));
   assert.strictEqual(wt.sameDir('/w/a\\b', '/'), '/w/a\\b');
 });
+
+test('on Windows the record is read across both spellings, and home still never counts', () => {
+  const yes = { hasTrustDialogAccepted: true };
+  const accepted = wt.acceptedBy({
+    'C:/work/app': yes, 'C:/Users/me': yes, 'C:/work/no': { hasTrustDialogAccepted: false },
+  }, 'C:\\Users\\me', '\\');
+  assert.strictEqual(accepted('C:\\work\\app'), true);
+  assert.strictEqual(accepted('c:\\Work\\app'), true);
+  assert.strictEqual(accepted('C:\\work\\no'), false);
+  assert.strictEqual(accepted('C:\\work\\other'), false);
+  assert.strictEqual(accepted('C:\\Users\\me'), false);
+  assert.strictEqual(accepted(null), false);
+});
