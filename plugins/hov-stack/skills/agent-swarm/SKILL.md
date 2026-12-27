@@ -192,6 +192,10 @@ model API. `python3 <skill-dir>/scripts/record.py --help` and `round.py --help` 
   leaves a line with no score, never a zero. A try whose scorer ran out of time or could not start
   is scored again the next time the same candidate is tried. `record.py tries <root>` ranks them,
   best first.
+  `cases.jsonl` in the record names answers the scorer must get right: one file it must score exactly
+  and one it must refuse are enough to start (`{"file": "cases/bad.txt", "score": null}`). `try` runs
+  each once per scorer and machine, and scores nothing while one comes out wrong. When a wrong answer
+  ever gets through a scorer, add it as a line.
   `open`, `sync` and `list` create a record, push it and list the records on a remote. `sync` pushes
   only to a remote it can confirm is private and holds back files that look like credentials.
 - **`round.py run <root> --round <n> --workers <k> --brief <file> --launcher '<command>'`** starts k
