@@ -87,7 +87,7 @@ while [ "$#" -gt 0 ]; do
 done
 case "$STUB_MODE" in
   literal) cat "$STUB_OUT/stdout"; cat "$STUB_OUT/stderr" >&2; exit "$STUB_EXIT" ;;
-  circuit) printf 'rate limit reached\n' >&2; exit 7 ;;
+  circuit) printf 'ERROR: rate limit reached\n' >&2; exit 7 ;;
   nonzero) exit 7 ;;
 esac
 if [ "$STUB_MODE" = malformed ]; then payload='{invalid'; else payload='{}'; fi
@@ -110,7 +110,7 @@ GOOD_RUN = {"type": "result", "subtype": "success", "is_error": False, "duration
 
 # codex-cli 0.180.0 echoes the prompt to stderr before anything else. This one speaks of limits, as
 # token-eater's own recipe does.
-PROMPT_TEXT = "Dispatch them serially - see the rate-limit rule.\nOn a usage limit or 429 Too Many Requests, wait.\n"
+PROMPT_TEXT = "Dispatch them serially - see the rate-limit rule.\nOn a usage limit or 429 Too Many Requests, wait.\nERROR: rate limit exceeded in worker\n"
 
 
 def codex_log(*lines):
@@ -141,6 +141,8 @@ OUTCOMES = {
     "codex: killed, no error line": ("codex", "", codex_log("turn interrupted"), 1, 2, "turn interrupted"),
     "codex: killed after a long log": ("codex", "", codex_log(*["a line of tool output"] * 12000, "turn interrupted"), 1, 2, "turn interrupted"),
     "codex: killed in a folder named for limits": ("codex", "", "workdir: /home/u/rate-limiter\n" + codex_log("turn interrupted"), 1, 2, "turn interrupted"),
+    "codex: killed after talk of limits": ("codex", "", codex_log("codex", "I will now read the rate limit middleware."), 137, 2, "rate limit middleware"),
+    "codex: killed after a command in a folder named for limits": ("codex", "", codex_log("bash -lc 'cat x' in /x/rate-limiter", "ok"), 137, 2, "ok"),
     "codex: long error": ("codex", "", codex_log("ERROR: it broke " + "x" * 200000), 1, 2, "it broke"),
     "codex: error over several lines": ("codex", "", codex_log("ERROR: {", '  "message": "You exceeded your current quota."', "}"), 1, 3, ""),
     "codex: zero byte before the error": ("codex", "", codex_log("a\0b", "ERROR: exceeded retry limit, last status: 429 Too Many Requests"), 1, 3, ""),

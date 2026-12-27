@@ -43,16 +43,14 @@ set -e
 # Why did it fail? codex echoes the whole prompt and the model's prose to stderr, and both may
 # speak of rate limits, so a run that finished is never searched. codex-cli 0.180.0 exits 1 on a
 # 400, 401, 429, 503 or a used-up plan, and its last "ERROR: " message, which may run over several
-# lines, is the reason. Without one, take the end of whatever it printed that is neither the prompt
-# nor the repository's path. Both are cut short: a log can be longer than an argument may be.
+# lines, is the reason, and only that is searched for a limit. Without one, the end of the log says
+# what happened. Both are cut short: a log can be longer than an argument may be.
 WHY=""; SAID=""
 if [ "$CODEX_EXIT" -ne 0 ]; then
-  WHY="$(awk '/^ERROR: /{b="";f=1} f{b=b $0 "\n"} END{printf "%s",substr(b,1,2000)}' "$ERRLOG")"
+  WHY="$({ grep -avxFf "$PROMPT" "$ERRLOG" || true; } |
+    awk '/^ERROR: /{b="";f=1} f{b=b $0 "\n"} END{printf "%s",substr(b,1,2000)}')"
   WHY="${WHY#ERROR: }"; SAID="${WHY:0:300}"
-  if [ -z "$WHY" ]; then
-    WHY="$(cat "$STDOUT" "$ERRLOG" | grep -avxFf "$PROMPT" | grep -av '^workdir: ' | tail -c 2000 || true)"
-    SAID="$(printf '%s' "$WHY" | tail -c 300)"
-  fi
+  [ -n "$SAID" ] || SAID="$(cat "$STDOUT" "$ERRLOG" | grep -avxFf "$PROMPT" | tail -c 300 || true)"
 fi
 
 # Circuit breaker: credit or rate-limit signal in a failed run's error.
