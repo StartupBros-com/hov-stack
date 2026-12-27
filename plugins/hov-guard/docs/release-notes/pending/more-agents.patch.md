@@ -1,6 +1,6 @@
 ## Highlights
 
-- hov-guard now works in Codex, Antigravity CLI (`agy`) and Oh My Pi (`omp`) too, on Linux and macOS. Each installs it with its own plugin command.
+- hov-guard now works in Codex, Antigravity CLI and Oh My Pi too, on Linux and macOS. Each installs it with its own plugin command.
 - It stops a deleted home folder in those agents whether the agent types the delete, writes it in Python or JavaScript, or runs a script that does it.
 
 ## Details
