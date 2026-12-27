@@ -481,6 +481,11 @@ class NotKept(Exception):
     """Results could not be written on this side."""
 
 
+def rsync_said(p):
+    """The reason: its last line only says that there was one."""
+    return next((ln for ln in p.stderr.splitlines() if ln.startswith("rsync:")), "")[:300] or f"rsync exit {p.returncode}"
+
+
 class Partly(Exception):
     """Something of what was asked for could not be copied."""
 
@@ -718,7 +723,7 @@ class Keeper:
         except subprocess.TimeoutExpired:
             raise Unreachable("a copy took over an hour") from None
         if only is not None and p.returncode in (3, 11, 23):  # not a silent machine: a full disk here, or a file that cannot be copied
-            raise (Partly if p.returncode == 23 else NotKept)(next((ln for ln in p.stderr.splitlines() if ln.startswith("rsync:")), "")[:300] or f"rsync exit {p.returncode}")
+            raise (Partly if p.returncode == 23 else NotKept)(rsync_said(p))
         if p.returncode not in (0, 24):  # 24: a file went away while it was read
             raise Unreachable(pool.last_line(p.stderr) or f"rsync exit {p.returncode}")
 
@@ -749,7 +754,7 @@ class Keeper:
             p = subprocess.run(["rsync", *COMING, f"{made}/", f"{into}/.probe/"], input="d\n", capture_output=True, text=True, errors="replace")
         clear(into / ".probe")
         if p.returncode:
-            raise NotKept(pool.last_line(p.stderr) or f"rsync exit {p.returncode}")
+            raise NotKept(rsync_said(p))
 
     def visit(self, k, ask, digest, units, kit):
         """Runs in a thread, and touches no state: the kit there if it is not, one exchange, and what is finished brought home."""
