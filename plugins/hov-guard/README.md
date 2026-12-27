@@ -49,7 +49,7 @@ agy plugin install https://github.com/StartupBros-com/hov-stack/tree/main/plugin
 
 In a Claude Code session that was already open, the first command that looks like a delete downloads the program. From then on hov-guard checks what the agent types there, but not what a script calls.
 
-It runs on Linux, macOS and WSL. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
+It runs on Linux, macOS and Windows, in WSL or without it. On Windows it needs [Git for Windows](https://git-scm.com/downloads/win), which Claude Code uses as its shell there, and it was tried there with Claude Code and the engine of Claude Desktop only. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
 
 If you installed the whole harness with `./setup`, it brings a copy of this guard that is off. If you turned that on (`HOV_GUARD_COMMANDS=on`), leave the plugin out.
 
@@ -79,7 +79,7 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
 - **DCG's own tests.** Of 706 commands that lose something for good, DCG with its packs saves 676 and hov-guard 473. [What hov-guard lets through there](../../tools/hov-guard/compare/README.md#the-tests-of-other-guards) is mostly on purpose, but it is a longer list than DCG's.
 - **`curl … | sh`** runs with hov-guard. DCG refuses it most of the time.
 
-1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI, and on Windows. Keep it for those.
+1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI. Keep it for those, and for Codex, omp and Antigravity CLI on Windows, where we have not tried hov-guard.
 2. Take DCG out of the same agents: `dcg uninstall` for Claude Code and `dcg uninstall --agy` for Antigravity CLI. In Codex, delete its entry in `~/.codex/hooks.json`. In omp, delete `~/.omp/agent/extensions/dcg-guard.ts`.
 3. Open a new session.
 
@@ -129,7 +129,7 @@ hov-guard: a change of yours that is not committed is gone from the file, in /ho
 
 - **When:** before and after each shell command that can write, and right after an agent writes a file with its own editing tool.
 - **What is copied:** files up to 5 MB each that are in no commit, up to 1,000 files and 200 MB for one project, and files outside any project when a command deletes them by name. Larger files, `node_modules`, build output, caches, temporary folders and names with a line break in them are not. It needs Git 2.26 or later.
-- **Where:** a folder only you can read, `/var/tmp/hov-guard-<your user id>`. It is outside your home folder, so a command that empties that does not take the copies along. `sh /var/tmp/hov-guard-<id>/<project>/restore` puts back what the last command took in a project, when that has not been set aside yet, and lists all that was set aside with the command that brings it back.
+- **Where:** a folder only you can read, `/var/tmp/hov-guard-<your user id>`; on Windows `C:\ProgramData\hov-guard-<id>`, or `/c/ProgramData/hov-guard-<id>` in Git Bash, which the machine's administrators can open too. It is outside your home folder, so a command that empties that does not take the copies along. `sh /var/tmp/hov-guard-<id>/<project>/restore` puts back what the last command took in a project, when that has not been set aside yet, and lists all that was set aside with the command that brings it back.
 - **How long:** two weeks. What an agent was told about gets up to 5 GB, and if that ever fills, the largest go first. The other copies, most of which can be made again, get up to 2 GB. It stops copying while the disk has less than 1 GB free, and says so.
 
 Copies of `.env` are copies of your secrets. They stay on this machine, in that folder. `HOV_GUARD_KEEP=off` in the environment Claude Code starts in turns this part off.
@@ -168,7 +168,9 @@ A GitHub repository can go when you ask for it. The refusal gives your agent one
 - It lets a framework's reset through when nothing in the command says where it runs. `prisma migrate reset` on your own machine is ordinary work, and the check cannot see that your `.env` points at production. A database address in the command that names another machine is refused.
 - It does not guard files that an agent writes with its own file tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read. A patch in Codex that deletes a file is checked.
 - It does not stop an agent from committing to `main`. [git-guard](../git-guard) does, and the two work together.
-- It checks the shell tool of each agent (Bash and Monitor in Claude Code, `bash` and code cells in omp), not the PowerShell tool.
+- It checks the shell tools of each agent: Bash, PowerShell and Monitor in Claude Code, `bash` and code cells in omp.
+- PowerShell is read less well than Bash. A folder that is written out is checked, also after a `cd`, but `Remove-Item -Recurse $folder` runs, and so does what a `.ps1` script deletes with `Remove-Item`.
+- An agent on Windows and one in WSL that share a folder each have copies of their own. The edit that one takes from the other is kept, but the message does not say whose it was, and sometimes there is none.
 
 ## If the download fails
 
@@ -178,7 +180,7 @@ The person is told at the start of the session, and so is the agent. Commands th
 
 On a busy machine, measured in 18 projects: about 5 ms on a command that only reads, and about 35 ms on one that can change something, most of it for the copies. The first command in a project copies what is there, which takes 0.1 s in most and 2 s in the largest. Each `rm` or `git` that a script runs takes 3 to 4 ms more. A `git` command that throws changes away takes 0.1 to 0.3 s longer on a very busy machine with 4,000 files, less on a quiet one.
 
-It sends nothing anywhere. It keeps the program in the plugin's data folder, a list of what it refused or saved in `~/.local/state/hov-guard/rm-refusals.jsonl`, and the files it saved in `/var/tmp/hov-guard-<your user id>` and in each repository's `.git/hov-guard` for two weeks.
+It sends nothing anywhere. It keeps the program in the plugin's data folder, a list of what it refused or saved in `~/.local/state/hov-guard/rm-refusals.jsonl`, and the files it saved in `/var/tmp/hov-guard-<your user id>` (`C:\ProgramData\hov-guard-<id>` on Windows) and in each repository's `.git/hov-guard` for two weeks.
 
 ## Update or remove it
 

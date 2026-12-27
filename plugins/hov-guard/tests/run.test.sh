@@ -10,7 +10,13 @@ check() { # name, wanted, got
   if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1"; printf '  wanted: %s\n  got:    %s\n' "$2" "$3"; failed=1; fi
 }
 
-os=$(uname -s | tr '[:upper:]' '[:lower:]')
+os=$(uname -s | tr '[:upper:]' '[:lower:]') exe=
+files=file://$tmp
+case $os in mingw* | msys*)
+  os=windows exe=.exe files=file:///$(cygpath -m "$tmp")
+  jq() { command jq --binary "$@"; } # or each line ends as Windows ends one
+  ;;
+esac
 case $(uname -m) in x86_64 | amd64) arch=amd64 ;; *) arch=arm64 ;; esac
 name=hov-guard-$os-$arch
 mkdir -p "$tmp/plugin" "$tmp/release" "$tmp/empty"
@@ -23,13 +29,13 @@ printf '# made up\n%s  %s\n' "$hash" "$name" >"$tmp/plugin/hooks/programs.sha256
 # run <data folder> <release folder> <mode> <input>: what the hook prints, then its exit code
 run() {
   local code=0
-  printf '%s' "$4" | CLAUDE_PLUGIN_DATA="$tmp/$1" HOV_GUARD_DOWNLOADS="file://$tmp/$2" sh "$tmp/plugin/hooks/run.sh" "$3" 2>&1 || code=$?
+  printf '%s' "$4" | CLAUDE_PLUGIN_DATA="$tmp/$1" HOV_GUARD_DOWNLOADS="$files/$2" sh "$tmp/plugin/hooks/run.sh" "$3" 2>&1 || code=$?
   echo "exit $code"
 }
 typed() { jq -cn --arg c "$1" --arg d "${2:-Remove nothing}" '{tool_name: "Bash", tool_input: {command: $c, description: $d}}'; }
 
 check 'the first session downloads the program and runs it' $'--session-start: {"a":1}\nexit 0' "$(run data release --session-start '{"a":1}')"
-check 'it is kept for the version and the system' "$version-$os-$arch/hov-guard" "$(cd "$tmp/data" && find . -type f | sed 's|^\./||')"
+check 'it is kept for the version and the system' "$version-$os-$arch/hov-guard$exe" "$(cd "$tmp/data" && find . -type f | sed 's|^\./||')"
 check 'later calls need no download' $'--hook: {"a":2}\nexit 0' "$(run data empty --hook '{"a":2}')"
 check 'after a command too' $'--hook: {"a":3}\nexit 0' "$(run data empty --after '{"a":3}')"
 check 'which never downloads, and never complains' 'exit 0' "$(run none release --after "$(typed 'rm -rf x')")"
@@ -38,12 +44,12 @@ check 'a hook can be the first to download it' "--hook: $(typed 'rm -rf x')"$'\n
 # What this home folder holds from other machines and from other versions
 other=darwin; [ "$os" = linux ] || other=linux
 mkdir -p "$tmp/shared/$version-$other-$arch" "$tmp/shared/$version-$os-other"
-for folder in "$tmp/shared"/*; do printf 'not for this system' >"$folder/hov-guard"; chmod +x "$folder/hov-guard"; done
+for folder in "$tmp/shared"/*; do printf 'not for this system' >"$folder/hov-guard$exe"; chmod +x "$folder/hov-guard$exe"; done
 check 'a program for another system is not run' $'--session-start: {}\nexit 0' "$(run shared release --session-start '{}')"
 check 'nor when two processors share the folder' $'--hook: {}\nexit 0' "$(run shared empty --hook '{}')"
 mkdir -p "$tmp/updated/0.0.1-$os-$arch"
-printf '#!/bin/sh\necho "earlier $1: $(cat)"\n' >"$tmp/updated/0.0.1-$os-$arch/hov-guard"
-chmod +x "$tmp/updated/0.0.1-$os-$arch/hov-guard"
+printf '#!/bin/sh\necho "earlier $1: $(cat)"\n' >"$tmp/updated/0.0.1-$os-$arch/hov-guard$exe"
+chmod +x "$tmp/updated/0.0.1-$os-$arch/hov-guard$exe"
 check 'an update that cannot be downloaded yet leaves the earlier version on' $'earlier --session-start: {}\nexit 0' "$(run updated empty --session-start '{}')"
 check 'and it checks commands' "earlier --hook: $(typed 'rm -rf x')"$'\nexit 0' "$(run updated empty --hook "$(typed 'rm -rf x')")"
 check 'before and after' $'earlier --hook: {"a":4}\nexit 0' "$(run updated empty --after '{"a":4}')"
@@ -53,11 +59,12 @@ told=$(run none empty --session-start '{}')
 check 'without a download the person and the agent are told' true \
   "$(sed '$d' <<<"$told" | jq '(.systemMessage | test("not checking commands.*downloaded")) and .hookSpecificOutput.hookEventName == "SessionStart" and .hookSpecificOutput.additionalContext == .systemMessage')"
 check 'and the session starts' 'exit 0' "$(tail -n 1 <<<"$told")"
-for command in 'git status --short' 'ls -la' 'npm test' 'terraform plan' 'echo form' 'cat ~/.ssh/config' 'gh repo view' 'make 2>/dev/null' 'lsblk /dev/sda'; do
+for command in 'git status --short' 'ls -la' 'npm test' 'terraform plan' 'echo form' 'cat ~/.ssh/config' 'gh repo view' 'make 2>/dev/null' 'lsblk /dev/sda' 'rmdir a/src' 'rmdir my-repo' 'cat docs/ri -n'; do
   check "it lets run: $command" 'exit 0' "$(run none empty --hook "$(typed "$command")")"
 done
 for command in 'rm -rf ./build' 'hcloud server delete web' 'cd x && terraform destroy' $'cd x\nrm -rf y' 'psql -c "DROP TABLE a"' 'find . -delete' 'git reset --hard' 'mkfs.ext4 /dev/sdb' \
-  'terraform apply -auto-approve' 'sudo lvremove -y vg/data' 'echo x > ~/.ssh/id_rsa' 'gh repo edit --visibility public' 'sudo fdisk /dev/sdb' 'cat x >/dev/nvme0n1' 'aws kms schedule-key-deletion --key-id a' 'echo "a \"description\": \"" && rm -rf y'; do
+  'terraform apply -auto-approve' 'sudo lvremove -y vg/data' 'echo x > ~/.ssh/id_rsa' 'gh repo edit --visibility public' 'sudo fdisk /dev/sdb' 'cat x >/dev/nvme0n1' 'aws kms schedule-key-deletion --key-id a' 'echo "a \"description\": \"" && rm -rf y' \
+  'rmdir /s /q build' 'rmdir build -Recurse -Force' 'rd -r -fo build' 'cmd //c "rd //s //q build"' 'ri -r -fo build' 'Remove-Item -Recurse build' 'Clear-Disk -Number 1' 'Format-Volume -DriveLetter D'; do
   check "it refuses: ${command//$'\n'/\\n}" 'exit 2' "$(run none empty --hook "$(typed "$command")" | tail -n 1)"
 done
 
@@ -83,7 +90,7 @@ check 'and what a refusal says too' 'codex plugin remove hov-guard@hov' "$(PLUGI
 # agy, which runs a command when its hook fails or says nothing that is JSON
 agy() { # <share folder> <release folder> <mode> <input>, with what an agent around it has set
   local code=0
-  printf '%s' "$4" | XDG_DATA_HOME="$tmp/$1" PLUGIN_DATA="$tmp/data" CLAUDE_PLUGIN_DATA="$tmp/data" HOV_GUARD_DOWNLOADS="file://$tmp/$2" sh "$tmp/plugin/hooks/run.sh" "$3" agy 2>/dev/null || code=$?
+  printf '%s' "$4" | XDG_DATA_HOME="$tmp/$1" PLUGIN_DATA="$tmp/data" CLAUDE_PLUGIN_DATA="$tmp/data" HOV_GUARD_DOWNLOADS="$files/$2" sh "$tmp/plugin/hooks/run.sh" "$3" agy 2>/dev/null || code=$?
   echo "exit $code"
 }
 called() { jq -cn --arg c "$1" '{hookEventName: "PreToolUse", toolCall: {name: "run_command", args: {CommandLine: $c}}}'; }
@@ -93,8 +100,8 @@ check 'agy: and one that looks like a delete is denied' true "$(sed '$d' <<<"$re
 check 'agy: in an answer, not with a failure' 'exit 0' "$(tail -n 1 <<<"$refusal")"
 check 'agy: nothing else is said that it cannot read' $'{}\nexit 0 {}\nexit 0' "$(agy no-agy empty --session-start '{}') $(agy no-agy empty --after '{}')"
 check 'agy: the program is kept in a folder of its own' $'--session-start: {}\nexit 0' "$(agy with-agy release --session-start '{}')"
-check 'agy: whatever folder is set' "with-agy/hov-guard/$version-$os-$arch/hov-guard" "$(cd "$tmp" && find with-agy -type f)"
-printf '#!/bin/sh\nexit 1\n' >"$tmp/with-agy/hov-guard/$version-$os-$arch/hov-guard"
+check 'agy: whatever folder is set' "with-agy/hov-guard/$version-$os-$arch/hov-guard$exe" "$(cd "$tmp" && find with-agy -type f)"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/with-agy/hov-guard/$version-$os-$arch/hov-guard$exe"
 broken=$(agy with-agy release --hook "$(called ls)")
 check 'agy: a check that breaks denies the command' 'deny exit 0' "$(sed '$d' <<<"$broken" | jq -r .decision) $(tail -n 1 <<<"$broken")"
 
@@ -107,6 +114,6 @@ echo '# none' >"$tmp/plugin/hooks/programs.sha256"
 check 'a system it has no program for is told' true "$(run other release --session-start '{}' | sed '$d' | jq '.systemMessage | test("no program for")')"
 check 'and is left alone' 'exit 0' "$(run other release --hook "$(typed 'rm -rf x')")"
 
-check 'all four programs are named' 'darwin-amd64 darwin-arm64 linux-amd64 linux-arm64' \
+check 'all five programs are named' 'darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 windows-amd64' \
   "$(sed -n 's/^[0-9a-f]\{64\}  hov-guard-//p' hooks/programs.sha256 | sort | xargs)"
 exit "$failed"
