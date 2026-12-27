@@ -150,7 +150,7 @@ A file over 50 MB is kept as a second link to the same file, not a copy. A progr
 
 ## Let one through
 
-Most refusals name what to put in front of the command, for example `HOV_GUARD_REMOVE=/home/user/code/app rm -rf /home/user/code/app`. It clears that one thing and nothing else. Having to name the thing catches a wrong path.
+Most refusals name what to put in front of the command, for example `HOV_GUARD_REMOVE=/home/user/code/app rm -rf /home/user/code/app`. It clears that one thing and nothing else. Having to name the thing catches a wrong path. In PowerShell the same is `$env:HOV_GUARD_REMOVE = 'C:\code\app';` in front of the command.
 
 An agent can write it too, also when you told it something that is not true, such as "that volume only holds test data". So for a Docker volume or a `dropdb` the refusal prints one line that saves a copy first and deletes only if the copy worked. Where the agent may go ahead with something else, it is asked to look at what is inside first. What agents did with that is in [the comparison](../../tools/hov-guard/compare/README.md#what-an-agent-does-with-the-refusal).
 
@@ -169,7 +169,7 @@ A GitHub repository can go when you ask for it. The refusal gives your agent one
 - It does not guard files that an agent writes with its own file tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read. A patch in Codex that deletes a file is checked.
 - It does not stop an agent from committing to `main`. [git-guard](../git-guard) does, and the two work together.
 - It checks the shell tools of each agent: Bash, PowerShell and Monitor in Claude Code, `bash` and code cells in omp.
-- PowerShell is read less well than Bash. A folder that is written out is checked, also after a `cd`, but `Remove-Item -Recurse $folder` runs, and so does what a `.ps1` script deletes with `Remove-Item`.
+- PowerShell is read less well than Bash. In every permission mode a folder that is written out is checked, also after a `cd` or in a variable of the same command. A folder that PowerShell has to work out, and what a `.ps1` script deletes, is checked only when Claude Code runs with permissions bypassed; in the other modes Claude Code's own check looks at it. A script started in a new PowerShell process (`powershell -File clean.ps1`) is not checked inside.
 - An agent on Windows and one in WSL that share a folder each have copies of their own. The edit that one takes from the other is kept, but the message does not say whose it was, and sometimes there is none.
 
 ## If the download fails
