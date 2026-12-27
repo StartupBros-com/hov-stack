@@ -1932,7 +1932,7 @@ def listing_ends_first(ends, expires, running=True, in_set=False):
     if left <= 0:
         return f"its host's listing ended {span(left)} ago, so it may not start again"
     if not running:
-        how = ("start it with `compute-pool up NAME`, and a higher `--count` if the set is already full," if in_set  # by hand, the set stops it again
+        how = ("start it with `compute-pool up NAME`, and a higher `--count` or `--cores` if the set is already full," if in_set  # by hand, the set stops it again
                else "start it")
         return f"its host's listing ends in {span(left)}: {how} before then for anything you still need from it"
     return (f"STOPS in {span(left)}, when its host's listing ends: "
