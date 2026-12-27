@@ -735,28 +735,30 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertIn("offer 1  rel 0.990  download $0.039/GB", text)
 
     def test_prices_for_cards_and_threads_together_say_what_they_cost_apart(self):
-        # 2026-12-27: four 5090s and 128 threads in one machine were 4 cards and a CPU machine for the price of the cards
         def offer(oid, cards, threads, dph, bid, **more):
             return {"id": oid, "machine_id": oid, "gpu_name": "RTX 5090", "num_gpus": cards, "dph_total": dph, "min_bid": bid,
                     "cpu_cores_effective": threads, "cpu_name": "AMD EPYC 7B13", "cpu_ram": 131072, "verification": "verified",
                     "reliability2": 0.99, "geolocation": "CA", **more}
         offers = [offer(1, 1, 16.0, 0.45, 0.20), offer(2, 4, 128.0, 1.88, 1.40), offer(3, 4, 192.0, 1.95, 1.30), offer(4, 1, 256.0, 0.768, 0.50),
-                  offer(5, 2, 100.0, 1.0, 0.8, cpu_ram=1024)]
+                  offer(5, 2, 100.0, 1.0, 0.8, cpu_ram=1024), *(offer(n, 1, 16.0, p, 0.3) for n, p in ((6, 0.46), (7, 0.47), (8, 0.48)))]
         self.write("vast_od.json", offers)
         self.write("vast_bid.json", offers)
-        p = self.run_cli("prices", "--gpu", "RTX5090", "--cores", "100", "--mem", "100G", "--json")
+        p = self.run_cli("prices", "--gpu", "RTX5090", "--cores", "100", "--mem", "100G", "--limit", "1", "--json")
         self.assertEqual(p.returncode, 0, p.stderr)
         d = json.loads(p.stdout)
-        # fewest cards first, one offer for each number of cards; offer 1 lacks the threads and offer 5 the memory
+        self.assertTrue(any("gpu_name in [RTX_5090]" in c[-1] and "cpu_cores_effective>=100 cpu_ram>=100" in c[-1] for c in self.calls()),
+                        "vast answers with a sample, so it is asked for the threads too")
+        # fewest cards first, one offer for each number of cards whatever --limit says; offer 1 lacks the threads and offer 5 the memory
         self.assertEqual([(r["tier"], r["offer"], r["cards"], r["threads"]) for r in d["rows"]],
                          [("on-demand", "4", 1, 256), ("on-demand", "2", 4, 128), ("interruptible", "4", 1, 256), ("interruptible", "3", 4, 192)])
-        # a card alone is offer 1; 100 threads at offer 4's $0.003 are $0.30, whatever the machine has beyond them
-        self.assertEqual([r.get("usd_apart") for r in d["rows"]], [0.75, 2.1, None, None])
+        # a card alone is offer 1, and four are the four cheapest single ones at $1.86, not four times the cheapest;
+        # 100 threads at offer 4's $0.003 are $0.30, whatever the machine has beyond them
+        self.assertEqual([r.get("usd_apart") for r in d["rows"]], [0.75, 2.16, None, None])
         text = self.run_cli("prices", "--gpu", "RTX5090", "--cores", "100", "--mem", "100").stdout
-        self.assertIn("4x RTX 5090  128 threads  on-demand     AMD EPYC 7B13, 128 GB  CA  offer 2  rel 0.990  $0.22/h less than apart", text)
+        self.assertIn("4x RTX 5090  128 threads  on-demand     AMD EPYC 7B13, 128 GB  CA  offer 2  rel 0.990  $0.28/h less than apart", text)
         self.assertIn("offer 4  rel 0.990  $0.02/h more than apart", text)
         self.assertEqual(text.count("than apart"), 2, "a bid's floor is not set against on-demand prices")
-        for args, why in ((("--gpu", "RTX5090", "--cores", "64", "--duration", "2h"), "--duration"),
+        for args, why in ((("--gpu", "RTX5090", "--cores", "64", "--duration", "2h"), "--duration"), (("--gpu", "", "--cores", "64"), "--gpu is empty"),
                           (("--gpu", "RTX5090", "--cores", "64", "--venue", "nebius"), "vast only"), ((), "or both")):
             p = self.run_cli("prices", *args)
             self.assertEqual((p.returncode, why in p.stderr), (2, True), (args, p.stderr))
@@ -976,9 +978,9 @@ class ComputePoolCLI(unittest.TestCase):
         def row(iid):
             return {**vast_row(iid, f"owner=a;expires={NOW + 3600}"), "gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 384.0,
                     "mem_limit": 63.0, "public_ipaddr": "192.0.2.7", "ports": {"22/tcp": [{"HostPort": str(40000 + iid)}]}}
-        self.write("vast_instances.json", [row(1) | {"ssh_host": "ssh6.vast.ai", "ssh_port": 39548},
+        self.write("vast_instances.json", [row(1) | {"ssh_host": "ssh6.vast.ai", "ssh_port": 39548, "image_runtype": "jupyter_direc"},
                                            {k: v for k, v in row(2).items() if k != "ports"}])
-        self.fake_vast_ssh('case ${VAST_SSH_URL:-looked-up} in *@192.0.2.7:*) exit 255;; *ssh6*) echo "threads 369.0 gpu 0";; '
+        self.fake_vast_ssh('case ${VAST_SSH_URL:-looked-up} in *@192.0.2.7:*) exit 255;; *ssh6.vast.ai:39549) echo "threads 369.0 gpu 0";; '
                            'looked-up) echo "threads 0.0 gpu 0";; esac\n')
         relayed = json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]
         self.assertEqual([(r["threads_in_use"], r["load_from"]) for r in relayed], [(369.0, "machine"), (0.0, "machine")],

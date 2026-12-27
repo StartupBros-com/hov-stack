@@ -301,7 +301,7 @@ For what a set does not do: a bid, a machine image with `bwrap`, user namespaces
 - **The account tops itself up and has no spend cap**: the label and the destroy are the only stop. A timer destroys a machine once its label passes, so renew it with `compute-pool label`.
 - **Settle a create before you repeat it.** After a timeout the machine may exist, and after `"success": false` a stopped one is left behind holding a disk: look for your label in `compute-pool ls`, and destroy what you do not use.
 - An interruptible offer takes `--bid_price <$/h for the whole machine>`. You pay your bid; outbid, the machine stops without notice and its disk goes on billing. On our longest GPU search, bids cost more per finished piece than ordinary rentals. For CPU batches of a few minutes that are copied home as they finish, a machine well under the ordinary price is worth a bid; most floors are not. After a stop, `vastai start instance <id>` queues it, and it carries on when the host is free again.
-- `vast-ssh` timing out on a running machine means its own port is dead. Go through vast's relay: `VAST_SSH_URL=ssh://root@<ssh_host>:<ssh_port> vast-ssh <id>`, both from `vastai show instance <id> --raw`.
+- `vast-ssh` timing out on a running machine means its own port is dead. Go through vast's relay: `VAST_SSH_URL=ssh://root@<ssh_host>:<ssh_port> vast-ssh <id>`, both from `vastai show instance <id> --raw` (`ssh_port` plus one when its `image_runtype` names jupyter).
 - Pass `--raw` to anything you parse, and check the exit status. Exit 5 is Bitwarden's rate limit: wait a minute and retry, never re-seed the key.
 
 ### Nebius — `nebius`, through the host's helper
