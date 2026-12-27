@@ -131,13 +131,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/harness-vet",
-        "sha": "2a1da5345ecd797c61c8918a49cf1f17720c971b"
+        "sha": "8fd1fda88184b64cc40e9497db76a711279b0162"
       },
       "description": "Adoption gate for external agent tooling. /harness-vet deep-dives a skill, plugin, MCP server, repo, or paper against YOUR harness: a candidate can be skip globally and adopt in one project, with artifact safety judged once and utility, reachable incumbents and context cost judged per target \u2014 claims verified by running them, placement and activation verified on the live host, and an audit dividend that often outvalues the verdict.",
       "metadata": {
-        "version": "0.3.4",
-        "releaseId": 445668049,
-        "releaseTag": "harness-vet--v0.3.4"
+        "version": "0.3.5",
+        "releaseId": 499345950,
+        "releaseTag": "harness-vet--v0.3.5"
       },
       "card": {
         "rows": [
@@ -294,13 +294,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "853e4e18693e8a3ff30b948ebf510e24cc91f803"
+        "sha": "f6de8ef000a931fb6bca73189f9504684f7b0503"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.20.5",
-        "releaseId": 499231387,
-        "releaseTag": "hov-stack--v0.20.5"
+        "version": "0.20.6",
+        "releaseId": 499341095,
+        "releaseTag": "hov-stack--v0.20.6"
       },
       "card": {
         "rows": [
