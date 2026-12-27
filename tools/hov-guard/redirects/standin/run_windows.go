@@ -43,8 +43,20 @@ func command(target string, args []string) *exec.Cmd {
 	for _, word := range append([]string{host.Unix(target)}, args...) {
 		words = append(words, "'"+strings.ReplaceAll(word, "'", `'\''`)+"'")
 	}
+	// Git Bash makes C:\...\v9 of /v9 for a program of Windows. These words are what the caller
+	// meant, so it leaves alone whatever starts like one of them.
+	keep := []string{}
+	if set := os.Getenv("MSYS2_ARG_CONV_EXCL"); set != "" {
+		keep = append(keep, set)
+	}
+	for _, word := range args {
+		if start, _, _ := strings.Cut(word, ";"); start != "" && strings.Contains(word, "/") {
+			keep = append(keep, start)
+		}
+	}
 	run := exec.Command(host.Shell())
-	run.Env = append(os.Environ(), "HOV_GUARD_WORDS="+strings.Join(words, " "))
+	// A script written for Git Bash calls sed and the like, which only its own shells have on PATH.
+	run.Env = append(os.Environ(), "HOV_GUARD_WORDS="+strings.Join(words, " "), "MSYS2_ARG_CONV_EXCL="+strings.Join(keep, ";"), "PATH="+os.Getenv("PATH")+";"+host.Native("/usr/bin"))
 	run.SysProcAttr = &syscall.SysProcAttr{CmdLine: `"` + host.Shell() + `" --noprofile --norc -c "eval \"set -- $HOV_GUARD_WORDS\"; unset HOV_GUARD_WORDS; exec \"$@\""`}
 	return run
 }

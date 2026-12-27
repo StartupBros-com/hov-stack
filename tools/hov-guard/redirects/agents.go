@@ -75,7 +75,7 @@ func (ev event) toAgy(r reply) map[string]any {
 	case r.Decision == "deny":
 		said["decision"], said["reason"] = "deny", r.Reason
 	case r.Input != nil:
-		said["overwrite"] = map[string]string{"CommandLine": r.Input.Command}
+		said["overwrite"] = map[string]any{"CommandLine": r.Input["command"]}
 	case r.Context != "": // it hears of nothing but the result of the command
 		var result string
 		if json.Unmarshal(ev.Response, &result) != nil {
@@ -189,6 +189,9 @@ func firstLine(bin string) string { return ". " + quoted(pathFile(bin)) + " || e
 func (ev *event) asTyped() {
 	if bin := sharedFolder(); ev.foreign() && ev.Tool == "Bash" && bin != "" {
 		ev.Input.Command = strings.TrimPrefix(ev.Input.Command, firstLine(bin))
+	}
+	if ev.unasked() {
+		ev.Input.Command = strings.TrimPrefix(strings.TrimPrefix(ev.Input.Command, ev.winFront()), removeItemLine())
 	}
 }
 

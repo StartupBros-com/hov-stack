@@ -158,8 +158,14 @@ func TestThePowerShellTool(t *testing.T) {
 		"<#\n terraform destroy\n#>\nWrite-Host ok":                                                                        false,
 		`cd ~; $dir | Remove-Item -Recurse -Force`:                                                                         false,
 		`cd ~; $ls | rm -r`: false,
-		`cd ~; Join-Path $env:TEMP dir | Remove-Item -Recurse`:  false,
-		`cd ~; Resolve-Path .\build\dir | Remove-Item -Recurse`: false,
+		`cd ~; Join-Path $env:TEMP dir | Remove-Item -Recurse`:                                           false,
+		`cd ~; Resolve-Path .\build\dir | Remove-Item -Recurse`:                                          false,
+		`$env:HOV_GUARD_REMOVE = "$HOME\SITES\repo-a"; Remove-Item -Recurse -Force "$HOME\SITES\repo-a"`: false,
+		`$env:HOV_GUARD_REMOVE = "$HOME\SITES\repo-b"; Remove-Item -Recurse -Force "$HOME\SITES\repo-a"`: true,
+		`$env:HOV_GUARD_REMOVE = $HOME; Remove-Item -Recurse -Force $HOME`:                               true,
+		`$env:HOV_GUARD_REMOVE = "main"; terraform destroy`:                                              true,
+		`docker volume rm shop_db`:                                                                       true,
+		`$env:HOV_GUARD_REMOVE = "shop_db"; docker volume rm shop_db`:                                    false,
 	} {
 		event, err := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "PowerShell",
 			"cwd": os.Native(l.repo), "tool_input": map[string]string{"command": command}})

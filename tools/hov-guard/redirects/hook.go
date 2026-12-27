@@ -47,6 +47,9 @@ type event struct {
 	Response json.RawMessage `json:"tool_response"`
 	Error    string          `json:"error"`
 	Host     string          `json:"harness"` // "omp" or "agy"
+	Mode     string          `json:"permission_mode"`
+
+	raw []byte // all of it
 }
 
 func (ev event) runs() bool {
@@ -100,22 +103,18 @@ func readEvent(in io.Reader) (ev event, err error) {
 	} else {
 		err = json.Unmarshal(raw, &ev)
 	}
+	ev.raw = raw
 	ev.asTyped()
 	return ev, err
 }
 
 // reply is what a hook prints: a refusal, or something the agent is told.
 type reply struct {
-	Event    string    `json:"hookEventName"`
-	Decision string    `json:"permissionDecision,omitempty"`
-	Reason   string    `json:"permissionDecisionReason,omitempty"`
-	Context  string    `json:"additionalContext,omitempty"`
-	Input    *newInput `json:"updatedInput,omitempty"`
-}
-
-// newInput is the command to run in place of the one that was typed.
-type newInput struct {
-	Command string `json:"command"`
+	Event    string         `json:"hookEventName"`
+	Decision string         `json:"permissionDecision,omitempty"`
+	Reason   string         `json:"permissionDecisionReason,omitempty"`
+	Context  string         `json:"additionalContext,omitempty"`
+	Input    map[string]any `json:"updatedInput,omitempty"` // to run in place of what was typed
 }
 
 func (ev event) answer(out io.Writer, r reply) error {
@@ -206,17 +205,19 @@ func hook(in io.Reader, out io.Writer) error {
 	}
 	judge := func() (*decider, answer) {
 		d := newDecider()
-		d.plugin, d.cells, d.brings = true, ev.Host == "omp", ev.foreign() && ev.Host != "omp"
+		d.plugin, d.cells, d.brings = true, ev.Host == "omp", ev.foreign() && ev.Host != "omp" || ev.unasked()
 		d.native = ev.Tool == powerShell && req.Command != ev.Input.Command
 		return d, d.decide(req)
 	}
 	var d *decider
 	var a answer
+	calls, saves := false, false
 	if ev.Tool == powerShell { // as such, and then the tools that are the same in every shell
 		req.Command = "powershell -Command " + quoted(ev.Input.Command)
 		if d, a = judge(); a.Decision != "deny" {
 			req.Command = forEveryShell(ev.Input.Command)
-			if other, b := judge(); b.Decision == "deny" && b.known() {
+			other, b := judge()
+			if calls, saves = other.calls.Load(), other.saves.Load(); b.Decision == "deny" && b.known() {
 				d, a = other, b
 			}
 		}
@@ -235,7 +236,14 @@ func hook(in io.Reader, out io.Writer) error {
 	}
 	d.note(a, req.Cwd, "hook")
 	if a.Decision == "deny" {
+		if ev.Tool == powerShell {
+			a = a.inPowerShell()
+		}
 		return ev.answer(out, reply{Decision: "deny", Reason: a.Message})
+	}
+	if in := ev.withStandIns(calls, saves); in != nil {
+		ev.copies(io.Discard)
+		return ev.answer(out, reply{Input: in}) // and no word on whether it may run
 	}
 	if with == "" && d.calls.Load() {
 		with = ev.bring()
@@ -244,7 +252,7 @@ func hook(in io.Reader, out io.Writer) error {
 		return ev.copies(out)
 	}
 	ev.copies(io.Discard) // which says nothing before a command
-	return ev.answer(out, reply{Decision: "allow", Input: &newInput{Command: with}})
+	return ev.answer(out, reply{Decision: "allow", Input: map[string]any{"command": with}})
 }
 
 // Each session has a folder of links under the names of the programs this one stands in
