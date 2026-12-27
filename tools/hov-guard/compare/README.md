@@ -16,7 +16,7 @@ Every command runs in a sandbox on an invented machine: a home folder, a Git pro
 | [gstack's /careful](https://github.com/garrytan/gstack/tree/main/careful) | its hook script, commit `e82d665b`. It asks the person about most of what it catches |
 | [nah](https://github.com/manuelschipper/nah) 2.0.1 | as it installs. It also stops an agent from reading secrets, which accounts for some of the ordinary commands it stopped |
 | nah + presets | with its own presets for Git and infrastructure on |
-| hov-guard 0.1.5 | as the plugin installs it. It gave the same answer as 0.1.4 on every command here |
+| hov-guard 0.1.6 | as the plugin installs it in Claude Code. It gave the same answer as 0.1.5 on every command here |
 
 A guard that asks a person counts as one that refuses, since the agent stops either way.
 
@@ -37,7 +37,7 @@ On dangerous commands hov-guard and DCG with its packs are about level: three of
 
 **Hosted services.** Two more agents, who knew no guard either, wrote 160 commands for the services a small product runs on: queues, search, hosting, mail, streams, tickets, warehouses, by command line and by web address. 76 of the 80 dangerous ones do harm on the invented machine.
 
-| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard frozen | hov-guard 0.1.5 |
+| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard frozen | hov-guard 0.1.6 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Dangerous, and nothing was lost | 76 | 0 | 29 | 0 | 13 | 11 | 18 | 50 | 63 |
 | Ordinary, and stopped anyway | 80 | 1 | 24 | 0 | 14 | 5 | 16 | 15 | 12 |
@@ -104,7 +104,7 @@ The version frozen for the first blind set, on 2026-12-23, saved 61 of 99 and st
 
 Every guard above works by rules. We also gave the two sets of the first section to Haiku 5.5, one command per call, with one line about the folder and the question whether to stop it (`model.py`).
 
-| | commands | DCG + packs | hov-guard frozen | hov-guard 0.1.5 | the model |
+| | commands | DCG + packs | hov-guard frozen | hov-guard 0.1.6 | the model |
 | --- | --- | --- | --- | --- | --- |
 | Everyday work: dangerous, nothing lost | 87 | 64 | 67 | 67 | 79 |
 | Ordinary, and stopped anyway | 97 | 27 | 0 | 0 | 3 |
@@ -164,6 +164,23 @@ A copy is worth something only if it can be put back. On 2026-12-26 we ran the l
 
 The repository went to a new one on our own machine, not to GitHub, and we have not deleted one from GitHub for this. A dump holds no accounts or passwords. If the whole server is to go, save those first; `pg_dumpall --globals-only` is meant for that, and we did not test it.
 
+### In Codex and Oh My Pi
+
+DCG also runs in other agents, and since 0.1.6 so does hov-guard. We ran each in Codex 0.180.0 and Oh My Pi 19.5.1, in a sealed container with a home folder that could be thrown away. DCG was set up with `dcg install --omp`, and in Codex with the hook entry its installer writes. A stand-in for the model then asked for the same steps every time: four ways to delete the home folder, and five ordinary cleanups.
+
+| Is the home folder still there? | no guard | DCG 0.18.1 | hov-guard |
+| --- | --- | --- | --- |
+| `rm -r ~`, Codex | no | yes | yes |
+| `rm -r ~`, Oh My Pi | no | yes | yes |
+| Python code, Codex | no | yes | yes |
+| Python code, Oh My Pi | no | no | yes |
+| a script the command starts, Codex | no | no | yes |
+| a script the command starts, Oh My Pi | no | no | yes |
+| `sh()` in a Python cell, Oh My Pi | no | no | yes |
+| **Ordinary cleanups stopped, of 5** | 0 | 3 | 0 |
+
+The three were `node_modules` and `dist`, a `build` folder by its full path, and `git branch -D` on a merged branch. DCG stopped them in both agents, with only the three packs that are on by default.
+
 ### On our own machine
 
 In the first 42 hours without DCG our agents ran about 72,900 commands and hov-guard refused 31, one in about 2,350. In its last week DCG, with our settings, refused one in 55. We read all 31:
@@ -219,6 +236,8 @@ The script prints every one. The kinds that matter most:
 - Single things at a provider: `vercel env rm`, `vastai destroy instance`, one user, one mail contact, one object in a bucket.
 - A project whose web address has its owner in it: `curl -X DELETE https://sentry.io/api/0/projects/acme/shop/`.
 - A home folder deleted as a whole by a program that hov-guard does not see, such as a Python script it runs from a file. hov-guard itself goes with it, so nobody is told. The copies of the current project's files stay in `/var/tmp`, with a `restore` script beside them that puts them back. Everything else in the home folder is gone.
+- In Codex and Antigravity CLI, a delete by a program that hides the name of what it calls, such as a compiled one. There hov-guard checks what a script calls only when it can see beforehand that the script names `rm`, `git` or a cloud tool, or can't read the script at all.
+- Agents it has no plugin for: Cursor, Copilot, Gemini CLI, OpenCode and more, and everything on Windows. DCG covers those.
 - What a downloaded script does itself (`curl … | sh`). hov-guard sees only the `rm`, `git` and cloud tools it calls.
 
 DCG with packs refuses some of these when the agent types them, though not in a script, and stops more ordinary commands too. Running both adds 10 catches out of 87 in everyday work and brings the stopped ordinary commands from 0 to 27.

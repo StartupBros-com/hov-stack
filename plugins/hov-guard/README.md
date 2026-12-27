@@ -12,22 +12,64 @@ rm: If a variable was empty or a path came out wrong, print the path and name th
 
 A check that reads only the command an agent types sees `make clean`. This one also stands in for `rm`, `git`, `terraform`, `kubectl`, `aws` and most of the big cloud tools, so it sees what a script really calls, with the paths filled in. Smaller tools, such as `supabase` and `wrangler`, are checked only when the agent types them. A script may still delete a single server or disk at AWS, Google, Azure or DigitalOcean.
 
-It works in every permission mode, `bypassPermissions` included.
+It works in Claude Code, Codex, omp and Antigravity CLI, in every permission mode, `bypassPermissions` included.
 
 ## Install
 
-In Claude Code:
+Install it in each agent you use, then open a new session there.
+
+**Claude Code** 2.1.295 or later:
 
 ```text
 /plugin marketplace add StartupBros-com/hov-stack
 /plugin install hov-guard@hov
 ```
 
-Then open a new session. In one that was already open, the first command that looks like a delete downloads the program. From then on hov-guard checks what the agent types there, but not what a script calls.
+**Codex:**
 
-It runs on Linux, macOS and WSL, and needs Claude Code 2.1.295 or later. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
+```bash
+codex plugin marketplace add StartupBros-com/hov-stack
+codex plugin add hov-guard@hov
+```
+
+Then start Codex, type `/hooks` and approve the hooks of hov-guard. **Until you do, Codex skips them and nothing is checked.** It asks again after an update that changes them.
+
+**omp:**
+
+```bash
+omp plugin marketplace add StartupBros-com/hov-stack
+omp plugin install hov-guard@hov
+```
+
+**Antigravity CLI** (`agy`):
+
+```bash
+agy plugin install https://github.com/StartupBros-com/hov-stack/tree/main/plugins/hov-guard
+```
+
+In a Claude Code session that was already open, the first command that looks like a delete downloads the program. From then on hov-guard checks what the agent types there, but not what a script calls.
+
+It runs on Linux, macOS and WSL. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
 
 If you installed the whole harness with `./setup`, it brings a copy of this guard that is off. If you turned that on (`HOV_GUARD_COMMANDS=on`), leave the plugin out.
+
+## What differs between the agents
+
+| | What the agent types | What a script calls |
+| --- | --- | --- |
+| Claude Code, omp | checked | checked, however deep the script is |
+| Codex, Antigravity CLI | checked | checked when the script, `make` target or `package.json` script that the agent starts names `rm`, `git`, `terraform` or the like, or starts another script. A script that can't be read beforehand counts too |
+
+In all four, the small files Git doesn't hold are copied and the agent is told when it lost one. In Codex it is not told about a command that went on in the background.
+
+**Codex and your own rules.** For those scripts, hov-guard puts one line in front of the command. Your `forbidden` and `prompt` rules go on working. If you have told Codex to always allow such a command, for example `make test`, it runs in the sandbox again until you add two lines to `~/.codex/rules/default.rules`, with your own home folder in the first:
+
+```text
+prefix_rule(pattern=[".", "/home/user/.codex/plugins/data/hov-guard-hov/sessions/shared-linux-amd64/path.sh"], decision="allow")
+prefix_rule(pattern=["exit"], decision="allow")
+```
+
+On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
 
 ## Coming from DCG
 
@@ -37,11 +79,11 @@ If you installed the whole harness with `./setup`, it brings a copy of this guar
 - **DCG's own tests.** Of 706 commands that lose something for good, DCG with its packs saves 676 and hov-guard 473. [What hov-guard lets through there](../../tools/hov-guard/compare/README.md#the-tests-of-other-guards) is mostly on purpose, but it is a longer list than DCG's.
 - **`curl … | sh`** runs with hov-guard. DCG refuses it most of the time.
 
-1. Install hov-guard as above.
-2. Run `dcg uninstall`.
+1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI, and on Windows. Keep it for those.
+2. Take DCG out of the same agents: `dcg uninstall` for Claude Code and `dcg uninstall --agy` for Antigravity CLI. In Codex, delete its entry in `~/.codex/hooks.json`. In omp, delete `~/.omp/agent/extensions/dcg-guard.ts`.
 3. Open a new session.
 
-In that order there is always a guard on. While both are, either can refuse a command, so DCG's refusals stay until step 2. To go back, run `dcg install` and `claude plugin uninstall hov-guard@hov`.
+In that order there is always a guard on. While both are, either can refuse a command, so DCG's refusals stay until step 2. To go back, run `dcg install` and [remove hov-guard](#update-or-remove-it).
 
 ## What it refuses
 
@@ -118,9 +160,9 @@ A GitHub repository can go when you ask for it. The refusal gives your agent one
 - Inside a script it sees only programs found through `PATH`. A script that calls `/bin/rm`, or Python code that deletes files itself, is not seen.
 - It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a script calls them.
 - It lets a framework's reset through when nothing in the command says where it runs. `prisma migrate reset` on your own machine is ordinary work, and the check cannot see that your `.env` points at production. A database address in the command that names another machine is refused.
-- It does not guard files that Claude Code writes with its own Write and Edit tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read.
+- It does not guard files that an agent writes with its own file tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read. A patch in Codex that deletes a file is checked.
 - It does not stop an agent from committing to `main`. [git-guard](../git-guard) does, and the two work together.
-- It checks the Bash and Monitor tools, not the PowerShell tool.
+- It checks the shell tool of each agent (Bash and Monitor in Claude Code, `bash` and code cells in omp), not the PowerShell tool.
 
 ## If the download fails
 
@@ -132,10 +174,13 @@ On a busy machine, measured in 18 projects: about 5 ms on a command that only re
 
 It sends nothing anywhere. It keeps the program in the plugin's data folder, a list of what it refused or saved in `~/.local/state/hov-guard/rm-refusals.jsonl`, and the files it saved in `/var/tmp/hov-guard-<your user id>` and in each repository's `.git/hov-guard` for two weeks.
 
-## Remove it
+## Update or remove it
 
-```text
-/plugin uninstall hov-guard@hov
-```
+| | Update | Remove |
+| --- | --- | --- |
+| Claude Code | `claude plugin update hov-guard@hov` | `/plugin uninstall hov-guard@hov` |
+| Codex | `codex plugin marketplace upgrade hov`, then `codex plugin add hov-guard@hov` | `codex plugin remove hov-guard@hov` |
+| omp | `omp plugin marketplace update hov`, then `omp plugin upgrade hov-guard@hov` | `omp plugin uninstall hov-guard@hov` |
+| Antigravity CLI | the install line again | `agy plugin uninstall hov-guard` |
 
 [How each check works](../../tools/hov-guard/README.md), and [how it compares with DCG and other guards](../../tools/hov-guard/compare/README.md), with what it misses.
