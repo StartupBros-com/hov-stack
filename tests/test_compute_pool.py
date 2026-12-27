@@ -924,18 +924,32 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(rows["1"]["threads_in_use"], 25.6)
         self.assertNotIn('["vast-ssh"', (self.d / "calls.log").read_text())
 
-    def test_thread_count_ignores_processes_that_come_and_go(self):
-        # the first version summed every process: one that ended between the readings gave -203298 threads
-        work = self.d / "proc"
-        work.mkdir()
-        def stat(pid, name, ticks):
-            return f"{pid} ({name}) S " + " ".join(["0"] * 10) + f" {ticks} 0 0 0"
-        for n, rows in (("1", [stat(7, "a (b) c", 1000), stat(8, "ended", 9_000_000)]),
-                        ("2", [stat(7, "a (b) c", 1600), stat(9, "began", 5_000_000)])):
-            (work / n).write_text("\n".join(rows) + "\n")
-        cmd = pool.THREADS_CMD.replace("cat /proc/[0-9]*/stat", f'n=$((n+1)); cat {work}/$n').replace("sleep 3", "true")
-        out = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=20).stdout
-        self.assertRegex(out, r"^threads 2\.0 gpu \d*")
+    def test_a_reading_that_is_not_one_stays_unreported(self):
+        # nvidia-smi prints its errors on stdout; a host can also answer anything at all
+        zeros = {"gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 208.0, "mem_limit": 0.0}
+        answers = ["threads 0.1 gpu Failed to initialize NVML: Driver/library version mismatch", "threads 26.0 gpu [N/A]",
+                   "threads 26.0 gpu No devices were found", "threads 26.0 gpu ", "threads 1.2.3 gpu 0", "\\377\\376 gpu 0", ""]
+        self.write("vast_instances.json", [
+            {**vast_row(301 + n, f"owner=a;expires={NOW + 3600}"), **zeros} for n in range(len(answers))])
+        self.fake_vast_ssh("case $1 in " + " ".join(f"{301 + n}) printf '{a}\\n';;" for n, a in enumerate(answers)) + " esac\n")
+        rows = json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]
+        self.assertEqual([(r["threads_in_use"], r["idle_now"], r["underused"]) for r in rows],
+                         [(None, None, False)] * len(answers))
+
+    def test_thread_count_keeps_the_time_of_processes_that_ended(self):
+        # the first version summed /proc: 8 threads of short jobs read as 0 threads, which ls would call idle
+        for name, first, second in (("cpu.stat", "usage_usec 1000000\\nuser_usec 5\\n", "usage_usec 7000000\\nuser_usec 5\\n"),
+                                    ("cpuacct/cpuacct.usage", "1000000000\\n", "7000000000\\n"), ("nothing", "", "")):
+            with self.subTest(name):
+                root = Path(tempfile.mkdtemp(dir=self.d))
+                (root / "cpuacct").mkdir()
+                cmd = pool.THREADS_CMD.replace("/sys/fs/cgroup", str(root)).replace("sleep 3", f"printf '{second}' > {root}/{name}")
+                out = subprocess.run(["sh", "-c", f"printf '{first}' > {root}/{name}; {cmd}"],
+                                     capture_output=True, text=True, timeout=20).stdout
+                if name == "nothing":
+                    self.assertNotIn("threads", out)
+                else:
+                    self.assertRegex(out, r"^threads 2\.0 gpu ")
 
     def test_stamp_for_one_venue_prints_the_label_alone(self):
         # 2026-12-16: the whole report was passed as --label and vast refused it (over 256 characters)

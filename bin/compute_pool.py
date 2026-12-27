@@ -341,11 +341,11 @@ def idle_now(status, gpu_util, cpu_util, cores):
     return cpu_util < 50.0 / cores
 
 
-# Threads working over three seconds, and the GPU's load, asked of the machine itself. Only processes that are
-# there at both readings count: the time of one that ended in between is gone, and of one that began is not all new.
-THREADS_CMD = ("s() { cat /proc/[0-9]*/stat 2>/dev/null | sed 's/^\\([0-9]*\\) (.*) /\\1 /'; }; { s; echo --; sleep 3; s; } | "
-               "awk '$1==\"--\"{n=1;next} !n{a[$1]=$13+$14;next} $1 in a{t+=$13+$14-a[$1]} "
-               "END{printf \"threads %.1f gpu \",t/300}'; "
+# Threads working over three seconds, and the GPU's load, asked of the machine itself. The container's own CPU counter
+# (cgroup v2, or v1 in nanoseconds) keeps the time of processes that ended in between, which a sum over /proc loses.
+THREADS_CMD = ("c() { awk '/^usage_usec/{print $2}' /sys/fs/cgroup/cpu.stat 2>/dev/null | grep . || "
+               "awk '{printf \"%.0f\\n\",$1/1000}' /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null; }; "
+               "a=$(c); sleep 3; b=$(c); echo \"$a $b\" | awk 'NF==2{printf \"threads %.1f gpu \",($2-$1)/3e6}'; "
                "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1")
 FEW_THREADS = 0.25   # under this share of a many-core rental, most of what it costs buys nothing
 MANY_CORES = 64      # below it, a GPU job between two steps looks the same
@@ -358,8 +358,9 @@ def ask_threads(venue, rid):
     if not ssh.exists():
         return None
     rc, out, _ = run([str(ssh), rid, "--", THREADS_CMD], timeout=30)
-    m = re.search(r"threads ([0-9.]+) gpu ?([0-9.]*)", out)
-    return (float(m[1]), float(m[2] or 0)) if rc == 0 and m else None
+    # nvidia-smi prints its errors where the number belongs: a GPU that cannot be read is not an idle one
+    m = re.search(r"threads ([0-9]{1,5}\.[0-9]) gpu ([0-9]{1,3})\s*$", out)
+    return (float(m[1]), float(m[2])) if rc == 0 and m else None
 
 
 def count_threads(rows, venues):
@@ -427,7 +428,7 @@ def span(seconds):
 def run(argv, timeout=CALL_TIMEOUT):
     """Run a venue tool; return (rc, stdout, stderr). Never raises on a tool failure."""
     try:
-        proc = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=timeout,
+        proc = subprocess.run(argv, check=False, capture_output=True, text=True, errors="replace", timeout=timeout,
                               stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         return 127, "", f"{argv[0]}: not found"
@@ -2238,7 +2239,8 @@ def cmd_ls(args):
         unused = sum((r["usd_per_hour"] or 0.0) * (1 - r["threads_in_use"] / r["cpu_cores_effective"]) for r in few)
         print(f"Unused threads: {len(few)} running vast rental(s) use under a quarter of {MANY_CORES} or more paid threads, "
               f"${unused:.2f}/h of their ${paid:.2f}/h. Threads that wait for one lock, or the end of a list, look like this: "
-              "run the program as several processes with a share each, or end the machine.")
+              "look twice (`vast-ssh ID -- top -bn1`), then run the program as several processes with a share each, "
+              "or end the machine if its work is done.")
     for rid in blind:
         print(f"vast sends no load readings for {rid}, so it may be busy or idle: vast-ssh {rid} -- uptime")
     for e in errors:

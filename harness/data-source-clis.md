@@ -1340,7 +1340,7 @@ State is under `~/.local/state/compute-pool/sets/NAME/`: `spec.json`, `state.jso
 
 Tried on 2026-12-27: vast machines were usable 1 to 1.5 minutes after they were asked for, Azure ones 2 minutes. The same
 96 units cost 7.3 times as much per unit on an Azure D32als_v6 as on a vast Xeon E5-2673 v4, and each took 11% less time.
-Two of our own programs, timed the same day on whole machines, put Azure at 5 to 6 times. The first column is one search of a
+Two of our own programs, timed the same day on whole machines, put Azure at 5 to 6 times the cheapest vast machine. The first column is one search of a
 683-vertex Ramsey graph on 16 threads, the second one routing search of 4 million steps on one thread:
 
 | Machine | $ an hour | Ramsey search | Routing search |
