@@ -111,6 +111,7 @@ type decider struct {
 	jobs     []job              // judgements that search the disk, put off until the command is read
 	cleared  []keep.Verdict     // refusals an override in the command let through
 	refusal  atomic.Pointer[answer]
+	cells    bool        // Python and JavaScript code comes from cells of omp, which have a shell of their own
 	brings   bool        // the stand-ins are on PATH only for a command that brings them
 	calls    atomic.Bool // this one runs a script that names a program with one
 	// open is true until everything the stand-in will not check again has been judged.
@@ -1173,10 +1174,13 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	}
 	if !unwrap(words, args, &run) {
 		d.busy = true
+		if d.brings && slices.ContainsFunc(words, func(w word) bool { return !w.known }) {
+			d.calls.Store(true) // a program that is known only when it runs
+		}
 		return
 	}
 	defer func() { d.busy = d.busy || writesPlan(run) }()
-	if d.brings && !d.calls.Load() && run.callsTools() {
+	if d.brings && !d.calls.Load() && d.callsTools(st, run, sh) {
 		d.calls.Store(true)
 	}
 	if d.away {

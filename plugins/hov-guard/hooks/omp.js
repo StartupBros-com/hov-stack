@@ -1,6 +1,7 @@
 // hov-guard in omp, which has extensions where Claude Code has hooks. This one hands run.sh
 // each command as Claude Code would, before it runs and after, and applies the answer.
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,10 +35,21 @@ function ask(mode, event) {
   });
 }
 
-// A cell of Python or JavaScript is read as the command that would run it.
-function asCommand({ language, code }) {
-  const text = `'${String(code ?? "").replaceAll("'", `'\\''`)}'`;
-  return `${language === "py" ? "python3 -c" : "node -e"} ${text}`;
+// A cell of Python or JavaScript is read as the command that would run it. A cell can also be
+// one line for omp itself: %load <file> runs that file, and %bun <words> runs bun.
+function asCommand({ language, code }, cwd) {
+  let text = String(code ?? "");
+  const [, magic, rest] = /^%(load|bun)[ \t]+([^\r\n]+)$/.exec(text.trim()) ?? [];
+  if (magic === "bun" && language !== "py") return `bun ${rest}`;
+  if (magic === "load") {
+    const path = rest.trim().replace(/^(["'])(.*)\1$/, "$2").replace(/^file:\/\//, "").replace(/^~(?=\/)/, homedir());
+    try {
+      text = readFileSync(resolve(cwd, path), "utf8");
+    } catch {
+      // omp cannot read it either, or fetches it
+    }
+  }
+  return `${language === "py" ? "python3 -c" : "node -e"} '${text.replaceAll("'", `'\\''`)}'`;
 }
 
 // The files an edit names: its path, or the [path#tag] lines of its patch.
@@ -58,10 +70,10 @@ export default function (pi) {
     agent_id: ctx.agent?.kind === "sub" ? ctx.agent.id : undefined,
     cwd: ctx.cwd,
   });
-  const command = event =>
+  const command = (event, ctx) =>
     event.toolName === "bash"
       ? { command: event.input.command, run_in_background: Boolean(event.input.name) }
-      : { command: asCommand(event.input) };
+      : { command: asCommand(event.input, ctx.cwd) };
   const runs = event => event.toolName === "bash" || event.toolName === "eval";
 
   pi.on("session_start", (event, ctx) => {
@@ -73,7 +85,7 @@ export default function (pi) {
 
   pi.on("tool_call", async (event, ctx) => {
     if (!runs(event)) return;
-    const answer = await ask("--hook", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: command(event), ...about(ctx) });
+    const answer = await ask("--hook", { hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: command(event, ctx), ...about(ctx) });
     if (answer.failed) return { block: true, reason: `hov-guard could not check this command: ${answer.failed}` };
     const said = answer.hookSpecificOutput ?? {};
     if (said.permissionDecision === "deny") return { block: true, reason: said.permissionDecisionReason };
@@ -85,7 +97,7 @@ export default function (pi) {
     const after = { hook_event_name: "PostToolUse", ...about(ctx) };
     if (runs(event)) {
       const text = (event.content ?? []).map(part => part.text ?? "").join("\n");
-      const answer = await ask("--after", { ...after, tool_name: "Bash", tool_input: command(event), tool_response: text });
+      const answer = await ask("--after", { ...after, tool_name: "Bash", tool_input: command(event, ctx), tool_response: text });
       const told = answer.hookSpecificOutput?.additionalContext;
       return told ? { additionalContext: told } : undefined;
     }

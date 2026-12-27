@@ -349,16 +349,16 @@ One plugin serves four agents. `redirects/agents.go` turns what each of them han
 | --- | --- | --- |
 | Codex | `hooks/hooks.json`, as in Claude Code. A patch that deletes files is judged as the `rm` of those files | as in Claude Code; not when the command went to the background |
 | agy (Antigravity CLI) | `hooks.json` at the root of the plugin, the only place agy reads. `run.sh` always answers there, because agy runs a command whose hook fails | at the end of the command's result |
-| omp | `hooks/omp.js`, an extension, because omp does not read a plugin's hook file. It covers `bash` and the Python and JavaScript cells of `eval` | as in Claude Code |
+| omp | `hooks/omp.js`, an extension, because omp does not read a plugin's hook file. It covers `bash` and the Python and JavaScript cells of `eval`, with what they hand to `sh()` | as in Claude Code |
 
 **The stand-ins.** omp lets its extension set the `PATH` of its shells, so there, as in Claude Code, every script finds them. Codex and agy do not: a hook can only change the command. A command gets one more line in front, which loads a file that sets `PATH`, when it needs that:
 
 - when it removes something that is known only once it runs, such as `rm -r "$(cat target)"`, which would be refused otherwise;
-- when it starts a script, a `make` target or a `package.json` script in which `rm`, `git`, `terraform` or another program with a stand-in is named, or which starts a further script. A script file that is not there yet counts, since the command can be about to write it.
+- when it hands any program a script file, or asks for a `make` target or a `package.json` script, in which `rm`, `git`, `terraform` or another program with a stand-in is named, or which starts a further script. The same goes for a script that nobody can read beforehand: a file that is not there yet, a name in a variable, or one that comes through a pipe.
 
-Every other command stays as it was typed. In those two agents, a program that calls `rm` from compiled code and a script that hides the name are not seen.
+Every other command stays as it was typed (`redirects/scripts.go`). In those two agents, a program that calls `rm` from compiled code and a script that hides the name are not seen, nor are other task files, such as a `Rakefile`.
 
-Codex holds a command against the user's own rules word by word. A `forbidden` or `prompt` rule still holds behind the line, since the line has nothing in it to fill in. An `allow` rule holds only when the line's own two commands have one too; without that, the command runs in the sandbox like any other.
+Codex holds a command against the user's own rules word by word. A `forbidden` or `prompt` rule still holds behind the line, since the line has nothing in it to fill in. An `allow` rule holds only when the line's own two commands have one too; without that, the command runs in the sandbox like any other. agy matches its rules on each part of a command, so its rules hold behind the line as well.
 
 ## Prepare a worker brief from a commit (optional, Linux)
 

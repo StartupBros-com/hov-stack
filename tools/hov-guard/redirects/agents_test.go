@@ -157,8 +157,14 @@ func TestCodex(t *testing.T) {
 	// So is a script: what it removes is checked when it runs, like one that is not there yet.
 	for name, text := range map[string]string{
 		"clean.sh": "rm -rf \"$1\"\n", "outer.sh": "sh clean.sh\n", "plain.sh": "echo rmdir\n", "Makefile": "clean:\n\trm -rf out\n",
-		"package.json": `{"scripts": {"test": "vitest", "build": "pnpm run wipe", "wipe": "rm -rf dist", "postlint": "git gc"}}`,
+		"package.json": `{"scripts": {"test": "vitest", "build": "pnpm run wipe", "wipe": "rm -rf dist", "postlint": "git gc", "types": "pnpm run check", "check": "tsc", "far": "node clean.js"}}`,
+		"clean.js":     "require('child_process').execSync('rm -rf ' + x)\n", "plain.py": "print(1)\n", "clean.py": "os.system('rm -rf ' + x)\n",
+		"build.mk": "purge:\n\trm -rf out\n", "sub/Makefile": "clean:\n\trm -rf out\n", "sub/justfile": "clean:\n  rm -rf out\n",
+		"sub/package.json": `{"scripts": {"clean": "rm -rf dist"}}`,
 	} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(repo, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(repo, name), []byte(text), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -166,6 +172,12 @@ func TestCodex(t *testing.T) {
 	for command, brings := range map[string]bool{
 		"sh clean.sh x": true, "./clean.sh x": true, "timeout 5 bash -e ./clean.sh": true, "cd .. && sh " + filepath.Base(repo) + "/clean.sh": true,
 		"sh outer.sh": true, ". ./clean.sh": true, "make clean": true, "npm run build": true, "pnpm lint": true, "python3 later.py": true,
+		"npm run far": true, "make -C sub clean": true, "/usr/bin/make -C sub clean": true, "make -f build.mk purge": true, "just --justfile sub/justfile clean": true,
+		"bash < clean.sh": true, "cat clean.sh | bash": true, "/usr/bin/npm run build": true, "npm --prefix sub run clean": true, "pnpm -r run clean": true,
+		"python3 -Werror clean.py": true, "node -r dotenv/config clean.js": true, "uv run clean.py": true, "uv run python clean.py": true, "npx tsx clean.js": true,
+		"find . -name x -exec sh clean.sh {} +": true, "sh \"$F\"": true, "\"$F\" x": true, "python3 -c 'subprocess.run([\"rm\", x])'": true,
+		"python3 < clean.py": true, "python3 - <<'E'\nprint(1)\nE": false, "bash <<'E'\nls\nE": false, "echo ls | bash": false, "python3 plain.py \"$F\"": false,
+		"npm run types": false, "git add clean.sh": false, "chmod +x clean.sh": false, "grep -rn make . > out.txt": false, "node --version": false,
 		"sh plain.sh": false, "npm test": false, "npm install": false, "/usr/bin/env ls": false, "python3 -c 'print(1)'": false, "python3 -m pytest": false, "bash -lc ls": false, "cat clean.sh": false,
 	} {
 		got := p.in("--hook", event("PreToolUse", "Bash", command), codex)
@@ -177,7 +189,7 @@ func TestCodex(t *testing.T) {
 		}
 	}
 
-	patch := "*** Begin Patch\n*** Delete File: .env\n*** Add File: made.txt\n+one\n*** End Patch"
+	patch := "*** Begin Patch\n  *** Delete File: .env\n*** Add File: made.txt\n+one\n*** End Patch"
 	if got := p.in("--hook", event("PreToolUse", patchTool, patch), codex); got != "" {
 		t.Errorf("a patch: %q", got)
 	}
@@ -192,13 +204,63 @@ func TestCodex(t *testing.T) {
 	}
 }
 
-func TestPatched(t *testing.T) {
+// These agents say afterwards what ran, which can have a line more than what was typed.
+func TestAfterTheLine(t *testing.T) {
+	p, repo := install(t), someRepository(t)
+	codex := "PLUGIN_DATA=" + p.data
+	event := func(name, tool, command string) map[string]any {
+		return map[string]any{"hook_event_name": name, "session_id": "s-1", "cwd": repo, "tool_name": tool, "tool_input": map[string]any{"command": command}}
+	}
+	const typed = "sh later.sh"
+	ran := said(t, p.in("--hook", event("PreToolUse", "Bash", typed), codex), "hookSpecificOutput", "updatedInput", "command")
+	if ran == typed || !strings.HasSuffix(ran, typed) {
+		t.Fatalf("runs %q", ran)
+	}
+	raw, _ := json.Marshal(event("PostToolUse", "Bash", ran))
+	t.Setenv("PLUGIN_DATA", p.data)
+	t.Setenv("CLAUDE_PLUGIN_DATA", p.data)
+	if got, err := readEvent(strings.NewReader(string(raw))); err != nil || got.Input.Command != typed {
+		t.Errorf("read as %q, %v", got.Input.Command, err)
+	}
+
+	patch := "*** Begin Patch\n*** Add File: .env\n+other\n*** End Patch" // over the one that is there
+	p.in("--hook", event("PreToolUse", patchTool, patch), codex)
+	if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("other\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := said(t, p.in("--hook", event("PostToolUse", patchTool, patch), codex), "hookSpecificOutput", "additionalContext"); !strings.Contains(got, ".env") {
+		t.Errorf("after a patch that wrote over .env: %q", got)
+	}
+}
+
+func TestOmpCells(t *testing.T) {
+	p, home := install(t), os.Getenv("HOME")
+	for command, stops := range map[string]bool{
+		`python3 -c 'sh("dd if=/dev/zero of=/dev/sda")'`:        true,
+		`python3 -c 'sh(command="find ` + home + ` -delete")'`:  true,
+		`node -e 'await sh("find ` + home + ` -delete")'`:       true,
+		"node -e 'await sh`mkfs.ext4 /dev/sda && echo ${x}`'":   true,
+		"node -e 'await sh`ls ${x} && rm -r ${y}`'":             false, // checked when it runs
+		`python3 -c 'sh("ls"); print("sh(\"mkfs /dev/sda\")")'`: false,
+		`python3 -c '# sh("mkfs.ext4 /dev/sda")'`:               false,
+	} {
+		got := p.in("--hook", map[string]any{"hook_event_name": "PreToolUse", "session_id": "s-1", "cwd": "/usr", "tool_name": "Bash", "harness": "omp", "tool_input": map[string]any{"command": command}})
+		if strings.Contains(got, `"permissionDecision":"deny"`) != stops {
+			t.Errorf("%s: %s", command, got)
+		}
+	}
+}
+
+func TestPatch(t *testing.T) {
 	ev := event{Tool: patchTool, Name: "PostToolUse", Cwd: "/work"}
-	ev.Input.Command = "*** Begin Patch\n*** Update File: a b.txt\n*** Move to: /else/c.txt\n@@\n-*** Delete File: not-this\n+x\n*** Delete File: it's.txt\n*** Add File: sub/new.txt\n+*** Add File: nor-this\n*** End Patch\n"
-	if got, want := strings.Join(ev.wrote(), "|"), "/work/a b.txt|/else/c.txt|/work/sub/new.txt"; got != want {
+	ev.Input.Command = "*** Begin Patch\n*** Update File: a b.txt\n*** Move to: /else/c.txt\n@@\n-*** Delete File: not-this\n+x\n*** Update File: u.txt\n@@\n+x\n  *** Delete File: it's.txt \n*** Add File: sub/new.txt\n+*** Add File: nor-this\n*** End Patch\n"
+	if got, want := strings.Join(ev.wrote(), "|"), "/else/c.txt|/work/u.txt"; got != want {
 		t.Errorf("wrote %s, want %s", got, want)
 	}
 	if got, want := ev.deletes(), `rm -- '/work/it'\''s.txt'`; got != want {
 		t.Errorf("deletes %s, want %s", got, want)
+	}
+	if got, want := ev.command(), `rm -- '/work/it'\''s.txt'`+"\nmv -- '/work/a b.txt' '/else/c.txt'\ncat > '/work/sub/new.txt'"; got != want {
+		t.Errorf("command %s, want %s", got, want)
 	}
 }

@@ -48,11 +48,11 @@ type event struct {
 }
 
 func (ev event) runs() bool {
-	return (ev.Tool == "Bash" || ev.Tool == "Monitor") && ev.Input.Command != "" || ev.deletes() != ""
+	return (ev.Tool == "Bash" || ev.Tool == "Monitor") && ev.Input.Command != "" || ev.patch() != nil
 }
 
 // wrote names the files that a tool of the agent has written, none for any other event.
-func (ev event) wrote() []string {
+func (ev event) wrote() (paths []string) {
 	if ev.Name != "PostToolUse" {
 		return nil
 	}
@@ -61,10 +61,14 @@ func (ev event) wrote() []string {
 		if path := cmp.Or(ev.Input.File, ev.Input.Book); filepath.IsAbs(path) {
 			return []string{path}
 		}
-	case patchTool:
-		return ev.patched("Add File", "Update File", "Move to")
+	case patchTool: // a new file is found like one that a command made, and so is the loss of an old one there
+		for _, one := range ev.patch() {
+			if one.does == "Update" {
+				paths = append(paths, cmp.Or(one.to, one.path))
+			}
+		}
 	}
-	return nil
+	return paths
 }
 
 // before is what the file held when such a tool wrote it: nil when the agent does not say.
@@ -89,10 +93,12 @@ func readEvent(in io.Reader) (ev event, err error) {
 	if err != nil {
 		return ev, err
 	}
-	if ev, ok := fromAgy(raw); ok {
-		return ev, nil
+	if from, ok := fromAgy(raw); ok {
+		ev = from
+	} else {
+		err = json.Unmarshal(raw, &ev)
 	}
-	err = json.Unmarshal(raw, &ev)
+	ev.asTyped()
 	return ev, err
 }
 
@@ -123,8 +129,7 @@ func (ev event) answer(out io.Writer, r reply) error {
 // copies keeps what Git does not hold (package spare): a copy before the command, and after
 // it a word about what it destroyed. Its own faults stay here.
 func (ev event) copies(out io.Writer) error {
-	command := cmp.Or(ev.deletes(), ev.Input.Command)
-	about := spare.Event{Session: spare.Agent(ev.Session, ev.Agent), Command: command, Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error,
+	about := spare.Event{Session: spare.Agent(ev.Session, ev.Agent), Command: ev.command(), Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error,
 		Goes: ev.Input.Goes || ev.Tool == "Monitor" || bytes.Contains(ev.Response, []byte(`"backgroundTaskId":"`))}
 	said := make(chan string, 1)
 	go func() {
@@ -176,10 +181,13 @@ func hook(in io.Reader, out io.Writer) error {
 	if !ev.runs() || ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {
 		return ev.copies(out)
 	}
-	req := request{Command: cmp.Or(ev.deletes(), ev.Input.Command), Cwd: ev.Cwd, NoStandIn: true}
+	req := request{Command: ev.Input.Command, Cwd: ev.Cwd, NoStandIn: true}
+	if ev.Tool == patchTool {
+		req.Command = ev.deletes()
+	}
 	judge := func() (*decider, answer) {
 		d := newDecider()
-		d.plugin, d.brings = true, ev.foreign() && ev.Host != "omp"
+		d.plugin, d.cells, d.brings = true, ev.Host == "omp", ev.foreign() && ev.Host != "omp"
 		return d, d.decide(req)
 	}
 	d, a := judge()

@@ -75,6 +75,15 @@ test("a cell of code is read as the command that would run it", async () => {
   assert.deepEqual(asked().map(event => event.tool_input.command), ["python3 -c 'print('\\''a'\\'')'", "node -e '1'"]);
 });
 
+test("so is a file that a cell loads, and bun", async () => {
+  writeFileSync(join(tmp, "a b.py"), "print(1)");
+  const here = { ...ctx, cwd: tmp };
+  await on.tool_call({ toolName: "eval", input: { language: "py", code: '%load "a b.py"\n' } }, here);
+  await on.tool_call({ toolName: "eval", input: { language: "py", code: "%load gone.py" } }, here);
+  await on.tool_call({ toolName: "eval", input: { language: "js", code: "%bun add left-pad" } }, here);
+  assert.deepEqual(asked().map(event => event.tool_input.command), ["python3 -c 'print(1)'", "python3 -c '%load gone.py'", "bun add left-pad"]);
+});
+
 test("no other tool is asked about", async () => {
   await on.tool_call({ toolName: "read", input: { path: "a" } }, ctx);
   await on.tool_result({ toolName: "read", input: { path: "a" }, content: [] }, ctx);

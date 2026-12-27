@@ -1,19 +1,14 @@
 package main
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
-	"slices"
 	"strings"
-	"sync"
 )
 
 // The plugin also runs in Codex, agy (Antigravity CLI) and omp. Codex hands its hooks what
@@ -90,34 +85,64 @@ func (ev event) toAgy(r reply) map[string]any {
 	return said
 }
 
-// patched names the files that a patch of Codex has under one of these headings.
-func (ev event) patched(headings ...string) (paths []string) {
+// hunk is one file in a patch of Codex: the word its heading starts with, and where the
+// file is, and goes.
+type hunk struct{ does, path, to string }
+
+// patch reads the headings, which Codex takes with space around them too.
+func (ev event) patch() (all []hunk) {
+	if ev.Tool != patchTool {
+		return nil
+	}
 	for _, line := range strings.Split(ev.Input.Command, "\n") {
-		for _, heading := range headings {
-			if path, ok := strings.CutPrefix(line, "*** "+heading+": "); ok {
-				if path = strings.TrimSpace(path); !filepath.IsAbs(path) {
-					path = filepath.Join(ev.Cwd, path)
-				}
-				paths = append(paths, path)
+		does, path, ok := strings.Cut(strings.TrimPrefix(strings.TrimSpace(line), "*** "), ": ")
+		if !ok || !strings.HasPrefix(strings.TrimSpace(line), "*** ") {
+			continue
+		}
+		if path = strings.TrimSpace(path); !filepath.IsAbs(path) {
+			path = filepath.Join(ev.Cwd, path)
+		}
+		switch does {
+		case "Add File", "Update File", "Delete File":
+			all = append(all, hunk{does: does[:strings.Index(does, " ")], path: path})
+		case "Move to":
+			if len(all) > 0 {
+				all[len(all)-1].to = path
 			}
 		}
 	}
-	return paths
+	return all
 }
 
 // deletes is the rm that stands for what a patch deletes, "" when it deletes nothing.
 func (ev event) deletes() string {
-	if ev.Tool != patchTool {
-		return ""
-	}
 	command := ""
-	for _, path := range ev.patched("Delete File") {
-		command += " " + quoted(path)
+	for _, one := range ev.patch() {
+		if one.does == "Delete" {
+			command += " " + quoted(one.path)
+		}
 	}
 	if command == "" {
 		return ""
 	}
 	return "rm --" + command
+}
+
+// command is what the shell was given, or what does the same as a patch.
+func (ev event) command() string {
+	if ev.Tool != patchTool {
+		return ev.Input.Command
+	}
+	lines := []string{ev.deletes()}
+	for _, one := range ev.patch() {
+		switch {
+		case one.does == "Add":
+			lines = append(lines, "cat > "+quoted(one.path))
+		case one.to != "":
+			lines = append(lines, "mv -- "+quoted(one.path)+" "+quoted(one.to))
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 // sharedFolder holds the stand-ins of an agent whose sessions have no folder of their own.
@@ -140,105 +165,25 @@ func (ev event) bring() string {
 	if real, err := filepath.EvalSymlinks(filepath.Join(bin, "rm")); err != nil || !isThisProgram(real) {
 		return ""
 	}
-	file, line := filepath.Join(filepath.Dir(bin), "path.sh"), pathLine(filepath.Dir(bin))
+	file, line := pathFile(bin), pathLine(filepath.Dir(bin))
 	if text, err := os.ReadFile(file); err != nil || string(text) != line {
 		staged := fmt.Sprintf("%s.%d", file, os.Getpid())
 		if os.WriteFile(staged, []byte(line), 0o600) != nil || os.Rename(staged, file) != nil {
 			return ""
 		}
 	}
-	return ". " + quoted(file) + " || exit\n" + command
+	return firstLine(bin) + command
 }
 
-var runsFiles = regexp.MustCompile(`\.sh\b|\b(?:ba|z|da|k)?sh\b|\bsource\b|\bmake\b`)
+func pathFile(bin string) string { return filepath.Join(filepath.Dir(bin), "path.sh") }
 
-// callsTools reports a program that runs a file in which one with a stand-in is named, or a
-// file that runs another one. Only in Claude Code and omp do the shells find the stand-ins
-// by themselves; elsewhere the command has to bring them.
-func (run running) callsTools() bool {
-	if run.away || run.boxed {
-		return false
-	}
-	at := func(path string) string {
-		if filepath.IsAbs(path) || run.cwd == "" {
-			return path
-		}
-		return filepath.Join(run.cwd, path)
-	}
-	script := func(path string) bool {
-		_, err := os.Stat(at(path))
-		return err != nil || namesTool(scriptText(at(path))) // the command can be about to write it
-	}
-	var words []string // without the options
-	code := "cmepr"    // the options after which code comes in place of a file
-	if shells[run.name] {
-		code = "c"
-	}
-	typed := false
-	for _, arg := range run.args {
-		if arg.known && !strings.HasPrefix(arg.text, "-") {
-			words = append(words, arg.text)
-		} else if len(words) == 0 && !strings.HasPrefix(arg.text, "--") {
-			typed = typed || strings.ContainsAny(arg.text, code)
-		}
-	}
-	switch {
-	case run.file != "" && !shells[run.name] && !interpreter.MatchString(run.name):
-		return script(run.file)
-	case runners[run.name] && namesTool(packageScript(at("package.json"), words)):
-		return true
-	case run.name == "make" || run.name == "just":
-		return slices.ContainsFunc([]string{"GNUmakefile", "makefile", "Makefile", "justfile", "Justfile", ".justfile"}, func(name string) bool {
-			return namesTool(scriptText(at(name)))
-		})
-	case shells[run.name] || interpreter.MatchString(run.name) || run.name == "." || run.name == "source":
-		return len(words) > 0 && !typed && script(words[0])
-	}
-	return false
-}
+func firstLine(bin string) string { return ". " + quoted(pathFile(bin)) + " || exit\n" }
 
-// scriptText is "" for what is no script: a program, a folder, a file of a megabyte.
-func scriptText(path string) string {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
-		return ""
+// asTyped takes that line off again: after a command, these agents hand over what ran.
+func (ev *event) asTyped() {
+	if bin := sharedFolder(); ev.foreign() && ev.Tool == "Bash" && bin != "" {
+		ev.Input.Command = strings.TrimPrefix(ev.Input.Command, firstLine(bin))
 	}
-	text, err := os.ReadFile(path)
-	if err != nil || bytes.IndexByte(text[:min(len(text), 8<<10)], 0) >= 0 {
-		return ""
-	}
-	return string(text)
-}
-
-// packageScript is the text of the script that a package manager is asked for, and of the
-// ones that it names.
-func packageScript(path string, words []string) (text string) {
-	var pack struct {
-		Scripts map[string]string `json:"scripts"`
-	}
-	if json.Unmarshal([]byte(scriptText(path)), &pack) != nil {
-		return ""
-	}
-	asked := strings.Join(words[:min(len(words), 2)], " ") // run build, or test
-	for range pack.Scripts {
-		for name, script := range pack.Scripts {
-			plain := strings.TrimPrefix(strings.TrimPrefix(name, "pre"), "post")
-			if slices.Contains(strings.Fields(asked), name) || slices.Contains(strings.Fields(asked), plain) {
-				text, asked = text+"\n"+script, asked+" "+script
-				delete(pack.Scripts, name)
-			}
-		}
-	}
-	return text
-}
-
-var toolNames = sync.OnceValue(func() *regexp.Regexp {
-	names := append(slices.Collect(maps.Keys(cloudTools)), "git", "rm")
-	return regexp.MustCompile(`\b(?:` + strings.Join(names, "|") + `)\b`)
-})
-
-func namesTool(text string) bool {
-	return text != "" && (toolNames().MatchString(text) || runsFiles.MatchString(text))
 }
 
 // silent is the answer of a hook with nothing to say. agy wants JSON all the same.

@@ -31,9 +31,15 @@ var (
 	quotedPath = regexp.MustCompile("^[rRfFbBuU]{0,2}[\"'`]([^\"'`\\n]+)[\"'`]$")
 	handedPath = regexp.MustCompile(`^(?:(.+)\.expanduser\(\)|(?:os\.path\.)?expanduser\((.+)\)|(?:pathlib\.Path|Path|str)\((.+)\))$`)
 	pathNamed  = regexp.MustCompile(`^\s*path\s*=\s*`)
+	// In a cell of omp, sh("...") and in JavaScript sh`...` hand a shell a command.
+	cellShell    = regexp.MustCompile(`\bsh\(`)
+	cellTemplate = regexp.MustCompile("\\bsh`((?:[^`\\\\]|\\\\.)*)`")
+	filledIn     = regexp.MustCompile(`\$\{[^}]*\}`)
+	namedCommand = regexp.MustCompile(`^\s*command\s*=\s*`)
+
 	// A path with one more written out behind it.
 	pathJoined = regexp.MustCompile("^(.+?)(?:\\s*([/+])\\s*|\\.joinpath\\()([rRbBuU]{0,2}[\"'`][^\"'`\\n]+[\"'`])\\)?$")
-	pathJoin   = regexp.MustCompile(`^(?:(?:os\.path|path|require\(["'](?:node:)?path["']\))\.)?(?:join|resolve)\(`)
+	pathJoin   = regexp.MustCompile(`^(?:(?:os\.path|path|File|require\(["'](?:node:)?path["']\))\.)?(?:join|resolve)\(`)
 )
 
 // hashed reports a language whose comments start with #, not with //.
@@ -52,12 +58,16 @@ func (d *decider) inline(st *syntax.Stmt, run running, sh *shell) {
 		code = bracketless.ReplaceAllString(code, "$1($2)")
 	}
 	d.codeAsks(run, code)
-	for _, script := range shellTexts(code, run.name) {
+	scripts := shellTexts(code, run.name)
+	if d.cells {
+		scripts = append(scripts, cellTexts(code, python)...)
+	}
+	for _, script := range scripts {
 		in := shell{cwd: run.cwd, named: sh.named, skip: run.skip, depth: sh.depth + 1, env: sh.env}
 		d.script(script, &in)
 	}
 	for _, args := range deletes(code, python) {
-		if path, ok := d.folder(pathNamed.ReplaceAllString(args[0], ""), false); ok {
+		if path, ok := d.folder(pathNamed.ReplaceAllString(args[0], ""), false, strings.HasPrefix(run.name, "python")); ok {
 			folders = append(folders, word{text: path, known: true})
 		}
 	}
@@ -139,8 +149,9 @@ func (d *decider) code(st *syntax.Stmt, run running, sh *shell, python bool) str
 	return r.Hdoc.Lit()
 }
 
-// folder gives the path an argument names, when all of it is written out there.
-func (d *decider) folder(arg string, expands bool) (string, bool) {
+// folder gives the path an argument names, when all of it is written out there. In Python an
+// absolute part of a path starts it over; elsewhere it goes behind the ones before it.
+func (d *decider) folder(arg string, expands, restarts bool) (string, bool) {
 	arg = strings.TrimSpace(arg)
 	home := d.homeVar
 	if d.homeless {
@@ -162,11 +173,11 @@ func (d *decider) folder(arg string, expands bool) (string, bool) {
 	if start := pathJoin.FindString(arg); start != "" && strings.HasSuffix(arg, ")") {
 		parts := arguments(arg[len(start):], false)
 		for i, part := range parts {
-			text, ok := d.folder(part, expands)
+			text, ok := d.folder(part, expands, restarts)
 			if !ok {
 				return "", false
 			}
-			if parts[i] = text; i > 0 && !filepath.IsAbs(text) {
+			if parts[i] = text; i > 0 && !(filepath.IsAbs(text) && (restarts || strings.HasSuffix(start, "resolve("))) {
 				parts[i] = filepath.Join(parts[i-1], text)
 			}
 		}
@@ -175,11 +186,11 @@ func (d *decider) folder(arg string, expands bool) (string, bool) {
 		}
 	}
 	if m := handedPath.FindStringSubmatch(arg); m != nil {
-		return d.folder(m[1]+m[2]+m[3], expands || m[3] == "")
+		return d.folder(m[1]+m[2]+m[3], expands || m[3] == "", restarts)
 	}
 	if m := pathJoined.FindStringSubmatch(arg); m != nil {
-		front, ok := d.folder(m[1], expands)
-		behind, plain := d.folder(m[3], false)
+		front, ok := d.folder(m[1], expands, restarts)
+		behind, plain := d.folder(m[3], false, restarts)
 		switch {
 		case !ok || !plain:
 			return "", false
@@ -202,6 +213,22 @@ func deletes(code string, python bool) (found [][]string) {
 		}
 	})
 	return found
+}
+
+// cellTexts gives the commands that a cell of omp hands its shell, when they are written out.
+func cellTexts(code string, python bool) (scripts []string) {
+	calls(code, python, cellShell, func(_ string, args []string) {
+		text := strings.TrimSpace(namedCommand.ReplaceAllString(args[0], ""))
+		if m := quotedText.FindStringSubmatch(text); m != nil && !(strings.ContainsAny(m[1], "fF") && strings.Contains(text, "{")) {
+			scripts = append(scripts, escaped.Replace(m[2]+m[3]))
+		}
+	})
+	if !python {
+		for _, m := range cellTemplate.FindAllStringSubmatch(code, -1) {
+			scripts = append(scripts, filledIn.ReplaceAllString(m[1], `"$$HOV_VALUE"`))
+		}
+	}
+	return scripts
 }
 
 // shellTexts gives the commands that code hands to a shell or starts a program with, when
