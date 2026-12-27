@@ -68,6 +68,7 @@ VASTAI = textwrap.dedent('''\
         print(json.dumps([o for o in w["offers"] if o["id"] not in taken]))
     elif a[:2] == ["create", "instance"]:
         how = w["create"].pop(0) if w["create"] else "ok"
+        time.sleep(w.get("slow", 0))
         offer = next(o for o in w["offers"] if str(o["id"]) == a[2])
         if how == "gone":
             iid = make(offer, opt("--label")); w["machines"][iid].update(intended_status="stopped", cur_state="stopped", actual_status="loading"); save()
@@ -257,7 +258,7 @@ class Sets(unittest.TestCase):
                 continue
 
     def test_a_list_starts_with_one_machine_and_ends_with_none(self):
-        self.cli("each", "s", self.units(12), "--gpu", "RTX_5090", "--count", "3", "--", 'echo "did {}" > $OUT/answer; echo said {}; sleep 0.3')
+        self.cli("each", "s", self.units(12), "--gpu", "RTX_5090", "--count", "3", "--", 'echo "did {}" > $OUT/answer; echo said {}; sleep 1')
         got = self.results()
         self.assertEqual({rc for rc, _ in got.values()}, {"0"})
         self.assertEqual(len(got), 12)
@@ -333,9 +334,10 @@ class Sets(unittest.TestCase):
 
     def test_cpu_units_share_machines_and_the_best_price_for_the_speed_wins(self):
         self.world(offers=[cpu(1, 4, 0.10, "Xeon E5-2680 v2"), cpu(2, 4, 0.12), cpu(3, 4, 0.50, "AMD EPYC 9654")])
-        self.cli("each", "s", self.units(6), "--cores", "4", "--at-least", "4", "--per", "2cores", "--", ": {}; echo $OMP_NUM_THREADS $SLOT > $OUT/a")
+        self.cli("each", "s", self.units(6), "--cores", "4", "--at-least", "4", "--per", "2cores", "--",
+                 "echo $OMP_NUM_THREADS $SLOT {} > $OUT/a; cd $HOSTDIR/../..; touch at-$SLOT; for i in $(seq 200); do [ -e at-0 ] && [ -e at-1 ] && break; sleep 0.1; done")
         self.assertEqual(self.calls("create", "instance")[0][3], "2")
-        self.assertEqual({(d / "a").read_text() for _, d in self.results().values()}, {"2 0\n", "2 1\n"})
+        self.assertEqual({(d / "a").read_text()[:3] for _, d in self.results().values()}, {"2 0", "2 1"})
 
     def test_a_dear_download_counts_against_a_cheap_card(self):
         self.world(offers=[gpu(1, 0.40, inet_down_cost=0.05), gpu(2, 0.45)])
@@ -350,6 +352,13 @@ class Sets(unittest.TestCase):
         self.units(5)
         self.cli(*words)
         self.assertEqual(sorted((self.dir / "ran").read_text().split()), ["0", "1", "2", "3", "4"])
+
+    def test_a_list_that_needs_another_machine_is_waited_for(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "off")
+        self.until(lambda: self.state()["state"] == "ready", "ready")
+        self.world(slow=1.5)  # the state is saved before each purchase, and must not still say "ready"
+        self.cli("each", "s", self.units(6), "--count", "3", "--", "sleep 1; : {}")
+        self.assertEqual(len(self.results()), 6)
 
     def test_a_kit_is_what_it_was_when_the_command_was_typed(self):
         kit = self.dir / "work/kit"
@@ -547,10 +556,52 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.assertEqual(self.calls("destroy", "instance"), [])
         self.assertEqual(sorted(self.world()["machines"]), sorted(real))
 
+    def test_machines_that_start_well_and_then_die_end_the_buying(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
+        self.cli("each", "s", self.units(20), "--gpu", "RTX_5090", "--count", "5", "--detach", "--", "sleep 60; : {}")
+
+        def over():
+            st = self.state()
+            with open(self.dir / "deaf-hosts", "a") as f:
+                f.write("".join(f" h{m['id']}" for m in st["machines"].values() if m["phase"] == "ready"))
+            return st["state"] == "failed"
+        self.until(over, "given up", 80)
+        self.assertEqual(len(self.calls("create", "instance")), 4)
+        self.assertIn("no machine was of use, and buying has stopped", self.log())
+
+    def test_when_none_answers_they_are_stopped_and_nothing_is_lost(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "off")
+        self.until(lambda: len(self.having("ready")) == 2, "both ready")
+        self.cli("each", "s", self.units(4), "--detach", "--", "sleep 60; : {}")
+        self.until(lambda: any(m.get("running") for m in self.state()["machines"].values()), "a unit running")
+        (self.dir / "deaf").touch()
+        self.until(lambda: len(self.having("stopped")) == 2, "both stopped", 60)
+        self.assertEqual(len(self.calls("create", "instance")), 2, "no more are bought: they might not answer either")
+        (self.dir / "deaf").unlink()
+        self.until(lambda: len(self.having("ready")) == 2, "both back by themselves", 60)
+        self.assertEqual((len(self.calls("create", "instance")), self.calls("destroy", "instance")), (2, []))
+
+    def test_a_machine_nobody_can_reach_is_stopped_in_the_end(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "off")
+        self.until(lambda: self.having("ready"), "ready")
+        (self.dir / "deaf").touch()
+        self.until(lambda: self.state()["machines"]["1"].get("silent"), "silent")
+        self.kill_keeper()
+        time.sleep(0.5)
+        st = self.state()
+        st["machines"]["1"]["silent"] -= 6 * 3600 / RUSH
+        (self.dir / "state/compute-pool/sets/s/state.json").write_text(json.dumps(st))
+        self.cli("wait", "s", ok=None)
+        self.until(lambda: self.state()["state"] == "stopped", "stopped")
+        self.assertEqual(self.calls("destroy", "instance"), [])
+        self.assertIn("no answer for 6h", self.log())
+
     def test_machines_that_never_answer_end_the_buying(self):
         self.env["COMPUTE_SETS_RUSH"] = "200"
         (self.dir / "deaf").touch()
-        self.assertIn("no machine became ready", self.cli("each", "s", self.units(3), "--gpu", "RTX_5090", "--count", "8", "--", "true", ok=6))
+        self.assertIn("no machine was of use", self.cli("each", "s", self.units(3), "--gpu", "RTX_5090", "--count", "8", "--", "true", ok=6))
         self.assertEqual(len(self.calls("create", "instance")), 4)
         self.assertEqual(self.world()["machines"], {})
 
@@ -570,7 +621,7 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
 
     def test_a_night_with_this_workstation_off_costs_no_machine(self):
         self.env["COMPUTE_SETS_RUSH"] = "200"
-        self.cli("each", "s", self.units(12), "--gpu", "RTX_5090", "--detach", "--", "sleep 0.8")
+        self.cli("each", "s", self.units(12), "--gpu", "RTX_5090", "--detach", "--", "sleep 0.8; : {}")
         self.until(self.results, "a first result")
         (self.dir / "deaf").touch()
         self.until(lambda: any(m.get("silent") for m in self.state()["machines"].values()), "silent")

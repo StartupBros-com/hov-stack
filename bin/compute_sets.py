@@ -54,7 +54,10 @@ DISK_KEPT = 24 * 3600     # how long a stopped machine keeps its disk
 IDLE_AFTER_LIST = 300     # the next list starts what it needs by itself. On a day of real demand 5 minutes cost 16% less than 15
 STUCK = 3600              # a stopped machine whose cards went to someone else is asked for again after this long
 BOOT_LIMIT = 15 * 60      # from bought, or started again, to answering
-SILENT_LIMIT = 25 * 60
+SILENT_LIMIT = 25 * 60    # a machine with units that has not answered for this long is replaced
+ALL_SILENT = 3600         # when none of them answers it may be this side: after this long they are stopped, not deleted
+LEFT_ALONE = 6 * 3600     # a machine without units that has not answered for this long is stopped; the machine itself does the same
+WORTH = 3600              # a result home shows that a machine was worth its price; so does answering for this long when there is no list
 SETTLE = 240              # a create without an answer may appear in the list this much later
 LIST_AGE = 40             # every keeper on this host shares one read of each vendor
 CUT_WAIT = 10 * 60        # a machine its host stopped may come back
@@ -622,8 +625,18 @@ class Keeper:
 
     @property
     def hopeless(self):
-        """Two machines whose setup failed, or four that never answered; twice that once one has worked."""
-        return self.st.get("duds", 0) >= (8 if self.st.get("proved") else 4)
+        """Two machines whose setup failed, or four that never answered or died before they gave anything; twice that once one has
+        worked, or as many as are still at work. The next result home starts the count again."""
+        return self.st.get("duds", 0) >= (max(8, len(self.having("ready"))) if self.st.get("proved") else 4)
+
+    def worth(self, m):
+        m["worth"] = True
+        self.st["duds"] = 0
+
+    def wasted(self, m, why):
+        """A machine is lost. Machines that start well and then die would otherwise be replaced for ever."""
+        if not m.get("worth"):
+            self.st.update(duds=self.st.get("duds", 0) + 1, dud_why=why)
 
     def match(self):
         """Bring what we think we have in line with what the vendor lists."""
@@ -670,8 +683,7 @@ class Keeper:
             elif m["missing"] >= 3 and asked > 120 / RUSH and at - m["gone_at"] >= (DOUBT / RUSH if doubt else 0):
                 self.log(f"{self.alias(k)} is gone: {self.spec['venue']} no longer lists it")
                 self.lose(k)
-                if not m.get("was_ready"):
-                    self.st.update(duds=self.st.get("duds", 0) + 1, dud_why=f"{self.spec['venue']} took it away before it was ready")
+                self.wasted(m, f"{self.spec['venue']} took it away")
                 del self.machines[k]
         return True
 
@@ -828,6 +840,8 @@ class Keeper:
                  idle=reply["idle"] * RUSH, heard=t, queued=reply["queued"], running=[u for u, _ in reply["running"]])
         m["longest"] = max([s for _, s in reply["running"]], default=0)
         m["forget"] = []
+        if m["phase"] == "ready" and not (self.units and self.left) and t - m.get("ready_at", t) > WORTH / RUSH:
+            self.worth(m)
         for uid in (*m["queued"], *m["running"]):  # it was stopped with these, or our state file was lost: they are its own again
             if uid not in self.st["on"] and uid in self.pending:
                 self.pending.remove(uid)
@@ -861,8 +875,7 @@ class Keeper:
         elif self.spec.get("list") and not reply["slots"] and not m.get("was_ready"):
             self.dud(k, f"it shows {reply['gpus']} cards, too few for one unit")
         else:
-            m.update(phase="ready", was_ready=True)
-            self.st["duds"] = 0
+            m.update(phase="ready", was_ready=True, ready_at=t)
             self.log(f"{self.alias(k)} ready after {pool.span(t - m['asked'])}: {m['amount']}x {m['model']}, ${m['usd_h']:.3f}/h, {reply['slots']} at once")
 
     def bring(self, k, m, uid, rc, seconds):
@@ -873,6 +886,7 @@ class Keeper:
             (there / name).unlink(missing_ok=True)
         clear(final)
         there.rename(final)
+        self.worth(m)
         self.st["on"].pop(uid, None)
         if uid in self.pending:
             self.pending.remove(uid)
@@ -918,7 +932,10 @@ class Keeper:
         if broke is not None:
             self.once("broke", f"the {self.spec['venue']} balance is ${broke:.2f}: everything there is stopped until it is topped up", every=3600)
         self.st["broke"] = broke
-        answering = [k for k, m in self.having("ready") if not m.get("silent")]
+        ready = self.having("ready")
+        stuck = [k for k, m in self.having("stopped") if m.get("stuck")]  # counted too, or the last one to go would look like the only one
+        all_silent = bool(ready) and len(ready) + len(stuck) > 1 and all(m.get("silent") for _, m in ready)
+        longest = min(m["silent"] for _, m in ready) if all_silent else t
         over = sum(m["amount"] for _, m in self.having(*LIVE)) - self.spec["count"]
         unkept = self.st.get("not_kept")
         for k, m in list(self.machines.items()):
@@ -931,11 +948,10 @@ class Keeper:
                 self.log(f"{self.alias(k)} was stopped by {self.spec['venue']}" + (": no balance" if broke is not None else ""))
             elif m["phase"] == "cut":
                 if m.get("listed") != "stopped":
-                    m.update(phase="booting", asked=t, called=0, was_ready=True, stuck=None)
+                    m.update(phase="booting", asked=t, called=0, was_ready=True, stuck=None, worth=False)
                 elif broke is not None:
                     m["cut"] = t
                 elif t - m["cut"] > CUT_WAIT / RUSH:
-                    m["stuck"] = t
                     self.give_up(k, "it does not start: its cards or cores are rented to someone else for now")
                 elif t - m["asked_start"] > 120 / RUSH:
                     m["asked_start"] = t + random.uniform(0, 30 / RUSH)  # everyone's machines come back at once
@@ -947,11 +963,19 @@ class Keeper:
                     self.give_up(k, f"it could not start the image {self.spec['image']}")
                 elif t - since > limit / RUSH:
                     self.give_up(k, f"not ready after {pool.span(limit)}" + (f" ({m['trouble']})" if m.get("trouble") else ""))
-            elif m["phase"] == "ready" and m.get("silent") and t - m["silent"] > SILENT_LIMIT / RUSH and (answering or len(self.having("ready")) == 1):
-                if self.units and self.left:
-                    self.end(k, f"silent for {pool.span(t - m['silent'])} ({m.get('trouble')})")
+            elif m["phase"] == "ready" and m.get("silent") and t - m["silent"] > SILENT_LIMIT / RUSH:
+                why = f"no answer for {pool.span((t - m['silent']) * RUSH)} ({m.get('trouble')})"
+                works = self.units and self.left
+                if works and not all_silent:
+                    self.wasted(m, why)
+                    self.end(k, why)
+                elif t - (longest if works else m["silent"]) > (ALL_SILENT if works else LEFT_ALONE) / RUSH:
+                    self.wasted(m, why)
+                    if works:  # new ones may not answer either: these are tried again first
+                        m["stuck"], self.st["next_buy"] = t, t + (STUCK + 60) / RUSH
+                    self.put_down(k, why)
                 else:
-                    self.once(f"silent-{k}", f"{self.alias(k)} has not answered for {pool.span(t - m['silent'])} ({m.get('trouble')}); it is left alone")
+                    self.once(f"silent-{k}", f"{self.alias(k)}: {why}; it is left alone for now")
             elif m["phase"] == "stopped":
                 if m.get("listed") == "running" and t - max(m["stopped"], m.get("again", 0)) > 300 / RUSH:
                     m["again"] = t  # it was told to stop, and is still charged for
@@ -985,7 +1009,10 @@ class Keeper:
 
     def give_up(self, k, why):
         m = self.machines[k]
+        if m.get("was_ready"):
+            self.wasted(m, why)
         if m.get("was_ready") and not self.spec.get("once"):
+            m["stuck"] = time.time()
             self.put_down(k, why)
         elif m.get("was_ready"):
             self.st["banned"][m["host"]] = time.time() + 86400
@@ -1100,7 +1127,7 @@ class Keeper:
             if sp.get("end"):
                 self.st["finishing"] = ["cancelled", "ended with `down` before its list was done"] if self.left else ["ended", None]
             elif self.hopeless and not works:
-                self.st["finishing"] = ["failed", f"no machine became ready, and buying has stopped. The last one: {self.st.get('dud_why')}"]
+                self.st["finishing"] = ["failed", f"no machine was of use, and buying has stopped. The last one: {self.st.get('dud_why')}"]
             elif self.nothing_works and sp.get("once"):
                 self.st["finishing"] = ["failed", self.why_nothing_works()]
             elif self.units and not self.left and sp.get("once"):
@@ -1144,7 +1171,9 @@ class Keeper:
         """One step. False when there is nothing more to watch over."""
         self.spec = self.home.spec()
         if self.st.get("asked") != self.spec["asked"]:  # someone looked at it and asked again
-            self.st.update(asked=self.spec["asked"], duds=0, not_kept=None)
+            self.st.update(asked=self.spec["asked"], duds=0, next_buy=0, not_kept=None, state="starting", reason=None)  # what it was is no answer to this
+            if not self.spec.get("end"):
+                self.st["finishing"] = None
         if (self.spec.get("list") or {}).get("added") != self.seen:
             self.load_units()
         if self.nothing_works and not self.spec.get("once") and not self.halted:
@@ -1164,10 +1193,10 @@ class Keeper:
         ready, moving = self.having("ready"), self.having("buying", "booting", "cut", "ending")
         unkept, self.st["halted"] = self.st.get("not_kept"), self.halted
         self.st["note"] = (f"results cannot be written here: {unkept['why']}. Mend that and type the command again" if unkept else
-                           f"no more machines are bought, several in a row never became ready. The last one: {self.st.get('dud_why')}" if self.hopeless else
+                           f"no more machines are bought: several in a row never became ready, or died before they gave anything. The last one: {self.st.get('dud_why')}" if self.hopeless else
                            self.why_nothing_works() if self.halted else None)
         down = [m for _, m in self.having("stopped")]
-        resting = (down and not ready and not moving and (unkept or not (self.units and self.left)) and self.short() <= 0
+        resting = (down and not ready and not moving and (unkept or self.hopeless or not (self.units and self.left)) and self.short() <= 0
                    and all(m.get("listed") == "stopped" for m in down))  # seen, not hoped: it is charged for until then
         self.st["state"] = ("stopped" if resting else "running" if self.units and self.left and (ready or self.good) else "ready" if ready else "starting")
         if self.units and time.time() - self.said > 600 / RUSH and self.good:

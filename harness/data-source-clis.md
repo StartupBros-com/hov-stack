@@ -1323,7 +1323,7 @@ State is under `~/.local/state/compute-pool/sets/NAME/`: `spec.json`, `state.jso
 
 | What happens | What the keeper does |
 |---|---|
-| A new set | Buys one machine. Buys the rest when its setup and first unit have worked, or that unit has run 5 minutes. Buys no machine that would start after the list is done. Two setups that fail in a row, or four machines that never answer, end the buying (twice that once one has worked). |
+| A new set | Buys one machine. Buys the rest when its setup and first unit have worked, or that unit has run 5 minutes. Buys no machine that would start after the list is done. Two setups that fail in a row, or four machines that never answer or die before they gave anything, end the buying (twice that once one has worked). The next result home starts the count again; without a list, an hour of answering does. |
 | Which machine | Price, with the image download spread over 3 hours, by a rough speed for the CPU. Once units have finished, by what each model did on this list. A host that failed is left out for a day. |
 | A create without a clear answer | The attempt is written down first and sent once. The vendor's list decides; nothing else is bought for that place until three reads over 4 minutes agree. A refused create that left a machine, and a second machine for one ask, are deleted. A list in which all of the set is missing at once is believed after 15 minutes. |
 | The kit | Copied into the set's folder when the command is typed, so every machine runs the same one whatever is edited later. A new kit or setup, given with `each` or `up`, drops the units that had not finished. A link that points outside the kit is left out and named, because its host can read everything it is sent. |
@@ -1332,7 +1332,7 @@ State is under `~/.local/state/compute-pool/sets/NAME/`: `spec.json`, `state.jso
 | A file that cannot be copied home | The machine first gives itself the right to read it. If that fails, that unit has failed with exit 23 and the reason in its log; no other unit waits for it. |
 | What a host answers | Checked: only names this side gave out are copied, and no links or devices. |
 | A machine vanishes | Its units go back in line, with what they kept in `$OUT/save`. A unit that was running on four machines that died is given up. |
-| A machine goes silent | It is replaced after 25 minutes if others answer. When all are silent, nothing is ended. A machine someone keeps with `up` is left alone. |
+| A machine goes silent | With units to run, it is replaced after 25 minutes. When all of them are silent the fault may be on this side, so they are stopped after an hour with their disks kept, and started again an hour later before anything new is bought. A silent machine without units is stopped after 6 hours. |
 | The vast balance runs out | Nothing is bought or ended. Machines are started again once there is a balance. |
 | Nothing to do | A set made by `each` ends. One made by `up` stops a machine after `--idle` (15 minutes, or 5 on a set that has run a list): no unit, under half a core, no GPU load and under 50 kB/s of network, all read on the machine. Its disk is kept for 24 hours. A new list starts as many as it needs, `up` starts all of them, and one whose cards were rented to someone else meanwhile is replaced. |
 | `--for` is over (3 days) | A set made by `each` ends. One made by `up` stops its machines and keeps the disks for 24 hours. |
