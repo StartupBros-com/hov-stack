@@ -641,12 +641,14 @@ const ends = "\\s'\"`;|&<>()=,:"
 
 var spelled = regexp.MustCompile("[^" + ends + "]+")
 
-// words are the paths a command spells out, and the words that could be one, each once. Those that
-// the shell itself is given come first: a script in the command can name any number of others.
+// words are the paths a command spells out, and the words that could be one, each once. What the
+// shell itself is given comes before the rest of a long script. No path is as long as 4 KB, and
+// looking for one that is takes seconds.
 func words(command string) (words []string) {
-	seen := map[string]bool{}
-	for _, word := range append(arguments(command), spelled.FindAllString(command, 20_000)...) {
-		if !seen[word] && len(words) < 5000 && !strings.Contains(word, "\n") {
+	all, seen := spelled.FindAllString(command, 20_000), map[string]bool{}
+	first := min(400, len(all))
+	for _, word := range slices.Concat(all[:first], arguments(command), all[first:]) {
+		if !seen[word] && len(words) < 5000 && len(word) < 4<<10 && !strings.Contains(word, "\n") {
 			seen[word] = true
 			words = append(words, atHome(word))
 		}
@@ -697,7 +699,11 @@ func reached(store string, ev Event) (tops []string) {
 	if filepath.IsAbs(ev.Ends) {
 		climb(ev.Ends)
 	}
-	for _, word := range words(ev.Command) {
+	named := words(ev.Command)
+	if removing.MatchString(ev.Command) { // where it deletes goes before what it reads
+		named = append(ev.doomed(), named...)
+	}
+	for _, word := range named {
 		if len(tops) == reach {
 			break
 		}

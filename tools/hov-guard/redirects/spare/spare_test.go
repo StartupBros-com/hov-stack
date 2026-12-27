@@ -2694,6 +2694,40 @@ func TestALongCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("that looks at others first", func(t *testing.T) {
+		for _, how := range []string{"rm -rf %s/notes", "python3 - <<'E'\nimport shutil\nshutil.rmtree('%s/notes')\nE"} {
+			for _, last := range []bool{false, true} {
+				top := shop(t)
+				here, others := t.TempDir(), "ls"
+				for i := range 5 {
+					other := filepath.Join(filepath.Dir(top), fmt.Sprint("other", i))
+					put(t, other, "a.txt", "a\n")
+					shell(t, other, "git init -q")
+					others += " " + other
+				}
+				put(t, top, "notes/plan.md", "the work of a day\n")
+				ev := Event{Session: "s", Command: fmt.Sprintf(how, top) + "\n" + others, Cwd: here}
+				if last {
+					ev.Command = others + "\n" + fmt.Sprintf(how, top)
+				}
+				Before(ev)
+				shell(t, here, ev.Command)
+				if said := After(ev); !strings.Contains(said, "notes/plan.md") {
+					t.Errorf("not told of %q, last %v: %q", how, last, said)
+				}
+			}
+		}
+	})
+
+	t.Run("with a word that is no path", func(t *testing.T) {
+		top := shop(t)
+		start := time.Now()
+		reached(t.TempDir(), Event{Command: "echo " + strings.Repeat("a/", 30_000) + " '" + strings.Repeat("b /", 20_000) + "'", Cwd: top})
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("took %v", took)
+		}
+	})
+
 	t.Run("that writes a file which a helper is running", func(t *testing.T) {
 		top := shop(t)
 		put(t, top, "tests/room.py", "import room\n\nroom.check()\n")
