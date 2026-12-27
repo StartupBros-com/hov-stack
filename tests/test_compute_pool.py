@@ -3130,7 +3130,7 @@ class AzureJobs(unittest.TestCase):
         self.assertIn("--timeout, --output=r came after the command", p.stderr)
         self.assertIn("  compute-pool run --venue azure --key k --accelerator A100 -- python3 fit.py --timeout 2h --output=r\n", p.stderr)
         self.assertEqual(self.run_cli("run", "--venue", "azure", "--key", "k", "--accelerator", "A100").returncode, 2)
-        for venue, says in (("vast", "vast has its own tool, vastai"), ("nowhere", "runs no jobs (azure or colab can)")):
+        for venue, says in (("vast", "run --venue vast needs --accelerator CARD, or --cores N"), ("nowhere", "runs no jobs (azure or colab can)")):
             doc = json.loads((self.d / "pool.json").read_text())
             doc["venues"] = doc["venues"][:2] + [{"name": "vast", "state": "wired", "adapter": "vast", "tool": "vastai"}]
             self.write("pool.json", doc)
@@ -3146,8 +3146,8 @@ class AzureJobs(unittest.TestCase):
         self.assertIn("allocation unavailable (HTTP 400: bad shape)", pool.colab_runner.refusal(400, "bad shape"))
         self.with_colab(**{k: {"state": "refused", "reason": said, "requested_hardware": {"accelerator": a}}
                            for k, a in (("a", "A100"), ("h", "H100"), ("c", "NONE"))})
-        for key, step in (("a", "run the same command with --venue azure --accelerator A100"), ("h", "compute-pool prices --gpu H100"),
-                          ("c", "compute-pool prices --cores 8")):
+        for key, step in (("a", "run the same command with --venue azure --accelerator A100"), ("h", "run the same command with --venue vast --accelerator H100"),
+                          ("c", "run the same command with --venue vast --cores 8")):
             self.assertIn(f"next: {step}", self.run_cli("job-status", key, "--venue", "colab").stdout)
 
     def test_result_without_a_folder_says_where_the_job_stands(self):

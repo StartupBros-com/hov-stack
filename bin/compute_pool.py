@@ -89,6 +89,20 @@ def _load_sibling(name):
 cost = _load_sibling("compute_cost")
 colab_runner = _load_sibling("colab_runner")
 azure_jobs = _load_sibling("azure_jobs")
+sets = _load_sibling("compute_sets")
+
+
+class _ThisModule:
+    """What compute_sets calls here, looked up when it is called."""
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+sets.pool = _ThisModule()
 colab_storage = colab_runner.colab_storage
 
 POOL_NAME = "compute-pool.json"
@@ -97,6 +111,8 @@ OWNER = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
 TTL = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?$")
 VAST_LABEL = re.compile(r"(?:^|[;,\s])owner=([a-z0-9-]+)\b.*?(?:^|[;,\s])expires=(\d{9,11})\b|"
                         r"(?:^|[;,\s])expires=(\d{9,11})\b.*?(?:^|[;,\s])owner=([a-z0-9-]+)\b")
+VAST_SET = re.compile(r"(?:^|;)set=([a-z0-9.-]+)(?:;|\Z)")  # the machine is one of a compute set (compute_sets.py)
+AZURE_SET = "pool-set"
 VAST_SESSION = re.compile(r"\.s-([0-9a-f]{8})\Z")
 SESSION_HEX = re.compile(r"[0-9a-f]{8}")
 SESSION_ENVS = ("CLAUDE_CODE_SESSION_ID", "CODEX_COMPANION_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")
@@ -275,8 +291,13 @@ def session_token():
     return None
 
 
-def vast_label(owner, expires, session=None):
-    return f"owner={owner};expires={expires}" + (f";.s-{session}" if session else "")
+def vast_label(owner, expires, session=None, set_tag=None):
+    return f"owner={owner};" + (f"set={set_tag};" if set_tag else "") + f"expires={expires}" + (f";.s-{session}" if session else "")
+
+
+def parse_vast_set(label):
+    m = VAST_SET.search(label) if isinstance(label, str) else None
+    return m.group(1) if m else None
 
 
 def parse_vast_session(label):
@@ -436,7 +457,7 @@ def vast_resources(venue):
             "usd_per_hour": _rate(r.get("dph_total")),
             "started": _int(r.get("start_date")),
             "owner": owner, "expires": expires, "label": r.get("label"),
-            "session": parse_vast_session(r.get("label")),
+            "session": parse_vast_session(r.get("label")), "set": parse_vast_set(r.get("label")),
             "idle_now": idle_now(r.get("actual_status"), gpu_util, cpu_util, cores),
             "load_unreported": unreported,
             "gpu_util": gpu_util, "cpu_util": cpu_util, "cpu_cores_effective": cores,
@@ -465,8 +486,8 @@ def vast_destroy(venue, res):
     return run(tool_argv(venue) + ["destroy", "instance", res["id"], "-y"])
 
 
-def vast_label_cmd(venue, res_id, owner, expires, session=None):
-    return tool_argv(venue) + ["label", "instance", res_id, vast_label(owner, expires, session)]
+def vast_label_cmd(venue, res_id, owner, expires, session=None, set_tag=None):
+    return tool_argv(venue) + ["label", "instance", res_id, vast_label(owner, expires, session, set_tag)]
 
 
 
@@ -691,7 +712,7 @@ def azure_resources(venue):
             "venue": venue["name"], "kind": "group", "id": g.get("id") or name, "where": g.get("location") or "?",
             "what": "resource group: " + (", ".join(held) if held else "nothing billable"),
             "state": ((g.get("properties") or {}).get("provisioningState")) or "?", "usd_per_hour": rates.get(name) or None,
-            "started": None, "owner": owner, "expires": expires, "label": g.get("name"),
+            "started": None, "owner": owner, "expires": expires, "label": g.get("name"), "set": tags.get(AZURE_SET),
             "session": parse_nebius_session(g.get("tags")), "idle_now": None,
             "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
         })
@@ -1064,11 +1085,13 @@ def _vast_cost(args, tier, rate, offer):
     return _run_cost(rate, hours, args.download_gb, _rate(offer.get("inet_down_cost")))
 
 
-def vast_search(venue, query, args, size="num_gpus"):
+def vast_search(venue, query, args, size="num_gpus", tiers=("on-demand", "interruptible"), more=()):
     """Merged searches of each vast tier: (tier, [(price, offer, estimate), cheapest first], searches answered),
     plus the errors of a tier that never answered. One entry per machine and `size` on offer."""
-    tiers, errors = [], []
-    for tier, extra in (("on-demand", []), ("interruptible", ["--type", "bid"])):
+    wanted, tiers, errors = tiers, [], []
+    for tier, extra in (("on-demand", [*more]), ("interruptible", ["--type", "bid", *more])):
+        if tier not in wanted:
+            continue
         # vast answers each search with a different subset of the matching machines
         # (2026-12-08, RTX 4090: 55 per search, 135 across six), so one search shows the
         # cheapest of a sample. Merge several; each misses a given machine about 60% of the time.
@@ -2126,6 +2149,8 @@ def cmd_ls(args):
             when = "no expiry label"
         owner = r["owner"] or "no owner label"
         session = f", session {r['session']}" if r["session"] else ""
+        if r.get("set"):
+            session = f", set {r['set'].split('.')[0]}{session}"
         flag = f"{r['flag']}  " if r["flag"] else ""
         busy = {True: "  IDLE NOW", False: "  busy"}.get(r["idle_now"], "")
         if r["venue"] == "azure" and r["state"] == "Deleting":
@@ -2212,7 +2237,7 @@ def _label_vast(venue, args, owner, expires):
     if inst is None:
         return 1, None, f"label failed: {venue['name']} has no instance {args.id}"
     session = parse_vast_session(inst.get("label"))
-    rc, out, err = run(vast_label_cmd(venue, args.id, owner, expires, session))
+    rc, out, err = run(vast_label_cmd(venue, args.id, owner, expires, session, parse_vast_set(inst.get("label"))))
     if rc != 0:
         return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
     return 0, session, None
@@ -2313,11 +2338,13 @@ def cmd_sweep(args):
     # A job that overran its own expiry gets `grace` to finish or be renewed with `label`.
     in_grace = [r for r in rows if r["flag"] == "EXPIRED" and r["expires"] + grace > t]
     expired = [r for r in rows if r["flag"] == "EXPIRED" and r["expires"] + grace <= t]
+    with_keeper = [r for r in expired if sets.guard_sweep(r, start=args.apply)]
+    expired = [r for r in expired if r not in with_keeper]
     # machines, jobs and Azure groups before disks, snapshots and IPs: a disk or IP still
     # attached to its machine cannot go first
     expired.sort(key=lambda r: (r["kind"] in ("disk", "snapshot", "ip"), r["venue"], r["id"]))
     unlabelled = [r for r in rows if r["flag"] == "UNLABELLED"]
-    report = {"expired": expired, "in_grace": in_grace, "grace_seconds": grace, "unlabelled": unlabelled,
+    report = {"expired": expired, "in_grace": in_grace, "with_keeper": with_keeper, "grace_seconds": grace, "unlabelled": unlabelled,
               "errors": errors, "destroyed": [], "skipped": [], "failed": []}
     if args.apply:
         for r in expired:
@@ -2348,8 +2375,10 @@ def cmd_sweep(args):
     if args.json:
         print(json.dumps(report, indent=1))
     else:
-        if not expired and not in_grace:
+        if not expired and not in_grace and not with_keeper:
             print("No labelled resource is past its expiry.")
+        for r in with_keeper:
+            print(f"left to its set's keeper: {r['venue']} {r['kind']} {r['id']} ({r['what']}, set {r['set']}, expired {iso(r['expires'])})")
         for r in expired:
             verb = "would destroy" if not args.apply else "destroying"
             print(f"{verb}: {r['venue']} {r['kind']} {r['id']} ({r['what']}, owner {r['owner']}, "
@@ -2485,7 +2514,8 @@ def _next_step(doc, verb):
             if other and want in azure_jobs.GPUS:
                 return (f"run the same command with --venue {other['name']} --accelerator {want}: it takes the same --input, "
                         "--output and --timeout, and is paid from the credit there")
-        return f"compute-pool prices --gpu {want}" if want != "NONE" else "compute-pool prices --cores 8"
+        return (f"run the same command with --venue vast --accelerator {want}: it rents one for as long as the job takes"
+                if want != "NONE" else "run the same command with --venue vast --cores 8")
     return None
 
 
@@ -2629,6 +2659,9 @@ def cmd_run(args):
         raise UsageError(f"{', '.join(late)} came after the command, so it would go to {cmd[0]} and not to compute-pool. "
                          f"Put compute-pool's flags first, then --, then the command:\n  {EXAMPLES['run'][0]}\n"
                          f"or, if {cmd[0]} is meant to get it:\n  compute-pool {shlex.join([*typed[:len(typed) - len(cmd)], '--', *cmd])}")
+    if sets.runs_on(args.venue):
+        _read_gpu(args)
+        return sets.run_one(args, cmd)
     venue = _job_venues(args.venue)[0]
     _read_gpu(args)
     if venue["adapter"] == "azure":
@@ -2667,7 +2700,10 @@ def cmd_run(args):
 
 
 def cmd_jobs(args):
-    venues, rows, failed = _job_venues(args.venue), [], []
+    rows, failed = [], []
+    if sets.known():
+        rows = [{**d, "reason": d["reason"] or d["summary"]} for d in map(sets.document, sets.known()) if args.venue in (None, d["venue"])]
+    venues = [] if sets.runs_on(args.venue) else _job_venues(args.venue)
     for v in venues:
         if v["adapter"] == "colab":
             for r in colab_runner.list_jobs():
@@ -2677,7 +2713,7 @@ def cmd_jobs(args):
         doc = _azure_job(v, lambda v=v: {"jobs": azure_jobs.jobs(tool_argv(v))}, None)
         rows += [{**r, "venue": v["name"]} for r in doc.get("jobs") or []]
         failed += [doc["reason"]] if doc.get("state") else []
-    doc = {"jobs": sorted(rows, key=lambda r: r.get("created") or 0, reverse=True), "looked_at": ", ".join(v["name"] for v in venues)}
+    doc = {"jobs": sorted(rows, key=lambda r: r.get("created") or 0, reverse=True), "looked_at": ", ".join(v["name"] for v in venues) or args.venue}
     return _emit_job({**doc, "state": "unknown", "reason": "; ".join(failed)} if failed else doc, args.json, "jobs")
 
 
@@ -2690,6 +2726,10 @@ JOB_VERBS = {
 
 
 def cmd_job(args):
+    if args.key in sets.known() and args.venue in (None, sets.document(args.key)["venue"]):
+        return sets.cmd_job(args)
+    if sets.runs_on(args.venue):
+        raise UsageError(f"no set or job called {args.key} on {args.venue}: `compute-pool jobs` lists them")
     on_colab, on_azure = JOB_VERBS[args.verb]
     venue, doc = _job_home(args)
     if doc:
@@ -2837,6 +2877,12 @@ def _colab_rpc():
 
 # The first line of each is what a usage error shows: a whole command that works once the names are changed
 EXAMPLES = {
+    "up": ["compute-pool up liver --gpu RTX_PRO_6000 --at-least 2 --disk 350 --setup ./prepare.sh",
+           "compute-pool up arena --cores 256 --idle 10m"],
+    "each": ["compute-pool each seeds seeds.txt --gpu RTX_5090 --count 24 --kit ./kit --out runs --timeout 20m -- ./search --seed {}",
+             "compute-pool each solve cases.txt --cores 256 --per 4cores --kit ./solver --setup 'make -j' --out solved -- ./solve {}"],
+    "wait": ["compute-pool wait seeds"],
+    "down": ["compute-pool down liver"],
     "prices": ["compute-pool prices --gpu A100", "compute-pool prices --cores 64 --mem 128"],
     "stamp": ["compute-pool stamp --owner my-job --ttl 3h --venue vast"],
     "label": ["compute-pool label vast 12345678 --owner my-job --ttl 3h"],
@@ -2849,7 +2895,7 @@ EXAMPLES = {
 }
 # Verbs agents try that are spelled otherwise here
 MEANT = {"logs": "job-logs", "log": "job-logs", "result": "job-result", "results": "job-result", "collect": "job-result",
-         "fetch": "job-result", "cancel": "job-cancel", "stop": "job-cancel", "kill": "job-cancel", "job": "job-status",
+         "fetch": "job-result", "cancel": "job-cancel", "stop": "job-cancel", "kill": "job-cancel", "rent": "up", "create": "up", "map": "each", "destroy": "down", "job": "job-status",
          "list": "ls", "ps": "jobs", "venues": "status", "credit": "status", "submit": "run", "start": "run", "price": "prices",
          "search": "prices"}
 
@@ -2907,7 +2953,13 @@ class Parser(argparse.ArgumentParser):
 
     def parse_args(self, args=None, namespace=None):
         Parser.typed = args = list(sys.argv[1:] if args is None else args)
+        command = None
+        if args[:1] == ["each"] and "--" in args:  # argparse would give everything after the file to the command
+            command = args[args.index("--") + 1:]
+            args = args[:args.index("--")]
         found, extra = self.parse_known_args(args, namespace)
+        if command:
+            found.command = command
         if extra:
             verb = self._subparsers._group_actions[0].choices[found.verb]
             flags = [f for f in verb._option_string_actions if f.startswith("--")]
@@ -2948,6 +3000,59 @@ def _job_parser(sub, verb, help_, **more):
     s.add_argument("--json", action="store_true", help="the whole record, as JSON")
     s.set_defaults(fn=cmd_job)
     return s
+
+
+def _set_parsers(sub):
+    """The verbs of a compute set. `up` and `each` say what it is made of in the same words."""
+    def more(verb, help_, fn, text):
+        s = sub.add_parser(verb, help=help_, formatter_class=argparse.RawDescriptionHelpFormatter, description=text,
+                           epilog="for example:\n  " + "\n  ".join(EXAMPLES[verb]))
+        s.add_argument("name", help="the set's name: lowercase letters, digits and '-'")
+        s.add_argument("--json", action="store_true")
+        s.set_defaults(fn=fn)
+        return s
+
+    def made_of(s):
+        g = s.add_argument_group("the machines", "asked for once; a second `up` or `each` may leave them out or change them")
+        g.add_argument("--gpu", metavar="CARD", help="one or more cards, such as RTX_5090,RTX_4090; the cheapest for the work is bought")
+        g.add_argument("--count", type=_positive_int, metavar="N", help="with --gpu: cards in all (default 1)")
+        g.add_argument("--cores", type=_positive_int, metavar="N", help="CPU threads in all, over as many machines as is cheapest")
+        g.add_argument("--at-least", dest="at_least", type=_positive_int, metavar="N", help="cards or threads each machine must have (default 1 card, or 16 threads)")
+        g.add_argument("--mem", type=_positive_float, metavar="GB", help="memory each machine must have")
+        g.add_argument("--gpu-mem", dest="gpu_mem", type=_positive_float, metavar="GB", help="memory each card must have")
+        g.add_argument("--disk", type=_positive_int, metavar="GB", help="disk on each machine (default 40)")
+        g.add_argument("--image", help="vast: the container image (default PyTorch with CUDA for cards, else Ubuntu 24.04)")
+        g.add_argument("--venue", help="vast (default), or azure for CPU machines on the credit")
+        g.add_argument("--max-price", dest="max_price", type=_positive_float, metavar="USD", help="most to pay an hour for one card or thread (default: 1.5 times the first)")
+        g.add_argument("--datacenter", action="store_true", help="vast: only hosts in a certified datacenter, for data that is not ours to show")
+        g.add_argument("--unverified", action="store_true", help="vast: also hosts vast has not checked")
+        g = s.add_argument_group("what is on them, and for how long")
+        g.add_argument("--kit", metavar="FOLDER", help="copied to ~/kit on each machine; commands start there")
+        g.add_argument("--setup", metavar="CMD|FILE", help="run once on each machine, in ~/kit, before anything else")
+        g.add_argument("--idle", metavar="TIME", help="stop a machine that did nothing for this long, and keep its disk 24 h (default 15m; `off` never)")
+        g.add_argument("--for", dest="for_", metavar="TIME", help="end the set after this long, whatever it is doing (default 3d)")
+        g.add_argument("--owner", metavar="NAME", help="who it is for, on the labels (default: the set's name)")
+        s.add_argument("--detach", action="store_true", help="return at once; `wait` picks it up again. The set goes on without this shell either way")
+
+    s = more("up", "rent machines and keep them for as long as they are used", sets.cmd_up,
+             "Rent a set of machines and keep it at its size. Returns when the first is ready, with the ssh config to reach them;\n"
+             "the rest follow once that one works. Typed again it starts what was stopped, or changes the set.")
+    made_of(s)
+    s = more("each", "run a list of commands on rented machines and bring every result home", sets.cmd_each,
+             "Run one command for each line of a file, spread over a set of machines. The same line with the same kit is never run\n"
+             "twice, so the same command typed again picks up where it stopped. A set made by `each` is ended when the list is done;\n"
+             "one made by `up` is kept. Start it in the background: it returns when there is something to act on.\n\n"
+             "A unit starts in ~/kit and writes to $OUT, which comes home as --out/<line>/ with its log and exit status (rc).\n"
+             "What it keeps in $OUT/save comes home every 2 minutes while it runs, and is there again if it has to start elsewhere.")
+    s.add_argument("units", nargs="?", help="a file with one unit a line, or -. The line replaces {} in the command given after --, or follows it; "
+                   "without a command each line is one, and without a file the command runs once")
+    s.add_argument("--out", metavar="FOLDER", help="where results go (default NAME-out)")
+    s.add_argument("--per", metavar="SHARE", help="what one unit takes: 1gpu, 0.5gpu, 4cores (default 1gpu, or 1core)")
+    s.add_argument("--timeout", type=_positive_seconds, metavar="TIME", help="the most one unit may run (default 6h)")
+    made_of(s)
+    s.set_defaults(command=[])  # after --; Parser.parse_args takes it off first
+    more("wait", "return when a set is ready, done, stopped or failed", sets.cmd_wait, "Print what happens to a set, and return when it is ready, done, stopped or failed.")
+    more("down", "end a set: its machines and their disks", sets.cmd_down, "Delete a set's machines with their disks. Results already home stay.")
 
 
 def build_parser():
@@ -3009,14 +3114,15 @@ guide: harness/data-source-clis.md, section compute-pool""")
                    "(30m, 1h; default 0), so an overrunning job can finish or be renewed with `label`")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_sweep)
-    s = sub.add_parser("run", help="run a command on a GPU for a limited time: Colab, or the Azure credit",
+    _set_parsers(sub)
+    s = sub.add_parser("run", help="run a command on a GPU for a limited time: Colab, the Azure credit, or a rented machine",
                        formatter_class=argparse.RawDescriptionHelpFormatter,
                        description="Run a command on a rented GPU for a limited time, bring back its files, and release the machine. "
                                    "Nothing outside can call the job: a model server and the script that calls it go in one job.",
                        epilog="for example:\n  " + "\n  ".join(EXAMPLES["run"]))
-    s.add_argument("--venue", default="colab", help="colab (default) or azure")
+    s.add_argument("--venue", default="colab", help="colab (default), azure, or vast (rented for the job and ended after it)")
     s.add_argument("--key", metavar="NAME", help="names the job for job-status, job-logs and job-result; the same name never starts it twice")
-    s.add_argument("--accelerator", metavar="CARD", help="colab: H100, G4, A100, L4, T4, V5E1, V6E1 (TPUs), CPU. azure: A100 (80 GB), T4 (16 GB)")
+    s.add_argument("--accelerator", metavar="CARD", help="colab: H100, G4, A100, L4, T4, V5E1, V6E1 (TPUs), CPU. azure: A100 (80 GB), T4 (16 GB). vast: any card `prices` knows")
     s.add_argument("--timeout", type=_seconds, default=600, metavar="TIME",
                    help="the most the command may run: 45m, 2h, 1d, or seconds (default 10m; colab up to 1d, azure up to 6d)")
     s.add_argument("--input", action="append", default=[], metavar="PATH",
@@ -3092,6 +3198,10 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_nebius-dump"]:
         return nebius_dump(argv[1])
+    if argv[:1] == ["_keep"]:
+        return sets.keep(argv[1])
+    if argv[:1] == ["_azure-sets"]:
+        return sets.azure_sets_dump()
     if argv[:1] == ["_azure-dump"]:
         return azure_dump()
     if argv[:1] in (["_azure-cost"], ["_azure-breakdown"]):

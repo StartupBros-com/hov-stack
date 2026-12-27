@@ -36,6 +36,9 @@ so agents never need that file, and it closes the headless traps the
                      venv); `destroy instance(s)` without -y (the vendor prints
                      "Aborted." and exits 0 when stdin is not a terminal, so a
                      forgotten -y reads as success while billing continues)
+  create once        `create instance(s)` gets --retry 1 unless --retry is given: the
+                     vendor sends a create up to three times, so an answer that is
+                     only slow can rent more than one machine
   headless defaults  --full is added unless --raw or --full is present (the
                      vendor spawns `less -R` without a TTY check and hangs
                      under a pty); --no-color is added when stdout is not a
@@ -539,6 +542,8 @@ def main(argv=None):
     env.pop("VASTAI_MANIFEST_URL", None)
     env["VASTAI_NO_UPDATE_CHECK"] = "1"
     flags = {canonical_flag(token) for token in args}
+    if words[:1] == ["create"] and words[1:2] and words[1] in ("instance", "instances") and "--retry" not in flags:
+        args = ["--retry", "1", *args]
     needs_credential = bool(words) and words[0] != "help" and "-h" not in args and not (NO_CREDENTIAL_FLAGS & flags)
     if needs_credential:
         warn_about_key_files()
