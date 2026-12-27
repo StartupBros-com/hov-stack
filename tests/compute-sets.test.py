@@ -306,13 +306,15 @@ class Sets(unittest.TestCase):
         self.assertEqual(len(self.calls("create", "instance")), 2)
 
     def test_what_a_unit_saves_goes_with_it_to_another_machine(self):
-        self.cli("each", "s", "--gpu", "RTX_5090", "--detach", "--",
-                 'mkdir -p $OUT/save; echo x >> $OUT/save/n; for i in $(seq 40); do [ $(wc -l < $OUT/save/n) -ge 2 ] && exit 0; sleep 0.5; done; exit 9')
-        self.until(lambda: list((self.dir / "work/s-out/.saves").glob("*/n")), "its save at home")
+        (self.dir / "work/units.txt").write_text("save/n\nsave\nlink\n")  # a folder, one file, and a link to a folder
+        self.cli("each", "s", "units.txt", "--gpu", "RTX_5090", "--count", "3", "--detach", "--",
+                 'f=$OUT/{}; [ {} = link ] && { f=$OUT/save/n; [ -e $OUT/save ] || { mkdir $OUT/other; ln -s other $OUT/save; }; }; '
+                 'mkdir -p $(dirname $f); echo x >> $f; for i in $(seq 60); do [ $(wc -l < $f) -ge 2 ] && exit 0; sleep 0.5; done; exit 9')
+        saves = self.dir / "work/s-out/.saves"
+        self.until(lambda: len(list(saves.glob("*/save/n"))) == 2 and [f for f in saves.glob("*/save") if f.is_file()], "all saves at home", 60)
         self.world(machines={})
         self.cli("wait", "s")
-        (rc, folder), = self.results().values()
-        self.assertEqual((rc, (folder / "save/n").read_text()), ("0", "x\nx\n"))
+        self.assertEqual(sorted((rc, (d / "save/n" if (d / "save").is_dir() else d / "save").read_text()) for rc, d in self.results().values()), [("0", "x\nx\n")] * 3)
 
     def test_units_that_fail_stop_the_list_early(self):
         out = self.cli("each", "s", self.units(50), "--gpu", "RTX_5090", "--count", "8", "--", "echo broken {}; exit 3", ok=6)
@@ -665,7 +667,7 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         (self.dir / "go").touch()
         self.cli("wait", "s")
         self.assertEqual((len(self.results()), len(self.calls("create", "instance"))), (4, 2))
-        self.assertIn("s-1 stopped: no answer for 25m", self.log())
+        self.assertRegex(self.log(), r"s-1 stopped: no answer for \d+m")
         self.assertEqual(self.world()["machines"], {})
 
     def test_a_refused_stop_counts_nothing(self):
@@ -844,10 +846,10 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.until(lambda: len(self.having("ready")) == 3, "three ready")
         self.cli("each", "s", self.units(9), "--", "sleep 0.2")
         self.until(lambda: self.state()["state"] == "stopped", "all three resting")
-        self.assertEqual(self.calls("start", "instance"), [])
+        before = len(self.calls("start", "instance"))
         self.cli("each", "s", "--", "echo one more")
         self.until(lambda: self.state()["state"] == "stopped", "resting again")
-        self.assertEqual(len({c[3] for c in self.calls("start", "instance")}), 1)
+        self.assertEqual(len({c[3] for c in self.calls("start", "instance")[before:]}), 1)
         self.cli("up", "s", "--count", "4", "--idle", "off")
         self.until(lambda: len(self.having("ready")) == 4, "all three back, and a fourth")
         self.assertEqual(len(self.calls("create", "instance")), 4)

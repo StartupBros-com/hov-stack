@@ -779,7 +779,7 @@ class Keeper:
             if kit:
                 self.rsync("--partial", f"{kit}/", f"{host}:kit/")
         for uid in ask.pop("saved"):
-            self.rsync("--mkpath", f"{self.out}/.saves/{uid}/", f"{host}:.pool/held/{uid}/save/")
+            self.rsync("--mkpath", f"{self.out}/.saves/{uid}/", f"{host}:.pool/held/{uid}/")
         reply = plain(json.loads(self.ssh(k, "python3 .pool/runner.py sync", json.dumps(ask))))
         try:  # only names we gave out: the machine's own would be paths here
             done = [u for u, _, _ in reply["done"] if u in units]
@@ -794,7 +794,7 @@ class Keeper:
             for uid in [u for u in reply["saves"] if u in units] if ask.get("fetch_saves") else []:
                 (self.out / ".saves" / uid).mkdir(parents=True, exist_ok=True)
                 with contextlib.suppress(Partly):  # it is being written, or was just replaced: the next visit has it
-                    self.rsync(f"{host}:.pool/work/{uid}/save/", f"{self.out}/.saves/{uid}/", only=["."])
+                    self.rsync("--force", f"{host}:.pool/work/{uid}/", f"{self.out}/.saves/{uid}/", only=["save/"])  # a folder, a link to one, or a file
         except (NotKept, OSError) as exc:
             reply["not_kept"] = str(exc)[:300]
         return {**reply, "digest": digest}

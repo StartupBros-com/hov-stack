@@ -395,7 +395,7 @@ def sync():
     print(json.dumps({
         "cores": round(n_cores, 2), "gpus": n_gpus, "slots": slots(load(at("conf.json"), {}), n_gpus, n_cores),
         "queued": [n.split(".", 1)[1] for n in names("queue")], "running": running, "done": done,
-        "saves": [uid for uid, _ in running if os.path.isdir(at("work", uid, "save"))],
+        "saves": [uid for uid, _ in running if os.path.exists(at("work", uid, "save"))],
         "idle": 0 if idle else round(age("busy")), "free_gb": round(disk.f_bavail * disk.f_frsize / 1e9, 1),
         "setup": None if not os.path.exists(at("setup.sh")) else {
             "rc": int(rc) if rc.isdigit() else None, "tail": (read(at("setup", "log")) or "")[-1500:]},
