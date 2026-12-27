@@ -136,8 +136,8 @@ func (d *decider) windows(run running) {
 			return
 		}
 		m := winListed.FindStringSubmatch(s.piped)
-		if m == nil && winWritten(s.piped) { // 'C:\a' | Remove-Item
-			m = []string{"", s.piped}
+		if texts, ok := winWritten(s.piped); m == nil && ok { // 'C:\a' | Remove-Item
+			m = []string{"", texts}
 		}
 		if !winRecurse.MatchString(rest) && (m == nil || !winRecurse.MatchString(m[0])) {
 			continue

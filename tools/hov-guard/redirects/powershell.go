@@ -12,7 +12,7 @@ import (
 // one text, or the texts of a list.
 type winValues struct {
 	of    map[string][]string
-	text  string          // all of it
+	text  string          // all of it, "" when that is not at hand
 	never map[string]bool // what neverGiven has said
 }
 
@@ -82,10 +82,10 @@ func (v winValues) in(statement string, piped bool) string {
 	return r.out.String() + statement[min(r.at, len(statement)):]
 }
 
-// winWritten says that a statement is nothing but texts.
-func winWritten(statement string) bool {
-	_, end, ok := newWinReader(winValues{never: map[string]bool{}}, statement, false).list(0, 0)
-	return ok && strings.TrimSpace(statement[end:]) == ""
+// winWritten gives the texts of a statement that is nothing but texts.
+func winWritten(statement string) (texts string, ok bool) {
+	values, end, ok := newWinReader(winValues{never: map[string]bool{}}, statement, false).list(0, 0)
+	return winQuotes(values), ok && strings.TrimSpace(statement[end:]) == ""
 }
 
 func (r *winReader) read(i, to int) {
@@ -366,7 +366,7 @@ func (r *winReader) neverSet(word string) bool {
 
 func (v winValues) neverGiven(name string) bool {
 	text := v.text
-	if winBrings.MatchString(text) {
+	if text == "" || winBrings.MatchString(text) {
 		return false
 	}
 	for _, at := range regexp.MustCompile(`(?i)\b`+name+`\b`).FindAllStringIndex(text, -1) {
@@ -394,7 +394,7 @@ func winRows(text string) string {
 			if row = strings.TrimRight(strings.TrimSpace(row), ", \t"); row == "" {
 				continue
 			}
-			if !winWritten(row) {
+			if _, ok := winWritten(row); !ok {
 				rows = nil
 				break
 			}
