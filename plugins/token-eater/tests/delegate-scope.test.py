@@ -119,6 +119,7 @@ OUTCOMES = {
     "rate limit": ("claude", claude_failure(429, "API Error: Request rejected (429)"), "", 1, 3, ""),
     "rate limit, status only": ("claude", claude_failure(429, "Try again later"), "", 1, 3, ""),
     "no credit": ("claude", claude_failure(400, "Credit balance is too low"), "", 1, 3, ""),
+    "nothing printed": ("claude", "", "Error: connect ECONNREFUSED\n", 1, 2, "no parseable JSON"),
     "limit named on stderr": ("claude", "", "error 429.\n", 1, 3, ""),
     "good run that mentions limits": ("claude", json.dumps(GOOD_RUN), "", 0, 0, "no changes"),
     "good run after a retry notice": ("claude", json.dumps(GOOD_RUN), "429, retrying\n", 0, 0, "no changes"),
@@ -237,6 +238,22 @@ def main():
             assert body.get("circuit_breaker", False) is (want == 3), (name, body)
             assert says in body["summary"], (name, body)
             count += 1
+
+        # jq 1.6, still shipped by some systems, exits 0 on an empty file whatever `-e` asks. An
+        # empty envelope must not read as a 429 there.
+        real_jq = (bin_dir / "jq").resolve()
+        (bin_dir / "jq").unlink()
+        (bin_dir / "jq").write_text(
+            f'#!{bash}\nfor last; do :; done\n'
+            f'if [ "$1" = -e ] && [ -f "$last" ] && [ ! -s "$last" ]; then exit 0; fi\n'
+            f'exec "{real_jq}" "$@"\n')
+        (bin_dir / "jq").chmod(0o755)
+        got = run([bash, str(ROOT / SCRIPT_DIR / "delegate-claude.sh"), str(tmp / "clean"), str(prompt), "", ""],
+                  dict(env, STUB_MODE="literal", STUB_STDOUT="", STUB_STDERR="connect ECONNREFUSED", STUB_EXIT="1"))
+        assert got.returncode == 2 and "circuit_breaker" not in json.loads(got.stdout), got
+        count += 1
+        (bin_dir / "jq").unlink()
+        (bin_dir / "jq").symlink_to(real_jq)
 
         # A run directory that cannot be made is an invoke error like the other
         # pre-flight failures: one JSON object on stdout and exit 2, never a bare

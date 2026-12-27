@@ -43,7 +43,14 @@ gh() {
 '''
 
 
-def exercise(root, tier, existing, narrative, current):
+UNFINISHED = (
+    '> [!WARNING]\n'
+    '> **stub did not report a clean finish.** This change may be incomplete, and its '
+    'self-review may not have run. **Check that it is whole before merging.**'
+)
+
+
+def exercise(root, tier, existing, narrative, current, invoke_ok='1'):
     source = (root / 'skills/token-eater/scripts/run-session.sh').read_text()
     start = source.index('# Assemble the PR body.')
     end = source.index('# Best-effort spend line', start)
@@ -55,7 +62,8 @@ def exercise(root, tier, existing, narrative, current):
                    SKILL='dry', SERVICE='stub', GATE='test --all',
                    GATE_TIER=tier, ROUNDS='2', BRANCH='test-branch',
                    ORIGIN_SLUG='fixture/repo', SERVICE_PR_BODY=str(path/'narrative'),
-                   CURRENT=str(path/'current'), EXISTING=existing)
+                   CURRENT=str(path/'current'), EXISTING=existing, INVOKE_OK=invoke_ok,
+                   INVOKE_WHY='failed: check http://10.0.0.1:1')
         result = subprocess.run(['bash', '-c', STUBS + source[start:end] + '\n:'],
                                 env=env, capture_output=True, check=True)
         body = (path / 'pr-body.md').read_bytes()
@@ -92,6 +100,26 @@ def main():
         if baseline:
             assert actual == exercise(baseline, tier, existing, narrative, current), (
                 tier, existing, narrative, current)
+        count += 1
+
+    # A service that failed after committing: the draft says so first and claims no self-review,
+    # an existing PR gets each missing banner once, and the error text never reaches either.
+    for tier, existing, current in itertools.product(
+            ['soft', 'explicit'], ['0', '1'],
+            [b'Human-edited body', UNFINISHED.encode() + b'\n\nx', BANNER.encode() + b'\n\nx',
+             (UNFINISHED + '\n\n' + BANNER + '\n\nx').encode()]):
+        body, args, _ = exercise(ROOT, tier, existing, b'Story\n', current, invoke_ok='0')
+        soft = (BANNER + '\n\n').encode() if tier == 'soft' else b''
+        assert body.startswith((UNFINISHED + '\n\n').encode() + soft), body
+        assert b'Self-reviewed by the same model' not in body
+        assert b'10.0.0.1' not in body + args
+        if existing == '1':
+            want = b''
+            if UNFINISHED.encode() not in current:
+                want += (UNFINISHED + '\n\n').encode()
+            if tier == 'soft' and BANNER.encode() not in current:
+                want += soft
+            assert args == b'' if not want else args.endswith(b'--body\0' + want + current + b'\0'), (tier, current, args)
         count += 1
     print(f'PASS: {count} session banner cases' + (' with exact baseline parity' if baseline else ''))
 

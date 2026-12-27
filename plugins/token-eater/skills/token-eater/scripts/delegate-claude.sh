@@ -64,7 +64,8 @@ credits_exhausted() {
 # --- isolate the JSON envelope (skip any leading warning lines) ---
 ENV="$RUNDIR/envelope.json"
 awk 'f||/^[[:space:]]*\{/{f=1; print}' "$ENVRAW" > "$ENV"
-if ! { command -v jq >/dev/null && jq -e . "$ENV" >/dev/null 2>&1; }; then
+# (-s: jq 1.6 exits 0 on an empty file, whatever the filter.)
+if ! { [ -s "$ENV" ] && command -v jq >/dev/null && jq -e . "$ENV" >/dev/null 2>&1; }; then
   # No envelope: whatever claude printed is the error.
   [ "$CLAUDE_EXIT" -ne 0 ] && grep -qiE "$CB_REGEX" "$ENVRAW" "$ERRLOG" 2>/dev/null && credits_exhausted
   printf '{"adapter":"claude","ok":false,"claude_exit":%s,"summary":"claude produced no parseable JSON envelope; see %s"}\n' "$CLAUDE_EXIT" "$ERRLOG"

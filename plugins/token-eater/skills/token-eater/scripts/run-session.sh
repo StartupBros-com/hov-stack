@@ -544,8 +544,20 @@ if [ "$GATE_TIER" = soft ]; then _gate_line="no automated gate - **AI-reviewed o
 SOFT_GATE_BANNER='> [!WARNING]
 > **This project has no automated tests/typecheck, so token-eater could not machine-verify this change.** An AI review ran, but nothing here proves it was thorough. **Read the diff carefully before merging.**'
 
+# A service that failed after committing (an outage or a rate limit mid-run) still leaves work worth a
+# draft, but not one that claims to be finished and self-reviewed. Its error text stays in the local
+# output: it can name a private gateway, and the PR may be public.
+UNFINISHED_BANNER="> [!WARNING]
+> **$SERVICE did not report a clean finish.** This change may be incomplete, and its self-review may not have run. **Check that it is whole before merging.**"
+_review_line="Self-reviewed by the same model (up to $ROUNDS round(s))"
+[ "${INVOKE_OK:-1}" = 0 ] && _review_line="$SERVICE did not report a clean finish, so its self-review may not have run"
+
 PR_BODY_FILE="$LOG/pr-body.md"
 {
+  # (0) the service failed part-way - engine-owned safety flag
+  if [ "${INVOKE_OK:-1}" = 0 ]; then
+    printf '%s\n\n' "$UNFINISHED_BANNER"
+  fi
   # (1) soft-tier banner - engine-owned safety flag, always first
   if [ "$GATE_TIER" = soft ]; then
     printf '%s\n\n' "$SOFT_GATE_BANNER"
@@ -560,8 +572,8 @@ PR_BODY_FILE="$LOG/pr-body.md"
   fi
   # (3) provenance + caveats footer - engine-owned
   printf -- '---\n'
-  printf '<sub>🤖 Opened as a **draft** by [token-eater](https://github.com/StartupBros-com/hov-stack/tree/main/plugins/token-eater) via **%s** running `/%s` - %s. Self-reviewed by the same model (up to %s round(s)); **run your own independent review before merging.** Nothing was merged.</sub>\n' \
-    "$SERVICE" "$SKILL" "$_gate_line" "$ROUNDS"
+  printf '<sub>🤖 Opened as a **draft** by [token-eater](https://github.com/StartupBros-com/hov-stack/tree/main/plugins/token-eater) via **%s** running `/%s` - %s. %s; **run your own independent review before merging.** Nothing was merged.</sub>\n' \
+    "$SERVICE" "$SKILL" "$_gate_line" "$_review_line"
 } > "$PR_BODY_FILE"
 
 PR_URL="$(gh pr list --repo "$ORIGIN_SLUG" --head "$BRANCH" --json url --jq '.[0].url' 2>/dev/null || true)"
@@ -572,17 +584,25 @@ if [ -z "$PR_URL" ]; then
               --title "$PR_TITLE" \
               --body-file "$PR_BODY_FILE" \
               2>>"$LOG/pr.log" || true)"
-elif [ "$GATE_TIER" = soft ]; then
+elif [ "$GATE_TIER" = soft ] || [ "${INVOKE_OK:-1}" = 0 ]; then
   # A PR already existed (a retry, or one a worker opened despite the recipe). We won't clobber a
-  # human-edited body, but the soft-tier "no automated tests" banner is a SAFETY invariant - ensure it
-  # is present, prepending it only if it isn't already there.
+  # human-edited body, but the banners are a SAFETY invariant - ensure each that applies is present,
+  # prepending it only if it isn't already there.
   _cur="$(gh pr view "$PR_URL" --repo "$ORIGIN_SLUG" --json body --jq '.body' 2>/dev/null || true)"
-  case "$_cur" in
-    *"could not machine-verify this change"*) : ;;   # banner already present - leave the body as-is
-    *) gh pr edit "$PR_URL" --repo "$ORIGIN_SLUG" --body "$SOFT_GATE_BANNER
+  _new="$_cur"
+  if [ "$GATE_TIER" = soft ]; then
+    case "$_cur" in *"could not machine-verify this change"*) : ;; *) _new="$SOFT_GATE_BANNER
 
-$_cur" >/dev/null 2>&1 || true ;;
-  esac
+$_new" ;; esac
+  fi
+  if [ "${INVOKE_OK:-1}" = 0 ]; then
+    case "$_cur" in *"did not report a clean finish"*) : ;; *) _new="$UNFINISHED_BANNER
+
+$_new" ;; esac
+  fi
+  if [ "$_new" != "$_cur" ]; then   # every banner already present - leave the body as-is
+    gh pr edit "$PR_URL" --repo "$ORIGIN_SLUG" --body "$_new" >/dev/null 2>&1 || true
+  fi
 fi
 [ -z "$PR_URL" ] && { echo "token-eater: changes ready but could not open a PR (see $LOG/pr.log). Branch kept: $BRANCH"; exit 5; }
 
@@ -604,6 +624,7 @@ if [ "$GATE_TIER" = soft ]; then
 else
   echo "  gate:     GREEN ($COMMITS commit/s, $GATE_TIER: $GATE)"
 fi
+[ "$INVOKE_OK" = 0 ] && echo "  service:  $SERVICE did not finish cleanly${INVOKE_WHY:+: $INVOKE_WHY}; the PR says so"
 [ -n "$SPEND_LINE" ] && echo "$SPEND_LINE"
 echo "  review:   run /ce-code-review + your frontier-model review on the PR before merging."
 echo "  worktree: $WORKTREE (remove with: bash $HERE/wt.sh cleanup $REPO $WORKTREE keep)"
