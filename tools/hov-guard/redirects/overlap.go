@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -63,6 +64,7 @@ func (d *decider) sensitiveTruncation(r *syntax.Redirect, sh *shell) bool {
 	if !fixed {
 		name = homePath(parts)
 	}
+	up := strings.Contains("/"+name+"/", "/../") // through a link that leads anywhere
 	if name == "" || strings.ContainsRune(name, elsewhere) || strings.HasSuffix(name, "/") {
 		return false
 	}
@@ -74,9 +76,15 @@ func (d *decider) sensitiveTruncation(r *syntax.Redirect, sh *shell) bool {
 	} else {
 		name = path.Clean(name)
 	}
-	// Nothing there to erase. A new key or Git file does more than hold text.
-	if _, err := os.Lstat(name); (d.plugin || path.Base(name) == ".env") && fixed && path.IsAbs(name) && errors.Is(err, fs.ErrNotExist) {
-		return false
+	// Nothing there to erase. A new Git file or key that is let in does more than hold text.
+	there := name
+	if !fixed && d.homeVar != "" && !d.homeless {
+		there = path.Join(d.homeVar, name)
+	}
+	if _, err := os.Lstat(there); path.IsAbs(there) && errors.Is(err, fs.ErrNotExist) {
+		if fixed && (d.plugin || path.Base(name) == ".env") || !up && !takesEffect(there) && !replaces.MatchString(d.typed) {
+			return false
+		}
 	}
 	// A linked worktree's .git is itself a file.
 	switch path.Base(name) {
@@ -84,6 +92,23 @@ func (d *decider) sensitiveTruncation(r *syntax.Redirect, sh *shell) bool {
 		return true
 	}
 	return sensitiveFile(name)
+}
+
+// replaces finds a command that can put another file where there is none yet.
+var replaces = regexp.MustCompile(`\b(?:ln|mv|cp|link|install|rename|rsync)\b`)
+
+// takesEffect reports a file of Git's own, or one that SSH acts on by its name alone.
+func takesEffect(name string) bool {
+	if strings.Contains(name, "/.git/") {
+		return true
+	}
+	switch path.Base(name) {
+	case ".git", "authorized_keys", "authorized_keys2":
+		return true
+	case "config", "rc", "environment":
+		return path.Base(path.Dir(name)) == ".ssh"
+	}
+	return false
 }
 
 type fileAccess uint8

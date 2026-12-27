@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -103,6 +104,7 @@ type decider struct {
 	homeless bool               // the script sets HOME itself, so ~ and $HOME are not known
 	cdpath   bool               // CDPATH is set, so a cd to a plain name may go somewhere else
 	unread   string             // the scripts nobody could read, "" when all were read
+	broken   string             // where the first of them stops being shell, and why
 	unseen   bool               // one of them runs where the stand-in is not on PATH
 	busy     bool               // the command has run something that could write a Terraform plan
 	unsteady map[string]bool    // the variables whose value cannot be followed, see vars.go
@@ -236,9 +238,15 @@ func (d *decider) decide(req request) answer {
 		d.script(req.Command, sh)
 		d.ruledText(d.unread)
 		if d.unread != "" && (d.unseen || uncoveredIn(d.unread)) {
-			d.refuse(answer{Rule: ruleUnread}, refused,
-				"hov-guard could not read part of this command as shell and cannot confirm that a runtime check covers it.",
-				"Run that step as a command of its own, written plainly.")
+			what := "hov-guard could not read part of this command as shell and cannot confirm that a runtime check covers it."
+			if d.broken != "" {
+				what = "hov-guard could not read this as shell, " + d.broken + ", so it cannot tell what this would remove."
+			}
+			how := "Run that step as a command of its own, written plainly."
+			if d.broken != "" {
+				how = "If a quote closes too early there, such as an apostrophe inside '...', mend it. Or write the script to a file and run that."
+			}
+			d.refuse(answer{Rule: ruleUnread}, refused, what, how)
 		}
 		// The judgements nothing repeats go first, so running out of time on the
 		// others can allow the command.
@@ -339,6 +347,13 @@ func (d *decider) script(text string, sh *shell) {
 	defer func() { sh.src = outer }()
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(text), "")
 	if err != nil {
+		var at syntax.ParseError
+		if errors.As(err, &at) && d.broken == "" {
+			d.broken = fmt.Sprintf("line %d, column %d: %s", at.Pos.Line(), at.Pos.Col(), at.Text)
+			if sh.depth > 0 {
+				d.broken = "in the script it hands to a shell, " + d.broken
+			}
+		}
 		d.lose(text, sh.skipReason())
 		return
 	}

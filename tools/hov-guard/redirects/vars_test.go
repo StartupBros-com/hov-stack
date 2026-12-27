@@ -172,6 +172,47 @@ func TestDecideNewSecretsFile(t *testing.T) {
 	}
 }
 
+// So with a file for SSH, but not one that it or Git acts on by its name alone.
+func TestDecideNewFileInAKeyFolder(t *testing.T) {
+	l := newLab(t)
+	t.Setenv("HOME", l.home)
+	for command, rule := range map[string]string{
+		`echo "Host box" > ~/.ssh/box.conf`:                              "",
+		`ssh-keyscan box > "$HOME/.ssh/hosts.d/box"`:                     "",
+		`echo "Host box" > {home}/.ssh/box.conf`:                         "",
+		`cd ~/.ssh && echo "Host box" > box.conf`:                        "",
+		`echo x > ~/.ssh/id`:                                             "protected_write",
+		`cd ~/.ssh && echo x > id`:                                       "protected_write",
+		`echo x > ~/.ssh/config`:                                         "protected_write",
+		`echo x > {home}/.ssh/authorized_keys`:                           "protected_write",
+		`echo x > {repo}/.git/hooks/pre-push`:                            "protected_write",
+		`HOME={root}/data; echo x > ~/.ssh/box.conf`:                     "protected_write",
+		`echo "Host box" > ~/.ssh/box.conf; echo x > "$HOME/.ssh/id"`:    "protected_write",
+		`ssh box 'echo x > ~/.ssh/id'; echo "Host box" > ~/.ssh/box.new`: "",
+		`echo x > ~/away/../.ssh/box.conf`:                               "protected_write",
+		`cp a.txt b.txt; echo A=1 > .env`:                                "",
+		`mkdir -p link && echo A=1 > {root}/.env`:                        "",
+		`ln -s id ~/.ssh/also; echo x > ~/.ssh/also`:                     "protected_write",
+		`mv ~/.ssh/id ~/.ssh/was; echo x > ~/.ssh/was`:                   "protected_write",
+	} {
+		if a := newDecider().decide(request{Command: l.fill(command), Cwd: l.root}); a.Rule != rule {
+			t.Errorf("%s: got %q, want %q", command, a.Rule, rule)
+		}
+	}
+	for command, rule := range map[string]string{ // as the plugin asks
+		`echo "Host box" > ~/.ssh/box.conf`:     "",
+		`echo x > ~/.ssh/config`:                "protected_write",
+		`echo x > "$HOME/.ssh/authorized_keys"`: "protected_write",
+		`echo x > ~/.ssh/id`:                    "protected_write",
+	} {
+		d := newDecider()
+		d.plugin = true
+		if a := d.decide(request{Command: l.fill(command), Cwd: l.root}); a.Rule != rule {
+			t.Errorf("plugin: %s: got %q, want %q", command, a.Rule, rule)
+		}
+	}
+}
+
 func TestDecideFrameworks(t *testing.T) {
 	defer func(was func() bool) { contained = was }(contained)
 	contained = func() bool { return true }

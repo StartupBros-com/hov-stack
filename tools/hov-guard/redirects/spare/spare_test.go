@@ -25,7 +25,9 @@ func shop(t *testing.T) string {
 	old, slack := scratch, early
 	scratch = func(path string) (bool, bool) { return strings.Contains(path, "/work/tmp/"), false }
 	early = 0
-	t.Cleanup(func() { scratch, early = old, slack })
+	aside := tidy
+	tidy = sweep // at once, not in a process of its own
+	t.Cleanup(func() { scratch, early, tidy = old, slack, aside })
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -665,28 +667,179 @@ func TestSweep(t *testing.T) {
 	}
 }
 
-func TestCeiling(t *testing.T) {
+// limit sets one for a test.
+func limit(t *testing.T, what *int64, to int64) {
+	old := *what
+	*what = to
+	t.Cleanup(func() { *what = old })
+}
+
+// marks are the files that say when the copies were last swept, set to that long ago.
+func marks(t *testing.T, ago time.Duration) string {
+	t.Helper()
+	found, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", ".swept"))
+	if len(found) != 1 {
+		t.Fatal(found)
+	}
+	at := time.Now().Add(-ago)
+	os.Chtimes(found[0], at, at)
+	return filepath.Dir(found[0])
+}
+
+// An agent was told that these stay for two weeks. When they are too many all the same, the
+// largest go: the ones left are as many as can be.
+func TestTheLargestLossGoesFirst(t *testing.T) {
 	top := shop(t)
-	old := ceiling
-	ceiling = 8000
-	t.Cleanup(func() { ceiling = old })
-	first := ""
-	for _, name := range []string{"a", "b", "c", "d"} {
-		put(t, top, name+".csv", strings.Repeat(name, 3000)+"\n")
-		said := around(t, "s", top, "python3 -c 'import glob, os; [os.remove(f) for f in glob.glob(\"*.csv\")]'")
-		if first == "" {
-			first = back.FindStringSubmatch(said)[1]
+	limit(t, &promised, 60000)
+	said := map[string]string{}
+	for name, size := range map[string]int{"a": 3000, "b": 60000, "c": 30000, "d": 3000} {
+		put(t, top, name+".csv", strings.Repeat(name, size))
+		said[name] = around(t, "s", top, "python3 -c 'import glob, os; [os.remove(f) for f in glob.glob(\"*.csv\")]'")
+		if !strings.Contains(said[name], "kept for two weeks") {
+			t.Fatalf("%s: %q", name, said[name])
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
-	restores, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "shop-*", "taken", "*", "restore"))
-	if len(restores) == 0 || len(restores) == 4 {
-		t.Fatalf("%d of 4 are left", len(restores))
-	}
-	for _, path := range restores {
-		if strings.Contains(first, path) {
-			t.Fatal("the oldest is still there")
+	sweep(marks(t, 0))
+	for name, left := range map[string]bool{"a": true, "b": false, "c": true, "d": true} {
+		_, err := os.Stat(strings.Trim(back.FindStringSubmatch(said[name])[1], "sh '"))
+		if (err == nil) != left {
+			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// Copies that can be made again go first, then the losses nobody was told of; those of a
+// checkout where a file is gone unseen stay longer, and at a command that runs nothing goes.
+func TestWhatGoesFirst(t *testing.T) {
+	base := filepath.Dir(shop(t))
+	now := time.Now()
+	put(t, base, "copies/x", "")
+	store := filepath.Join(base, "copies", "store")
+	for name, state := range map[string]string{
+		"idle":   `{"top":"` + base + `/shop","files":{"app.ts":{"s":1000}}}`,
+		"orphan": `{"top":"` + base + `/shop","files":{"gone.txt":{"s":1000}}}`,
+		"recent": `{"top":"` + base + `/shop","files":{"app.ts":{"s":1000}}}`,
+		"atwork": fmt.Sprintf(`{"top":"%s/shop","files":{},"busy":[{"by":"s","command":"make","from":%d}]}`, base, now.UnixNano()),
+		"locked": `{"top":"` + base + `/shop","files":{"app.ts":{"s":1000}}}`,
+	} {
+		put(t, store, name+"/files/x", strings.Repeat("x", map[string]int{"idle": 4000, "orphan": 800}[name]+100))
+		put(t, store, name+"/state.json", state)
+		at := now.Add(-3 * time.Hour)
+		if name == "recent" {
+			at = now
+		}
+		os.Chtimes(filepath.Join(store, name, "state.json"), at, at)
+	}
+	put(t, store, "idle/taken/1-quiet/files/y", strings.Repeat("y", 2000))
+	put(t, store, "idle/"+givenUp+"/left", "by a sweep that was cut off")
+	free := lock(filepath.Join(store, "locked", "lock"), 0)
+	defer free()
+	for _, c := range []struct {
+		most int64
+		left string
+	}{
+		{7300, "atwork idle locked orphan quiet recent"},
+		{7000, "atwork locked orphan quiet recent"},
+		{3000, "atwork locked orphan recent"},
+		{1000, "atwork locked recent"},
+		{290, "atwork locked"},
+		{10, "atwork locked"},
+	} {
+		limit(t, &ceiling, c.most)
+		sweep(store)
+		var have []string
+		for _, name := range []string{"atwork", "idle", "locked", "orphan", "quiet", "recent"} {
+			path := filepath.Join(store, name, "files", "x")
+			if name == "quiet" {
+				path = filepath.Join(store, "idle", "taken", "1-quiet", "files", "y")
+			}
+			if _, err := os.Stat(path); err == nil {
+				have = append(have, name)
+			}
+		}
+		if got := strings.Join(have, " "); got != c.left {
+			t.Fatalf("at most %d: %q are left, want %q", c.most, got, c.left)
+		}
+	}
+}
+
+// No command waits for a sweep, and with too many copies there is not one at every command.
+func TestWhenItSweeps(t *testing.T) {
+	top := shop(t)
+	swept := 0
+	tidy = func(string) { swept++ }
+	for i, step := range []struct {
+		ago  time.Duration
+		size string
+		want int
+	}{
+		{0, "", 1}, // there has been none
+		{59 * time.Minute, "", 1},
+		{61 * time.Minute, "", 2},
+		{0, "9000", 2},
+		{9 * time.Minute, "9000", 2},
+		{11 * time.Minute, "9000", 3},
+		{11 * time.Minute, "7000", 3},
+	} {
+		if i > 0 {
+			store := marks(t, step.ago)
+			if step.size != "" {
+				limit(t, &ceiling, 8000)
+				os.WriteFile(filepath.Join(store, ".size"), []byte(step.size), 0o600)
+			}
+		}
+		Before(Event{Session: "s", Command: "make", Cwd: top})
+		Before(Event{Session: "s", Command: "make", Cwd: top})
+		if swept != step.want {
+			t.Fatalf("%d: swept %d times, want %d", i, swept, step.want)
+		}
+	}
+}
+
+// A sweep runs beside the commands, so it can come upon one that is copying.
+func TestSweepLeavesACommandAlone(t *testing.T) {
+	top := shop(t)
+	tidy = func(string) {}
+	around(t, "s", top, "touch x")
+	store := filepath.Dir(marks(t, 0) + "/.swept")
+	dir := folder(store, top)
+	old := time.Now().Add(-stays - time.Hour)
+	idle := func() {
+		os.Remove(filepath.Join(dir, "taken"))
+		if err := os.Chtimes(filepath.Join(dir, "state.json"), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idle()
+	free := lock(filepath.Join(dir, "lock"), 0)
+	sweep(store)
+	if _, err := os.Stat(filepath.Join(dir, "files", ".env")); err != nil {
+		t.Fatal("removed the copies of a command at work")
+	}
+	free()
+	around(t, "s", top, "touch x")
+	if giveUp(dir, old, dir, dir+"-gone") {
+		t.Fatal("removed the copies that a command has just made")
+	}
+	idle()
+	free = lock(filepath.Join(dir, "lock"), 0)
+	next := make(chan func())
+	go func() { next <- lock(filepath.Join(dir, "lock"), waiting) }()
+	time.Sleep(50 * time.Millisecond) // it waits for the lock, and the folder goes meanwhile
+	os.Rename(dir, dir+"-gone")
+	free()
+	if free = <-next; free == nil || lock(filepath.Join(dir, "lock"), 0) != nil {
+		t.Fatal("the command that waited holds no lock that counts")
+	}
+	free()
+	os.RemoveAll(dir)
+	os.Rename(dir+"-gone", dir)
+	sweep(store)
+	if left, _ := filepath.Glob(filepath.Join(store, "*shop*")); len(left) > 0 {
+		t.Fatalf("left %v", left)
+	}
+	if name := filepath.Base(folder(store, "/work/"+givenUp)); strings.HasPrefix(name, givenUp) {
+		t.Fatalf("a checkout has the name of what is removed: %s", name)
 	}
 }
 
@@ -701,11 +854,8 @@ func TestCeilingKeepsLosses(t *testing.T) {
 	shell(t, other, "git init -q")
 	put(t, other, "new.csv", strings.Repeat("n", 7000)+"\n")
 	around(t, "s", other, "touch x")
-	old := ceiling
-	ceiling = 8000
-	t.Cleanup(func() { ceiling = old })
-	marks, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", ".swept"))
-	os.Remove(marks[0])
+	limit(t, &ceiling, 6000)
+	marks(t, time.Hour)
 	around(t, "s", top, "touch x")
 	if left, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", "other-*", "files")); len(left) != 0 {
 		t.Error("nothing was given up")
@@ -721,16 +871,13 @@ func TestCeilingKeepsTheProjectAtWork(t *testing.T) {
 	top := shop(t)
 	put(t, top, "lost.csv", strings.Repeat("l", 7900)+"\n")
 	around(t, "s", top, "python3 -c 'import glob, os; [os.remove(f) for f in glob.glob(\"*.csv\")]'")
-	old := ceiling
-	ceiling = 8000
-	t.Cleanup(func() { ceiling = old })
-	marks, _ := filepath.Glob(filepath.Join(os.Getenv(Switch), "hov-guard-*", ".swept"))
+	limit(t, &ceiling, 10)
 	for _, after := range []bool{true, false} { // and for an agent with no hook after
 		put(t, top, ".env", "TOKEN=first\n")
 		ev := Event{Session: "s", Command: "python3 tidy.py", Cwd: top}
 		Before(ev)
 		os.Remove(filepath.Join(top, ".env"))
-		os.Remove(marks[0])
+		marks(t, time.Hour)
 		if !after {
 			ev.Command = "touch x"
 			Before(ev)

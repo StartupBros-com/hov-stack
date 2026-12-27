@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,6 +112,11 @@ func TestDecideSQLBodiesAndShellExamples(t *testing.T) {
 }
 
 func TestDecideDirectEffects(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := errors.Join(os.Mkdir(home+"/.ssh", 0o700), os.WriteFile(home+"/.ssh/private_sample", []byte("key\n"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
 	for _, cmd := range []string{
 		`> .git/HEAD`, `: >| .git`, `echo x 2>repo/.git/config`, `printf x &> ~/.ssh/authorized_keys`,
 		`cat > "$HOME/.ssh/private_sample"`, `sh -c 'printf x > .netrc'`, `printf x > .env`,
@@ -639,6 +645,21 @@ func TestDecideScriptsTheOuterShellFillsIn(t *testing.T) {
 		a := l.decider().decide(request{Command: command, Cwd: l.root})
 		if a.Decision != decision || a.Rule != ruleUnread {
 			t.Errorf("%q gave %s %q, want %s %q", command, a.Decision, a.Rule, decision, ruleUnread)
+		}
+	}
+}
+
+// The agent is told where the script stops being one.
+func TestDecideSaysWhereItIsBroken(t *testing.T) {
+	for command, where := range map[string]string{
+		"cd /srv\nrm -rf 'it's gone' && ls": "could not read this as shell, line 2, column 18: reached EOF without closing quote `'`, so",
+		"ls\nrm -rf $(old) x)":              "could not read this as shell, line 2, column 16: ",
+		`bash -c "rm -rf 'x"`:               "could not read this as shell, in the script it hands to a shell, line 1, column 8: ",
+		`sudo bash -c $'rm -rf /x\n'`:       "could not read part of this command",
+	} {
+		a := newDecider().decide(request{Command: command, NoStandIn: true})
+		if a.Rule != ruleUnread || !strings.Contains(a.Message, where) {
+			t.Errorf("%q: %s %q", command, a.Rule, a.Message)
 		}
 	}
 }

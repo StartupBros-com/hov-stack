@@ -243,7 +243,7 @@ A pattern is a [Go regular expression](https://pkg.go.dev/regexp/syntax) (no loo
 
 A rules file with a mistake in it refuses the commands it could be about and says what is wrong. So does a missing checker. A file that is there and cannot be opened holds nothing, and the hook says so on stderr.
 
-**Redirects.** The check compares literal paths and repeated quoted parameters with fixed suffixes. It recognizes `<` and [selected filter operands](#offline-bash-assessment). It also checks literal and home-relative destinations named `.git`, files under `.git/` or `.ssh/`, and files named `.env`, `.netrc`, `.git-credentials`, `.pgpass` or `authorized_keys`. These names are protected even if a file does not exist yet, with one exception: a new `.env` where there is none goes through, and so does one of these names in a folder the command itself made with `mkdir` or `mktemp -d`. Appends, descriptor copies, unrelated variable paths and quoted examples are not evidence of truncation. The checker does not resolve aliases, hard links or symlinks for this comparison.
+**Redirects.** The check compares literal paths and repeated quoted parameters with fixed suffixes. It recognizes `<` and [selected filter operands](#offline-bash-assessment). It also checks literal and home-relative destinations named `.git`, files under `.git/` or `.ssh/`, and files named `.env`, `.netrc`, `.git-credentials`, `.pgpass` or `authorized_keys`. Where there is no file yet, nothing can be erased and the write goes through, and so it does in a folder the command itself made with `mkdir` or `mktemp -d`. A new file that Git or SSH acts on by its name alone is still refused (in the plugin only when it is named by `~` or `$HOME`): anything under `.git/`, `authorized_keys`, and `config`, `rc` or `environment` in `.ssh`. So is one behind a `..`, or in a command that also links, moves or copies files, as another file can be there by then. Appends, descriptor copies, unrelated variable paths and quoted examples are not evidence of truncation. The checker does not resolve aliases, hard links or symlinks for this comparison.
 
 **A command's own variables.** `B=/srv/app/build; rm -rf "$B"` is read as if the path were written out. That holds for a variable the command has set to plain text by then. It does not hold for one that it also sets in a function, by `read`, `export -n`, `declare` with flags, arithmetic and the like, for one whose value depends on a branch or a loop, or for one that comes from outside, apart from `$HOME` and Claude Code's own `CLAUDE_JOB_DIR` and `CLAUDE_PROJECT_DIR`. A folder made by `D=$(mktemp -d)` is the script's own for a write, and stays unknown for a recursive removal: with a full disk `D` is empty. A pattern in the last part of a path (`rm -rf "$B"/*.log`) is read as the names it matches at that moment.
 
@@ -328,8 +328,12 @@ If the checker is missing, broken or slower than five seconds, the hook refuses 
 | One checkout | 1,000 files and 200 MB, the smallest first |
 | One folder outside any checkout | 50 MB, and only for the command that names it |
 | Time | 1 s to list a checkout; one that takes longer is left out for ten minutes. 2 s to copy in one checkout, 4 s for all of them before one command |
-| All copies on the machine | 2 GB, those that can be made again go before files that are lost; nothing is copied while the disk has less than 1 GB free |
+| What an agent was told of | 5 GB on the machine; over that, the largest go first |
+| All other copies | 2 GB on the machine. First go those of a checkout nobody has looked at for an hour and where every file is still there, then losses nobody was told of; at a checkout where a command is running nothing goes |
+| Disk | nothing is copied while it has less than 1 GB free |
 | How long | two weeks |
+
+Once an hour, or sooner when there are too many, `redirects --tidy` removes what is past its time or over the limit. A command starts it and does not wait for it: with 32,000 copies on a busy disk it takes about eight seconds.
 
 Outside a checkout, only what a delete names is copied: a file there that a command writes over is not. Folders a build or an installer makes again (`node_modules`, `dist`, `.venv` and the like) are left out, and so are the system's temporary folders, caches, the trash, `.pid` and `-shm` files, and names with a line break in them. A folder named `tmp` below the home folder is covered.
 
