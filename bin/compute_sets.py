@@ -17,7 +17,8 @@ Rules that came from rentals that went wrong:
   - a create is asked once. Its answer can be lost, and a refused one can still leave a machine, so
     the attempt is written down first and the vendor's list decides
   - a failed or empty read ends nothing; when every machine is silent at once, the fault is here
-  - a machine someone keeps is stopped, never deleted, when it goes idle: its disk may be the only copy
+  - a machine someone keeps is stopped, never deleted, until they say `down`: its disk may be the only copy
+  - a rented host is a stranger: what it answers is checked, and it names no path here
 """
 import contextlib
 import fcntl
@@ -57,20 +58,21 @@ CUT_WAIT = 10 * 60        # a machine its host stopped may come back
 PROVE_WAIT = 5 * 60       # a first unit that runs this long has shown enough
 AT_ONCE = 8               # creates in one round
 TRIES = 2                 # runs of a unit that exits with an error
+HOME_LIMIT = 10 * 60      # results that cannot be written here: after this, machines with nothing to run are stopped
+DOUBT = 15 * 60           # a list in which everything of ours is missing at once is believed after this long
 LOSSES = 4                # machines a unit may lose before it is taken for the cause
 BROKE = 0.5               # vast stops everything at about zero
 FINAL = ("succeeded", "failed", "timeout", "cancelled", "ended")
 LIVE = ("buying", "booting", "ready", "cut")
 
 # Not put on a rented machine: its host can read everything there
-LEFT_HOME = (".git", "__pycache__", ".venv", "node_modules", ".env", ".env.*", "*.pem", "id_rsa*", "id_ed25519*", ".secrets",
-             "credentials.json", ".aws", ".ssh")
+LEFT_HOME = (".git", "__pycache__", ".venv", "node_modules", ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ecdsa*",
+             "id_ed25519*", ".secrets", "credentials.json", ".aws", ".ssh", ".gnupg", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials")
 # Rough speed of one thread, to choose the first machine; after that the job's own units decide.
 # Offers of one CPU differ more in price than these differ in speed.
 SPEEDS = ((r"\bPhi\b", .15), (r"EPYC 9\d\d5", 1.3), (r"EPYC 9", 1.1), (r"EPYC 7\w\w3", .9), (r"EPYC 7\w\w2", .75), (r"EPYC", .6),
           (r"Ryzen \w+ (?:PRO )?[79]\d{3}|Threadripper.* [79]\d{3}", 1.3), (r"Ryzen|Threadripper", .9), (r"i[579]-1[2-9]", 1.1),
           (r"E5-.*v2", .5), (r"E5-.*v3", .55), (r"E5-", .6), (r"Gold|Platinum|Silver", .65))
-
 
 
 def thread_speed(cpu):
@@ -101,9 +103,28 @@ def read_json(path, default=None):
         return default
 
 
+def clear(path):
+    """Delete a folder of ours, folders without write permission in it included."""
+    if path.is_symlink() or path.is_file():
+        return path.unlink()
+    for folder, _, _ in os.walk(path):
+        with contextlib.suppress(OSError):
+            os.chmod(folder, 0o700)
+    if path.exists():
+        shutil.rmtree(path)
+
+
+def exit_status(folder):
+    """What a unit's folder says it ended with; None when it is not there or not whole."""
+    try:
+        return int((folder / "rc").read_text().strip() or 1)
+    except (OSError, ValueError):
+        return None
+
+
 @contextlib.contextmanager
 def held(path, wait=True):
-    """An exclusive lock on a file; yields False when it is taken and `wait` is false."""
+    """An exclusive lock on a file, given as that file; False when it is taken and `wait` is false."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
         try:
@@ -111,7 +132,7 @@ def held(path, wait=True):
         except BlockingIOError:
             yield False
             return
-        yield True
+        yield f
 
 
 class Home:
@@ -125,15 +146,32 @@ class Home:
         return read_json(self.dir / "spec.json")
 
     def state(self):
-        return read_json(self.dir / "state.json") or {}
+        """What the keeper last wrote. One that cannot be read counts as none: the keeper rebuilds it."""
+        try:
+            return read_json(self.dir / "state.json") or {}
+        except ValueError:
+            return {}
 
-    def units(self):
-        """[uid, folder name, command] in the order they were given."""
+    def units(self, spec):
+        """{uid: (folder name, command, exit status or None, whether the last command named it)} of everything
+        asked for, in that order. What is above line `from` of the file counts only if it succeeded: its kit was
+        changed since, or nothing in its list worked."""
+        found, listing = {}, spec.get("list")
+        with contextlib.suppress(FileNotFoundError), open(self.dir / "units.jsonl", encoding="utf-8") as f:
+            for i, line in enumerate(f) if listing else []:
+                with contextlib.suppress(ValueError):  # a line cut short by a crash was never confirmed to anyone
+                    uid, folder, cmd = json.loads(line)
+                    rc = exit_status(Path(listing["out"]) / folder)
+                    if rc == 0 or i >= listing["from"]:
+                        found[uid] = (folder, cmd, rc, i >= listing["at"])
+        return found
+
+    def lines(self):
         try:
             with open(self.dir / "units.jsonl", encoding="utf-8") as f:
-                return [json.loads(line) for line in f if line.strip()]
+                return sum(1 for _ in f)
         except FileNotFoundError:
-            return []
+            return 0
 
     def kept(self):
         """Whether a keeper is running."""
@@ -176,7 +214,7 @@ def shared(name, age, read):
 
 
 class Vast:
-    guard, user = "vast", "root"
+    guard, user, cards, total = "vast", "root", True, 0
 
     def __init__(self, venue):
         self.venue, self.tool = venue, pool.tool_argv(venue)
@@ -197,7 +235,7 @@ class Vast:
         for price, o, _ in (tiers[0][1] if tiers else []):
             amount = pool._float(o.get(size))
             ends = o.get("end_date") or math.inf
-            if amount and ends > time.time() + 6 * 3600:
+            if (amount or 0) >= spec["at_least"] and ends > time.time() + 6 * 3600:
                 model = o.get("gpu_name") if gpu else " ".join((o.get("cpu_name") or "CPU").split())
                 found.append({"offer": str(o["id"]), "host": f"vast-{pool._vast_machine(o)}", "model": model, "amount": int(amount),
                               "usd_h": round(price, 4), "where": o.get("geolocation") or "",
@@ -219,7 +257,7 @@ class Vast:
         if answer.get("success") is False and made:
             # seen 2026-12-27: the offer had gone, the answer was success false, and a stopped machine was left holding a disk
             self.destroy({"id": str(made)})
-        said = pool.last_line(err) or pool.last_line(out)
+        said = str(answer.get("msg") or answer.get("error") or "")[:200] or pool.last_line(err) or ("" if answer else pool.last_line(out))
         if answer.get("success") is False or re.search(r"no_such_ask|not available|error 4\d\d|\b400\b|insufficient|credit", said, re.I):
             return "no", said or "the offer had gone"
         return "unknown", said or f"exit {rc}"
@@ -233,6 +271,7 @@ class Vast:
             return [{k: r.get(k) for k in ("id", "label", "actual_status", "intended_status", "cur_state", "status_msg", "ssh_host", "ssh_port",
                                            "public_ipaddr", "ports", "dph_total")} for r in rows]
         rows, at = shared("vast-instances", age, read)
+        self.total = len(rows)
         found = []
         for r in rows:
             mine = read_tag(pool.parse_vast_set(r.get("label")))
@@ -279,15 +318,13 @@ class Vast:
 class Azure:
     """CPU machines on the credit. Each is alone in a resource group named before it is made, so a lost
     answer is settled by name and deleting the group leaves nothing behind."""
-    guard, user = None, "pool"
+    guard, user, cards, total = None, "pool", False, 0
     SERIES = (("F", "als_v7", 2, 1.3), ("D", "als_v7", 2, 1.3), ("D", "as_v7", 4, 1.3), ("D", "als_v6", 2, 1.1), ("D", "as_v6", 4, 1.1))
 
     def __init__(self, venue):
         self.venue, self.tool = venue, pool.tool_argv(venue)
 
     def offers(self, spec):
-        if spec.get("gpu"):
-            raise pool.UsageError("Azure gives this subscription no GPU machines; a GPU job there is `compute-pool run --venue azure`")
         sizes = {}
         for family, series, gb, speed in self.SERIES:
             fits = [n for n in (2, 4, 8, 16, 32, 48, 64) if n >= spec["at_least"] and n * gb >= spec.get("mem", 0)]
@@ -351,6 +388,7 @@ class Azure:
                 raise RuntimeError(pool.last_line(err) or f"exit {rc}")
             return pool.parse_json(out)
         rows, at = shared("azure-sets", age * 2, read)
+        self.total = len(rows)
         return [{"id": r["group"], "tag": read_tag(r["tags"].get(pool.AZURE_SET)), "routes": [[r["ip"], 22]] if r.get("ip") else [], "usd_h": None,
                  "state": {"PowerState/running": "running", "PowerState/deallocated": "stopped", "PowerState/stopped": "stopped",
                            "PowerState/deallocating": "stopped"}.get(r.get("power"), "starting"),
@@ -425,7 +463,20 @@ def vendor(name):
 # ---------------------------------------------------------------- the keeper
 
 class Unreachable(Exception):
-    pass
+    """The machine did not answer, or answered nonsense."""
+
+
+class NotKept(Exception):
+    """Results could not be written on this side."""
+
+
+def plain(r):
+    """A machine's answer with every value of the kind it must be, so that nothing odd gets into the state."""
+    setup = r["setup"]
+    return {"slots": min(4096, max(0, int(r["slots"]))), "cores": float(r["cores"]), "gpus": int(r["gpus"]), "free_gb": float(r["free_gb"]), "idle": float(r["idle"]),
+            "queued": [str(u) for u in r["queued"]], "running": [(str(u), float(sec)) for u, sec in r["running"]], "saves": [str(u) for u in r["saves"]],
+            "done": [(str(u), int(rc), None if sec is None else float(sec)) for u, rc, sec in r["done"]],
+            "setup": setup and {"rc": None if setup["rc"] is None else int(setup["rc"]), "tail": str(setup["tail"])[-1500:]}}
 
 
 class Keeper:
@@ -435,9 +486,13 @@ class Keeper:
         self.vendor = vendor(self.spec["venue"])
         self.st = {"state": "starting", "reason": None, "next": 1, "machines": {}, "on": {}, "tries": {}, "losses": {}, "banned": {},
                    "seconds": {}, "spent": 0.0, "at": time.time(), **self.home.state()}
+        away = time.time() - self.st["at"]
         for m in self.machines.values():
             if m["phase"] == "buying":  # the last keeper died before it heard the answer
                 m["lost"] = True
+            if away > 300 / RUSH:  # nobody was watching, which is no fault of the machine: its clocks stood still
+                m.pop("silent", None)
+                m.update({f: m[f] + away for f in ("asked", "cut", "asked_start", "setup_since", "gone_at") if m.get(f)})
         self.busy = ThreadPoolExecutor(max_workers=24)
         self.visits, self.said, self.warned = {}, 0.0, {}
         self.load_units()
@@ -469,30 +524,37 @@ class Keeper:
 
     def load_units(self):
         """What is finished is what is in --out, whoever put it there."""
-        self.units, self.good, self.bad, self.pending = {}, set(), set(), []
-        listing = self.spec.get("list")
-        self.out = Path(listing["out"]) if listing else None
-        for uid, folder, cmd in self.home.units() if listing else []:
-            self.units[uid] = (folder, cmd)
-            rc = self.rc_of(folder)
+        listing = self.spec.get("list") or {}
+        self.out, self.seen, self.halted = Path(listing["out"]) if listing else None, listing.get("added"), False
+        self.tries = listing.get("tries") or TRIES
+        self.units, self.good, self.bad, self.pending = self.home.units(self.spec), set(), set(), []
+        if self.st.get("added") != self.seen:  # asked for just now: an old verdict is void, and what failed is tried again if it was named
+            self.st.update(added=self.seen, finishing=None)
+            for counts in (self.st["tries"], self.st["losses"]):
+                for uid in [u for u in counts if u not in self.units or self.units[u][3]]:
+                    del counts[uid]
+        self.st["on"] = {u: k for u, k in self.st["on"].items() if u in self.units and self.units[u][2] != 0 and k in self.machines}
+        for uid, (_, _, rc, _) in self.units.items():
             if rc == 0:
                 self.good.add(uid)
-            elif rc is not None and self.st["tries"].get(uid, 0) >= TRIES or self.st["losses"].get(uid, 0) >= LOSSES:
+            elif rc is not None and self.st["tries"].get(uid, 0) >= self.tries or self.st["losses"].get(uid, 0) >= LOSSES:
                 self.bad.add(uid)
+                self.st["on"].pop(uid, None)
             elif uid not in self.st["on"]:
                 self.pending.append(uid)
-        self.st["on"] = {u: k for u, k in self.st["on"].items() if u in self.units and u not in self.good and u not in self.bad}
-        self.seen = (listing or {}).get("added")
-
-    def rc_of(self, folder):
-        try:
-            return int((self.out / folder / "rc").read_text().strip() or 1)
-        except (OSError, ValueError):
-            return None
 
     @property
     def left(self):
-        return len(self.units) - len(self.good) - len(self.bad)
+        return 0 if self.halted else len(self.units) - len(self.good) - len(self.bad)
+
+    @property
+    def nothing_works(self):
+        return bool(self.units) and not self.good and len(self.bad) >= min(3, len(self.units))
+
+    def why_nothing_works(self):
+        return (f"the first {len(self.bad)} units all failed{f', {self.tries} times each' if self.tries > 1 else ''}; see {self.out}/"
+                f"{self.units[next(iter(self.bad))][0]}/log. Exit status 0 means done: where another one is an "
+                "answer too, as with a SAT solver, end the command with `|| true` and write the status to $OUT")
 
     def on(self, k):
         return [u for u, where in self.st["on"].items() if where == k]
@@ -530,13 +592,24 @@ class Keeper:
         m, until = self.machines[k], int(time.time()) + DISK_KEPT
         with pool.label_lock():  # first: the sweep would delete a stopped machine at the end of its short lease
             err = self.vendor.renew(self.spec, m, until)
-        m["expires"] = m["expires"] if err else until
-        err = err or self.vendor.stop(m)
+        m["expires"] = m.get("expires") if err else until
+        err = err or (None if m.get("listed") == "stopped" else self.vendor.stop(m))
         if err:
             return self.once(f"stop-{k}", f"{self.alias(k)} could not be stopped yet: {err}", every=600)
         self.lose(k)
         m.update(phase="stopped", stopped=time.time())
         self.log(f"{self.alias(k)} stopped: {why}. Its disk is kept 24 h; `compute-pool up {self.spec['name']}` starts it again")
+
+    def dud(self, k, why, weight=1):
+        """Delete a machine that never became usable. Several in a row are no accident, and buying ends."""
+        self.st["banned"][self.machines[k]["host"]] = time.time() + 86400
+        self.st.update(duds=self.st.get("duds", 0) + weight, dud_why=why)
+        self.end(k, why)
+
+    @property
+    def hopeless(self):
+        """Two machines whose setup failed, or four that never answered; twice that once one has worked."""
+        return self.st.get("duds", 0) >= (8 if self.st.get("proved") else 4)
 
     # -- one round
 
@@ -559,17 +632,20 @@ class Keeper:
                 if m["phase"] == "buying":
                     m.update(phase="booting")
                     self.log(f"{self.alias(k)} is there after all")
-                m.update(id=rid, routes=r["routes"] or m.get("routes") or [], listed=r["state"], error=r["error"], missing=0,
+                m.update(id=rid, routes=r["routes"] or m.get("routes") or [], listed=r["state"], error=r["error"], missing=0, gone_at=None,
                          expires=r["expires"] or m.get("expires"), usd_h=r["usd_h"] or m["usd_h"])
             elif k or r["tag"][2] in self.st.get("dropped", []):  # the vendor made two for one ask, or one we had given up on
                 self.log(f"machine {rid} is one too many for this set: deleted")
                 self.vendor.destroy({"id": rid})
             else:  # our state file was lost: take it back
                 self.take(r)
+        ours = [m["id"] for m in self.machines.values() if m.get("id") and m["phase"] != "ending"]
+        doubt = bool(ours) and not set(ours) & set(mine) and (len(ours) > 1 or not self.vendor.total)
         for k, m in list(self.machines.items()):
             if m.get("id") in mine:
                 continue
             m["missing"] = m.get("missing", 0) + 1
+            m["gone_at"] = m.get("gone_at") or at
             asked = at - m["asked"]
             if m["phase"] == "ending":
                 if asked > 0 or not m.get("id"):
@@ -577,9 +653,13 @@ class Keeper:
             elif m["phase"] == "buying":
                 if m.get("lost") and m["missing"] >= 3 and asked > SETTLE / RUSH:
                     self.drop(k, "the vendor never made it")
-            elif m["missing"] >= 3 and asked > 120 / RUSH:
+            elif m.get("heard", 0) > m["gone_at"]:
+                m.update(missing=0, gone_at=None)  # it answers, so the list is wrong
+            elif m["missing"] >= 3 and asked > 120 / RUSH and at - m["gone_at"] >= (DOUBT / RUSH if doubt else 0):
                 self.log(f"{self.alias(k)} is gone: {self.spec['venue']} no longer lists it")
                 self.lose(k)
+                if not m.get("was_ready"):
+                    self.st.update(duds=self.st.get("duds", 0) + 1, dud_why=f"{self.spec['venue']} took it away before it was ready")
                 del self.machines[k]
         return True
 
@@ -587,7 +667,8 @@ class Keeper:
         k = str(self.st["next"])
         self.st["next"] += 1
         self.machines[k] = {"phase": "booting", "id": r["id"], "nonce": r["tag"][2], "asked": time.time(), "routes": r["routes"], "listed": r["state"],
-                            "model": "?", "amount": self.spec["at_least"], "usd_h": r["usd_h"] or 0, "host": r["id"], "where": "", "expires": r["expires"]}
+                            "model": "?", "amount": self.spec["at_least"], "usd_h": r["usd_h"] or 0, "host": r["id"], "where": "", "expires": r["expires"],
+                            "was_ready": not self.spec.get("once")}  # someone's files may be on it
         self.log(f"{self.alias(k)} taken back from the vendor's list")
 
     def drop(self, k, why):
@@ -622,35 +703,45 @@ class Keeper:
             raise Unreachable(pool.last_line(p.stderr) or f"ssh exit {p.returncode}")
         return p.stdout
 
-    def rsync(self, *args, timeout=3600):
+    def rsync(self, *args, timeout=3600, only=None):
+        """Copy to a machine; or, given names in `only`, from one. Then no link or device comes along, and nothing nobody asked for."""
+        coming = ["--no-links", "--no-D", "--chmod=Du+rwx,Fu+rw,go-w", "-r", "--files-from=-"] if only is not None else []
         try:
-            p = subprocess.run(["rsync", "-a", "--timeout=120", "-e", f"{shlex.quote(SSH)} -F {shlex.quote(str(self.home.ssh_config))}", *map(str, args)],
-                               capture_output=True, text=True, timeout=timeout)
+            p = subprocess.run(["rsync", "-a", *coming, "--timeout=120", "-e", f"{shlex.quote(SSH)} -F {shlex.quote(str(self.home.ssh_config))}", *map(str, args)],
+                               input="".join(f"{n}\n" for n in only or []), capture_output=True, text=True, errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
             raise Unreachable("a copy took over an hour") from None
+        if only is not None and p.returncode in (3, 11, 23):  # a full disk here, or a file that could not be copied: not a silent machine
+            raise NotKept(next((ln for ln in p.stderr.splitlines() if ln.startswith("rsync:")), "") or f"rsync exit {p.returncode}")
         if p.returncode not in (0, 24):  # 24: a file went away while it was read
             raise Unreachable(pool.last_line(p.stderr) or f"rsync exit {p.returncode}")
 
-    def visit(self, k, ask, digest):
+    def visit(self, k, ask, digest, units, kit):
         """Runs in a thread, and touches no state: the kit there if it is not, one exchange, and what is finished brought home."""
         host = self.alias(k)
         if ask.pop("deploy"):
             self.ssh(k, "mkdir -p .pool/held kit && { command -v rsync python3 >/dev/null 2>&1 || { s=; [ \"$(id -u)\" = 0 ] || s=sudo; "
                         "$s apt-get update -qq && $s apt-get install -y -qq rsync python3; } >/dev/null 2>&1; }", timeout=300)
             self.rsync(RUNNER, f"{host}:.pool/runner.py")
-            if self.spec.get("kit"):
-                self.rsync("--partial", *[f"--exclude={p}" for p in LEFT_HOME], f"{self.spec['kit'].rstrip('/')}/", f"{host}:kit/")
+            if kit:
+                self.rsync("--partial", f"{kit}/", f"{host}:kit/")
         for uid in ask.pop("saved"):
             self.rsync("--mkpath", f"{self.out}/.saves/{uid}/", f"{host}:.pool/held/{uid}/save/")
-        reply = json.loads(self.ssh(k, "python3 .pool/runner.py sync", json.dumps(ask)))
-        if reply["done"] and self.out:
-            into = self.out / ".incoming" / k
-            into.mkdir(parents=True, exist_ok=True)
-            self.rsync(f"{host}:.pool/done/", f"{into}/")
-        if ask.get("fetch_saves") and self.out:
-            for uid in reply["saves"]:
+        reply = plain(json.loads(self.ssh(k, "python3 .pool/runner.py sync", json.dumps(ask))))
+        try:  # only names we gave out: the machine's own would be paths here
+            done = [u for u, _, _ in reply["done"] if u in units]
+            if done:
+                into = self.incoming / k
+                into.mkdir(parents=True, exist_ok=True)
+                self.rsync(f"{host}:.pool/done/", f"{into}/", only=done)
+                for uid in done:
+                    if not (into / uid).is_dir():
+                        raise Unreachable(f"unit {units[uid][0]} finished and did not arrive")
+            for uid in [u for u in reply["saves"] if u in units] if ask.get("fetch_saves") else []:
                 (self.out / ".saves" / uid).mkdir(parents=True, exist_ok=True)
-                self.rsync(f"{host}:.pool/work/{uid}/save/", f"{self.out}/.saves/{uid}/")
+                self.rsync(f"{host}:.pool/work/{uid}/save/", f"{self.out}/.saves/{uid}/", only=["."])
+        except (NotKept, OSError) as exc:
+            reply["not_kept"] = str(exc)[:300]
         return {**reply, "digest": digest}
 
     def call(self):
@@ -666,12 +757,13 @@ class Keeper:
             try:
                 self.hear(k, m, job.result())
                 m.pop("silent", None)
-            except (Unreachable, ValueError, OSError) as exc:
+            except (Unreachable, ValueError, OSError, KeyError, TypeError, AttributeError, ArithmeticError) as exc:
                 m.setdefault("silent", t)
                 m.update(called=t, trouble=str(exc)[:200], route=m.get("route", 0) + 1)  # the other way in, next time
         pace = 10 if self.units and self.left else 30
         for k, m in self.having("booting", "ready"):
-            if k in self.visits or m.get("listed") != "running" or not m.get("routes") or t - m.get("called", 0) < pace / RUSH:
+            if (k in self.visits or not m.get("routes") or t - m.get("called", 0) < pace / RUSH
+                    or m.get("listed") != "running" and (m["phase"] == "booting" or m.get("listed") == "stopped")):
                 continue
             if m["phase"] == "ready" and m.get("digest") != self.spec["digest"]:  # a new kit or setup
                 m.update(phase="booting", asked=t, setup_since=0)
@@ -682,11 +774,11 @@ class Keeper:
             fetch = t - m.get("saved", 0) > 120 / RUSH
             m["saved"] = t if fetch else m.get("saved", 0)
             ask = {"deploy": m.get("digest") != self.spec["digest"], "conf": {"per": self.spec.get("per"), "guard": self.vendor.guard},
-                   "forget": m.get("forget", []), "fetch_saves": fetch, "saved": [u for u in feed if self.out and (self.out / ".saves" / u).is_dir()],
+                   "forget": m.get("forget", []), "drop": [u for u in known if self.st["on"].get(u) != k], "fetch_saves": fetch, "saved": [u for u in feed if self.out and (self.out / ".saves" / u).is_dir()],
                    "feed": [{"id": u, "cmd": self.units[u][1], "timeout": self.spec["list"]["timeout"]} for u in feed]}
             if self.spec.get("setup"):
                 ask["setup"] = {"id": self.spec["digest"], "script": self.spec["setup"]}
-            self.visits[k] = self.busy.submit(self.visit, k, ask, self.spec["digest"])
+            self.visits[k] = self.busy.submit(self.visit, k, ask, self.spec["digest"], self.units, self.spec.get("kit"))
 
     def hear(self, k, m, reply):
         t = time.time()
@@ -694,11 +786,24 @@ class Keeper:
                  idle=reply["idle"] * RUSH, heard=t, queued=reply["queued"], running=[u for u, _ in reply["running"]])
         m["longest"] = max([s for _, s in reply["running"]], default=0)
         m["forget"] = []
-        for uid, rc, seconds in reply["done"]:
-            m["forget"].append(uid)
-            if self.st["on"].get(uid) == k and uid in self.units:
-                self.bring(k, m, uid, rc, seconds)
-        setup = reply.get("setup")
+        for uid in (*m["queued"], *m["running"]):  # it was stopped with these, or our state file was lost: they are its own again
+            if uid not in self.st["on"] and uid in self.pending:
+                self.pending.remove(uid)
+                self.st["on"][uid] = k
+        trouble = reply.get("not_kept")
+        for uid, rc, seconds in reply["done"] if not trouble else []:
+            if uid in self.units and uid not in self.good and (self.st["on"].get(uid) == k or rc == 0):
+                try:
+                    self.bring(k, m, uid, rc, seconds)
+                except OSError as exc:
+                    trouble = str(exc)
+                    break
+            m["forget"].append(uid)  # only now: the machine deletes what it is told to forget
+        if trouble:
+            self.st["not_kept"] = {"since": (self.st.get("not_kept") or {}).get("since", t), "why": trouble}
+        elif reply["done"]:
+            self.st["not_kept"] = None
+        setup = reply["setup"]
         if m["phase"] == "ready":
             return
         if setup and setup["rc"] is None:
@@ -707,27 +812,28 @@ class Keeper:
             m["phase"] = "ready"  # someone's machine, with a new setup that does not work: theirs to mend
             self.log(f"{self.alias(k)}: the new setup exited {setup['rc']}: {pool.last_line(setup['tail'])}")
         elif setup and setup["rc"] != 0:
-            self.st["setup_failures"] = self.st.get("setup_failures", 0) + 1
             self.st["setup_tail"] = setup["tail"]
-            self.st["banned"][m["host"]] = t + 86400
-            self.end(k, f"its setup exited {setup['rc']}: {pool.last_line(setup['tail'])}")
+            self.dud(k, f"its setup exited {setup['rc']}: {pool.last_line(setup['tail'])}", weight=2)
+        elif self.spec.get("gpu") and not reply["gpus"] and not m.get("was_ready"):
+            self.dud(k, "nvidia-smi finds no card on it")
+        elif self.spec.get("list") and not reply["slots"] and not m.get("was_ready"):
+            self.dud(k, f"it shows {reply['gpus']} cards, too few for one unit")
         else:
             m.update(phase="ready", was_ready=True)
-            self.st["setup_failures"] = 0
+            self.st["duds"] = 0
             self.log(f"{self.alias(k)} ready after {pool.span(t - m['asked'])}: {m['amount']}x {m['model']}, ${m['usd_h']:.3f}/h, {reply['slots']} at once")
 
     def bring(self, k, m, uid, rc, seconds):
         """A finished unit moves into --out in one step, so a folder with rc in it is whole."""
-        folder, _ = self.units[uid]
-        there, final = self.out / ".incoming" / k / uid, self.out / folder
-        if not there.is_dir():
-            raise OSError(f"unit {folder} finished and did not arrive")
-        if final.exists():
-            shutil.rmtree(final)
+        folder = self.units[uid][0]
+        there, final = self.incoming / k / uid, self.out / folder
         for name in ("pid", "unit.json"):
             (there / name).unlink(missing_ok=True)
+        clear(final)
         there.rename(final)
-        del self.st["on"][uid]
+        self.st["on"].pop(uid, None)
+        if uid in self.pending:
+            self.pending.remove(uid)
         if rc == 0:
             self.good.add(uid)
             if seconds is not None:
@@ -736,9 +842,9 @@ class Keeper:
             return
         self.st["tries"][uid] = self.st["tries"].get(uid, 0) + 1
         m["last_bad"] = uid
-        if self.st["tries"][uid] >= TRIES:
+        if self.st["tries"][uid] >= self.tries:
             self.bad.add(uid)
-            self.log(f"unit {folder} failed {TRIES} times, exit {rc}: {final}/log")
+            self.log(f"unit {folder} failed{f' {self.tries} times' if self.tries > 1 else ''}, exit {rc}: {final}/log")
         elif self.good:
             self.pending.append(uid)
         else:  # nothing has worked yet: find out now whether anything will
@@ -747,14 +853,16 @@ class Keeper:
     def feed(self, k, m):
         """Enough for the slots, plus what they get through between two visits, and never more than this machine's share.
         Long units wait here, where any machine can take them."""
+        if self.st.get("not_kept") or self.st.get("finishing"):
+            return
         usual, slots, ready = self.median(), m.get("slots") or 0, len(self.having("ready"))
         ahead = min(5000, math.ceil(slots * 25 / RUSH / max(usual, 0.05))) if usual is not None and usual < 600 else 0
         room = min(slots + ahead - len(self.on(k)), max(slots - len(self.on(k)), math.ceil(len(self.pending) / ready)))
-        others = ready > 1
+        others = [o for i, o in self.having("ready") if i != k and not o.get("silent") and len(self.on(i)) < (o.get("slots") or 0)]
         for uid in list(self.pending[:max(0, room) + 5]):
             if room <= 0:
                 break
-            if uid == m.get("last_bad") and others:  # its second run is on another machine
+            if uid == m.get("last_bad") and any(o.get("last_bad") != uid for o in others):  # its second run is on another machine
                 continue
             self.pending.remove(uid)
             self.st["on"][uid] = k
@@ -769,6 +877,8 @@ class Keeper:
             self.once("broke", f"the {self.spec['venue']} balance is ${broke:.2f}: everything there is stopped until it is topped up", every=3600)
         self.st["broke"] = broke
         answering = [k for k, m in self.having("ready") if not m.get("silent")]
+        over = sum(m["amount"] for _, m in self.having(*LIVE)) - self.spec["count"]
+        unkept = self.st.get("not_kept")
         for k, m in list(self.machines.items()):
             waited = t - m["asked"]
             if m["phase"] == "ending" and waited > 120 / RUSH:
@@ -791,10 +901,8 @@ class Keeper:
                 since = max(m["asked"], m.get("setup_since", 0))
                 limit = self.spec["setup_limit"] if m.get("setup_since") else BOOT_LIMIT
                 if m.get("error"):
-                    self.st["banned"][m["host"]] = t + 86400
-                    self.give_up(k, "it could not start its image")
+                    self.give_up(k, f"it could not start the image {self.spec['image']}")
                 elif t - since > limit / RUSH:
-                    self.st["banned"][m["host"]] = t + 86400
                     self.give_up(k, f"not ready after {pool.span(limit)}" + (f" ({m['trouble']})" if m.get("trouble") else ""))
             elif m["phase"] == "ready" and m.get("silent") and t - m["silent"] > SILENT_LIMIT / RUSH and (answering or len(self.having("ready")) == 1):
                 if self.units and self.left:
@@ -802,24 +910,37 @@ class Keeper:
                 else:
                     self.once(f"silent-{k}", f"{self.alias(k)} has not answered for {pool.span(t - m['silent'])} ({m.get('trouble')}); it is left alone")
             elif m["phase"] == "stopped":
-                if self.spec.get("wake", 0) > m["stopped"]:
+                if m.get("listed") == "running" and t - max(m["stopped"], m.get("again", 0)) > 300 / RUSH:
+                    m["again"] = t  # it was told to stop, and is still charged for
+                    self.vendor.stop(m)
+                elif self.spec.get("wake", 0) > m["stopped"] and over < 0 and not self.st.get("finishing"):
+                    over += m["amount"]
                     err = self.vendor.start(m)
                     m.update(phase="cut", cut=t, asked_start=t)
                     self.log(f"{self.alias(k)} asked to start again" + (f": {err}" if err else ""))
                 elif t > m["stopped"] + DISK_KEPT:
                     self.end(k, "stopped for 24 h")
+            elif unkept and m["phase"] == "ready" and t - unkept["since"] > HOME_LIMIT / RUSH and not m.get("running") and not m.get("queued"):
+                self.put_down(k, f"results cannot be written here ({unkept['why']}), and are still on it")
             elif m["phase"] == "ready" and not m.get("silent") and not self.on(k) and not self.pending:
+                rested = min(m.get("idle", 0), (t - self.spec["wake"]) * RUSH)
                 if self.spec.get("once") and self.units:
                     self.end(k, "nothing left for it to do")
-                elif self.spec.get("idle") and min(m.get("idle", 0), (t - self.spec["wake"]) * RUSH) > self.spec["idle"] and t - m["heard"] < 120:
+                elif m["amount"] <= over and rested > 60:
+                    over -= m["amount"]
+                    self.put_down(k, f"the set is to have {self.spec['count']}")
+                elif self.spec.get("idle") and rested > self.spec["idle"] and t - m["heard"] < 120:
                     self.put_down(k, f"idle for {pool.span(m['idle'])}")
 
     def give_up(self, k, why):
         m = self.machines[k]
         if m.get("was_ready") and not self.spec.get("once"):
             self.put_down(k, why)
-        else:
+        elif m.get("was_ready"):
+            self.st["banned"][m["host"]] = time.time() + 86400
             self.end(k, why)
+        else:
+            self.dud(k, why)
 
     def renew(self):
         t = int(time.time())
@@ -848,9 +969,9 @@ class Keeper:
     def short(self):
         """How many more cards or threads the set should have now."""
         live = self.having(*LIVE)
-        if self.st.get("finishing") or self.st.get("broke") is not None:
+        if self.st.get("finishing") or self.st.get("broke") is not None or self.st.get("not_kept") or self.hopeless:
             return 0
-        if self.units:
+        if self.units and not self.halted:
             if not self.pending:
                 return 0  # the rest is on machines already, and a new one could take none of it
             slots = sum(m.get("slots") or 0 for _, m in live)
@@ -876,7 +997,10 @@ class Keeper:
         need = self.short()
         if need <= 0 or t < self.st.get("next_buy", 0):
             return
-        offers, errors = self.vendor.offers(self.spec)
+        try:
+            offers, errors = self.vendor.offers(self.spec)
+        except (ValueError, KeyError, TypeError) as exc:  # an answer nobody has seen before must not end the keeper
+            offers, errors = [], [f"{type(exc).__name__}: {exc}"]
         most = self.spec.get("max_price") or self.st.get("first_price", math.inf) * 1.5
         open_ = [o for o in offers if max(self.st["banned"].get(o["host"], 0), self.st["banned"].get(o["where"], 0)) < t and o["usd_h"] / o["amount"] <= most]
         open_.sort(key=lambda o: (o["usd_h"] + o.get("extra", 0)) / o["amount"] / self.speed(o))
@@ -924,18 +1048,16 @@ class Keeper:
     def verdict(self):
         """What the set comes to, once it has come to something. Asked before anything is bought."""
         t, sp = time.time(), self.spec
-        if (self.st.get("finishing") or [None])[0] == "timeout" and sp["until"] > t and not sp.get("end"):
-            del self.st["finishing"]  # asked for again
+        if (self.st.get("finishing") or [None])[0] == "timeout" and (sp["until"] > t or sp.get("end")):
+            self.st["finishing"] = None  # asked for again, or now asked to go
         if not self.st.get("finishing"):
-            tail = pool.last_line(self.st.get("setup_tail"))
+            works = [m for m in self.machines.values() if m.get("was_ready") and m["phase"] != "ending"]
             if sp.get("end"):
                 self.st["finishing"] = ["cancelled", "ended with `down` before its list was done"] if self.left else ["ended", None]
-            elif self.st.get("setup_failures", 0) >= (4 if self.st.get("proved") else 2):
-                self.st["finishing"] = ["failed", f"the setup failed on {self.st['setup_failures']} machines: {tail}"]
-            elif self.units and not self.good and len(self.bad) >= min(3, len(self.units)):
-                self.st["finishing"] = ["failed", f"the first {len(self.bad)} units all failed, {TRIES} times each; see {self.out}/"
-                                        f"{self.units[next(iter(self.bad))][0]}/log. Exit status 0 means done: where another one is an "
-                                        "answer too, as with a SAT solver, end the command with `|| true` and write the status to $OUT"]
+            elif self.hopeless and not works:
+                self.st["finishing"] = ["failed", f"no machine became ready, and buying has stopped. The last one: {self.st.get('dud_why')}"]
+            elif self.nothing_works and sp.get("once"):
+                self.st["finishing"] = ["failed", self.why_nothing_works()]
             elif self.units and not self.left and sp.get("once"):
                 self.st["finishing"] = ["failed", f"{len(self.bad)} of {len(self.units)} units failed"] if self.bad else ["succeeded", None]
             elif t > sp["until"]:
@@ -944,23 +1066,30 @@ class Keeper:
 
     def finish(self):
         """End what is left of a set that has its verdict. True once nothing is."""
-        sp = self.spec
         if not self.verdict():
             return False
+        why = self.st["finishing"][0]
+        keep = why == "timeout" and not self.spec.get("once")  # time running out is not someone saying `down`
         for k, m in list(self.machines.items()):
-            if m["phase"] == "buying":
-                continue  # settled by the list first, or it would be left behind
-            if self.st["finishing"][0] == "timeout" and not sp.get("once") and m["phase"] == "ready":
+            if m["phase"] in ("buying", "ending") or keep and m["phase"] == "stopped":
+                continue  # a create is settled by the list first, or its machine would be left behind
+            if keep and m.get("was_ready"):
                 self.put_down(k, "the set's --for time is over")
-            elif m["phase"] not in ("ending", "stopped") or self.st["finishing"][0] != "timeout" and m["phase"] != "ending":
-                self.end(k, "the set is finished" if self.st["finishing"][0] not in ("cancelled", "ended") else "asked for")
-        if not [m for m in self.machines.values() if m["phase"] != "stopped"]:
-            self.st["state"], self.st["reason"] = self.st["finishing"]
-            self.log(f"{self.st['state']}" + (f": {self.st['reason']}" if self.st["reason"] else "") + f". ${self.st['spent']:.2f} in all")
-            if self.out:
-                shutil.rmtree(self.out / ".incoming", ignore_errors=True)
-            return True
-        return False
+            else:
+                self.end(k, "asked for" if why in ("cancelled", "ended") else "the set is finished")
+        if [m for m in self.machines.values() if m["phase"] != "stopped"]:
+            return False
+        self.st["state"], self.st["reason"] = self.st["finishing"]
+        self.log(f"{self.st['state']}" + (f": {self.st['reason']}" if self.st["reason"] else "") + f". ${self.st['spent']:.2f} in all")
+        if not self.machines:
+            for left in (*self.home.dir.glob("kit-*"), self.home.dir / "given", *([self.incoming] if self.out else [])):
+                with contextlib.suppress(OSError):
+                    clear(left)
+        return True
+
+    @property
+    def incoming(self):
+        return self.out / f".incoming-{self.spec['uid']}"  # two sets may write to one --out
 
     def bill(self):
         t = time.time()
@@ -970,9 +1099,13 @@ class Keeper:
     def round(self):
         """One step. False when there is nothing more to watch over."""
         self.spec = self.home.spec()
+        if self.st.get("asked") != self.spec["asked"]:  # someone looked at it and asked again
+            self.st.update(asked=self.spec["asked"], duds=0, not_kept=None)
         if (self.spec.get("list") or {}).get("added") != self.seen:
             self.load_units()
-        self.st["asked"] = self.spec["asked"]
+        if self.nothing_works and not self.spec.get("once") and not self.halted:
+            self.halted, self.pending = True, []  # the machines are someone's: the list ends, and they stay
+            self.log(self.why_nothing_works())
         self.bill()
         if self.match():
             self.write_ssh()
@@ -985,7 +1118,13 @@ class Keeper:
             self.save()
             return False
         ready, moving = self.having("ready"), self.having("buying", "booting", "cut", "ending")
-        resting = self.having("stopped") and not ready and not moving and not (self.units and self.left) and self.short() <= 0
+        unkept, self.st["halted"] = self.st.get("not_kept"), self.halted
+        self.st["note"] = (f"results cannot be written here: {unkept['why']}. Mend that and type the command again" if unkept else
+                           f"no more machines are bought, several in a row never became ready. The last one: {self.st.get('dud_why')}" if self.hopeless else
+                           self.why_nothing_works() if self.halted else None)
+        down = [m for _, m in self.having("stopped")]
+        resting = (down and not ready and not moving and (unkept or not (self.units and self.left)) and self.short() <= 0
+                   and all(m.get("listed") == "stopped" for m in down))  # seen, not hoped: it is charged for until then
         self.st["state"] = ("stopped" if resting else "running" if self.units and self.left and (ready or self.good) else "ready" if ready else "starting")
         if self.units and time.time() - self.said > 600 / RUSH and self.good:
             self.said = time.time()
@@ -1003,15 +1142,41 @@ class Keeper:
 def keep(name):
     """The keeper's process. A second one for the same set leaves at once."""
     home = Home(name)
-    with held(home.dir / "keeper.lock", wait=False) as mine:
-        if not mine:
-            return 0
-        try:
-            Keeper(name).run()
-        except Exception as exc:
-            home.log(f"keeper fell over, and is started again: {type(exc).__name__}: {exc}")
-            raise
-    return 0
+    while True:
+        with held(home.dir / "keeper.lock", wait=False) as mine:
+            if not mine:
+                return 0
+            try:
+                Keeper(name).run()
+            except Exception as exc:
+                home.log(f"keeper fell over, and is started again: {type(exc).__name__}: {exc}")
+                if (home.spec() or {}).get("end") and tear_down(home):
+                    return 0
+                if os.environ.get("COMPUTE_SETS_UNIT"):
+                    raise  # systemd starts it again
+                time.sleep(20 / RUSH)
+                continue
+            with held(home.dir / "spec.lock"):  # a command given while this one was leaving would wake nobody
+                if home.spec()["asked"] == home.state().get("asked"):
+                    fcntl.flock(mine, fcntl.LOCK_UN)
+                    return 0
+
+
+def tear_down(home):
+    """`down` for a set whose keeper cannot run: everything the vendor lists under its id goes. True once nothing is left."""
+    spec = home.spec()
+    try:
+        seller = vendor(spec["venue"])
+        rows = [r for r in seller.listed(5)[0] if r["tag"][1] == spec["uid"]]
+        for r in rows:
+            seller.destroy(r)
+    except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+        home.log(f"its machines could not be listed: {exc}")
+        return False
+    if not rows:
+        write_json(home.dir / "state.json", {**home.state(), "state": "ended", "reason": None, "machines": {}, "asked": spec["asked"]})
+        home.log("ended")
+    return not rows
 
 
 def wake_keeper(name):
@@ -1024,11 +1189,13 @@ def wake_keeper(name):
     if os.environ.get("COMPUTE_SETS_SPAWN") != "plain" and shutil.which("systemd-run"):
         passed = [f"--setenv={k}={os.environ[k]}" for k in ("PATH", "COMPUTE_POOL_FILE", "HOV_STACK_OVERLAY", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
                                                             "XDG_CACHE_HOME") if k in os.environ]
-        subprocess.run(["systemctl", "--user", "reset-failed", unit], capture_output=True)
-        p = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", "-p", "Restart=on-failure", "-p", "RestartSec=20",
-                            "-p", "StartLimitIntervalSec=0", *passed, *argv], capture_output=True, text=True)
-        if p.returncode == 0:
-            return
+        for _ in range(4):  # the unit of a keeper that has just left takes a moment to go
+            subprocess.run(["systemctl", "--user", "reset-failed", unit], capture_output=True)
+            p = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit={unit}", "-p", "Restart=on-failure", "-p", "RestartSec=20",
+                                "-p", "StartLimitIntervalSec=0", "--setenv=COMPUTE_SETS_UNIT=1", *passed, *argv], capture_output=True, text=True)
+            if p.returncode == 0:
+                return
+            time.sleep(0.5)
     with open(home.dir / "keeper.out", "ab") as out:
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
 
@@ -1084,23 +1251,17 @@ def document(name):
     spec, st = home.spec(), home.state()
     if not spec:
         return None
-    total = good = bad = 0
-    if spec.get("list"):
-        out = Path(spec["list"]["out"])
-        for uid, folder, _ in home.units():
-            total += 1
-            try:
-                good += int((out / folder / "rc").read_text().strip() or 1) == 0
-            except (OSError, ValueError):
-                continue
-        bad = sum(1 for n in st.get("tries", {}).values() if n >= TRIES)
+    units = home.units(spec)
+    total, good = len(units), sum(rc == 0 for _, _, rc, _ in units.values())
+    tries, losses, most = st.get("tries", {}), st.get("losses", {}), (spec.get("list") or {}).get("tries") or TRIES
+    bad = sum(rc != 0 and (tries.get(u, 0) >= most or losses.get(u, 0) >= LOSSES) for u, (_, _, rc, _) in units.items())
     state = st.get("state", "starting")
     if st.get("asked") != spec["asked"]:  # its keeper has not read the last command yet
         state = "starting"
     machines = [{"name": f"{name}-{k}", "id": m.get("id"), "state": m["phase"], "what": f"{m['amount']}x {m['model']}", "usd_per_hour": m["usd_h"],
                  "slots": m.get("slots"), "idle_seconds": m.get("idle"), "trouble": m.get("trouble") if m.get("silent") else None}
                 for k, m in st.get("machines", {}).items()]
-    return {"id": name, "venue": spec["venue"], "state": state, "reason": st.get("reason") if state not in ("ready", "succeeded", "ended") else None,
+    return {"id": name, "venue": spec["venue"], "state": state, "reason": st.get("reason") if state in FINAL else st.get("note") or (st.get("reason") if state == "starting" else None),
             "kind": "set", "created": spec["created"], "units": total, "done": good, "failed": bad, "machines": machines, "usd": round(st.get("spent", 0), 2),
             "summary": progress(spec, {"machines": {}, **st}, total, good, bad), "ssh_config": str(home.ssh_config),
             "directory": spec["list"]["out"] if spec.get("list") else None, "log": str(home.dir / "log"), "kept": home.kept()}
@@ -1123,7 +1284,7 @@ def show(doc, as_json=False):
                   + (f"  {m['slots']} at once" if doc["units"] and m["slots"] else "") + (f"  {m['trouble']}" if m["trouble"] else ""))
     if doc["directory"]:
         print(f"  results: {doc['directory']}/<unit>/ (rc, log, and what it wrote to $OUT)")
-    if doc["state"] == "ready":
+    if doc["state"] == "ready" and doc["machines"]:
         print(f"  reach it: ssh -F {doc['ssh_config']} {name}-1      rsync -e 'ssh -F {doc['ssh_config']}' ...")
         print(f"  end it:   compute-pool down {name}")
     elif doc["state"] == "stopped":
@@ -1135,18 +1296,37 @@ def show(doc, as_json=False):
 def digest_of(kit, setup):
     h = hashlib.sha256((setup or "").encode())
     if kit:
-        from fnmatch import fnmatch
         for folder, dirs, files in os.walk(kit):
-            dirs[:] = sorted(d for d in dirs if not any(fnmatch(d, p) for p in LEFT_HOME))
+            dirs.sort()
             for name in sorted(files):
                 path = os.path.join(folder, name)
-                if any(fnmatch(name, p) for p in LEFT_HOME) or not os.path.isfile(path):
+                if not os.path.isfile(path):
                     continue
                 h.update(f"{os.path.relpath(path, kit)}\0{os.path.getsize(path)}\0".encode())
                 with open(path, "rb") as f:
                     for block in iter(lambda: f.read(1 << 20), b""):
                         h.update(block)
     return h.hexdigest()[:16]
+
+
+def snapshot(home, kit, setup):
+    """(digest, path) of a copy of the kit as it is now: a machine bought in an hour must run what the first one ran,
+    whatever has been edited since."""
+    if not kit:
+        return digest_of(None, setup), None
+    fresh = home.dir / "kit.new"
+    clear(fresh)
+    fresh.mkdir(parents=True)
+    p = subprocess.run(["rsync", "-a", "--copy-unsafe-links", *[f"--exclude={x}" for x in LEFT_HOME], f"{kit}/", f"{fresh}/"], capture_output=True, text=True)
+    if p.returncode:
+        raise pool.UsageError(f"--kit {kit} could not be copied: {pool.last_line(p.stderr)}")
+    digest = digest_of(fresh, setup)
+    final = home.dir / f"kit-{digest}"
+    if final.exists():
+        clear(fresh)
+    else:
+        fresh.rename(final)
+    return digest, str(final)
 
 
 def left_home(kit):
@@ -1168,7 +1348,11 @@ def wanted(args, old, name):
     """The set's spec after this command: what was asked now over what was asked before."""
     spec = dict(old or {})
     st = Home(name).state()
-    fresh = bool(not old or old.get("end") or st.get("state") in FINAL and not st.get("machines"))  # a box out of time still has its disk
+    over = st.get("state") in FINAL and not st.get("machines")  # a box out of time still has its disk
+    if old and old.get("end") and not over:
+        wake_keeper(name)
+        raise pool.UsageError(f"{name} is still being ended: `compute-pool wait {name}`, then this again")
+    fresh = not old or over
     if fresh and not (args.gpu or args.cores):
         raise pool.UsageError(f"no set called {name} is running, so say what it is made of: --gpu RTX_5090 --count 8, or --cores 256")
     if fresh:
@@ -1189,6 +1373,8 @@ def wanted(args, old, name):
         raise pool.UsageError(f"{name} is on {spec['venue']}; use another name for {venue}")
     given = {"mem": args.mem, "gpu_mem": args.gpu_mem, "disk": args.disk, "image": args.image, "max_price": args.max_price,
              "unverified": args.unverified or None, "datacenter": args.datacenter or None}
+    if spec["gpu"] and not vendor(venue).cards:
+        raise pool.UsageError(f"{venue} gives this subscription no GPU machines; a GPU job there is `compute-pool run --venue {venue}`")
     spec.update({k: v for k, v in given.items() if v is not None})
     spec.setdefault("disk", 40)
     spec.setdefault("image", CARD_IMAGE if spec["gpu"] else "ubuntu:24.04")
@@ -1196,10 +1382,10 @@ def wanted(args, old, name):
     if args.kit:
         if not os.path.isdir(args.kit):
             raise pool.UsageError(f"--kit {args.kit}: not a folder")
-        spec["kit"] = os.path.abspath(args.kit)
     if args.setup:
         spec["setup"] = Path(args.setup).read_text(encoding="utf-8") if os.path.isfile(args.setup) else args.setup
-    spec["digest"] = digest_of(spec["kit"], spec["setup"])
+    if fresh or args.kit or args.setup:
+        spec["digest"], spec["kit"] = snapshot(Home(name), args.kit or spec["kit"], spec["setup"])
     if args.idle or "idle" not in spec:
         spec["idle"] = None if args.idle == "off" else pool.duration(args.idle or "15m", "--idle")
     if args.for_ or fresh or spec["until"] < time.time():
@@ -1226,9 +1412,12 @@ def begin(name, change):
                 raise pool.UsageError(f"{name} is still being ended: `compute-pool wait {name}`, then this again")
             for f in ("state.json", "units.jsonl"):
                 (home.dir / f).unlink(missing_ok=True)
+            for kit in home.dir.glob("kit-*"):
+                if str(kit) != spec.get("kit"):
+                    clear(kit)
         if units:
             with open(home.dir / "units.jsonl", "a", encoding="utf-8") as f:
-                f.writelines(json.dumps(u) + "\n" for u in units)
+                f.write("\n" + "".join(json.dumps(u) + "\n" for u in units))  # a new line first: the last one may be torn
         write_json(home.dir / "spec.json", spec)
     wake_keeper(name)
     return spec
@@ -1247,8 +1436,9 @@ def logged(name):
         return 0
 
 
-def follow(name, until, at, as_json=False):
-    """Print what the keeper writes down, from byte `at` of its log, until the set is in one of these states."""
+def follow(name, until, at, as_json=False, whole=False):
+    """Print what the keeper writes down, from byte `at` of its log, until the set is in one of these states.
+    With `whole`, a unit of the last command that did not succeed makes the exit status 1."""
     home, missing = Home(name), 0
     while True:
         st, spec = home.state(), home.spec()
@@ -1267,7 +1457,7 @@ def follow(name, until, at, as_json=False):
         time.sleep(2 / RUSH)
     doc = document(name)
     show(doc, as_json)
-    return pool.JOB_EXIT_CODES.get(doc["state"], 0)
+    return pool.JOB_EXIT_CODES.get(doc["state"], 0) or int(whole and any(rc != 0 for _, _, rc, now in home.units(home.spec()).values() if now))
 
 
 def spare(name, spec):
@@ -1286,13 +1476,13 @@ def spare(name, spec):
     return found
 
 
-def started(name, spec, args, until, at):
-    for n in left_home(spec["kit"]):
+def started(name, args, until, at, whole=False):
+    for n in left_home(args.kit):
         print(f"compute-pool: {n} stays here: a rented machine's host can read what is on it", file=sys.stderr)
     if args.detach:
         show(document(name), args.json)
         return 0
-    return follow(name, until, at, args.json)
+    return follow(name, until, at, args.json, whole)
 
 
 def cmd_up(args):
@@ -1308,7 +1498,7 @@ def cmd_up(args):
     ours = pool.own_machines(f"--cores {spec['count']}" if not spec["gpu"] else "--gpu cuda --gpu-mem SIZE")
     if ours and not args.json:
         print(ours, file=sys.stderr)
-    return started(name, spec, args, ("ready", "running", "stopped", *FINAL), at)
+    return started(name, args, ("ready", "running", "stopped", *FINAL), at)
 
 
 def read_units(args):
@@ -1340,20 +1530,29 @@ def cmd_each(args):
         if listing and out != listing["out"]:
             raise pool.UsageError(f"{name} already writes to {listing['out']}")
         os.makedirs(out, exist_ok=True)
-        spec.update(per=parse_per(args.per, spec["gpu"]) if args.per or not spec.get("per") else spec["per"], once=bool(fresh or spec.get("once")),
-                    list={"out": out, "timeout": args.timeout or listing.get("timeout") or 6 * 3600, "added": secrets.token_hex(4)})
+        per = parse_per(args.per, spec["gpu"]) if args.per or not spec.get("per") else spec["per"]
+        need, there = math.ceil(max(per.values())), [m["amount"] for m in ({} if fresh else Home(name).state().get("machines", {})).values()]
+        if there and min(there) < need:
+            raise pool.UsageError(f"--per {args.per}: a machine of {name} has only {min(there)}; use another name, so that machines of that size are rented")
+        spec.update(per=per, once=bool(fresh or spec.get("once")), at_least=max(spec["at_least"], need), count=max(spec["count"], need),
+                    list={"out": out, "timeout": args.timeout or listing.get("timeout") or 6 * 3600, "added": secrets.token_hex(4),
+                          "tries": args.tries or listing.get("tries")})
         for line in spare(name, spec) if fresh else []:
             print(line, file=sys.stderr)
-        have, new = set() if fresh else {u for u, _, _ in Home(name).units()}, []
+        home, new = Home(name), {}
         for line, cmd in commands:  # the same command with the same kit is the same unit, and is not run twice
             uid = hashlib.sha256(json.dumps([cmd, spec["digest"]]).encode()).hexdigest()[:16]
-            if uid not in have:
-                have.add(uid)
-                new.append([uid, f"{re.sub(r'[^A-Za-z0-9._=-]+', '_', line or name).strip('_.')[:60] or 'unit'}-{uid[:8]}", cmd])
-        return spec, fresh, new
+            new[uid] = [uid, f"{re.sub(r'[^A-Za-z0-9._=-]+', '_', line or name).strip('_.')[:60] or 'unit'}-{uid[:8]}", cmd]
+        ends, over = 0 if fresh else home.lines(), bool(listing) and (old["digest"] != spec["digest"] or bool(home.state().get("halted")))
+        spec["list"].update({"at": ends, "from": ends if over else listing.get("from", 0)})
+        gone = [u for u, (_, _, rc, _) in home.units(old).items() if rc != 0 and u not in new] if over else []
+        if gone:
+            print(f"compute-pool: {len(gone)} unfinished units of the earlier command are dropped, because "
+                  + ("the kit or setup changed" if old["digest"] != spec["digest"] else "none of them worked"), file=sys.stderr)
+        return spec, fresh, list(new.values())
 
     spec = begin(name, change)
-    return started(name, spec, args, FINAL if spec["once"] else ("ready", "stopped", *FINAL), at)
+    return started(name, args, ("stopped", *FINAL) if spec["once"] else ("ready", "stopped", *FINAL), at, whole=True)
 
 
 def cmd_wait(args):
@@ -1362,7 +1561,7 @@ def cmd_wait(args):
         raise pool.UsageError(f"no set called {args.name}" + (f"; there is {', '.join(known())}" if known() else ""))
     if doc["state"] not in FINAL and doc["state"] != "stopped":
         wake_keeper(args.name)
-    return follow(args.name, ("ready", "stopped", *FINAL), logged(args.name), args.json)
+    return follow(args.name, ("ready", "stopped", *FINAL), logged(args.name), args.json, whole=True)
 
 
 def cmd_down(args):
@@ -1402,21 +1601,22 @@ def run_one(args, cmd):
     if old:  # the same name never starts it twice
         show(old, args.json)
         return pool.JOB_EXIT_CODES.get(old["state"], 0)
-    kit = root() / f"{name}.kit"
-    shutil.rmtree(kit, ignore_errors=True)
+    kit = root() / name / "given"
+    clear(kit)
     kit.mkdir(parents=True)
     for path in args.input:
         if not os.path.exists(path):
             raise pool.UsageError(f"--input {path}: not there")
         to = kit / os.path.basename(os.path.normpath(path))
         shutil.copytree(path, to, symlinks=True) if os.path.isdir(path) else shutil.copy2(path, to)
-    bring = "".join(f'; [ -e {shlex.quote(p)} ] && cp -r --parents {shlex.quote(p)} "$OUT"/' for p in args.output)
+    bring = "".join(f'; cp -r --parents {shlex.quote(p)} "$OUT"/ || {{ echo "pool: --output {shlex.quote(p)} is not there to bring home"; [ $rc != 0 ] || rc=1; }}'
+                    for p in args.output)
     return cmd_each(SimpleNamespace(
         name=name, units=None, command=[f"( {shlex.join(cmd)} ); rc=$?{bring}; exit $rc"], out=str(root() / name / "out"), per=None if card else f"{args.cores}cores",
         timeout=args.timeout, gpu=card, count=1, cores=None if card else args.cores, at_least=None if card else args.cores,
         mem=pool.parse_size(args.mem) / 2**30 if args.mem else None, gpu_mem=pool.parse_size(args.gpu_mem) / 2**30 if args.gpu_mem else None, disk=None,
         image=args.image, venue=args.venue, max_price=None, datacenter=False, unverified=False, kit=str(kit), setup=None, idle=None,
-        for_=None, owner=args.owner, detach=args.detach, json=args.json))
+        for_=None, owner=args.owner, detach=args.detach, json=args.json, tries=1))
 
 
 def print_logs(name):
@@ -1424,14 +1624,15 @@ def print_logs(name):
     st = home.state()
     with contextlib.suppress(OSError):
         print("\n".join((home.dir / "log").read_text(encoding="utf-8").splitlines()[-15:]))
-    if st.get("setup_failures"):
+    if st.get("setup_tail") and st.get("duds"):
         print(f"--- setup\n{st.get('setup_tail')}")
-    out = Path((home.spec().get("list") or {}).get("out") or "/nonexistent")
-    folders = {uid: folder for uid, folder, _ in home.units()}
+    spec = home.spec()
+    out = Path((spec.get("list") or {}).get("out") or "/nonexistent")
+    folders = {uid: unit[0] for uid, unit in home.units(spec).items()}
     for k, m in st.get("machines", {}).items():
-        for uid in m.get("running", [])[:2]:
+        for uid in [u for u in m.get("running", []) if u in folders][:2]:
             p = subprocess.run([SSH, "-F", str(home.ssh_config), f"{name}-{k}", f"tail -n 40 .pool/work/{uid}/log"], capture_output=True, text=True)
-            print(f"--- {folders.get(uid, uid)}, running on {name}-{k}\n{p.stdout or p.stderr}")
+            print(f"--- {folders[uid]}, running on {name}-{k}\n{p.stdout or p.stderr}")
     ended = sorted(((out / f / "rc").stat().st_mtime, f) for f in folders.values() if (out / f / "rc").is_file())
     bad = [(t, f) for t, f in ended if (out / f / "rc").read_text().strip() != "0"]
     for _, folder in (bad or ended)[-2:]:
@@ -1455,7 +1656,7 @@ def cmd_job(args):
         if args.into:
             if os.path.exists(args.into):
                 raise pool.UsageError(f"--into {args.into} is already there")
-            only = [f for _, f, _ in Home(args.key).units()]
+            only = [unit[0] for unit in Home(args.key).units(Home(args.key).spec()).values()]
             shutil.copytree(os.path.join(doc["directory"], only[0]) if len(only) == 1 else doc["directory"], args.into)
             doc["directory"] = os.path.abspath(args.into)
     show(doc, args.json)

@@ -2735,8 +2735,33 @@ JOB_VERBS = {
 }
 
 
+def _also_a_job(key):
+    """"a job on VENUE" when a Colab or Azure job has this name too, or may have it; else None."""
+    try:
+        venues = _job_venues(None)
+    except UsageError:  # none here runs jobs
+        return None
+    for v in venues:
+        if v["adapter"] == "colab":
+            if colab_runner.has_job(key):
+                return f"a job on {v['name']}"
+            continue
+        try:
+            if azure_jobs.status(tool_argv(v), key, LOOKUP)["state"] != "unknown":
+                return f"a job on {v['name']}"
+        except azure_jobs.JobRefused:  # no Azure job can have this name
+            continue
+        except azure_jobs.JobError as exc:
+            return f"perhaps ({exc}) a job on {v['name']}"
+    return None
+
+
 def cmd_job(args):
     if args.key in sets.known() and args.venue in (None, sets.document(args.key)["venue"]):
+        other = _also_a_job(args.key) if args.verb == "job-cancel" and args.venue is None else None
+        if other:  # deleting the wrong one cannot be undone
+            raise UsageError(f"a set and {other} are called {args.key}; say which:\n  compute-pool down {args.key}    (the set)\n"
+                             f"  compute-pool job-cancel {args.key} --venue {other.rsplit(' ', 1)[1]}")
         return sets.cmd_job(args)
     if sets.runs_on(args.venue):
         raise UsageError(f"no set or job called {args.key} on {args.venue}: `compute-pool jobs` lists them")
@@ -3059,6 +3084,7 @@ def _set_parsers(sub):
     s.add_argument("--out", metavar="FOLDER", help="where results go (default NAME-out)")
     s.add_argument("--per", metavar="SHARE", help="what one unit takes: 1gpu, 0.5gpu, 4cores (default 1gpu, or 1core)")
     s.add_argument("--timeout", type=_positive_seconds, metavar="TIME", help="the most one unit may run (default 6h)")
+    s.add_argument("--tries", type=_positive_int, metavar="N", help="runs of a unit that exits with an error (default 2)")
     made_of(s)
     s.set_defaults(command=[])  # after --; Parser.parse_args takes it off first
     more("wait", "return when a set is ready, done, stopped or failed", sets.cmd_wait, "Print what happens to a set, and return when it is ready, done, stopped or failed.")

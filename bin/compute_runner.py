@@ -7,6 +7,7 @@ killed at any point and started again:
   queue/<order>.<id>  a unit waiting: {"cmd", "timeout"}
   work/<id>/          a unit running: its output folder, with pid, slot and log
   done/<id>/          a unit finished, its exit status in rc; removed once it is home
+  drop/<id>           a unit nobody wants any more, to be stopped and removed
   setup.sh, setup.rc  what makes the machine ready, and how that went
   heartbeat, busy     touched when the keeper last called, and when the machine last did anything
 
@@ -72,6 +73,16 @@ def age(name):
         return max(0.0, time.time() - os.stat(at(name)).st_mtime)
     except OSError:
         return 0.0
+
+
+def clear(folder):
+    """Remove a folder, folders a unit made read-only in it included."""
+    for inner, _, _ in os.walk(folder):
+        try:
+            os.chmod(inner, 0o700)
+        except OSError:
+            pass
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 def names(folder):
@@ -228,6 +239,14 @@ def step(conf, n_gpus, n_cores):
             os.makedirs(folder)
             launch(read(at("setup.sh"), "exit 1"), folder, image_env())
         return True
+    for uid in names("drop"):  # here and not in sync(), or a unit could go while it is being started
+        kill(at("work", uid))
+        for folder in ("work", "held"):
+            clear(at(folder, uid))
+        for name in names("queue"):
+            if name.split(".", 1)[1] == uid:
+                os.remove(at("queue", name))
+        os.remove(at("drop", uid))
     taken = {}
     for uid in names("work"):
         folder = at("work", uid)
@@ -255,7 +274,7 @@ def step(conf, n_gpus, n_cores):
                 write(os.path.join(folder, "rc"), "137\n")
         unit["seconds"] = round(max(0, os.stat(os.path.join(folder, "rc")).st_mtime - (unit.get("began") or time.time())), 1)
         write(os.path.join(folder, "unit.json"), json.dumps(unit))
-        shutil.rmtree(at("done", uid), ignore_errors=True)
+        clear(at("done", uid))
         os.rename(folder, at("done", uid))
     if (read(at("setup.rc")) or "0").strip() == "0":
         free = [i for i in range(slots(conf, n_gpus, n_cores)) if i not in taken]
@@ -312,7 +331,7 @@ def dead_man(conf):
 
 def sync():
     ask = json.loads(sys.stdin.read() or "{}")
-    for folder in ("queue", "work", "done", "held"):
+    for folder in ("queue", "work", "done", "held", "drop"):
         os.makedirs(at(folder), exist_ok=True)
     if "conf" in ask:
         write(at("conf.json"), json.dumps(ask["conf"]))
@@ -324,7 +343,9 @@ def sync():
             os.remove(at("setup.rc"))
         write(at("setup.id"), ask["setup"]["id"])
     for uid in ask.get("forget") or []:
-        shutil.rmtree(at("done", uid), ignore_errors=True)
+        clear(at("done", uid))
+    for uid in ask.get("drop") or []:
+        write(at("drop", uid), "")
     have = {n.split(".", 1)[1] for n in names("queue")} | set(names("work")) | set(names("done"))
     for i, unit in enumerate(ask.get("feed") or []):
         if unit["id"] not in have:
