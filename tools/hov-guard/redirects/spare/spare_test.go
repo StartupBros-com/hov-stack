@@ -1806,6 +1806,53 @@ func TestThePauseAfterASlowListing(t *testing.T) {
 	}
 }
 
+// Hooks that wait for one another do not each ask Git for the same list. What every one of their
+// commands wrote is in the first list that begins after they came.
+func TestHooksThatWaitShareAListing(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	top := shop(t)
+	around(t, "one", top, "touch a")
+	bin, asked := t.TempDir(), filepath.Join(t.TempDir(), "asked")
+	script := "#!/bin/sh\ncase \"$*\" in *status*) echo x >> " + asked + ";; esac\nexec " + git + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	agents := []string{"two", "three", "four", "five"}
+	free := lock(filepath.Join(folder(store, top), "lock"), 0)
+	if free == nil {
+		t.Fatal("no lock")
+	}
+	var all sync.WaitGroup
+	for _, agent := range agents {
+		put(t, top, agent+".md", "notes of "+agent)
+		all.Go(func() { After(Event{Session: agent, Command: "python3 notes.py " + agent, Cwd: top}) })
+	}
+	time.Sleep(300 * time.Millisecond) // until they wait
+	free()
+	all.Wait()
+	for _, agent := range agents {
+		if kept := inStore(t, agent+".md"); len(kept) != 1 || kept[0] != "notes of "+agent {
+			t.Errorf("%s: kept %q", agent, kept)
+		}
+	}
+	if times := strings.Count(text(t, asked), "x"); times != 1 {
+		t.Errorf("asked Git %d times", times)
+	}
+	put(t, top, "six.md", "later")
+	After(Event{Session: "six", Command: "python3 notes.py six", Cwd: top})
+	if kept := inStore(t, "six.md"); len(kept) != 1 {
+		t.Errorf("then kept %q", kept)
+	}
+}
+
 // noted makes an edit while another hook is at work, so that only a note of it is in the store.
 func noted(t *testing.T, top, agent, name, before, now string) (note string) {
 	t.Helper()
