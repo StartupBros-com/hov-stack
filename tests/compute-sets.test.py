@@ -124,7 +124,9 @@ AZURE = textwrap.dedent('''\
         (home / "bin/nvidia-smi").write_text("#!/bin/sh\\nexit 9\\n"); (home / "bin/nvidia-smi").chmod(0o755)
     elif a[:2] == ["vm", "deallocate"]:
         if w.pop("deaf_stop", None) is None: mine()["actual_status"] = "deallocated"
-    elif a[:2] == ["vm", "start"]: mine()["actual_status"] = "running"
+    elif a[:2] == ["vm", "start"]:
+        if w.get("full"): sys.exit("(AllocationFailed) no capacity")
+        mine()["actual_status"] = "running"
     elif a[0] == "rest":
         at, url = "/subscriptions/sub/resourceGroups/%s/x", opt("--url")
         if "/resourcegroups?" in url: value = [{"name": g, "tags": t, "properties": {}} for g, t in groups.items()]
@@ -752,6 +754,131 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.cli("down", "k")
         self.assertEqual((self.world()["machines"], self.world()["groups"]), ({}, {}))
         self.assertIn("no GPU machines", self.cli("up", "g", "--venue", "azure", "--gpu", "A100", ok=2))
+
+    def azure_credit(self, used):
+        """Both venues, $100 of credit on Azure, and what its cost report says was used of it."""
+        (self.dir / "pool.json").write_text(json.dumps({"venues": [
+            {"name": "vast", "state": "wired", "adapter": "vast", "tool": str(self.dir / "bin/vastai")},
+            {"name": "azure", "state": "wired", "adapter": "azure", "tool": str(self.dir / "bin/azure"), "cpu_regions": ["eastus"],
+             "credit": [{"what": "credit", "usd": 100, "since": "2026-12-07"}]}]}))
+        (self.dir / "prices.json").write_text(json.dumps({"Items": [
+            {"armSkuName": "Standard_F4als_v7", "skuName": "F4als v7", "productName": "Virtual Machines", "armRegionName": "eastus", "retailPrice": 0.08}]}))
+        self.env["COMPUTE_POOL_AZURE_PRICES_URL"] = (self.dir / "prices.json").as_uri()
+        self.world(offers=[cpu(i, 4, 0.1) for i in range(1, 4)])
+        self.used(used)
+
+    def used(self, usd, held=0, **more):
+        kept = self.dir / "cache/compute-pool/azure-used.json"
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        for old in kept.parent.glob("azure-credit-*"):
+            old.unlink()
+        (kept.parent / "new").write_text(json.dumps({"since": "2026-12-07", "used": usd, "at": time.time(), "held": {"usd": held, "machines": 1, "jobs": 0}, **more}))
+        os.replace(kept.parent / "new", kept)
+
+    def test_a_list_on_azure_ends_when_the_credit_is_spent_and_vast_runs_the_rest(self):
+        self.azure_credit(used=10)
+        asked = ("each", "s", self.units(12), "--cores", "4", "--at-least", "4", "--per", "4cores")
+        self.cli(*asked, "--venue", "azure", "--detach", "--", "sleep 2; echo {} > $OUT/a")
+        self.until(lambda: len(self.results()) >= 2, "two home")
+        self.used(80, held=16)  # $4 that nothing has a claim on, and $5 is kept back
+        said = self.cli("wait", "s", ok=None)
+        home = len(self.results())
+        self.assertLess(home, 12)
+        self.assertIn("azure credit is spent but for $4.00", said)
+        self.assertIn(f"{12 - home} units are left: type the command again with --venue vast", said)
+        self.assertEqual((self.world()["machines"], self.world()["groups"]), ({}, {}), "nothing goes on at the card's cost")
+        self.assertEqual(len(self.calls("vm", "create")), 1)
+        before = {p: p.stat().st_mtime_ns for p in (self.dir / "work").rglob("rc")}
+        self.assertEqual({p.read_text().strip() for p in before}, {"0"}, "what ran was let finish")
+        self.cli(*asked, "--venue", "vast", "--", "sleep 2; echo {} > $OUT/a")
+        self.assertEqual(len(self.results()), 12)
+        self.assertEqual({p: p.stat().st_mtime_ns for p in before}, before, "only what was missing ran")
+
+    def test_a_spent_credit_buys_nothing(self):
+        for name, change in (("used", {"usd": 96}), ("nearly", {"usd": 94.9}), ("held", {"usd": 10, "held": 86}), ("old", {"usd": 10, "at": time.time() - 2 * 86400})):
+            with self.subTest(name):
+                self.azure_credit(used=0)
+                self.used(**change)
+                said = self.cli("each", name, self.units(2), "--venue", "azure", "--cores", "4", "--at-least", "4", "--", "true", ok=None)
+                self.assertIn("could not be read" if name == "old" else "credit is spent but for", said)
+                self.assertEqual(self.calls("vm", "create"), [])
+
+    def test_a_set_someone_uses_on_azure_is_left_to_go_idle_when_the_credit_is_spent(self):
+        self.azure_credit(used=10)
+        self.cli("up", "k", "--venue", "azure", "--cores", "4", "--at-least", "4", "--idle", "10m")
+        self.used(96)
+        self.until(lambda: "Nothing more is started" in (self.state("k").get("note") or ""), "said so")
+        self.assertEqual([m["actual_status"] for m in self.world()["machines"].values()], ["running"])
+        self.until(lambda: self.state("k")["state"] == "stopped", "stopped for idling")
+        self.assertIn("credit is spent but for", self.cli("up", "k", ok=None))
+        self.assertEqual(self.calls("vm", "start"), [], "typing it again starts nothing")
+        self.used(10)
+        self.cli("up", "k")
+        self.assertEqual(len(self.calls("vm", "start")), 1, "credit that is back does")
+
+    def test_a_command_on_a_spent_credit_always_returns(self):
+        self.azure_credit(used=96)
+        four = ("--venue", "azure", "--cores", "4", "--at-least", "4")
+        self.assertIn("Nothing was rented: say --venue vast", self.cli("up", "new", *four, ok=None, timeout=40))
+        self.used(10)
+        self.cli("up", "k", *four, "--idle", "off")
+        self.used(96)
+        self.until(lambda: self.state("k").get("dry"), "seen to be spent")
+        self.assertIn("3 units wait", self.cli("each", "k", self.units(3), "--", "true", ok=None, timeout=40))
+        self.assertEqual([m["actual_status"] for m in self.world()["machines"].values()], ["running"])
+        self.used(10)
+        self.cli("each", "k", "units.txt", "--", "true")
+        self.assertEqual(len(self.results("k-out")), 3, "and goes on when there is credit again")
+
+    def test_a_machine_azure_stops_after_the_credit_is_spent_does_not_hold_the_list(self):
+        self.azure_credit(used=10)
+        self.cli("each", "s", self.units(2), "--cores", "4", "--at-least", "4", "--per", "4cores", "--venue", "azure", "--detach", "--", "sleep 600")
+        self.until(lambda: any(m.get("running") for m in self.state()["machines"].values()), "a unit runs")
+        self.used(96)
+        self.until(lambda: self.state().get("dry"), "seen to be spent")
+        self.world(machines=lambda ms: {k: {**m, "actual_status": "stopped"} for k, m in ms.items()})
+        self.assertIn("2 units are left", self.cli("wait", "s", ok=None, timeout=60))
+        self.assertEqual((self.world()["machines"], self.calls("vm", "start")), ({}, []))
+
+    def test_results_still_on_a_machine_outlive_the_credit(self):
+        self.azure_credit(used=10)
+        asked = ("each", "s", self.units(3), "--cores", "4", "--at-least", "4", "--per", "4cores", "--venue", "azure")
+        self.cli(*asked, "--detach", "--", "sleep 3; echo {} > $OUT/a")
+        self.until(lambda: self.state()["on"], "handed out")
+        out = self.dir / "work/s-out"
+        self.addCleanup(out.chmod, 0o700)
+        out.chmod(0o500)
+        self.until(lambda: self.state().get("not_kept"), "a result with nowhere to go")
+        self.used(96)
+
+        def kept(said, why):
+            self.assertIn(why, said)
+            self.assertEqual([m["actual_status"] for m in self.world()["machines"].values()], ["deallocated"], "its disk is kept")
+            self.assertEqual(self.state()["state"], "stopped")
+        kept(self.cli("wait", "s", ok=None), "results cannot be written here")
+        kept(self.cli(*asked, "--", "sleep 3; echo {} > $OUT/a", ok=None), "results cannot be written here")  # nothing was mended
+        out.chmod(0o700)
+        self.world(full=True)
+        kept(self.cli(*asked, "--", "sleep 3; echo {} > $OUT/a", ok=None), "it does not start")
+        self.world(full=False)
+        said = self.cli(*asked, "--", "sleep 3; echo {} > $OUT/a", ok=None)
+        home = len(self.results())
+        self.assertGreater(home, 0, said)
+        self.assertIn(f"{3 - home} units are left", said)
+        self.assertEqual((self.world()["machines"], len(self.calls("vm", "create"))), ({}, 1))
+
+    def test_machines_on_azure_are_counted_against_the_credit_before_it_shows_them(self):
+        self.azure_credit(used=94.8)  # $0.20 over what is kept back, and one machine takes $0.16 of it for one lease
+        self.cli("up", "k", "--venue", "azure", "--cores", "40", "--at-least", "4", "--idle", "off")
+        time.sleep(4)
+        self.assertEqual(len(self.calls("vm", "create")), 1, self.log())
+        self.assertIn("the credit left there does not cover 2 hours of it", self.log())
+        self.used(10)
+        self.cli("up", "m", "--venue", "azure", "--cores", "12", "--at-least", "4", "--idle", "1m")
+        self.until(lambda: self.state("m")["state"] == "stopped" and len(self.state("m")["machines"]) == 3, "three, stopped for idling", 60)
+        self.used(94.9)
+        self.assertIn("credit is spent but for", self.cli("up", "m", ok=None))
+        self.assertEqual(self.calls("vm", "start"), [], "not enough for one of them")
 
     def test_a_lost_answer_never_buys_a_second_machine(self):
         self.world(create=["lost"])

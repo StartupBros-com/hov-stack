@@ -192,9 +192,10 @@ def load_pool():
             raise UsageError(f"{where}: \"cpu_only\" is true or false")
         jobs = v.get("gpu_jobs")
         if jobs is not None and not (adapter == "azure" and isinstance(jobs, dict)
-                                     and all(isinstance(jobs.get(k), str) and jobs[k] for k in ("region", "group"))):
+                                     and all(isinstance(jobs.get(k), str) and jobs[k] for k in ("region", "group"))
+                                     and isinstance(jobs.get("cards", []), list) and set(jobs.get("cards", [])) <= set(azure_jobs.GPUS)):
             raise UsageError(f"{where}: \"gpu_jobs\" is {{\"region\": NAME, \"group\": the resource group that keeps the "
-                             "environment jobs run in}, on the azure venue")
+                             f"environment jobs run in, \"cards\": those Azure lets us have, of {', '.join(azure_jobs.GPUS)}}}, on the azure venue")
         for c in v.get("credit", []) or []:
             if not isinstance(c, dict):
                 raise UsageError(f"{where}: credit entries are objects")
@@ -1469,10 +1470,16 @@ def azure_job_rates(venue):
     return rates, errors
 
 
+def azure_cards(venue):
+    """The GPUs this venue runs jobs on: all that `run` knows, or those the host's file names."""
+    jobs = venue.get("gpu_jobs")
+    return sorted(jobs.get("cards", azure_jobs.GPUS)) if jobs else []
+
+
 def azure_job_prices(venue, key, token):
     """One row for a GPU container of the size `run` asks for by default, when Azure has that GPU as a job."""
-    gpu = next((g for g in azure_jobs.GPUS if g.lower() in (key, token)), None)
-    if not gpu or not venue.get("gpu_jobs"):
+    gpu = next((g for g in azure_cards(venue) if g.lower() in (key, token)), None)
+    if not gpu:
         return [], []
     rates, errors = azure_job_rates(venue)
     name, cores, mem = azure_jobs.plan(gpu)
@@ -1847,8 +1854,9 @@ def cmd_cpu_prices(args):
         floor = min((r["usd_per_thread_hour"] / sets.thread_speed(r["cpu"]) for r in rows if r["tier"] == "on-demand" and r["verified"]), default=None)
         times = f["usd_per_hour"] / f["threads"] / floor if floor else 0
         if times >= 2:  # measured 2026-12-27: the same work took 7.3 times as many dollars on Azure as on vast
-            print(f"  For the same work that is about {times:.0f} times the cheapest rental. Keep the credit for what else it pays for, "
-                  "such as hosted models.")
+            print(f"  For the same work that is about {times:.0f} times the cheapest rental, but it is credit and a rental is cash: "
+                  "use it first for work that can wait, unless something only this credit can pay for is planned."
+                  + (f" A list: compute-pool each NAME FILE --venue {f['venue']} --cores N -- COMMAND" if f["venue"] == "azure" else ""))
     _assumptions(args)
     order = "for the stated duration" if args.duration else "per thread-hour"
     print(f"Rentals with {args.cores} threads or more, cheapest {order} first, read {iso(now())}:")
@@ -1928,7 +1936,7 @@ def cmd_prices(args):
     key, names, token = gpu_family(args.gpu)
     rows, errors, sub_opts = [], [], []
     def no_gpu(v):
-        return v.get("cpu_only") and not (v.get("gpu_jobs") and {key, token} & {g.lower() for g in azure_jobs.GPUS})
+        return v.get("cpu_only") and not {key, token} & {g.lower() for g in azure_cards(v)}
 
     for v in adapter_venues(venues):  # every venue's credit is printed, whichever has the GPU
         failed = azure_live_credit(v) if v["adapter"] == "azure" else []
@@ -1946,7 +1954,7 @@ def cmd_prices(args):
         sub_opts += s_opts
     wired = {v["name"] for v in adapter_venues(venues) if not no_gpu(v)}
     idle = [{"venue": v["name"], "state": v.get("state", "wired"), "credit": credit_on_file(v),
-             "missing": v.get("missing") or [], "gpu_jobs": sorted(azure_jobs.GPUS) if v.get("gpu_jobs") else []}
+             "missing": v.get("missing") or [], "gpu_jobs": azure_cards(v)}
             for v in venues if v["name"] not in wired and (credit_on_file(v) or v.get("cpu_only"))
             and v.get("state", "wired") in ("granted", "wired")]
     by_name = {v["name"]: v for v in venues if v["name"] in wired}
@@ -2015,7 +2023,7 @@ def cmd_prices(args):
         print(f"  start it with {start or tools[name] + ' (skill data-source-clis)'}")
     for i in [i for i in idle if i["gpu_jobs"]]:
         cards = " or ".join(f"{g} ({azure_jobs.GPU_GB[g]} GB)" for g in i["gpu_jobs"])
-        print(f"No {args.gpu} at {i['venue']}, but if an {cards} would do" + (f", its credit pays: {'; '.join(i['credit'])}" if i["credit"] else "")
+        print(f"No {args.gpu} at {i['venue']}, but if {'an' if cards[0] == 'A' else 'a'} {cards} would do" + (f", its credit pays: {'; '.join(i['credit'])}" if i["credit"] else "")
               + f". See `compute-pool prices --gpu {i['gpu_jobs'][0]}`")
     if sub_opts:
         print("Paid for by subscription, in compute units (`compute-pool status` shows how many are left):")
