@@ -556,7 +556,7 @@ class ComputePoolCLI(unittest.TestCase):
                 (3600, plain, off, "its host's listing ends in 1h00m: start it before then for anything you still need from it"),
                 (-600, plain, off, "its host's listing ended 10m ago, so it may not start again"),
                 (5 * 3600, in_set, {}, "STOPS in 5h00m, when its host's listing ends: copy off what you put on it yourself before then; its set moves only listed work"),
-                (5 * 3600, in_set, off, "its host's listing ends in 5h00m: start its set (`compute-pool up NAME`) before then for anything you still need from it"),
+                (5 * 3600, in_set, off, "its host's listing ends in 5h00m: start it with `compute-pool up NAME`, and a higher `--count` if the set is already full, before then for anything you still need from it"),
                 (7200, plain, {}, None), (30 * 3600, in_set, {}, None), (None, plain, {}, None)):
             with self.subTest(left=left, label=label, more=more):
                 row = {**vast_row(103, label), "end_date": None if left is None else NOW + left + 0.5, **more}
