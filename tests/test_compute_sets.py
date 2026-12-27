@@ -565,23 +565,63 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
             st = self.state()
             with open(self.dir / "deaf-hosts", "a") as f:
                 f.write("".join(f" h{m['id']}" for m in st["machines"].values() if m["phase"] == "ready"))
-            return st["state"] == "failed"
-        self.until(over, "given up", 80)
-        self.assertEqual(len(self.calls("create", "instance")), 4)
+            return "no more machines are bought" in (st.get("note") or "") and {m["phase"] for m in st["machines"].values()} == {"stopped"}
+        self.until(over, "given up", 100)
+        bought = len(self.calls("create", "instance"))
+        self.assertLessEqual(bought, 5)
+        self.kill_keeper()
+        time.sleep(0.5)
+        st = self.state()
+        for m in st["machines"].values():
+            m["hushed"] -= 86400
+        (self.dir / "state/compute-pool/sets/s/state.json").write_text(json.dumps(st))
+        self.cli("wait", "s", ok=6)
         self.assertIn("no machine was of use, and buying has stopped", self.log())
+        self.assertEqual((len(self.calls("create", "instance")), self.world()["machines"]), (bought, {}))
 
-    def test_when_none_answers_they_are_stopped_and_nothing_is_lost(self):
-        self.env["COMPUTE_SETS_RUSH"] = "200"
-        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "off")
-        self.until(lambda: len(self.having("ready")) == 2, "both ready")
-        self.cli("each", "s", self.units(4), "--detach", "--", "sleep 60; : {}")
-        self.until(lambda: any(m.get("running") for m in self.state()["machines"].values()), "a unit running")
+    def gone(self):
+        return {c[2] for c in self.calls("destroy", "instance")}
+
+    def test_an_outage_on_this_side_costs_no_machine_that_worked(self):
+        self.env["COMPUTE_SETS_RUSH"] = "300"
+        self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
+        self.cli("each", "s", self.units(4), "--gpu", "RTX_5090", "--count", "2", "--detach", "--",
+                 "[ -e $OUT/save ] && echo again > $OUT/a && exit; touch $OUT/save; sleep 600; : {}")
+        self.until(lambda: len([m for m in self.state()["machines"].values() if m.get("running")]) == 2, "both running", 60)
+        ours = {str(m["id"]) for m in self.state()["machines"].values()}
         (self.dir / "deaf").touch()
         self.until(lambda: len(self.having("stopped")) == 2, "both stopped", 60)
-        self.assertEqual(len(self.calls("create", "instance")), 2, "no more are bought: they might not answer either")
+        self.until(lambda: "no more machines are bought" in (self.state().get("note") or ""), "buying ended", 90)
+        self.assertEqual(len(self.calls("create", "instance")), 6, "four new ones, one at a time, did not answer either")
+        self.assertFalse(self.gone() & ours, self.log())
         (self.dir / "deaf").unlink()
-        self.until(lambda: len(self.having("ready")) == 2, "both back by themselves", 60)
-        self.assertEqual((len(self.calls("create", "instance")), self.calls("destroy", "instance")), (2, []))
+        self.until(lambda: len([m for m in self.having("ready") if str(m["id"]) in ours]) == 2, "both back by themselves", 90)
+        self.assertEqual(len(self.calls("create", "instance")), 6, self.log())
+
+    def test_machines_that_really_died_are_replaced_and_their_disks_kept_until_the_end(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
+        self.cli("each", "s", self.units(4), "--gpu", "RTX_5090", "--detach", "--", "sleep 0.5; [ -e $HOSTDIR/../../go ] || sleep 600; : {}")
+        self.until(lambda: any(m.get("running") for m in self.state()["machines"].values()), "running")
+        (self.dir / "deaf-hosts").write_text("h" + str(self.having("ready")[0]["id"]))
+        (self.dir / "go").touch()
+        self.cli("wait", "s")
+        self.assertEqual((len(self.results()), len(self.calls("create", "instance"))), (4, 2))
+        self.assertIn("s-1 stopped: no answer for 25m", self.log())
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_a_refused_stop_counts_nothing(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.cli("each", "s", self.units(2), "--gpu", "RTX_5090", "--detach", "--", "sleep 600; : {}")
+        self.until(lambda: any(m.get("running") for m in self.state()["machines"].values()), "running")
+        fake, real = self.dir / "bin/vastai", self.dir / "bin/vastai.real"
+        fake.rename(real)
+        fake.write_text(f'#!/bin/sh\n[ "$1 $2" = "stop instance" ] && {{ echo "429 too many requests" >&2; exit 1; }}\nexec {real} "$@"\n')
+        fake.chmod(0o755)
+        (self.dir / "deaf").touch()
+        self.until(lambda: "could not be stopped" in self.log(), "a stop refused", 60)
+        time.sleep(2)
+        self.assertEqual((self.state().get("duds", 0), len(self.calls("create", "instance"))), (0, 1))
 
     def test_a_machine_nobody_can_reach_is_stopped_in_the_end(self):
         self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "off")

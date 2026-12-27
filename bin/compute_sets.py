@@ -55,7 +55,7 @@ IDLE_AFTER_LIST = 300     # the next list starts what it needs by itself. On a d
 STUCK = 3600              # a stopped machine whose cards went to someone else is asked for again after this long
 BOOT_LIMIT = 15 * 60      # from bought, or started again, to answering
 SILENT_LIMIT = 25 * 60    # a machine with units that has not answered for this long is replaced
-ALL_SILENT = 3600         # when none of them answers it may be this side: after this long they are stopped, not deleted
+ALL_SILENT = 3600         # when none of several answers it may be this side: after this long they are stopped, not deleted
 LEFT_ALONE = 6 * 3600     # a machine without units that has not answered for this long is stopped; the machine itself does the same
 WORTH = 3600              # a result home shows that a machine was worth its price; so does answering for this long when there is no list
 SETTLE = 240              # a create without an answer may appear in the list this much later
@@ -605,7 +605,7 @@ class Keeper:
             self.once(f"end-{k}", f"{self.alias(k)} could not be deleted yet: {err}", every=600)
 
     def put_down(self, k, why):
-        """Stop a machine and keep its disk for a day."""
+        """Stop a machine and keep its disk for a day. True once it is told to."""
         m, until = self.machines[k], int(time.time()) + DISK_KEPT
         with pool.label_lock():  # first: the sweep would delete a stopped machine at the end of its short lease
             err = self.vendor.renew(self.spec, m, until)
@@ -616,6 +616,7 @@ class Keeper:
         self.lose(k)
         m.update(phase="stopped", stopped=time.time())
         self.log(f"{self.alias(k)} stopped: {why}. Its disk is kept 24 h; `compute-pool up {self.spec['name']}` starts it again")
+        return True
 
     def dud(self, k, why, weight=1):
         """Delete a machine that never became usable. Several in a row are no accident, and buying ends."""
@@ -875,7 +876,7 @@ class Keeper:
         elif self.spec.get("list") and not reply["slots"] and not m.get("was_ready"):
             self.dud(k, f"it shows {reply['gpus']} cards, too few for one unit")
         else:
-            m.update(phase="ready", was_ready=True, ready_at=t)
+            m.update(phase="ready", was_ready=True, ready_at=t, hushed=None)
             self.log(f"{self.alias(k)} ready after {pool.span(t - m['asked'])}: {m['amount']}x {m['model']}, ${m['usd_h']:.3f}/h, {reply['slots']} at once")
 
     def bring(self, k, m, uid, rc, seconds):
@@ -933,9 +934,9 @@ class Keeper:
             self.once("broke", f"the {self.spec['venue']} balance is ${broke:.2f}: everything there is stopped until it is topped up", every=3600)
         self.st["broke"] = broke
         ready = self.having("ready")
-        stuck = [k for k, m in self.having("stopped") if m.get("stuck")]  # counted too, or the last one to go would look like the only one
-        all_silent = bool(ready) and len(ready) + len(stuck) > 1 and all(m.get("silent") for _, m in ready)
-        longest = min(m["silent"] for _, m in ready) if all_silent else t
+        none_answers = all(m.get("silent") for _, m in ready)
+        alone = len(ready) + len([k for k, m in self.having("stopped") if m.get("hushed")]) == 1
+        longest = min([m["silent"] for _, m in ready if m.get("silent")], default=t)  # they go together: one after the other, the last would look alone
         over = sum(m["amount"] for _, m in self.having(*LIVE)) - self.spec["count"]
         unkept = self.st.get("not_kept")
         for k, m in list(self.machines.items()):
@@ -966,13 +967,16 @@ class Keeper:
             elif m["phase"] == "ready" and m.get("silent") and t - m["silent"] > SILENT_LIMIT / RUSH:
                 why = f"no answer for {pool.span((t - m['silent']) * RUSH)} ({m.get('trouble')})"
                 works = self.units and self.left
-                if works and not all_silent:
+                if works and not none_answers:
                     self.wasted(m, why)
                     self.end(k, why)
-                elif t - (longest if works else m["silent"]) > (ALL_SILENT if works else LEFT_ALONE) / RUSH:
-                    self.wasted(m, why)
-                    if works:  # new ones may not answer either: these are tried again first
-                        m["stuck"], self.st["next_buy"] = t, t + (STUCK + 60) / RUSH
+                elif works and (alone or t - longest > ALL_SILENT / RUSH):
+                    # These or this side? One new machine will tell. The disks are kept, for the saves on them
+                    if self.put_down(k, why):
+                        m["hushed"], self.st["proved"] = m["silent"], False
+                        if m.get("probe"):  # bought to tell, and silent as well: this must come to an end
+                            self.wasted(m, why)
+                elif not works and t - m["silent"] > LEFT_ALONE / RUSH:
                     self.put_down(k, why)
                 else:
                     self.once(f"silent-{k}", f"{self.alias(k)}: {why}; it is left alone for now")
@@ -985,8 +989,8 @@ class Keeper:
                     err = self.vendor.start(m)
                     m.update(phase="cut", cut=t, asked_start=t)
                     self.log(f"{self.alias(k)} asked to start again" + (f": {err}" if err else ""))
-                elif t > m["stopped"] + DISK_KEPT:
-                    self.end(k, "stopped for 24 h")
+                elif t > (m.get("hushed") or m["stopped"]) + DISK_KEPT:
+                    self.end(k, "no answer for 24 h" if m.get("hushed") else "stopped for 24 h")
             elif unkept and m["phase"] == "ready" and t - unkept["since"] > HOME_LIMIT / RUSH and not m.get("running") and not m.get("queued"):
                 self.put_down(k, f"results cannot be written here ({unkept['why']}), and are still on it")
             elif m["phase"] == "ready" and not m.get("silent") and not self.on(k) and not self.pending:
@@ -1002,19 +1006,26 @@ class Keeper:
 
     def wants_back(self, m):
         """Whether to start a stopped machine: when units wait that need it, or when someone typed `up`."""
-        stuck = m.get("stuck")
-        if self.st.get("finishing") or stuck and self.spec["wake"] < stuck and time.time() < stuck + STUCK / RUSH:
+        t, stuck, hushed = time.time(), m.get("stuck"), m.get("hushed")
+        if hushed and self.spec["wake"] < m["stopped"]:  # at once when another machine answers; else after as long as it has been silent
+            heard = [o for _, o in self.having("ready") if not o.get("silent") and o.get("ready_at", 0) > m["stopped"]]
+            if t > hushed + DISK_KEPT or not heard and t < m["stopped"] + max(STUCK / RUSH, m["stopped"] - hushed):
+                return False
+        if self.st.get("finishing") or stuck and self.spec["wake"] < stuck and t < stuck + STUCK / RUSH:
             return False
-        return self.short() > 0 if self.pending else self.spec.get("up", 0) > m["stopped"]
+        return self.short(known=bool(hushed)) > 0 if self.pending else self.spec.get("up", 0) > m["stopped"]
 
     def give_up(self, k, why):
         m = self.machines[k]
-        if m.get("was_ready"):
-            self.wasted(m, why)
-        if m.get("was_ready") and not self.spec.get("once"):
-            m["stuck"] = time.time()
-            self.put_down(k, why)
+        booted = m["phase"] == "booting"
+        if m.get("hushed") and all(o.get("silent") for _, o in self.having("ready")):
+            self.put_down(k, why)  # nobody answers, so it may still be this side
+        elif m.get("was_ready") and not self.spec.get("once"):
+            if self.put_down(k, why):
+                m.update(stuck=time.time(), hushed=None)
+                self.wasted(m, why) if booted else None
         elif m.get("was_ready"):
+            self.wasted(m, why)
             self.st["banned"][m["host"]] = time.time() + 86400
             self.end(k, why)
         else:
@@ -1042,10 +1053,10 @@ class Keeper:
         seen = [guess(offer["model"]) / guess(m) / max(statistics.median(s), 1e-3) for m, s in self.st["seconds"].items() if s]
         return sum(seen) / len(seen) if seen else guess(offer["model"])
 
-    def short(self):
-        """How many more cards or threads the set should have now."""
+    def short(self, known=False):
+        """How many more cards or threads the set should have now. `known`: to be filled with machines that worked before."""
         live = self.having(*LIVE)
-        if self.st.get("finishing") or self.st.get("broke") is not None or self.st.get("not_kept") or self.hopeless:
+        if self.st.get("finishing") or self.st.get("broke") is not None or self.st.get("not_kept") or self.hopeless and not known:
             return 0
         if self.pending:
             slots = sum(m.get("slots") or 0 for _, m in live)
@@ -1055,7 +1066,7 @@ class Keeper:
                 return 0  # what is here is done before a new machine has started
         elif self.spec.get("once") or self.spec.get("up", 0) < max([m["stopped"] for _, m in self.having("stopped") if not m.get("stuck")], default=0):
             return 0  # what is left of the list is on machines already; or one was put down for being idle, and nobody has asked for it back
-        if live and not self.st.get("proved"):
+        if live and not self.st.get("proved") and not known:
             return 0
         return self.spec["count"] - sum(m["amount"] for _, m in live)
 
@@ -1095,11 +1106,11 @@ class Keeper:
             self.st["reason"] = f"looking for machines: {why}"
             return self.once("offers", self.st["reason"], every=1800)
         self.st["next_buy"] = t + 5 / RUSH
-        asks = []
+        probe, asks = any(m.get("hushed") for m in self.machines.values()), []
         for o in picked:  # written down before it is asked for
             k = str(self.st["next"])
             self.st["next"] += 1
-            self.machines[k] = {"phase": "buying", "nonce": secrets.token_hex(3), "asked": time.time(), "expires": int(t) + LEASE,
+            self.machines[k] = {"phase": "buying", "nonce": secrets.token_hex(3), "asked": time.time(), "expires": int(t) + LEASE, "probe": probe,
                                 **{f: o[f] for f in ("model", "amount", "usd_h", "host", "where")}}
             asks.append((k, o))
         self.save()
@@ -1171,7 +1182,7 @@ class Keeper:
         """One step. False when there is nothing more to watch over."""
         self.spec = self.home.spec()
         if self.st.get("asked") != self.spec["asked"]:  # someone looked at it and asked again
-            self.st.update(asked=self.spec["asked"], duds=0, next_buy=0, not_kept=None, state="starting", reason=None)  # what it was is no answer to this
+            self.st.update(asked=self.spec["asked"], duds=0, not_kept=None, state="starting", reason=None)  # what it was is no answer to this
             if not self.spec.get("end"):
                 self.st["finishing"] = None
         if (self.spec.get("list") or {}).get("added") != self.seen:
@@ -1196,7 +1207,8 @@ class Keeper:
                            f"no more machines are bought: several in a row never became ready, or died before they gave anything. The last one: {self.st.get('dud_why')}" if self.hopeless else
                            self.why_nothing_works() if self.halted else None)
         down = [m for _, m in self.having("stopped")]
-        resting = (down and not ready and not moving and (unkept or self.hopeless or not (self.units and self.left)) and self.short() <= 0
+        waits = self.units and self.left and not (self.hopeless and not any(m.get("hushed") for m in down))
+        resting = (down and not ready and not moving and (unkept or not waits) and self.short() <= 0
                    and all(m.get("listed") == "stopped" for m in down))  # seen, not hoped: it is charged for until then
         self.st["state"] = ("stopped" if resting else "running" if self.units and self.left and (ready or self.good) else "ready" if ready else "starting")
         if self.units and time.time() - self.said > 600 / RUSH and self.good:
