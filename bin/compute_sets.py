@@ -330,17 +330,17 @@ class Vast:
         return shared("vast-account", age, read)[0]
 
     @contextlib.contextmanager
-    def room(self):
+    def room(self, again=None):
         """What can still be rented, in $/h, before the account's refills no longer keep up (None when nothing says), and a
         dict to note in what is about to be asked for. One keeper at a time, and each counts what the others noted until the
-        vendor's list shows it."""
+        vendor's list shows it. `again`: the note of an earlier ask that this one repeats."""
         try:
             self.limit = pool.vast_limit(*self._account(900))
         except RuntimeError:
             self.limit = None
         with self._asked() as asked:
             t = time.time()
-            unseen = sum(a["usd_h"] for a in asked.values() if (a["made"] > self.read_at if a["made"] else t - a["at"] < 120 / RUSH))
+            unseen = sum(a["usd_h"] for key, a in asked.items() if key != again and (a["made"] > self.read_at if a["made"] else t - a["at"] < 120 / RUSH))
             new = {}
             yield None if self.limit is None else self.limit - self.burning - unseen, new
             asked.update({k: {"usd_h": usd, "at": t, "made": None} for k, usd in new.items()})
@@ -472,7 +472,7 @@ class Azure:
         return self._do("group", "update", "-n", m["id"], "--tags", *self._tags(spec, m["nonce"], expires), "-o", "none")
 
     @contextlib.contextmanager
-    def room(self):
+    def room(self, again=None):
         yield None, {}
 
     def settle(self, answers):
@@ -1043,9 +1043,9 @@ class Keeper:
                     m["again"] = t  # it was told to stop, and is still charged for
                     self.vendor.stop(m)
                 elif over < 0 and self.wants_back(m):
-                    over += m["amount"]
-                    err = self.start(k, m)
+                    err = None if t - m.get("waits", 0) < 30 / RUSH else self.start(k, m)
                     if err is not None:
+                        over += m["amount"]
                         m.update(phase="cut", cut=t)
                         self.log(f"{self.alias(k)} asked to start again" + (f": {err}" if err else ""))
                 elif t > (m.get("hushed") or m["stopped"]) + DISK_KEPT:
@@ -1066,23 +1066,27 @@ class Keeper:
     def start(self, k, m):
         """Ask for a stopped machine again. The vendor's complaint, "" for none; None when the account has no room for it now."""
         t, key = time.time(), f"start-{m['id']}"
-        with self.vendor.room() as (room, new):
+        with self.vendor.room(again=key) as (room, new):
             fits = room is None or (m["usd_h"] or 0) <= room
             if fits:
                 new[key] = m["usd_h"] or 0
         if not fits:
-            m["asked_start"] = t - 90 / RUSH  # looks again in half a minute
-            self.once("room", self.no_room("to start again", m["usd_h"]), every=1800)
-            return None
+            m.update(waits=t, asked_start=t - 90 / RUSH)  # looks again in half a minute
+            self.st["reason"] = self.no_room(f"to start {self.alias(k)} again", m["usd_h"])
+            return self.once("room", self.st["reason"], every=1800)
         m["asked_start"] = t + random.uniform(0, 30 / RUSH)  # everyone's machines come back at once
         err = self.vendor.start(m)
         self.vendor.settle({key: not err})
         return err or ""
 
+    def waits(self, m):
+        """Whether a stopped machine is wanted back and only the account has no room for it."""
+        return m["phase"] == "stopped" and time.time() - m.get("waits", 0) < 60 / RUSH
+
     def no_room(self, what, usd_h):
         """Why nothing is bought or started, and what would change it."""
         v = self.vendor
-        why = f"waiting {what}: ${usd_h:.2f}/h for the cheapest, and "
+        why = f"waiting {what} at ${usd_h:.2f}/h: "
         if usd_h > v.limit:
             return why + f"this account's credit and automatic refills carry ${v.limit:.2f}/h in all. It takes a larger refill, or a refill that works"
         return why + (f"rentals on this account cost ${v.burning:.2f}/h of the ${v.limit:.2f}/h that its credit and automatic refills carry. When the "
@@ -1118,15 +1122,16 @@ class Keeper:
 
     def renew(self):
         t = int(time.time())
-        for k, m in self.having("booting", "ready", "cut"):
-            if (m.get("expires") or 0) - t < LEASE / 2 and t - m.get("renewed", 0) > 60:
+        for k, m in self.having("booting", "ready", "cut", "stopped"):
+            lease = LEASE if m["phase"] != "stopped" else DISK_KEPT if self.waits(m) else 0
+            if (m.get("expires") or 0) - t < lease / 2 and t - m.get("renewed", 0) > 60:
                 with pool.label_lock():
-                    err = self.vendor.renew(self.spec, m, t + LEASE)
+                    err = self.vendor.renew(self.spec, m, t + lease)
                 m["renewed"] = t
                 if err:
                     self.once(f"renew-{k}", f"the lease of {self.alias(k)} could not be renewed yet: {err}", every=900)
                 else:
-                    m["expires"] = t + LEASE
+                    m["expires"] = t + lease
 
     def speed(self, offer):
         """Units a second one slot should do: measured on this set where it can be, else guessed from what was."""
@@ -1165,8 +1170,8 @@ class Keeper:
             if self.short() > 0:
                 self.log("the first machine works: buying the rest")
         need = self.short()
-        if need <= 0 or t < self.st.get("next_buy", 0):
-            return
+        if need <= 0 or t < self.st.get("next_buy", 0) or any(self.waits(m) for m in self.machines.values()):
+            return  # a new machine would take the place, and the room, of one that has someone's files
         try:
             offers, errors = self.vendor.offers(self.spec)
         except (ValueError, KeyError, TypeError) as exc:  # an answer nobody has seen before must not end the keeper
@@ -1191,7 +1196,7 @@ class Keeper:
                         left -= o["usd_h"]
         if whole and not picked:
             self.st["next_buy"] = t + 300 / RUSH
-            self.st["reason"] = self.no_room("to buy", whole[0]["usd_h"])
+            self.st["reason"] = self.no_room("to buy the cheapest machine", whole[0]["usd_h"])
             return self.once("room", self.st["reason"], every=1800)
         if not picked:
             wait = self.st["buy_wait"] = min(600, 2 * self.st.get("buy_wait", 30))

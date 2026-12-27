@@ -817,7 +817,7 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.tight(2.95)
         self.world(offers=[gpu(9, 1.2, n=4), *(gpu(i, 0.4 + i / 100) for i in range(1, 9))])
         self.cli("each", "s", self.units(12), "--gpu", "RTX_5090", "--count", "5", "--detach", "--", "sleep 3; echo {} > $OUT/a")
-        self.until(lambda: "$0.42/h for the cheapest, and rentals on this account cost $3.36/h of the $3.70/h" in self.log(), "holding back")
+        self.until(lambda: "waiting to buy the cheapest machine at $0.42/h: rentals on this account cost $3.36/h of the $3.70/h" in self.log(), "holding back")
         self.assertEqual([c[3] for c in self.calls("create", "instance")], ["1"], "the four cards are cheaper each and do not fit; one card does, a second does not")
         self.world(machines=lambda m: {k: v for k, v in m.items() if k != "7"})
         self.until(lambda: len(self.calls("create", "instance")) > 1, "buying the rest")
@@ -828,7 +828,7 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.tight(0.0)
         self.world(offers=[gpu(1, 4.5, n=8)])
         self.cli("up", "s", "--gpu", "RTX_5090", "--detach")
-        self.until(lambda: "$4.50/h for the cheapest, and this account's credit and automatic refills carry $3.70/h in all" in self.log(), "saying so")
+        self.until(lambda: "waiting to buy the cheapest machine at $4.50/h: this account's credit and automatic refills carry $3.70/h in all" in self.log(), "saying so")
         self.assertEqual(self.calls("create", "instance"), [])
 
     def test_a_stopped_machine_starts_again_when_the_refills_can_carry_it(self):
@@ -837,13 +837,15 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.cli("wait", "s")
         self.until(lambda: self.state()["state"] == "stopped", "stopped for idling")
         self.tight(3.5)
+        self.world(offers=lambda o: [*o, gpu(9, 0.15)])
         time.sleep(2)  # until the list that keepers share is too old to use
         self.cli("up", "s", "--detach")
-        self.until(lambda: "waiting to start again" in self.log(), "holding back")
+        self.until(lambda: "waiting to start s-1 again at $0.41/h" in self.log(), "holding back")
+        time.sleep(3)
         self.assertEqual(self.calls("start", "instance"), [])
         self.tight(1.0)
         self.until(lambda: self.having("ready"), "starting again")
-        self.assertEqual(len(self.calls("create", "instance")), 1)
+        self.assertEqual(len(self.calls("create", "instance")), 1, "no new machine in place of the one with the files, though a cheap one fits")
 
     def test_an_idle_machine_is_stopped_with_its_disk_and_comes_back(self):
         out = self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m")
@@ -1127,9 +1129,29 @@ class Room(unittest.TestCase):
             self.assertEqual((left(theirs), left(ours)), (0.6, 0.6), "one was made, and is not in the list yet")
             theirs.burning, theirs.read_at = 3.1, time.time()
             self.assertEqual((left(theirs), left(ours)), (0.6, 0.6), "the newer list has it, the older one does not")
+            for _ in range(3):  # its host has no cards free: it is asked for again and again
+                with ours.room(again="start-7") as (room, new):
+                    self.assertAlmostEqual(room, 0.6, msg="an ask does not stand in its own way")
+                    new["start-7"] = 0.5
+                ours.settle({"start-7": True})
+            self.assertEqual(left(ours), 0.1)
             theirs._account = lambda age: [2.4, None]
             with theirs.room() as (room, _):
                 self.assertIsNone(room, "no automatic refills: nothing to keep up with")
+
+
+    def test_the_disk_of_a_machine_that_waits_for_room_is_kept(self):
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / "bin"))
+        import compute_pool
+        with tempfile.TemporaryDirectory(prefix="room-") as home, mock.patch.dict(os.environ, {"XDG_STATE_HOME": home, "XDG_CACHE_HOME": home}):
+            t = time.time()
+            keeper = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+            keeper.spec, keeper.vendor = {"name": "s"}, mock.Mock(renew=mock.Mock(return_value=None))
+            keeper.st = {"machines": {str(i): {"phase": "stopped", "id": str(i), "expires": t + 3600, "waits": w} for i, w in ((1, t), (2, t - 7200))}}
+            keeper.renew()
+            self.assertEqual([c.args[1]["id"] for c in keeper.vendor.renew.call_args_list], ["1"], "the one nobody asks for goes after its day")
+            self.assertGreater(keeper.machines["1"]["expires"], t + 23 * 3600)
 
 
 def side_by_side():
