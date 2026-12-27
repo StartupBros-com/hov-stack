@@ -29,6 +29,13 @@ func TestRemoveItem(t *testing.T) {
 			continue
 		}
 		t.Run(shell, func(t *testing.T) {
+			// For links to this very program, which some versions of Windows do not delete while it runs. It
+			// is made before TEMP becomes a folder of the lab.
+			data, err := os.MkdirTemp("", "hov-guard-test-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.RemoveAll(data) })
 			l := newLab(t)
 			t.Setenv("HOME", l.home)
 			t.Setenv("USERPROFILE", os.Native(l.home))
@@ -109,12 +116,6 @@ func TestRemoveItem(t *testing.T) {
 				}
 			}
 			// A script that calls a cloud tool finds the stand-in first.
-			// The links are this very program, which some versions of Windows do not delete while it runs.
-			data, err := os.MkdirTemp("", "hov-guard-test-")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { os.RemoveAll(data) })
 			t.Setenv("CLAUDE_PLUGIN_DATA", data)
 			self, err := os.Executable()
 			if err != nil {
