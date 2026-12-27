@@ -32,7 +32,9 @@ command -v claude >/dev/null || { echo '{"adapter":"claude","ok":false,"error":"
 WT="$(cd "$WT" && pwd)"
 RUNDIR="$(mktemp -d -t te-claude-XXXXXX)" || { echo '{"adapter":"claude","ok":false,"error":"could not create a run directory"}'; exit 2; }
 ENVRAW="$RUNDIR/stdout.json"; ERRLOG="$RUNDIR/stderr.log"
-CB_REGEX='(usage limit|rate.?limit|429|All accounts are temporarily unavailable)'
+# Matched against a FAILED run's error text only, never a whole envelope: its ids, durations and
+# costs hold every digit string sooner or later, and a chore may write about rate limits.
+CB_REGEX='(usage limit|rate.?limit|credit balance is too low|(^|[^0-9A-Za-z.-])429([^0-9A-Za-z.]|[.]?$|[.][^0-9])|All accounts are temporarily unavailable)'
 
 # --- run the claude contract, cwd = worktree (inline prompt; schema only if supplied) ---
 # Permissions: the recipe REQUIRES Bash (run the gate, git add/commit/push). Under headless
@@ -54,16 +56,32 @@ set +e
 CLAUDE_EXIT=$?
 set -e
 
-if grep -qiE "$CB_REGEX" "$ENVRAW" "$ERRLOG" 2>/dev/null; then
+credits_exhausted() {
   printf '{"adapter":"claude","ok":false,"circuit_breaker":true,"claude_exit":%s,"summary":"claude signalled credit/rate-limit exhaustion"}\n' "$CLAUDE_EXIT"
   exit 3
-fi
+}
 
 # --- isolate the JSON envelope (skip any leading warning lines) ---
 ENV="$RUNDIR/envelope.json"
 awk 'f||/^[[:space:]]*\{/{f=1; print}' "$ENVRAW" > "$ENV"
 if ! { command -v jq >/dev/null && jq -e . "$ENV" >/dev/null 2>&1; }; then
+  # No envelope: whatever claude printed is the error.
+  [ "$CLAUDE_EXIT" -ne 0 ] && grep -qiE "$CB_REGEX" "$ENVRAW" "$ERRLOG" 2>/dev/null && credits_exhausted
   printf '{"adapter":"claude","ok":false,"claude_exit":%s,"summary":"claude produced no parseable JSON envelope; see %s"}\n' "$CLAUDE_EXIT" "$ERRLOG"
+  exit 2
+fi
+
+# --- did claude itself fail? An outage still prints a well-formed envelope, and with no edits it
+# would read as "nothing to change". Claude Code 2.1.358 on a 401, 429, 503, 529 or an empty credit
+# balance: exit 1, .is_error true, .api_error_status the HTTP status, .result the message (and
+# .subtype "success"). An error result with no .result carries its text in .errors. ---
+if [ "$CLAUDE_EXIT" -ne 0 ] || jq -e '.is_error == true' "$ENV" >/dev/null; then
+  WHY="$(jq -r '[.result, (.errors // [] | if type == "array" then .[] else . end)] | map(select(. != null and . != "") | tostring) | join("; ")' "$ENV" 2>/dev/null || true)"
+  if jq -e '.api_error_status == 429' "$ENV" >/dev/null || { printf '%s\n' "$WHY"; cat "$ERRLOG"; } | grep -iE "$CB_REGEX" >/dev/null; then
+    credits_exhausted
+  fi
+  jq -n --argjson exit "$CLAUDE_EXIT" --arg why "${WHY:-no error text; see $ERRLOG}" --arg raw "$ENV" \
+    '{adapter:"claude", ok:false, claude_exit:$exit, summary:("claude failed: " + $why[0:300]), raw_envelope:$raw}'
   exit 2
 fi
 
@@ -77,7 +95,6 @@ SUMMARY="$(jq -r '.structured_output.summary // ""' "$ENV")"
 ISSUES_JSON="$(jq -c '(.structured_output.issues // []) | if type=="array" then . else [] end' "$ENV")"
 VERIF="$(jq -r '.structured_output.verification_summary // ""' "$ENV")"
 COST="$(jq -r '.total_cost_usd // 0' "$ENV")"
-IS_ERROR="$(jq -r '.is_error // false' "$ENV")"
 if [ -z "$SUMMARY" ]; then
   if [ "$MADE_CHANGES" = true ]; then SUMMARY="claude modified ${#CHANGED[@]} file(s): ${CHANGED[*]}"; else SUMMARY="claude made no changes"; fi
 fi
@@ -86,12 +103,12 @@ jq -n \
   --arg adapter claude --argjson ok true --argjson cb false \
   --argjson made "$MADE_CHANGES" --argjson scope "$SCOPE_VIOLATION" \
   --arg self "$SELF_STATUS" --arg summary "$SUMMARY" --arg verif "$VERIF" \
-  --argjson issues "$ISSUES_JSON" --argjson cost "$COST" --argjson iserror "$IS_ERROR" --arg raw "$ENV" \
+  --argjson issues "$ISSUES_JSON" --argjson cost "$COST" --arg raw "$ENV" \
   --argjson files "$(printf '%s\n' ${CHANGED[@]+"${CHANGED[@]}"} | jq -R . | jq -s 'map(select(length>0))')" \
   --argjson offenders "$(printf '%s\n' ${OFFENDERS[@]+"${OFFENDERS[@]}"} | jq -R . | jq -s 'map(select(length>0))')" \
   '{adapter:$adapter, ok:$ok, circuit_breaker:$cb, made_changes:$made, files_modified:$files,
     scope_violation:$scope, scope_offenders:$offenders, self_status:$self, summary:$summary,
-    verification_summary:$verif, issues:$issues, cost_usd:$cost, is_error:$iserror, raw_envelope:$raw}'
+    verification_summary:$verif, issues:$issues, cost_usd:$cost, is_error:false, raw_envelope:$raw}'
 
 [ "$SCOPE_VIOLATION" = true ] && exit 4
 exit 0

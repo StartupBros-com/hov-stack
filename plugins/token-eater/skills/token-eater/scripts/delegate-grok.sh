@@ -40,7 +40,8 @@ WT="$(cd "$WT" && pwd)"
 RUNDIR="$(mktemp -d -t te-grok-XXXXXX)" || { echo '{"adapter":"grok","ok":false,"error":"could not create a run directory"}'; exit 2; }
 ENVRAW="$RUNDIR/stdout.json"
 ERRLOG="$RUNDIR/stderr.log"
-CB_REGEX='(usage limit reached|rate.?limit|out of credits|429|All accounts are temporarily unavailable)'
+# 429 as a word of its own: a session id or a longer number may hold the digits.
+CB_REGEX='(usage limit reached|rate.?limit|out of credits|(^|[^0-9A-Za-z.-])429([^0-9A-Za-z.]|[.]?$|[.][^0-9])|All accounts are temporarily unavailable)'
 
 # --- build + run the verified grok contract, cwd = worktree ---
 set +e

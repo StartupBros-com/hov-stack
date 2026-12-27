@@ -481,6 +481,10 @@ else
   _rc=0; te_timeout bash "$HERE/delegate-$SERVICE.sh" "$WORKTREE" "$RECIPE" > "$LOG/service-out.json" 2> "$LOG/service-err.log" || _rc=$?
   [ "$_rc" -ne 0 ] && INVOKE_OK=0
   te_timed_out "$_rc" && SERVICE_TIMED_OUT=1
+  # The runner puts its reason in its own JSON; the service's stderr is often empty.
+  if [ "$_rc" -ne 0 ] && has_cmd jq; then
+    INVOKE_WHY="$(jq -r '.summary // .error // empty' "$LOG/service-out.json" 2>/dev/null || true)"
+  fi
 fi
 echo "  $SERVICE finished (invoke_ok=$INVOKE_OK, timed_out=$SERVICE_TIMED_OUT); logs in $LOG/"
 
@@ -516,7 +520,7 @@ if [ "${COMMITS:-0}" -lt 1 ]; then
   if [ "$INVOKE_OK" = 0 ]; then
     # The service crashed / failed to complete (auth, rate-limit, delegate error). Zero commits here is
     # a FAILURE, not a clean no-op - don't let callers read it as success.
-    echo "token-eater: $SERVICE did not complete (no commits). See $LOG/service-err.log" >&2
+    echo "token-eater: $SERVICE did not complete (no commits)${INVOKE_WHY:+: $INVOKE_WHY}. See $LOG/" >&2
     exit 2
   fi
   echo "token-eater: the service made no commits - nothing to ship (model reported no changes needed)."

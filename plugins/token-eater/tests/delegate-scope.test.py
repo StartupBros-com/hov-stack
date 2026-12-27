@@ -86,6 +86,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 case "$STUB_MODE" in
+  literal) printf '%s' "$STUB_STDOUT"; printf '%s' "$STUB_STDERR" >&2; exit "$STUB_EXIT" ;;
   circuit) printf 'rate limit reached\n' >&2; exit 7 ;;
   nonzero) exit 7 ;;
 esac
@@ -94,6 +95,37 @@ if [ -n "$result" ]; then printf '%s\n' "$payload" > "$result"; fi
 printf '%s\n' "$payload"
 if [ "$STUB_MODE" = nonzero_result ]; then exit 7; fi
 '''
+
+
+# What Claude Code 2.1.358 printed for each failure, against a local server returning it.
+def claude_failure(status, text, **extra):
+    return json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                       "api_error_status": status, "result": text, "duration_ms": 668,
+                       "terminal_reason": "api_error", "total_cost_usd": 0, **extra})
+
+
+GOOD_RUN = {"type": "result", "subtype": "success", "is_error": False, "duration_ms": 14290,
+            "session_id": "0b7d4290-1429-4a6e-b429-9c0e1f2a3b4c", "total_cost_usd": 0.1429,
+            "result": "Read the rate limit and usage limit handling. Nothing to change."}
+
+# (adapter, stdout, stderr, exit of the CLI) -> exit of the runner, text its summary holds
+OUTCOMES = {
+    "outage": ("claude", claude_failure(503, "API Error: 503 upstream unavailable."), "", 1, 2, "503 upstream unavailable"),
+    "overloaded": ("claude", claude_failure(529, "API Error: 529 Overloaded."), "", 1, 2, "529 Overloaded"),
+    "bad key": ("claude", claude_failure(401, "Invalid API key"), "", 1, 2, "Invalid API key"),
+    "error, exit 0": ("claude", claude_failure(503, "API Error: 503"), "", 0, 2, "503"),
+    "error text in .errors": ("claude", json.dumps({"type": "result", "is_error": True, "errors": ["it crashed"]}), "", 1, 2, "it crashed"),
+    "outage whose id and time hold 429": ("claude", claude_failure(503, "API Error: 503", session_id=GOOD_RUN["session_id"], uuid="429"), "", 1, 2, "503"),
+    "rate limit": ("claude", claude_failure(429, "API Error: Request rejected (429)"), "", 1, 3, ""),
+    "rate limit, status only": ("claude", claude_failure(429, "Try again later"), "", 1, 3, ""),
+    "no credit": ("claude", claude_failure(400, "Credit balance is too low"), "", 1, 3, ""),
+    "limit named on stderr": ("claude", "", "error 429.\n", 1, 3, ""),
+    "good run that mentions limits": ("claude", json.dumps(GOOD_RUN), "", 0, 0, "no changes"),
+    "good run after a retry notice": ("claude", json.dumps(GOOD_RUN), "429, retrying\n", 0, 0, "no changes"),
+    "grok: 429 inside longer values": ("grok", '{"sessionId":"0b7d4290-1429-4a6e-b429-9c0e1f2a3b4c","ms":14290,"usd":0.429}', "", 0, 0, "no changes"),
+    "grok: (429)": ("grok", '{"error":"request failed (429)"}', "", 1, 3, ""),
+    "grok: 429 at the end of a sentence": ("grok", "", "server said 429.\n", 1, 3, ""),
+}
 
 
 def normalized(result):
@@ -153,7 +185,7 @@ def main():
                     expected_exit = 3
                     assert actual[1]["circuit_breaker"] is True
                 elif (adapter == "codex" and mode == "nonzero") or (
-                        adapter == "claude" and mode in ("malformed", "nonzero")):
+                        adapter == "claude" and mode in ("malformed", "nonzero", "nonzero_result")):
                     expected_exit = 2
                     assert actual[1]["ok"] is False
                 else:
@@ -194,6 +226,17 @@ def main():
             allow.write_text("")
             for mode in ("circuit", "nonzero", "malformed", "nonzero_result"):
                 exercise(tmp / kind, str(allow), mode, EXPECTED[kind], EXPECTED[kind])
+
+        # A run that failed is never "nothing to change", and a good one is never a rate limit.
+        for name, (adapter, out, err, cli_exit, want, says) in OUTCOMES.items():
+            got = run([bash, str(ROOT / SCRIPT_DIR / f"delegate-{adapter}.sh"), str(tmp / "clean"), str(prompt), "", ""],
+                      dict(env, STUB_MODE="literal", STUB_STDOUT=out, STUB_STDERR=err, STUB_EXIT=str(cli_exit)))
+            body = json.loads(got.stdout)
+            assert got.returncode == want, (name, got.returncode, body, got.stderr)
+            assert body["ok"] is (want == 0), (name, body)
+            assert body.get("circuit_breaker", False) is (want == 3), (name, body)
+            assert says in body["summary"], (name, body)
+            count += 1
 
         # A run directory that cannot be made is an invoke error like the other
         # pre-flight failures: one JSON object on stdout and exit 2, never a bare
