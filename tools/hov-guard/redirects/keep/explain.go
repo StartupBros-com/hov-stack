@@ -18,18 +18,6 @@ import (
 // from the command as written.
 const Named = "HOV_GUARD_REMOVE"
 
-// Listed gives the names in a value of it. A shell leaves ~ alone inside quotes, and
-// what is read here is often the command's text, so ~ is filled in with home.
-func Listed(list, home string) []string {
-	items := filepath.SplitList(list)
-	for i, item := range items {
-		if rest, ok := strings.CutPrefix(item, "~/"); ok && home != "" {
-			items[i] = filepath.Join(home, rest)
-		}
-	}
-	return items
-}
-
 // AfterCopy words the way past a refusal for a thing that one command can copy. Agents
 // paste what a refusal prints: told by mistake that a volume was disposable, they went
 // straight past one that only named the variable, and lost it. What is printed is

@@ -2311,18 +2311,61 @@ func confinedFind(roots []string) bool {
 	return true
 }
 
-// meant takes in a value of HOV_GUARD_REMOVE. ~ and $HOME are filled in for every name
-// in it, and a name only the running shell knows is left out: it names nothing here.
+// meant takes in a value of HOV_GUARD_REMOVE: the names in it that are written out, or
+// that start at the home folder. ~ in quotes means it too, though a shell leaves it.
 func (d *decider) meant(w *syntax.Word) {
-	list, ok := d.path(w.Parts)
-	if d.homeVar != "" && !d.homeless {
-		list, ok = d.handed(w.Parts, "")
-		names := slices.DeleteFunc(keep.Listed(list, d.homeVar), func(name string) bool { return strings.ContainsRune(name, elsewhere) })
-		list = strings.Join(names, string(filepath.ListSeparator))
+	for _, parts := range splitList(w.Parts) {
+		name, ok := d.path(parts)
+		if rest, tilde := strings.CutPrefix(name, "~/"); tilde {
+			name, ok = filepath.Join(d.homeVar, rest), d.homeVar != "" && !d.homeless
+		}
+		if ok && name != "" {
+			d.purpose = append(d.purpose, name)
+		}
 	}
-	if ok {
-		d.purpose = append(d.purpose, list)
+}
+
+// splitList cuts a word at the colons written in it, in quotes or not.
+func splitList(parts []syntax.WordPart) [][]syntax.WordPart {
+	list := [][]syntax.WordPart{nil}
+	add := func(pieces []string, part func(string) syntax.WordPart) {
+		for i, piece := range pieces {
+			if i > 0 {
+				list = append(list, nil)
+			}
+			if piece != "" {
+				list[len(list)-1] = append(list[len(list)-1], part(piece))
+			}
+		}
 	}
+	for _, part := range parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if !strings.Contains(p.Value, `\`) {
+				add(strings.Split(p.Value, ":"), func(s string) syntax.WordPart { return &syntax.Lit{Value: s} })
+				continue
+			}
+		case *syntax.SglQuoted:
+			if !p.Dollar {
+				add(strings.Split(p.Value, ":"), func(s string) syntax.WordPart { return &syntax.SglQuoted{Value: s} })
+				continue
+			}
+		case *syntax.DblQuoted:
+			if !p.Dollar {
+				for i, inner := range splitList(p.Parts) {
+					if i > 0 {
+						list = append(list, nil)
+					}
+					if inner != nil {
+						list[len(list)-1] = append(list[len(list)-1], &syntax.DblQuoted{Parts: inner})
+					}
+				}
+				continue
+			}
+		}
+		list[len(list)-1] = append(list[len(list)-1], part)
+	}
+	return list
 }
 
 // onPurpose reports a path the command itself lists in HOV_GUARD_REMOVE.

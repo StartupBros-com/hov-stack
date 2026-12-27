@@ -834,7 +834,10 @@ func asked(v Verdict, list string) bool {
 		return false
 	}
 	home, _ := os.UserHomeDir()
-	for _, item := range Listed(list, home) {
+	for _, item := range filepath.SplitList(list) {
+		if rest, ok := strings.CutPrefix(item, "~/"); ok {
+			item = filepath.Join(home, rest) // a shell leaves ~ in quotes
+		}
 		if !filepath.IsAbs(item) {
 			continue
 		}
