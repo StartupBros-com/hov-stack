@@ -938,10 +938,30 @@ class ComputePoolCLI(unittest.TestCase):
         text = self.run_cli("ls", "--venue", "vast").stdout
         self.assertIn("instance 1  Spain, ES  1x RTX 4090  running  busy  $1.000/h", text)
         self.assertIn("instance 2  Spain, ES  1x RTX 4090  running  IDLE NOW  $1.000/h", text)
-        self.assertIn("instance 3  Spain, ES  1x RTX 4090  running  IDLE NOW by vast's reading; the machine did not answer  $1.000/h", text)
+        self.assertIn("instance 3  Spain, ES  1x RTX 4090  running  IDLE NOW by vast's reading; the machine did not say  $1.000/h", text)
         self.assertIn("instance 4  Spain, ES  1x RTX 4090  running  54 of 128 threads in use, more are waiting  $1.000/h", text)
         self.assertIn("Crowded hosts: 1 running vast rental(s)", text)
         self.assertIn("$0.58/h of their $1.00/h", text)
+
+    def test_ls_takes_vasts_word_for_nothing_the_machine_denies(self):
+        def row(iid, cpu, cores=384.0):
+            return {**vast_row(iid, f"owner=a;expires={NOW + 3600}", dph=1.0), "gpu_util": 0.0, "cpu_util": cpu,
+                    "cpu_cores_effective": cores, "mem_limit": 63.0}
+        self.write("vast_instances.json", [row(1, 0.0), row(2, 0.0), row(3, 0.0), row(4, 10.0, 128.0)])
+        self.fake_vast_ssh('[ -z "${VAST_SSH_URL:-}" ] || { echo "threads 9.0 gpu 9"; exit; }; case $1 in '
+                           '1) echo "threads 369.0 gpu Failed to initialize NVML: Unknown Error";; '   # full, its GPU unreadable
+                           '2) echo "threads 0.0 gpu No devices were found";; '
+                           '3) echo "wait 45.01 threads 0.0 gpu 0";; *) exit 255;; esac\n')         # a job that has just ended
+        env = {"VAST_SSH_URL": "ssh://root@192.0.2.99:1"}   # another machine's address, left in the caller's shell
+        rows = json.loads(self.run_cli("ls", "--venue", "vast", "--json", env=env).stdout)["resources"]
+        self.assertEqual([(r["threads_in_use"], r["idle_now"], r["underused"], r["crowded"], r["load_from"]) for r in rows],
+                         [(369.0, False, False, False, "machine"), (0.0, None, False, False, "machine"),
+                          (0.0, True, False, False, "machine"), (12.8, False, True, False, "vast")])
+        text = self.run_cli("ls", "--venue", "vast", env=env).stdout
+        self.assertIn("running  369 of 384 threads in use, GPU not readable  $1.000/h", text)
+        self.assertIn("running  0 of 384 threads in use, GPU not readable  $1.000/h", text)
+        self.assertIn("instance 3  Spain, ES  1x RTX 4090  running  IDLE NOW  $1.000/h", text)
+        self.assertIn("13 of 128 threads in use, GPU 0% by vast's reading; the machine did not say  $1.000/h", text)
 
     def test_ls_says_when_a_rental_uses_few_of_its_threads(self):
         def row(iid, gpu, cpu, cores):
@@ -968,8 +988,9 @@ class ComputePoolCLI(unittest.TestCase):
             {**vast_row(301 + n, f"owner=a;expires={NOW + 3600}"), **zeros} for n in range(len(answers))])
         self.fake_vast_ssh("case $1 in " + " ".join(f"{301 + n}) printf '{a}\\n';;" for n, a in enumerate(answers)) + " esac\n")
         rows = json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]
-        self.assertEqual([(r["threads_in_use"], r["idle_now"], r["underused"]) for r in rows],
-                         [(None, None, False)] * len(answers))
+        # the threads count even when the GPU cannot be read; then they can say busy, never idle
+        self.assertEqual([(r["threads_in_use"], r["idle_now"], r["underused"], r["gpu_util"]) for r in rows],
+                         [(0.1, None, False, None)] + [(26.0, False, False, None)] * 3 + [(None, None, False, None)] * 3)
 
     def test_thread_count_keeps_the_time_of_processes_that_ended(self):
         # the first version summed /proc: 8 threads of short jobs read as 0 threads, which ls would call idle

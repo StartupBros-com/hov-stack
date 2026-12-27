@@ -4,7 +4,7 @@
 
 ## Details
 
-Vast.ai reported 0% CPU for three machines whose 208 and 384 threads were all busy. `ls` now asks each machine that Vast.ai calls idle or half used, over ssh for three seconds. If the machine doesn't answer, the row says the reading is Vast.ai's.
+Vast.ai reported 0% CPU for three machines whose 208 and 384 threads were all busy. `ls` now asks each machine that Vast.ai calls idle or half used, over ssh for three seconds. If the machine doesn't answer, the row says the reading is Vast.ai's. A machine whose graphics driver is broken reads `GPU not readable`.
 
 A rental of 64 threads or more that gets under three quarters of them while work waits now reads `54 of 128 threads in use, more are waiting`. The end of the listing adds up what the missing threads cost.
 

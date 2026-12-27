@@ -357,7 +357,7 @@ MOST_THREADS, LONG_WAIT = 0.75, 25
 
 
 def ask_threads(venue, rid, url=None):
-    """(threads working, GPU %, % of time work waited or None) from the machine itself; None when it did not say.
+    """(threads working, GPU % or None, % of time work waited or None) from the machine itself; None when it did not say.
 
     `url` is its ssh address from the list just read: vast answers 429 when it is asked for each one."""
     tool = tool_argv(venue)[0]
@@ -365,12 +365,12 @@ def ask_threads(venue, rid, url=None):
     if not ssh.exists():
         return None
     ask = [str(ssh), rid, "--", THREADS_CMD]
-    rc, out, _ = run(["env", f"VAST_SSH_URL={url}", *ask], timeout=30) if url else (1, "", "")
-    if rc != 0:  # no direct address, or it does not answer: vast's own route
-        rc, out, _ = run(ask, timeout=30)
+    rc, out, _ = run(["env", f"VAST_SSH_URL={url}", *ask], timeout=12) if url else (1, "", "")
+    if rc != 0:  # no direct address, or it does not answer: vast's own route, and never an address the caller's shell holds
+        rc, out, _ = run(["env", "-u", "VAST_SSH_URL", *ask], timeout=20)
     # nvidia-smi prints its errors where the number belongs: a GPU that cannot be read is not an idle one
-    m = re.search(r"(?:wait ([0-9]{1,3}\.[0-9]{2}) )?threads ([0-9]{1,5}\.[0-9]) gpu ([0-9]{1,3})\s*$", out)
-    return (float(m[2]), float(m[3]), float(m[1]) if m[1] else None) if rc == 0 and m else None
+    m = re.search(r"(?:wait ([0-9]{1,3}\.[0-9]{2}) )?threads ([0-9]{1,5}\.[0-9]) gpu(?: ([0-9]{1,3})\s*$)?", out)
+    return (float(m[2]), float(m[3]) if m[3] else None, float(m[1]) if m[1] else None) if rc == 0 and m else None
 
 
 def _look_inside(r):
@@ -388,11 +388,12 @@ def count_threads(rows, venues):
     by_name = {v["name"]: v for v in venues if v["adapter"] == "vast"}
     asked = [r for r in rows if r["venue"] in by_name and _look_inside(r)]
     if asked:
-        with ThreadPoolExecutor(max_workers=8) as workers:
+        with ThreadPoolExecutor(max_workers=16) as workers:
             for r, said in zip(asked, workers.map(lambda r: ask_threads(by_name[r["venue"]], r["id"], r.get("ssh_url")), asked)):
                 if said:
                     r["threads_in_use"], r["gpu_util"], r["cpu_wait"] = said
-                    r["idle_now"] = said[1] == 0 and said[0] < 0.5
+                    # threads at work are enough to say busy; idle takes a GPU that was read
+                    r["idle_now"] = False if said[0] >= 0.5 or said[1] else True if said[1] == 0 else None
                     r["load_from"] = "machine"
     for r in rows:
         if r["venue"] in by_name:
@@ -404,7 +405,7 @@ def count_threads(rows, venues):
         used = r["threads_in_use"]
         r["underused"] = bool(used is not None and r["idle_now"] is False and r["gpu_util"] == 0
                               and cores and cores >= MANY_CORES and used < FEW_THREADS * cores)
-        r["crowded"] = bool(not r["underused"] and r["gpu_util"] == 0 and cores and cores >= MANY_CORES
+        r["crowded"] = bool(not r["underused"] and r["idle_now"] is False and r["gpu_util"] == 0 and cores and cores >= MANY_CORES
                             and used is not None and used < MOST_THREADS * cores and (r.get("cpu_wait") or 0) > LONG_WAIT)
 
 
@@ -2232,11 +2233,15 @@ def cmd_ls(args):
         flag = f"{r['flag']}  " if r["flag"] else ""
         busy = {True: "  IDLE NOW", False: "  busy"}.get(r["idle_now"], "")
         if r["idle_now"] and r.get("load_from") == "vast":
-            busy += " by vast's reading; the machine did not answer"
+            busy += " by vast's reading; the machine did not say"
+        if r.get("load_from") == "machine" and r["gpu_util"] is None:
+            busy = f"  {r['threads_in_use']:.0f} of {r['cpu_cores_effective'] or 0:g} threads in use, GPU not readable"
         if r["venue"] == "azure" and r["state"] == "Deleting":
             busy = " already, nothing to do"
         if r["underused"]:
             busy = f"  {r['threads_in_use']:.0f} of {r['cpu_cores_effective']:g} threads in use, GPU 0%"
+            if r["load_from"] == "vast":
+                busy += " by vast's reading; the machine did not say"
         if r["crowded"]:
             busy = f"  {r['threads_in_use']:.0f} of {r['cpu_cores_effective']:g} threads in use, more are waiting"
         if r.get("load_unreported") and r["threads_in_use"] is None:
