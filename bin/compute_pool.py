@@ -486,15 +486,41 @@ def parse_json(text):
 
 
 
-def vast_balance(venue):
+VAST_REFILLS = 4  # an hour at most: of 86 refills on 2026-12-26 and -27, 84 came 1, 16, 31 or 46 minutes past the hour
+REFILL_SHARE = 0.9  # the rest is for what the hourly rates leave out: downloads, and the disks of stopped machines
+
+
+def vast_account(venue):
+    """(credit, the $/h its automatic refills can carry, error); None for the second when nothing refills it.
+    One check adds one amount, and only when it finds the credit under the threshold, so what a quarter of an hour costs has
+    to stay under both. Past that the credit runs out and every rental stops: four times on 2026-12-25 and -26."""
     rc, out, err = run(tool_argv(venue) + ["show", "user", "--raw"])
     if rc != 0:
-        return None, last_line(err) or f"exit {rc}"
+        return None, None, last_line(err) or f"exit {rc}"
     try:
         user = parse_json(out)
-        return float(user["credit"]), None
+        credit = float(user["credit"])
     except (ValueError, KeyError, TypeError) as exc:
-        return None, f"unexpected show user output ({exc.__class__.__name__})"
+        return None, None, f"unexpected show user output ({exc.__class__.__name__})"
+    refill = min(_float(user.get("autobill_amount")) or 0, _float(user.get("autobill_threshold")) or 0)
+    return credit, VAST_REFILLS * refill if refill > 0 and not user.get("billing_failed") else None, None
+
+
+def vast_balance(venue):
+    credit, _, err = vast_account(venue)
+    return credit, err
+
+
+def refill_line(name, credit, carries, rate):
+    """What `ls` says about a prepaid account that rentals at `rate` $/h are drawing on."""
+    if carries is None:
+        return f"{name} credit: ${credit:.2f}, {span(credit / rate * 3600)} at this rate, and nothing refills it. At zero every rental there stops."
+    room = carries * REFILL_SHARE - rate
+    if room <= 0:
+        return (f"WARNING: rentals on {name} cost ${rate:.2f}/h and its automatic refills carry ${carries:.0f}/h at most. Rent nothing more there and end "
+                f"what you can: when the credit (${credit:.2f}) is gone, every rental stops, everyone's.")
+    return (f"Room on {name}: about ${room:.2f}/h more. Its automatic refills carry ${carries:.0f}/h at most, and when the credit "
+            f"(${credit:.2f}) is gone every rental stops, everyone's.")
 
 
 def _vast_inventory(venue, noun, *args):
@@ -2293,6 +2319,14 @@ def cmd_ls(args):
     payload = {"resources": rows, "errors": errors, "exposure": groups, "scale_checks": scale, "as_of": t}
     if args.days:
         payload["usage"] = recent_usage(chosen, cost.window(t, args.days), errors)
+    refills = []
+    for v in (v for v in chosen if v["adapter"] == "vast"):
+        rate = sum(g["usd_per_hour"] for g in groups if g["venue"] == v["name"])
+        if rate:
+            credit, carries, err = vast_account(v)
+            payload.setdefault("prepaid", {})[v["name"]] = {"credit": credit, "refills_carry_usd_per_hour": carries, "error": err}
+            refills.append(f"{v['name']} credit not read ({err}), so nothing here says whether its refills keep up." if err
+                           else refill_line(v["name"], credit, carries, rate))
     if args.json:
         _print_costs(payload)
         return 1 if errors else 0
@@ -2341,6 +2375,8 @@ def cmd_ls(args):
     if burn:
         print(f"Known burn: ${burn:.2f}/h in machine rates before credits. To expiry assumes no renewals or early stops;")
         print("  excludes unpriced rows, separate storage, network, model calls and time past expiry.")
+    for line in refills:
+        print(line)
     for g in groups:
         if g["priced"]:
             missing = g["without_future_expiry"]

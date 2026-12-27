@@ -210,7 +210,7 @@ def read_tag(text):
     return tuple(parts) if len(parts) == 3 and all(parts) else None
 
 
-# What a keeper needs of one: offers, create, listed, start, stop, destroy, renew, broke.
+# What a keeper needs of one: offers, create, listed, start, stop, destroy, renew, broke, room.
 # create answers "yes", "no" or "unknown"; listed raises RuntimeError when it could not be read.
 
 def shared(name, age, read):
@@ -229,7 +229,7 @@ def shared(name, age, read):
 
 
 class Vast:
-    guard, user, cards, total = "vast", "root", True, 0
+    guard, user, cards, total, burning, carries = "vast", "root", True, 0, 0.0, None
 
     def __init__(self, venue):
         self.venue, self.tool = venue, pool.tool_argv(venue)
@@ -287,6 +287,7 @@ class Vast:
                                            "public_ipaddr", "ports", "dph_total")} for r in rows]
         rows, at = shared("vast-instances", age, read)
         self.total = len(rows)
+        self.burning = sum(pool._rate(r.get("dph_total")) or 0 for r in rows if "stopped" not in (r.get("intended_status"), r.get("cur_state")))
         found = []
         for r in rows:
             mine = read_tag(pool.parse_vast_set(r.get("label")))
@@ -316,15 +317,26 @@ class Vast:
     def renew(self, spec, m, expires):
         return self._do("label", "instance", m["id"], pool.vast_label(spec["owner"], expires, spec.get("session"), tag(spec, m["nonce"])))
 
-    def broke(self, age):
-        """The balance, when it is too low for anything to run; else None. A failed read is no reason to wait."""
+    def _account(self, age):
         def read():
-            credit, err = pool.vast_balance(self.venue)
+            credit, carries, err = pool.vast_account(self.venue)
             if err:
                 raise RuntimeError(err)
-            return credit
+            return [credit, carries]
+        return shared("vast-account", age, read)[0]
+
+    def room(self):
+        """What can still be rented, in $/h, before the account's refills no longer keep up; None when nothing says."""
         try:
-            credit, _ = shared("vast-credit", age, read)
+            _, self.carries = self._account(900)
+        except RuntimeError:
+            return None
+        return None if self.carries is None else self.carries * pool.REFILL_SHARE - self.burning
+
+    def broke(self, age):
+        """The balance, when it is too low for anything to run; else None. A failed read is no reason to wait."""
+        try:
+            credit, _ = self._account(age)
         except RuntimeError:
             return None
         return credit if credit < BROKE else None
@@ -426,6 +438,9 @@ class Azure:
 
     def renew(self, spec, m, expires):
         return self._do("group", "update", "-n", m["id"], "--tags", *self._tags(spec, m["nonce"], expires), "-o", "none")
+
+    def room(self):
+        return None
 
     def broke(self, age):
         return None
@@ -1114,6 +1129,20 @@ class Keeper:
             why = errors[0] if errors else (f"none of the {len(offers)} offers is at or under ${most:.3f} and untried" if offers else "no offer matches")
             self.st["reason"] = f"looking for machines: {why}"
             return self.once("offers", self.st["reason"], every=1800)
+        room = self.vendor.room()
+        if room is not None:  # what this keeper asked for since the list was read is not in it yet
+            room -= sum(m["usd_h"] or 0 for m in self.machines.values() if m["phase"] != "ending" and m["asked"] > (getattr(self, "listed_at", None) or 0))
+            carried = []
+            for o in picked:
+                if o["usd_h"] <= room:
+                    carried.append(o)
+                    room -= o["usd_h"]
+            if not carried:
+                self.st["next_buy"] = t + 300 / RUSH
+                self.st["reason"] = (f"waiting to buy: rentals on this account cost ${self.vendor.burning:.2f}/h and its automatic refills carry ${self.vendor.carries:g}/h at most. "
+                                     "When its credit runs out, every machine on it stops. It buys when others end, or when the refill is raised")
+                return self.once("room", self.st["reason"], every=1800)
+            picked = carried
         self.st["next_buy"] = t + 5 / RUSH
         probe, asks = any(m.get("hushed") for m in self.machines.values()), []
         for o in picked:  # written down before it is asked for

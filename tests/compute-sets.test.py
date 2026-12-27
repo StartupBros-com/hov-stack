@@ -56,7 +56,7 @@ VASTAI = textwrap.dedent('''\
         (home / "bin/nvidia-smi").chmod(0o755)
         return iid
     if a[:2] == ["show", "user"]:
-        print(json.dumps({"credit": w["credit"]}))
+        print(json.dumps({"credit": w["credit"], **w.get("refill", {})}))
     elif a[:2] == ["show", "instances"]:
         if w.get("list_fails"):
             print("Failed with error 502: bad gateway", file=sys.stderr); sys.exit(1)
@@ -807,6 +807,18 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.cli("wait", "s")
         self.assertEqual(len(self.results()), 6)
         self.assertEqual(len(self.calls("create", "instance")), 2, "the same machines came back")
+
+    def test_it_buys_no_more_than_the_refills_can_carry(self):
+        # the refills carry 4 x $1 an hour, 90% of that is $3.60, and someone else's machine costs $2.95 of it
+        other = {"id": 7, "label": "owner=b", "actual_status": "running", "intended_status": "running", "cur_state": "running", "dph_total": 2.95, "offer": 0}
+        self.world(refill={"autobill_amount": 1.0, "autobill_threshold": 1.0}, machines={"7": other})
+        self.cli("each", "s", self.units(12), "--gpu", "RTX_5090", "--count", "3", "--detach", "--", "sleep 3; echo {} > $OUT/a")
+        self.until(lambda: "refills carry $4/h at most" in self.log(), "holding back")
+        self.assertEqual(len(self.calls("create", "instance")), 1, "one fits, a second does not")
+        self.world(machines=lambda m: {k: v for k, v in m.items() if k != "7"})
+        self.until(lambda: len(self.calls("create", "instance")) == 3, "buying the rest")
+        self.cli("wait", "s")
+        self.assertEqual(len(self.results()), 12)
 
     def test_an_idle_machine_is_stopped_with_its_disk_and_comes_back(self):
         out = self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m")

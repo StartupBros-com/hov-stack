@@ -1020,7 +1020,12 @@ and destroy it. The vet behind every rule here:
 `docs/vets/2026-10-13-vastai-cli-harness-vet.md`.
 
 **This spends real money.** The account has auto top-up enabled and the vendor has no spend cap or TTL
-flag, so the prepaid balance is not a ceiling. Label every instance with the
+flag, so the prepaid balance is not a ceiling. The rate is: vast looks at the credit about every 15
+minutes (84 of 86 refills of 2026-12-26 and -27 came at 1, 16, 31 or 46 past) and adds
+`autobill_amount` when it is under `autobill_threshold`, so refills carry four times the smaller
+of the two an hour, $40 at $10 and $10. Past that the credit reaches zero and every instance on
+the account stops, as happened four times on 2026-12-25 and -26. `compute-pool ls` prints the
+room left, and a set waits for room before it buys. Label every instance with the
 job or issue it serves, destroy it when done, and audit with
 `vastai show instances --raw` before and after. `actual_status` says nothing
 about the job: a box whose trainer had died stayed `running` and billing for
