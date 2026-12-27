@@ -284,6 +284,11 @@ func startSession(in io.Reader) error {
 	if folder == "" || envFile == "" {
 		return errors.New("Claude Code named no session, or no file for its shells to load")
 	}
+	// The person can have set this variable to a file that the shells of all sessions load, and
+	// what does not come from Claude Code finds that one.
+	if !strings.HasPrefix(filepath.Base(envFile), "sessionstart-hook-") && !strings.Contains(envFile, ev.Session) {
+		return errors.New(envFile + " is not a file of this session alone, and is left as it is")
+	}
 	if err := standIns(filepath.Join(folder, links)); err != nil {
 		return err
 	}

@@ -37,7 +37,7 @@ var (
 		`|~|\$home|\$env:(?:userprofile|systemroot|windir)|%(?:userprofile|systemroot|windir)%` +
 		`|\\\\wsl(?:\$|\.localhost)\\[^\\]+(?:\\home(?:\\[^\\]+)?)?)[\\/]*(?:\*(?:\.\*)?)?$`)
 	// Everything in a folder, listed into a delete that names nothing itself.
-	winListed   = regexp.MustCompile(`(?is)\b(?:get-childitem|gci|ls|dir)(?:\s+(.*))?$`)
+	winListed   = regexp.MustCompile(`(?s)` + winStart + `(?:get-childitem|gci|ls|dir|get-item|gi|resolve-path)(?:\s+(.*))?$`)
 	winGoes     = regexp.MustCompile(`(?is)^[\s"'&.]*(?:cd|chdir|sl|set-location|pushd|push-location)\s+(.*)$`)
 	winReturns  = regexp.MustCompile(`(?i)^[\s"'&.]*(?:popd|pop-location)\b`)
 	winRoot     = regexp.MustCompile(`^(?:([A-Za-z]):)?/*$`)
@@ -49,7 +49,7 @@ var (
 	winStarts   = regexp.MustCompile(`(?i)^(?:~|\$home|\$\{home\}|\$env:(\w+)|%(\w+)%)(?:/|$)`)
 	winAssigns  = regexp.MustCompile(`^\s*\$[\w:]+\s*=\s*`)
 	winGroup    = regexp.MustCompile(`[({][^(){}]*[)}]`)
-	winJoined   = strings.NewReplacer("`\r\n", " ", "`\n", " ", "`", "", `\`, "/")
+	winHere     = regexp.MustCompile(`^[ \t]*\r?\n`)
 	winHands    = regexp.MustCompile(`(?i)[-/](?:c|k|command)\s*$`)
 	winHanded   = regexp.MustCompile(`(?i)(?:^|\s)[-/](?:c|k|command)\s`)
 	winScript   = regexp.MustCompile(`(?i)^-f(?:i(?:le?)?)?$`)
@@ -61,7 +61,6 @@ var winSame = []struct {
 	text *regexp.Regexp
 	as   string
 }{
-	{regexp.MustCompile("`(\\S)"), `$1`},                                                         // Re`move-Item
 	{regexp.MustCompile(`(?i)\$\{(env:\w+|home)\}`), `$$$1`},                                     // ${env:USERPROFILE}
 	{regexp.MustCompile(`(?i)(\s-(?:p(?:a(?:th?)?)?|pspath|l(?:i\w*|p))):`), `$1 `},              // -LiteralPath:C:\a
 	{regexp.MustCompile(`(?i)\\\\(?:localhost|127\.0\.0\.1|[.?])\\([a-z])[$:]`), `$1:`},          // \\?\C:\a, \\localhost\c$\a
@@ -96,6 +95,9 @@ func (d *decider) windows(run running) {
 	}
 	// A quote written \" for the shell in between is a quote to the one that reads it.
 	text = strings.ReplaceAll(text, `\"`, `"`)
+	if strings.HasPrefix(run.name, "powershell") || strings.HasPrefix(run.name, "pwsh") {
+		text = winPlain(text)
+	}
 	for _, same := range winSame {
 		text = same.text.ReplaceAllString(text, same.as)
 	}
@@ -242,7 +244,7 @@ func winParts(statement string) (parts []string) {
 // does with something unknown in the place of its brackets.
 func forEveryShell(text string) string {
 	var out []string
-	for _, s := range winStatements("", winJoined.Replace(text)) {
+	for _, s := range winStatements("", strings.ReplaceAll(winPlain(text), `\`, "/")) {
 		parts := winParts(s.text)
 		if whole := s.text; len(parts) > 1 || strings.ContainsAny(whole, "(){}") {
 			for before := ""; whole != before; {
@@ -258,6 +260,78 @@ func forEveryShell(text string) string {
 		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// winPlain writes PowerShell out for the patterns above: no comments, no backticks (they
+// continue a line, or go before a letter that stands for itself), and no quote inside quoted
+// text, or an apostrophe in a comment would pair with a later one and hide what is between.
+func winPlain(text string) string {
+	var out strings.Builder
+	for i := 0; i < len(text); i++ {
+		c, rest := text[i], text[i:]
+		starts := i == 0 || strings.IndexByte(" \t\r\n;|&(){},", text[i-1]) >= 0
+		switch {
+		case c == '`':
+			switch next := strings.TrimPrefix(rest[1:], "\r"); {
+			case strings.HasPrefix(next, "\n"):
+				out.WriteByte(' ')
+				i = len(text) - len(next)
+			case next != "":
+				i++
+				if text[i] != '"' && text[i] != '\'' {
+					out.WriteByte(text[i])
+				}
+			}
+		case c == '#' && starts:
+			n := strings.IndexByte(rest, '\n')
+			if n < 0 {
+				return out.String()
+			}
+			i += n - 1
+		case strings.HasPrefix(rest, "<#") && starts && strings.Contains(rest, "#>"):
+			out.WriteByte(' ')
+			i += strings.Index(rest, "#>") + 1
+		case c == '"' || c == '\'':
+			inner, n := winQuoted(text, i)
+			out.WriteByte(c)
+			if n > 0 {
+				out.WriteString(inner)
+				out.WriteByte(c)
+				i += n - 1
+			}
+		default:
+			out.WriteByte(c)
+		}
+	}
+	return out.String()
+}
+
+// winQuoted gives the text in the quotes that open at a place, and how long it is with them,
+// 0 when they are never closed.
+func winQuoted(text string, at int) (inner string, length int) {
+	c, rest := text[at:at+1], text[at+1:]
+	if at > 0 && text[at-1] == '@' && winHere.MatchString(rest) { // @" to a line that starts with "@
+		if n := strings.Index(rest, "\n"+c+"@"); n >= 0 {
+			return strings.ReplaceAll(rest[:n], c, ""), n + 3
+		}
+	}
+	var out strings.Builder
+	for i := 0; i < len(rest); i++ {
+		switch {
+		case rest[i] == c[0]:
+			return out.String(), i + 2
+		case rest[i] == '`' && c == `"` && i+1 < len(rest):
+			i++
+			if strings.IndexByte("nrt\r\n", rest[i]) >= 0 {
+				out.WriteByte(' ')
+			} else if rest[i] != '"' {
+				out.WriteByte(rest[i])
+			}
+		default:
+			out.WriteByte(rest[i])
+		}
+	}
+	return "", 0
 }
 
 // winStatement is one statement, the folder it runs in and the one whose output it is fed.

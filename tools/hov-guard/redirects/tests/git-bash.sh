@@ -7,7 +7,7 @@ top=$(mktemp -d) || exit 1
 trap 'cd /; "$rm" -rf "${top:?}"' EXIT
 rm=$(command -v rm) git=$(command -v git)
 export CLAUDE_PLUGIN_DATA CLAUDE_ENV_FILE XDG_STATE_HOME
-CLAUDE_PLUGIN_DATA=$(cygpath -w "$top/data") CLAUDE_ENV_FILE=$(cygpath -w "$top/env.sh") XDG_STATE_HOME=$(cygpath -w "$top/state")
+CLAUDE_PLUGIN_DATA=$(cygpath -w "$top/data") CLAUDE_ENV_FILE=$(cygpath -w "$top/sessionstart-hook-0.sh") XDG_STATE_HOME=$(cygpath -w "$top/state")
 failed=0
 is() { # name, wanted, got
   if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1"; printf '  wanted: %s\n  got:    %s\n' "$2" "$3"; failed=1; fi
@@ -19,7 +19,7 @@ PATH=$PATH:$top/tools
 cp "$program" "$top/data/1-windows-amd64/hov-guard.exe"
 printf '{"hook_event_name": "SessionStart", "session_id": "s", "cwd": "%s"}' "$(cygpath -m "$top")" |
   "$top/data/1-windows-amd64/hov-guard.exe" --session-start || exit 1
-. "$top/env.sh"
+. "$top/sessionstart-hook-0.sh"
 for tool in rm git terraform; do
   is "$tool is the stand-in" yes "$([ "$(command -v "$tool")" -ef "$top/data/sessions/s/bin/$tool" ] && echo yes)"
 done

@@ -226,6 +226,18 @@ func TestSessionStart(t *testing.T) {
 	if strings.Count(string(text), "export PATH=") != 1 || !strings.HasPrefix(string(text), "export KEPT=yes\n") {
 		t.Errorf("env file: %q", text)
 	}
+	shared := p
+	shared.env = p.data + "/env/claude-env.sh" // as in the person's own settings
+	if err := os.WriteFile(shared.env, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shared.run("--session-start", map[string]any{"session_id": "s-2"}); err == nil {
+		t.Error("a file of all sessions was taken for one of this session")
+	}
+	if text, _ := os.ReadFile(shared.env); len(text) > 0 {
+		t.Errorf("a file of all sessions got %q", text)
+	}
+
 	// A tool this machine lacks has no link. Which ones it has depends on the machine.
 	t.Setenv("PATH", p.path)
 	t.Setenv("HOME", p.data)
