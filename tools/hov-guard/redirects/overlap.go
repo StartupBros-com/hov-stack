@@ -74,8 +74,12 @@ func (d *decider) sensitiveTruncation(r *syntax.Redirect, sh *shell) bool {
 	} else {
 		name = path.Clean(name)
 	}
-	// Nothing there to erase. A new key or Git file does more than hold text.
-	if _, err := os.Lstat(name); (d.plugin || path.Base(name) == ".env") && fixed && path.IsAbs(name) && errors.Is(err, fs.ErrNotExist) {
+	// Nothing there to erase. A new Git file or key that is let in does more than hold text.
+	there := name
+	if !fixed && d.homeVar != "" && !d.homeless {
+		there = path.Join(d.homeVar, name)
+	}
+	if _, err := os.Lstat(there); (d.plugin || !takesEffect(there)) && path.IsAbs(there) && errors.Is(err, fs.ErrNotExist) {
 		return false
 	}
 	// A linked worktree's .git is itself a file.
@@ -84,6 +88,20 @@ func (d *decider) sensitiveTruncation(r *syntax.Redirect, sh *shell) bool {
 		return true
 	}
 	return sensitiveFile(name)
+}
+
+// takesEffect reports a file of Git's own, or one that SSH acts on by its name alone.
+func takesEffect(name string) bool {
+	if strings.Contains(name, "/.git/") {
+		return true
+	}
+	switch path.Base(name) {
+	case ".git", "authorized_keys", "authorized_keys2":
+		return true
+	case "config", "rc", "environment":
+		return path.Base(path.Dir(name)) == ".ssh"
+	}
+	return false
 }
 
 type fileAccess uint8

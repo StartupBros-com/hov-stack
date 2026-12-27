@@ -21,6 +21,7 @@ import (
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/rm"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/spare"
 )
 
 type output struct {
@@ -255,6 +256,9 @@ func main() {
 			fmt.Fprintln(os.Stderr, "hov-guard:", err)
 			os.Exit(1)
 		}
+		return
+	case len(os.Args) == 2 && os.Args[1] == spare.Tidy:
+		spare.Sweep()
 		return
 	default:
 		fmt.Fprintln(os.Stderr, "usage: redirects [--assess | --decide | --hook | --keep | --session-start]")
