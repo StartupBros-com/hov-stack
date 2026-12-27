@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1687,6 +1688,241 @@ func TestGoneWhileItIsCopied(t *testing.T) {
 	}
 }
 
+// On a busy machine the hook after an edit can give up before its turn comes. The edit is kept, and
+// its agent hears of its loss, all the same.
+func TestAnEditWhoseHookGaveUp(t *testing.T) {
+	top := shop(t)
+	code := strings.Repeat("a line of the shop\n", 30)
+	put(t, top, "shop.py", code)
+	shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+	around(t, "one", top, "touch a")
+	pull := Event{Session: "two", Command: "python3 ../ops/pull.py", Cwd: top}
+	Before(pull)
+	limit(t, (*int64)(&waiting), int64(20*time.Millisecond))
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := lock(filepath.Join(folder(store, top), "lock"), 0)
+	mine := code + "def added():\n    return 1\n"
+	put(t, top, "shop.py", mine)
+	Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "shop.py"), []byte(code))
+	free()
+	put(t, top, "shop.py", code)
+	said := After(pull) + around(t, "one", top, "touch b")
+	if !strings.Contains(said, "shop.py") {
+		t.Fatalf("said %q", said)
+	}
+	if got := text(t, keptFile(t, said, "shop.py")); got != mine {
+		t.Fatalf("kept %q", got)
+	}
+	if left, _ := filepath.Glob(filepath.Join(folder(store, top), "written", "*")); len(left) != 0 {
+		t.Fatalf("left %q", left)
+	}
+}
+
+// The hook compares the files with their copies and then asks Git for a list, which takes a while on
+// a busy machine. What is written over in that time is kept, and its agent hears of it, unless
+// somebody can have gone on with the edit.
+func TestAnEditGoesWhileGitIsListing(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := strings.Repeat("a line of the shop\n", 30)
+	mine := code + "def added():\n    return 1\n"
+	for name, now := range map[string]string{"back": code, "other": code + "def other():\n    return 2\n", "gone": ""} {
+		t.Run(name, func(t *testing.T) {
+			top := shop(t)
+			put(t, top, "shop.py", code)
+			shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+			around(t, "one", top, "touch a")
+			for _, busy := range []string{"three", "four"} { // nobody can say who did it
+				Before(Event{Session: busy, Command: "python3 ../ops/" + busy + ".py", Cwd: top})
+			}
+			put(t, top, "shop.py", mine)
+			Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "shop.py"), []byte(code))
+
+			bin, next := t.TempDir(), filepath.Join(t.TempDir(), "next")
+			if err := os.WriteFile(next, []byte(now), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			does := "mv " + next + " " + filepath.Join(top, "shop.py")
+			if now == "" {
+				does = "rm " + next + " " + filepath.Join(top, "shop.py")
+			}
+			script := "#!/bin/sh\ncase \"$*\" in *status*) [ -e " + next + " ] && " + does + ";; esac\nexec " + git + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			around(t, "two", top, "touch b")
+			if _, err := os.Stat(next); err == nil {
+				t.Fatal("the file has not changed")
+			}
+			said := around(t, "one", top, "touch c")
+			if name == "other" {
+				store, _ := open()
+				kept, _ := filepath.Glob(filepath.Join(folder(store, top), "taken", "*", "files", "shop.py"))
+				if len(kept) != 1 || text(t, kept[0]) != mine {
+					t.Fatalf("kept %q", kept)
+				}
+				return
+			}
+			if !strings.Contains(said, "of yours") || !strings.Contains(said, "shop.py") {
+				t.Fatalf("said %q", said)
+			}
+			if got := text(t, keptFile(t, said, "shop.py")); got != mine {
+				t.Fatalf("kept %q", got)
+			}
+		})
+	}
+}
+
+// One slow moment does not leave a checkout without copies for long. One that is always slow does
+// not hold every command up.
+func TestThePauseAfterASlowListing(t *testing.T) {
+	c := &checkout{Top: shop(t)}
+	old := listing
+	t.Cleanup(func() { listing = old })
+	listing = time.Nanosecond
+	var pauses []time.Duration
+	for range 8 {
+		c.Slow = 0
+		if _, ok, _ := c.list(); ok {
+			t.Fatal("listed")
+		}
+		if _, ok, _ := c.list(); ok || time.Until(time.Unix(c.Slow, 0)) > c.Rest {
+			t.Fatalf("no pause of %v", c.Rest)
+		}
+		pauses = append(pauses, c.Rest/time.Second)
+	}
+	if want := []time.Duration{15, 30, 60, 120, 240, 480, 600, 600}; !slices.Equal(pauses, want) {
+		t.Fatalf("paused %d", pauses)
+	}
+	c.Slow, listing = 0, old
+	if _, ok, _ := c.list(); !ok || c.Rest != 0 {
+		t.Fatalf("then %v, %v", ok, c.Rest)
+	}
+}
+
+// noted makes an edit while another hook is at work, so that only a note of it is in the store.
+func noted(t *testing.T, top, agent, name, before, now string) (note string) {
+	t.Helper()
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := lock(filepath.Join(folder(store, top), "lock"), 0)
+	if free == nil {
+		t.Fatal("no lock")
+	}
+	defer free()
+	put(t, top, name, now)
+	Wrote(Event{Session: agent, Cwd: top}, filepath.Join(top, name), []byte(before))
+	notes, _ := filepath.Glob(filepath.Join(folder(store, top), "written", "*"))
+	if len(notes) != 1 {
+		t.Fatalf("notes %q", notes)
+	}
+	return notes[0]
+}
+
+// inStore gives every version of a file that the store has.
+func inStore(t *testing.T, name string) (all []string) {
+	t.Helper()
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	filepath.WalkDir(store, func(path string, d fs.DirEntry, _ error) error {
+		if d.Name() == name && d.Type().IsRegular() {
+			all = append(all, text(t, path))
+		}
+		return nil
+	})
+	return all
+}
+
+// A note can come after the copy of a version that is newer than the edit. Both are kept.
+func TestANoteThatComesLate(t *testing.T) {
+	code := strings.Repeat("a line of the shop\n", 30)
+	mine := code + "def added():\n    return 1\n"
+	for name, newer := range map[string]string{"goes on": mine + "def more():\n    return 2\n", "other": code + "price = 12\nstock = 40\n"} {
+		for _, back := range []bool{true, false} {
+			t.Run(fmt.Sprint(name, back), func(t *testing.T) {
+				top := shop(t)
+				put(t, top, "shop.py", code)
+				shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+				around(t, "one", top, "touch a")
+				note := noted(t, top, "one", "shop.py", code, mine)
+				away := filepath.Join(t.TempDir(), "note")
+				if err := os.Rename(note, away); err != nil {
+					t.Fatal(err)
+				}
+				put(t, top, "shop.py", newer)
+				around(t, "two", top, "touch b")
+				if err := os.Rename(away, note); err != nil {
+					t.Fatal(err)
+				}
+				if back {
+					put(t, top, "shop.py", code)
+				}
+				around(t, "two", top, "touch c")
+				kept := inStore(t, "shop.py")
+				if !slices.Contains(kept, newer) || name == "other" && !slices.Contains(kept, mine) {
+					t.Fatalf("kept %q", kept)
+				}
+				if left, _ := filepath.Glob(filepath.Join(filepath.Dir(note), "*")); len(left) != 0 {
+					t.Fatalf("left %q", left)
+				}
+			})
+		}
+	}
+}
+
+// A hook that is stopped after it saved what it did leaves its notes there. They count once.
+func TestANoteCountsOnce(t *testing.T) {
+	top := shop(t)
+	code := strings.Repeat("a line of the shop\n", 30)
+	put(t, top, "shop.py", code)
+	shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+	around(t, "one", top, "touch a")
+	mine := code + "def added():\n    return 1\n"
+	note := noted(t, top, "one", "shop.py", code, mine)
+	has := text(t, note)
+	Before(Event{Session: "one", Command: "touch b", Cwd: top})
+	if err := os.WriteFile(note, []byte(has), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	put(t, top, "shop.py", code+"price = 12\n")
+	Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "shop.py"), []byte(mine))
+	if said := around(t, "one", top, "touch c") + around(t, "two", top, "touch d") + around(t, "one", top, "touch e"); said != "" {
+		t.Fatalf("said %q", said)
+	}
+	if _, err := os.Stat(note); err == nil {
+		t.Fatal("the note is still there")
+	}
+}
+
+// Some tools replace a file that nobody may write to.
+func TestAnEditOfAReadOnlyFile(t *testing.T) {
+	top := shop(t)
+	path := filepath.Join(top, "shop.py")
+	around(t, "one", top, "touch a")
+	before := ""
+	for _, now := range []string{"price = 12\n", "price = 12\nstock = 40\n", "price = 12\nstock = 41\n"} {
+		os.Remove(path)
+		if err := os.WriteFile(path, []byte(now), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		Wrote(Event{Session: "one", Cwd: top}, path, []byte(before))
+		if kept := inStore(t, "shop.py"); !slices.Contains(kept, now) {
+			t.Fatalf("kept %q", kept)
+		}
+		before = now
+	}
+}
+
 // An edit that goes between two commands: only the one that made it can say whether that is right.
 func TestAnEditTakenByNobody(t *testing.T) {
 	const more = "int a = 1;\nint b = 2;\nint c = 3;\n"
@@ -2372,5 +2608,66 @@ func TestEachVersionInAProgramsFolderIsKept(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// An rm that names the checkout itself, or a folder it is in, took what was there. A cd says
+// nothing of that.
+func TestTheWholeCheckoutByName(t *testing.T) {
+	for i, c := range []struct {
+		command string
+		named   bool
+	}{
+		{"rm -rf TOP", true},
+		{"rm -rf 'TOP/'", true},
+		{"cd ELSE; ls TOP; X=1 rm -rf TOP 2>&1", true},
+		{"ls TOP; rm -rf PARENT/old PARENT", true},
+		{"rm -rf shop", true},
+		{"d=TOP; rm -rf -- \"$d\"", true},
+		{"cd TOP/.. && rm -rf ./shop", true},
+		{"cd TOP && rm -f ELSE/log && python3 x.py", false},
+		{"ls TOP; python3 TOP/x.py", false},
+		{"cd PARENT && rm -rf shop2; python3 TOP/x.py 2>/dev/null", false},
+	} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			top := shop(t)
+			t.Setenv("HOV_GUARD_KEEP", t.TempDir()) // not in the folder that goes
+			put(t, top, "x.py", "import os\nos.remove('"+top+"/.e' + 'nv')\n")
+			around(t, "s", top, "touch a")
+			command := strings.NewReplacer("TOP", top, "PARENT", filepath.Dir(top), "ELSE", t.TempDir()).Replace(c.command)
+			said := around(t, "s", filepath.Dir(top), command)
+			if !strings.Contains(said, ".env") || strings.Contains(said, "Nothing in the command names this work") == c.named {
+				t.Fatalf("%s: said %q", c.command, said)
+			}
+		})
+	}
+}
+
+// These name the checkout next to something that looks like an rm, and took nothing.
+func TestAnRmThatIsNone(t *testing.T) {
+	for _, command := range []string{
+		"docker run --rm -v TOP:/src alpine make",
+		"docker compose run --rm --workdir TOP web make",
+		"git commit -m 'never run rm -rf TOP again'",
+		"cat <<'E'\nrm -rf TOP\nE",
+		"ssh otherhost rm -rf TOP",
+		"git rm -r --cached TOP",
+		"rm -f \"$OUT\"/\"$name\"",
+		"rm -rf \"$BUILD\"/",
+		"rm -f \"$d\"/'old file'",
+		"find . -name x && rm -f x # a / b",
+		"cd \"$D\" && rm -rf shop",
+		"cd \"$(mktemp -d)\" && rm -rf ..",
+		"rm -rf \"$X/..\"",
+		"rm -rf TOP-old TOP2",
+		"cd TOP && rm -rf \"$(cd TOP && pwd)/dist\"",
+		"cd TOP && rm -f \"$(ls TOP | head -1)\"",
+		"cd TOP && rm -f \"${X:-/}\"log",
+		"TMPDIR=TOP rm -f /tmp/x",
+	} {
+		c := &checkout{Top: "/srv/work/shop"}
+		if c.sweeps(Event{Session: "s", Command: strings.ReplaceAll(command, "TOP", c.Top), Cwd: "/srv/work"}) {
+			t.Error(command)
+		}
 	}
 }
