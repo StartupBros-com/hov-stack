@@ -95,7 +95,9 @@ func (d *decider) windows(run running) {
 		text = run.name + " " + strings.Join(d.spelled(run), " ")
 	}
 	// A quote written \" for the shell in between is a quote to the one that reads it.
-	text = strings.ReplaceAll(text, `\"`, `"`)
+	if !d.native {
+		text = strings.ReplaceAll(text, `\"`, `"`)
+	}
 	if strings.HasPrefix(run.name, "powershell") || strings.HasPrefix(run.name, "pwsh") {
 		text = winPlain(text)
 	}
@@ -134,6 +136,9 @@ func (d *decider) windows(run running) {
 			return
 		}
 		m := winListed.FindStringSubmatch(s.piped)
+		if texts, ok := winWritten(s.piped); m == nil && ok { // 'C:\a' | Remove-Item
+			m = []string{"", texts}
+		}
 		if !winRecurse.MatchString(rest) && (m == nil || !winRecurse.MatchString(m[0])) {
 			continue
 		}
@@ -246,8 +251,9 @@ func winParts(statement string) (parts []string) {
 func forEveryShell(text string) string {
 	var out []string
 	for _, s := range winStatements("", strings.ReplaceAll(winPlain(text), `\`, "/")) {
-		parts := winParts(s.text)
-		if whole := s.text; len(parts) > 1 || strings.ContainsAny(whole, "(){}") {
+		text := strings.ReplaceAll(s.text, `\`, "/")
+		parts := winParts(text)
+		if whole := text; len(parts) > 1 || strings.ContainsAny(whole, "(){}") {
 			for before := ""; whole != before; {
 				before, whole = whole, winGroup.ReplaceAllString(whole, `"$$unknown"`)
 			}
@@ -356,14 +362,15 @@ type winStatement struct{ cwd, text, piped string }
 // winStatements cuts the text at what separates statements. Quoted text is left whole,
 // except a command for another shell, which is cut up as well.
 func winStatements(cwd, text string) (out []winStatement) {
-	first, start, piped := cwd, 0, ""
+	text = winRows(text)
+	first, start, piped, values := cwd, 0, "", winValues{map[string][]string{}, text, map[string]bool{}}
 	for i := 0; i < len(text); i++ {
 		switch c := text[i]; c {
 		case ';', '|', '&', '\n':
 			if c == '&' && i > 0 && text[i-1] == '>' { // 2>&1
 				continue
 			}
-			statement := text[start:i]
+			statement := values.in(text[start:i], c == '|')
 			start = i + 1
 			if c == '\n' && strings.TrimSpace(statement) == "" {
 				continue
@@ -385,7 +392,7 @@ func winStatements(cwd, text string) (out []winStatement) {
 			i += n + 1
 		}
 	}
-	return append(out, winStatement{cwd, text[start:], piped})
+	return append(out, winStatement{cwd, values.in(text[start:], false), piped})
 }
 
 func namesWhole(text string) bool {
