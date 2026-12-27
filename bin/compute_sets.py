@@ -866,7 +866,7 @@ class Keeper:
         if setup and setup["rc"] is None:
             m["setup_since"] = m.get("setup_since") or t
         elif setup and setup["rc"] != 0 and m.get("was_ready") and not self.spec.get("once"):
-            m["phase"] = "ready"  # someone's machine, with a new setup that does not work: theirs to mend
+            m.update(phase="ready", ready_at=t, hushed=None)  # someone's machine, with a new setup that does not work: theirs to mend
             self.log(f"{self.alias(k)}: the new setup exited {setup['rc']}: {pool.last_line(setup['tail'])}")
         elif setup and setup["rc"] != 0:
             self.st["setup_tail"] = setup["tail"]
@@ -935,6 +935,11 @@ class Keeper:
         self.st["broke"] = broke
         ready = self.having("ready")
         none_answers = all(m.get("silent") for _, m in ready)
+        if ready and none_answers:
+            self.st["deaf"] = True
+        elif self.st.pop("deaf", None):  # the first one is heard again: the others get their time from now
+            for _, m in ready:
+                m.update(silent=t) if m.get("silent") else None
         alone = len(ready) + len([k for k, m in self.having("stopped") if m.get("hushed")]) == 1
         longest = min([m["silent"] for _, m in ready if m.get("silent")], default=t)  # they go together: one after the other, the last would look alone
         over = sum(m["amount"] for _, m in self.having(*LIVE)) - self.spec["count"]
@@ -1018,8 +1023,9 @@ class Keeper:
     def give_up(self, k, why):
         m = self.machines[k]
         booted = m["phase"] == "booting"
-        if m.get("hushed") and all(o.get("silent") for _, o in self.having("ready")):
-            self.put_down(k, why)  # nobody answers, so it may still be this side
+        if m.get("hushed") and (not booted or all(o.get("silent") for _, o in self.having("ready"))):
+            if self.put_down(k, why) and not booted:  # it never ran again, or nobody answers: nothing says that it is dead
+                m["stuck"] = time.time()
         elif m.get("was_ready") and not self.spec.get("once"):
             if self.put_down(k, why):
                 m.update(stuck=time.time(), hushed=None)
