@@ -198,6 +198,33 @@ function readConfig(file) {
   return config;
 }
 
+/**
+ * Whether a hook may run code that came with this directory: it is under the
+ * project root, where every repository is trusted anyway, or Claude Code's own
+ * record trusts its repository. Outside a repository the nearest recorded
+ * parent decides, as in Claude Code, except that the home directory's entry
+ * never counts: it is seeded so home sessions reopen, and says nothing about
+ * an archive unpacked somewhere under ~. No record, or an unreadable one, is no.
+ */
+function isTrustedDir(dir, { home = os.homedir(), env = process.env, roots } = {}) {
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
+  const start = real(dir);
+  if (start === null) return false;
+  for (const root of (roots || defaultRoots(home)).map(real)) {
+    if (root !== null && (start === root || start.startsWith(root + path.sep))) return true;
+  }
+  let projects;
+  try { projects = readConfig(configPath({ home, env })).projects || {}; } catch { return false; }
+  const homeKey = real(home);
+  const accepted = (key) => key !== null && key !== homeKey
+    && isObject(projects[key]) && projects[key].hasTrustDialogAccepted === true;
+  for (let at = start; ; at = path.dirname(at)) {
+    if (fs.existsSync(path.join(at, '.git'))) return accepted(real(canonicalRoot(at)));
+    if (accepted(at)) return true;
+    if (at === path.dirname(at)) return false;
+  }
+}
+
 function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -312,7 +339,7 @@ function seed({ home = os.homedir(), env = process.env, roots, waitMs = HOOK_LOC
 
 module.exports = {
   NEW_ENTRY, OWN_LOCK_MS, HOOK_LOCK_WAIT_MS,
-  configPath, defaultRoots, repoKeys, trustKeys, untrusted, seed, ownsLock, writeAtomic,
+  configPath, defaultRoots, repoKeys, trustKeys, untrusted, isTrustedDir, seed, ownsLock, writeAtomic,
 };
 
 if (require.main === module) {

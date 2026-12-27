@@ -14,6 +14,10 @@
  * Prefers the local node_modules/.bin binary over npx to skip
  * package-resolution overhead (~200-500ms savings per invocation).
  *
+ * Runs only in a directory the user trusts (isTrustedDir in
+ * lib/workspace-trust.js). The formatter, its config and its plugins are code
+ * the project ships, so editing one file in a stranger's clone would run it.
+ *
  * Fails silently if no formatter is found or installed.
  */
 
@@ -25,6 +29,7 @@ const UNSAFE_PATH_CHARS = /[&|<>^%!]/;
 
 const { findProjectRoot, detectFormatter, resolveFormatterBin } = require('../lib/resolve-formatter');
 const { writeHookOutput } = require('../lib/hook-output');
+const { isTrustedDir } = require('../lib/workspace-trust');
 
 const MAX_STDIN = 1024 * 1024; // 1MB limit
 
@@ -46,6 +51,9 @@ function run(rawInput) {
         const projectRoot = findProjectRoot(path.dirname(resolvedFilePath));
         const formatter = detectFormatter(projectRoot);
         if (!formatter) return rawInput;
+        // Both: the project root supplies the binary, and Prettier also loads
+        // config from beside the file, which may be a clone inside our project.
+        if (!isTrustedDir(projectRoot) || !isTrustedDir(path.dirname(resolvedFilePath))) return rawInput;
 
         const resolved = resolveFormatterBin(projectRoot, formatter);
         if (!resolved) return rawInput;

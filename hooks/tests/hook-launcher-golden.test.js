@@ -1137,6 +1137,8 @@ function afFx(kind) {
   const fx = plainFx();
   fs.writeFileSync(path.join(fx.root, 'package.json'), '{}');
   if (kind === 'none') return fx;
+  // The folders the cases name exist, as they do once an edit has landed.
+  for (const dir of ['sub dir', 'caf\u00e9']) fs.mkdirSync(path.join(fx.root, dir));
   const bin = path.join(fx.root, 'node_modules', '.bin');
   fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, kind), '#!/bin/sh\nprintf \'%s|%s\\n\' "$PWD" "$*" >> "$HOME/formatter-calls.log"\n', { mode: 0o755 });
@@ -1158,7 +1160,9 @@ const afUni = (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`;
  * @param {string} name
  * @param {{kind?:string,runs:number,skips:boolean,payload:Function,env?:Function|object,home?:Function,stderr?:boolean,escaped?:boolean,plugin?:boolean}} spec
  */
-const addAf = (name, spec) => AF_CASES.push({ name, hook: AFG, kind: 'biome', stderr: false, escaped: false, plugin: false, ...spec, fx: () => afFx(spec.kind || 'biome') });
+// The hook formats only in a folder this home's trust record names, so every case records its fixture.
+const afTrust = (home, fx) => fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ projects: { [fs.realpathSync(fx.root)]: { hasTrustDialogAccepted: true } } }));
+const addAf = (name, spec) => AF_CASES.push({ name, hook: AFG, kind: 'biome', stderr: false, escaped: false, plugin: false, ...spec, fx: () => afFx(spec.kind || 'biome'), home: (home, fx) => { afTrust(home, fx); if (spec.home) spec.home(home, fx); } });
 
 // 1. Each extension x tool x formatter: the formatter runs once with the registered args.
 for (const kind of ['biome', 'prettier']) {

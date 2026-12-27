@@ -338,7 +338,12 @@ command the verifier ran. Empirical beats documentary:
   `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`).
   Any of those can carry a credential the arm's own tools can read, so a
   candidate script the arm runs gets the candidate-code `env -i` line above,
-  applied inside the arm. A runner forked from the
+  applied inside the arm. When its working directory is in the candidate's
+  repository it also passes `--setting-sources user --strict-mcp-config`,
+  unless the repository's own hooks or MCP servers are what the arm tests
+  [measured on Claude Code 2.1.358: with no trust prompt, `claude -p` in a
+  clone ran the clone's SessionStart hook and started its `.mcp.json` server;
+  with both flags it did neither]. A runner forked from the
   pattern keeps its non-zero exit on a failed invocation, or the batch is
   accepted only from each run's status line, and the note says which
   [measured: the live run's fork exited 0 on an error result; its status
