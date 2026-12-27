@@ -2313,13 +2313,20 @@ func confinedFind(roots []string) bool {
 
 // meant takes in a value of HOV_GUARD_REMOVE: the names in it that are written out, or
 // that start at the home folder. ~ in quotes means it too, though a shell leaves it.
+// Braces can make several settings of one, so nothing is read from a value with them.
 func (d *decider) meant(w *syntax.Word) {
+	if slices.ContainsFunc(w.Parts, func(p syntax.WordPart) bool {
+		lit, ok := p.(*syntax.Lit)
+		return ok && strings.Contains(lit.Value, "{")
+	}) {
+		return
+	}
 	for _, parts := range splitList(w.Parts) {
 		name, ok := d.path(parts)
 		if rest, tilde := strings.CutPrefix(name, "~/"); tilde {
 			name, ok = filepath.Join(d.homeVar, rest), d.homeVar != "" && !d.homeless
 		}
-		if ok && name != "" {
+		if ok && name != "" && !strings.ContainsRune(name, elsewhere) {
 			d.purpose = append(d.purpose, name)
 		}
 	}
