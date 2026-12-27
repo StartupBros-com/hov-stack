@@ -1,6 +1,6 @@
 ## Highlights
 
-- A scorer that gets a known answer wrong no longer scores your work. List a few answers it must get right, and `record.py try` scores nothing until it does.
+- A scorer that gets a known answer wrong no longer scores your work. List a few answers it must get right, and scoring stops until it does.
 
 ## Details
 
