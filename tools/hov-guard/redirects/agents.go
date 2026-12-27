@@ -190,8 +190,8 @@ func (ev *event) asTyped() {
 	if bin := sharedFolder(); ev.foreign() && ev.Tool == "Bash" && bin != "" {
 		ev.Input.Command = strings.TrimPrefix(ev.Input.Command, firstLine(bin))
 	}
-	if ev.Tool == powerShell && ev.Mode == "bypassPermissions" {
-		ev.Input.Command = strings.TrimPrefix(ev.Input.Command, removeItemLine())
+	if ev.unasked() {
+		ev.Input.Command = strings.TrimPrefix(ev.Input.Command, ev.standInsLine())
 	}
 }
 

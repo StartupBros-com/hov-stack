@@ -205,17 +205,19 @@ func hook(in io.Reader, out io.Writer) error {
 	}
 	judge := func() (*decider, answer) {
 		d := newDecider()
-		d.plugin, d.cells, d.brings = true, ev.Host == "omp", ev.foreign() && ev.Host != "omp"
+		d.plugin, d.cells, d.brings = true, ev.Host == "omp", ev.foreign() && ev.Host != "omp" || ev.unasked()
 		d.native = ev.Tool == powerShell && req.Command != ev.Input.Command
 		return d, d.decide(req)
 	}
 	var d *decider
 	var a answer
+	calls := false
 	if ev.Tool == powerShell { // as such, and then the tools that are the same in every shell
 		req.Command = "powershell -Command " + quoted(ev.Input.Command)
 		if d, a = judge(); a.Decision != "deny" {
 			req.Command = forEveryShell(ev.Input.Command)
-			if other, b := judge(); b.Decision == "deny" && b.known() {
+			other, b := judge()
+			if calls = other.calls.Load(); b.Decision == "deny" && b.known() {
 				d, a = other, b
 			}
 		}
@@ -239,11 +241,9 @@ func hook(in io.Reader, out io.Writer) error {
 		}
 		return ev.answer(out, reply{Decision: "deny", Reason: a.Message})
 	}
-	if ev.Tool == powerShell {
-		if in := ev.withRemoveItem(); in != nil {
-			ev.copies(io.Discard)
-			return ev.answer(out, reply{Input: in}) // and no word on whether it may run
-		}
+	if in := ev.withStandIns(calls); in != nil {
+		ev.copies(io.Discard)
+		return ev.answer(out, reply{Input: in}) // and no word on whether it may run
 	}
 	if with == "" && d.calls.Load() {
 		with = ev.bring()

@@ -44,7 +44,8 @@ func command(target string, args []string) *exec.Cmd {
 		words = append(words, "'"+strings.ReplaceAll(word, "'", `'\''`)+"'")
 	}
 	run := exec.Command(host.Shell())
-	run.Env = append(os.Environ(), "HOV_GUARD_WORDS="+strings.Join(words, " "))
+	// A script written for Git Bash calls sed and the like, which only its own shells have on PATH.
+	run.Env = append(os.Environ(), "HOV_GUARD_WORDS="+strings.Join(words, " "), "PATH="+os.Getenv("PATH")+";"+host.Native("/usr/bin"))
 	run.SysProcAttr = &syscall.SysProcAttr{CmdLine: `"` + host.Shell() + `" --noprofile --norc -c "eval \"set -- $HOV_GUARD_WORDS\"; unset HOV_GUARD_WORDS; exec \"$@\""`}
 	return run
 }

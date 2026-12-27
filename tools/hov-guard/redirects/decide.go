@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -2557,7 +2558,8 @@ func decisions(in io.Reader, out io.Writer) error {
 	enc.SetEscapeHTML(false)
 	for scan.Scan() {
 		var req request
-		if err := json.Unmarshal(scan.Bytes(), &req); err != nil {
+		// Windows PowerShell can send a byte-order mark first.
+		if err := json.Unmarshal(bytes.TrimPrefix(scan.Bytes(), []byte("\xef\xbb\xbf")), &req); err != nil {
 			return fmt.Errorf("expected one JSON object per line")
 		}
 		a := answered(req, "hook")

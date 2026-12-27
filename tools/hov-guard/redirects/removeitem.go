@@ -14,32 +14,37 @@ import (
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
-// PowerShell has no PATH a stand-in could be first on: Remove-Item is a part of it. A function
-// of that name goes before it, and the scripts a command runs find that function too.
+// Remove-Item is a part of PowerShell, so no program could be first on PATH in its place. A
+// function of that name goes before it, and the scripts a command runs find that function too.
 //
 //go:embed remove-item.ps1
 var removeItem string
 
 var (
 	// What can get to Remove-Item: its names, a script, a module, and text that is run.
-	winReaches = regexp.MustCompile(`(?i)\b(?:remove-item|ri|rm|rmdir|rd|del|erase|import-module|ipmo|invoke-expression|iex)\b|\.psm?1\b|^\s*[.&]|[;|{(]\s*[.&]\s`)
+	winReaches = regexp.MustCompile(`(?im)\b(?:remove-item|ri|rm|rmdir|rd|del|erase|import-module|ipmo|invoke-expression|iex)\b|\.psm?1\b|^\s*[.&]|[;|{(]\s*[.&]\s`)
 	winMeans   = regexp.MustCompile(`(?is)^\s*\$env:` + keep.Named + `\s*=\s*(.*)$`)
 	// What PowerShell only takes as the first thing in a text.
 	winFirst = regexp.MustCompile(`(?i)^\s*(?:using\s|param\s*\(|\[\s*cmdletbinding|(?:dynamicparam|begin|process|end|clean)\s*\{)`)
 )
 
-// withRemoveItem is the input of the PowerShell tool with that function in front of the command,
-// nil when it is not needed. It goes in where permissions are bypassed and nowhere else: Claude
-// Code asks about a command with such a line in it, and there it looks at what a Remove-Item
-// names by itself.
-func (ev event) withRemoveItem() map[string]any {
-	if ev.Mode != "bypassPermissions" || !winReaches.MatchString(ev.Input.Command) || winFirst.MatchString(winPlain(ev.Input.Command)) {
+// unasked is a command of the PowerShell tool that runs without anybody being asked. Only such a
+// one can have the stand-ins put in front of it: elsewhere Claude Code asks about a command with
+// such a line in it, and looks at what a Remove-Item names by itself.
+func (ev event) unasked() bool {
+	return host.Windows && ev.Tool == powerShell && ev.Mode == "bypassPermissions"
+}
+
+// withStandIns is the input of the tool with that function and the folder of links in front of the
+// command, nil when it does not need them. calls says that it runs a script that names a tool.
+func (ev event) withStandIns(calls bool) map[string]any {
+	if !ev.unasked() || !calls && !winReaches.MatchString(ev.Input.Command) || winFirst.MatchString(winPlain(ev.Input.Command)) {
 		return nil
 	}
 	var asked struct {
 		Input map[string]any `json:"tool_input"`
 	}
-	line := removeItemLine()
+	line := ev.standInsLine()
 	if line == "" || json.Unmarshal(ev.raw, &asked) != nil {
 		return nil
 	}
@@ -47,11 +52,11 @@ func (ev event) withRemoveItem() map[string]any {
 	return asked.Input
 }
 
-// removeItemLine loads the function, which is in a file beside this program. It is read as text
+// standInsLine loads the function, which is in a file beside this program. It is read as text
 // because a machine can refuse to run script files.
-func removeItemLine() string {
+func (ev event) standInsLine() string {
 	self, err := os.Executable()
-	if err != nil || !host.Windows {
+	if err != nil {
 		return ""
 	}
 	file := filepath.Join(filepath.Dir(self), "remove-item.ps1")
@@ -62,7 +67,13 @@ func removeItemLine() string {
 			return ""
 		}
 	}
-	return "Invoke-Expression ([System.IO.File]::ReadAllText(" + winLiteral(os.Native(file)) + "))\n"
+	first := ""
+	if folder := sessionFolder(ev.Session); folder != "" {
+		if _, err := os.Stat(filepath.Join(folder, links)); err == nil {
+			first = "$env:PATH = " + winLiteral(os.Native(filepath.Join(folder, links))+";") + " + $env:PATH; "
+		}
+	}
+	return first + "Invoke-Expression ([System.IO.File]::ReadAllText(" + winLiteral(os.Native(file)) + "))\n"
 }
 
 // inPowerShell adds how that shell sets the variable a refusal speaks of.
@@ -87,8 +98,18 @@ func winMeant(statement string) (values []string) {
 
 // meantOnWindows takes in a value that variable has in PowerShell.
 func (d *decider) meantOnWindows(cwd, value string) {
-	for _, item := range filepath.SplitList(value) {
-		d.purpose = append(append(d.purpose, item), onDrives(cwd, `"`+item+`"`)...)
+	items := filepath.SplitList(value)
+	if !host.Windows && strings.ContainsAny(value, `\`) { // seen from WSL
+		items = strings.Split(value, ";")
+	}
+	for _, item := range items {
+		if strings.ContainsAny(item, "*?") { // it names the folders one by one
+			continue
+		}
+		d.purpose = append(d.purpose, item)
+		if strings.ContainsAny(item, `\/`) {
+			d.purpose = append(d.purpose, onDrives(cwd, `"`+item+`"`)...)
+		}
 	}
 }
 
@@ -96,6 +117,9 @@ func winLiteral(text string) string { return "'" + strings.ReplaceAll(text, "'",
 
 // removes judges the folder that Remove-Item was called for.
 func (d *decider) removes(run running, folder string) {
+	for _, same := range winSame {
+		folder = same.text.ReplaceAllString(folder, same.as)
+	}
 	word := `"` + folder + `"` // which no name on Windows can hold
 	if winDiskFile.MatchString(folder) || namesWhole(word) {
 		d.wholesaleOnWindows()
