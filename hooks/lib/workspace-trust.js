@@ -198,6 +198,47 @@ function readConfig(file) {
   return config;
 }
 
+/**
+ * One spelling per directory, for comparing paths. Claude Code writes its
+ * Windows keys with forward slashes (C:/work/app) where realpath answers with
+ * backslashes, and neither the drive letter's case nor a folder's is fixed there.
+ */
+const sameDir = (p, sep = path.sep) => (sep === '\\' ? p.replace(/\\/g, '/').toLowerCase() : p);
+
+/** Whether the record accepts exactly this directory; the home entry never counts (see isTrustedDir). */
+function acceptedBy(projects, homeDir, sep = path.sep) {
+  const trusted = new Set(Object.keys(projects)
+    .filter((key) => isObject(projects[key]) && projects[key].hasTrustDialogAccepted === true)
+    .map((key) => sameDir(key, sep)));
+  if (homeDir !== null) trusted.delete(sameDir(homeDir, sep));
+  return (dir) => dir !== null && trusted.has(sameDir(dir, sep));
+}
+
+/**
+ * Whether a hook may run code that came with this directory: it is under the
+ * project root, where every repository is trusted anyway, or Claude Code's own
+ * record trusts its repository. Outside a repository the nearest recorded
+ * parent decides, as in Claude Code, except that the home directory's entry
+ * never counts: it is seeded so home sessions reopen, and says nothing about
+ * an archive unpacked somewhere under ~. No record, or an unreadable one, is no.
+ */
+function isTrustedDir(dir, { home = os.homedir(), env = process.env, roots } = {}) {
+  const real = (p) => { try { return fs.realpathSync(p); } catch { return null; } };
+  const start = real(dir);
+  if (start === null) return false;
+  for (const root of (roots || defaultRoots(home)).map(real)) {
+    if (root !== null && `${sameDir(start)}/`.startsWith(`${sameDir(root)}/`)) return true;
+  }
+  let projects;
+  try { projects = readConfig(configPath({ home, env })).projects || {}; } catch { return false; }
+  const accepted = acceptedBy(projects, real(home));
+  for (let at = start; ; at = path.dirname(at)) {
+    if (fs.existsSync(path.join(at, '.git'))) return accepted(real(canonicalRoot(at)));
+    if (accepted(at)) return true;
+    if (at === path.dirname(at)) return false;
+  }
+}
+
 function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -312,7 +353,7 @@ function seed({ home = os.homedir(), env = process.env, roots, waitMs = HOOK_LOC
 
 module.exports = {
   NEW_ENTRY, OWN_LOCK_MS, HOOK_LOCK_WAIT_MS,
-  configPath, defaultRoots, repoKeys, trustKeys, untrusted, seed, ownsLock, writeAtomic,
+  configPath, defaultRoots, repoKeys, trustKeys, untrusted, sameDir, acceptedBy, isTrustedDir, seed, ownsLock, writeAtomic,
 };
 
 if (require.main === module) {

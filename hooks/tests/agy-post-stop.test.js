@@ -36,6 +36,7 @@ function runSh(script, payload, { env = {}, cwd = os.tmpdir() } = {}) {
 test('agy-auto-format formats relative JS/TS Path resolved against input.cwd, not process cwd', () => {
   const dir = mkTmp('agy-fmt-');
   const elsewhere = mkTmp('agy-elsewhere-');
+  const home = mkTmp('agy-home-');
   try {
     // Fake local biome binary that records the exact file path it was asked to format.
     const binDir = path.join(dir, 'node_modules', '.bin');
@@ -50,13 +51,17 @@ test('agy-auto-format formats relative JS/TS Path resolved against input.cwd, no
     fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
     const target = path.join(dir, 'src', 'app.ts');
     fs.writeFileSync(target, 'export const x=1;\n');
+    // Only a trusted folder is formatted; this home's record trusts it.
+    fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({
+      projects: { [fs.realpathSync(dir)]: { hasTrustDialogAccepted: true } },
+    }));
 
     // Run from `elsewhere` (simulating agy running hooks with cwd = ~/.gemini/config/).
     const out = runSh(AUTO_FORMAT_SH, {
       hookEventName: 'PostToolUse',
       cwd: dir,
       toolCall: { id: 't1', name: 'edit_file', args: { Path: 'src/app.ts' } },
-    }, { cwd: elsewhere });
+    }, { cwd: elsewhere, env: { HOME: home, CLAUDE_CONFIG_DIR: '' } });
     assert.deepStrictEqual(out, {});
     assert.ok(fs.existsSync(logFile), 'local biome should have run');
     const args = fs.readFileSync(logFile, 'utf8').trim();
@@ -64,6 +69,7 @@ test('agy-auto-format formats relative JS/TS Path resolved against input.cwd, no
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(elsewhere, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 

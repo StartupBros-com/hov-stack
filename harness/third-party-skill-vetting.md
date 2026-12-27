@@ -37,6 +37,12 @@ jsm skill, a plugin-marketplace skill, or one lifted from a public repo
   without a trust prompt. `~` itself is trusted the same way, and that trust
   reaches every directory under `~` that is not inside a git repository, so
   never unpack vetting material as a plain directory anywhere under `~`.
+- Starting `claude -p` in the clone needs two more flags, wherever the clone
+  sits: `--setting-sources user --strict-mcp-config`. A headless run shows no
+  trust prompt, so without them the clone's own startup hook ran and its
+  `.mcp.json` server started; with them neither did (measured 2026-12-25,
+  Claude Code 2.1.358). Do not reach for `--bare` or `--safe-mode` instead:
+  they turn off our own hooks and guards too.
 - Pin to a specific version/commit/tag -- never `latest` or a moving
   branch -- the way `skills-patches/` pins upstream jsm skills.
 - Treat every product/feature claim in the skill body as unverified until

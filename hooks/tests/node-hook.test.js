@@ -329,11 +329,12 @@ test('auto-format gate drift: the launcher endings are the JS regex, the argv is
   // The effects (formatter spawns) sit only inside that block; the file has exactly these top-level requires.
   assert.strictEqual(js.indexOf('execFileSync(', js.indexOf('function run(')) > js.indexOf('.test(filePath)'), true);
   assert.deepStrictEqual(js.match(/^const .* = require\('[^']+'\);$/gm).map((l) => l.match(/require\('([^']+)'\)/)[1]),
-    ['child_process', 'path', '../lib/resolve-formatter', '../lib/hook-output']);
+    ['child_process', 'path', '../lib/resolve-formatter', '../lib/hook-output', '../lib/workspace-trust']);
   // Load-time surface of everything run-with-flags requires: these and nothing else.
   assert.deepStrictEqual(rwf.match(/^const .* = require\('[^']+'\);$/gm).map((l) => l.match(/require\('([^']+)'\)/)[1]), ['fs', 'path', 'child_process', './lib/hook-flags', './lib/hook-output']);
   for (const f of ['hook-flags.js', 'hook-output.js']) assert.ok(!/require\(/.test(fs.readFileSync(path.join(HOOKS_LIB, f), 'utf8')), `${f} requires nothing`);
   assert.deepStrictEqual(fs.readFileSync(path.join(HOOKS_LIB, 'resolve-formatter.js'), 'utf8').match(/require\('[^']+'\)/g), ["require('fs')", "require('path')", "require('./package-manager')"]);
+  assert.deepStrictEqual(fs.readFileSync(path.join(HOOKS_LIB, 'workspace-trust.js'), 'utf8').match(/require\('[^']+'\)/g), ["require('crypto')", "require('fs')", "require('os')", "require('path')"]);
   // run-with-flags.js: the plugin-root rule the arm mirrors, argv order, and the 1 MiB caps.
   assert.ok(rwf.includes('if (process.env.CLAUDE_PLUGIN_ROOT && process.env.CLAUDE_PLUGIN_ROOT.trim()) {'));
   assert.ok(rwf.includes('  return __dirname;'));

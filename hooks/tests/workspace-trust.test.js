@@ -379,3 +379,25 @@ test('SessionStart: launchpad-advisory leaves trust alone on a host with no decl
   assert.strictEqual(res.stdout, '');
   assert.strictEqual(fs.readFileSync(path.join(home, '.claude.json'), 'utf8'), before);
 });
+
+test('a Windows key and the path realpath answers with are the same directory', () => {
+  const win = (p) => wt.sameDir(p, '\\');
+  assert.strictEqual(win('C:\\Work\\App'), win('c:/work/app'));
+  assert.notStrictEqual(win('C:\\work\\app-2'), win('C:/work/app'));
+  // Everywhere else a backslash is an ordinary character and case counts.
+  assert.notStrictEqual(wt.sameDir('/w/App', '/'), wt.sameDir('/w/app', '/'));
+  assert.strictEqual(wt.sameDir('/w/a\\b', '/'), '/w/a\\b');
+});
+
+test('on Windows the record is read across both spellings, and home still never counts', () => {
+  const yes = { hasTrustDialogAccepted: true };
+  const accepted = wt.acceptedBy({
+    'C:/work/app': yes, 'C:/Users/me': yes, 'C:/work/no': { hasTrustDialogAccepted: false },
+  }, 'C:\\Users\\me', '\\');
+  assert.strictEqual(accepted('C:\\work\\app'), true);
+  assert.strictEqual(accepted('c:\\Work\\app'), true);
+  assert.strictEqual(accepted('C:\\work\\no'), false);
+  assert.strictEqual(accepted('C:\\work\\other'), false);
+  assert.strictEqual(accepted('C:\\Users\\me'), false);
+  assert.strictEqual(accepted(null), false);
+});
