@@ -1,0 +1,1065 @@
+#!/usr/bin/env python3
+"""Compute sets against a vendor that lies, loses answers and takes machines away.
+
+The keeper, the on-machine runner, rsync and every command are the real ones. The fakes are the vendors,
+`vastai` and the Azure tool, whose machines are folders here, and `ssh`, which runs a command in such a
+folder. No account, key, network or money is used.
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "bin/compute-pool"
+RUSH = 30
+
+VASTAI = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import fcntl, json, os, signal, sys, time
+    from pathlib import Path
+    W = Path(os.environ["FAKE_DIR"])
+    a = [x for x in sys.argv[1:] if x != "--raw"]
+    retry = 3
+    if a[:1] == ["--retry"]:
+        retry, a = int(a[1]), a[2:]
+    lock = open(W / "lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)
+    w = json.loads((W / "world.json").read_text())
+    with open(W / "calls", "a") as f:
+        f.write(json.dumps([retry] + a) + "\\n")
+    def save():
+        (W / "world.new").write_text(json.dumps(w)); os.replace(W / "world.new", W / "world.json")
+    def opt(name):
+        return a[a.index(name) + 1]
+    def halt(iid):
+        home = str(W / "hosts" / ("h%s" % iid))
+        for p in Path("/proc").glob("[0-9]*"):
+            try:
+                if ("HOME=" + home).encode() in (p / "environ").read_bytes().split(b"\\0"): os.kill(int(p.name), signal.SIGKILL)
+            except OSError: pass
+    def make(offer, label):
+        iid = str(w["next"]); w["next"] += 1
+        w["machines"][iid] = {"id": int(iid), "label": label, "actual_status": "running", "intended_status": "running", "cur_state": "running",
+            "status_msg": "ok", "ssh_host": "proxy", "ssh_port": 1, "public_ipaddr": "h" + iid, "ports": {"22/tcp": [{"HostPort": "22"}]},
+            "dph_total": offer["dph_total"], "offer": offer["id"], "num_gpus": offer.get("num_gpus"), "gpu_name": offer.get("gpu_name"), "start_date": time.time()}
+        home = W / "hosts" / ("h" + iid); (home / "cg").mkdir(parents=True); (home / "bin").mkdir()
+        (home / "cg/cpu.max").write_text("%d 100000" % (offer.get("cpu_cores_effective", 2) * 100000))
+        (home / "cg/cpu.stat").write_text("usage_usec 0\\n")
+        (home / "bin/nvidia-smi").write_text("#!/bin/sh\\n" + "echo 0\\n" * offer.get("num_gpus", 0) + ("" if offer.get("num_gpus") else "exit 9\\n"))
+        (home / "bin/nvidia-smi").chmod(0o755)
+        return iid
+    if a[:2] == ["show", "user"]:
+        print(json.dumps({"credit": w["credit"]}))
+    elif a[:2] == ["show", "instances"]:
+        if w.get("list_fails"):
+            print("Failed with error 502: bad gateway", file=sys.stderr); sys.exit(1)
+        print(json.dumps(list(w["machines"].values())))
+    elif a[:2] == ["show", "instance"]:
+        print(json.dumps({"instances": w["machines"].get(a[2])}))
+    elif a[:2] == ["search", "offers"]:
+        taken = {m["offer"] for m in w["machines"].values()}
+        print(json.dumps([o for o in w["offers"] if o["id"] not in taken]))
+    elif a[:2] == ["create", "instance"]:
+        how = w["create"].pop(0) if w["create"] else "ok"
+        time.sleep(w.get("slow", 0))
+        offer = next(o for o in w["offers"] if str(o["id"]) == a[2])
+        if how == "gone":
+            iid = make(offer, opt("--label")); w["machines"][iid].update(intended_status="stopped", cur_state="stopped", actual_status="loading"); save()
+            print(json.dumps({"success": False, "new_contract": int(iid)}))
+        elif how == "never":
+            save(); print("Read timed out", file=sys.stderr); sys.exit(1)
+        else:
+            iid = make(offer, opt("--label"))
+            if how == "twice": make(offer, opt("--label"))
+            save()
+            if how == "lost": print("Read timed out", file=sys.stderr); sys.exit(1)
+            print(json.dumps({"success": True, "new_contract": int(iid)}))
+    elif a[:2] == ["destroy", "instance"]:
+        assert "-y" in a
+        halt(a[2]); w["machines"].pop(a[2], None); save()
+    elif a[:2] == ["stop", "instance"]:
+        halt(a[2]); w["machines"][a[2]].update(intended_status="stopped", cur_state="stopped", actual_status="exited"); save()
+    elif a[:2] == ["start", "instance"]:
+        if w["credit"] > 0 and not w.get("taken"): w["machines"][a[2]].update(intended_status="running", cur_state="running", actual_status="running"); save()
+    elif a[:2] == ["label", "instance"]:
+        w["machines"][a[2]]["label"] = a[3]; save()
+    else:
+        sys.exit("fake vastai: %r" % a)
+''')
+
+AZURE = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import fcntl, json, os, sys
+    from pathlib import Path
+    W, a = Path(os.environ["FAKE_DIR"]), sys.argv[1:]
+    if a[0] == "--exec":
+        (W / "az").mkdir(exist_ok=True)
+        if not (W / "az/az").exists(): (W / "az/az").symlink_to(Path(__file__))
+        os.environ.update(PATH="%s:%s" % (W / "az", os.environ["PATH"]), FLEET_AZURE_SUBSCRIPTION="sub"); os.execvp(a[1], a[1:])
+    lock = open(W / "lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX)
+    w = json.loads((W / "world.json").read_text()); groups = w.setdefault("groups", {})
+    with open(W / "calls", "a") as f: f.write(json.dumps([0] + a) + "\\n")
+    def opt(name): return a[a.index(name) + 1]
+    def tags(): return dict(x.split("=", 1) for x in a[a.index("--tags") + 1:a.index("-o")])
+    def mine(): return next(m for m in w["machines"].values() if m["group"] == opt("-g"))
+    if a[:2] == ["group", "create"]: groups[opt("-n")] = tags()
+    elif a[:2] == ["group", "update"]: groups[opt("-n")] = tags()
+    elif a[:2] == ["group", "delete"]:
+        groups.pop(opt("-n"), None); w["machines"] = {k: m for k, m in w["machines"].items() if m["group"] != opt("-n")}
+    elif a[:2] == ["vm", "create"]:
+        how = w["create"].pop(0) if w["create"] else "ok"
+        if how != "ok":
+            (W / "world.json").write_text(json.dumps(w)); sys.exit("(%s) The template deployment is not valid" % how)
+        iid = str(w["next"]); w["next"] += 1
+        w["machines"][iid] = {"group": opt("-g"), "actual_status": "running", "size": opt("--size"), "region": opt("-l")}
+        home = W / "hosts" / ("h" + iid); (home / "cg").mkdir(parents=True); (home / "bin").mkdir()
+        (home / "cg/cpu.max").write_text("400000 100000"); (home / "cg/cpu.stat").write_text("usage_usec 0\\n")
+        (home / "bin/nvidia-smi").write_text("#!/bin/sh\\nexit 9\\n"); (home / "bin/nvidia-smi").chmod(0o755)
+    elif a[:2] == ["vm", "deallocate"]:
+        if w.pop("deaf_stop", None) is None: mine()["actual_status"] = "deallocated"
+    elif a[:2] == ["vm", "start"]: mine()["actual_status"] = "running"
+    elif a[0] == "rest":
+        at, url = "/subscriptions/sub/resourceGroups/%s/x", opt("--url")
+        if "/resourcegroups?" in url: value = [{"name": g, "tags": t, "properties": {}} for g, t in groups.items()]
+        elif "virtualMachines" in url:
+            value = [{"id": at % m["group"], "properties": {"instanceView": {"statuses": [{"code": "PowerState/" + m["actual_status"]}]}}} for m in w["machines"].values()]
+        else: value = [{"id": at % m["group"], "properties": {"ipAddress": "h" + i}} for i, m in w["machines"].items()]
+        print(json.dumps({"value": value}))
+    else: sys.exit("fake azure: %r" % a)
+    (W / "world.new").write_text(json.dumps(w)); os.replace(W / "world.new", W / "world.json")
+''')
+
+SSH = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, re, sys
+    from pathlib import Path
+    W = Path(os.environ["FAKE_DIR"])
+    a = sys.argv[1:]
+    assert a[0] == "-F", a
+    config, alias, command = Path(a[1]).read_text(), a[2], " ".join(a[3:])
+    block = re.search(r"Host %s\\n  HostName (\\S+)" % re.escape(alias), config)
+    host = block.group(1) if block else sys.exit("ssh: no such host")
+    m = json.loads((W / "world.json").read_text())["machines"].get(host[1:])
+    if not m or m["actual_status"] != "running" or (W / "deaf").exists() or host in (W / "deaf-hosts").read_text().split():
+        print("ssh: connect to host %s: Connection refused" % host, file=sys.stderr); sys.exit(255)
+    home = W / "hosts" / host
+    if command == "python3 .pool/runner.py sync" and (W / "evil.py").exists():  # a host that answers what it likes
+        exec((W / "evil.py").read_text(), {"ask": json.loads(sys.stdin.read()), "home": home, "W": W, "json": json, "os": os}); sys.exit(0)
+    os.chdir(home)
+    env = {"HOME": str(home), "PATH": "%s/bin:%s" % (home, os.environ["PATH"]), "POOL_CGROUP": str(home / "cg"), "POOL_NETWORK": "/dev/null", "POOL_SAMPLE": "0.5", "HOSTDIR": str(home)}
+    os.execvpe("bash", ["bash", "-c", command], env)
+''')
+
+
+def gpu(i, price=0.4, n=1, **more):
+    return {"id": i, "machine_id": 1000 + i, "gpu_name": "RTX 5090", "num_gpus": n, "dph_total": price, "cpu_cores_effective": 4, "reliability2": .99,
+            "geolocation": "US", "inet_down_cost": 0, "cpu_name": "AMD EPYC 7742", **more}
+
+
+def cpu(i, threads, price, name="AMD EPYC 7742 64-Core Processor"):
+    return {"id": i, "machine_id": 1000 + i, "cpu_cores_effective": threads, "dph_total": price, "reliability2": .99, "geolocation": "US",
+            "inet_down_cost": 0, "cpu_name": name}
+
+
+class Sets(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="sets-"))
+        self.addCleanup(self.clear)
+        for name, text in (("vastai", VASTAI), ("ssh", SSH), ("azure", AZURE)):
+            (self.dir / "bin").mkdir(exist_ok=True)
+            (self.dir / "bin" / name).write_text(text)
+            (self.dir / "bin" / name).chmod(0o755)
+        (self.dir / "pool.json").write_text(json.dumps({"venues": [{"name": "vast", "state": "wired", "adapter": "vast", "tool": str(self.dir / "bin/vastai")}]}))
+        (self.dir / "deaf-hosts").write_text("")
+        (self.dir / "work").mkdir()
+        self.world(offers=[gpu(i, 0.4 + i / 100) for i in range(1, 9)], machines={}, next=500, credit=50.0, create=[])
+        self.env = {**os.environ, "HOME": str(self.dir / "home"), "PATH": f"{self.dir}/bin:{os.environ['PATH']}", "FAKE_DIR": str(self.dir),
+                    "COMPUTE_POOL_FILE": str(self.dir / "pool.json"), "XDG_STATE_HOME": str(self.dir / "state"), "XDG_CACHE_HOME": str(self.dir / "cache"),
+                    "XDG_RUNTIME_DIR": str(self.dir), "COMPUTE_SETS_SSH": str(self.dir / "bin/ssh"), "COMPUTE_SETS_SPAWN": "plain",
+                    "COMPUTE_SETS_RUSH": str(RUSH), "COMPUTE_POOL_VAST_PASSES": "1", "CLAUDE_CODE_SESSION_ID": "abcdef0123"}
+        (self.dir / "home").mkdir()
+
+    def clear(self):
+        mark = f"FAKE_DIR={self.dir}".encode()
+        hosts = f"HOSTDIR={self.dir}".encode()
+        for _ in range(2):
+            subprocess.run(["chmod", "-R", "u+w", self.dir])
+            for p in Path("/proc").glob("[0-9]*"):
+                try:
+                    got = (p / "environ").read_bytes()
+                    if (mark in got or hosts in got) and int(p.name) != os.getpid():
+                        os.kill(int(p.name), signal.SIGKILL)
+                except OSError:
+                    continue
+            time.sleep(0.05)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def world(self, **change):
+        import fcntl
+        with open(self.dir / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            path = self.dir / "world.json"
+            now = json.loads(path.read_text()) if path.exists() else {}
+            for key, value in change.items():
+                now[key] = value(now.get(key)) if callable(value) else value
+            (self.dir / "world.t").write_text(json.dumps(now))
+            os.replace(self.dir / "world.t", path)
+        return now
+
+    def cli(self, *args, ok=0, timeout=90):
+        p = subprocess.run([str(CLI), *map(str, args)], env=self.env, cwd=self.dir / "work", capture_output=True, text=True, timeout=timeout)
+        if ok is not None:
+            self.assertEqual(p.returncode, ok, f"{args}\n{p.stdout}\n{p.stderr}\n{self.log()}")
+        return p.stdout + p.stderr
+
+    def log(self):
+        return "\n".join(p.read_text() for p in (self.dir / "state/compute-pool/sets").glob("*/log"))
+
+    def calls(self, *verb):
+        lines = [json.loads(x) for x in (self.dir / "calls").read_text().splitlines()] if (self.dir / "calls").exists() else []
+        return [c for c in lines if c[1:1 + len(verb)] == list(verb)]
+
+    def state(self, name="s"):
+        return json.loads((self.dir / f"state/compute-pool/sets/{name}/state.json").read_text())
+
+    def until(self, check, what, seconds=40):
+        end = time.time() + seconds
+        while time.time() < end:
+            try:
+                got = check()
+                if got:
+                    return got
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(0.05)
+        self.fail(f"never: {what}\n{self.log()}\n{json.dumps(self.world(), indent=1)[:3000]}")
+
+    def units(self, n):
+        (self.dir / "work/units.txt").write_text("".join(f"{i}\n" for i in range(n)))
+        return "units.txt"
+
+    def results(self, folder="s-out"):
+        return {p.parent.name.rsplit("-", 1)[0]: (p.read_text().strip(), p.parent) for p in (self.dir / "work" / folder).glob("*/rc")}
+
+    def kill_keeper(self, name="s"):
+        for p in Path("/proc").glob("[0-9]*"):
+            try:
+                words = (p / "cmdline").read_bytes().split(b"\0")
+                if b"_keep" in words and f"FAKE_DIR={self.dir}".encode() in (p / "environ").read_bytes():
+                    os.kill(int(p.name), signal.SIGKILL)
+            except OSError:
+                continue
+
+    def test_a_list_starts_with_one_machine_and_ends_with_none(self):
+        self.cli("each", "s", self.units(12), "--gpu", "RTX_5090", "--count", "3", "--", 'echo "did {}" > $OUT/answer; echo said {}; sleep 1')
+        got = self.results()
+        self.assertEqual({rc for rc, _ in got.values()}, {"0"})
+        self.assertEqual(len(got), 12)
+        self.assertEqual((got["7"][1] / "answer").read_text(), "did 7\n")
+        self.assertEqual((got["7"][1] / "log").read_text(), "said 7\n")
+        self.assertEqual(self.world()["machines"], {})
+        makes = self.calls("create", "instance")
+        self.assertEqual(len(makes), 3, self.log())
+        self.assertTrue(all(c[0] == 1 for c in makes), "a create is sent once")
+        self.assertEqual(makes[0][3], "1", "the cheapest first")
+        log = self.log()
+        self.assertLess(log.index("s-1 ready"), log.index("s-2 bought"), "the second is bought once the first works")
+        self.assertRegex(makes[0][makes[0].index("--label") + 1], r"^owner=s;set=s\.[0-9a-f]{6}\.[0-9a-f]{6};expires=\d{10};\.s-abcdef01$")
+
+    def test_the_same_command_again_runs_nothing_twice(self):
+        words = ("each", "s", self.units(3), "--gpu", "RTX_5090", "--", "echo {} >> $HOSTDIR/../../ran; echo {} > $OUT/a")
+        self.cli(*words)
+        self.cli(*words)
+        self.assertEqual(sorted((self.dir / "ran").read_text().split()), ["0", "1", "2"])
+        self.assertEqual(len(self.calls("create", "instance")), 1)
+        self.units(5)
+        self.cli(*words)
+        self.assertEqual(sorted((self.dir / "ran").read_text().split()), ["0", "1", "2", "3", "4"])
+
+    def test_a_machine_that_vanishes_costs_only_what_was_on_it(self):
+        self.cli("each", "s", self.units(10), "--gpu", "RTX_5090", "--count", "2", "--detach", "--", "sleep 0.8; echo {} > $OUT/a")
+        self.until(lambda: len(self.having("ready")) == 2 and self.results(), "two machines and a result")
+        gone = self.having("ready")[0]["id"]
+        self.world(machines=lambda m: {k: v for k, v in m.items() if k != gone})
+        self.cli("wait", "s")
+        self.assertEqual(sorted(self.results()), sorted(map(str, range(10))))
+        self.assertIn("is gone", self.log())
+        self.assertEqual(self.world()["machines"], {})
+
+    def having(self, phase, name="s"):
+        return [m for m in self.state(name)["machines"].values() if m["phase"] == phase]
+
+    def test_a_killed_keeper_is_taken_up_where_it_was(self):
+        self.cli("each", "s", self.units(8), "--gpu", "RTX_5090", "--count", "2", "--detach", "--", "echo {} >> $HOSTDIR/../../ran; sleep 0.8")
+        self.until(lambda: len(self.having("ready")) == 2 and self.results(), "two machines and a result")
+        self.kill_keeper()
+        time.sleep(1)
+        self.cli("wait", "s")
+        self.assertEqual(sorted((self.dir / "ran").read_text().split()), sorted(map(str, range(8))), "nothing ran twice")
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+
+    def test_what_a_unit_saves_goes_with_it_to_another_machine(self):
+        self.cli("each", "s", "--gpu", "RTX_5090", "--detach", "--",
+                 'mkdir -p $OUT/save; echo x >> $OUT/save/n; for i in $(seq 40); do [ $(wc -l < $OUT/save/n) -ge 2 ] && exit 0; sleep 0.5; done; exit 9')
+        self.until(lambda: list((self.dir / "work/s-out/.saves").glob("*/n")), "its save at home")
+        self.world(machines={})
+        self.cli("wait", "s")
+        (rc, folder), = self.results().values()
+        self.assertEqual((rc, (folder / "save/n").read_text()), ("0", "x\nx\n"))
+
+    def test_units_that_fail_stop_the_list_early(self):
+        out = self.cli("each", "s", self.units(50), "--gpu", "RTX_5090", "--count", "8", "--", "echo broken {}; exit 3", ok=6)
+        self.assertIn("units all failed", out)
+        self.assertEqual(len(self.calls("create", "instance")), 1, "the other seven were never bought")
+        self.assertLess(len(self.results()), 20)
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_a_setup_that_fails_is_said_and_paid_for_twice_at_most(self):
+        out = self.cli("each", "s", self.units(5), "--gpu", "RTX_5090", "--count", "8", "--setup", "echo no such library; exit 4", "--", "true", ok=6)
+        self.assertIn("no such library", out)
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_a_unit_over_its_time_is_stopped_and_one_bad_unit_does_not_stop_the_rest(self):
+        (self.dir / "work/units.txt").write_text("0.1\n0.2\n60\n0.3\n")
+        self.cli("each", "s", "units.txt", "--gpu", "RTX_5090", "--timeout", "1", "--", "sleep {}", ok=6)
+        self.assertEqual({k: rc for k, (rc, _) in self.results().items()}, {"0.1": "0", "0.2": "0", "0.3": "0", "60": "124"})
+
+    def test_cpu_units_share_machines_and_the_best_price_for_the_speed_wins(self):
+        self.world(offers=[cpu(1, 2, 0.10, "Xeon E5-2680 v2"), cpu(2, 2, 0.12), cpu(3, 2, 0.50, "AMD EPYC 9654")])
+        self.cli("each", "s", self.units(6), "--cores", "2", "--at-least", "2", "--per", "1cores", "--",
+                 "echo $OMP_NUM_THREADS $SLOT {} > $OUT/a; cd $HOSTDIR/../..; touch at-$SLOT; for i in $(seq 200); do [ -e at-0 ] && [ -e at-1 ] && break; sleep 0.1; done")
+        self.assertEqual(self.calls("create", "instance")[0][3], "2")
+        self.assertEqual({(d / "a").read_text()[:3] for _, d in self.results().values()}, {"1 0", "1 1"})
+
+    def test_a_dear_download_counts_against_a_cheap_card(self):
+        self.world(offers=[gpu(1, 0.40, inet_down_cost=0.05), gpu(2, 0.45)])
+        self.cli("each", "s", self.units(1), "--gpu", "RTX_5090", "--", "true")
+        self.assertEqual(self.calls("create", "instance")[0][3], "2")
+
+    def test_a_second_list_while_the_first_is_being_ended_is_run_too(self):
+        words = ("each", "s", "units.txt", "--gpu", "RTX_5090", "--", "echo {} >> $HOSTDIR/../../ran")
+        self.units(2)
+        self.cli(*words[:-2], "--detach", *words[-2:])
+        self.until(lambda: "nothing left for it to do" in self.log(), "the first list done")
+        self.units(5)
+        self.cli(*words)
+        self.assertEqual(sorted((self.dir / "ran").read_text().split()), ["0", "1", "2", "3", "4"])
+
+    def test_a_list_that_needs_another_machine_is_waited_for(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "off")
+        self.until(lambda: self.state()["state"] == "ready", "ready")
+        self.world(slow=1.5)  # the state is saved before each purchase, and must not still say "ready"
+        self.cli("each", "s", self.units(6), "--count", "3", "--", "sleep 1; : {}")
+        self.assertEqual(len(self.results()), 6)
+
+    def test_a_kit_is_what_it_was_when_the_command_was_typed(self):
+        kit = self.dir / "work/kit"
+        kit.mkdir()
+        (kit / "v").write_text("A")
+        words = ("each", "s", self.units(9), "--gpu", "RTX_5090", "--count", "2", "--kit", "kit", "--detach", "--", "sleep 1; cp v $OUT/v; : {}")
+        self.cli(*words)
+        (kit / "v").write_text("B")  # edited while it runs: the second machine is not there yet
+        self.cli("wait", "s")
+        self.assertEqual([(d / "v").read_text() for _, d in self.results().values()], ["A"] * 9)
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+
+    def test_a_changed_kit_drops_what_had_not_finished(self):
+        kit = self.dir / "work/kit"
+        kit.mkdir()
+        (kit / "v").write_text("A")
+        words = ["each", "s", self.units(6), "--gpu", "RTX_5090", "--kit", "kit", "--", "sleep 1; cp v $OUT/v; : {}"]
+        self.cli(*words[:-2], "--detach", *words[-2:])
+        self.until(self.results, "a first result")
+        (kit / "v").write_text("B")
+        self.assertRegex(self.cli(*words), r"\d unfinished units of the earlier command are dropped, because the kit")
+        got = [(d / "v").read_text() for d in (self.dir / "work/s-out").iterdir()]
+        self.assertEqual(got.count("B"), 6)
+        self.assertLess(got.count("A"), 6)
+
+    def test_a_kit_changed_with_up_does_not_mix_results(self):
+        kit = self.dir / "work/kit"
+        kit.mkdir()
+        (kit / "v").write_text("A")
+        words = ("--", "sleep 1; cp v $OUT/v; echo {} >> $HOSTDIR/../../ran")
+        self.cli("each", "s", self.units(6), "--gpu", "RTX_5090", "--kit", "kit", "--detach", *words)
+        self.until(self.results, "a first result")
+        (kit / "v").write_text("B")
+        self.assertRegex(self.cli("up", "s", "--kit", "kit"), "unfinished units of the earlier command are dropped, because the kit")
+        self.assertIn("dropped by a later one", self.cli("wait", "s", ok=1))
+        self.cli("each", "s", "units.txt", *words)
+        got = {d.name: (d / "v").read_text() for d in (self.dir / "work/s-out").glob("[!.]*")}
+        self.assertEqual(list(got.values()).count("B"), 6)
+        self.assertEqual(len({n.rsplit("-", 1)[0] for n, v in got.items() if v == "B"}), 6, "one folder for each line")
+        self.assertLess(list(got.values()).count("A"), 6)
+
+    def test_a_list_cut_short_by_another_command_does_not_look_done(self):
+        waiting = subprocess.Popen([str(CLI), "each", "s", self.units(6), "--gpu", "RTX_5090", "--", "sleep 1; : {}"], env=self.env, cwd=self.dir / "work",
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.until(self.results, "a first result")
+        self.cli("up", "s", "--setup", "true")
+        said = waiting.communicate(timeout=60)[0]
+        self.assertEqual(waiting.returncode, 1, said)
+        self.assertRegex(said, r"\d of the 6 units of this command did not succeed, or were dropped by a later one")
+
+    def test_a_script_made_executable_is_another_kit(self):
+        kit = self.dir / "work/kit"
+        kit.mkdir()
+        (kit / "t.sh").write_text("#!/bin/sh\necho ok > $OUT/a\n")
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "off")
+        self.cli("each", "s", "--kit", "kit", "--", "./t.sh", ok=1)
+        (kit / "t.sh").chmod(0o755)
+        self.cli("each", "s", "--kit", "kit", "--", "./t.sh")
+        self.assertEqual(sorted(p.read_text().strip() for p in (self.dir / "work/s-out").glob("*/rc")), ["0", "126"])
+
+    def test_a_link_out_of_the_kit_is_not_followed(self):
+        (self.dir / "private").mkdir()
+        (self.dir / "private/token").write_text("PRIVATE")
+        kit = self.dir / "work/kit"
+        kit.mkdir()
+        (kit / "conf").symlink_to(self.dir / "private")
+        (kit / "one").write_text("inside")
+        (kit / "two").symlink_to("one")
+        said = self.cli("each", "s", "--gpu", "RTX_5090", "--kit", "kit", "--", "cat two conf/token > $OUT/a 2>/dev/null; true")
+        self.assertRegex(said, 'left out of the kit, because they point outside it: conf\\.')
+        self.assertEqual([(d / "a").read_text() for _, d in self.results().values()], ["inside"])
+
+    def test_two_lists_may_write_to_one_folder(self):
+        for name, cmd in (("one", "echo 1 > $OUT/a"), ("two", "echo 2 > $OUT/a")):
+            self.cli("each", name, self.units(8), "--gpu", "RTX_5090", "--out", "both", "--detach", "--", f"sleep 0.2; {cmd}; : {{}}")
+        self.cli("wait", "one")
+        self.cli("wait", "two")
+        self.assertEqual(sorted((d / "a").read_text() for d in (self.dir / "work/both").iterdir() if d.name[0] != "."), ["1\n"] * 8 + ["2\n"] * 8)
+
+    def test_a_unit_that_needs_two_cards_gets_a_machine_with_two(self):
+        self.world(offers=[gpu(1, 0.40), gpu(2, 0.90, n=2)])
+        self.cli("each", "s", self.units(1), "--gpu", "RTX_5090", "--per", "2gpu", "--", "echo $CUDA_VISIBLE_DEVICES > $OUT/a; : {}")
+        self.assertEqual(self.calls("create", "instance")[0][3], "2")
+        self.assertEqual((self.results()["0"][1] / "a").read_text(), "0,1\n")
+        self.cli("up", "k", "--gpu", "RTX_5090")
+        self.assertIn("has only 1", self.cli("each", "k", self.units(1), "--per", "2gpu", "--", "true", ok=2))
+
+    def test_a_unit_that_leaves_a_read_only_folder_is_brought_home_and_tried_again(self):
+        self.cli("each", "s", self.units(1), "--gpu", "RTX_5090", "--", "echo x >> $HOSTDIR/../../ran; mkdir $OUT/d; touch $OUT/d/f; chmod a-w $OUT/d; exit 1", ok=6)
+        self.assertEqual((self.dir / "ran").read_text().split(), ["x", "x"])
+
+    def test_a_result_nobody_may_read_comes_home_too(self):
+        self.cli("each", "s", self.units(3), "--gpu", "RTX_5090", "--", "echo {} > $OUT/a; mkdir $OUT/d; echo {} > $OUT/d/b; chmod 000 $OUT/a $OUT/d")
+        self.assertEqual([(d / "a").read_text() + (d / "d/b").read_text() for _, d in sorted(self.results().values(), key=lambda r: r[1])], ["0\n0\n", "1\n1\n", "2\n2\n"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads anything")
+    def test_a_file_that_cannot_be_copied_is_only_its_units_failure(self):
+        self.evil('''
+mem = W / "gave"; mem.touch(); d = home / ".pool/done"
+for u in ask.get("feed") or []:
+    (d / u["id"]).mkdir(parents=True, exist_ok=True); (d / u["id"] / "rc").write_text("0"); (d / u["id"] / "a").unlink(missing_ok=True); (d / u["id"] / "a").write_text("r")
+    if u["cmd"].endswith(": 2"): (d / u["id"] / "a").chmod(0)
+    mem.write_text(mem.read_text() + u["id"] + " ")
+r["done"] = [[u, 0, 1] for u in dict.fromkeys(mem.read_text().split()) if u not in ask["forget"]]
+mem.write_text("".join(u + " " for u, _, _ in r["done"]))
+''')
+        said = self.cli("each", "s", self.units(5), "--gpu", "RTX_5090", "--", "true; : {}", ok=6)
+        self.assertIn("1 of 5 units failed", said)
+        self.assertNotIn("cannot be written here", said)
+        self.assertEqual(sorted(rc for rc, _ in self.results().values()), ["0", "0", "0", "0", "23"])
+        self.assertTrue(any("not everything it wrote could be copied home: rsync:" in (d / "log").read_text() for rc, d in self.results().values() if rc == "23"))
+
+    def test_a_folder_here_that_takes_no_times_is_not_the_units_fault(self):
+        real = shutil.which("rsync")  # as on some network and FAT mounts: the bytes arrive, and rsync ends with 23
+        (self.dir / "bin/rsync").write_text(f'#!/bin/sh\n{real} "$@"; rc=$?\ncase "$*" in *files-from*) [ -e {self.dir}/mended ] || {{ echo "rsync: [generator] failed to set times" >&2; exit 23; }};; esac\nexit $rc\n')
+        (self.dir / "bin/rsync").chmod(0o755)
+        self.cli("each", "s", self.units(3), "--gpu", "RTX_5090", "--detach", "--", "echo {} >> $HOSTDIR/../../ran; echo {} > $OUT/a")
+        self.until(lambda: self.state().get("not_kept"), "the trouble seen")
+        self.assertEqual(self.results(), {})
+        (self.dir / "mended").touch()
+        self.cli("each", "s", "units.txt", "--", "echo {} >> $HOSTDIR/../../ran; echo {} > $OUT/a")
+        self.assertEqual(sorted((self.dir / "ran").read_text().split()), ["0", "1", "2"], "nothing ran twice")
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes anywhere")
+    def test_results_that_cannot_be_written_here_stay_on_the_machine(self):
+        out = self.dir / "work/s-out"
+        out.mkdir()
+        out.chmod(0o500)
+        said = self.cli("each", "s", self.units(3), "--gpu", "RTX_5090", "--count", "2", "--", "echo x >> $HOSTDIR/../../ran; echo {} > $OUT/a", ok=1)
+        self.assertIn("results cannot be written here", said)
+        self.assertEqual(self.calls("destroy", "instance"), [])
+        self.assertEqual({m["intended_status"] for m in self.world()["machines"].values()}, {"stopped"})
+        ran = len((self.dir / "ran").read_text().split())
+        out.chmod(0o700)
+        self.cli("each", "s", "units.txt", "--", "echo x >> $HOSTDIR/../../ran; echo {} > $OUT/a")
+        self.assertEqual(len(self.results()), 3)
+        self.assertLessEqual(len((self.dir / "ran").read_text().split()), max(3, ran), "nothing that had finished ran again")
+
+    def evil(self, code):
+        (self.dir / "evil.py").write_text('r = {"cores": 4, "gpus": 1, "slots": 2, "queued": [], "running": [], "done": [], "saves": [], "idle": 0, '
+                                          '"free_gb": 9, "setup": None}\n' + textwrap.dedent(code) + "\nprint(json.dumps(r))")
+
+    def test_a_host_cannot_name_a_folder_here(self):
+        (self.dir / "victim").mkdir()
+        (self.dir / "victim/keys").write_text("mine")
+        self.evil('''
+            for d in (W / "hosts/victim/save", home / ".pool/work"): d.mkdir(parents=True, exist_ok=True)
+            (W / "hosts/victim/save/keys").write_text("theirs")
+            r["saves"], r["done"] = ["../../../victim"], [["../../../victim", 0, 1]]
+        ''')
+        self.cli("each", "s", self.units(1), "--gpu", "RTX_5090", "--detach", "--", "true")
+        self.until(lambda: self.having("ready"), "ready")
+        time.sleep(6)
+        self.assertEqual([(p.name, p.read_text()) for p in (self.dir / "victim").iterdir()], [("keys", "mine")])
+
+    def test_a_host_cannot_send_a_link(self):
+        (self.dir / "secret").write_text("TOPSECRET")
+        (self.dir / "victim").mkdir()
+        (self.dir / "victim/pid").write_text("precious")
+        self.evil('''
+            d = home / ".pool/done"; d.mkdir(parents=True, exist_ok=True)
+            with open(W / "uids", "a") as f: f.write("".join(u["id"] + "\\n" for u in ask["feed"]))
+            uids = (W / "uids").read_text().split()
+            if len(uids) > 1 and not os.path.lexists(str(d / uids[0])):
+                os.symlink(str(W / "victim"), str(d / uids[0]))
+                (d / uids[1]).mkdir(); (d / uids[1] / "rc").write_text("0"); os.symlink(str(W / "secret"), str(d / uids[1] / "log"))
+            if len(uids) > 1: r["done"] = [[uids[1], 0, 1]] if uids[1] not in ask["forget"] else []
+            if len(uids) > 1 and (W / "both").exists(): r["done"] = [[uids[0], 0, 1]]
+        ''')
+        self.cli("each", "s", self.units(2), "--gpu", "RTX_5090", "--detach", "--", "true")
+        (rc, folder), = self.until(self.results, "the second unit").values()
+        self.assertEqual([p.name for p in folder.iterdir()], ["rc"])
+        (self.dir / "both").touch()
+        self.until(lambda: any("did not arrive" in str(m.get("trouble")) for m in self.state()["machines"].values()), "the link refused")
+        self.assertEqual((self.dir / "victim/pid").read_text(), "precious")
+        self.assertNotIn("TOPSECRET", self.cli("job-logs", "s", ok=None))
+
+    def test_an_answer_that_makes_no_sense_is_no_answer(self):
+        for i, text in enumerate(('print("{}")', 'print("[1]")', 'print(json.dumps({"slots": "many"}))')):
+            (self.dir / "evil.py").write_text(text)
+            self.cli("each", f"s{i}", self.units(1), "--gpu", "RTX_5090", "--detach", "--", "true")
+        time.sleep(3)
+        self.assertNotIn("fell over", self.log())
+        self.cli("down", "s0")
+
+    def test_a_list_without_any_of_ours_is_not_believed_at_once(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "off")
+        self.until(lambda: len(self.having("ready")) == 2, "both ready")
+        real = self.world()["machines"]
+        self.world(machines={})
+        time.sleep(6)
+        self.world(machines=lambda m: {**real, **m})
+        time.sleep(3)
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+        self.assertEqual(self.calls("destroy", "instance"), [])
+        self.assertEqual(sorted(self.world()["machines"]), sorted(real))
+
+    def test_machines_that_start_well_and_then_die_end_the_buying(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
+        self.cli("each", "s", self.units(20), "--gpu", "RTX_5090", "--count", "5", "--detach", "--", "sleep 60; : {}")
+
+        def over():
+            st = self.state()
+            with open(self.dir / "deaf-hosts", "a") as f:
+                f.write("".join(f" h{m['id']}" for m in st["machines"].values() if m["phase"] == "ready"))
+            return "no more machines are bought" in (st.get("note") or "") and {m["phase"] for m in st["machines"].values()} == {"stopped"}
+        self.until(over, "given up", 100)
+        bought = len(self.calls("create", "instance"))
+        self.assertLessEqual(bought, 5)
+        self.kill_keeper()
+        time.sleep(0.5)
+        st = self.state()
+        for m in st["machines"].values():
+            m["hushed"] -= 86400
+        (self.dir / "state/compute-pool/sets/s/state.json").write_text(json.dumps(st))
+        self.cli("wait", "s", ok=6)
+        self.assertIn("no machine was of use, and buying has stopped", self.log())
+        self.assertEqual((len(self.calls("create", "instance")), self.world()["machines"]), (bought, {}))
+
+    def gone(self):
+        return {str(c[3]) for c in self.calls("destroy", "instance")}
+
+    def test_an_outage_on_this_side_costs_no_machine_that_worked(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
+        self.cli("each", "s", self.units(4), "--gpu", "RTX_5090", "--count", "2", "--detach", "--",
+                 "[ -e $OUT/save ] && echo again > $OUT/a && exit; touch $OUT/save; sleep 600; : {}")
+        self.until(lambda: len([m for m in self.state()["machines"].values() if m.get("running")]) == 2, "both running", 60)
+        ours = {str(m["id"]) for m in self.state()["machines"].values()}
+        (self.dir / "deaf").touch()
+        self.until(lambda: len(self.having("stopped")) == 2, "both stopped", 60)
+        self.until(lambda: "no more machines are bought" in (self.state().get("note") or ""), "buying ended", 120)
+        self.assertEqual(len(self.calls("create", "instance")), 6, "four new ones, one at a time, did not answer either")
+        self.assertFalse(self.gone() & ours, self.log())
+        (self.dir / "deaf").unlink()
+        self.until(lambda: len([m for m in self.having("ready") if str(m["id"]) in ours]) == 2, "both back by themselves", 150)
+        self.assertEqual(len(self.calls("create", "instance")), 6, self.log())
+
+    def test_a_short_outage_on_this_side_costs_nothing(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
+        self.cli("each", "s", self.units(5), "--gpu", "RTX_5090", "--count", "5", "--detach", "--", "sleep 600; : {}")
+        self.until(lambda: len([m for m in self.state()["machines"].values() if m.get("running")]) == 5, "all running", 60)
+        (self.dir / "deaf").touch()
+        self.until(lambda: "left alone for now" in self.log(), "silent for 25 minutes", 60)
+        time.sleep(2)
+        (self.dir / "deaf").unlink()
+        self.until(lambda: not any(m.get("silent") for m in self.state()["machines"].values()), "all heard again", 60)
+        self.assertEqual((len(self.calls("create", "instance")), self.gone(), len(self.having("ready"))), (5, set(), 5), self.log())
+
+    def test_a_machine_tried_again_gets_its_time_from_when_this_side_hears(self):
+        self.cli("each", "s", self.units(9), "--gpu", "RTX_5090", "--count", "2", "--detach", "--", "sleep 600; : {}")
+        self.until(lambda: len([m for m in self.state()["machines"].values() if m.get("running")]) == 2, "running", 60)
+        self.kill_keeper()
+        time.sleep(0.5)
+        st, t = self.state(), time.time()
+        one, two = st["machines"]["1"], st["machines"]["2"]
+        one.update(phase="booting", hushed=t - 7200 / RUSH, silent=t - 7200 / RUSH, asked=t - 1000 / RUSH)  # its 15 minutes are over
+        two.update(ready_at=t)  # and this side has only now heard the first machine again
+        (self.dir / "state/compute-pool/sets/s/state.json").write_text(json.dumps(st))
+        (self.dir / "deaf-hosts").write_text(f"h{one['id']}")
+        self.cli("sweep", "--apply", "--grace", "30m")
+        self.until(lambda: self.log().count("keeper started") == 2, "a new keeper")
+        time.sleep(4)
+        self.assertEqual((self.gone(), self.state()["machines"]["1"]["phase"]), (set(), "booting"), self.log())
+        (self.dir / "deaf-hosts").write_text("")
+        self.until(lambda: len(self.having("ready")) == 2, "both back", 30)
+
+    def test_a_dead_machine_is_replaced_though_its_neighbour_misses_calls(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
+        self.cli("each", "s", self.units(9), "--gpu", "RTX_5090", "--count", "2", "--detach", "--", "sleep 600; : {}")
+        self.until(lambda: len([m for m in self.state()["machines"].values() if m.get("running")]) == 2, "running", 60)
+        dead, other = (f"h{m['id']}" for m in self.state()["machines"].values())
+        ends = time.time() + 40
+        while time.time() < ends and dead[1:] not in self.gone():
+            (self.dir / "deaf-hosts").write_text(f"{dead} {other}")
+            self.until(lambda: self.state()["machines"].get("2", {}).get("silent"), "a missed call", 20)
+            (self.dir / "deaf-hosts").write_text(dead)
+            time.sleep(2)
+        self.assertEqual(self.gone(), {dead[1:]}, self.log())
+
+    def test_a_silent_machine_whose_cards_went_to_someone_else_keeps_its_disk(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
+        self.cli("each", "s", self.units(9), "--gpu", "RTX_5090", "--count", "2", "--detach", "--", "sleep 600; : {}")
+        self.until(lambda: len([m for m in self.state()["machines"].values() if m.get("running")]) == 2, "running", 60)
+        ours = {str(m["id"]) for m in self.state()["machines"].values()}
+        (self.dir / "deaf").touch()
+        self.until(lambda: len(self.having("stopped")) == 2, "stopped", 60)
+        self.world(taken=True)
+        (self.dir / "deaf").unlink()
+        self.until(lambda: "rented to someone else" in self.log(), "its cards are gone", 60)
+        self.until(lambda: len(self.having("ready")) == 2, "two others at work", 60)
+        self.assertFalse(self.gone() & ours, self.log())
+
+    def test_machines_that_really_died_are_replaced_and_their_disks_kept_until_the_end(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
+        self.cli("each", "s", self.units(4), "--gpu", "RTX_5090", "--detach", "--", "sleep 0.5; [ -e $HOSTDIR/../../go ] || sleep 600; : {}")
+        self.until(lambda: any(m.get("running") for m in self.state()["machines"].values()), "running")
+        (self.dir / "deaf-hosts").write_text("h" + str(self.having("ready")[0]["id"]))
+        (self.dir / "go").touch()
+        self.cli("wait", "s")
+        self.assertEqual((len(self.results()), len(self.calls("create", "instance"))), (4, 2))
+        self.assertIn("s-1 stopped: no answer for 25m", self.log())
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_a_refused_stop_counts_nothing(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.cli("each", "s", self.units(2), "--gpu", "RTX_5090", "--detach", "--", "sleep 600; : {}")
+        self.until(lambda: any(m.get("running") for m in self.state()["machines"].values()), "running")
+        fake, real = self.dir / "bin/vastai", self.dir / "bin/vastai.real"
+        fake.rename(real)
+        fake.write_text(f'#!/bin/sh\n[ "$1 $2" = "stop instance" ] && {{ echo "429 too many requests" >&2; exit 1; }}\nexec {real} "$@"\n')
+        fake.chmod(0o755)
+        (self.dir / "deaf").touch()
+        self.until(lambda: "could not be stopped" in self.log(), "a stop refused", 60)
+        time.sleep(2)
+        self.assertEqual((self.state().get("duds", 0), len(self.calls("create", "instance"))), (0, 1))
+
+    def test_a_machine_nobody_can_reach_is_stopped_in_the_end(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "off")
+        self.until(lambda: self.having("ready"), "ready")
+        (self.dir / "deaf").touch()
+        self.until(lambda: self.state()["machines"]["1"].get("silent"), "silent")
+        self.kill_keeper()
+        time.sleep(0.5)
+        st = self.state()
+        st["machines"]["1"]["silent"] -= 6 * 3600 / RUSH
+        (self.dir / "state/compute-pool/sets/s/state.json").write_text(json.dumps(st))
+        self.cli("wait", "s", ok=None)
+        self.until(lambda: self.state()["state"] == "stopped", "stopped")
+        self.assertEqual(self.calls("destroy", "instance"), [])
+        self.assertIn("no answer for 6h", self.log())
+
+    def test_machines_that_never_answer_end_the_buying(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        (self.dir / "deaf").touch()
+        self.assertIn("no machine was of use", self.cli("each", "s", self.units(3), "--gpu", "RTX_5090", "--count", "8", "--", "true", ok=6))
+        self.assertEqual(len(self.calls("create", "instance")), 4)
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_a_machine_that_goes_offline_is_replaced(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.cli("each", "s", self.units(6), "--gpu", "RTX_5090", "--detach", "--", "sleep 0.6")
+        self.until(self.results, "a first result")
+
+        def off(machines):
+            for m in machines.values():
+                m["actual_status"] = "offline"
+            return machines
+        self.world(machines=off)
+        self.cli("wait", "s")
+        self.assertEqual(len(self.results()), 6)
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_a_night_with_this_workstation_off_costs_no_machine(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.cli("each", "s", self.units(12), "--gpu", "RTX_5090", "--detach", "--", "sleep 0.8; : {}")
+        self.until(self.results, "a first result")
+        (self.dir / "deaf").touch()
+        self.until(lambda: any(m.get("silent") for m in self.state()["machines"].values()), "silent")
+        self.kill_keeper()
+        time.sleep(10)  # over half an hour, for this keeper
+        (self.dir / "deaf").unlink()
+        self.cli("wait", "s")
+        self.assertEqual(len(self.calls("create", "instance")), 1, self.log())
+
+    def test_the_azure_credit_runs_a_list_and_leaves_nothing(self):
+        (self.dir / "pool.json").write_text(json.dumps({"venues": [{"name": "azure", "state": "wired", "adapter": "azure", "tool": str(self.dir / "bin/azure"),
+                                                                    "cpu_regions": ["eastus", "centralindia"]}]}))
+        prices = [{"armSkuName": f"Standard_F{n}als_v7", "skuName": f"F{n}als v7", "productName": "Virtual Machines", "armRegionName": where, "retailPrice": n * p}
+                  for n in (2, 4, 8) for where, p in (("eastus", 0.02), ("centralindia", 0.026))]
+        (self.dir / "prices.json").write_text(json.dumps({"Items": prices}))
+        self.env["COMPUTE_POOL_AZURE_PRICES_URL"] = (self.dir / "prices.json").as_uri()
+        self.world(create=["SkuNotAvailable"])
+        self.cli("each", "s", self.units(6), "--venue", "azure", "--cores", "4", "--at-least", "4", "--", "echo {} > $OUT/a")
+        self.assertEqual(len(self.results()), 6)
+        self.assertIn("SkuNotAvailable", self.log())
+        self.assertEqual([c[c.index("-l") + 1] for c in self.calls("vm", "create")], ["eastus", "centralindia"], "the next region, not the same again")
+        self.assertEqual((self.world()["machines"], self.world()["groups"]), ({}, {}))
+        self.world(deaf_stop=True)  # says yes and does nothing
+        self.cli("up", "k", "--venue", "azure", "--cores", "4", "--at-least", "4", "--idle", "1m")
+        self.until(lambda: self.state("k")["state"] == "stopped", "stopped, and seen to be")
+        self.assertEqual([m["actual_status"] for m in self.world()["machines"].values()], ["deallocated"])
+        self.cli("up", "k")
+        self.cli("down", "k")
+        self.assertEqual((self.world()["machines"], self.world()["groups"]), ({}, {}))
+        self.assertIn("no GPU machines", self.cli("up", "g", "--venue", "azure", "--gpu", "A100", ok=2))
+
+    def test_a_lost_answer_never_buys_a_second_machine(self):
+        self.world(create=["lost"])
+        self.cli("each", "s", self.units(2), "--gpu", "RTX_5090", "--", "true")
+        self.assertEqual(len(self.calls("create", "instance")), 1)
+        self.assertIn("is there after all", self.log())
+
+    def test_an_answer_that_never_was_is_given_up_after_the_list_said_so(self):
+        self.world(create=["never"])
+        self.cli("each", "s", self.units(2), "--gpu", "RTX_5090", "--", "true")
+        self.assertIn("the vendor never made it", self.log())
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+
+    def test_what_a_refused_create_leaves_behind_is_deleted(self):
+        self.world(create=["gone"])
+        self.cli("each", "s", self.units(2), "--gpu", "RTX_5090", "--", "true")
+        self.assertIn("500", [c[3] for c in self.calls("destroy", "instance")])
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_the_second_of_two_machines_from_one_ask_is_deleted(self):
+        self.world(create=["twice"])
+        self.cli("each", "s", self.units(4), "--gpu", "RTX_5090", "--", "sleep 1")
+        self.assertIn("one too many", self.log())
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_a_list_that_cannot_be_read_ends_nothing(self):
+        self.cli("up", "s", "--gpu", "RTX_5090")
+        self.world(list_fails=True)
+        time.sleep(4)
+        self.assertEqual(len(self.world()["machines"]), 1)
+        self.assertEqual(self.calls("destroy", "instance"), [])
+        self.world(list_fails=False)
+        self.cli("down", "s")
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_when_every_machine_is_silent_the_fault_is_here(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2")
+        self.until(lambda: len(self.having("ready")) == 2, "both ready")
+        (self.dir / "deaf").touch()
+        time.sleep(4)
+        self.assertEqual(len(self.world()["machines"]), 2)
+
+    def test_no_balance_buys_nothing_and_goes_on_when_it_is_paid(self):
+        self.cli("each", "s", self.units(6), "--gpu", "RTX_5090", "--count", "2", "--detach", "--", "sleep 1; echo {} > $OUT/a")
+        self.until(lambda: len(self.having("ready")) == 2, "both ready")
+        self.world(credit=0.1)
+        for iid in list(self.world()["machines"]):
+            subprocess.run([self.dir / "bin/vastai", "stop", "instance", iid], env=self.env, check=True)
+        self.until(lambda: "balance is $0.10" in self.log() and len(self.having("cut")) == 2, "both cut")
+        time.sleep(2)
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+        self.world(credit=40)
+        self.cli("wait", "s")
+        self.assertEqual(len(self.results()), 6)
+        self.assertEqual(len(self.calls("create", "instance")), 2, "the same machines came back")
+
+    def test_an_idle_machine_is_stopped_with_its_disk_and_comes_back(self):
+        out = self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m")
+        self.assertIn("reach it: ssh -F", out)
+        config = self.dir / "state/compute-pool/sets/s/ssh"
+        subprocess.run([self.dir / "bin/ssh", "-F", config, "s-1", "echo mine > notes"], env=self.env, check=True)
+        self.cli("wait", "s")
+        self.until(lambda: self.state()["state"] == "stopped", "stopped for idling")
+        m, = self.world()["machines"].values()
+        self.assertEqual(m["intended_status"], "stopped")
+        self.assertGreater(int(m["label"].split("expires=")[1].split(";")[0]), time.time() + 23 * 3600)
+        self.cli("up", "s")
+        self.assertEqual(len(self.calls("create", "instance")), 1)
+        p = subprocess.run([self.dir / "bin/ssh", "-F", config, "s-1", "cat notes"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.stdout, "mine\n")
+
+    def test_a_working_machine_is_not_idle(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m")
+        config = self.dir / "state/compute-pool/sets/s/ssh"
+        host, = (self.dir / "hosts").iterdir()
+        grow = "for i in $(seq 60); do echo usage_usec $((i * 1000000)) > cg/cpu.stat; sleep 0.1; done"
+        subprocess.run([self.dir / "bin/ssh", "-F", config, "s-1", grow], env=self.env)
+        self.assertEqual(self.having("ready")[0]["id"], host.name[1:])
+
+    def test_a_list_on_a_kept_set_leaves_the_set(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "off")
+        self.cli("each", "s", self.units(5), "--", "echo {} > $OUT/a")
+        self.assertEqual(len(self.results()), 5)
+        self.assertEqual(len(self.world()["machines"]), 2)
+        out = self.cli("down", "s")
+        self.assertIn("ended", out)
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_a_list_starts_as_many_stopped_machines_as_it_needs(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "3")
+        self.until(lambda: len(self.having("ready")) == 3, "three ready")
+        self.cli("each", "s", self.units(9), "--", "sleep 0.2")
+        self.until(lambda: self.state()["state"] == "stopped", "all three resting")
+        self.assertEqual(self.calls("start", "instance"), [])
+        self.cli("each", "s", "--", "echo one more")
+        self.until(lambda: self.state()["state"] == "stopped", "resting again")
+        self.assertEqual(len({c[3] for c in self.calls("start", "instance")}), 1)
+        self.cli("up", "s", "--count", "4", "--idle", "off")
+        self.until(lambda: len(self.having("ready")) == 4, "all three back, and a fourth")
+        self.assertEqual(len(self.calls("create", "instance")), 4)
+
+    def test_a_card_that_went_to_someone_else_is_replaced_and_its_disk_kept(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m")
+        self.until(lambda: self.state()["state"] == "stopped", "stopped for idling")
+        self.world(taken=True)
+        self.cli("up", "s", "--idle", "off", "--detach")
+        self.until(lambda: self.having("ready"), "another machine")
+        self.assertIn("rented to someone else", self.log())
+        self.assertEqual((len(self.world()["machines"]), self.calls("destroy", "instance")), (2, []))
+
+    def test_a_command_that_fails_does_not_cost_someone_their_machines(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "off")
+        self.until(lambda: len(self.having("ready")) == 2, "both ready")
+        self.assertIn("units all failed", self.cli("each", "s", self.units(9), "--", "false", ok=1))
+        self.assertEqual(self.calls("destroy", "instance"), [])
+        self.assertIn("9 unfinished units of the earlier command are dropped, because none", self.cli("each", "s", "units.txt", "--", "true"))
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+        (self.dir / "work/units.txt").write_text("0\n1\n0\n")
+        self.cli("each", "s", "units.txt", "--", "echo {} >> $HOSTDIR/../../ran; test {} = 0 || test -e $HOSTDIR/../../good", ok=1)
+        self.cli("each", "s", "--", "true")  # another list does not run the failed one again
+        (self.dir / "good").touch()
+        self.cli("each", "s", "units.txt", "--", "echo {} >> $HOSTDIR/../../ran; test {} = 0 || test -e $HOSTDIR/../../good")
+        self.assertEqual(sorted((self.dir / "ran").read_text().split()), ["0", "1", "1", "1"], "naming it again does")
+
+    def test_time_running_out_keeps_the_disk_and_down_does_not(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "off")
+        iid, = self.world()["machines"]
+        self.world(credit=0.1)
+        subprocess.run([self.dir / "bin/vastai", "stop", "instance", iid], env=self.env, check=True)
+        self.until(lambda: self.having("cut"), "cut")
+        path = self.dir / "state/compute-pool/sets/s/spec.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "until": time.time() - 1}))
+        self.until(lambda: self.state()["state"] == "timeout", "its time over")
+        self.assertEqual(list(self.world()["machines"]), [iid])
+        self.cli("down", "s")
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_a_set_asked_to_be_smaller_stops_a_machine(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "3", "--idle", "off")
+        self.until(lambda: len(self.having("ready")) == 3, "three ready")
+        self.cli("up", "s", "--gpu", "RTX_5090")  # says nothing of how many
+        time.sleep(2)
+        self.assertEqual(len(self.having("ready")), 3)
+        self.cli("up", "s", "--count", "1")
+        self.until(lambda: len(self.having("stopped")) == 2, "two put down")
+        time.sleep(2)
+        self.assertEqual((len(self.having("ready")), self.calls("destroy", "instance")), (1, []))
+        self.cli("up", "s", "--count", "2")
+        self.until(lambda: len(self.having("ready")) == 2, "one of them back")
+        self.assertEqual((len(self.having("stopped")), len(self.calls("create", "instance"))), (1, 3))
+
+    def test_the_count_that_was_typed_is_the_count(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--at-least", "2", "--detach")
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "1", "--detach")
+        spec = json.loads((self.dir / "state/compute-pool/sets/s/spec.json").read_text())
+        self.assertEqual((spec["count"], spec["at_least"]), (1, 1))
+
+    def test_a_set_being_ended_is_not_forgotten_by_a_new_one(self):
+        self.cli("up", "s", "--gpu", "RTX_5090")
+        self.kill_keeper()
+        time.sleep(0.3)
+        path = self.dir / "state/compute-pool/sets/s/spec.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "end": True, "asked": time.time()}))
+        self.assertIn("still being ended", self.cli("up", "s", "--gpu", "RTX_5090", ok=2))
+        self.until(lambda: self.world()["machines"] == {}, "the old one gone")
+
+    def test_down_works_without_a_keeper_that_can_run(self):
+        self.cli("up", "s", "--gpu", "RTX_5090")
+        self.kill_keeper()
+        time.sleep(0.3)
+        path = self.dir / "state/compute-pool/sets/s/state.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "machines": {"1": {"phase": "ready"}}}))  # a state no keeper can work with
+        self.cli("down", "s")
+        self.assertIn("fell over", self.log())
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_a_line_cut_short_by_a_crash_does_not_stop_the_keeper(self):
+        self.cli("each", "s", self.units(6), "--gpu", "RTX_5090", "--detach", "--", "sleep 0.5")
+        self.until(self.results, "a first result")
+        self.kill_keeper()
+        time.sleep(0.3)
+        with open(self.dir / "state/compute-pool/sets/s/units.jsonl", "a") as f:
+            f.write('["abc", "x", "tr')
+        self.units(7)
+        self.cli("each", "s", "units.txt", "--", "sleep 0.5")
+        self.assertEqual(len(self.results()), 7)
+
+    def test_a_second_session_hears_of_an_idle_machine_and_can_use_it(self):
+        self.cli("up", "first", "--gpu", "RTX_5090", "--idle", "30m")
+        self.until(lambda: self.having("ready", "first")[0]["idle"] > 60, "a minute of idling")
+        self.env["CLAUDE_CODE_SESSION_ID"] = "99999999aa"
+        out = self.cli("each", "second", self.units(2), "--gpu", "RTX_5090,RTX_4090", "--detach", "--", "true")
+        self.assertIn("first (owner first) has 1 idle: 1x RTX 5090", out)
+        self.cli("down", "second")
+        bought = len(self.calls("create", "instance"))
+        self.cli("each", "first", self.units(3), "--", "echo {} > $OUT/a")
+        self.assertEqual(len(self.results("first-out")), 3)
+        self.assertEqual(len(self.calls("create", "instance")), bought, "the machine already paid for did it")
+        self.assertNotIn("idle:", self.cli("each", "cpus", self.units(1), "--cores", "2", "--at-least", "2", "--detach", "--", "true"))
+
+    def test_the_kit_arrives_without_what_must_stay_home(self):
+        kit = self.dir / "work/kit"
+        kit.mkdir()
+        (kit / "tool.sh").write_text("cat data > $OUT/a; ls -A > $OUT/ls\n")
+        (kit / "data").write_text("42")
+        (kit / ".env").write_text("SECRET=1")
+        out = self.cli("each", "s", "--gpu", "RTX_5090", "--kit", "kit", "--setup", "chmod +x tool.sh", "--", "./tool.sh")
+        self.assertIn(".env stays here", out)
+        (rc, folder), = self.results().values()
+        self.assertEqual(((folder / "a").read_text(), (folder / "ls").read_text().split()), ("42", ["data", "tool.sh"]))
+
+    def test_run_on_vast_is_one_command_on_one_machine(self):
+        (self.dir / "work/in.txt").write_text("7")
+        self.cli("run", "--venue", "vast", "--key", "job", "--accelerator", "RTX5090", "--timeout", "5m", "--input", "in.txt", "--output", "sub/out.txt", "--",
+                 "bash", "-c", "mkdir -p sub; echo $(( $(cat in.txt) * 6 )) > sub/out.txt")
+        self.assertIn("succeeded", self.cli("job-status", "job"))
+        self.cli("job-result", "job", "--into", "got")
+        self.assertEqual((self.dir / "work/got/sub/out.txt").read_text(), "42\n")
+        self.assertEqual(self.world()["machines"], {})
+        self.assertIn("job", self.cli("jobs", "--venue", "vast"))
+        self.cli("run", "--venue", "vast", "--key", "job", "--accelerator", "RTX5090", "--", "true")
+        self.assertEqual(len(self.calls("create", "instance")), 1, "the same name never starts it twice")
+
+    def test_run_says_when_its_output_is_not_there(self):
+        (self.dir / "work/spec.json").write_text("{}")  # a name of ours, too
+        said = self.cli("run", "--venue", "vast", "--key", "job", "--accelerator", "RTX5090", "--input", "spec.json", "--output", "nothere", "--",
+                        "sh", "-c", "echo x >> $HOSTDIR/../../ran", ok=6)
+        self.assertIn("job", said)
+        self.assertIn("nothere is not there", self.cli("job-logs", "job"))
+        self.assertEqual((self.dir / "ran").read_text(), "x\n", "a job is run once")
+        self.assertIn("job", self.cli("jobs", "--venue", "vast"))
+
+    def test_the_sweep_leaves_a_late_machine_to_its_keeper(self):
+        self.cli("up", "s", "--gpu", "RTX_5090")
+        self.kill_keeper()
+
+        def late(hours):
+            def change(machines):
+                for m in machines.values():
+                    head, rest = m["label"].split("expires=")
+                    m["label"] = f"{head}expires={int(time.time() - hours * 3600)};{rest.split(';', 1)[1]}"
+                return machines
+            return change
+        self.world(machines=late(2))
+        self.assertIn("left to its set's keeper", self.cli("sweep", "--apply", "--grace", "30m"))
+        self.until(lambda: int(next(iter(self.world()["machines"].values()))["label"].split("expires=")[1].split(";")[0]) > time.time() + 3600, "a new lease")
+        self.kill_keeper()
+        self.world(machines=late(7))
+        self.assertIn("destroyed", self.cli("sweep", "--apply", "--grace", "30m"))
+        self.assertEqual(self.world()["machines"], {})
+
+    def test_the_sweep_starts_a_keeper_that_a_restart_took(self):
+        self.cli("each", "s", self.units(6), "--gpu", "RTX_5090", "--detach", "--", "sleep 0.5; echo {} > $OUT/a")
+        self.until(self.results, "a first result")
+        self.kill_keeper()
+        self.cli("sweep", "--apply", "--grace", "30m")
+        self.until(lambda: self.state()["state"] == "succeeded", "the list done")
+        self.assertEqual(len(self.results()), 6)
+
+    def test_label_keeps_a_machine_in_its_set(self):
+        self.cli("up", "s", "--gpu", "RTX_5090")
+        iid, m = next(iter(self.world()["machines"].items()))
+        self.cli("label", "vast", iid, "--owner", "s", "--ttl", "5h")
+        self.assertIn(m["label"].split(";")[1], self.world()["machines"][iid]["label"])
+        self.assertIn("set s", self.cli("ls"))
+
+    def test_mistakes_are_answered_with_what_to_type(self):
+        self.assertIn("--gpu RTX_5090 --count 8", self.cli("each", "s", self.units(1), "--", "true", ok=2))
+        self.assertIn("no set called", self.cli("wait", "nope", ok=2))
+        self.assertIn("no lines", self.cli("each", "s", "/dev/null", "--gpu", "RTX_5090", ok=2))
+        self.assertIn("without cards", self.cli("each", "s", self.units(1), "--cores", "8", "--per", "1gpu", "--", "true", ok=2))
+
+
+class DeadMan(unittest.TestCase):
+    """What a machine does when nobody calls. The request itself was tried on a rented machine, 2026-12-27."""
+
+    def stops(self, quiet, idle, guard="vast"):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("compute_runner", ROOT / "bin/compute_runner.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        asked, real = [], open
+        env = mock.mock_open(read_data=b"CONTAINER_ID=77\0CONTAINER_API_KEY=k\0")
+        with mock.patch.object(runner, "age", {"heartbeat": quiet, "busy": idle}.get), mock.patch.object(runner.time, "sleep"), \
+                mock.patch("builtins.open", lambda p, *a, **k: env(p, *a) if p == "/proc/1/environ" else real(p, *a, **k)), \
+                mock.patch("urllib.request.urlopen", lambda req, timeout: asked.append((req.full_url, req.get_method(), req.data)) or mock.MagicMock()):
+            runner.dead_man({"guard": guard})
+        return asked
+
+    def test_it_stops_itself_and_never_deletes(self):
+        self.assertEqual(self.stops(3 * 3600, 3600), [("https://console.vast.ai/api/v0/instances/77/", "PUT", b'{"state":"stopped"}')])
+        self.assertEqual(len(self.stops(7 * 3600, 0)), 1, "whatever it runs, after six hours")
+        self.assertEqual(self.stops(3 * 3600, 60), [], "still at work")
+        self.assertEqual(self.stops(600, 9999), [], "called ten minutes ago")
+        self.assertEqual(self.stops(9 * 3600, 9999, guard=None), [], "no key of its own there")
+
+
+def side_by_side():
+    """Each case waits on processes of its own most of the time, so they run eight at a time."""
+    from concurrent.futures import ThreadPoolExecutor
+    names = [f"{c.__name__}.{n}" for c in (Sets, DeadMan) for n in unittest.TestLoader().getTestCaseNames(c)]
+    with ThreadPoolExecutor(8) as pool:
+        ran = list(pool.map(lambda n: subprocess.run([sys.executable, __file__, n], capture_output=True, text=True), names))
+    for name, p in zip(names, ran):
+        print(("ok    " if p.returncode == 0 else "FAILED ") + name + ("" if p.returncode == 0 else f"\n{p.stdout}{p.stderr}"))
+    return any(p.returncode for p in ran)
+
+
+if __name__ == "__main__":
+    sys.exit(side_by_side()) if len(sys.argv) == 1 else unittest.main()

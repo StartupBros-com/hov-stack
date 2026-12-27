@@ -36,6 +36,9 @@ so agents never need that file, and it closes the headless traps the
                      venv); `destroy instance(s)` without -y (the vendor prints
                      "Aborted." and exits 0 when stdin is not a terminal, so a
                      forgotten -y reads as success while billing continues)
+  create once        `create instance(s)` gets --retry 1 unless --retry is given: the
+                     vendor sends a create up to three times, so an answer that is
+                     only slow can rent more than one machine
   headless defaults  --full is added unless --raw or --full is present (the
                      vendor spawns `less -R` without a TTY check and hangs
                      under a pty); --no-color is added when stdout is not a
@@ -52,7 +55,9 @@ so agents never need that file, and it closes the headless traps the
                      `jupyter_token` string field is replaced with
                      "[redacted by the vastai wrapper]" on both streams
                      before it reaches the caller
-  search hint        `search offers` prints one stderr line naming
+  hints              `create instance` prints one stderr line naming `compute-pool
+                     up` and `each`, which label, watch and end what they rent, and
+                     `search offers` prints one stderr line naming
                      `compute-pool prices`, which ranks this market beside our own
                      machines and unspent credit. Left out when stderr goes into
                      the same place as --raw output, and under VASTAI_NO_HINT
@@ -474,10 +479,14 @@ SEARCH_HINT = ("vastai: one search returns a sample of the machines, at one kind
                "(or `--cores 64`) merges six, adds bids, and names our own machines and unspent credit first.")
 
 
+CREATE_HINT = ("vastai: this machine is yours to label, watch and end. `compute-pool up NAME --gpu RTX_5090` rents one, keeps its lease, "
+               "stops it when idle and starts it again; `compute-pool each NAME units.txt ...` runs a list on several and brings the results home.")
+
+
 def hint_wanted(words, flags):
     """10 of the 11 agent threads that searched here from 2026-12-08 to 12-23 had the advice to
     price first in view, so it is repeated where they search. Never inside JSON someone parses."""
-    if words[:2] != ["search", "offers"] or os.environ.get("VASTAI_NO_HINT") or not shutil.which("compute-pool"):
+    if words[:2] not in (["search", "offers"], ["create", "instance"]) or os.environ.get("VASTAI_NO_HINT") or not shutil.which("compute-pool"):
         return False
     if "--raw" not in flags:
         return True
@@ -539,11 +548,13 @@ def main(argv=None):
     env.pop("VASTAI_MANIFEST_URL", None)
     env["VASTAI_NO_UPDATE_CHECK"] = "1"
     flags = {canonical_flag(token) for token in args}
+    if words[:1] == ["create"] and words[1:2] and words[1] in ("instance", "instances") and "--retry" not in flags:
+        args = ["--retry", "1", *args]
     needs_credential = bool(words) and words[0] != "help" and "-h" not in args and not (NO_CREDENTIAL_FLAGS & flags)
     if needs_credential:
         warn_about_key_files()
         if hint_wanted(words, flags):
-            print(SEARCH_HINT, file=sys.stderr)
+            print(CREATE_HINT if words[0] == "create" else SEARCH_HINT, file=sys.stderr)
         key, _source = credentials()
         env[ENV_NAME] = key
         if "--raw" not in flags:

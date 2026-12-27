@@ -260,37 +260,48 @@ Agents should spell reads as `wacli --store <store> --read-only --json ...`, wit
 
 ## A GPU or many CPU cores — `compute-pool` first, live money
 
-1. **Our own machines cost nothing.** Where the host has `fleet`, `fleet --gpu cuda --gpu-mem 20G` or `fleet --cores 32 --mem 64G` names the one that can take the job now. Time a short piece there and size any rental from it.
-2. **`compute-pool prices --gpu H100 --duration 2h`** (or `--cores 64 --mem 100G --duration 2h`) compares the run against available credit and cash. For a large input add `--download-gb 50` to include one Vast download. Prefer subscriptions and credit where they meet the deadline.
-3. **Compare cost per saved result.** Save each piece and test resuming it. Bid only if that works and the actual bid beats on-demand after restarts. For GPUs, `--bid-yield 0.6` means bids saved 60% as much work per billed hour on this job, including failed starts. Before scaling or renewing, `compute-pool ls --days 3` shows hourly rates, cost to expiry and posted Vast and Azure usage by campaign, including Azure model calls. Compare what the last batch bought with what the next one needs to achieve.
-4. **A machine you create yourself gets a label and an end.** Create it with what `compute-pool stamp --owner <campaign> --ttl 3h --venue <venue>` prints. A timer may destroy it once that passes, so give the job's length plus margin, and renew with `compute-pool label`. Delete it when the job ends, then check `compute-pool ls`: what is billing, expired and unlabelled first, idle ones marked.
+1. **Our own machines cost nothing.** Where the host has `fleet`, `fleet --gpu cuda --gpu-mem 20G` or `fleet --cores 32 --mem 64G` names the one that can take the job now. Time one piece there.
+2. **A list of pieces that do not wait for each other** (seeds, cases, configurations): `compute-pool each`. It rents the machines, tries one before it buys the rest, spreads the list, brings every result home and ends the machines.
+3. **Machines you go on using** (training, a model server, a runner of your own): `compute-pool up`. It rents them, prints the ssh config, stops one that does nothing for 15 minutes with its disk kept for a day, and starts it again when you type `up` or give it a list.
+4. **One command that credit already pays for**: `compute-pool run`, on Colab's subscription or an Azure A100 or T4.
+5. **Judge the next batch by what the last one bought.** `each` prints the cost of a finished piece as it goes. `compute-pool prices --gpu H100 --duration 2h` (or `--cores 64`) compares venues, and `compute-pool ls --days 3` shows what each campaign spends, Azure model calls included.
 
-`compute-pool status` says which venues work today and what a blocked one lacks. Detail for all of this: `harness/data-source-clis.md`, "Compute venues, prices and leftovers".
+`compute-pool status` says which venues work today. Detail: `harness/data-source-clis.md`, "Compute venues, prices and leftovers".
+
+### Sets of rented machines — `compute-pool each`, `up`, `wait`, `down`
+
+```bash
+compute-pool each seeds seeds.txt --gpu RTX_5090,RTX_4090 --count 24 --kit ./kit --setup 'make -j' --out runs --timeout 20m -- ./search --seed {}
+compute-pool each solve cases.txt --cores 256 --per 4cores --mem 32 --kit ./solver --out solved -- ./solve {}
+compute-pool up liver --gpu RTX_PRO_6000 --at-least 2 --disk 350 --setup ./prepare.sh
+compute-pool down liver
+```
+
+- **Start `each` in the background and go on with something else.** It returns when the list is done or when it needs you: the setup failed, or the first pieces all failed. `wait NAME` picks it up again from any session, and a keeper carries on when your shell or session ends.
+- **One line of the file is one piece.** It starts in `~/kit` and writes to `$OUT`, which comes home whole as `--out/<line>/` with `log` and `rc`. Exit status 0 means done; anything else is tried once more. Typing the command again runs only what is missing, and new lines are added to a list that is still running. The kit is copied when you type the command, so edit it freely; to use the new version, type the command again, which drops what had not finished.
+- **A piece longer than about 20 minutes** should write its state to `$OUT/save` and start from what it finds there: that folder comes home every 2 minutes and goes along if the piece has to move.
+- **`--count` and `--cores` are the whole set.** Twice the machines cost the same for the same list and finish sooner, up to the point where starting them takes longer than their share of the work; the set does not buy past that point.
+- **On a set made by `up`, `each NAME units.txt -- ...` runs a list on the machines you have.** For a service that uses little CPU, say `--idle off`, and `down` it yourself.
+- `--datacenter` keeps data that is not ours to show off private hosts. `.env`, `.git` and key files in a kit stay home; put no secret on a rented machine.
+- CPU work goes to vast unless you say `--venue azure`: the same work took 7 times as many dollars there (2026-12-27), from a credit that also pays for hosted models.
 
 ### A job with a time limit — `compute-pool run`
 
-`compute-pool run --help` has every flag and an example for Colab (the subscription) and Azure (its credit). It starts the machine, runs the command, keeps the `--output` files and releases the machine; `job-result` brings them home. Each answer ends with the command to type next. The run goes on if your shell ends, so add `--detach` when it will outlast it.
+`compute-pool run --help` has every flag and an example for each venue. It starts the machine, runs the command, keeps the `--output` files and releases the machine; `job-result` brings them home. Each answer ends with the command to type next. The run goes on if your shell ends, so add `--detach` when it will outlast it.
 
-- **Colab** has no Docker daemon. Keep deepfakes, face swaps, proxies, web serving and `rclone` off it: they get the runtime or the account cut off. It refused 14 of our first 24 jobs, every H100 among them, so have the next venue ready. Past 64 MiB of input, `dataset-put` it once and pass `--dataset`.
-- **Azure**, where the venue has `gpu_jobs`: an A100 (80 GB) or a T4, started in 2 to 3 minutes. `pip install` works, `apt` does not. The outputs are saved every 5 minutes and when the job is cut off or cancelled. CPU work on that credit is a VM instead: the size and region `prices --cores` names, inside the group `stamp` prints, deleted with that group.
-- **To label or score with your own model, put the server and the script that calls it in one job**, with the data as `--input`: nothing outside can call a job. On Azure's A100 a 27B model (31 GB) was downloaded, loaded and answering 7 minutes after the command began. Only when another machine must call the model, use a Nebius job with `--container-port` or a Modal app, which are credit too.
+- **Azure**, where the venue has `gpu_jobs`: an A100 (80 GB) or a T4, started in 2 to 3 minutes. `pip install` works, `apt` does not. The outputs are saved every 5 minutes and when the job is cut off or cancelled.
+- **Colab** refused 191 of 213 jobs from 12-24 to 12-26, so name another venue unless the job can wait. It has no Docker daemon. Keep deepfakes, face swaps, proxies, web serving and `rclone` off it: they get the runtime or the account cut off. Past 64 MiB of input, `dataset-put` it once and pass `--dataset`.
+- **`--venue vast`** rents one machine for the command and ends it after.
+- **To label or score with your own model, put the server and the script that calls it in one job**, with the data as `--input`: nothing outside can call a job. On Azure's A100 a 27B model (31 GB) was downloaded, loaded and answering 7 minutes after the command began. When other machines must call the model, keep it on a set made by `up` and reach it through `ssh -L`.
 
-### vast.ai — `vastai` and `vast-ssh`
+### vast.ai by hand — `vastai` and `vast-ssh`
 
-Take the offer id from `compute-pool prices`; `vastai search offers` alone shows a sample of the on-demand machines and no bids. Then:
+For what a set does not do: a bid, a machine image with `bwrap`, user namespaces or systemd (search with `vms_enabled=True`, rent `--image docker.io/vastai/kvm:ubuntu_terminal`), or a chosen host. `vastai create instance <offer-id> --image <image> --disk 40 --ssh --direct --raw --label "$(compute-pool stamp --owner <campaign> --ttl 3h --venue vast)"`, then `vast-ssh <id> -- <command>`, then `vastai destroy instance <id> -y`.
 
-```bash
-vastai create instance <offer-id> --image <image> --disk 40 --ssh --direct --cancel-unavail --raw --label "$(compute-pool stamp --owner <campaign> --ttl 3h --venue vast)"
-vastai show instance <id> --raw        # until actual_status is "running"
-vast-ssh <id> -- <command>
-vastai destroy instance <id> -y        # then show it again: {"instances": null}
-```
-
-- **The account tops itself up and has no spend cap**: the label and the destroy are the only stop.
-- An interruptible offer takes `--bid_price <$/h for the whole machine>`. You pay your bid; outbid, the machine stops without notice and its disk goes on billing, so bid above the floor.
-- Run a long job from a script piped in (`vast-ssh <id> -- bash launch.sh`, holding `nohup setsid bash run.sh > run.out 2>&1 < /dev/null &`): a foreground command ends with the Bash tool's 30 minutes.
+- **The account tops itself up and has no spend cap**: the label and the destroy are the only stop. A timer destroys a machine once its label passes, so renew it with `compute-pool label`.
+- **Settle a create before you repeat it.** After a timeout the machine may exist, and after `"success": false` a stopped one is left behind holding a disk: look for your label in `compute-pool ls`, and destroy what you do not use.
+- An interruptible offer takes `--bid_price <$/h for the whole machine>`. You pay your bid; outbid, the machine stops without notice and its disk goes on billing. On our longest GPU search, bids cost more per finished piece than ordinary rentals.
 - Pass `--raw` to anything you parse, and check the exit status. Exit 5 is Bitwarden's rate limit: wait a minute and retry, never re-seed the key.
-- A job that needs `bwrap`, user namespaces or systemd needs a VM: search with `vms_enabled=True`, rent `--image docker.io/vastai/kvm:ubuntu_terminal`.
 
 ### Nebius — `nebius`, through the host's helper
 
