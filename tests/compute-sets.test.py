@@ -1011,6 +1011,16 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.until(lambda: self.state()["state"] == "succeeded", "the list done")
         self.assertEqual(len(self.results()), 6)
 
+    def test_a_set_stays_the_one_of_who_made_it(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "off")
+        self.env["CLAUDE_CODE_SESSION_ID"] = "99999999aa"
+        self.cli("each", "s", self.units(4), "--count", "2", "--", "sleep 0.3; : {}")
+        self.until(lambda: len(self.having("ready")) == 2, "both ready")
+        self.assertEqual({m["label"].rpartition(";")[2] for m in self.world()["machines"].values()}, {".s-abcdef01"}, "whoever ran a list on it last")
+        self.cli("down", "s")
+        self.cli("up", "s", "--gpu", "RTX_5090")
+        self.assertEqual({m["label"].rpartition(";")[2] for m in self.world()["machines"].values()}, {".s-99999999"}, "a new set of the same name")
+
     def test_label_keeps_a_machine_in_its_set(self):
         self.cli("up", "s", "--gpu", "RTX_5090")
         iid, m = next(iter(self.world()["machines"].items()))
