@@ -1,8 +1,8 @@
 ## Highlights
 
-- `compute-pool ls` says how much vast.ai credit is left when the next automatic refill comes, and warns when it does not last that long.
-- The guide says how long a vast.ai bid holds: about 6 in 10 for an hour, fewer than half for two.
+- `compute-pool ls` says how much downloads may cost before the next refill of the vast.ai credit, and warns when the credit does not last that long.
+- The guide says how long vast.ai bids hold: three of our ten ran for an hour without a stop.
 
 ## Details
 
-All 99 automatic refills of 26 and 27 December came 71 to 133 seconds past a quarter of an hour. The hourly rates can fit under what refills carry while a large download takes the credit to nothing before the next one, and then every rental on the account stops.
+All 99 automatic refills of 26 and 27 December began 71 to 133 seconds past a quarter of an hour and had ended by 180. The hourly rates can fit under what refills carry while a large download takes the credit to nothing before the next one, and then every rental on the account stops.
