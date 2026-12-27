@@ -796,6 +796,50 @@ func TestWhenItSweeps(t *testing.T) {
 	}
 }
 
+// A sweep runs beside the commands, so it can come upon one that is copying.
+func TestSweepLeavesACommandAlone(t *testing.T) {
+	top := shop(t)
+	tidy = func(string) {}
+	around(t, "s", top, "touch x")
+	store := filepath.Dir(marks(t, 0) + "/.swept")
+	dir := folder(store, top)
+	old := time.Now().Add(-stays - time.Hour)
+	idle := func() {
+		os.Remove(filepath.Join(dir, "taken"))
+		if err := os.Chtimes(filepath.Join(dir, "state.json"), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idle()
+	free := lock(filepath.Join(dir, "lock"), 0)
+	sweep(store)
+	if _, err := os.Stat(filepath.Join(dir, "files", ".env")); err != nil {
+		t.Fatal("removed the copies of a command at work")
+	}
+	free()
+	around(t, "s", top, "touch x")
+	if giveUp(dir, old, dir, dir+"-gone") {
+		t.Fatal("removed the copies that a command has just made")
+	}
+	idle()
+	free = lock(filepath.Join(dir, "lock"), 0)
+	next := make(chan func())
+	go func() { next <- lock(filepath.Join(dir, "lock"), waiting) }()
+	time.Sleep(50 * time.Millisecond) // it waits for the lock, and the folder goes meanwhile
+	os.Rename(dir, dir+"-gone")
+	free()
+	if free = <-next; free == nil || lock(filepath.Join(dir, "lock"), 0) != nil {
+		t.Fatal("the command that waited holds no lock that counts")
+	}
+	free()
+	os.RemoveAll(dir)
+	os.Rename(dir+"-gone", dir)
+	sweep(store)
+	if left, _ := filepath.Glob(filepath.Join(store, "*shop*")); len(left) > 0 {
+		t.Fatalf("left %v", left)
+	}
+}
+
 // A loss the agent was told of is the only copy there is. Those of a project that is still
 // there can be made again, however new they are.
 func TestCeilingKeepsLosses(t *testing.T) {

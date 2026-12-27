@@ -240,11 +240,11 @@ func (d *decider) decide(req request) answer {
 		if d.unread != "" && (d.unseen || uncoveredIn(d.unread)) {
 			what := "hov-guard could not read part of this command as shell and cannot confirm that a runtime check covers it."
 			if d.broken != "" {
-				what = "This is not valid shell, " + d.broken + ". bash runs what comes before it and stops there, and hov-guard cannot tell what it would remove."
+				what = "hov-guard could not read this as shell, " + d.broken + ", so it cannot tell what this would remove."
 			}
 			how := "Run that step as a command of its own, written plainly."
 			if d.broken != "" {
-				how = "Mostly a quote closes too early, such as an apostrophe inside '...'. Mend it, or write the script to a file and run that."
+				how = "If a quote closes too early there, such as an apostrophe inside '...', mend it. Or write the script to a file and run that."
 			}
 			d.refuse(answer{Rule: ruleUnread}, refused, what, how)
 		}

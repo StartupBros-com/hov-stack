@@ -189,9 +189,24 @@ func TestDecideNewFileInAKeyFolder(t *testing.T) {
 		`HOME={root}/data; echo x > ~/.ssh/box.conf`:                     "protected_write",
 		`echo "Host box" > ~/.ssh/box.conf; echo x > "$HOME/.ssh/id"`:    "protected_write",
 		`ssh box 'echo x > ~/.ssh/id'; echo "Host box" > ~/.ssh/box.new`: "",
+		`echo x > ~/away/../.ssh/box.conf`:                               "protected_write",
+		`ln -s id ~/.ssh/also; echo x > ~/.ssh/also`:                     "protected_write",
+		`mv ~/.ssh/id ~/.ssh/was; echo x > ~/.ssh/was`:                   "protected_write",
 	} {
 		if a := newDecider().decide(request{Command: l.fill(command), Cwd: l.root}); a.Rule != rule {
 			t.Errorf("%s: got %q, want %q", command, a.Rule, rule)
+		}
+	}
+	for command, rule := range map[string]string{ // as the plugin asks
+		`echo "Host box" > ~/.ssh/box.conf`:     "",
+		`echo x > ~/.ssh/config`:                "protected_write",
+		`echo x > "$HOME/.ssh/authorized_keys"`: "protected_write",
+		`echo x > ~/.ssh/id`:                    "protected_write",
+	} {
+		d := newDecider()
+		d.plugin = true
+		if a := d.decide(request{Command: l.fill(command), Cwd: l.root}); a.Rule != rule {
+			t.Errorf("plugin: %s: got %q, want %q", command, a.Rule, rule)
 		}
 	}
 }

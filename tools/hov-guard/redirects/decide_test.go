@@ -652,9 +652,9 @@ func TestDecideScriptsTheOuterShellFillsIn(t *testing.T) {
 // The agent is told where the script stops being one.
 func TestDecideSaysWhereItIsBroken(t *testing.T) {
 	for command, where := range map[string]string{
-		"cd /srv\nrm -rf 'it's gone' && ls": "This is not valid shell, line 2, column 18: reached EOF without closing quote `'`.",
-		"ls\nrm -rf $(old) x)":              "This is not valid shell, line 2, column 16: ",
-		`bash -c "rm -rf 'x"`:               "This is not valid shell, in the script it hands to a shell, line 1, column 8: ",
+		"cd /srv\nrm -rf 'it's gone' && ls": "could not read this as shell, line 2, column 18: reached EOF without closing quote `'`, so",
+		"ls\nrm -rf $(old) x)":              "could not read this as shell, line 2, column 16: ",
+		`bash -c "rm -rf 'x"`:               "could not read this as shell, in the script it hands to a shell, line 1, column 8: ",
 		`sudo bash -c $'rm -rf /x\n'`:       "could not read part of this command",
 	} {
 		a := newDecider().decide(request{Command: command, NoStandIn: true})

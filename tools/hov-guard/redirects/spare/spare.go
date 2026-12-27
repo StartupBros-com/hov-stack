@@ -344,9 +344,6 @@ func each(ev Event, work func(store string, c *checkout)) {
 		if time.Since(start) > patience {
 			return
 		}
-		if os.MkdirAll(dir, 0o700) != nil {
-			continue
-		}
 		free := lock(filepath.Join(dir, "lock"), min(waiting, patience-time.Since(start)))
 		if free == nil {
 			continue
@@ -435,16 +432,25 @@ func folder(store, top string) string {
 
 // lock waits a moment for the session that is at work in the checkout.
 func lock(path string, waiting time.Duration) (free func()) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return nil
-	}
 	for late := time.Now().Add(waiting); ; time.Sleep(10 * time.Millisecond) {
-		if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
-			return func() { f.Close() }
+		if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
+			return nil
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err == nil {
+			if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+				// The folder can have been removed since it was opened, and the lock with it.
+				held, err := f.Stat()
+				if there, no := os.Lstat(path); err == nil && no == nil && os.SameFile(held, there) {
+					return func() { f.Close() }
+				}
+			}
+			f.Close()
 		}
 		if time.Now().After(late) {
-			f.Close()
 			return nil
 		}
 	}
@@ -1834,9 +1840,13 @@ func grown(store string, added int64) {
 		return
 	}
 	defer free()
-	text, _ := os.ReadFile(path)
+	os.WriteFile(path, []byte(strconv.FormatInt(sizeOf(store)+added, 10)), 0o600)
+}
+
+func sizeOf(store string) int64 {
+	text, _ := os.ReadFile(filepath.Join(store, ".size"))
 	size, _ := strconv.ParseInt(strings.TrimSpace(string(text)), 10, 64)
-	os.WriteFile(path, []byte(strconv.FormatInt(size+added, 10)), 0o600)
+	return size
 }
 
 // due reports whether it is time to sweep, and notes that it is being done: once an hour, or
@@ -1844,9 +1854,7 @@ func grown(store string, added int64) {
 func due(store string) bool {
 	mark := filepath.Join(store, ".swept")
 	if info, err := os.Stat(mark); err == nil && time.Since(info.ModTime()) < time.Hour {
-		text, _ := os.ReadFile(filepath.Join(store, ".size"))
-		size, _ := strconv.ParseInt(strings.TrimSpace(string(text)), 10, 64)
-		if size <= ceiling || time.Since(info.ModTime()) < rest {
+		if sizeOf(store) <= ceiling || time.Since(info.ModTime()) < rest {
 			return false
 		}
 	}
@@ -1888,10 +1896,16 @@ const (
 	atWork         // of one where a command is running: these stay
 )
 
-const givenUp = "given-up" // the name of a checkout's copies while they are being removed
+const givenUp = "given-up" // the name of what is being removed, a checkout's copies or all of it
 
 // sweep removes the copies that are past their time, and some when there are too many.
 func sweep(store string) {
+	free := lock(filepath.Join(store, ".sweeping"), 0)
+	if free == nil {
+		return
+	}
+	defer free()
+	before := sizeOf(store)
 	type old struct {
 		dir  string
 		turn int
@@ -1920,7 +1934,11 @@ func sweep(store string) {
 			}
 			continue
 		}
-		os.RemoveAll(filepath.Join(dir, givenUp)) // of a sweep that was cut off
+		if strings.HasPrefix(entry.Name(), givenUp) { // by a sweep that was cut off
+			os.RemoveAll(dir)
+			continue
+		}
+		os.RemoveAll(filepath.Join(dir, givenUp))
 		taken, _ := os.ReadDir(filepath.Join(dir, "taken"))
 		for _, one := range taken {
 			info, err := one.Info()
@@ -1950,7 +1968,7 @@ func sweep(store string) {
 		}
 		if time.Since(info.ModTime()) > stays {
 			if _, err := os.Stat(filepath.Join(dir, "taken")); err != nil {
-				os.RemoveAll(dir)
+				giveUp(dir, info.ModTime(), dir, filepath.Join(store, givenUp+"-"+entry.Name()))
 			}
 			continue
 		}
@@ -1984,13 +2002,13 @@ func sweep(store string) {
 			}
 			if one.turn == unsaid {
 				os.RemoveAll(one.dir)
-			} else if !giveUp(one.dir, one.at) {
+			} else if !giveUp(one.dir, one.at, filepath.Join(one.dir, "files"), filepath.Join(one.dir, givenUp)) {
 				continue
 			}
 			total -= one.size
 		}
 	}
-	os.WriteFile(filepath.Join(store, ".size"), []byte(strconv.FormatInt(total, 10)), 0o600)
+	grown(store, total-before) // what was copied meanwhile counts
 }
 
 // turnOf tells how much the copies of a checkout, last looked at then, are needed.
@@ -2013,20 +2031,22 @@ func turnOf(dir string, at time.Time) int {
 	return remakes
 }
 
-// giveUp removes the copies of a checkout, not what was taken there, unless a command has come
+// giveUp removes the copies of a checkout, or all there is of it, unless a command has come
 // since. The next one waits no longer than it takes to move them out of the way.
-func giveUp(dir string, at time.Time) bool {
+func giveUp(dir string, at time.Time, what, gone string) bool {
 	free := lock(filepath.Join(dir, "lock"), 0)
 	if free == nil {
 		return false
 	}
-	state, gone := filepath.Join(dir, "state.json"), filepath.Join(dir, givenUp)
+	state := filepath.Join(dir, "state.json")
 	if info, err := os.Stat(state); err == nil && !info.ModTime().Equal(at) {
 		free()
 		return false
 	}
-	err := os.Rename(filepath.Join(dir, "files"), gone)
-	os.Remove(state)
+	err := os.Rename(what, gone)
+	if err == nil {
+		os.Remove(state)
+	}
 	free()
 	os.RemoveAll(gone)
 	return err == nil

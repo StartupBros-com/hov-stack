@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"regexp"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -63,6 +64,7 @@ func (d *decider) sensitiveTruncation(r *syntax.Redirect, sh *shell) bool {
 	if !fixed {
 		name = homePath(parts)
 	}
+	up := strings.Contains("/"+name+"/", "/../") // through a link that leads anywhere
 	if name == "" || strings.ContainsRune(name, elsewhere) || strings.HasSuffix(name, "/") {
 		return false
 	}
@@ -79,8 +81,10 @@ func (d *decider) sensitiveTruncation(r *syntax.Redirect, sh *shell) bool {
 	if !fixed && d.homeVar != "" && !d.homeless {
 		there = path.Join(d.homeVar, name)
 	}
-	if _, err := os.Lstat(there); (d.plugin || !takesEffect(there)) && path.IsAbs(there) && errors.Is(err, fs.ErrNotExist) {
-		return false
+	if _, err := os.Lstat(there); path.IsAbs(there) && errors.Is(err, fs.ErrNotExist) {
+		if d.plugin && fixed || !up && !takesEffect(there) && !replaces.MatchString(d.typed) {
+			return false
+		}
 	}
 	// A linked worktree's .git is itself a file.
 	switch path.Base(name) {
@@ -89,6 +93,9 @@ func (d *decider) sensitiveTruncation(r *syntax.Redirect, sh *shell) bool {
 	}
 	return sensitiveFile(name)
 }
+
+// replaces finds a command that can put another file where there is none yet.
+var replaces = regexp.MustCompile(`\b(?:ln|mv|cp|link|install|rename|rsync)\b`)
 
 // takesEffect reports a file of Git's own, or one that SSH acts on by its name alone.
 func takesEffect(name string) bool {
