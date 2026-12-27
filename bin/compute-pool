@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# compute-pool: one read-only view of every compute venue the fleet can spend on
-# (venues, credit and expiry, what is billing, live GPU prices), plus owner/expiry
-# labels and a sweep of labelled machines past their own expiry. Renting stays in
-# each venue's own tool (`vastai`, the host's Nebius helper).
+# compute-pool: every compute venue the fleet can spend on: prices, credit, what is billing,
+# jobs, and sets of rented machines that are bought, used and ended for you (compute_sets.py).
 #
 # Deploy mechanism: versioned at bin/compute-pool and symlinked to
 # ~/.local/bin/compute-pool by ./setup (lib/manifest.sh's DATA_CLIS).

@@ -59,7 +59,7 @@ AT_ONCE = 8               # creates in one round
 TRIES = 2                 # runs of a unit that exits with an error
 LOSSES = 4                # machines a unit may lose before it is taken for the cause
 BROKE = 0.5               # vast stops everything at about zero
-FINAL = ("succeeded", "failed", "timeout", "cancelled")
+FINAL = ("succeeded", "failed", "timeout", "cancelled", "ended")
 LIVE = ("buying", "booting", "ready", "cut")
 
 # Not put on a rented machine: its host can read everything there
@@ -70,6 +70,11 @@ LEFT_HOME = (".git", "__pycache__", ".venv", "node_modules", ".env", ".env.*", "
 SPEEDS = ((r"\bPhi\b", .15), (r"EPYC 9\d\d5", 1.3), (r"EPYC 9", 1.1), (r"EPYC 7\w\w3", .9), (r"EPYC 7\w\w2", .75), (r"EPYC", .6),
           (r"Ryzen \w+ (?:PRO )?[79]\d{3}|Threadripper.* [79]\d{3}", 1.3), (r"Ryzen|Threadripper", .9), (r"i[579]-1[2-9]", 1.1),
           (r"E5-.*v2", .5), (r"E5-.*v3", .55), (r"E5-", .6), (r"Gold|Platinum|Silver", .65))
+
+
+
+def thread_speed(cpu):
+    return next((v for p, v in SPEEDS if re.search(p, cpu, re.I)), .6)
 
 
 # ---------------------------------------------------------------- files
@@ -195,7 +200,9 @@ class Vast:
             if amount and ends > time.time() + 6 * 3600:
                 model = o.get("gpu_name") if gpu else " ".join((o.get("cpu_name") or "CPU").split())
                 found.append({"offer": str(o["id"]), "host": f"vast-{pool._vast_machine(o)}", "model": model, "amount": int(amount),
-                              "usd_h": round(price, 4), "where": o.get("geolocation") or ""})
+                              "usd_h": round(price, 4), "where": o.get("geolocation") or "",
+                              # hosts ask $0 to $0.05 a GB, and a card's image is 12 GB: spread over a few hours of use
+                              "extra": (pool._rate(o.get("inet_down_cost")) or 0) * (12 if gpu else 1) / 3})
         return found, errors
 
     def create(self, spec, offer, nonce, expires):
@@ -281,15 +288,21 @@ class Azure:
     def offers(self, spec):
         if spec.get("gpu"):
             raise pool.UsageError("Azure gives this subscription no GPU machines; a GPU job there is `compute-pool run --venue azure`")
-        need = spec.get("mem", 0)
-        sizes = {f"Standard_{family}{n}{series}": (n, speed, series) for family, series, gb, speed in self.SERIES
-                 for n in (2, 4, 8, 16, 32, 48, 64) if n >= spec["at_least"] and n * gb >= need and n <= max(64, spec["at_least"])}
+        sizes = {}
+        for family, series, gb, speed in self.SERIES:
+            fits = [n for n in (2, 4, 8, 16, 32, 48, 64) if n >= spec["at_least"] and n * gb >= spec.get("mem", 0)]
+            if gb > 2 and any(k.endswith("als_v7") for k in sizes):
+                continue  # memory nobody asked for costs a fifth more
+            for n in {*fits[:1], *[n for n in fits if n <= spec["count"]][-1:]}:  # a longer list of sizes is refused, or answered in pages
+                sizes[f"Standard_{family}{n}{series}"] = (n, speed, series)
         regions = self.venue.get("cpu_regions") or self.venue.get("regions") or []
         def read():  # list prices, which the public API gives out a few times a minute for everyone here
-            items, errors = pool.azure_retail_items(self.venue, sorted(sizes), regions)
-            if errors:
-                raise RuntimeError(errors[0])
-            return items
+            for wait in (3, 8, 0):  # it refuses about one call in three, with allowance left
+                items, errors = pool.azure_retail_items(self.venue, sorted(sizes), regions)
+                if not errors:
+                    return items
+                time.sleep(wait / RUSH)
+            raise RuntimeError(errors[0])
         key = hashlib.sha256(json.dumps([sorted(sizes), regions]).encode()).hexdigest()[:10]
         try:
             items, _ = shared(f"azure-prices-{key}", 86400 * RUSH, read)
@@ -313,10 +326,10 @@ class Azure:
         return [*pool.azure_tags(spec["owner"], expires, spec.get("session")), f"{pool.AZURE_SET}={tag(spec, nonce)}"]
 
     def create(self, spec, offer, nonce, expires):
-        size, _, region = offer["offer"].partition("@")
+        size, _, region = offer["offer"].partition("@")  # -l both times: a host's helper may set a default that beats the group's
         group, public = self._group(spec, nonce), os.path.expanduser(KEY + ".pub")
         script = ('az group create -n "$1" -l "$2" --tags "${@:6}" -o none --only-show-errors && '
-                  'az vm create -g "$1" -n vm --image Ubuntu2404 --size "$3" --admin-username pool --ssh-key-values "$4" --os-disk-size-gb "$5" '
+                  'az vm create -g "$1" -l "$2" -n vm --image Ubuntu2404 --size "$3" --admin-username pool --ssh-key-values "$4" --os-disk-size-gb "$5" '
                   '--public-ip-sku Standard --nsg-rule SSH -o json --only-show-errors || '
                   '{ rc=$?; az group delete -n "$1" --yes --no-wait --only-show-errors; exit "$rc"; }')
         rc, out, err = pool.run([*self.tool, "--exec", "bash", "-c", script, "make", group, region, size, public, str(max(spec["disk"], 32)),
@@ -326,6 +339,8 @@ class Azure:
         said = " ".join((err or out).split())
         if rc == 124:
             return "unknown", "no answer in 10 minutes"
+        if "Total Regional Cores" in said:
+            return "no", f"all cores {region} allows us are in use"
         why = re.search(r"(SkuNotAvailable|QuotaExceeded|AllocationFailed|ZonalAllocationFailed|OperationNotAllowed|OverconstrainedAllocationRequest)", said)
         return "no", why.group(1) if why else said[:200]
 
@@ -572,13 +587,13 @@ class Keeper:
         k = str(self.st["next"])
         self.st["next"] += 1
         self.machines[k] = {"phase": "booting", "id": r["id"], "nonce": r["tag"][2], "asked": time.time(), "routes": r["routes"], "listed": r["state"],
-                            "model": "?", "amount": self.spec["at_least"], "usd_h": r["usd_h"] or 0, "host": r["id"], "expires": r["expires"]}
+                            "model": "?", "amount": self.spec["at_least"], "usd_h": r["usd_h"] or 0, "host": r["id"], "where": "", "expires": r["expires"]}
         self.log(f"{self.alias(k)} taken back from the vendor's list")
 
     def drop(self, k, why):
         m = self.machines.pop(k)
         self.st["dropped"] = [*self.st.get("dropped", []), m["nonce"]][-200:]
-        self.st["banned"][m["host"]] = time.time() + 1800
+        self.st["banned"][m["where"] if why.startswith("all cores") else m["host"]] = time.time() + 1800
         self.log(f"{self.alias(k)} not bought: {why}")
 
     def write_ssh(self):
@@ -823,7 +838,7 @@ class Keeper:
     def speed(self, offer):
         """Units a second one slot should do: measured on this set where it can be, else guessed from what was."""
         def guess(model):
-            return offer.get("speed") or next((v for p, v in SPEEDS if re.search(p, model, re.I)), .6) if not self.spec.get("gpu") else 1.0
+            return 1.0 if self.spec.get("gpu") else offer.get("speed") or thread_speed(model)
         own = self.median(offer["model"])
         if own:
             return 1 / own
@@ -863,11 +878,12 @@ class Keeper:
             return
         offers, errors = self.vendor.offers(self.spec)
         most = self.spec.get("max_price") or self.st.get("first_price", math.inf) * 1.5
-        open_ = [o for o in offers if self.st["banned"].get(o["host"], 0) < t and o["usd_h"] / o["amount"] <= most]
-        open_.sort(key=lambda o: o["usd_h"] / o["amount"] / self.speed(o))
+        open_ = [o for o in offers if max(self.st["banned"].get(o["host"], 0), self.st["banned"].get(o["where"], 0)) < t and o["usd_h"] / o["amount"] <= most]
+        open_.sort(key=lambda o: (o["usd_h"] + o.get("extra", 0)) / o["amount"] / self.speed(o))
         picked, hosts = [], set()
-        for fits in (lambda o: o["amount"] <= need * 1.25, lambda o: True):
-            for o in open_:
+        whole = sorted(open_, key=lambda o: o["usd_h"])  # only bigger ones left: the cheapest machine, not the cheapest card on it
+        for from_, fits in ((open_, lambda o: o["amount"] <= need * 1.25), (whole, lambda o: True)):
+            for o in from_:
                 if need <= 0 or len(picked) >= (AT_ONCE if self.st.get("proved") else 1):
                     break
                 if o["host"] not in hosts and fits(o):
@@ -880,7 +896,7 @@ class Keeper:
             why = errors[0] if errors else (f"none of the {len(offers)} offers is at or under ${most:.3f} and untried" if offers else "no offer matches")
             self.st["reason"] = f"looking for machines: {why}"
             return self.once("offers", self.st["reason"], every=1800)
-        self.st["next_buy"] = t + 45 / RUSH
+        self.st["next_buy"] = t + 5 / RUSH
         asks = []
         for o in picked:  # written down before it is asked for
             k = str(self.st["next"])
@@ -905,15 +921,15 @@ class Keeper:
 
     # -- the whole
 
-    def finish(self):
-        """What the set comes to, once it has come to something; then its machines go."""
+    def verdict(self):
+        """What the set comes to, once it has come to something. Asked before anything is bought."""
         t, sp = time.time(), self.spec
         if (self.st.get("finishing") or [None])[0] == "timeout" and sp["until"] > t and not sp.get("end"):
             del self.st["finishing"]  # asked for again
         if not self.st.get("finishing"):
             tail = pool.last_line(self.st.get("setup_tail"))
             if sp.get("end"):
-                self.st["finishing"] = ["cancelled", "ended with `down`"]
+                self.st["finishing"] = ["cancelled", "ended with `down` before its list was done"] if self.left else ["ended", None]
             elif self.st.get("setup_failures", 0) >= (4 if self.st.get("proved") else 2):
                 self.st["finishing"] = ["failed", f"the setup failed on {self.st['setup_failures']} machines: {tail}"]
             elif self.units and not self.good and len(self.bad) >= min(3, len(self.units)):
@@ -924,7 +940,12 @@ class Keeper:
                 self.st["finishing"] = ["failed", f"{len(self.bad)} of {len(self.units)} units failed"] if self.bad else ["succeeded", None]
             elif t > sp["until"]:
                 self.st["finishing"] = ["timeout", "its --for time is over"]
-        if not self.st.get("finishing"):
+        return self.st.get("finishing")
+
+    def finish(self):
+        """End what is left of a set that has its verdict. True once nothing is."""
+        sp = self.spec
+        if not self.verdict():
             return False
         for k, m in list(self.machines.items()):
             if m["phase"] == "buying":
@@ -932,7 +953,7 @@ class Keeper:
             if self.st["finishing"][0] == "timeout" and not sp.get("once") and m["phase"] == "ready":
                 self.put_down(k, "the set's --for time is over")
             elif m["phase"] not in ("ending", "stopped") or self.st["finishing"][0] != "timeout" and m["phase"] != "ending":
-                self.end(k, "the set is finished" if self.st["finishing"][0] != "cancelled" else "asked for")
+                self.end(k, "the set is finished" if self.st["finishing"][0] not in ("cancelled", "ended") else "asked for")
         if not [m for m in self.machines.values() if m["phase"] != "stopped"]:
             self.st["state"], self.st["reason"] = self.st["finishing"]
             self.log(f"{self.st['state']}" + (f": {self.st['reason']}" if self.st["reason"] else "") + f". ${self.st['spent']:.2f} in all")
@@ -958,7 +979,7 @@ class Keeper:
             self.call()
             self.watch()
             self.renew()
-            if not self.st.get("finishing"):
+            if not self.verdict():
                 self.buy()
         if self.finish():
             self.save()
@@ -1010,6 +1031,14 @@ def wake_keeper(name):
             return
     with open(home.dir / "keeper.out", "ab") as out:
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+
+
+def revive():
+    """Start the keeper of every set that should have one: nothing else does after this workstation restarts."""
+    for name in known():
+        with contextlib.suppress(OSError, ValueError, KeyError):  # one bad file must not stop the sweep
+            if Home(name).state().get("state") not in (*FINAL, "stopped"):
+                wake_keeper(name)
 
 
 def guard_sweep(row, start=True):
@@ -1071,7 +1100,7 @@ def document(name):
     machines = [{"name": f"{name}-{k}", "id": m.get("id"), "state": m["phase"], "what": f"{m['amount']}x {m['model']}", "usd_per_hour": m["usd_h"],
                  "slots": m.get("slots"), "idle_seconds": m.get("idle"), "trouble": m.get("trouble") if m.get("silent") else None}
                 for k, m in st.get("machines", {}).items()]
-    return {"id": name, "venue": spec["venue"], "state": state, "reason": st.get("reason") if state not in ("ready", "succeeded") else None,
+    return {"id": name, "venue": spec["venue"], "state": state, "reason": st.get("reason") if state not in ("ready", "succeeded", "ended") else None,
             "kind": "set", "created": spec["created"], "units": total, "done": good, "failed": bad, "machines": machines, "usd": round(st.get("spent", 0), 2),
             "summary": progress(spec, {"machines": {}, **st}, total, good, bad), "ssh_config": str(home.ssh_config),
             "directory": spec["list"]["out"] if spec.get("list") else None, "log": str(home.dir / "log"), "kept": home.kept()}
@@ -1163,7 +1192,7 @@ def wanted(args, old, name):
     spec.update({k: v for k, v in given.items() if v is not None})
     spec.setdefault("disk", 40)
     spec.setdefault("image", CARD_IMAGE if spec["gpu"] else "ubuntu:24.04")
-    spec.update(venue=venue, owner=pool.check_owner(args.owner) if args.owner else spec.get("owner") or name[:40], session=pool.session_token() or spec.get("session"))
+    spec.update(venue=venue, owner=pool.check_owner(args.owner) if args.owner else spec.get("owner") or name, session=pool.session_token() or spec.get("session"))
     if args.kit:
         if not os.path.isdir(args.kit):
             raise pool.UsageError(f"--kit {args.kit}: not a folder")
@@ -1206,8 +1235,8 @@ def begin(name, change):
 
 
 def check_name(name):
-    if not pool.OWNER.fullmatch(name or ""):
-        raise pool.UsageError(f"{name!r} is no name for a set: lowercase letters, digits and '-', at most 40")
+    if not pool.OWNER.fullmatch(name or "") or len(name) > 24:  # fleet reads 120 characters of a label, and this is what is left
+        raise pool.UsageError(f"{name!r} is no name for a set: lowercase letters, digits and '-', at most 24")
     return name
 
 
@@ -1241,6 +1270,22 @@ def follow(name, until, at, as_json=False):
     return pool.JOB_EXIT_CODES.get(doc["state"], 0)
 
 
+def spare(name, spec):
+    """Machines of other sets here that would do and have nothing to do: rented already, so cheaper than any offer."""
+    found = []
+    for other in known():
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            theirs, st = Home(other).spec(), Home(other).state()
+            if other == name or st.get("state") != "ready" or bool(theirs.get("gpu")) != bool(spec["gpu"]) or time.time() - st["at"] > 120:
+                continue
+            free = [m for m in st["machines"].values() if m["phase"] == "ready" and m.get("idle", 0) > 60 and m["amount"] >= spec["at_least"]
+                    and (not spec["gpu"] or m["model"] in [g.replace("_", " ") for g in spec["gpu"]])]
+            if free:
+                found.append(f"compute-pool: {other} (owner {theirs['owner']}) has {len(free)} idle: {free[0]['amount']}x {free[0]['model']}. If it is "
+                             f"yours to share, `compute-pool each {other} ...` uses it without renting another")
+    return found
+
+
 def started(name, spec, args, until, at):
     for n in left_home(spec["kit"]):
         print(f"compute-pool: {n} stays here: a rented machine's host can read what is on it", file=sys.stderr)
@@ -1253,7 +1298,13 @@ def started(name, spec, args, until, at):
 def cmd_up(args):
     name = check_name(args.name)
     at = logged(name)
-    spec = begin(name, lambda old: (*wanted(args, old, name), []))
+
+    def change(old):
+        spec, fresh = wanted(args, old, name)
+        for line in spare(name, spec) if fresh else []:
+            print(line, file=sys.stderr)
+        return spec, fresh, []
+    spec = begin(name, change)
     ours = pool.own_machines(f"--cores {spec['count']}" if not spec["gpu"] else "--gpu cuda --gpu-mem SIZE")
     if ours and not args.json:
         print(ours, file=sys.stderr)
@@ -1291,6 +1342,8 @@ def cmd_each(args):
         os.makedirs(out, exist_ok=True)
         spec.update(per=parse_per(args.per, spec["gpu"]) if args.per or not spec.get("per") else spec["per"], once=bool(fresh or spec.get("once")),
                     list={"out": out, "timeout": args.timeout or listing.get("timeout") or 6 * 3600, "added": secrets.token_hex(4)})
+        for line in spare(name, spec) if fresh else []:
+            print(line, file=sys.stderr)
         have, new = set() if fresh else {u for u, _, _ in Home(name).units()}, []
         for line, cmd in commands:  # the same command with the same kit is the same unit, and is not run twice
             uid = hashlib.sha256(json.dumps([cmd, spec["digest"]]).encode()).hexdigest()[:16]

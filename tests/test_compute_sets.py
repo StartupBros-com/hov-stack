@@ -294,6 +294,11 @@ class Sets(unittest.TestCase):
         self.assertEqual(self.calls("create", "instance")[0][3], "2")
         self.assertEqual({(d / "a").read_text() for _, d in self.results().values()}, {"2 0\n", "2 1\n"})
 
+    def test_a_dear_download_counts_against_a_cheap_card(self):
+        self.world(offers=[gpu(1, 0.40, inet_down_cost=0.05), gpu(2, 0.45)])
+        self.cli("each", "s", self.units(1), "--gpu", "RTX_5090", "--", "true")
+        self.assertEqual(self.calls("create", "instance")[0][3], "2")
+
     # -- a vendor that lies
 
     def test_a_lost_answer_never_buys_a_second_machine(self):
@@ -382,8 +387,21 @@ class Sets(unittest.TestCase):
         self.assertEqual(len(self.results()), 5)
         self.assertEqual(len(self.world()["machines"]), 2)
         out = self.cli("down", "s")
-        self.assertIn("cancelled", out)
+        self.assertIn("ended", out)
         self.assertEqual(self.world()["machines"], {})
+
+    def test_a_second_session_hears_of_an_idle_machine_and_can_use_it(self):
+        self.cli("up", "first", "--gpu", "RTX_5090", "--idle", "30m")
+        self.until(lambda: self.having("ready", "first")[0]["idle"] > 60, "a minute of idling")
+        self.env["CLAUDE_CODE_SESSION_ID"] = "99999999aa"
+        out = self.cli("each", "second", self.units(2), "--gpu", "RTX_5090,RTX_4090", "--detach", "--", "true")
+        self.assertIn("first (owner first) has 1 idle: 1x RTX 5090", out)
+        self.cli("down", "second")
+        bought = len(self.calls("create", "instance"))
+        self.cli("each", "first", self.units(3), "--", "echo {} > $OUT/a")
+        self.assertEqual(len(self.results("first-out")), 3)
+        self.assertEqual(len(self.calls("create", "instance")), bought, "the machine already paid for did it")
+        self.assertNotIn("idle:", self.cli("each", "cpus", self.units(1), "--cores", "2", "--at-least", "2", "--detach", "--", "true"))
 
     def test_the_kit_arrives_without_what_must_stay_home(self):
         kit = self.dir / "work/kit"
@@ -427,6 +445,14 @@ class Sets(unittest.TestCase):
         self.world(machines=late(7))
         self.assertIn("destroyed", self.cli("sweep", "--apply", "--grace", "30m"))
         self.assertEqual(self.world()["machines"], {})
+
+    def test_the_sweep_starts_a_keeper_that_a_restart_took(self):
+        self.cli("each", "s", self.units(6), "--gpu", "RTX_5090", "--detach", "--", "sleep 0.5; echo {} > $OUT/a")
+        self.until(self.results, "a first result")
+        self.kill_keeper()
+        self.cli("sweep", "--apply", "--grace", "30m")
+        self.until(lambda: self.state()["state"] == "succeeded", "the list done")
+        self.assertEqual(len(self.results()), 6)
 
     def test_label_keeps_a_machine_in_its_set(self):
         self.cli("up", "s", "--gpu", "RTX_5090")

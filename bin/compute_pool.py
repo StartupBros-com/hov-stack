@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""compute-pool -- one read-only view of every compute venue the fleet can spend on.
+"""compute-pool -- every compute venue the fleet can spend on: what it costs, what is rented, and work run on it.
 
-Renting stays in each venue's own tool (`vastai`, the host's Nebius helper, `az` run
-as the agents' identity). This command answers the questions an agent has before and
-after a rental:
+  up, each, wait, down
+                   a named set of rented machines (compute_sets.py): bought, kept at its size, used by hand or
+                   for a list of commands, and ended for you, on vast.ai or on the Azure credit
 
   status           every venue the host knows: whether an agent can use it today,
                    the tool that rents there, credit left and when it expires (live
@@ -21,11 +21,13 @@ after a rental:
   stamp            the labels to add when creating a machine, for each venue:
                    compute-pool stamp --owner <campaign> --ttl 3h
   label            write owner and expiry onto a machine that was created without them
-  run, job-*       a bounded job on Colab or, as a container on one A100 or T4, on Azure:
+  run, job-*       a bounded job on Colab, on a vast machine of its own or, as a container on one A100 or T4, on Azure:
                    inputs up, outputs down and checked, the machine released
   sweep            list the labelled resources whose own expiry has passed (by more
                    than --grace, default 0); with --apply, destroy them through the
-                   venue's tool. Unlabelled resources are reported, never destroyed
+                   venue's tool. Unlabelled resources are reported, never destroyed. A set's
+                   machines are left to its keeper for six hours past theirs; --apply starts a
+                   keeper that is not running
 
 The venue list is the host's own (amounts, expiry dates, tool paths), so it lives in
 the overlay, never in this tree: COMPUTE_POOL_FILE, then $HOV_STACK_OVERLAY/
@@ -33,7 +35,8 @@ compute-pool.json, then ${XDG_CONFIG_HOME:-~/.config}/hov-stack/compute-pool.jso
 Shape: config/compute-pool.example.json.
 
 Labels. vast.ai takes one free-text label per instance; compute-pool writes
-"owner=<owner>;expires=<unix seconds>;.s-<session>". Nebius takes key=value labels on
+"owner=<owner>;expires=<unix seconds>;.s-<session>", with "set=<name>.<id>.<attempt>;" before the
+expiry on a machine of a set (the tag pool-set on Azure). Nebius takes key=value labels on
 instances, disks and jobs; compute-pool writes pool-owner=<owner>, pool-expires=<unix
 seconds> and pool-session=<session>. Azure carries the same three as tags, on a
 resource group made for the rental ("pool-<owner>-<expires>", listed and swept as one
@@ -1681,6 +1684,11 @@ def cmd_cpu_prices(args):
               f"${f['usd_per_hour']:.2f} an hour of the ${f['credit_left_usd']:.2f} on file"
               + (f" (read {f['credit_as_of']}; use since then is not counted)" if f["credit_as_of"] and f["credit_as_of"] != today else "")
               + f", about {f['hours_left']:g} h" + _run_text(f))
+        floor = min((r["usd_per_thread_hour"] / sets.thread_speed(r["cpu"]) for r in rows if r["tier"] == "on-demand" and r["verified"]), default=None)
+        times = f["usd_per_hour"] / f["threads"] / floor if floor else 0
+        if times >= 2:  # measured 2026-12-27: the same work took 7.3 times as many dollars on Azure as on vast
+            print(f"  For the same work that is about {times:.0f} times the cheapest rental. Keep the credit for what else it pays for, "
+                  "such as hosted models.")
     _assumptions(args)
     order = "for the stated duration" if args.duration else "per thread-hour"
     print(f"Rentals with {args.cores} threads or more, cheapest {order} first, read {iso(now())}:")
@@ -2332,6 +2340,8 @@ DESTROY_ADAPTERS = {
 def cmd_sweep(args):
     grace = parse_grace(args.grace)
     _, venues = load_pool()
+    if args.apply:
+        sets.revive()
     rows, errors = gather(venues, args.venue)
     by_name = {v["name"]: v for v in venues}
     t = now()
