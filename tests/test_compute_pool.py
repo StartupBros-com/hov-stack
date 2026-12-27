@@ -3525,8 +3525,16 @@ class AzureJobs(unittest.TestCase):
                 self.assertEqual(pool.azure_live_credit(v), ["azure use of the credit: ERROR: (429) Too many requests"])
             self.assertEqual(v["credit"][0]["usd"], usd)
 
+    def test_a_card_azure_does_not_let_us_have_is_not_offered(self):
+        self.venue(gpu_jobs={"region": "eastus", "group": "home-rg", "cards": ["T4"]})
+        text = self.run_cli("prices", "--gpu", "A100").stdout
+        self.assertNotIn("--accelerator A100", text)
+        self.assertIn("No A100 at azure, but if a T4 (16 GB) would do", text)
+        self.assertIn("--venue azure --accelerator T4", self.run_cli("prices", "--gpu", "T4").stdout)
+
     def test_a_bad_gpu_jobs_entry_is_a_usage_error(self):
-        for bad in ("eastus", {"region": "eastus"}, {"region": "", "group": "g"}):
+        for bad in ("eastus", {"region": "eastus"}, {"region": "", "group": "g"}, {"region": "r", "group": "g", "cards": ["H100"]},
+                    {"region": "r", "group": "g", "cards": "T4"}):
             self.venue(gpu_jobs=bad)
             self.assertEqual(self.run_cli("status", "--offline").returncode, 2, bad)
         self.venue(gpu_jobs=None)

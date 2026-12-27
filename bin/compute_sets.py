@@ -21,6 +21,7 @@ Rules that came from rentals that went wrong:
   - a rented host is a stranger: what it answers is checked, and it names no path here
 """
 import contextlib
+import copy
 import fcntl
 import hashlib
 import json
@@ -68,6 +69,7 @@ HOME_LIMIT = 10 * 60      # results that cannot be written here: after this, mac
 DOUBT = 15 * 60           # a list in which everything of ours is missing at once is believed after this long
 LOSSES = 4                # machines a unit may lose before it is taken for the cause
 BROKE = 0.5               # vast stops everything at about zero
+CREDIT_AGE = 600          # Azure's cost report moves a few times a day, and what is kept back covers the rest
 FINAL = ("succeeded", "failed", "timeout", "cancelled", "ended")
 LIVE = ("buying", "booting", "ready", "cut")
 
@@ -317,7 +319,7 @@ class Vast:
         return self._do("label", "instance", m["id"], pool.vast_label(spec["owner"], expires, spec.get("session"), tag(spec, m["nonce"])))
 
     def broke(self, age):
-        """The balance, when it is too low for anything to run; else None. A failed read is no reason to wait."""
+        """In words, that the balance is too low for anything to run; else None. A failed read is no reason to wait."""
         def read():
             credit, err = pool.vast_balance(self.venue)
             if err:
@@ -327,7 +329,9 @@ class Vast:
             credit, _ = shared("vast-credit", age, read)
         except RuntimeError:
             return None
-        return credit if credit < BROKE else None
+        return f"the {self.venue['name']} balance is ${credit:.2f}: everything there is stopped until it is topped up" if credit < BROKE else None
+
+    dry = None  # nothing runs past the balance here
 
 
 class Azure:
@@ -428,7 +432,25 @@ class Azure:
         return self._do("group", "update", "-n", m["id"], "--tags", *self._tags(spec, m["nonce"], expires), "-o", "none")
 
     def broke(self, age):
-        return None
+        """In words, that the credit is spent; else None. Nothing stops there by itself: from then on the card pays."""
+        self.dry, name = None, self.venue["name"]
+        if not any(c.get("since") for c in self.venue.get("credit") or []):
+            return None  # the host has not said what there is
+
+        def read():  # one that fails is kept as well: Azure answers a few of these a minute, for everyone here
+            venue = copy.deepcopy(self.venue)  # what is used is taken off the amount in place
+            errors = pool.azure_live_credit(venue)
+            return {"entry": next((c for c in pool.live_credit(venue) if c.get("since")), None), "errors": errors}
+        got, _ = shared(f"{name}-credit", CREDIT_AGE, read)
+        entry, card = got["entry"], "use past it is charged to the card"
+        if not entry:
+            self.dry = f"the {name} credit has expired, and {card}"
+        elif time.time() - entry.get("read_at", 0) > pool.AZURE_COST_STALE:
+            self.dry = f"what is left of the {name} credit could not be read ({'; '.join(got['errors'])}), and {card}"
+        elif entry["usd"] <= entry["whole"] * pool.AZURE_RESERVE:
+            self.dry = (f"the {name} credit is spent but for ${entry['usd']:,.2f}, counting what runs there now, and {card}; "
+                        f"${entry['whole'] * pool.AZURE_RESERVE:,.2f} is kept back because its report runs a day late")
+        return self.dry
 
 
 def azure_sets_dump():
@@ -910,7 +932,7 @@ class Keeper:
     def feed(self, k, m):
         """Enough for the slots, plus what they get through between two visits, and never more than this machine's share.
         Long units wait here, where any machine can take them."""
-        if self.st.get("not_kept") or self.st.get("finishing"):
+        if self.st.get("not_kept") or self.st.get("finishing") or self.st.get("dry"):
             return
         usual, slots, ready = self.median(), m.get("slots") or 0, len(self.having("ready"))
         ahead = min(5000, math.ceil(slots * 25 / RUSH / max(usual, 0.05))) if usual is not None and usual < 600 else 0
@@ -931,8 +953,8 @@ class Keeper:
         cut = [k for k, m in self.having("booting", "ready", "cut") if m.get("listed") == "stopped"]
         broke = self.vendor.broke(5 if cut else 60)  # an old reading would have us buy just after it ran out
         if broke is not None:
-            self.once("broke", f"the {self.spec['venue']} balance is ${broke:.2f}: everything there is stopped until it is topped up", every=3600)
-        self.st["broke"] = broke
+            self.once("broke", broke, every=3600)
+        self.st.update(broke=broke, dry=self.vendor.dry)
         ready = self.having("ready")
         none_answers = all(m.get("silent") for _, m in ready)
         if ready and none_answers:
@@ -1001,7 +1023,7 @@ class Keeper:
                     self.end(k, "no answer for 24 h" if m.get("hushed") else "stopped for 24 h")
             elif unkept and m["phase"] == "ready" and t - unkept["since"] > HOME_LIMIT / RUSH and not m.get("running") and not m.get("queued"):
                 self.put_down(k, f"results cannot be written here ({unkept['why']}), and are still on it")
-            elif m["phase"] == "ready" and not m.get("silent") and not self.on(k) and not self.pending:
+            elif m["phase"] == "ready" and not m.get("silent") and not self.on(k) and (not self.pending or self.st["dry"]):
                 rested = min(m.get("idle", 0), (t - self.spec["wake"]) * RUSH)
                 if self.spec.get("once") and self.units:
                     self.end(k, "nothing left for it to do")
@@ -1150,6 +1172,8 @@ class Keeper:
                 self.st["finishing"] = ["failed", f"no machine was of use, and buying has stopped. The last one: {self.st.get('dud_why')}"]
             elif self.nothing_works and sp.get("once"):
                 self.st["finishing"] = ["failed", self.why_nothing_works()]
+            elif self.st.get("dry") and sp.get("once") and self.left and not self.st["on"]:
+                self.st["finishing"] = ["failed", f"{self.st['dry']}. {self.left} units are left: type the command again with --venue vast to run only those"]
             elif self.units and not self.left and sp.get("once"):
                 self.st["finishing"] = ["failed", f"{len(self.bad)} of {len(self.units)} units failed"] if self.bad else ["succeeded", None]
             elif t > sp["until"]:
@@ -1214,10 +1238,11 @@ class Keeper:
         unkept, self.st["halted"] = self.st.get("not_kept"), self.halted
         self.st["note"] = (f"results cannot be written here: {unkept['why']}. Mend that and type the command again" if unkept else
                            f"no more machines are bought: several in a row never became ready, or died before they gave anything. The last one: {self.st.get('dud_why')}" if self.hopeless else
-                           self.why_nothing_works() if self.halted else None)
+                           self.why_nothing_works() if self.halted else
+                           f"{self.st['dry']}. Nothing more is started" if self.st.get("dry") else None)
         down = [m for _, m in self.having("stopped")]
         waits = self.units and self.left and not (self.hopeless and not any(m.get("hushed") for m in down))
-        resting = (down and not ready and not moving and (unkept or not waits) and self.short() <= 0
+        resting = (down and not ready and not moving and (unkept or self.st.get("dry") or not waits) and self.short() <= 0
                    and all(m.get("listed") == "stopped" for m in down))  # seen, not hoped: it is charged for until then
         self.st["state"] = ("stopped" if resting else "running" if self.units and self.left and (ready or self.good) else "ready" if ready else "starting")
         if self.units and time.time() - self.said > 600 / RUSH and self.good:

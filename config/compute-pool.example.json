@@ -54,7 +54,7 @@
       "regions": ["eastus"],
       "cpu_regions": ["centralindia", "eastus2"],
       "cpu_only": true,
-      "gpu_jobs": {"region": "eastus", "group": "your-resource-group"},
+      "gpu_jobs": {"region": "eastus", "group": "your-resource-group", "cards": ["T4"]},
       "rents": "CPU VMs and GPU jobs (A100, T4) today; GPU VMs, Spot and pay-as-you-go, once the GPU quota is raised",
       "allowed": "see the subscription's terms",
       "credit": [
