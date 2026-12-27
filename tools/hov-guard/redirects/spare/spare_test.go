@@ -1854,6 +1854,67 @@ func TestHooksThatWaitShareAListing(t *testing.T) {
 	}
 }
 
+// A listing does not count for others when its hook left something, or when it seems to be of a
+// time to come: then the clock has been set back.
+func TestAListingThatDoesNotCount(t *testing.T) {
+	for name, state := range map[string]func(c *checkout){
+		"left":  func(c *checkout) { c.Seen, c.Left = time.Now().UnixNano(), true },
+		"clock": func(c *checkout) { c.Seen = time.Now().Add(time.Hour).UnixNano() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := shop(t)
+			around(t, "one", top, "touch a")
+			store, err := open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := folder(store, top)
+			free := lock(filepath.Join(dir, "lock"), 0)
+			put(t, top, "two.md", "notes")
+			done := make(chan string)
+			go func() { done <- After(Event{Session: "two", Command: "python3 notes.py", Cwd: top}) }()
+			time.Sleep(200 * time.Millisecond) // until it waits
+			c := &checkout{}
+			if err := json.Unmarshal([]byte(text(t, filepath.Join(dir, "state.json"))), c); err != nil {
+				t.Fatal(err)
+			}
+			c.dir = dir
+			state(c)
+			c.save()
+			free()
+			<-done
+			if kept := inStore(t, "two.md"); len(kept) != 1 {
+				t.Fatalf("kept %q", kept)
+			}
+		})
+	}
+}
+
+// A hook that has no time left for a new file says so to the next one.
+func TestAHookThatLeftSomething(t *testing.T) {
+	top := shop(t)
+	around(t, "one", top, "touch a")
+	left := func() bool {
+		store, _ := open()
+		c := &checkout{}
+		json.Unmarshal([]byte(text(t, filepath.Join(folder(store, top), "state.json"))), c)
+		return c.Left
+	}
+	old := working
+	working = -time.Second
+	t.Cleanup(func() { working = old })
+	put(t, top, "two.md", "notes")
+	around(t, "one", top, "touch b")
+	if !left() || len(inStore(t, "two.md")) != 0 {
+		t.Fatal("nothing left")
+	}
+	working = old
+	around(t, "one", top, "touch c")
+	if left() || len(inStore(t, "two.md")) != 1 {
+		t.Fatal("still left")
+	}
+}
+
 // noted makes an edit while another hook is at work, so that only a note of it is in the store.
 func noted(t *testing.T, top, agent, name, before, now string) (note string) {
 	t.Helper()
