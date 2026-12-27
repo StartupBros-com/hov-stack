@@ -833,7 +833,8 @@ func asked(v Verdict, list string) bool {
 	if v.Fixed || v.Reason == "" || list == "" {
 		return false
 	}
-	for _, item := range filepath.SplitList(list) {
+	home, _ := os.UserHomeDir()
+	for _, item := range Listed(list, home) {
 		if !filepath.IsAbs(item) {
 			continue
 		}

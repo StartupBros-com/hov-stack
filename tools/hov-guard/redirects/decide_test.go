@@ -875,6 +875,7 @@ func TestDecideInfrastructure(t *testing.T) {
 		{"a repository on purpose, with what a variable holds", "", `HOV_GUARD_REMOVE=example/site gh repo delete example/site $ALSO --yes --accept-cascading-deletion-of-private-forks=false`, ruleRepo, "", "override"},
 		{"a repository on purpose, its owner left out", "", "HOV_GUARD_REMOVE=site gh repo delete site --yes --accept-cascading-deletion-of-private-forks=false", ruleRepo, "", "override"},
 		{"a repository, in a container", "", "docker exec box gh repo delete example/site --yes", ruleRepo, "", "override"},
+		{"a repository nobody can name, on purpose", "", `HOV_GUARD_REMOVE="$R" gh repo delete "$R" --yes --accept-cascading-deletion-of-private-forks=false`, ruleRepo, "", "override"},
 		{"a repository on purpose, in a container", "", "HOV_GUARD_REMOVE=example/site docker exec box gh repo delete example/site --yes --accept-cascading-deletion-of-private-forks=false", "", "", ""},
 		{"this repository on purpose", "", "HOV_GUARD_REMOVE=example/site gh repo delete --yes --accept-cascading-deletion-of-private-forks=false", ruleRepo, "", "override"},
 		{"a repository on purpose, with its forks", "", "HOV_GUARD_REMOVE=example/site gh repo delete example/site --yes --accept-cascading-deletion-of-private-forks", ruleRepo, "", "fixed"},

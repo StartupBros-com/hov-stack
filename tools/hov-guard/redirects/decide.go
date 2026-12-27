@@ -399,9 +399,7 @@ func (d *decider) script(text string, sh *shell) {
 		return true
 	})
 	for _, w := range named {
-		if list, ok := d.path(w.Parts); ok {
-			d.purpose = append(d.purpose, list)
-		}
+		d.meant(w)
 	}
 	d.settle(file)
 	d.stmts(file.Stmts, sh)
@@ -1200,9 +1198,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		}
 	}
 	for _, w := range run.named {
-		if list, ok := d.path(d.filled(w, sh).Parts); ok {
-			d.purpose = append(d.purpose, list)
-		}
+		d.meant(d.filled(w, sh))
 	}
 	switch {
 	case run.name == "cd" || run.name == "pushd" || run.name == "popd":
@@ -2313,6 +2309,20 @@ func confinedFind(roots []string) bool {
 		}
 	}
 	return true
+}
+
+// meant takes in a value of HOV_GUARD_REMOVE. ~ and $HOME are filled in for every name
+// in it, and a name only the running shell knows is left out: it names nothing here.
+func (d *decider) meant(w *syntax.Word) {
+	list, ok := d.path(w.Parts)
+	if d.homeVar != "" && !d.homeless {
+		list, ok = d.handed(w.Parts, "")
+		names := slices.DeleteFunc(keep.Listed(list, d.homeVar), func(name string) bool { return strings.ContainsRune(name, elsewhere) })
+		list = strings.Join(names, string(filepath.ListSeparator))
+	}
+	if ok {
+		d.purpose = append(d.purpose, list)
+	}
 }
 
 // onPurpose reports a path the command itself lists in HOV_GUARD_REMOVE.

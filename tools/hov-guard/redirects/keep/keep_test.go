@@ -115,6 +115,7 @@ func newCheckout(t *testing.T, dir string) {
 func TestRemoval(t *testing.T) {
 	w, root := machine(t)
 	home := w.Home
+	t.Setenv("HOME", home)
 	a := home + "/SITES/repo-a"
 	w1 := a + "/.claude/worktrees/w1"
 	w4 := a + "/.claude/worktrees/w4"
@@ -220,6 +221,8 @@ func TestRemoval(t *testing.T) {
 		{name: "a checkout on purpose", operands: []string{a}, onPurpose: a},
 		{name: "a worktree on purpose", operands: []string{w1}, onPurpose: "/nowhere:" + w1},
 		{name: "a folder of checkouts on purpose", operands: []string{home + "/SITES/group"}, onPurpose: home + "/SITES/group"},
+		{name: "a checkout on purpose, ~ left in quotes", operands: []string{a}, onPurpose: "~/SITES/repo-a"},
+		{name: "another one on purpose, ~ left in quotes", operands: []string{a}, onPurpose: "~/SITES/repo-b", reason: Checkout, path: a},
 		{name: "another folder was the one asked for", operands: []string{a}, onPurpose: home + "/SITES/repo-b", reason: Checkout, path: a},
 		{name: "asking for one does not clear the other", operands: []string{a, home + "/SITES/repo-b"}, onPurpose: a, reason: Checkout, path: home + "/SITES/repo-b"},
 		{name: "nor the folder that holds it", operands: []string{home + "/SITES"}, onPurpose: a, reason: Checkouts, path: home + "/SITES"},

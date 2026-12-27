@@ -102,7 +102,7 @@ var madeAgain = regexp.MustCompile(`/(?:coverage|\.npm|\.cache|_cacache|logs?|re
 
 // farRemoval judges a removal on another machine by its path alone.
 func farRemoval(_ string, operands []string, onPurpose string) (v keep.Verdict) {
-	asked := filepath.SplitList(onPurpose)
+	asked := keep.Listed(onPurpose, farHome)
 	for _, path := range operands {
 		path = filepath.Clean(path)
 		switch data := (keep.Verdict{Reason: keep.Outside, Path: path}); {
