@@ -306,13 +306,14 @@ class Sets(unittest.TestCase):
         self.assertEqual(len(self.calls("create", "instance")), 2)
 
     def test_what_a_unit_saves_goes_with_it_to_another_machine(self):
-        self.cli("each", "s", "--gpu", "RTX_5090", "--detach", "--",
-                 'mkdir -p $OUT/save; echo x >> $OUT/save/n; for i in $(seq 40); do [ $(wc -l < $OUT/save/n) -ge 2 ] && exit 0; sleep 0.5; done; exit 9')
-        self.until(lambda: list((self.dir / "work/s-out/.saves").glob("*/n")), "its save at home")
+        (self.dir / "work/units.txt").write_text("save/n\nsave\n")  # a folder, and one file
+        self.cli("each", "s", "units.txt", "--gpu", "RTX_5090", "--count", "2", "--detach", "--",
+                 'mkdir -p $(dirname $OUT/{}); echo x >> $OUT/{}; for i in $(seq 60); do [ $(wc -l < $OUT/{}) -ge 2 ] && exit 0; sleep 0.5; done; exit 9')
+        saves = self.dir / "work/s-out/.saves"
+        self.until(lambda: list(saves.glob("*/save/n")) and [f for f in saves.glob("*/save") if f.is_file()], "both saves at home", 60)
         self.world(machines={})
         self.cli("wait", "s")
-        (rc, folder), = self.results().values()
-        self.assertEqual((rc, (folder / "save/n").read_text()), ("0", "x\nx\n"))
+        self.assertEqual(sorted((rc, (d / "save/n" if (d / "save").is_dir() else d / "save").read_text()) for rc, d in self.results().values()), [("0", "x\nx\n")] * 2)
 
     def test_units_that_fail_stop_the_list_early(self):
         out = self.cli("each", "s", self.units(50), "--gpu", "RTX_5090", "--count", "8", "--", "echo broken {}; exit 3", ok=6)
