@@ -532,7 +532,8 @@ def refill_line(name, credit, carries, rate):
         return (f"WARNING: rentals on {name} cost ${rate:.2f}/h and its automatic refills carry ${carries:.0f}/h at most. Rent nothing more there and end "
                 f"what you can: when the credit (${credit:.2f}) is gone, every rental stops, everyone's.")
     return (f"Room on {name}: about ${room:.2f}/h more. Its automatic refills carry ${carries:.0f}/h at most, and when the credit "
-            f"(${credit:.2f}) is gone every rental stops, everyone's.")
+            f"(${credit:.2f}) is gone every rental stops, everyone's. Downloads come out of it too and are not counted here: "
+            "at a host that charges $0.04/GB, 1 TB takes $40 at once.")
 
 
 def _vast_inventory(venue, noun, *args):

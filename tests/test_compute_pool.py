@@ -981,6 +981,7 @@ class ComputePoolCLI(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             return p.stdout
         self.assertIn("Room on vast: about $16.24/h more. Its automatic refills carry $40/h at most", said(autobill_amount=10.0, autobill_threshold=10.0))
+        self.assertIn("Downloads come out of it too", said(autobill_amount=10.0, autobill_threshold=10.0))
         self.assertIn("carry $40/h at most", said(autobill_amount=100.0, autobill_threshold=10.0), "a check adds nothing while the credit is over the threshold")
         self.assertIn("WARNING: rentals on vast cost $20.00/h and its automatic refills carry $20/h at most", said(autobill_amount=5.0, autobill_threshold=10.0))
         self.assertIn("vast credit: $5.65, 16m at this rate, and nothing refills it", said())
