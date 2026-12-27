@@ -84,7 +84,7 @@ func (v winValues) in(statement string, piped bool) string {
 
 // winWritten says that a statement is nothing but texts.
 func winWritten(statement string) bool {
-	_, end, ok := newWinReader(winValues{}, statement, false).list(0, 0)
+	_, end, ok := newWinReader(winValues{never: map[string]bool{}}, statement, false).list(0, 0)
 	return ok && strings.TrimSpace(statement[end:]) == ""
 }
 
