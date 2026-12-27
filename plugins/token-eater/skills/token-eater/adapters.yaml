@@ -45,7 +45,8 @@ adapters:
     invoke: "codex exec -s workspace-write --output-schema {schema_file} -o {result_file} - < {prompt_file}"
     structured_output: "--output-schema (hard)"
     result_capture: "file:{result_file}"
-    circuit_breaker: "(usage limit reached|rate.?limit|429 too many requests)"
+    # Only in the last `ERROR: ` line of a run that exited non-zero: codex echoes the prompt to stderr.
+    circuit_breaker: "(usage limit|rate.?limit|quota exceeded|exceeded your current quota|429 too many requests)"
     balance_signal: "onwatch"       # optional; only scripts/onwatch-usage.sh codex + stop_when_low use it
 
   - id: claude

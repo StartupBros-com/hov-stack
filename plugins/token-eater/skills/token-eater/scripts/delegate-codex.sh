@@ -31,7 +31,7 @@ command -v codex >/dev/null || { echo '{"adapter":"codex","ok":false,"error":"co
 WT="$(cd "$WT" && pwd)"
 RUNDIR="$(mktemp -d -t te-codex-XXXXXX)" || { echo '{"adapter":"codex","ok":false,"error":"could not create a run directory"}'; exit 2; }
 RESULT="$RUNDIR/result.json"; STDOUT="$RUNDIR/stdout.log"; ERRLOG="$RUNDIR/stderr.log"
-CB_REGEX='(usage limit reached|rate.?limit|429 too many requests|All accounts are temporarily unavailable)'
+CB_REGEX='(usage limit|rate.?limit|quota exceeded|exceeded your current quota|429 too many requests|All accounts are temporarily unavailable)'
 
 # --- run the codex contract, cwd = worktree (output-schema only if supplied) ---
 SCHEMA_ARGS=(); [ -n "$SCHEMA" ] && SCHEMA_ARGS=(--output-schema "$SCHEMA")
@@ -40,15 +40,31 @@ set +e
 CODEX_EXIT=$?
 set -e
 
-# --- circuit breaker: credit/rate-limit signal anywhere in output ---
-if grep -qiE "$CB_REGEX" "$STDOUT" "$ERRLOG" 2>/dev/null; then
+# Why did it fail? codex echoes the whole prompt and the model's prose to stderr, and both may
+# speak of rate limits, so a run that finished is never searched. codex-cli 0.180.0 exits 1 on a
+# 400, 401, 429, 503 or a used-up plan, and its last "ERROR: " line is the reason. Without such a
+# line, take whatever it printed that is not the prompt.
+WHY=""
+if [ "$CODEX_EXIT" -ne 0 ]; then
+  WHY="$(grep '^ERROR: ' "$ERRLOG" | tail -n 1 || true)"
+  WHY="${WHY#ERROR: }"
+  [ -n "$WHY" ] || WHY="$(cat "$STDOUT" "$ERRLOG" | grep -vxFf "$PROMPT" || true)"
+fi
+
+# Circuit breaker: credit or rate-limit signal in a failed run's error.
+if grep -iE "$CB_REGEX" >/dev/null <<< "$WHY"; then
   printf '{"adapter":"codex","ok":false,"circuit_breaker":true,"codex_exit":%s,"summary":"codex signalled credit/rate-limit exhaustion"}\n' "$CODEX_EXIT"
   exit 3
 fi
 
 # --- non-zero exit without a circuit-breaker match is an invoke/CLI failure ---
 if [ "$CODEX_EXIT" -ne 0 ] && [ ! -s "$RESULT" ]; then
-  printf '{"adapter":"codex","ok":false,"codex_exit":%s,"summary":"codex exited %s with no result; see %s"}\n' "$CODEX_EXIT" "$CODEX_EXIT" "$ERRLOG"
+  if command -v jq >/dev/null; then
+    jq -n --argjson exit "$CODEX_EXIT" --arg why "$WHY" --arg log "$ERRLOG" \
+      '{adapter:"codex", ok:false, codex_exit:$exit, summary:("codex exited \($exit) with no result: " + $why[0:300] + "; see " + $log)}'
+  else
+    printf '{"adapter":"codex","ok":false,"codex_exit":%s,"summary":"codex exited %s with no result; see %s"}\n' "$CODEX_EXIT" "$CODEX_EXIT" "$ERRLOG"
+  fi
   exit 2
 fi
 

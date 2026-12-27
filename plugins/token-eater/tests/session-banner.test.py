@@ -89,11 +89,10 @@ def main():
             assert BANNER.encode() not in body
         if existing == '0':
             assert args.startswith(b'pr\0create\0') and b'--draft\0' in args
-        elif tier != 'soft' or (existing != 'failed' and b'could not machine-verify this change' in current):
+        elif tier != 'soft' or existing == 'failed' or b'could not machine-verify this change' in current:
             assert args == b''
         else:
-            expected_current = b'' if existing == 'failed' else current.rstrip(b'\n')
-            expected = (BANNER + '\n\n').encode() + expected_current
+            expected = (BANNER + '\n\n').encode() + current.rstrip(b'\n')
             assert args.endswith(b'--body\0' + expected + b'\0')
         if narrative:
             assert narrative + b'\n---\n' in body
@@ -105,7 +104,7 @@ def main():
     # A service that failed after committing: the draft says so first and claims no self-review,
     # an existing PR gets each missing banner once, and the error text never reaches either.
     for tier, existing, current in itertools.product(
-            ['soft', 'explicit'], ['0', '1'],
+            ['soft', 'explicit'], ['0', '1', 'failed'],
             [b'Human-edited body', UNFINISHED.encode() + b'\n\nx', BANNER.encode() + b'\n\nx',
              (UNFINISHED + '\n\n' + BANNER + '\n\nx').encode()]):
         body, args, _ = exercise(ROOT, tier, existing, b'Story\n', current, invoke_ok='0')
@@ -113,6 +112,8 @@ def main():
         assert body.startswith((UNFINISHED + '\n\n').encode() + soft), body
         assert b'Self-reviewed by the same model' not in body
         assert b'10.0.0.1' not in body + args
+        if existing == 'failed':
+            assert args == b'', args  # an unreadable body is never overwritten
         if existing == '1':
             want = b''
             if UNFINISHED.encode() not in current:

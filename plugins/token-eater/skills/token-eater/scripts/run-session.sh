@@ -588,7 +588,8 @@ elif [ "$GATE_TIER" = soft ] || [ "${INVOKE_OK:-1}" = 0 ]; then
   # A PR already existed (a retry, or one a worker opened despite the recipe). We won't clobber a
   # human-edited body, but the banners are a SAFETY invariant - ensure each that applies is present,
   # prepending it only if it isn't already there.
-  _cur="$(gh pr view "$PR_URL" --repo "$ORIGIN_SLUG" --json body --jq '.body' 2>/dev/null || true)"
+  # A body we could not read is left alone: writing one would replace what is there with the banner.
+  _marked=1; _cur="$(gh pr view "$PR_URL" --repo "$ORIGIN_SLUG" --json body --jq '.body' 2>/dev/null)" || _marked=0
   _new="$_cur"
   if [ "$GATE_TIER" = soft ]; then
     case "$_cur" in *"could not machine-verify this change"*) : ;; *) _new="$SOFT_GATE_BANNER
@@ -600,8 +601,11 @@ $_new" ;; esac
 
 $_new" ;; esac
   fi
-  if [ "$_new" != "$_cur" ]; then   # every banner already present - leave the body as-is
-    gh pr edit "$PR_URL" --repo "$ORIGIN_SLUG" --body "$_new" >/dev/null 2>&1 || true
+  if [ "$_marked" = 1 ] && [ "$_new" != "$_cur" ]; then   # equal: every banner is there already
+    gh pr edit "$PR_URL" --repo "$ORIGIN_SLUG" --body "$_new" >/dev/null 2>&1 || _marked=0
+  fi
+  if [ "$_marked" = 0 ]; then
+    echo "token-eater: could not put the warning on $PR_URL - treat that PR as unverified." >&2
   fi
 fi
 [ -z "$PR_URL" ] && { echo "token-eater: changes ready but could not open a PR (see $LOG/pr.log). Branch kept: $BRANCH"; exit 5; }
@@ -624,7 +628,7 @@ if [ "$GATE_TIER" = soft ]; then
 else
   echo "  gate:     GREEN ($COMMITS commit/s, $GATE_TIER: $GATE)"
 fi
-[ "$INVOKE_OK" = 0 ] && echo "  service:  $SERVICE did not finish cleanly${INVOKE_WHY:+: $INVOKE_WHY}; the PR says so"
+[ "$INVOKE_OK" = 0 ] && echo "  service:  $SERVICE did not finish cleanly${INVOKE_WHY:+: $INVOKE_WHY}"
 [ -n "$SPEND_LINE" ] && echo "$SPEND_LINE"
 echo "  review:   run /ce-code-review + your frontier-model review on the PR before merging."
 echo "  worktree: $WORKTREE (remove with: bash $HERE/wt.sh cleanup $REPO $WORKTREE keep)"

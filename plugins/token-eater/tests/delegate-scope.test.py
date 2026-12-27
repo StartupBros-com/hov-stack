@@ -108,6 +108,15 @@ GOOD_RUN = {"type": "result", "subtype": "success", "is_error": False, "duration
             "session_id": "0b7d4290-1429-4a6e-b429-9c0e1f2a3b4c", "total_cost_usd": 0.1429,
             "result": "Read the rate limit and usage limit handling. Nothing to change."}
 
+# codex-cli 0.180.0 echoes the prompt to stderr before anything else. This one speaks of limits, as
+# token-eater's own recipe does.
+PROMPT_TEXT = "Dispatch them serially - see the rate-limit rule.\nOn a usage limit or 429 Too Many Requests, wait.\n"
+
+
+def codex_log(*lines):
+    return "OpenAI Codex v0.180.0\n--------\nuser\n" + PROMPT_TEXT + "\n" + "".join(x + "\n" for x in lines)
+
+
 # (adapter, stdout, stderr, exit of the CLI) -> exit of the runner, text its summary holds
 OUTCOMES = {
     "outage": ("claude", claude_failure(503, "API Error: 503 upstream unavailable."), "", 1, 2, "503 upstream unavailable"),
@@ -123,6 +132,13 @@ OUTCOMES = {
     "limit named on stderr": ("claude", "", "error 429.\n", 1, 3, ""),
     "good run that mentions limits": ("claude", json.dumps(GOOD_RUN), "", 0, 0, "no changes"),
     "good run after a retry notice": ("claude", json.dumps(GOOD_RUN), "429, retrying\n", 0, 0, "no changes"),
+    "codex: good run": ("codex", "Read the rate limit handling.", codex_log("codex", "Read the rate limit handling.", "tokens used", "2"), 0, 0, "no changes"),
+    "codex: outage": ("codex", "", codex_log("ERROR: Reconnecting... 1/1", "ERROR: unexpected status 503 Service Unavailable: upstream unavailable, url: http://127.0.0.1:8811/v1/responses"), 1, 2, "503 Service Unavailable"),
+    "codex: outage after talk of limits": ("codex", "", codex_log("codex", "I read the rate limit code.", "ERROR: unexpected status 401 Unauthorized: Incorrect API key provided"), 1, 2, "401 Unauthorized"),
+    "codex: rate limit": ("codex", "", codex_log("ERROR: exceeded retry limit, last status: 429 Too Many Requests. Try again later."), 1, 3, ""),
+    "codex: plan used up": ("codex", "", codex_log("ERROR: You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at 2:33 PM."), 1, 3, ""),
+    "codex: no credit": ("codex", "", codex_log("ERROR: Quota exceeded. Check your plan and billing details."), 1, 3, ""),
+    "codex: killed, no error line": ("codex", "", codex_log("turn interrupted"), 1, 2, "turn interrupted"),
     "grok: 429 inside longer values": ("grok", '{"sessionId":"0b7d4290-1429-4a6e-b429-9c0e1f2a3b4c","ms":14290,"usd":0.429}', "", 0, 0, "no changes"),
     "grok: (429)": ("grok", '{"error":"request failed (429)"}', "", 1, 3, ""),
     "grok: 429 at the end of a sentence": ("grok", "", "server said 429.\n", 1, 3, ""),
@@ -229,8 +245,10 @@ def main():
                 exercise(tmp / kind, str(allow), mode, EXPECTED[kind], EXPECTED[kind])
 
         # A run that failed is never "nothing to change", and a good one is never a rate limit.
+        limits_prompt = tmp / "limits-prompt"
+        limits_prompt.write_text(PROMPT_TEXT)
         for name, (adapter, out, err, cli_exit, want, says) in OUTCOMES.items():
-            got = run([bash, str(ROOT / SCRIPT_DIR / f"delegate-{adapter}.sh"), str(tmp / "clean"), str(prompt), "", ""],
+            got = run([bash, str(ROOT / SCRIPT_DIR / f"delegate-{adapter}.sh"), str(tmp / "clean"), str(limits_prompt), "", ""],
                       dict(env, STUB_MODE="literal", STUB_STDOUT=out, STUB_STDERR=err, STUB_EXIT=str(cli_exit)))
             body = json.loads(got.stdout)
             assert got.returncode == want, (name, got.returncode, body, got.stderr)
