@@ -37,6 +37,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from fnmatch import fnmatch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -472,6 +473,10 @@ class NotKept(Exception):
     """Results could not be written on this side."""
 
 
+class Partly(Exception):
+    """Something of what was asked for could not be copied."""
+
+
 def plain(r):
     """A machine's answer with every value of the kind it must be, so that nothing odd gets into the state."""
     setup = r["setup"]
@@ -713,10 +718,30 @@ class Keeper:
                                input="".join(f"{n}\n" for n in only or []), capture_output=True, text=True, errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
             raise Unreachable("a copy took over an hour") from None
-        if only is not None and p.returncode in (3, 11, 23):  # a full disk here, or a file that could not be copied: not a silent machine
-            raise NotKept(next((ln for ln in p.stderr.splitlines() if ln.startswith("rsync:")), "") or f"rsync exit {p.returncode}")
+        if only is not None and p.returncode in (3, 11, 23):  # not a silent machine: a full disk here, or a file that cannot be copied
+            raise (Partly if p.returncode == 23 else NotKept)(next((ln for ln in p.stderr.splitlines() if ln.startswith("rsync:")), "")[:300] or f"rsync exit {p.returncode}")
         if p.returncode not in (0, 24):  # 24: a file went away while it was read
             raise Unreachable(pool.last_line(p.stderr) or f"rsync exit {p.returncode}")
+
+    def collect(self, host, into, uids):
+        """Finished units, into a folder of ours. Gives back those of which something could not be copied: that is the unit's
+        failure, and holds up no other."""
+        try:
+            self.rsync(f"{host}:.pool/done/", f"{into}/", only=uids)
+            return []
+        except Partly as exc:
+            probe = into / ".probe"
+            probe.write_bytes(bytes(1 << 16))  # an OSError here says that it is this disk after all
+            probe.unlink()
+            if len(uids) > 1:
+                half = len(uids) // 2
+                return self.collect(host, into, uids[:half]) + self.collect(host, into, uids[half:])
+            there = into / uids[0]
+            if there.is_dir():
+                (there / "rc").write_text("23\n")
+                with contextlib.suppress(OSError), open(there / "log", "a", encoding="utf-8") as f:
+                    f.write(f"\ncompute-pool: not everything it wrote could be copied home: {exc}\n")
+            return uids
 
     def visit(self, k, ask, digest, units, kit):
         """Runs in a thread, and touches no state: the kit there if it is not, one exchange, and what is finished brought home."""
@@ -735,13 +760,15 @@ class Keeper:
             if done:
                 into = self.incoming / k
                 into.mkdir(parents=True, exist_ok=True)
-                self.rsync(f"{host}:.pool/done/", f"{into}/", only=done)
+                partly = self.collect(host, into, done)
+                reply["done"] = [[u, 23 if u in partly else rc, s] for u, rc, s in reply["done"]]
                 for uid in done:
                     if not (into / uid).is_dir():
                         raise Unreachable(f"unit {units[uid][0]} finished and did not arrive")
             for uid in [u for u in reply["saves"] if u in units] if ask.get("fetch_saves") else []:
                 (self.out / ".saves" / uid).mkdir(parents=True, exist_ok=True)
-                self.rsync(f"{host}:.pool/work/{uid}/save/", f"{self.out}/.saves/{uid}/", only=["."])
+                with contextlib.suppress(Partly):  # it is being written, or was just replaced: the next visit has it
+                    self.rsync(f"{host}:.pool/work/{uid}/save/", f"{self.out}/.saves/{uid}/", only=["."])
         except (NotKept, OSError) as exc:
             reply["not_kept"] = str(exc)[:300]
         return {**reply, "digest": digest}
@@ -1090,10 +1117,9 @@ class Keeper:
             return False
         self.st["state"], self.st["reason"] = self.st["finishing"]
         self.log(f"{self.st['state']}" + (f": {self.st['reason']}" if self.st["reason"] else "") + f". ${self.st['spent']:.2f} in all")
-        if not self.machines:
-            for left in (*self.home.dir.glob("kit-*"), self.home.dir / "given", *([self.incoming] if self.out else [])):
-                with contextlib.suppress(OSError):
-                    clear(left)
+        if not self.machines and self.out:
+            with contextlib.suppress(OSError):
+                clear(self.incoming)
         return True
 
     @property
@@ -1166,7 +1192,12 @@ def keep(name):
                 time.sleep(20 / RUSH)
                 continue
             with held(home.dir / "spec.lock"):  # a command given while this one was leaving would wake nobody
-                if home.spec()["asked"] == home.state().get("asked"):
+                st = home.state()
+                if home.spec()["asked"] == st.get("asked"):
+                    if st.get("state") in FINAL and not st.get("machines"):
+                        for kit in (*home.dir.glob("kit-*"), home.dir / "given"):  # under this lock, no new command needs them
+                            with contextlib.suppress(OSError):
+                                clear(kit)
                     fcntl.flock(mine, fcntl.LOCK_UN)
                     return 0
 
@@ -1307,11 +1338,14 @@ def digest_of(kit, setup):
     if kit:
         for folder, dirs, files in os.walk(kit):
             dirs.sort()
-            for name in sorted(files):
+            for name in sorted(dirs + files):
                 path = os.path.join(folder, name)
-                if not os.path.isfile(path):
+                link = os.readlink(path) if os.path.islink(path) else ""
+                if not link and not os.path.isfile(path):
                     continue
-                h.update(f"{os.path.relpath(path, kit)}\0{os.path.getsize(path)}\0".encode())
+                h.update(f"{os.path.relpath(path, kit)}\0{link}\0{0 if link else os.path.getsize(path)}\0{not link and os.access(path, os.X_OK)}\0".encode())
+                if link:
+                    continue
                 with open(path, "rb") as f:
                     for block in iter(lambda: f.read(1 << 20), b""):
                         h.update(block)
@@ -1326,9 +1360,16 @@ def snapshot(home, kit, setup):
     fresh = home.dir / "kit.new"
     clear(fresh)
     fresh.mkdir(parents=True)
-    p = subprocess.run(["rsync", "-a", "--copy-unsafe-links", *[f"--exclude={x}" for x in LEFT_HOME], f"{kit}/", f"{fresh}/"], capture_output=True, text=True)
+    p = subprocess.run(["rsync", "-a", "--safe-links", *[f"--exclude={x}" for x in LEFT_HOME], f"{kit}/", f"{fresh}/"], capture_output=True, text=True, errors="replace")
     if p.returncode:
         raise pool.UsageError(f"--kit {kit} could not be copied: {pool.last_line(p.stderr)}")
+    links = []
+    for folder, dirs, files in os.walk(kit):
+        dirs[:], files = ([n for n in some if not any(fnmatch(n, x) for x in LEFT_HOME)] for some in (dirs, files))
+        links += [r for r in (os.path.relpath(os.path.join(folder, n), kit) for n in dirs + files) if os.path.islink(os.path.join(kit, r)) and not os.path.lexists(fresh / r)]
+    if links:  # what they point at may be private, and nobody named it
+        print(f"compute-pool: left out of the kit, because they point outside it: {', '.join(links[:5])}{f' and {len(links) - 5} more' if len(links) > 5 else ''}. "
+              "Copy in what the work needs", file=sys.stderr)
     digest = digest_of(fresh, setup)
     final = home.dir / f"kit-{digest}"
     if final.exists():
@@ -1339,7 +1380,6 @@ def snapshot(home, kit, setup):
 
 
 def left_home(kit):
-    from fnmatch import fnmatch
     return sorted(n for n in os.listdir(kit) if any(fnmatch(n, p) for p in LEFT_HOME[4:])) if kit else []
 
 
@@ -1370,9 +1410,10 @@ def wanted(args, old, name):
         names = []
         for one in args.gpu.split(","):
             names += pool.gpu_family(one)[1]
-        spec.update(gpu=names, count=args.count or 1, at_least=args.at_least or 1)
+        same = not fresh and bool(old["gpu"])  # typed again, with nothing said of the size: it stays
+        spec.update(gpu=names, count=args.count or (old["count"] if same else 1), at_least=args.at_least or (old["at_least"] if same else 1))
     elif args.cores:
-        spec.update(gpu=None, count=args.cores, at_least=args.at_least or min(args.cores, 16))
+        spec.update(gpu=None, count=args.cores, at_least=args.at_least or (min(args.cores, old["at_least"]) if not fresh and not old["gpu"] else min(args.cores, 16)))
     elif args.count:
         spec["count"] = args.count
     if spec["at_least"] > spec["count"]:
@@ -1501,6 +1542,8 @@ def cmd_up(args):
     def change(old):
         spec, fresh = wanted(args, old, name)
         spec.update(up=spec["asked"], once=False)  # start all of them, and keep them when a list is done
+        if not fresh and spec.get("list") and spec["digest"] != old["digest"]:
+            drop_rest(Home(name), old, spec)
         for line in spare(name, spec) if fresh else []:
             print(line, file=sys.stderr)
         return spec, fresh, []
@@ -1529,6 +1572,16 @@ def read_units(args):
     return [(ln, ln if not template else template.replace("{}", ln) if "{}" in template else f"{template} {ln}") for ln in lines]
 
 
+def drop_rest(home, old, spec, named=()):
+    """The units so far count only if they succeeded: with another kit they would write other results into the same folders."""
+    ends = home.lines()
+    spec["list"] = {**spec["list"], "at": ends, "from": ends, "added": secrets.token_hex(4)}
+    gone = [u for u, (_, _, rc, _) in home.units(old).items() if rc != 0 and u not in named]
+    if gone:
+        print(f"compute-pool: {len(gone)} unfinished units of the earlier command are dropped, because "
+              + ("the kit or setup changed" if old["digest"] != spec["digest"] else "none of them worked"), file=sys.stderr)
+
+
 def cmd_each(args):
     name = check_name(args.name)
     commands, at = read_units(args), logged(name)
@@ -1553,12 +1606,10 @@ def cmd_each(args):
         for line, cmd in commands:  # the same command with the same kit is the same unit, and is not run twice
             uid = hashlib.sha256(json.dumps([cmd, spec["digest"]]).encode()).hexdigest()[:16]
             new[uid] = [uid, f"{re.sub(r'[^A-Za-z0-9._=-]+', '_', line or name).strip('_.')[:60] or 'unit'}-{uid[:8]}", cmd]
-        ends, over = 0 if fresh else home.lines(), bool(listing) and (old["digest"] != spec["digest"] or bool(home.state().get("halted")))
-        spec["list"].update({"at": ends, "from": ends if over else listing.get("from", 0)})
-        gone = [u for u, (_, _, rc, _) in home.units(old).items() if rc != 0 and u not in new] if over else []
-        if gone:
-            print(f"compute-pool: {len(gone)} unfinished units of the earlier command are dropped, because "
-                  + ("the kit or setup changed" if old["digest"] != spec["digest"] else "none of them worked"), file=sys.stderr)
+        if listing and (old["digest"] != spec["digest"] or home.state().get("halted")):
+            drop_rest(home, old, spec, new)
+        else:
+            spec["list"].update({"at": 0 if fresh else home.lines(), "from": listing.get("from", 0)})
         return spec, fresh, list(new.values())
 
     spec = begin(name, change)

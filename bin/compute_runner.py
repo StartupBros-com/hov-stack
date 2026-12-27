@@ -85,6 +85,27 @@ def clear(folder):
     shutil.rmtree(folder, ignore_errors=True)
 
 
+def open_up(folder):
+    """What a unit left goes home over a login that may not be its user's: it can have used sudo, or taken permissions away."""
+    def shut():
+        left = False
+        for inner, dirs, files in os.walk(folder):
+            for name in dirs + files:
+                path, need = os.path.join(inner, name), os.R_OK | (os.W_OK | os.X_OK if name in dirs else 0)
+                if not os.path.islink(path) and not os.access(path, need):
+                    try:
+                        os.chmod(path, 0o700 if name in dirs else 0o600)
+                    except OSError:
+                        left = True
+        return left
+    if shut() and os.getuid():
+        try:
+            subprocess.call(["sudo", "-n", "chown", "-R", str(os.getuid()), folder], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+        shut()
+
+
 def names(folder):
     try:
         return sorted(n for n in os.listdir(at(folder)) if not n.endswith(".new"))
@@ -274,6 +295,7 @@ def step(conf, n_gpus, n_cores):
                 write(os.path.join(folder, "rc"), "137\n")
         unit["seconds"] = round(max(0, os.stat(os.path.join(folder, "rc")).st_mtime - (unit.get("began") or time.time())), 1)
         write(os.path.join(folder, "unit.json"), json.dumps(unit))
+        open_up(folder)
         clear(at("done", uid))
         os.rename(folder, at("done", uid))
     if (read(at("setup.rc")) or "0").strip() == "0":

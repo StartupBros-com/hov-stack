@@ -357,11 +357,11 @@ class Sets(unittest.TestCase):
         kit = self.dir / "work/kit"
         kit.mkdir()
         (kit / "v").write_text("A")
-        words = ("each", "s", self.units(5), "--gpu", "RTX_5090", "--count", "2", "--kit", "kit", "--detach", "--", "sleep 0.8; cp v $OUT/v; : {}")
+        words = ("each", "s", self.units(9), "--gpu", "RTX_5090", "--count", "2", "--kit", "kit", "--detach", "--", "sleep 1; cp v $OUT/v; : {}")
         self.cli(*words)
         (kit / "v").write_text("B")  # edited while it runs: the second machine is not there yet
         self.cli("wait", "s")
-        self.assertEqual([(d / "v").read_text() for _, d in self.results().values()], ["A"] * 5)
+        self.assertEqual([(d / "v").read_text() for _, d in self.results().values()], ["A"] * 9)
         self.assertEqual(len(self.calls("create", "instance")), 2)
 
     def test_a_changed_kit_drops_what_had_not_finished(self):
@@ -376,6 +376,43 @@ class Sets(unittest.TestCase):
         got = [(d / "v").read_text() for d in (self.dir / "work/s-out").iterdir()]
         self.assertEqual(got.count("B"), 6)
         self.assertLess(got.count("A"), 6)
+
+    def test_a_kit_changed_with_up_does_not_mix_results(self):
+        kit = self.dir / "work/kit"
+        kit.mkdir()
+        (kit / "v").write_text("A")
+        words = ("--", "sleep 1; cp v $OUT/v; echo {} >> $HOSTDIR/../../ran")
+        self.cli("each", "s", self.units(6), "--gpu", "RTX_5090", "--kit", "kit", "--detach", *words)
+        self.until(self.results, "a first result")
+        (kit / "v").write_text("B")
+        self.assertRegex(self.cli("up", "s", "--kit", "kit"), "unfinished units of the earlier command are dropped, because the kit")
+        self.cli("each", "s", "units.txt", *words)
+        got = {d.name: (d / "v").read_text() for d in (self.dir / "work/s-out").glob("[!.]*")}
+        self.assertEqual(list(got.values()).count("B"), 6)
+        self.assertEqual(len({n.rsplit("-", 1)[0] for n, v in got.items() if v == "B"}), 6, "one folder for each line")
+        self.assertLess(list(got.values()).count("A"), 6)
+
+    def test_a_script_made_executable_is_another_kit(self):
+        kit = self.dir / "work/kit"
+        kit.mkdir()
+        (kit / "t.sh").write_text("#!/bin/sh\necho ok > $OUT/a\n")
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "off")
+        self.cli("each", "s", "--kit", "kit", "--", "./t.sh", ok=1)
+        (kit / "t.sh").chmod(0o755)
+        self.cli("each", "s", "--kit", "kit", "--", "./t.sh")
+        self.assertEqual(sorted(p.read_text().strip() for p in (self.dir / "work/s-out").glob("*/rc")), ["0", "126"])
+
+    def test_a_link_out_of_the_kit_is_not_followed(self):
+        (self.dir / "private").mkdir()
+        (self.dir / "private/token").write_text("PRIVATE")
+        kit = self.dir / "work/kit"
+        kit.mkdir()
+        (kit / "conf").symlink_to(self.dir / "private")
+        (kit / "one").write_text("inside")
+        (kit / "two").symlink_to("one")
+        said = self.cli("each", "s", "--gpu", "RTX_5090", "--kit", "kit", "--", "cat two conf/token > $OUT/a 2>/dev/null; true")
+        self.assertRegex(said, 'left out of the kit, because they point outside it: conf\\.')
+        self.assertEqual([(d / "a").read_text() for _, d in self.results().values()], ["inside"])
 
     def test_two_lists_may_write_to_one_folder(self):
         for name, cmd in (("one", "echo 1 > $OUT/a"), ("two", "echo 2 > $OUT/a")):
@@ -395,6 +432,27 @@ class Sets(unittest.TestCase):
     def test_a_unit_that_leaves_a_read_only_folder_is_brought_home_and_tried_again(self):
         self.cli("each", "s", self.units(1), "--gpu", "RTX_5090", "--", "echo x >> $HOSTDIR/../../ran; mkdir $OUT/d; touch $OUT/d/f; chmod a-w $OUT/d; exit 1", ok=6)
         self.assertEqual((self.dir / "ran").read_text().split(), ["x", "x"])
+
+    def test_a_result_nobody_may_read_comes_home_too(self):
+        self.cli("each", "s", self.units(3), "--gpu", "RTX_5090", "--", "echo {} > $OUT/a; mkdir $OUT/d; echo {} > $OUT/d/b; chmod 000 $OUT/a $OUT/d")
+        self.assertEqual([(d / "a").read_text() + (d / "d/b").read_text() for _, d in sorted(self.results().values(), key=lambda r: r[1])], ["0\n0\n", "1\n1\n", "2\n2\n"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads anything")
+    def test_a_file_that_cannot_be_copied_is_only_its_units_failure(self):
+        self.evil('''
+mem = W / "gave"; mem.touch(); d = home / ".pool/done"
+for u in ask.get("feed") or []:
+    (d / u["id"]).mkdir(parents=True, exist_ok=True); (d / u["id"] / "rc").write_text("0"); (d / u["id"] / "a").unlink(missing_ok=True); (d / u["id"] / "a").write_text("r")
+    if u["cmd"].endswith(": 2"): (d / u["id"] / "a").chmod(0)
+    mem.write_text(mem.read_text() + u["id"] + " ")
+r["done"] = [[u, 0, 1] for u in dict.fromkeys(mem.read_text().split()) if u not in ask["forget"]]
+mem.write_text("".join(u + " " for u, _, _ in r["done"]))
+''')
+        said = self.cli("each", "s", self.units(5), "--gpu", "RTX_5090", "--", "true; : {}", ok=6)
+        self.assertIn("1 of 5 units failed", said)
+        self.assertNotIn("cannot be written here", said)
+        self.assertEqual(sorted(rc for rc, _ in self.results().values()), ["0", "0", "0", "0", "23"])
+        self.assertTrue(any("not everything it wrote could be copied home: rsync:" in (d / "log").read_text() for rc, d in self.results().values() if rc == "23"))
 
     @unittest.skipIf(os.geteuid() == 0, "root writes anywhere")
     def test_results_that_cannot_be_written_here_stay_on_the_machine(self):
@@ -671,6 +729,9 @@ class Sets(unittest.TestCase):
     def test_a_set_asked_to_be_smaller_stops_a_machine(self):
         self.cli("up", "s", "--gpu", "RTX_5090", "--count", "3", "--idle", "off")
         self.until(lambda: len(self.having("ready")) == 3, "three ready")
+        self.cli("up", "s", "--gpu", "RTX_5090")  # says nothing of how many
+        time.sleep(2)
+        self.assertEqual(len(self.having("ready")), 3)
         self.cli("up", "s", "--count", "1")
         self.until(lambda: len(self.having("stopped")) == 2, "two put down")
         time.sleep(2)
