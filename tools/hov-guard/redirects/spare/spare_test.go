@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1803,6 +1804,114 @@ func TestThePauseAfterASlowListing(t *testing.T) {
 	c.Slow, listing = 0, old
 	if _, ok, _ := c.list(); !ok || c.Rest != 0 {
 		t.Fatalf("then %v, %v", ok, c.Rest)
+	}
+}
+
+// Hooks that wait for one another do not each ask Git for the same list. What every one of their
+// commands wrote is in the first list that begins after they came.
+func TestHooksThatWaitShareAListing(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	top := shop(t)
+	around(t, "one", top, "touch a")
+	bin, asked := t.TempDir(), filepath.Join(t.TempDir(), "asked")
+	script := "#!/bin/sh\ncase \"$*\" in *status*) echo x >> " + asked + ";; esac\nexec " + git + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	agents := []string{"two", "three", "four", "five"}
+	free := lock(filepath.Join(folder(store, top), "lock"), 0)
+	if free == nil {
+		t.Fatal("no lock")
+	}
+	var all sync.WaitGroup
+	for _, agent := range agents {
+		put(t, top, agent+".md", "notes of "+agent)
+		all.Go(func() { After(Event{Session: agent, Command: "python3 notes.py " + agent, Cwd: top}) })
+	}
+	time.Sleep(300 * time.Millisecond) // until they wait
+	free()
+	all.Wait()
+	for _, agent := range agents {
+		if kept := inStore(t, agent+".md"); len(kept) != 1 || kept[0] != "notes of "+agent {
+			t.Errorf("%s: kept %q", agent, kept)
+		}
+	}
+	if times := strings.Count(text(t, asked), "x"); times != 1 {
+		t.Errorf("asked Git %d times", times)
+	}
+	put(t, top, "six.md", "later")
+	After(Event{Session: "six", Command: "python3 notes.py six", Cwd: top})
+	if kept := inStore(t, "six.md"); len(kept) != 1 {
+		t.Errorf("then kept %q", kept)
+	}
+}
+
+// A listing does not count for others when its hook left something, or when it seems to be of a
+// time to come: then the clock has been set back.
+func TestAListingThatDoesNotCount(t *testing.T) {
+	for name, state := range map[string]func(c *checkout){
+		"left":  func(c *checkout) { c.Seen, c.Left = time.Now().UnixNano(), true },
+		"clock": func(c *checkout) { c.Seen = time.Now().Add(time.Hour).UnixNano() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := shop(t)
+			around(t, "one", top, "touch a")
+			store, err := open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := folder(store, top)
+			free := lock(filepath.Join(dir, "lock"), 0)
+			put(t, top, "two.md", "notes")
+			done := make(chan string)
+			go func() { done <- After(Event{Session: "two", Command: "python3 notes.py", Cwd: top}) }()
+			time.Sleep(200 * time.Millisecond) // until it waits
+			c := &checkout{}
+			if err := json.Unmarshal([]byte(text(t, filepath.Join(dir, "state.json"))), c); err != nil {
+				t.Fatal(err)
+			}
+			c.dir = dir
+			state(c)
+			c.save()
+			free()
+			<-done
+			if kept := inStore(t, "two.md"); len(kept) != 1 {
+				t.Fatalf("kept %q", kept)
+			}
+		})
+	}
+}
+
+// A hook that has no time left for a new file says so to the next one.
+func TestAHookThatLeftSomething(t *testing.T) {
+	top := shop(t)
+	around(t, "one", top, "touch a")
+	left := func() bool {
+		store, _ := open()
+		c := &checkout{}
+		json.Unmarshal([]byte(text(t, filepath.Join(folder(store, top), "state.json"))), c)
+		return c.Left
+	}
+	old := working
+	working = -time.Second
+	t.Cleanup(func() { working = old })
+	put(t, top, "two.md", "notes")
+	around(t, "one", top, "touch b")
+	if !left() || len(inStore(t, "two.md")) != 0 {
+		t.Fatal("nothing left")
+	}
+	working = old
+	around(t, "one", top, "touch c")
+	if left() || len(inStore(t, "two.md")) != 1 {
+		t.Fatal("still left")
 	}
 }
 

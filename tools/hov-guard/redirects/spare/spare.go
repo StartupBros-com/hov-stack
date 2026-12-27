@@ -132,6 +132,7 @@ type checkout struct {
 	Rest  time.Duration    `json:"rest,omitempty"`  // the last pause, while every listing takes too long
 	Filed []string         `json:"filed,omitempty"` // the notes on edits that the last hook has filed
 	Seen  int64            `json:"seen,omitempty"`  // the last listing
+	Left  bool             `json:"left,omitempty"`  // it left something new without a copy
 	Busy  []run            `json:"busy,omitempty"`  // the commands that have not come back
 	Did   []run            `json:"did,omitempty"`   // the ones that have, since the last listing
 	Here  map[string]int64 `json:"here,omitempty"`  // the sessions at work here, and when last
@@ -139,6 +140,7 @@ type checkout struct {
 	Link  bool             `json:"link,omitempty"`  // the folder is one by a link
 
 	dir   string
+	came  time.Time // when this hook came
 	until time.Time // when to leave the rest for the next command
 	bytes int64
 	names []string            // for a folder outside any checkout: what a delete names there
@@ -517,7 +519,7 @@ func each(ev Event, work func(store string, c *checkout)) {
 		if text, err := os.ReadFile(filepath.Join(dir, "state.json")); err == nil && json.Unmarshal(text, c) != nil {
 			*c = checkout{}
 		}
-		c.Top, c.dir, c.names, c.until = top, dir, one.names, start.Add(patience)
+		c.Top, c.dir, c.names, c.came, c.until = top, dir, one.names, start, start.Add(patience)
 		c.Files, c.Kept = renamed(c.Files, unescaped), renamed(c.Kept, unescaped)
 		if c.Here == nil {
 			c.Here = map[string]int64{}
@@ -1766,7 +1768,13 @@ func (c *checkout) copy(store, session string) {
 	if info, err := os.Lstat(c.Top); err == nil {
 		c.Link = info.Mode()&fs.ModeSymlink != 0
 	}
-	files, ok, whole := c.list()
+	var files []listedFile
+	ok, whole := false, false
+	// A listing that another hook began while this one waited for it has all that this one would find,
+	// unless that hook left something, or the clock has been set back since.
+	if c.names != nil || c.Left || c.Seen < c.came.UnixNano() || c.Seen > time.Now().UnixNano() {
+		files, ok, whole = c.list()
+	}
 	// On a busy machine that takes a while, and others go on. What a file has lost since settle
 	// looked is only in its copy, which is not to go before the two have been compared.
 	c.settle(Event{Session: session}, false)
@@ -1831,6 +1839,7 @@ func (c *checkout) copy(store, session string) {
 		limit = outside
 	}
 	began, made := c.began(store, session), map[string]bool{}
+	left := !whole
 	for _, one := range all {
 		was, had := c.Files[one.path]
 		if count == most || c.bytes+one.now.Size > limit {
@@ -1850,6 +1859,7 @@ func (c *checkout) copy(store, session string) {
 				c.bytes += was.Size
 				count++
 			}
+			left = left || !had
 			continue
 		}
 		one.now.By, one.now.Edit = was.By, one.edited || !ok && was.Edit
@@ -1867,6 +1877,7 @@ func (c *checkout) copy(store, session string) {
 			one.now.By = c.maker(one.path, one.now.Ctime, session)
 		}
 		if folders(c.Top, filepath.Join(c.dir, "files"), one.path, made) != nil || !c.take(one.path, one.now, one.info.Mode().Perm()) {
+			left = left || !had
 			continue
 		}
 		c.bytes += one.now.Size
@@ -1874,7 +1885,7 @@ func (c *checkout) copy(store, session string) {
 		added += one.now.Size
 	}
 	if ok {
-		c.Seen, c.Did = start.UnixNano(), nil
+		c.Seen, c.Did, c.Left = start.UnixNano(), nil, left
 	}
 	if added > 0 {
 		c.copied(store, added)
