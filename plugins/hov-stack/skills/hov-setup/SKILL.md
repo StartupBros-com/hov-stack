@@ -149,7 +149,7 @@ Ready means the detector reports it `installed` and a Python 3.12 or later is on
 
 ### synthetic-panel
 
-**Card:** Tells you which of your headlines, offers, email subjects or product ideas a simulated panel of your customers likes best. Claude writes each simulated customer's reaction, and synthetic-panel scores them on this computer, with no account or key. Free and open source, from StartupBros. It ranks your options against each other; it does not predict sales. The download is large: about 1.1 GB on a Mac and 1.3 GB on Linux, plus about 90 MB the first time it scores. Good for marketers testing copy.
+**Card:** Shows you how a simulated panel of your customers reacts to your headlines, offers, email subjects or product ideas, so you can fix objections before you launch. Claude writes each simulated customer's reaction, and synthetic-panel scores them on this computer, with no account or key. Free and open source, from StartupBros. It is for finding objections and ideas, not for picking a winner: on 98 published email tests, its top score did about as well as a coin flip. The download is large: about 1.1 GB on a Mac and 1.3 GB on Linux, plus about 90 MB the first time it scores. Good for marketers testing copy.
 
 Check:
 
@@ -170,7 +170,7 @@ Ready means the first prints its commands (`emit-prompts` and `score-reactions`)
    ```
 
 4. Run the check.
-5. Ask the user to type `/reload-skills` so this window picks up the new skill. Then tell them how to use it: type `/ce-synthetic-panel-beta`, and it asks about their customer and the options to compare.
+5. Ask the user to type `/reload-skills` so this window picks up the new skill. Then tell them how to use it: type `/ce-synthetic-panel-beta`, and it asks about their customer and the versions to react to.
 
 ### wacli
 
