@@ -480,7 +480,8 @@ SEARCH_HINT = ("vastai: one search returns a sample of the machines, at one kind
 
 
 CREATE_HINT = ("vastai: this machine is yours to label, watch and end. `compute-pool up NAME --gpu RTX_5090` rents one, keeps its lease, "
-               "stops it when idle and starts it again; `compute-pool each NAME units.txt ...` runs a list on several and brings the results home.")
+               "stops it when idle and starts it again; `compute-pool each NAME units.txt ...` runs a list on several and brings the results home. "
+               "The account's refills carry only so much an hour: `compute-pool ls` says how much more fits.")
 
 
 def hint_wanted(words, flags):

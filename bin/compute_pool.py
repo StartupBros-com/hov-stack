@@ -487,15 +487,52 @@ def parse_json(text):
 
 
 
-def vast_balance(venue):
-    rc, out, err = run(tool_argv(venue) + ["show", "user", "--raw"])
+VAST_REFILLS = 4  # an hour at most: of 86 refills on 2026-12-26 and -27, 84 came 1, 16, 31 or 46 minutes past the hour
+REFILL_SHARE = 0.9  # the rest is for what the hourly rates leave out: downloads, and the disks of stopped machines
+
+
+def vast_account(venue):
+    """(credit, the $/h its automatic refills can carry, error); None for the second when it has none, 0 when the last one failed.
+    One check adds one amount, and only when it finds the credit under the threshold, so what a quarter of an hour costs has
+    to stay under both. Past that the credit runs out and every rental stops: four times on 2026-12-25 and -26."""
+    rc, out, err = run(tool_argv(venue) + ["show", "user", "--raw"], timeout=60)
     if rc != 0:
-        return None, last_line(err) or f"exit {rc}"
+        return None, None, last_line(err) or f"exit {rc}"
     try:
         user = parse_json(out)
-        return float(user["credit"]), None
+        credit = float(user["credit"])
     except (ValueError, KeyError, TypeError) as exc:
-        return None, f"unexpected show user output ({exc.__class__.__name__})"
+        return None, None, f"unexpected show user output ({exc.__class__.__name__})"
+    refill = min(_float(user.get("autobill_amount")) or 0, _float(user.get("autobill_threshold")) or 0)
+    return credit, None if refill <= 0 else 0.0 if user.get("billing_failed") else VAST_REFILLS * refill, None
+
+
+def vast_balance(venue):
+    credit, _, err = vast_account(venue)
+    return credit, err
+
+
+def vast_limit(credit, carries):
+    """The $/h that all rentals on an account can come to without emptying it within a day; None when it has no automatic refills."""
+    return None if carries is None else carries * REFILL_SHARE + max(credit, 0) / 24
+
+
+def vast_on(r):
+    """Whether a machine in vast's list costs its hourly rate, or will as soon as it has started."""
+    return "stopped" not in (r.get("intended_status"), r.get("cur_state"))
+
+
+def refill_line(name, credit, carries, rate):
+    """What `ls` says about a prepaid account that rentals at `rate` $/h are drawing on."""
+    if not carries:
+        return (f"{'WARNING: the last refill of ' + name + ' failed. Its' if carries == 0 else name} credit: ${credit:.2f}" +
+                (f", {span(credit / rate * 3600)} at this rate" if rate else "") + ", and nothing refills it. At zero every rental there stops.")
+    room = vast_limit(credit, carries) - rate
+    if room <= 0:
+        return (f"WARNING: rentals on {name} cost ${rate:.2f}/h and its automatic refills carry ${carries:.0f}/h at most. Rent nothing more there and end "
+                f"what you can: when the credit (${credit:.2f}) is gone, every rental stops, everyone's.")
+    return (f"Room on {name}: about ${room:.2f}/h more. Its automatic refills carry ${carries:.0f}/h at most, and when the credit "
+            f"(${credit:.2f}) is gone every rental stops, everyone's.")
 
 
 def _vast_inventory(venue, noun, *args):
@@ -531,7 +568,7 @@ def vast_resources(venue):
             "ssh_urls": [f"ssh://root@{h.strip()}:{p}" for h, p in ((r.get("public_ipaddr"), port), (r.get("ssh_host"), relay)) if h and p],
             "where": r.get("geolocation") or "",
             "what": gpu + (" interruptible" if r.get("is_bid") else ""),
-            "state": state,
+            "state": state, "switched_on": vast_on(r),
             "num_gpus": int(gpus) if _reading(gpus) and gpus > 0 and gpus == int(gpus) and r.get("gpu_name") else None,
             "usd_per_hour": _rate(r.get("dph_total")),
             "started": _int(r.get("start_date")),
@@ -2301,6 +2338,15 @@ def cmd_ls(args):
     payload = {"resources": rows, "errors": errors, "exposure": groups, "scale_checks": scale, "as_of": t}
     if args.days:
         payload["usage"] = recent_usage(chosen, cost.window(t, args.days), errors)
+    refills = []
+    for v in (v for v in chosen if v["adapter"] == "vast"):
+        if any(e.startswith(f"{v['name']}: ") for e in errors):
+            continue  # what its rentals cost is not known
+        rate = sum(r["usd_per_hour"] or 0 for r in rows if r["venue"] == v["name"] and r["switched_on"])
+        credit, carries, err = vast_account(v)
+        payload.setdefault("prepaid", {})[v["name"]] = {"credit": credit, "refills_carry_usd_per_hour": carries, "rentals_usd_per_hour": round(rate, 4), "error": err}
+        refills.append(f"{v['name']} credit not read ({err}), so nothing here says whether its refills keep up." if err
+                       else refill_line(v["name"], credit, carries, rate))
     if args.json:
         _print_costs(payload)
         return 1 if errors else 0
@@ -2349,6 +2395,8 @@ def cmd_ls(args):
     if burn:
         print(f"Known burn: ${burn:.2f}/h in machine rates before credits. To expiry assumes no renewals or early stops;")
         print("  excludes unpriced rows, separate storage, network, model calls and time past expiry.")
+    for line in refills:
+        print(line)
     for g in groups:
         if g["priced"]:
             missing = g["without_future_expiry"]
