@@ -1932,9 +1932,10 @@ def listing_ends_first(ends, expires, running=True, in_set=False):
     if left <= 0:
         return f"its host's listing ended {span(left)} ago, so it may not start again"
     if not running:
-        return f"its host's listing ends in {span(left)}: start it before then for anything you still need from it"
+        how = "start its set (`compute-pool up NAME`)" if in_set else "start it"  # started by hand, the set stops it again
+        return f"its host's listing ends in {span(left)}: {how} before then for anything you still need from it"
     return (f"STOPS in {span(left)}, when its host's listing ends: "
-            + ("its set then moves the listed work, but not what you put on it yourself" if in_set else "copy its results off before then"))
+            + ("copy off what you put on it yourself before then; its set moves only listed work" if in_set else "copy its results off before then"))
 
 
 def _offer_ends(row, args):
