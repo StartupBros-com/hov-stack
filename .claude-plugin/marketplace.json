@@ -350,7 +350,7 @@
         "releaseTag": "hov-guard--v0.1.10"
       },
       "card": {
-        "tagline": "Claude Code, Codex, omp and agy \u00b7 Linux, macOS, WSL",
+        "tagline": "Claude Code, Codex, omp, agy \u00b7 Linux, macOS, WSL \u00b7 Claude Code on Windows",
         "rows": [
           "\ud83d\uded1 **It stops the commands you can't take back** \u00b7 a `terraform destroy` is refused, and so is an `rm -rf` that would take your home folder, also when a script runs it",
           "\u267b\ufe0f **A lost `.env` can come back** \u00b7 small files git doesn't hold are copied as you work; if one is deleted or wiped, the agent is told how to restore it",

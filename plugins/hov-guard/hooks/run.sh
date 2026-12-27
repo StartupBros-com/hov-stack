@@ -22,26 +22,31 @@ fi
 mode=$1 after=
 [ "$mode" != --after ] || mode=--hook after=1
 here=${0%/*}
-data=${CLAUDE_PLUGIN_DATA:?}
+data=${CLAUDE_PLUGIN_DATA:?} exe=
+case ${OSTYPE-} in msys | cygwin) exe=.exe ;; esac # Git Bash, on Windows
 read -r version <"$here/../VERSION"
 
 # A Mac and a Linux container can share one home folder, so each has a program of its own.
 # Asking which processor this is takes a third of the time a check does, so a check only
 # asks where this home folder has been used on two.
 if [ "$mode" = --hook ]; then
-  if [ -d /proc/self ]; then system=linux; else system=darwin; fi
+  if [ -n "$exe" ]; then system=windows; elif [ -d /proc/self ]; then system=linux; else system=darwin; fi
   set -- "$data/$version-$system"-*/
-  [ $# -ne 1 ] || [ ! -x "$1hov-guard" ] || exec "$1hov-guard" "$mode"
+  [ $# -ne 1 ] || [ ! -x "$1hov-guard$exe" ] || exec "$1hov-guard$exe" "$mode"
 fi
 system=$(uname -s) machine=$(uname -m)
 case $system in Linux) system=linux ;; Darwin) system=darwin ;; esac
+if [ -n "$exe" ]; then
+  system=windows machine=amd64 # which Windows runs on an ARM processor too
+  data=$(cygpath -m "$data")   # C:/a: a backslash would have to be escaped in what this prints
+fi
 case $machine in x86_64 | amd64) machine=amd64 ;; aarch64 | arm64) machine=arm64 ;; esac
 folder=$data/$version-$system-$machine
-program=$folder/hov-guard
+program=$folder/hov-guard$exe
 [ ! -x "$program" ] || exec "$program" "$mode"
 
 older() { # the program an earlier version of the plugin left here
-  for earlier in "$data"/*-"$system-$machine"/hov-guard; do
+  for earlier in "$data"/*-"$system-$machine/hov-guard$exe"; do
     [ ! -x "$earlier" ] || program=$earlier
   done
   [ -x "$program" ]
@@ -55,7 +60,7 @@ input=$(cat)
 name=hov-guard-$system-$machine
 want=$(sed -n "s/^\([0-9a-f]\{64\}\)  $name\$/\1/p" "$here/programs.sha256")
 agent=${HOV_GUARD_AGENT-}
-[ "$agent" != '' ] || [ "${PLUGIN_DATA-}" != "$data" ] || agent=codex
+[ "$agent" != '' ] || [ "${PLUGIN_DATA-}" != "$CLAUDE_PLUGIN_DATA" ] || agent=codex
 off='To turn the guard off: '
 case $agent in
   agy) off=$off'agy plugin disable hov-guard' ;;
@@ -92,7 +97,7 @@ fetch() { # seconds it may take
 deletes() { # what the agent typed looks like a delete; its description of the command is not read
   typed=${input#*'"tool_input"'}
   printf '%s' "${typed#*'"CommandLine"'}" | sed -E 's/"description": *"(\\.|[^"\\])*"//g' |
-    grep -Eiq '(^|[^a-z0-9_]|\\[nrt])(rm|dd|mkfs[a-z0-9.]*|[sc]?fdisk|sgdisk|parted|blkdiscard|deletion|shred|wipefs|truncate|rmtree|rmsync|[lpv][gv]remove|(delete|destroy|drop|purge|prune|remove|reset|clean|terminate|uninstall|flush)[a-z]*|down|rb|push|checkout|restore|(terraform|tofu|pulumi)[^;&|]* (apply|up)|repo edit)([^a-z0-9_]|$)|>[^;&|]*(\.ssh/|/dev/([shv]d|xvd|nvme|disk|mapper))'
+    grep -Eiq '(^|[^a-z0-9_]|\\[nrt])(rm|dd|mkfs[a-z0-9.]*|[sc]?fdisk|sgdisk|parted|blkdiscard|deletion|shred|wipefs|truncate|rmtree|rmsync|[lpv][gv]remove|(delete|destroy|drop|purge|prune|remove|reset|clean|terminate|uninstall|flush)[a-z]*|down|rb|push|checkout|restore|(terraform|tofu|pulumi)[^;&|]* (apply|up)|repo edit|(rmdir|rd|del|erase) [^;&|]*/[sq]|(rmdir|rd|del|erase|ri) ([^;&|]* )?-r[a-z]*|(clear|format|initialize)-(disk|volume)|diskpart)([^a-z0-9_]|$)|>[^;&|]*(\.ssh/|/dev/([shv]d|xvd|nvme|disk|mapper))'
 }
 
 if [ "$mode" != --hook ]; then
