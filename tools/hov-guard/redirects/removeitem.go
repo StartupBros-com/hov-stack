@@ -87,6 +87,12 @@ func (ev event) hides() (found, saves bool) {
 	until := time.After(patience)
 	for n := 0; n < len(todo); n++ {
 		one := todo[n]
+		if key := fmt.Sprint(one.ps, one.cwd, "\n", one.text); n >= parts || seen[key] {
+			found = found || n >= parts
+			continue
+		} else {
+			seen[key] = true // scripts can start each other
+		}
 		saves = saves || winSaves.MatchString(one.text)
 		read := func(command string) (*decider, answer) {
 			d := newDecider()
@@ -105,31 +111,29 @@ func (ev event) hides() (found, saves bool) {
 		command := one.text
 		if one.ps {
 			d, a := read("powershell -Command " + quoted(command))
-			if d.unsure.Load() || n > 0 && a.Decision == "deny" || a.Rule == ruleSlow {
-				return true, saves
+			if a.Rule == ruleSlow {
+				return true, true
 			}
+			found = found || d.unsure.Load() || n > 0 && a.Decision == "deny"
 			for _, script := range winStarted(one.cwd, command) {
 				path := script.text
 				text, err := os.ReadFile(path)
 				// It is in a folder nobody can tell, not in UTF-8, or written on the way.
-				if err != nil || len(todo) > parts || bytes.IndexByte(text, 0) >= 0 ||
-					n == 0 && strings.Count(strings.ToLower(command), strings.ToLower(filepath.Base(path))) > 1 {
-					return true, saves
-				}
-				if !seen[path] {
-					seen[path] = true
-					folder := os.Native(filepath.Dir(path))
-					script.text = winScripts.ReplaceAllLiteralString(winBefore.ReplaceAllLiteralString(string(text), winLiteral(folder)), folder)
-					todo = append(todo, part{script, true})
-				}
+				found = found || err != nil || bytes.IndexByte(text, 0) >= 0 ||
+					n == 0 && strings.Count(strings.ToLower(command), strings.ToLower(filepath.Base(path))) > 1
+				folder := os.Native(filepath.Dir(path))
+				script.text = winScripts.ReplaceAllLiteralString(winBefore.ReplaceAllLiteralString(string(text), winLiteral(folder)), folder)
+				todo = append(todo, part{script, true})
 			}
 			command = forEveryShell(command)
 		}
-		if d, a := read(command); d.calls.Load() || n > 0 && a.Decision == "deny" && a.known() || a.Rule == ruleSlow {
-			return true, saves
+		d, a := read(command)
+		if a.Rule == ruleSlow {
+			return true, true
 		}
+		found = found || d.calls.Load() || n > 0 && a.Decision == "deny" && a.known()
 	}
-	return false, saves
+	return found, saves
 }
 
 // winStarted gives the PowerShell scripts that a text runs by name, each with the folder it runs in.

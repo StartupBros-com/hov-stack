@@ -227,6 +227,11 @@ func TestHiddenDeletes(t *testing.T) {
 		"narrow.ps1":      "Remove-Item dist\\* -Recurse -Include *.map -Force:$true\n",
 		"deploy.sh":       "terraform destroy -auto-approve\n",
 		"package.json":    `{"scripts": {"build": "git rev-parse HEAD && node build.js && rm -rf dist", "down": "npm run stop && npm run gone", "stop": "echo", "gone": "terraform destroy -auto-approve", "ship": "bash deploy.sh"}}`,
+		"round.ps1":       ".\\round.ps1\nbash a.sh\n",
+		"a.sh":            "bash b.sh; git status\n",
+		"b.sh":            "bash a.sh; git status\n",
+		"both.ps1":        ".\\clean.ps1\n.\\saves.ps1\n",
+		"saves.ps1":       "setx PATH \"$env:PATH;C:\\tool\"\n",
 		"build.js":        "require('child_process').execSync('git status')\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(l.repo+"/"+name), 0o755); err != nil {
@@ -243,6 +248,9 @@ func TestHiddenDeletes(t *testing.T) {
 		}
 		return (event{Tool: powerShell, Mode: mode, Cwd: os.Native(l.repo), raw: raw}).with(command) != nil
 	}
+	if found, saves := (event{Tool: powerShell, Cwd: os.Native(l.repo)}).asked(`.\both.ps1`); !found || !saves {
+		t.Errorf("the script behind the first one: %t %t", found, saves)
+	}
 	for _, mode := range []string{"default", "acceptEdits", "auto", "dontAsk", "plan", ""} {
 		for _, command := range []string{
 			`.\clean.ps1`, `.\clean`, `& .\clean.ps1`, `& "$PWD\clean.ps1"`, `.\piped.ps1 -Force`, `.\above.ps1`, `.\wide.ps1`, `.\outer.ps1`,
@@ -256,7 +264,7 @@ func TestHiddenDeletes(t *testing.T) {
 			}
 		}
 		for _, command := range []string{
-			`.\tools\build.ps1`, `.\dist.ps1`, `.\narrow.ps1`, `.\Add.Tests.ps1`, `npm run build`, `git add clean.ps1`, `Get-Content .\clean.ps1`, `git status`, `node build.js`,
+			`.\tools\build.ps1`, `.\dist.ps1`, `.\narrow.ps1`, `.\Add.Tests.ps1`, `.\round.ps1`, `.\saves.ps1`, `npm run build`, `git add clean.ps1`, `Get-Content .\clean.ps1`, `git status`, `node build.js`,
 			`Remove-Item -Recurse -Force dist`, `Remove-Item $file`, `if (Test-Path dist) { Remove-Item -Recurse dist } else { "no" }`,
 			`Get-ChildItem | Select-Object Name`, `dotnet build; .\tools\build.ps1`, `Get-ChildItem dist | Remove-Item -Recurse`, `ls dist | % { ri $_.FullName -Recurse }`, `$x = 1; $x`, `& $python build.py`,
 		} {
@@ -265,6 +273,11 @@ func TestHiddenDeletes(t *testing.T) {
 			}
 		}
 	}
+}
+
+func (ev event) asked(command string) (found, saves bool) {
+	ev.Input.Command = command
+	return ev.hides()
 }
 
 func (ev event) with(command string) map[string]any {
