@@ -162,11 +162,11 @@ Ready means the first prints its commands (`emit-prompts` and `score-reactions`)
 
 1. uv. If its `needs` entry for uv has no `path`, install uv first with that entry's `next` line, then run the detector again.
 2. Say it downloads for a minute or two, then run its `next` line. On Linux that line asks for the version that runs on the computer's main processor; without it the download would be about 5.6 GB.
-3. Its skill, which runs a panel with the user. Fetch the corrected skill for v0.1.0 at its fixed commit:
+3. Its skill, which runs a panel with the user. Fetch it at its fixed commit; it works with v0.1.0:
 
    ```bash
    mkdir -p "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ce-synthetic-panel-beta"
-   curl -fsSL https://raw.githubusercontent.com/StartupBros-com/synthetic-panel/a47b0b06aa27d9d516dcb573093a21bc426a44bf/skill/ce-synthetic-panel-beta/SKILL.md -o "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ce-synthetic-panel-beta/SKILL.md"
+   curl -fsSL https://raw.githubusercontent.com/StartupBros-com/synthetic-panel/527e2e69a539ef767dd5b19f4d5a63c070ae121f/skill/ce-synthetic-panel-beta/SKILL.md -o "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ce-synthetic-panel-beta/SKILL.md"
    ```
 
 4. Run the check.
