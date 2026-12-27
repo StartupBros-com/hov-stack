@@ -934,7 +934,7 @@ class ComputePoolCLI(unittest.TestCase):
         asked = (self.d / "asked").read_text().split("\n")
         self.assertEqual(sorted({a.split()[0] for a in asked if a}), ["1", "2", "3", "4", "5"])
         self.assertIn("1 ssh://root@192.0.2.7:40001", asked)
-        self.assertEqual([a for a in asked if "looked-up" in a], ["3 looked-up"], "vast is asked for an address only after the listed one failed")
+        self.assertNotIn("looked-up", " ".join(asked), "vast is not asked for an address its list has given")
         text = self.run_cli("ls", "--venue", "vast").stdout
         self.assertIn("instance 1  Spain, ES  1x RTX 4090  running  busy  $1.000/h", text)
         self.assertIn("instance 2  Spain, ES  1x RTX 4090  running  IDLE NOW  $1.000/h", text)
@@ -942,6 +942,19 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertIn("instance 4  Spain, ES  1x RTX 4090  running  54 of 128 threads in use, more are waiting  $1.000/h", text)
         self.assertIn("Crowded hosts: 1 running vast rental(s)", text)
         self.assertIn("$0.58/h of their $1.00/h", text)
+
+    def test_ls_reaches_a_machine_whose_own_port_is_dead_over_vasts_relay(self):
+        # 68299934, 2026-12-27: its direct port never answered, and vast named that port again when it was asked
+        def row(iid):
+            return {**vast_row(iid, f"owner=a;expires={NOW + 3600}"), "gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 384.0,
+                    "mem_limit": 63.0, "public_ipaddr": "192.0.2.7", "ports": {"22/tcp": [{"HostPort": str(40000 + iid)}]}}
+        self.write("vast_instances.json", [row(1) | {"ssh_host": "ssh6.vast.ai", "ssh_port": 39548},
+                                           {k: v for k, v in row(2).items() if k != "ports"}])
+        self.fake_vast_ssh('case ${VAST_SSH_URL:-looked-up} in *@192.0.2.7:*) exit 255;; *ssh6*) echo "threads 369.0 gpu 0";; '
+                           'looked-up) echo "threads 0.0 gpu 0";; esac\n')
+        relayed = json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]
+        self.assertEqual([(r["threads_in_use"], r["load_from"]) for r in relayed], [(369.0, "machine"), (0.0, "machine")],
+                         "a dead direct port is answered over the relay, and vast is asked when its list names no address")
 
     def test_ls_takes_vasts_word_for_nothing_the_machine_denies(self):
         def row(iid, cpu, cores=384.0):

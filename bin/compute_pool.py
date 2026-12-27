@@ -356,18 +356,21 @@ MANY_CORES = 64      # below it, a GPU job between two steps looks the same
 MOST_THREADS, LONG_WAIT = 0.75, 25
 
 
-def ask_threads(venue, rid, url=None):
+def ask_threads(venue, rid, urls=()):
     """(threads working, GPU % or None, % of time work waited or None) from the machine itself; None when it did not say.
 
-    `url` is its ssh address from the list just read: vast answers 429 when it is asked for each one."""
+    `urls` are its ssh addresses from the list just read, its own port first, then vast's relay: vast answers 429 when it is
+    asked for each one, and then names the direct port even where that never answers (68299934, 2026-12-27)."""
     tool = tool_argv(venue)[0]
     ssh = Path(tool).with_name("vast-ssh") if "/" in tool else Path(__file__).resolve().with_name("vast-ssh")
     if not ssh.exists():
         return None
     ask = [str(ssh), rid, "--", THREADS_CMD]
-    rc, out, _ = run(["env", f"VAST_SSH_URL={url}", *ask], timeout=12) if url else (1, "", "")
-    if rc != 0:  # no direct address, or it does not answer: vast's own route, and never an address the caller's shell holds
-        rc, out, _ = run(["env", "-u", "VAST_SSH_URL", *ask], timeout=20)
+    # with no address listed vast is asked, and never the address the caller's shell holds
+    for how, limit in [(f"VAST_SSH_URL={u}", 12 if n == 0 and len(urls) > 1 else 20) for n, u in enumerate(urls)] or [("--unset=VAST_SSH_URL", 20)]:
+        rc, out, _ = run(["env", how, *ask], timeout=limit)
+        if rc == 0:
+            break
     # nvidia-smi prints its errors where the number belongs: a GPU that cannot be read is not an idle one
     m = re.search(r"(?:wait ([0-9]{1,3}\.[0-9]{2}) )?threads ([0-9]{1,5}\.[0-9]) gpu(?: ([0-9]{1,3})\s*$)?", out)
     return (float(m[2]), float(m[3]) if m[3] else None, float(m[1]) if m[1] else None) if rc == 0 and m else None
@@ -389,7 +392,7 @@ def count_threads(rows, venues):
     asked = [r for r in rows if r["venue"] in by_name and _look_inside(r)]
     if asked:
         with ThreadPoolExecutor(max_workers=16) as workers:
-            for r, said in zip(asked, workers.map(lambda r: ask_threads(by_name[r["venue"]], r["id"], r.get("ssh_url")), asked)):
+            for r, said in zip(asked, workers.map(lambda r: ask_threads(by_name[r["venue"]], r["id"], r.get("ssh_urls") or ()), asked)):
                 if said:
                     r["threads_in_use"], r["gpu_util"], r["cpu_wait"] = said
                     # threads at work are enough to say busy; idle takes a GPU that was read
@@ -522,7 +525,7 @@ def vast_resources(venue):
         port = next((p.get("HostPort") for p in (r.get("ports") or {}).get("22/tcp") or []), None)
         found.append({
             "venue": venue["name"], "kind": "instance", "id": str(r.get("id")),
-            "ssh_url": f"ssh://root@{r['public_ipaddr'].strip()}:{port}" if port and r.get("public_ipaddr") else None,
+            "ssh_urls": [f"ssh://root@{h.strip()}:{p}" for h, p in ((r.get("public_ipaddr"), port), (r.get("ssh_host"), r.get("ssh_port"))) if h and p],
             "where": r.get("geolocation") or "",
             "what": gpu + (" interruptible" if r.get("is_bid") else ""),
             "state": state,
