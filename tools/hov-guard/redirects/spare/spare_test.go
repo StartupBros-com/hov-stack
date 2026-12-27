@@ -4,6 +4,7 @@ package spare
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -86,6 +87,17 @@ func restore(t *testing.T, said string) {
 	for _, found := range back.FindAllStringSubmatch(said, -1) {
 		shell(t, "/", found[1])
 	}
+}
+
+// keptFile is where the version of a file is that a message tells of.
+func keptFile(t *testing.T, said, name string) string {
+	t.Helper()
+	found := back.FindStringSubmatch(said)
+	if found == nil {
+		t.Fatalf("said %q", said)
+	}
+	way := strings.Trim(strings.TrimPrefix(found[1], "sh "), "'")
+	return filepath.Join(filepath.Dir(way), "files", name)
 }
 
 func text(t *testing.T, path string) string {
@@ -1459,6 +1471,409 @@ func TestAnotherAgentsEdit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Agents share a checkout, each in a folder of its own with files of the same names. What one
+// writes there is not undone by another whose command ends meanwhile.
+func TestWhoseCommandItWas(t *testing.T) {
+	long := ""
+	for i := range 60 {
+		long += fmt.Sprintf("line %d\n", i)
+	}
+	const rat, more = "tries/one/run-4/src/Rat.java", "int a = 1;\nint b = 2;\nint c = 3;\n"
+	for _, one := range []struct {
+		name, command string // of the agent that is told of it or not
+		cwd, ends     string // the folders it starts and ends in
+		other         string // what the first agent runs meanwhile
+		does          string // what happens to the file
+		told, owner   string // what they hear
+	}{
+		{name: "a folder with a name that both have", command: "cd {top}/tries/two/run-4 && python3 fit.py", cwd: "..", does: long, owner: "a change of yours"},
+		{name: "the same through a variable", command: "R={top}/tries/two/run-4; cd $R/src; sed -i s/a/b/ Rat.java; ./build $R/src Rat", cwd: "..", does: long, owner: "a change of yours"},
+		{name: "a program beside it", command: "tries/two/run-4/go.sh src", does: long, other: "make all", owner: "a change of yours"},
+		{name: "its owner does it", command: "cd {top}/tries/two/run-4 && python3 fit.py", other: "cd tries/one/run-4 && cp was.java src/Rat.java", does: long},
+		{name: "by a variable", command: "R={top}/tries/one/run-4; cp was.java $R/src/Rat.java", cwd: "..", does: long, told: "this command undid"},
+		{name: "by its folder", command: "cp -r base/* tries/one/run-4/src/", other: "make all", does: long, told: "this command undid"},
+		{name: "by going there", command: "cd tries/two; cd ../one/run-4; cp ../was.java src/Rat.java", other: "make all", does: long, told: "this command undid"},
+		{name: "from code", command: "python3 -c \"d='tries/one/run-4'; open(d + '/src/Rat.java', 'w')\"", other: "make all", does: long, told: "this command undid"},
+		{name: "after a folder of its own", command: "(cd tries/two && make); cp was.java tries/one/run-4/src/", other: "make all", does: long, told: "this command undid"},
+		{name: "by a script in the folder above", command: "python3 fit.py", does: long, told: "while this command ran, something undid"},
+		{name: "in a folder nobody can tell", command: `cd "$(mktemp -d)" && ./fit`, does: long, owner: "a change of yours"},
+		{name: "in one, by a name that fits", command: `cd "$(mktemp -d)" && printf x > src/Rat.java`, does: long, owner: "a change of yours"},
+		{name: "in one, back to the commit", command: `cd "$D" && git checkout -q main`, does: long, owner: "a change of yours"},
+		{name: "one that cannot be read", command: "cd /usr; for ( ./fit", does: long, owner: "a change of yours"},
+		{name: "a very long one", command: "cd /usr && cat > /dev/null <<'E'\n" + strings.Repeat("some text\n", 4000) + "E\n", does: long, owner: "a change of yours"},
+		{name: "after a cd", command: "cd tries/one && cp /tmp/x run-4/src/Rat.java", ends: "tries/one", other: "make all", does: long, told: "this command undid"},
+		{name: "after a cd and back", command: "cd tries; make; cd -; cp /tmp/x tries/one/run-4/src/Rat.java", other: "make all", does: long, told: "this command undid"},
+		{name: "between pushd and popd", command: "pushd tries/one; make; popd; cp /tmp/x tries/one/run-4/src/Rat.java", other: "make all", does: long, told: "this command undid"},
+		{name: "a folder removed while its owner reads it", command: "rm -rf tries", other: "wc -l tries/one/run-4/src/Rat.java > n", told: "this command deleted"},
+	} {
+		t.Run(one.name, func(t *testing.T) {
+			top := shop(t)
+			put(t, top, rat, long)
+			put(t, top, "tries/two/run-4/src/Rat.java", long)
+			shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+			around(t, "two", top, "touch here")
+			around(t, "one", top, "printf '"+strings.ReplaceAll(more, "\n", "\\n")+"' >> "+rat)
+			slow := Event{Session: "two", Command: strings.ReplaceAll(one.command, "{top}", top), Cwd: filepath.Join(top, one.cwd)}
+			Before(slow)
+			also := Event{Session: "one", Command: one.other, Cwd: top}
+			Before(also)
+			if one.does == "" {
+				os.RemoveAll(filepath.Join(top, "tries"))
+			} else {
+				put(t, top, rat, one.does)
+			}
+			slow.Cwd = filepath.Join(slow.Cwd, one.ends) // as Claude Code gives it
+			said := After(slow)
+			if one.told == "" && said != "" || !strings.Contains(said, one.told) {
+				t.Errorf("said %q", said)
+			}
+			said = After(also) + around(t, "one", top, "touch there")
+			if one.owner == "" && said != "" || !strings.Contains(said, one.owner) {
+				t.Fatalf("its owner heard %q", said)
+			}
+			if one.owner != "" {
+				restore(t, said)
+				if got := text(t, filepath.Join(top, rat)); got != long+more {
+					t.Fatalf("back: %q", got)
+				}
+			}
+		})
+	}
+}
+
+// ago makes what a list in the state has so much older.
+func ago(t *testing.T, top, list, field string, by time.Duration) {
+	t.Helper()
+	for _, state := range strings.Fields(shell(t, top, "ls $PWD/../copies/*/*/state.json")) {
+		var body map[string]json.RawMessage
+		var all []map[string]any
+		numbers := json.NewDecoder(strings.NewReader(text(t, state)))
+		if err := numbers.Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		numbers = json.NewDecoder(bytes.NewReader(body[list]))
+		numbers.UseNumber() // a time in nanoseconds has more digits than a float
+		if err := numbers.Decode(&all); err != nil {
+			t.Fatal(err)
+		}
+		for _, one := range all {
+			at, err := one[field].(json.Number).Int64()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if field == "from" {
+				one[field] = at - int64(by)
+			} else {
+				one[field] = at - int64(by.Seconds())
+			}
+		}
+		body[list], _ = json.Marshal(all)
+		out, _ := json.Marshal(body)
+		put(t, filepath.Dir(state), "state.json", string(out))
+	}
+}
+
+func away(t *testing.T, top, session string) { // for more than twelve hours
+	t.Helper()
+	for _, state := range strings.Fields(shell(t, top, "ls $PWD/../copies/*/*/state.json")) {
+		body := map[string]any{}
+		if err := json.Unmarshal([]byte(text(t, state)), &body); err != nil {
+			t.Fatal(err)
+		}
+		delete(body["here"].(map[string]any), session)
+		out, _ := json.Marshal(body)
+		put(t, filepath.Dir(state), "state.json", string(out))
+	}
+}
+
+// Claude Code gives the hook after a command the folder that a cd in it led to.
+func TestTheFolderAfterACommand(t *testing.T) {
+	top := shop(t)
+	put(t, top, "data/local.db", "all of it\n")
+	around(t, "s", top, "touch a")
+	for _, one := range []struct{ command, ends string }{
+		{"cd data && rm local.db", "data"},
+		{"pushd data; touch q; popd; rm data/local.db", ""},
+		{"cd data; touch q; cd -; rm data/local.db", ""},
+	} {
+		ev := Event{Session: "s", Command: one.command, Cwd: top}
+		Before(ev)
+		os.Remove(filepath.Join(top, "data/local.db"))
+		ev.Cwd = filepath.Join(top, one.ends)
+		// it is the session's own by now, or not known: named either way
+		if said := After(ev); strings.Contains(said, "Nothing in the command names this work") {
+			t.Errorf("%s: said %q", one.command, said)
+		}
+		put(t, top, "data/local.db", "all of it\n")
+		around(t, "s", top, "touch a")
+	}
+	if left := shell(t, top, "find ../copies -name '.from-*'"); left != "" {
+		t.Errorf("left %s", left)
+	}
+}
+
+func TestWhereACommandStarted(t *testing.T) {
+	store := t.TempDir()
+	one, two := Event{Session: "s", Command: "cd a && make", Cwd: "/one"}, Event{Session: "s", Command: "cd a && make", Cwd: "/two"}
+	starts(store, one)
+	starts(store, two)
+	if a, b, c := started(store, one), started(store, one), started(store, one); a != "/two" || b != "/one" || c != "" {
+		t.Errorf("got %q, %q and %q", a, b, c)
+	}
+	starts(store, one)
+	if err := os.WriteFile(startOf(store, one), nil, 0o600); err != nil { // as a full disk leaves it
+		t.Fatal(err)
+	}
+	if from := started(store, one); from != "" {
+		t.Errorf("got %q", from)
+	}
+	if left, _ := filepath.Glob(filepath.Join(store, ".from-*")); len(left) > 0 {
+		t.Errorf("left %q", left)
+	}
+}
+
+func TestPartsOfWhatNoShellTakes(t *testing.T) {
+	for _, command := range []string{"()0", "() { :; }", "a() b", "(", "cd ()", "$(", "function"} {
+		parts(command) // must not panic
+		spotsOf(command, "/one")
+	}
+}
+
+// A folder that a link leads to is the same one.
+func TestThroughALinkToTheCheckout(t *testing.T) {
+	top := shop(t)
+	link := filepath.Join(filepath.Dir(top), "link")
+	if err := os.Symlink(top, link); err != nil {
+		t.Fatal(err)
+	}
+	around(t, "s", link, "touch a")
+	if said := around(t, "s", link, "rm .env"); !strings.Contains(said, "this command deleted") || !strings.Contains(said, ".env") {
+		t.Fatalf("said %q", said)
+	}
+}
+
+// A file that goes after the changes were looked at, and before it is copied again, keeps its copy.
+func TestGoneWhileItIsCopied(t *testing.T) {
+	top := shop(t)
+	around(t, "s", top, "touch a")
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	put(t, bin, "git", "#!/bin/sh\ncase \"$*\" in *status*) rm -f '"+filepath.Join(top, ".env")+"';; esac\nexec '"+real+"' \"$@\"\n")
+	os.Chmod(filepath.Join(bin, "git"), 0o755)
+	path := os.Getenv("PATH")
+	ev := Event{Session: "s", Command: "make all", Cwd: top}
+	Before(ev)
+	t.Setenv("PATH", bin+":"+path)
+	After(ev)
+	t.Setenv("PATH", path)
+	if said := around(t, "s", top, "touch b"); !strings.Contains(said, ".env") {
+		t.Fatalf("said %q", said)
+	}
+}
+
+// An edit that goes between two commands: only the one that made it can say whether that is right.
+func TestAnEditTakenByNobody(t *testing.T) {
+	const more = "int a = 1;\nint b = 2;\nint c = 3;\n"
+	long := ""
+	for i := range 60 {
+		long += fmt.Sprintf("line %d\n", i)
+	}
+	start := func(t *testing.T) string {
+		top := shop(t)
+		put(t, top, "Rat.java", long)
+		shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+		around(t, "two", top, "touch here")
+		around(t, "one", top, "printf '"+strings.ReplaceAll(more, "\n", "\\n")+"' >> Rat.java")
+		return top
+	}
+	later := func(t *testing.T, top string, by time.Duration) { ago(t, top, "tell", "at", by) }
+	mine := func(t *testing.T, top, said string) {
+		t.Helper()
+		if !strings.Contains(said, "a change of yours") || !strings.Contains(said, "Rat.java") {
+			t.Fatalf("said %q", said)
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "Rat.java")); got != long+more {
+			t.Fatalf("back: %q", got)
+		}
+	}
+	t.Run("found by its owner", func(t *testing.T) {
+		top := start(t)
+		time.Sleep(2 * tick)
+		put(t, top, "Rat.java", long)
+		mine(t, top, around(t, "one", top, "touch there"))
+	})
+	t.Run("found by another, long before its owner is back", func(t *testing.T) {
+		top := start(t)
+		time.Sleep(2 * tick)
+		put(t, top, "Rat.java", long)
+		if said := around(t, "two", top, "touch there"); said != "" {
+			t.Fatalf("two: said %q", said)
+		}
+		later(t, top, 5*time.Hour)
+		if said := around(t, "three", top, "touch there"); said != "" {
+			t.Fatalf("three: said %q", said)
+		}
+		mine(t, top, around(t, "one", top, "touch more"))
+	})
+	t.Run("a file of its own", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "echo a plan > plan.md")
+		slow, also := Event{Session: "two", Command: "cd .. && ./tidy", Cwd: top}, Event{Session: "one", Command: "make all", Cwd: top}
+		Before(slow)
+		Before(also)
+		os.Remove(filepath.Join(top, "plan.md"))
+		if said := After(slow); said != "" {
+			t.Fatalf("two: said %q", said)
+		}
+		said := After(also)
+		if !strings.Contains(said, "a file of yours that Git does not hold is gone") || !strings.Contains(said, "plan.md") {
+			t.Fatalf("one: said %q", said)
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "plan.md")); got != "a plan\n" {
+			t.Fatalf("back: %q", got)
+		}
+	})
+	t.Run("again and again", func(t *testing.T) {
+		top := start(t)
+		for range 3 {
+			fit := Event{Session: "two", Command: "cd /usr && ./fit", Cwd: top}
+			Before(fit)
+			put(t, top, "Rat.java", long)
+			if said := After(fit); said != "" {
+				t.Fatalf("two: said %q", said)
+			}
+			said := around(t, "one", top, "touch there")
+			if !strings.Contains(said, "a change of yours") {
+				t.Fatalf("one: said %q", said)
+			}
+			put(t, top, "again.sh", "cp '"+keptFile(t, said, "Rat.java")+"' Rat.java; echo 'int d = 4;' >> Rat.java\n")
+			around(t, "one", top, "sh again.sh")
+		}
+	})
+	t.Run("next to what came instead", func(t *testing.T) {
+		top := start(t)
+		for i := range 3 { // the other one changes something else in it each time
+			fit := Event{Session: "two", Command: "cd /usr && ./fit", Cwd: top}
+			Before(fit)
+			put(t, top, "Rat.java", fmt.Sprintf("soup = %d\n", i)+long)
+			if said := After(fit); said != "" {
+				t.Fatalf("two: said %q", said)
+			}
+			said := around(t, "one", top, "touch there")
+			if !strings.Contains(said, "a change of yours") {
+				t.Fatalf("%d: one: said %q", i, said)
+			}
+			had := text(t, filepath.Join(top, "Rat.java"))
+			put(t, top, "Rat.java", had+more)
+			Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "Rat.java"), []byte(had))
+		}
+	})
+	t.Run("what came instead is not the first one's", func(t *testing.T) {
+		top := start(t)
+		if said := around(t, "two", top, "printf 'soup\\nbread\\ntea\\n' > Rat.java"); !strings.Contains(said, "this command undid") {
+			t.Fatalf("two: said %q", said)
+		}
+		if said := around(t, "two", top, "printf 'cake\\n' > Rat.java") + around(t, "one", top, "touch there"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("again, after the way back", func(t *testing.T) {
+		top := start(t)
+		fit := Event{Session: "two", Command: "cd /usr && ./fit", Cwd: top}
+		Before(fit) // it goes on all the time
+		for range 3 {
+			time.Sleep(2 * tick)
+			put(t, top, "Rat.java", long)
+			said := around(t, "one", top, "touch there")
+			if !strings.Contains(said, "a change of yours") {
+				t.Fatalf("said %q", said)
+			}
+			around(t, "one", top, back.FindStringSubmatch(said)[1])
+			if got := text(t, filepath.Join(top, "Rat.java")); got != long+more {
+				t.Fatalf("back: %q", got)
+			}
+		}
+	})
+	t.Run("of an agent that no message reaches", func(t *testing.T) {
+		top := start(t)
+		edit := Event{Session: "codex", Command: "printf 'int d = 4;\\nint e = 5;\\nint f = 6;\\n' >> tea.java", Cwd: top}
+		put(t, top, "tea.java", long)
+		shell(t, top, "git add tea.java; git -c user.name=dev -c user.email=dev@example.com commit -qm tea")
+		around(t, "two", top, "touch here")
+		Before(edit) // it has no hook after a command
+		shell(t, top, edit.Command)
+		around(t, "two", top, "touch there")
+		ago(t, top, "busy", "from", busy+time.Minute)
+		fit := Event{Session: "two", Command: "cd /usr && ./fit", Cwd: top}
+		Before(fit)
+		put(t, top, "tea.java", long)
+		if said := After(fit) + around(t, "three", top, "touch there"); !strings.Contains(said, "undid work of somebody else") {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("of such an agent, by nobody's command", func(t *testing.T) {
+		top := start(t)
+		edit := Event{Session: "codex", Command: "printf 'int d = 4;\\n' >> app.ts", Cwd: top}
+		Before(edit)
+		shell(t, top, edit.Command)
+		around(t, "two", top, "touch there")
+		ago(t, top, "busy", "from", busy+time.Minute)
+		time.Sleep(2 * tick)
+		shell(t, top, "git checkout -q -- app.ts") // a person, on purpose
+		if said := around(t, "two", top, "touch here"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("its own file, from a folder nobody can tell", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "mkdir out; echo so far > out/r.txt")
+		tidy := Event{Session: "one", Command: `D=$(pwd)/out; cd "$D" && rm r.txt`, Cwd: top}
+		Before(tidy)
+		other := Event{Session: "two", Command: "cd /usr && ./fit", Cwd: top}
+		Before(other)
+		shell(t, top, tidy.Command)
+		if said := After(other) + After(tidy) + around(t, "one", top, "touch there"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("found by the tool of another", func(t *testing.T) {
+		top := start(t)
+		time.Sleep(2 * tick)
+		put(t, top, "Rat.java", long+"other\n")
+		Wrote(Event{Session: "two", Cwd: top}, filepath.Join(top, "Rat.java"), []byte(long))
+		said := around(t, "one", top, "touch there")
+		if !strings.Contains(said, "a change of yours") {
+			t.Fatalf("one: said %q", said)
+		}
+	})
+	t.Run("a file that is gone when its maker is", func(t *testing.T) {
+		top := start(t)
+		away(t, top, "one")
+		tidy := Event{Session: "two", Command: "cd /usr && ./tidy", Cwd: top}
+		Before(tidy)
+		os.Remove(filepath.Join(top, "Rat.java"))
+		if said := After(tidy); !strings.Contains(said, "while this command ran, something deleted") {
+			t.Fatalf("two: said %q", said)
+		}
+	})
+	t.Run("by a command of its own", func(t *testing.T) {
+		for _, command := range []string{"python3 ../again.py", "cp ../was Rat.java"} {
+			top := start(t)
+			own := Event{Session: "one", Command: command, Cwd: top}
+			Before(own)
+			put(t, top, "Rat.java", long)
+			if said := After(own) + around(t, "one", top, "touch there") + around(t, "two", top, "touch there"); said != "" {
+				t.Fatalf("%s: said %q", command, said)
+			}
+		}
+	})
 }
 
 // Two agents at the same moment: one's command has read a file, the other one's changes it, and

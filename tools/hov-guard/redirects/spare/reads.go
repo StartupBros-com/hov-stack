@@ -126,14 +126,17 @@ func parts(command string) (all []part) {
 		return nil
 	}
 	text := func(node syntax.Node) string {
-		return command[node.Pos().Offset():min(node.End().Offset(), uint(len(command)))]
+		from, to := node.Pos().Offset(), min(node.End().Offset(), uint(len(command)))
+		return command[min(from, to):to] // the end of an empty one comes first
 	}
 	functions := map[string]bool{}
 	piped := uint(0) // where the last part of a pipe that was taken ends
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch x := node.(type) {
 		case *syntax.FuncDecl:
-			functions[x.Name.Value] = true
+			if x.Name != nil {
+				functions[x.Name.Value] = true
+			}
 		case *syntax.BinaryCmd:
 			if end := x.X.End().Offset(); (x.Op == syntax.Pipe || x.Op == syntax.PipeAll) && end > piped {
 				all, piped = append(all, part{text: text(x.X), loose: true}), end
