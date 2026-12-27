@@ -572,7 +572,7 @@ def vast_resources(venue):
             "state": state, "switched_on": vast_on(r),
             "num_gpus": int(gpus) if _reading(gpus) and gpus > 0 and gpus == int(gpus) and r.get("gpu_name") else None,
             "usd_per_hour": _rate(r.get("dph_total")),
-            "started": _int(r.get("start_date")),
+            "started": _int(r.get("start_date")), "listing_ends": _int(r.get("end_date")),
             "owner": owner, "expires": expires, "label": r.get("label"),
             "session": parse_vast_session(r.get("label")), "set": parse_vast_set(r.get("label")),
             "idle_now": idle_now(r.get("actual_status"), gpu_util, cpu_util, cores),
@@ -1253,7 +1253,7 @@ def _vast_offer_row(venue, tier, o, answered, machines):
     return {
         "venue": venue["name"], "tier": tier, "where": o.get("geolocation") or "",
         "offer": str(o.get("id")), "reliability": _float(o.get("reliability2") or o.get("reliability")),
-        "usd_per_gb_down": _rate(o.get("inet_down_cost")),
+        "usd_per_gb_down": _rate(o.get("inet_down_cost")), "listing_ends": _int(o.get("end_date")),
         "searches": answered, "searches_tried": VAST_PASSES, "machines_seen": machines,
         "basis": f"{basis}; {answered} of {VAST_PASSES} searches merged, {machines} machines seen",
     }
@@ -1869,7 +1869,7 @@ def cmd_cpu_prices(args):
         cards = f", {r['cards']}x {r['gpu']}" if r["cards"] and r["gpu"] else ""
         print(f"  ${r['usd_per_thread_hour']:.4f}/thread-h  ${r['usd_per_hour']:6.3f}/h  {r['threads']:>3} threads  "
               f"{r['tier']:<13} {r['cpu']}{ghz}, {r['ram_gb']} GB{cards}  {r['where']}  offer {r['offer']}{rel}"
-              + _down_cost(r) + _run_text(r) + ("" if r["verified"] else "  UNVERIFIED host"))
+              + _down_cost(r) + _offer_ends(r, args.duration) + _run_text(r) + ("" if r["verified"] else "  UNVERIFIED host"))
     if rows:
         print("Threads differ by CPU: EPYC 9xxx and Xeon Scalable have AVX-512, EPYC 7xxx does not, and a Xeon Phi splits "
               "each slow 1.5 GHz core in four. Time a short piece of the job on ours, then size the rental from that.")
@@ -1905,7 +1905,7 @@ def cmd_pair_prices(args):
         gain = r["usd_apart"] - r["usd_per_hour"] if r.get("usd_apart") else None
         apart = "" if gain is None else f"  ${abs(gain):.2f}/h {'less' if gain >= 0 else 'more'} than apart"
         print(f"  ${r['usd_per_hour']:6.3f}/h  {r['cards']:>2}x {r['gpu']}  {r['threads']:>3} threads  {r['tier']:<13} {r['cpu']}, {r['ram_gb']} GB"
-              f"  {r['where']}  offer {r['offer']}{rel}{_down_cost(r)}{apart}")
+              f"  {r['where']}  offer {r['offer']}{rel}{_down_cost(r)}{_offer_ends(r, args.duration)}{apart}")
     if any(r.get("usd_apart") for r in rows):
         print(f"Apart: the cheapest rental of as many cards, or of single ones, and {args.cores} equally fast threads at the cheapest "
               "CPU machine's rate. One machine pays only while both jobs run: leave the GPU job the threads it needs, and refill or end the machine when either job stops.")
@@ -1920,6 +1920,21 @@ def _down_cost(row):
     cost $2.26 of a $4.91 rental (2026-12-15)."""
     down = row.get("usd_per_gb_down")
     return f"  download ${down:.3f}/GB" if down is not None and down >= 0.005 else ""
+
+
+def listing_ends_first(ends, expires):
+    """How a vast rental ends before its label does, or "". Vast stops it when the host's listing runs out, full price
+    or not: a machine that four others copied from stopped mid-work, seven hours before its label (2026-12-27)."""
+    left = None if ends is None else ends - now()
+    if left is None or ends >= (now() + 86400 if expires is None else expires):
+        return ""
+    return (f"its host's listing ended {span(left)} ago" if left <= 0 else f"STOPS in {span(left)}, when its host's listing ends") + \
+        ": copy its results off now"
+
+
+def _offer_ends(row, seconds):
+    ends = row.get("listing_ends")
+    return f"  LISTING ENDS in {span(max(0, ends - now()))}" if ends is not None and ends < now() + max(86400, seconds or 0) else ""
 
 
 def cmd_prices(args):
@@ -2010,7 +2025,7 @@ def cmd_prices(args):
     def show(r, more=""):
         rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
         offer = f"  offer {r['offer']}" if r["offer"] else ""
-        print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}{_down_cost(r)}{_run_text(r)}{more}")
+        print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}{_down_cost(r)}{_offer_ends(r, args.duration)}{_run_text(r)}{more}")
 
     # 2026-12-15 and -16: this credit was printed under the prices, and two H200 jobs it covered went on the card
     paid = [r for r in rows if credit.get(r["venue"]) and r.get('credit_covers_estimate', True)]
@@ -2392,7 +2407,7 @@ def cmd_ls(args):
             busy = "  load not reported"
             blind.append(r["id"])
         print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
-              f"owner {owner}{session}, {when}")
+              f"owner {owner}{session}, {when}" + (f"  {early}" if (early := listing_ends_first(r.get("listing_ends"), r["expires"])) else ""))
     if burn:
         print(f"Known burn: ${burn:.2f}/h in machine rates before credits. To expiry assumes no renewals or early stops;")
         print("  excludes unpriced rows, separate storage, network, model calls and time past expiry.")
@@ -2490,6 +2505,8 @@ def _label_vast(venue, args, owner, expires):
     rc, out, err = run(vast_label_cmd(venue, args.id, owner, expires, session, parse_vast_set(inst.get("label"))))
     if rc != 0:
         return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
+    if early := listing_ends_first(_int(inst.get("end_date")), expires):
+        print(f"{venue['name']} {args.id} {early}. The new label does not change that.", file=sys.stderr)
     return 0, session, None
 
 

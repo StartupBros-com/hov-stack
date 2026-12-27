@@ -547,6 +547,22 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.label_calls()[0][-1], f"owner=camp-a;expires={NOW + 7200}")
 
+    def test_a_label_past_the_end_of_the_hosts_listing_is_not_believed(self):
+        # 2026-12-27: vast stopped a full-price machine that four others copied from, seven hours before its label
+        for left, said in ((3600, "STOPS in 1h00m, when its host's listing ends: copy its results off now"),
+                           (-600, "its host's listing ended 10m ago: copy its results off now"), (7200, None), (None, None)):
+            with self.subTest(left=left):
+                row = {**vast_row(103, f"owner=camp-a;expires={NOW + 7200}"), "end_date": None if left is None else NOW + left + 0.5}
+                self.write("vast_instances.json", [row])
+                text = self.run_cli("ls", "--venue", "vast").stdout
+                p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "2h")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                if said:
+                    self.assertIn(f"expires in 2h00m  {said}", text)
+                    self.assertIn(f"vast 103 {said}. The new label does not change that.", p.stderr)
+                else:
+                    self.assertNotIn("listing", text + p.stderr)
+
     def test_label_writes_nothing_when_the_read_fails_or_the_machine_is_gone(self):
         p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "2h", env={"FAKE_VAST_FAIL": "instance"})
         self.assertEqual(p.returncode, 1)
@@ -717,7 +733,7 @@ class ComputePoolCLI(unittest.TestCase):
             return {"id": oid, "machine_id": oid, "gpu_name": "RTX 4090", "num_gpus": 2, "dph_total": dph, "min_bid": dph / 4,
                     "cpu_cores_effective": threads, "cpu_name": "AMD EPYC  7K62", "cpu_ghz": 2.6, "cpu_ram": 262144,
                     "verification": verification, "reliability2": 0.99, "geolocation": "VN", **more}
-        offers = [offer(1, 192.0, 0.60, inet_down_cost=0.039), offer(2, 64.0, 0.30), offer(3, 384.0, 0.96, "unverified"),
+        offers = [offer(1, 192.0, 0.60, inet_down_cost=0.039, end_date=NOW + 5 * 3600), offer(2, 64.0, 0.30, end_date=NOW + 30 * 3600), offer(3, 384.0, 0.96, "unverified"),
                   offer(4, None, 0.01)]
         self.write("vast_od.json", offers)
         self.write("vast_bid.json", offers)
@@ -732,7 +748,10 @@ class ComputePoolCLI(unittest.TestCase):
         text = self.run_cli("prices", "--cores", "64").stdout
         self.assertIn("384 threads  on-demand     AMD EPYC 7K62 2.6 GHz, 256 GB, 2x RTX 4090  VN  offer 3  rel 0.990  UNVERIFIED host", text)
         self.assertIn("compute-pool prices --gpu CARD --cores 64", text)
-        self.assertIn("offer 1  rel 0.990  download $0.039/GB", text)
+        self.assertIn("offer 1  rel 0.990  download $0.039/GB  LISTING ENDS in 5h00m", text)
+        self.assertEqual(text.count("LISTING ENDS"), 2, "offer 2 lasts more than a day")  # on-demand and bid
+        text = self.run_cli("prices", "--cores", "64", "--duration", "48h").stdout
+        self.assertEqual(text.count("LISTING ENDS in 1d6h"), 2, "too short for the run asked about")
 
     def test_prices_for_cards_and_threads_together_say_what_they_cost_apart(self):
         def offer(oid, cards, threads, dph, bid, **more):
