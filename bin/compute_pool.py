@@ -524,16 +524,16 @@ def vast_on(r):
 
 def refill_line(name, credit, carries, rate):
     """What `ls` says about a prepaid account that rentals at `rate` $/h are drawing on."""
+    fees = " Downloads come out of it too and are not counted here: at a host that charges $0.05/GB, 1 TB takes $50 at once."
     if not carries:
         return (f"{'WARNING: the last refill of ' + name + ' failed. Its' if carries == 0 else name} credit: ${credit:.2f}" +
-                (f", {span(credit / rate * 3600)} at this rate" if rate else "") + ", and nothing refills it. At zero every rental there stops.")
+                (f", {span(credit / rate * 3600)} at this rate" if rate else "") + ", and nothing refills it. At zero every rental there stops." + fees)
     room = vast_limit(credit, carries) - rate
     if room <= 0:
         return (f"WARNING: rentals on {name} cost ${rate:.2f}/h and its automatic refills carry ${carries:.0f}/h at most. Rent nothing more there and end "
-                f"what you can: when the credit (${credit:.2f}) is gone, every rental stops, everyone's.")
+                f"what you can: when the credit (${credit:.2f}) is gone, every rental stops, everyone's." + fees)
     return (f"Room on {name}: about ${room:.2f}/h more. Its automatic refills carry ${carries:.0f}/h at most, and when the credit "
-            f"(${credit:.2f}) is gone every rental stops, everyone's. Downloads come out of it too and are not counted here: "
-            "at a host that charges $0.04/GB, 1 TB takes $40 at once.")
+            f"(${credit:.2f}) is gone every rental stops, everyone's." + fees)
 
 
 def _vast_inventory(venue, noun, *args):
@@ -1869,7 +1869,7 @@ def cmd_cpu_prices(args):
         cards = f", {r['cards']}x {r['gpu']}" if r["cards"] and r["gpu"] else ""
         print(f"  ${r['usd_per_thread_hour']:.4f}/thread-h  ${r['usd_per_hour']:6.3f}/h  {r['threads']:>3} threads  "
               f"{r['tier']:<13} {r['cpu']}{ghz}, {r['ram_gb']} GB{cards}  {r['where']}  offer {r['offer']}{rel}"
-              + _down_cost(r) + _offer_ends(r, args.duration) + _run_text(r) + ("" if r["verified"] else "  UNVERIFIED host"))
+              + _down_cost(r) + _offer_ends(r, args) + _run_text(r) + ("" if r["verified"] else "  UNVERIFIED host"))
     if rows:
         print("Threads differ by CPU: EPYC 9xxx and Xeon Scalable have AVX-512, EPYC 7xxx does not, and a Xeon Phi splits "
               "each slow 1.5 GHz core in four. Time a short piece of the job on ours, then size the rental from that.")
@@ -1905,7 +1905,7 @@ def cmd_pair_prices(args):
         gain = r["usd_apart"] - r["usd_per_hour"] if r.get("usd_apart") else None
         apart = "" if gain is None else f"  ${abs(gain):.2f}/h {'less' if gain >= 0 else 'more'} than apart"
         print(f"  ${r['usd_per_hour']:6.3f}/h  {r['cards']:>2}x {r['gpu']}  {r['threads']:>3} threads  {r['tier']:<13} {r['cpu']}, {r['ram_gb']} GB"
-              f"  {r['where']}  offer {r['offer']}{rel}{_down_cost(r)}{_offer_ends(r, args.duration)}{apart}")
+              f"  {r['where']}  offer {r['offer']}{rel}{_down_cost(r)}{_offer_ends(r, args)}{apart}")
     if any(r.get("usd_apart") for r in rows):
         print(f"Apart: the cheapest rental of as many cards, or of single ones, and {args.cores} equally fast threads at the cheapest "
               "CPU machine's rate. One machine pays only while both jobs run: leave the GPU job the threads it needs, and refill or end the machine when either job stops.")
@@ -1916,25 +1916,33 @@ def cmd_pair_prices(args):
 
 
 def _down_cost(row):
-    """Vast hosts bill downloads apart from the hourly price, $0 to $0.04 per GB: 58 GB of weights
+    """Vast hosts bill downloads apart from the hourly price, $0 to $0.05 per GB: 58 GB of weights
     cost $2.26 of a $4.91 rental (2026-12-15)."""
     down = row.get("usd_per_gb_down")
     return f"  download ${down:.3f}/GB" if down is not None and down >= 0.005 else ""
 
 
-def listing_ends_first(ends, expires):
+def listing_ends_first(ends, expires, running=True, in_set=False):
     """How a vast rental ends before its label does, or "". Vast stops it when the host's listing runs out, full price
-    or not: a machine that four others copied from stopped mid-work, seven hours before its label (2026-12-27)."""
+    or not: a machine that four others copied from stopped mid-work, seven hours before its label (2026-12-27).
+    A set's label is a lease of a few hours that its keeper renews, so there the last day counts."""
     left = None if ends is None else ends - now()
-    if left is None or ends >= (now() + 86400 if expires is None else expires):
+    if left is None or ends >= (now() + 86400 if expires is None or in_set else expires):
         return ""
-    return (f"its host's listing ended {span(left)} ago" if left <= 0 else f"STOPS in {span(left)}, when its host's listing ends") + \
-        ": copy its results off now"
+    if left <= 0:
+        return f"its host's listing ended {span(left)} ago, so it may not start again"
+    if not running:
+        return f"its host's listing ends in {span(left)}: start it before then for anything you still need from it"
+    return (f"STOPS in {span(left)}, when its host's listing ends: "
+            + ("its set then moves the listed work, but not what you put on it yourself" if in_set else "copy its results off before then"))
 
 
-def _offer_ends(row, seconds):
-    ends = row.get("listing_ends")
-    return f"  LISTING ENDS in {span(max(0, ends - now()))}" if ends is not None and ends < now() + max(86400, seconds or 0) else ""
+def _offer_ends(row, args):
+    """Marks an offer that ends within a day, or before a run of --duration would be over on it."""
+    ends, seconds = row.get("listing_ends"), args.duration or 0
+    if row["tier"] == "interruptible":
+        seconds /= getattr(args, "bid_yield", None) or 1
+    return f"  LISTING ENDS in {span(max(0, ends - now()))}" if ends is not None and ends < now() + max(86400, seconds) else ""
 
 
 def cmd_prices(args):
@@ -2025,7 +2033,7 @@ def cmd_prices(args):
     def show(r, more=""):
         rel = f"  rel {r['reliability']:.3f}" if r["reliability"] is not None else ""
         offer = f"  offer {r['offer']}" if r["offer"] else ""
-        print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}{_down_cost(r)}{_offer_ends(r, args.duration)}{_run_text(r)}{more}")
+        print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}{_down_cost(r)}{_offer_ends(r, args)}{_run_text(r)}{more}")
 
     # 2026-12-15 and -16: this credit was printed under the prices, and two H200 jobs it covered went on the card
     paid = [r for r in rows if credit.get(r["venue"]) and r.get('credit_covers_estimate', True)]
@@ -2407,7 +2415,7 @@ def cmd_ls(args):
             busy = "  load not reported"
             blind.append(r["id"])
         print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
-              f"owner {owner}{session}, {when}" + (f"  {early}" if (early := listing_ends_first(r.get("listing_ends"), r["expires"])) else ""))
+              f"owner {owner}{session}, {when}" + (f"  {early}" if (early := listing_ends_first(r.get("listing_ends"), r["expires"], r.get("switched_on"), bool(r.get("set")))) else ""))
     if burn:
         print(f"Known burn: ${burn:.2f}/h in machine rates before credits. To expiry assumes no renewals or early stops;")
         print("  excludes unpriced rows, separate storage, network, model calls and time past expiry.")
@@ -2505,7 +2513,7 @@ def _label_vast(venue, args, owner, expires):
     rc, out, err = run(vast_label_cmd(venue, args.id, owner, expires, session, parse_vast_set(inst.get("label"))))
     if rc != 0:
         return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
-    if early := listing_ends_first(_int(inst.get("end_date")), expires):
+    if early := listing_ends_first(_int(inst.get("end_date")), expires, vast_on(inst), bool(parse_vast_set(inst.get("label")))):
         print(f"{venue['name']} {args.id} {early}. The new label does not change that.", file=sys.stderr)
     return 0, session, None
 

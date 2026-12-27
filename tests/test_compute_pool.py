@@ -549,10 +549,16 @@ class ComputePoolCLI(unittest.TestCase):
 
     def test_a_label_past_the_end_of_the_hosts_listing_is_not_believed(self):
         # 2026-12-27: vast stopped a full-price machine that four others copied from, seven hours before its label
-        for left, said in ((3600, "STOPS in 1h00m, when its host's listing ends: copy its results off now"),
-                           (-600, "its host's listing ended 10m ago: copy its results off now"), (7200, None), (None, None)):
-            with self.subTest(left=left):
-                row = {**vast_row(103, f"owner=camp-a;expires={NOW + 7200}"), "end_date": None if left is None else NOW + left + 0.5}
+        plain, in_set = f"owner=camp-a;expires={NOW + 7200}", f"owner=camp-a;set=grid.0a1b;expires={NOW + 7200}"
+        off = {"actual_status": "exited", "intended_status": "stopped"}
+        for left, label, more, said in (
+                (3600, plain, {}, "STOPS in 1h00m, when its host's listing ends: copy its results off before then"),
+                (3600, plain, off, "its host's listing ends in 1h00m: start it before then for anything you still need from it"),
+                (-600, plain, off, "its host's listing ended 10m ago, so it may not start again"),
+                (5 * 3600, in_set, {}, "STOPS in 5h00m, when its host's listing ends: its set then moves the listed work, but not what you put on it yourself"),
+                (7200, plain, {}, None), (30 * 3600, in_set, {}, None), (None, plain, {}, None)):
+            with self.subTest(left=left, label=label, more=more):
+                row = {**vast_row(103, label), "end_date": None if left is None else NOW + left + 0.5, **more}
                 self.write("vast_instances.json", [row])
                 text = self.run_cli("ls", "--venue", "vast").stdout
                 p = self.run_cli("label", "vast", "103", "--owner", "camp-a", "--ttl", "2h")
@@ -851,6 +857,16 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertFalse(q["bid_comparisons"])
         self.assertIsNone(q["rows"][-1]["run_usd"])
 
+    def test_an_offer_that_ends_before_a_slower_bid_run_is_marked(self):
+        three_days = [{"id": 1, "gpu_name": "RTX 5090", "dph_total": 0.5, "min_bid": 0.2, "end_date": NOW + 72 * 3600}]
+        self.write("vast_od.json", three_days)
+        self.write("vast_bid.json", three_days)
+        def marked(*more):
+            text = self.run_cli("prices", "--venue", "vast", "--gpu", "RTX5090", "--duration", "48h", *more).stdout
+            return [line.split()[3] for line in text.splitlines() if "LISTING ENDS in 3d0h" in line]
+        self.assertEqual(marked(), [])
+        self.assertEqual(marked("--bid-yield", "0.5"), ["interruptible"], "48 hours of work take 96 on such a bid")
+
     def test_transfer_fee_is_not_rounded_away_before_ranking(self):
         self.write("vast_od.json", [{"id": 1, "dph_total": 0.5, "inet_down_cost": 0.00004},
                                     {"id": 2, "dph_total": 0.6, "inet_down_cost": 0}])
@@ -1004,6 +1020,8 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertIn("carry $40/h at most", said(autobill_amount=100.0, autobill_threshold=10.0), "a check adds nothing while the credit is over the threshold")
         self.assertIn("WARNING: rentals on vast cost $20.00/h and its automatic refills carry $20/h at most", said(autobill_amount=5.0, autobill_threshold=10.0))
         self.assertIn("vast credit: $5.65, 16m at this rate, and nothing refills it", said())
+        for user in ({}, {"autobill_amount": 5.0, "autobill_threshold": 10.0}):
+            self.assertIn("Downloads come out of it too", said(**user), "a big download matters most when there is little room")
         self.assertIn("WARNING: the last refill of vast failed. Its credit: $5.65, 16m at this rate, and nothing refills it",
                       said(autobill_amount=10.0, autobill_threshold=10.0, billing_failed=True))
         d = json.loads(self.run_cli("ls", "--venue", "vast", "--json", env={"FAKE_VAST_USER": '{"credit": "?"}'}).stdout)
