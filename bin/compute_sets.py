@@ -210,12 +210,16 @@ def read_tag(text):
     return tuple(parts) if len(parts) == 3 and all(parts) else None
 
 
-# What a keeper needs of one: offers, create, listed, start, stop, destroy, renew, broke.
+# What a keeper needs of one: offers, create, listed, start, stop, destroy, renew, broke, room.
 # create answers "yes", "no" or "unknown"; listed raises RuntimeError when it could not be read.
+
+def between_keepers():
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "compute-pool"
+
 
 def shared(name, age, read):
     """One read for every keeper on this host, at most `age` seconds old."""
-    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "compute-pool"
+    base = between_keepers()
     path = base / f"{name}.json"
     with held(base / f"{name}.lock"):
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
@@ -229,7 +233,7 @@ def shared(name, age, read):
 
 
 class Vast:
-    guard, user, cards, total = "vast", "root", True, 0
+    guard, user, cards, total, burning, limit, read_at = "vast", "root", True, 0, 0.0, None, 0
 
     def __init__(self, venue):
         self.venue, self.tool = venue, pool.tool_argv(venue)
@@ -287,6 +291,7 @@ class Vast:
                                            "public_ipaddr", "ports", "dph_total")} for r in rows]
         rows, at = shared("vast-instances", age, read)
         self.total = len(rows)
+        self.burning, self.read_at = sum(pool._rate(r.get("dph_total")) or 0 for r in rows if pool.vast_on(r)), at
         found = []
         for r in rows:
             mine = read_tag(pool.parse_vast_set(r.get("label")))
@@ -316,15 +321,54 @@ class Vast:
     def renew(self, spec, m, expires):
         return self._do("label", "instance", m["id"], pool.vast_label(spec["owner"], expires, spec.get("session"), tag(spec, m["nonce"])))
 
-    def broke(self, age):
-        """The balance, when it is too low for anything to run; else None. A failed read is no reason to wait."""
+    def _account(self, age):
         def read():
-            credit, err = pool.vast_balance(self.venue)
+            credit, carries, err = pool.vast_account(self.venue)
             if err:
                 raise RuntimeError(err)
-            return credit
+            return [credit, carries]
+        return shared("vast-account", age, read)[0]
+
+    @contextlib.contextmanager
+    def room(self, again=None):
+        """What can still be rented, in $/h, before the account's refills no longer keep up (None when nothing says), and a
+        dict to note in what is about to be asked for. One keeper at a time, and each counts what the others noted until the
+        vendor's list shows it. `again`: the note of an earlier ask that this one repeats."""
         try:
-            credit, _ = shared("vast-credit", age, read)
+            self.limit = pool.vast_limit(*self._account(900))
+        except RuntimeError:
+            self.limit = None
+        with self._asked() as asked:
+            t = time.time()
+            unseen = sum(a["usd_h"] for key, a in asked.items() if key != again and (a["made"] > self.read_at if a["made"] else t - a["at"] < 120 / RUSH))
+            new = {}
+            yield None if self.limit is None else self.limit - self.burning - unseen, new
+            asked.update({k: {"usd_h": usd, "at": t, "made": None} for k, usd in new.items()})
+
+    def settle(self, answers):
+        """`answers`: for each thing noted, whether it may have been made or started."""
+        with self._asked() as asked:
+            for k, made in answers.items():
+                if k in asked and made:  # one asked to start is listed as stopped until its host has it up
+                    asked[k]["made"] = time.time() + (120 / RUSH if k.startswith("start-") else 0)
+                else:
+                    asked.pop(k, None)
+
+    @contextlib.contextmanager
+    def _asked(self):
+        path = between_keepers() / f"{self.venue['name']}-asked.json"
+        with held(path.with_suffix(".lock")):
+            try:
+                asked = {k: a for k, a in json.loads(path.read_text(encoding="utf-8")).items() if time.time() - a["at"] < 900}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                asked = {}
+            yield asked
+            write_json(path, asked)
+
+    def broke(self, age):
+        """The balance, when it is too low for anything to run; else None. A failed read is no reason to wait."""
+        try:
+            credit, _ = self._account(age)
         except RuntimeError:
             return None
         return credit if credit < BROKE else None
@@ -426,6 +470,13 @@ class Azure:
 
     def renew(self, spec, m, expires):
         return self._do("group", "update", "-n", m["id"], "--tags", *self._tags(spec, m["nonce"], expires), "-o", "none")
+
+    @contextlib.contextmanager
+    def room(self, again=None):
+        yield None, {}
+
+    def settle(self, answers):
+        pass
 
     def broke(self, age):
         return None
@@ -960,9 +1011,8 @@ class Keeper:
                     m["cut"] = t
                 elif t - m["cut"] > CUT_WAIT / RUSH:
                     self.give_up(k, "it does not start: its cards or cores are rented to someone else for now")
-                elif t - m["asked_start"] > 120 / RUSH:
-                    m["asked_start"] = t + random.uniform(0, 30 / RUSH)  # everyone's machines come back at once
-                    self.vendor.start(m)
+                elif t - m["asked_start"] > 120 / RUSH and self.start(k, m) is None:
+                    m["cut"] = t  # it waits for the account, not for its host
             elif m["phase"] == "booting":
                 since = max(m["asked"], m.get("setup_since", 0))
                 if m.get("hushed"):  # its time begins when this side hears someone
@@ -993,11 +1043,12 @@ class Keeper:
                     m["again"] = t  # it was told to stop, and is still charged for
                     self.vendor.stop(m)
                 elif over < 0 and self.wants_back(m):
-                    over += m["amount"]
-                    err = self.vendor.start(m)
-                    m.update(phase="cut", cut=t, asked_start=t)
-                    self.log(f"{self.alias(k)} asked to start again" + (f": {err}" if err else ""))
-                elif t > (m.get("hushed") or m["stopped"]) + DISK_KEPT:
+                    err = None if t - m.get("waits", 0) < 30 / RUSH else self.start(k, m)
+                    if err is not None:
+                        over += m["amount"]
+                        m.update(phase="cut", cut=t)
+                        self.log(f"{self.alias(k)} asked to start again" + (f": {err}" if err else ""))
+                elif t > max(m.get("hushed") or m["stopped"], m.get("waits", 0)) + DISK_KEPT:
                     self.end(k, "no answer for 24 h" if m.get("hushed") else "stopped for 24 h")
             elif unkept and m["phase"] == "ready" and t - unkept["since"] > HOME_LIMIT / RUSH and not m.get("running") and not m.get("queued"):
                 self.put_down(k, f"results cannot be written here ({unkept['why']}), and are still on it")
@@ -1011,6 +1062,36 @@ class Keeper:
                 elif self.spec.get("idle") and rested > (min(IDLE_AFTER_LIST, self.spec["idle"]) if self.units and not self.spec.get("idle_given") else
                                                          self.spec["idle"]) and t - m["heard"] < 120:
                     self.put_down(k, f"idle for {pool.span(m['idle'])}")
+
+    def start(self, k, m):
+        """Ask for a stopped machine again. The vendor's complaint, "" for none; None when the account has no room for it now."""
+        t, key = time.time(), f"start-{m['id']}"
+        with self.vendor.room(again=key) as (room, new):
+            fits = room is None or (m["usd_h"] or 0) <= room
+            if fits:
+                new[key] = m["usd_h"] or 0
+        if not fits:
+            m.update(waits=t, asked_start=t - 90 / RUSH)  # looks again in half a minute
+            self.st["reason"] = self.no_room(f"to start {self.alias(k)} again", m["usd_h"])
+            return self.once("room", self.st["reason"], every=1800)
+        m["asked_start"] = t + random.uniform(0, 30 / RUSH)  # everyone's machines come back at once
+        self.st["reason"] = None
+        err = self.vendor.start(m)
+        self.vendor.settle({key: not err})
+        return err or ""
+
+    def waits(self, m):
+        """Whether a stopped machine is wanted back and only the account has no room for it."""
+        return m["phase"] == "stopped" and time.time() - m.get("waits", 0) < 60 / RUSH
+
+    def no_room(self, what, usd_h):
+        """Why nothing is bought or started, and what would change it."""
+        v = self.vendor
+        why = f"waiting {what} at ${usd_h:.2f}/h: "
+        if usd_h > v.limit:
+            return why + f"this account's credit and automatic refills carry ${v.limit:.2f}/h in all. It takes a larger refill or one that works, or `down` and a cheaper machine"
+        return why + (f"rentals on this account cost ${v.burning:.2f}/h of the ${v.limit:.2f}/h that its credit and automatic refills carry. When the "
+                      "credit runs out, every machine on it stops. It goes on when others end, or when the refill is raised")
 
     def wants_back(self, m):
         """Whether to start a stopped machine: when units wait that need it, or when someone typed `up`."""
@@ -1042,15 +1123,16 @@ class Keeper:
 
     def renew(self):
         t = int(time.time())
-        for k, m in self.having("booting", "ready", "cut"):
-            if (m.get("expires") or 0) - t < LEASE / 2 and t - m.get("renewed", 0) > 60:
+        for k, m in self.having("booting", "ready", "cut", "stopped"):
+            lease = LEASE if m["phase"] != "stopped" else DISK_KEPT if self.waits(m) else 0
+            if (m.get("expires") or 0) - t < lease / 2 and t - m.get("renewed", 0) > 60:
                 with pool.label_lock():
-                    err = self.vendor.renew(self.spec, m, t + LEASE)
+                    err = self.vendor.renew(self.spec, m, t + lease)
                 m["renewed"] = t
                 if err:
                     self.once(f"renew-{k}", f"the lease of {self.alias(k)} could not be renewed yet: {err}", every=900)
                 else:
-                    m["expires"] = t + LEASE
+                    m["expires"] = t + lease
 
     def speed(self, offer):
         """Units a second one slot should do: measured on this set where it can be, else guessed from what was."""
@@ -1089,8 +1171,8 @@ class Keeper:
             if self.short() > 0:
                 self.log("the first machine works: buying the rest")
         need = self.short()
-        if need <= 0 or t < self.st.get("next_buy", 0):
-            return
+        if need <= 0 or t < self.st.get("next_buy", 0) or any(self.waits(m) for m in self.machines.values()):
+            return  # a new machine would take the place, and the room, of one that has someone's files
         try:
             offers, errors = self.vendor.offers(self.spec)
         except (ValueError, KeyError, TypeError) as exc:  # an answer nobody has seen before must not end the keeper
@@ -1100,14 +1182,23 @@ class Keeper:
         open_.sort(key=lambda o: (o["usd_h"] + o.get("extra", 0)) / o["amount"] / self.speed(o))
         picked, hosts = [], set()
         whole = sorted(open_, key=lambda o: o["usd_h"])  # only bigger ones left: the cheapest machine, not the cheapest card on it
-        for from_, fits in ((open_, lambda o: o["amount"] <= need * 1.25), (whole, lambda o: True)):
-            for o in from_:
-                if need <= 0 or len(picked) >= (AT_ONCE if self.st.get("proved") else 1):
-                    break
-                if o["host"] not in hosts and fits(o):
-                    picked.append(o)
-                    hosts.add(o["host"])
-                    need -= o["amount"]
+        with self.vendor.room() as (room, new):
+            left = math.inf if room is None else room
+            for from_, fits in ((open_, lambda o: o["amount"] <= need * 1.25), (whole, lambda o: True)):
+                for o in from_:
+                    if need <= 0 or len(picked) >= (AT_ONCE if self.st.get("proved") else 1):
+                        break
+                    if o["host"] not in hosts and fits(o) and o["usd_h"] <= left:
+                        o["nonce"] = secrets.token_hex(3)
+                        new[o["nonce"]] = o["usd_h"]
+                        picked.append(o)
+                        hosts.add(o["host"])
+                        need -= o["amount"]
+                        left -= o["usd_h"]
+        if whole and not picked:
+            self.st["next_buy"] = t + 300 / RUSH
+            self.st["reason"] = self.no_room("to buy the cheapest machine", whole[0]["usd_h"])
+            return self.once("room", self.st["reason"], every=1800)
         if not picked:
             wait = self.st["buy_wait"] = min(600, 2 * self.st.get("buy_wait", 30))
             self.st["next_buy"] = t + wait / RUSH
@@ -1119,11 +1210,13 @@ class Keeper:
         for o in picked:  # written down before it is asked for
             k = str(self.st["next"])
             self.st["next"] += 1
-            self.machines[k] = {"phase": "buying", "nonce": secrets.token_hex(3), "asked": time.time(), "expires": int(t) + LEASE, "probe": probe,
+            self.machines[k] = {"phase": "buying", "nonce": o["nonce"], "asked": time.time(), "expires": int(t) + LEASE, "probe": probe,
                                 **{f: o[f] for f in ("model", "amount", "usd_h", "host", "where")}}
             asks.append((k, o))
         self.save()
         answers = self.busy.map(lambda a: self.vendor.create(self.spec, a[1], self.machines[a[0]]["nonce"], self.machines[a[0]]["expires"]), asks)
+        answers = list(answers)
+        self.vendor.settle({o["nonce"]: said != "no" for (_, o), (said, _) in zip(asks, answers)})
         for (k, o), (said, detail) in zip(asks, answers):
             m = self.machines[k]
             if said == "yes":
