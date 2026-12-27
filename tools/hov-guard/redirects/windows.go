@@ -49,6 +49,7 @@ var (
 	winStarts   = regexp.MustCompile(`(?i)^(?:~|\$home|\$\{home\}|\$env:(\w+)|%(\w+)%)(?:/|$)`)
 	winAssigns  = regexp.MustCompile(`^\s*\$[\w:]+\s*=\s*`)
 	winGroup    = regexp.MustCompile(`[({][^(){}]*[)}]`)
+	winTyped    = strings.NewReplacer("“", `"`, "”", `"`, "„", `"`, "‘", "'", "’", "'", "‚", "'", "‛", "'", "–", "-", "—", "-", "―", "-") // the same to PowerShell
 	winHere     = regexp.MustCompile(`^[ \t]*\r?\n`)
 	winHands    = regexp.MustCompile(`(?i)[-/](?:c|k|command)\s*$`)
 	winHanded   = regexp.MustCompile(`(?i)(?:^|\s)[-/](?:c|k|command)\s`)
@@ -266,6 +267,7 @@ func forEveryShell(text string) string {
 // continue a line, or go before a letter that stands for itself), and no quote inside quoted
 // text, or an apostrophe in a comment would pair with a later one and hide what is between.
 func winPlain(text string) string {
+	text = winTyped.Replace(text)
 	var out strings.Builder
 	for i := 0; i < len(text); i++ {
 		c, rest := text[i], text[i:]
@@ -307,7 +309,7 @@ func winPlain(text string) string {
 }
 
 // winQuoted gives the text in the quotes that open at a place, and how long it is with them,
-// 0 when they are never closed.
+// 0 when they are never closed. The $( ) in a text can hold quotes of its own.
 func winQuoted(text string, at int) (inner string, length int) {
 	c, rest := text[at:at+1], text[at+1:]
 	if at > 0 && text[at-1] == '@' && winHere.MatchString(rest) { // @" to a line that starts with "@
@@ -316,10 +318,24 @@ func winQuoted(text string, at int) (inner string, length int) {
 		}
 	}
 	var out strings.Builder
+	depth := 0
 	for i := 0; i < len(rest); i++ {
 		switch {
-		case rest[i] == c[0]:
+		case rest[i] == c[0] && depth == 0:
 			return out.String(), i + 2
+		case depth > 0 && (rest[i] == '"' || rest[i] == '\''):
+			inner, n := winQuoted(rest, i)
+			if n == 0 {
+				return "", 0
+			}
+			out.WriteString(strings.ReplaceAll(inner, c, ""))
+			i += n - 1
+		case c == `"` && rest[i] == '(' && (depth > 0 || i > 0 && rest[i-1] == '$' && (i < 2 || rest[i-2] != '`')):
+			depth++
+			out.WriteByte('(')
+		case depth > 0 && rest[i] == ')':
+			depth--
+			out.WriteByte(')')
 		case rest[i] == '`' && c == `"` && i+1 < len(rest):
 			i++
 			if strings.IndexByte("nrt\r\n", rest[i]) >= 0 {
