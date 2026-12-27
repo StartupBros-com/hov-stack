@@ -541,11 +541,12 @@ def refill_line(name, credit, carries, rate):
     at = next_refill(now(), credit, carries / VAST_REFILLS)
     by, left, room = f"by {iso(at)[11:16]} UTC", credit - rate * (at - now()) / 3600, vast_limit(credit, carries) - rate
     if left < 1:  # vast posts what was spent a minute or two late
-        lasts = f"(${credit:.2f}) lasts {span(credit / rate * 3600)} at ${rate:.2f}/h" if credit > 0 and rate else "is used up"
+        lasts = f"(${credit:.2f}) lasts {span(credit / rate * 3600)} at ${rate:.2f}/h" if credit > 0 and rate else f"is ${credit:.2f}" if credit > 0 else "is used up"
         return (f"WARNING: the credit on {name} {lasts}, and the next refill comes {by}. Start no download and rent nothing before then: at zero every "
                 "rental there stops, everyone's." + (f" The refills carry ${carries:.0f}/h at most, less than the rentals cost: end what you can." if room <= 0 else ""))
-    downloads = (f" Downloads come out of it too: until the next check for a refill, {by}, they can cost about ${left - 1:.2f} in all "
-                 "(100 GB costs up to about $5.50, depending on the host).")
+    spare = left - rate / VAST_REFILLS - 1  # that check may come before a download is posted, find enough credit and add nothing
+    downloads = (" Downloads come out of it too: " + (f"started now, they can cost about ${spare:.2f} in all" if spare >= 0.5 else
+                 f"there is no room for a large one now, so look again after the next check for a refill, {by}") + " (100 GB costs up to about $5.50, depending on the host).")
     if room <= 0:
         return (f"WARNING: rentals on {name} cost ${rate:.2f}/h and its automatic refills carry ${carries:.0f}/h at most. Rent nothing more there and end "
                 f"what you can: when the credit (${credit:.2f}) is gone, every rental stops, everyone's." + downloads)

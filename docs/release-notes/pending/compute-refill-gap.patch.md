@@ -1,6 +1,6 @@
 ## Highlights
 
-- `compute-pool ls` says how much downloads may cost before the next refill of the vast.ai credit, and warns when the credit does not last that long.
+- `compute-pool ls` says how much a download may cost now without using up the vast.ai credit, and warns when the credit does not last until the next refill.
 - The guide says how long vast.ai bids hold: three of our ten ran for an hour without a stop.
 
 ## Details

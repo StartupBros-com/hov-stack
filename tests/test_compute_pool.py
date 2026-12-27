@@ -1028,10 +1028,10 @@ class ComputePoolCLI(unittest.TestCase):
                 {"credit": credit, "autobill_amount": amount, "autobill_threshold": 10.0})})
             self.assertEqual((p.returncode, p.stderr), (0, ""))
             return p.stdout
-        self.assertIn("until the next check for a refill, by 08:03 UTC, they can cost about $3.65 in all", at(0))
-        self.assertIn("until the next check for a refill, by 08:18 UTC, they can cost about $1.32 in all", at(480))
+        self.assertIn("there is no room for a large one now, so look again after the next check for a refill, by 08:03 UTC", at(0))
+        self.assertIn("started now, they can cost about $5.00 in all", at(0, 12), "$1 until 08:03, $5 until 08:18 in case that check adds nothing, $1 spare")
         self.assertIn("WARNING: the credit on vast ($5.65) lasts 16m at $20.00/h, and the next refill comes by 08:18 UTC", at(181))
-        self.assertIn("by 08:18 UTC, they can cost about $194.33 in all", at(240, 200), "no refill is promised to a full credit")
+        self.assertIn("started now, they can cost about $189.33 in all", at(240, 200))
         self.write("vast_instances.json", three)
         self.assertIn("Room on vast: about $6.24/h more", at(0), "30 dollars an hour fit on average")
         self.assertIn("WARNING: the credit on vast ($5.65) lasts 11m at $30.00/h, and the next refill comes by 08:18 UTC. Start no download", at(181))
@@ -1040,6 +1040,7 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertIn("WARNING: the credit on vast is used up, and the next refill comes by 08:18 UTC", at(181, -2))
         self.write("vast_instances.json", [])
         self.assertIn("WARNING: the credit on vast is used up", at(181, -0.2))
+        self.assertIn("WARNING: the credit on vast is $0.40, and the next refill", at(181, 0.4))
         self.assertIn("nothing refills it", at(181, -0.2, 0))
         self.write("vast_instances.json", two)
         for user in ({}, {"autobill_amount": 5.0, "autobill_threshold": 10.0}):
