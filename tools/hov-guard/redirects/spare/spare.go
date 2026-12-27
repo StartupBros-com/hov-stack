@@ -639,21 +639,17 @@ func lock(path string, waiting time.Duration) (free func()) {
 // What ends a word in most commands.
 const ends = "\\s'\"`;|&<>()=,:"
 
-var (
-	spelled = regexp.MustCompile("[^" + ends + "]+")
-	cut     = regexp.MustCompile("[" + ends + "]")
-)
+var spelled = regexp.MustCompile("[^" + ends + "]+")
 
-// words are the paths a command spells out, and the words that could be one.
-func words(command string) []string {
-	words := spelled.FindAllString(command, 400)
-	for _, word := range arguments(command) { // "My Documents/a.txt"
-		if len(words) < 800 && len(word) < 4<<10 && cut.MatchString(word) && !strings.Contains(word, "\n") {
-			words = append(words, word)
+// words are the paths a command spells out, and the words that could be one, each once. Those that
+// the shell itself is given come first: a script in the command can name any number of others.
+func words(command string) (words []string) {
+	seen := map[string]bool{}
+	for _, word := range append(arguments(command), spelled.FindAllString(command, 20_000)...) {
+		if !seen[word] && len(words) < 5000 && !strings.Contains(word, "\n") {
+			seen[word] = true
+			words = append(words, atHome(word))
 		}
-	}
-	for i, word := range words {
-		words[i] = atHome(word)
 	}
 	return words
 }
@@ -1270,7 +1266,7 @@ func (c *checkout) reading(text string) *reading {
 	r := c.texts[text]
 	if r == nil {
 		r = &reading{text: text}
-		for _, word := range spelled.FindAllString(text, 400) {
+		for _, word := range words(text) {
 			pattern := filepath.Base(word)
 			if strings.ContainsAny(pattern, "*?[") && len(strings.Trim(strings.TrimSuffix(pattern, filepath.Ext(pattern)), "*?[].")) >= 2 {
 				r.patterns = append(r.patterns, pattern)

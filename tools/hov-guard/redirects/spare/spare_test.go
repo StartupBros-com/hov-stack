@@ -2671,3 +2671,45 @@ func TestAnRmThatIsNone(t *testing.T) {
 		}
 	}
 }
+
+// A command can bring a script of any length with it. What it does after that counts as much.
+func TestALongCommand(t *testing.T) {
+	script := "cat > gen.py <<'E'\n"
+	for i := range 400 {
+		script += fmt.Sprintf("value%d = other%d + %d\n", i, i, i)
+	}
+	script += "E\n"
+
+	t.Run("that deletes work in another checkout", func(t *testing.T) {
+		top := shop(t)
+		here := filepath.Join(filepath.Dir(top), "here")
+		put(t, here, "a.txt", "a\n")
+		shell(t, here, "git init -q")
+		put(t, top, "notes/plan.md", "the work of a day\n")
+		ev := Event{Session: "s", Command: script + "rm -rf " + top + "/notes", Cwd: here}
+		Before(ev)
+		shell(t, here, ev.Command)
+		if said := After(ev); !strings.Contains(said, "notes/plan.md") {
+			t.Errorf("not told: %q", said)
+		}
+	})
+
+	t.Run("that writes a file which a helper is running", func(t *testing.T) {
+		top := shop(t)
+		put(t, top, "tests/room.py", "import room\n\nroom.check()\n")
+		shell(t, top, "git add tests && git commit -qm tests")
+		helper := Event{Session: Agent("s", "h"), Command: "cd " + top + "; python3 tests/room.py", Cwd: top}
+		Before(helper)
+		for _, one := range []struct{ command, does string }{
+			{script + "python3 gen.py\npython3 - <<'E'\nedit('tests/room.py')\nE", "printf 'room.renew()\\nroom.close()\\n' >> tests/room.py"},
+			{"sed -i /renew/d tests/room.py", "sed -i /renew/d tests/room.py"},
+		} {
+			ev := Event{Session: "s", Command: one.command, Cwd: top}
+			Before(ev)
+			shell(t, top, one.does)
+			if said := After(ev); said != "" {
+				t.Errorf("told of its own work: %s", said)
+			}
+		}
+	})
+}
