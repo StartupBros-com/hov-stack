@@ -2374,3 +2374,64 @@ func TestEachVersionInAProgramsFolderIsKept(t *testing.T) {
 		})
 	}
 }
+
+// An rm that names the checkout itself, or a folder it is in, took what was there. A cd says
+// nothing of that.
+func TestTheWholeCheckoutByName(t *testing.T) {
+	for i, c := range []struct {
+		command string
+		named   bool
+	}{
+		{"rm -rf TOP", true},
+		{"rm -rf 'TOP/'", true},
+		{"cd ELSE; ls TOP; X=1 rm -rf TOP 2>&1", true},
+		{"ls TOP; rm -rf PARENT/old PARENT", true},
+		{"rm -rf shop", true},
+		{"d=TOP; rm -rf -- \"$d\"", true},
+		{"cd TOP/.. && rm -rf ./shop", true},
+		{"cd TOP && rm -f ELSE/log && python3 x.py", false},
+		{"ls TOP; python3 TOP/x.py", false},
+		{"cd PARENT && rm -rf shop2; python3 TOP/x.py 2>/dev/null", false},
+	} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			top := shop(t)
+			t.Setenv("HOV_GUARD_KEEP", t.TempDir()) // not in the folder that goes
+			put(t, top, "x.py", "import os\nos.remove('"+top+"/.e' + 'nv')\n")
+			around(t, "s", top, "touch a")
+			command := strings.NewReplacer("TOP", top, "PARENT", filepath.Dir(top), "ELSE", t.TempDir()).Replace(c.command)
+			said := around(t, "s", filepath.Dir(top), command)
+			if !strings.Contains(said, ".env") || strings.Contains(said, "Nothing in the command names this work") == c.named {
+				t.Fatalf("%s: said %q", c.command, said)
+			}
+		})
+	}
+}
+
+// These name the checkout next to something that looks like an rm, and took nothing.
+func TestAnRmThatIsNone(t *testing.T) {
+	for _, command := range []string{
+		"docker run --rm -v TOP:/src alpine make",
+		"docker compose run --rm --workdir TOP web make",
+		"git commit -m 'never run rm -rf TOP again'",
+		"cat <<'E'\nrm -rf TOP\nE",
+		"ssh otherhost rm -rf TOP",
+		"git rm -r --cached TOP",
+		"rm -f \"$OUT\"/\"$name\"",
+		"rm -rf \"$BUILD\"/",
+		"rm -f \"$d\"/'old file'",
+		"find . -name x && rm -f x # a / b",
+		"cd \"$D\" && rm -rf shop",
+		"cd \"$(mktemp -d)\" && rm -rf ..",
+		"rm -rf \"$X/..\"",
+		"rm -rf TOP-old TOP2",
+		"cd TOP && rm -rf \"$(cd TOP && pwd)/dist\"",
+		"cd TOP && rm -f \"$(ls TOP | head -1)\"",
+		"cd TOP && rm -f \"${X:-/}\"log",
+		"TMPDIR=TOP rm -f /tmp/x",
+	} {
+		c := &checkout{Top: "/srv/work/shop"}
+		if c.sweeps(Event{Session: "s", Command: strings.ReplaceAll(command, "TOP", c.Top), Cwd: "/srv/work"}) {
+			t.Error(command)
+		}
+	}
+}

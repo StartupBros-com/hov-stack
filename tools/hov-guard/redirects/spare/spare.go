@@ -1044,9 +1044,35 @@ func (c *checkout) hears(agent string) bool {
 	return ok
 }
 
-// sweeps reports a command that goes over the whole checkout without a name.
+// sweeps reports a command that goes over the whole checkout without a name, or that removes it
+// or a folder it is in.
 func (c *checkout) sweeps(ev Event) bool {
-	return sweeps.MatchString(ev.Command) && !c.spots(ev).lost && (c.names != nil || c.spots(ev).inside(c.Top))
+	at := c.spots(ev)
+	for _, one := range parts(filled(ev.Command)) {
+		if len(one.words) > 1 && one.words[0] == "sudo" {
+			one.words = one.words[1:]
+		}
+		if len(one.words) == 0 || one.words[0] != "rm" && one.words[0] != "shred" && one.words[0] != "trash" {
+			continue
+		}
+		for _, word := range one.words[1:] { // "" for one with an expansion in it
+			if word == "" {
+				continue
+			}
+			word, from := atHome(word), at.in
+			if filepath.IsAbs(word) {
+				from = []string{"/"}
+			} else if at.lost || word == "." {
+				continue
+			}
+			for _, dir := range from { // cd ..; rm -rf shop
+				if strings.HasPrefix(c.Top+"/", strings.TrimSuffix(filepath.Join(dir, word), "/")+"/") {
+					return true
+				}
+			}
+		}
+	}
+	return sweeps.MatchString(ev.Command) && !at.lost && (c.names != nil || at.inside(c.Top))
 }
 
 // likely reports whether a command that does not name a file can still be what changed it: it
