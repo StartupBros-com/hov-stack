@@ -27,7 +27,8 @@ import (
 // needs neither Node nor Go. The harness has hooks/PreToolUse/hov-guard.js for the same
 // job, which also reads the harness's own switches and house rules.
 
-// event is what Claude Code hands a hook, as far as it is used here.
+// event is what Claude Code hands a hook, as far as it is used here. Codex and the extension
+// for omp (plugins/hov-guard/hooks/omp.js) send the same; agy's own form is in agents.go.
 type event struct {
 	Name    string `json:"hook_event_name"`
 	Session string `json:"session_id"`
@@ -43,21 +44,31 @@ type event struct {
 	// What came of it, for a hook that runs after: the one of a command that worked, or the other.
 	Response json.RawMessage `json:"tool_response"`
 	Error    string          `json:"error"`
+	Host     string          `json:"harness"` // "omp" or "agy"
 }
 
 func (ev event) runs() bool {
-	return (ev.Tool == "Bash" || ev.Tool == "Monitor") && ev.Input.Command != ""
+	return (ev.Tool == "Bash" || ev.Tool == "Monitor") && ev.Input.Command != "" || ev.patch() != nil
 }
 
-// wrote is the file that a tool of the agent has written, "" for any other event.
-func (ev event) wrote() string {
+// wrote names the files that a tool of the agent has written, none for any other event.
+func (ev event) wrote() (paths []string) {
+	if ev.Name != "PostToolUse" {
+		return nil
+	}
 	switch ev.Tool {
 	case "Edit", "Write", "MultiEdit", "NotebookEdit":
-		if path := cmp.Or(ev.Input.File, ev.Input.Book); ev.Name == "PostToolUse" && filepath.IsAbs(path) {
-			return path
+		if path := cmp.Or(ev.Input.File, ev.Input.Book); filepath.IsAbs(path) {
+			return []string{path}
+		}
+	case patchTool: // a new file is found like one that a command made, and so is the loss of an old one there
+		for _, one := range ev.patch() {
+			if one.does == "Update" {
+				paths = append(paths, cmp.Or(one.to, one.path))
+			}
 		}
 	}
-	return ""
+	return paths
 }
 
 // before is what the file held when such a tool wrote it: nil when the agent does not say.
@@ -78,36 +89,57 @@ func (ev event) before() []byte {
 }
 
 func readEvent(in io.Reader) (ev event, err error) {
-	err = json.NewDecoder(io.LimitReader(in, 16<<20)).Decode(&ev)
+	raw, err := io.ReadAll(io.LimitReader(in, 16<<20))
+	if err != nil {
+		return ev, err
+	}
+	if from, ok := fromAgy(raw); ok {
+		ev = from
+	} else {
+		err = json.Unmarshal(raw, &ev)
+	}
+	ev.asTyped()
 	return ev, err
 }
 
 // reply is what a hook prints: a refusal, or something the agent is told.
 type reply struct {
-	Event    string `json:"hookEventName"`
-	Decision string `json:"permissionDecision,omitempty"`
-	Reason   string `json:"permissionDecisionReason,omitempty"`
-	Context  string `json:"additionalContext,omitempty"`
+	Event    string    `json:"hookEventName"`
+	Decision string    `json:"permissionDecision,omitempty"`
+	Reason   string    `json:"permissionDecisionReason,omitempty"`
+	Context  string    `json:"additionalContext,omitempty"`
+	Input    *newInput `json:"updatedInput,omitempty"`
 }
 
-func (r reply) write(out io.Writer) error {
+// newInput is the command to run in place of the one that was typed.
+type newInput struct {
+	Command string `json:"command"`
+}
+
+func (ev event) answer(out io.Writer, r reply) error {
 	enc := json.NewEncoder(out)
 	enc.SetEscapeHTML(false)
+	r.Event = cmp.Or(ev.Name, "PreToolUse")
+	if ev.Host == agy {
+		return enc.Encode(ev.toAgy(r))
+	}
 	return enc.Encode(map[string]reply{"hookSpecificOutput": r})
 }
 
 // copies keeps what Git does not hold (package spare): a copy before the command, and after
 // it a word about what it destroyed. Its own faults stay here.
 func (ev event) copies(out io.Writer) error {
-	about := spare.Event{Session: spare.Agent(ev.Session, ev.Agent), Command: ev.Input.Command, Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error,
+	about := spare.Event{Session: spare.Agent(ev.Session, ev.Agent), Command: ev.command(), Cwd: ev.Cwd, Said: string(ev.Response) + ev.Error,
 		Goes: ev.Input.Goes || ev.Tool == "Monitor" || bytes.Contains(ev.Response, []byte(`"backgroundTaskId":"`))}
 	said := make(chan string, 1)
 	go func() {
 		defer close(said)
 		defer func() { recover() }()
+		for _, path := range ev.wrote() {
+			spare.Wrote(about, path, ev.before())
+		}
 		switch {
-		case ev.wrote() != "":
-			spare.Wrote(about, ev.wrote(), ev.before())
+		case !ev.runs():
 		case ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure":
 			said <- spare.After(about)
 		default:
@@ -117,12 +149,12 @@ func (ev event) copies(out io.Writer) error {
 	select {
 	case text := <-said:
 		if text != "" {
-			return reply{Event: ev.Name, Context: text}.write(out)
+			return ev.answer(out, reply{Context: text})
 		}
 	case <-time.After(copying): // a hook that Claude Code has to stop counts as a refusal
 		keep.Record(map[string]any{"via": "copies", "reason": "out of time", "event": ev.Name, "path": ev.Cwd})
 	}
-	return nil
+	return ev.silent(out)
 }
 
 // How long the copies may hold a command up. They mostly take some milliseconds; a disk that
@@ -133,7 +165,7 @@ const copying = 5 * time.Second
 // another hook asks about the command itself.
 func keepOnly(in io.Reader, out io.Writer) error {
 	ev, err := readEvent(in)
-	if err != nil || !ev.runs() && ev.wrote() == "" {
+	if err != nil {
 		return err
 	}
 	return ev.copies(out)
@@ -143,28 +175,44 @@ func keepOnly(in io.Reader, out io.Writer) error {
 // that may not. After a command it says what the command destroyed.
 func hook(in io.Reader, out io.Writer) error {
 	ev, err := readEvent(in)
-	if err != nil || !ev.runs() && ev.wrote() == "" {
+	if err != nil {
 		return err
 	}
-	if ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {
+	if !ev.runs() || ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {
 		return ev.copies(out)
 	}
 	req := request{Command: ev.Input.Command, Cwd: ev.Cwd, NoStandIn: true}
+	if ev.Tool == patchTool {
+		req.Command = ev.deletes()
+	}
 	judge := func() (*decider, answer) {
 		d := newDecider()
-		d.plugin = true
+		d.plugin, d.cells, d.brings = true, ev.Host == "omp", ev.foreign() && ev.Host != "omp"
 		return d, d.decide(req)
 	}
 	d, a := judge()
-	if (a.Rule == ruleUnchecked || a.Rule == ruleUnread) && standInComing(ev.Session, req.Command) {
-		req.NoStandIn = false
-		d, a = judge()
+	with := "" // the command with the stand-in put in front, where the shells do not have it
+	if a.Decision == "deny" && (a.Rule == ruleUnchecked || a.Rule == ruleUnread) {
+		if ev.foreign() {
+			with = ev.bring()
+		}
+		if with != "" || !ev.foreign() && standInComing(ev.Session, req.Command) {
+			req.NoStandIn = false
+			d, a = judge()
+		}
 	}
 	d.note(a, req.Cwd, "hook")
-	if a.Decision != "deny" {
+	if a.Decision == "deny" {
+		return ev.answer(out, reply{Decision: "deny", Reason: a.Message})
+	}
+	if with == "" && d.calls.Load() {
+		with = ev.bring()
+	}
+	if with == "" {
 		return ev.copies(out)
 	}
-	return reply{Event: "PreToolUse", Decision: "deny", Reason: a.Message}.write(out)
+	ev.copies(io.Discard) // which says nothing before a command
+	return ev.answer(out, reply{Decision: "allow", Input: &newInput{Command: with}})
 }
 
 // Each session has a folder of links under the names of the programs this one stands in
@@ -198,26 +246,15 @@ func startSession(in io.Reader) error {
 	if err != nil {
 		return err
 	}
+	if ev.foreign() {
+		return standIns(sharedFolder())
+	}
 	folder, envFile := sessionFolder(ev.Session), os.Getenv("CLAUDE_ENV_FILE")
 	if folder == "" || envFile == "" {
 		return errors.New("Claude Code named no session, or no file for its shells to load")
 	}
-	self, err := os.Executable()
-	if err != nil {
+	if err := standIns(filepath.Join(folder, links)); err != nil {
 		return err
-	}
-	tidy(filepath.Dir(folder), self)
-	bin := filepath.Join(folder, links)
-	if err := os.MkdirAll(bin, 0o700); err != nil {
-		return err
-	}
-	names := append(slices.Collect(maps.Keys(cloudTools)), "git", "rm")
-	for _, name := range names {
-		if !onThisHost(name) { // or `command -v` would say it is
-			os.Remove(filepath.Join(bin, name))
-		} else if err := link(self, filepath.Join(bin, name)); err != nil {
-			return err
-		}
 	}
 	text, err := os.ReadFile(envFile)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -240,6 +277,31 @@ func startSession(in io.Reader) error {
 		}
 	}
 	return os.WriteFile(filepath.Join(folder, envNote), []byte(envFile), 0o600)
+}
+
+// standIns fills a folder with a link for each program this one stands in for.
+func standIns(bin string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	data := os.Getenv("CLAUDE_PLUGIN_DATA")
+	if bin == "" {
+		return errors.New("CLAUDE_PLUGIN_DATA names no folder for this plugin")
+	}
+	tidy(filepath.Join(data, "sessions"), self)
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		return err
+	}
+	names := append(slices.Collect(maps.Keys(cloudTools)), "git", "rm")
+	for _, name := range names {
+		if !onThisHost(name) { // or `command -v` would say it is
+			os.Remove(filepath.Join(bin, name))
+		} else if err := link(self, filepath.Join(bin, name)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // link points a name at this program, in one step: a shell of the same session may be

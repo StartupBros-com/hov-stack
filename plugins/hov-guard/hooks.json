@@ -1,0 +1,35 @@
+{
+  "hov-guard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/run.sh --session-start agy",
+        "timeout": 60
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./hooks/run.sh --hook agy",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh ./hooks/run.sh --after agy",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

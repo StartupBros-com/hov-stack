@@ -3,6 +3,22 @@
 # session after an install or an update downloads the one for this system from the
 # plugin's release and checks it against the hash in programs.sha256.
 # --after is the hook after a command: it tells what the command took, and never downloads.
+# A second word names the agent, for the ones that are not Claude Code or Codex.
+if [ "${2-}" = agy ]; then
+  # agy lets a command through when its hook fails, so this always answers. It names no data
+  # folder; one that is set comes from another agent that agy was started in.
+  unset PLUGIN_DATA
+  export HOV_GUARD_AGENT=agy CLAUDE_PLUGIN_DATA="${XDG_DATA_HOME:-$HOME/.local/share}/hov-guard"
+  if answer=$(sh "$0" "$1"); then
+    [ -n "$answer" ] || answer='{}'
+    printf '%s\n' "$answer"
+  elif [ "$1" = --hook ]; then
+    echo '{"decision": "deny", "reason": "hov-guard could not check this command: the check itself failed. Tell the user. To turn the guard off: agy plugin disable hov-guard"}'
+  else
+    echo '{}'
+  fi
+  exit 0
+fi
 mode=$1 after=
 [ "$mode" != --after ] || mode=--hook after=1
 here=${0%/*}
@@ -38,9 +54,18 @@ fi
 input=$(cat)
 name=hov-guard-$system-$machine
 want=$(sed -n "s/^\([0-9a-f]\{64\}\)  $name\$/\1/p" "$here/programs.sha256")
-off='To turn the guard off: claude plugin disable hov-guard@hov'
+agent=${HOV_GUARD_AGENT-}
+[ "$agent" != '' ] || [ "${PLUGIN_DATA-}" != "$data" ] || agent=codex
+off='To turn the guard off: '
+case $agent in
+  agy) off=$off'agy plugin disable hov-guard' ;;
+  codex) off=$off'codex plugin remove hov-guard@hov' ;;
+  omp) off=$off'omp plugin uninstall hov-guard@hov' ;;
+  *) off=$off'claude plugin disable hov-guard@hov' ;;
+esac
 
 say() { # event, message: to the person and to the agent
+  [ "$agent" != agy ] || exit 0 # it shows nobody what these two hooks say
   printf '{"systemMessage": "%s", "hookSpecificOutput": {"hookEventName": "%s", "additionalContext": "%s"}}\n' "$2" "$1" "$2"
   exit 0
 }
@@ -65,7 +90,8 @@ fetch() { # seconds it may take
   return 1
 }
 deletes() { # what the agent typed looks like a delete; its description of the command is not read
-  printf '%s' "${input#*'"tool_input"'}" | sed -E 's/"description": *"(\\.|[^"\\])*"//g' |
+  typed=${input#*'"tool_input"'}
+  printf '%s' "${typed#*'"CommandLine"'}" | sed -E 's/"description": *"(\\.|[^"\\])*"//g' |
     grep -Eiq '(^|[^a-z0-9_]|\\[nrt])(rm|dd|mkfs[a-z0-9.]*|[sc]?fdisk|sgdisk|parted|blkdiscard|deletion|shred|wipefs|truncate|rmtree|rmsync|[lpv][gv]remove|(delete|destroy|drop|purge|prune|remove|reset|clean|terminate|uninstall|flush)[a-z]*|down|rb|push|checkout|restore|(terraform|tofu|pulumi)[^;&|]* (apply|up)|repo edit)([^a-z0-9_]|$)|>[^;&|]*(\.ssh/|/dev/([shv]d|xvd|nvme|disk|mapper))'
 }
 
@@ -75,12 +101,16 @@ elif older; then
   : # the next session tries the download again
 elif deletes; then
   fetch 20 || {
-    echo "hov-guard could not check this command, which looks like a delete: its program is not here yet, and it could not be downloaded from GitHub and saved in $data. Tell the user. $off" >&2
+    why="hov-guard could not check this command, which looks like a delete: its program is not here yet, and it could not be downloaded from GitHub and saved in $data. Tell the user. $off"
+    [ "$agent" != agy ] || { printf '{"decision": "deny", "reason": "%s"}\n' "$why"; exit 0; }
+    echo "$why" >&2
     exit 2
   }
   answer=$(printf '%s' "$input" | "$program" "$mode") || exit
   [ -z "$answer" ] || { printf '%s\n' "$answer"; exit 0; }
-  say PreToolUse 'hov-guard is on from this command, for what is typed here. What a script calls is checked from the next new session.'
+  on='hov-guard is on from this command, for what is typed here.'
+  [ -n "$agent" ] || on="$on What a script calls is checked from the next new session."
+  say PreToolUse "$on"
 else
   exit 0
 fi
