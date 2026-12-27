@@ -126,7 +126,8 @@ func parts(command string) (all []part) {
 		return nil
 	}
 	text := func(node syntax.Node) string {
-		return command[node.Pos().Offset():min(node.End().Offset(), uint(len(command)))]
+		from, to := node.Pos().Offset(), min(node.End().Offset(), uint(len(command)))
+		return command[min(from, to):to] // the end of an empty one comes first
 	}
 	functions := map[string]bool{}
 	piped := uint(0) // where the last part of a pipe that was taken ends

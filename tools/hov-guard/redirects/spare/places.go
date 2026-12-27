@@ -12,11 +12,12 @@ import (
 
 // spots are the places that the words of a command lead to, from the folders it works in.
 type spots struct {
-	in    []string   // those folders: not the one it starts in when it goes on at once
-	lost  bool       // it goes to one that nobody can tell from its text
-	paths [][]string // each a whole path, in its parts, which can be patterns
-	ends  [][]string // the last parts of a path that starts with something unknown
-	bare  []string   // words that can be the name of a file anywhere
+	in    []string        // those folders: not the one it starts in when it goes on at once
+	lost  bool            // it goes to one that nobody can tell from its text
+	exact map[string]bool // whole paths
+	paths [][]string      // whole paths with a pattern in them, in their parts
+	ends  [][]string      // the last parts of a path that starts with something unknown
+	bare  []string        // words that can be the name of a file anywhere
 }
 
 // The parts of a path that only the shell or another program can fill in.
@@ -28,36 +29,60 @@ func parted(path string) []string { return strings.Split(path, "/") }
 func spotsOf(command, cwd string) *spots {
 	command = filled(command)
 	all := parts(command)
-	s := &spots{lost: !filepath.IsAbs(cwd) || all == nil}
-	at, away := cwd, strings.Contains(command, "(cd") || strings.Contains(command, "( cd")
-	for i, one := range all {
+	s := &spots{lost: !filepath.IsAbs(cwd) || all == nil, exact: map[string]bool{}}
+	real := func(dir string) string {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			return real
+		}
+		return dir
+	}
+	at, was, stack := real(cwd), "", []string(nil)
+	works := func() {
+		if !slices.Contains(s.in, at) {
+			if len(s.in) == 8 {
+				s.lost = true
+				return
+			}
+			s.in = append(s.in, at)
+		}
+	}
+	if strings.Contains(command, "(cd") || strings.Contains(command, "( cd") {
+		works() // it comes back
+	}
+	for _, one := range all {
 		if one.loose {
 			continue
 		}
-		if one.words[0] != "cd" && one.words[0] != "pushd" || away && i == 0 { // it comes back from (cd ...)
-			if !slices.Contains(s.in, at) {
-				s.in = append(s.in, at)
+		verb, to := one.words[0], ""
+		switch given := arguments(one.call); {
+		case verb == "popd":
+			if len(stack) > 0 {
+				to, stack = stack[len(stack)-1], stack[:len(stack)-1]
+			}
+		case verb != "cd" && verb != "pushd":
+			works()
+			continue
+		case verb == "cd" && len(one.words) == 1:
+			to = atHome("~")
+		case len(given) < 2 || len(given) != len(one.words):
+		case given[len(given)-1] == "-":
+			to = was
+		default:
+			if to = atHome(given[len(given)-1]); !filepath.IsAbs(to) {
+				to = filepath.Join(at, to)
 			}
 		}
-		if one.words[0] != "cd" && one.words[0] != "pushd" {
-			continue
-		}
-		to := arguments(one.call)
-		if len(to) < 2 || len(to) != len(one.words) {
+		if !filepath.IsAbs(to) {
 			s.lost = true
 			continue
 		}
-		dir := atHome(to[len(to)-1])
-		if !filepath.IsAbs(dir) {
-			dir = filepath.Join(at, dir)
+		if verb == "pushd" {
+			stack = append(stack, at)
 		}
-		if real, err := filepath.EvalSymlinks(dir); err == nil {
-			dir = real
-		}
-		at = dir
+		at, was = real(to), at
 	}
 	if len(s.in) == 0 {
-		s.in = append(s.in, cwd)
+		works()
 	}
 	known := map[string]bool{}
 	for _, word := range words(command) {
@@ -85,10 +110,7 @@ func spotsOf(command, cwd string) *spots {
 				s.end(word[1:])
 				continue
 			}
-			if real, err := filepath.EvalSymlinks(filepath.Dir(word)); err == nil {
-				word = filepath.Join(real, filepath.Base(word))
-			}
-			s.paths = append(s.paths, parted(word))
+			s.path(filepath.Join(real(filepath.Dir(word)), filepath.Base(word)))
 			continue
 		}
 		if s.lost {
@@ -96,7 +118,7 @@ func spotsOf(command, cwd string) *spots {
 		}
 		for _, dir := range s.in {
 			if filepath.IsAbs(dir) {
-				s.paths = append(s.paths, parted(filepath.Join(dir, word)))
+				s.path(filepath.Join(dir, word))
 			}
 		}
 	}
@@ -105,13 +127,20 @@ func spotsOf(command, cwd string) *spots {
 
 // inside reports whether a git in the command can be one of this checkout.
 func (s *spots) inside(top string) bool {
-	return s.over(top) || slices.ContainsFunc(s.in, func(dir string) bool { return strings.HasPrefix(dir+"/", top+"/") }) ||
-		slices.ContainsFunc(s.paths, func(names []string) bool { return strings.Join(names, "/") == top })
+	return s.lost || s.over(top) || s.exact[top] ||
+		slices.ContainsFunc(s.in, func(dir string) bool { return strings.HasPrefix(dir+"/", top+"/") })
 }
 
 // over reports whether the command goes to a folder that the path is in.
 func (s *spots) over(path string) bool {
-	return s.lost || slices.ContainsFunc(s.in, func(dir string) bool { return strings.HasPrefix(path, strings.TrimSuffix(dir, "/")+"/") })
+	return slices.ContainsFunc(s.in, func(dir string) bool { return strings.HasPrefix(path, strings.TrimSuffix(dir, "/")+"/") })
+}
+
+func (s *spots) path(path string) {
+	if strings.ContainsAny(path, "*?[") {
+		s.paths = append(s.paths, parted(path))
+	}
+	s.exact[path] = true // which a name with such a sign in it can be too
 }
 
 func (s *spots) end(tail string) {
@@ -143,6 +172,11 @@ func (s *spots) has(top, path string, whole bool) (file, folder bool) {
 			file = true
 		} else if end > from && !(end == from+1 && vague(names[len(names)-1])) {
 			folder = true
+		}
+	}
+	for end := from + 1; end <= len(full); end++ {
+		if s.exact[strings.Join(full[:end], "/")] {
+			file, folder = file || end == len(full), folder || end < len(full)
 		}
 	}
 	for _, names := range s.paths {
