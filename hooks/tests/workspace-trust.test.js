@@ -379,3 +379,12 @@ test('SessionStart: launchpad-advisory leaves trust alone on a host with no decl
   assert.strictEqual(res.stdout, '');
   assert.strictEqual(fs.readFileSync(path.join(home, '.claude.json'), 'utf8'), before);
 });
+
+test('a Windows key and the path realpath answers with are the same directory', () => {
+  const win = (p) => wt.sameDir(p, '\\');
+  assert.strictEqual(win('C:\\Work\\App'), win('c:/work/app'));
+  assert.notStrictEqual(win('C:\\work\\app-2'), win('C:/work/app'));
+  // Everywhere else a backslash is an ordinary character and case counts.
+  assert.notStrictEqual(wt.sameDir('/w/App', '/'), wt.sameDir('/w/app', '/'));
+  assert.strictEqual(wt.sameDir('/w/a\\b', '/'), '/w/a\\b');
+});

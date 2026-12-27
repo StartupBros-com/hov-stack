@@ -199,6 +199,13 @@ function readConfig(file) {
 }
 
 /**
+ * One spelling per directory, for comparing paths. Claude Code writes its
+ * Windows keys with forward slashes (C:/work/app) where realpath answers with
+ * backslashes, and neither the drive letter's case nor a folder's is fixed there.
+ */
+const sameDir = (p, sep = path.sep) => (sep === '\\' ? p.replace(/\\/g, '/').toLowerCase() : p);
+
+/**
  * Whether a hook may run code that came with this directory: it is under the
  * project root, where every repository is trusted anyway, or Claude Code's own
  * record trusts its repository. Outside a repository the nearest recorded
@@ -211,13 +218,16 @@ function isTrustedDir(dir, { home = os.homedir(), env = process.env, roots } = {
   const start = real(dir);
   if (start === null) return false;
   for (const root of (roots || defaultRoots(home)).map(real)) {
-    if (root !== null && (start === root || start.startsWith(root + path.sep))) return true;
+    if (root !== null && `${sameDir(start)}/`.startsWith(`${sameDir(root)}/`)) return true;
   }
   let projects;
   try { projects = readConfig(configPath({ home, env })).projects || {}; } catch { return false; }
-  const homeKey = real(home);
-  const accepted = (key) => key !== null && key !== homeKey
-    && isObject(projects[key]) && projects[key].hasTrustDialogAccepted === true;
+  const trusted = new Set(Object.keys(projects)
+    .filter((key) => isObject(projects[key]) && projects[key].hasTrustDialogAccepted === true)
+    .map((key) => sameDir(key)));
+  const homeDir = real(home);
+  if (homeDir !== null) trusted.delete(sameDir(homeDir));
+  const accepted = (p) => p !== null && trusted.has(sameDir(p));
   for (let at = start; ; at = path.dirname(at)) {
     if (fs.existsSync(path.join(at, '.git'))) return accepted(real(canonicalRoot(at)));
     if (accepted(at)) return true;
@@ -339,7 +349,7 @@ function seed({ home = os.homedir(), env = process.env, roots, waitMs = HOOK_LOC
 
 module.exports = {
   NEW_ENTRY, OWN_LOCK_MS, HOOK_LOCK_WAIT_MS,
-  configPath, defaultRoots, repoKeys, trustKeys, untrusted, isTrustedDir, seed, ownsLock, writeAtomic,
+  configPath, defaultRoots, repoKeys, trustKeys, untrusted, sameDir, isTrustedDir, seed, ownsLock, writeAtomic,
 };
 
 if (require.main === module) {
