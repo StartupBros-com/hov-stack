@@ -969,13 +969,24 @@ func TestScratchFolder(t *testing.T) {
 	}
 }
 
+// "2>/dev/null" next to a delete names a folder of the kernel's, which holds nobody's work.
+func TestKernelFoldersAreNotCopied(t *testing.T) {
+	store := t.TempDir()
+	if got := places(store, Event{Session: "s", Command: "rm -f x 2>/dev/null; rm -rf /sys/class /proc/self /dev/shm", Cwd: "/dev"}); len(got) != 0 {
+		t.Errorf("got %v", got)
+	}
+	if got := places(store, Event{Session: "s", Command: "rm -rf /usr/share 2>/dev/null", Cwd: "/"}); len(got) != 1 {
+		t.Errorf("got %v", got)
+	}
+}
+
 func TestScratch(t *testing.T) {
 	home, _ := filepath.EvalSymlinks(os.Getenv("HOME"))
 	if where := keep.Here(); where.Home != home {
 		t.Skip("no home folder")
 	}
 	for path, want := range map[string][2]bool{
-		"/tmp": {true, true}, "/var/tmp/x": {true, true}, home + "/.cache/x/y": {true, true}, home + "/.cache": {true, true}, home + "/Library/Caches": {true, true}, home + "/jobs/1/tmp/clone": {true, false}, home + "/code/app": {false, false},
+		"/tmp": {true, true}, "/var/tmp/x": {true, true}, "/dev": {true, true}, "/sys/class/net": {true, true}, "/run/media/me/disk": {false, false}, "/devices": {false, false}, home + "/.cache/x/y": {true, true}, home + "/.cache": {true, true}, home + "/Library/Caches": {true, true}, home + "/jobs/1/tmp/clone": {true, false}, home + "/code/app": {false, false},
 	} {
 		if is, idle := scratch(path); [2]bool{is, idle} != want {
 			t.Errorf("%s: %v %v", path, is, idle)

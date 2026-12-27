@@ -339,7 +339,7 @@ If the checker is missing, broken or slower than five seconds, the hook refuses 
 
 Once an hour, or sooner when there are too many, `redirects --tidy` removes what is past its time or over the limit. A command starts it and does not wait for it: with 32,000 copies on a busy disk it takes about eight seconds.
 
-Outside a checkout, only what a delete names is copied: a file there that a command writes over is not. Folders a build or an installer makes again (`node_modules`, `dist`, `.venv` and the like) are left out, and so are the system's temporary folders, caches, the trash, `.pid` and `-shm` files, and names with a line break in them. A folder named `tmp` below the home folder is covered.
+Outside a checkout, only what a delete names is copied: a file there that a command writes over is not. Folders a build or an installer makes again (`node_modules`, `dist`, `.venv` and the like) are left out, and so are the system's temporary folders, `/dev`, `/proc` and `/sys`, caches, the trash, `.pid` and `-shm` files, and names with a line break in them. A folder named `tmp` below the home folder is covered.
 
 **What it takes.** Measured over 18 real checkouts on a busy workstation, in the median: 26 ms before a command and 6 ms after it, and 126 ms for the first command in a checkout (2 s in the largest three).
 

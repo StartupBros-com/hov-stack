@@ -68,8 +68,9 @@ var (
 // folder named tmp below the home folder.
 var scratch = func(path string) (is, idle bool) {
 	where := keep.Here()
-	// A Mac's own names for them are links, and a command's text has those names.
-	for _, root := range append(where.Scratch, "/tmp", "/var/tmp", "/var/folders") {
+	// A Mac's own names for them are links, and a command's text has those names. The last three
+	// are the kernel's: "rm x 2>/dev/null" names one. External disks can be below /run.
+	for _, root := range append(where.Scratch, "/tmp", "/var/tmp", "/var/folders", "/dev", "/proc", "/sys") {
 		if path == root || strings.HasPrefix(path, root+"/") {
 			return true, true
 		}
