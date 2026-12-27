@@ -459,9 +459,11 @@ def support_files(root: str, repo=None) -> None:
 
 
 def add_rule(path: str, rule: str) -> None:
-    with open(path, "a+", encoding="utf-8") as handle:
+    with open(path, "a+", encoding="utf-8", errors="surrogateescape") as handle:
         handle.seek(0)
         held = handle.read()
+        if rule in held.splitlines():
+            return  # there already, and git does not act on it: a file that is a link, say
         handle.write(("" if not held or held.endswith("\n") else "\n") + rule + "\n")
 
 
@@ -1819,7 +1821,10 @@ def check_cases(root: str, name: str, spec: dict, rows=None) -> None:
         if not (os.path.isdir if kind == "folder" else os.path.isfile)(path):
             raise CaseError("%s names %s, and scorer %s takes a %s. Nothing was scored."
                               % (CASE_FILE, case["file"], name, kind))
-        case_id = candidate_id(path, kind)
+        try:
+            case_id = candidate_id(path, kind)
+        except (RecordError, OSError) as error:  # an empty folder, a file nobody may read
+            raise CaseError("%s names %s, which cannot be used: %s" % (CASE_FILE, case["file"], error))
         if (case_id, json.dumps(want)) in passed:
             continue
         ran = run_scorer_on_a_copy(root, spec, path) if kind == "folder" else run_scorer(root, spec, path)
@@ -2511,7 +2516,8 @@ def zero_or_more(text: str) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="record.py", description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(prog="record.py", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     p_open = sub.add_parser("open", help="make a folder a record checkout, or join one that exists")
     p_open.add_argument("root")

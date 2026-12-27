@@ -572,6 +572,19 @@ class KnownAnswers(TriesCase):
         self.known(self.plain, ("hang.txt", "n 4\nhang\n", None))
         self.refused(self.plain, "cases/hang.txt", "stopped after 1 seconds")
 
+    def test_the_help_shows_a_line_of_the_file(self):
+        shown = subprocess.run([sys.executable, SCRIPT, "--help"], capture_output=True, text=True).stdout
+        self.assertIn('{"file": "cases/good.txt", "score": 164}', shown)
+
+    def test_an_empty_folder_as_a_case_is_named(self):
+        self.declare(self.plain, "print(7)\n", valid=None, pin=None, score=None, candidate="folder")
+        os.makedirs(os.path.join(self.plain, "cases/empty"))
+        self.write(self.plain, "cases.jsonl", '{"file": "cases/empty", "score": 7}\n')
+        entry = os.path.join(self.tmp, "entry")
+        self.write(entry, "main.py", "1\n")
+        out = self.record("try", self.plain, entry, expect=1)
+        self.assertIn("cases.jsonl names cases/empty, which cannot be used", out.stderr)
+
     def test_writers_that_check_at_once_leave_one_line_for_each_case(self):
         self.declare(self.plain)
         self.known(self.plain, ("good.txt", self.GOOD, 7), ("bad.txt", self.BAD, None))
