@@ -794,7 +794,7 @@ class Keeper:
             for uid in [u for u in reply["saves"] if u in units] if ask.get("fetch_saves") else []:
                 (self.out / ".saves" / uid).mkdir(parents=True, exist_ok=True)
                 with contextlib.suppress(Partly):  # it is being written, or was just replaced: the next visit has it
-                    self.rsync(f"{host}:.pool/work/{uid}/", f"{self.out}/.saves/{uid}/", only=["save"])  # a folder, or one file
+                    self.rsync("--force", f"{host}:.pool/work/{uid}/", f"{self.out}/.saves/{uid}/", only=["save/"])  # a folder, a link to one, or a file
         except (NotKept, OSError) as exc:
             reply["not_kept"] = str(exc)[:300]
         return {**reply, "digest": digest}
