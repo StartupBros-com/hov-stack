@@ -2374,3 +2374,34 @@ func TestEachVersionInAProgramsFolderIsKept(t *testing.T) {
 		})
 	}
 }
+
+// An rm that names the checkout itself, or a folder it is in, took what was there. A cd says
+// nothing of that.
+func TestTheWholeCheckoutByName(t *testing.T) {
+	for i, c := range []struct {
+		command string
+		named   bool
+	}{
+		{"rm -rf TOP", true},
+		{"rm -rf 'TOP/'", true},
+		{"cd ELSE; ls TOP; X=1 rm -rf TOP 2>&1", true},
+		{"ls TOP; rm -rf PARENT/old PARENT", true},
+		{"rm -rf shop", true},
+		{"cd TOP/.. && rm -rf ./shop", true},
+		{"cd TOP && rm -f ELSE/log && python3 x.py", false},
+		{"ls TOP; python3 TOP/x.py", false},
+		{"cd PARENT && rm -rf shop2; python3 TOP/x.py 2>/dev/null", false},
+	} {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			top := shop(t)
+			t.Setenv("HOV_GUARD_KEEP", t.TempDir()) // not in the folder that goes
+			put(t, top, "x.py", "import os\nos.remove('"+top+"/.e' + 'nv')\n")
+			around(t, "s", top, "touch a")
+			command := strings.NewReplacer("TOP", top, "PARENT", filepath.Dir(top), "ELSE", t.TempDir()).Replace(c.command)
+			said := around(t, "s", filepath.Dir(top), command)
+			if !strings.Contains(said, ".env") || strings.Contains(said, "Nothing in the command names this work") == c.named {
+				t.Fatalf("%s: said %q", c.command, said)
+			}
+		})
+	}
+}

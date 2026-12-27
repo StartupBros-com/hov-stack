@@ -1044,9 +1044,23 @@ func (c *checkout) hears(agent string) bool {
 	return ok
 }
 
-// sweeps reports a command that goes over the whole checkout without a name.
+// sweeps reports a command that goes over the whole checkout without a name, or that removes it
+// or a folder it is in.
 func (c *checkout) sweeps(ev Event) bool {
-	return sweeps.MatchString(ev.Command) && !c.spots(ev).lost && (c.names != nil || c.spots(ev).inside(c.Top))
+	in := c.spots(ev)
+	for _, part := range removal.FindAllString(ev.Command, -1) {
+		for _, word := range words(part) {
+			for _, dir := range append([]string{"/"}, in.in...) { // cd ..; rm -rf shop
+				if filepath.IsAbs(word) != (dir == "/") || word == "." {
+					continue
+				}
+				if strings.HasPrefix(c.Top+"/", strings.TrimSuffix(filepath.Join(dir, word), "/")+"/") {
+					return true
+				}
+			}
+		}
+	}
+	return sweeps.MatchString(ev.Command) && !in.lost && (c.names != nil || in.inside(c.Top))
 }
 
 // likely reports whether a command that does not name a file can still be what changed it: it
@@ -1101,6 +1115,7 @@ var (
 	// Work can be in a commit in other words, when a hook of the project writes it anew.
 	commits  = regexp.MustCompile(`\bgit\b[^\n;|&]*\scommit\b`)
 	sweeps   = regexp.MustCompile(`\b(?:rm|shred|trash)\b[^\n;|&]*\s["']?(?:\./?|(?:\./)?\*[^\s/]*)["']?(?:$|[\s;|&)])|\bfind\b[^\n|&]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|\bxargs\b[^\n;|&]*\brm\b`)
+	removal  = regexp.MustCompile(`\b(?:rm|shred|trash)\s[^\n;|&]*`)
 	removing = regexp.MustCompile(`\b(?:rm|rmdir|rmtree|rmSync|unlink|shred|truncate|trash|remove|removedirs|delete)\b`)
 )
 
