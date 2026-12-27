@@ -1011,18 +1011,43 @@ class ComputePoolCLI(unittest.TestCase):
 
     def test_ls_says_how_much_more_the_refills_can_carry(self):
         # 2026-12-25 and -26: four times the credit ran out between two refills, and every rental on the account stopped
-        self.write("vast_instances.json", [{**vast_row(i, f"owner=a;expires={NOW + 3600}"), "dph_total": 10.0} for i in (1, 2)])
+        two, three = ([{**vast_row(i, f"owner=a;expires={NOW + 3600}"), "dph_total": 10.0} for i in range(n)] for n in (2, 3))
+        self.write("vast_instances.json", two)
         def said(**user):
             p = self.run_cli("ls", "--venue", "vast", env={"FAKE_VAST_USER": json.dumps(user)})
             self.assertEqual(p.returncode, 0, p.stderr)
             return p.stdout
         self.assertIn("Room on vast: about $16.24/h more. Its automatic refills carry $40/h at most", said(autobill_amount=10.0, autobill_threshold=10.0))
-        self.assertIn("Downloads come out of it too", said(autobill_amount=10.0, autobill_threshold=10.0))
         self.assertIn("carry $40/h at most", said(autobill_amount=100.0, autobill_threshold=10.0), "a check adds nothing while the credit is over the threshold")
         self.assertIn("WARNING: rentals on vast cost $20.00/h and its automatic refills carry $20/h at most", said(autobill_amount=5.0, autobill_threshold=10.0))
         self.assertIn("vast credit: $5.65, 16m at this rate, and nothing refills it", said())
-        for user in ({}, {"autobill_amount": 5.0, "autobill_threshold": 10.0}):
-            self.assertIn("Downloads come out of it too", said(**user), "a big download matters most when there is little room")
+        self.assertEqual([pool.next_refill(900 * 7 + past, credit, 10) - 900 * 7 for past, credit in
+                          ((0, 15), (70, 15), (71, 15), (179, 15), (179, 9.9), (180, 9.9), (899, 9.9))], [180, 180, 1080, 1080, 180, 1080, 1080])
+        def at(seconds, credit=5.65, amount=10.0):
+            p = self.run_cli("ls", "--venue", "vast", env={"COMPUTE_POOL_NOW": str(NOW + seconds), "FAKE_VAST_USER": json.dumps(
+                {"credit": credit, "autobill_amount": amount, "autobill_threshold": 10.0})})
+            self.assertEqual((p.returncode, p.stderr), (0, ""))
+            return p.stdout
+        self.assertIn("there is no room for a large one now, so look again after the next check for a refill, by 08:03 UTC", at(0))
+        self.assertIn("started now, they can cost about $5.00 in all", at(0, 12), "$1 until 08:03, $5 until 08:18 in case that check adds nothing, $1 spare")
+        self.assertIn("WARNING: the credit on vast ($5.65) lasts 16m at $20.00/h, and the next refill comes by 08:18 UTC", at(181))
+        self.assertIn("started now, they can cost about $189.33 in all", at(240, 200))
+        self.write("vast_instances.json", three)
+        self.assertIn("Room on vast: about $6.24/h more", at(0), "30 dollars an hour fit on average")
+        self.assertIn("WARNING: the credit on vast ($5.65) lasts 11m at $30.00/h, and the next refill comes by 08:18 UTC. Start no download", at(181))
+        self.assertNotIn("end what you can", at(181))
+        self.assertIn("The refills carry $20/h at most, less than the rentals cost: end what you can.", at(181, amount=5.0))
+        over = at(181, 100, 5.0)
+        self.assertIn("Rent nothing more there, start no download and end what you can: when the credit ($100.00) is gone", over)
+        self.assertNotIn("they can cost", over)
+        self.assertIn("WARNING: the credit on vast is used up, and the next refill comes by 08:18 UTC", at(181, -2))
+        self.write("vast_instances.json", [])
+        self.assertIn("WARNING: the credit on vast is used up", at(181, -0.2))
+        self.assertIn("WARNING: the credit on vast is $0.40, and the next refill", at(181, 0.4))
+        self.assertIn("nothing refills it", at(181, -0.2, 0))
+        self.write("vast_instances.json", two)
+        for user, words in (({}, "Downloads come out of it too"), ({"autobill_amount": 5.0, "autobill_threshold": 10.0}, "tart no download")):
+            self.assertIn(words, said(**user), "a big download matters most when there is little room")
         self.assertIn("WARNING: the last refill of vast failed. Its credit: $5.65, 16m at this rate, and nothing refills it",
                       said(autobill_amount=10.0, autobill_threshold=10.0, billing_failed=True))
         d = json.loads(self.run_cli("ls", "--venue", "vast", "--json", env={"FAKE_VAST_USER": '{"credit": "?"}'}).stdout)

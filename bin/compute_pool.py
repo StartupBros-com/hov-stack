@@ -488,6 +488,7 @@ def parse_json(text):
 
 
 VAST_REFILLS = 4  # an hour at most: of 86 refills on 2026-12-26 and -27, 84 came 1, 16, 31 or 46 minutes past the hour
+REFILL_FIRST, REFILL_LATEST = 71, 180  # seconds past a quarter of an hour: when all 99 automatic refills of 2026-12-26 and -27 began, and had ended
 REFILL_SHARE = 0.9  # the rest is for what the hourly rates leave out: downloads, and the disks of stopped machines
 
 
@@ -522,18 +523,35 @@ def vast_on(r):
     return "stopped" not in (r.get("intended_status"), r.get("cur_state"))
 
 
+def next_refill(t, credit, amount):
+    """When the next check that can add to the credit is over. In the two minutes in which one may be over already, a credit
+    of less than it adds says that it is not."""
+    quarter, past = int(t // 900) * 900, t % 900
+    pending = past < REFILL_FIRST or past < REFILL_LATEST and credit < amount
+    return quarter + REFILL_LATEST + (0 if pending else 900)
+
+
 def refill_line(name, credit, carries, rate):
-    """What `ls` says about a prepaid account that rentals at `rate` $/h are drawing on."""
-    fees = " Downloads come out of it too and are not counted here: at a host that charges $0.05/GB, 1 TB takes $50 at once."
+    """What `ls` says about a prepaid account that rentals at `rate` $/h are drawing on. The average can fit while the credit
+    does not last until the next refill: 93 GB of models took $3.60 at once and left $3.87 at $24.80/h (2026-12-27)."""
     if not carries:
         return (f"{'WARNING: the last refill of ' + name + ' failed. Its' if carries == 0 else name} credit: ${credit:.2f}" +
-                (f", {span(credit / rate * 3600)} at this rate" if rate else "") + ", and nothing refills it. At zero every rental there stops." + fees)
-    room = vast_limit(credit, carries) - rate
+                (f", {span(credit / rate * 3600)} at this rate" if rate and credit > 0 else "") + ", and nothing refills it. At zero every rental there stops."
+                " Downloads come out of it too and are not counted here: 100 GB costs up to about $5.50, depending on the host.")
+    at = next_refill(now(), credit, carries / VAST_REFILLS)
+    by, left, room = f"by {iso(at)[11:16]} UTC", credit - rate * (at - now()) / 3600, vast_limit(credit, carries) - rate
+    if left < 1:  # vast posts what was spent a minute or two late
+        lasts = f"(${credit:.2f}) lasts {span(credit / rate * 3600)} at ${rate:.2f}/h" if credit > 0 and rate else f"is ${credit:.2f}" if credit > 0 else "is used up"
+        return (f"WARNING: the credit on {name} {lasts}, and the next refill comes {by}. Start no download and rent nothing before then: at zero every "
+                "rental there stops, everyone's." + (f" The refills carry ${carries:.0f}/h at most, less than the rentals cost: end what you can." if room <= 0 else ""))
     if room <= 0:
-        return (f"WARNING: rentals on {name} cost ${rate:.2f}/h and its automatic refills carry ${carries:.0f}/h at most. Rent nothing more there and end "
-                f"what you can: when the credit (${credit:.2f}) is gone, every rental stops, everyone's." + fees)
+        return (f"WARNING: rentals on {name} cost ${rate:.2f}/h and its automatic refills carry ${carries:.0f}/h at most. Rent nothing more there, start no "
+                f"download and end what you can: when the credit (${credit:.2f}) is gone, every rental stops, everyone's.")
+    spare = left - rate / VAST_REFILLS - 1  # that check may come before a download is posted, find enough credit and add nothing
+    downloads = (" Downloads come out of it too: " + (f"started now, they can cost about ${spare:.2f} in all" if spare >= 0.5 else
+                 f"there is no room for a large one now, so look again after the next check for a refill, {by}") + " (100 GB costs up to about $5.50, depending on the host).")
     return (f"Room on {name}: about ${room:.2f}/h more. Its automatic refills carry ${carries:.0f}/h at most, and when the credit "
-            f"(${credit:.2f}) is gone every rental stops, everyone's." + fees)
+            f"(${credit:.2f}) is gone every rental stops, everyone's." + downloads)
 
 
 def _vast_inventory(venue, noun, *args):
