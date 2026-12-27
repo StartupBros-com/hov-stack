@@ -911,7 +911,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 				c.forget(one.path)
 			}
 			continue
-		case one.temp && one.told && (one.gone || one.most || one.edit || one.back || !soon):
+		case one.temp && one.told:
 			quiet = append(quiet, one.path)
 		case unclear && owner != "" && owner != one.by && c.hears(owner) && (here || !one.gone) && one.told:
 			next[one.path] = nobody
