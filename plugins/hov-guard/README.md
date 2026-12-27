@@ -121,10 +121,16 @@ It does not matter how the file went: `rm`, `sed -i`, `> notes.txt`, a Python sc
 hov-guard: this command undid work of somebody else that is not committed, in /home/user/app: src/cart.ts. Their version is kept for two weeks in /var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/files. To keep both changes, compare the two and make theirs again in the file as it is now. To get it back: sh '/var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/restore' (that sets aside what came since)
 ```
 
-- **When:** before each shell command, and right after an agent writes a file with its own editing tool.
+Sometimes nobody can say which command did it: a script in another project wrote the file, or a program that was still running. Then no other agent is blamed. The agent whose edit it was hears of it with its next command, also hours later:
+
+```text
+hov-guard: a change of yours that is not committed is gone from the file, in /home/user/app: src/cart.ts. No command names it, so another chat, a program or a person took it out. If that was not meant, make it again in the file as it is now: your version is kept for two weeks in /var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/files. To get it back: sh '/var/tmp/hov-guard-1000/app-1f0c2d3e/taken/20260114-093012/restore' (that puts the whole file back and sets aside what came since)
+```
+
+- **When:** before and after each shell command that can write, and right after an agent writes a file with its own editing tool.
 - **What is copied:** files up to 5 MB each that are in no commit, up to 1,000 files and 200 MB for one project, and files outside any project when a command deletes them by name. Larger files, `node_modules`, build output, caches, temporary folders and names with a line break in them are not. It needs Git 2.26 or later.
 - **Where:** a folder only you can read, `/var/tmp/hov-guard-<your user id>`. It is outside your home folder, so a command that empties that does not take the copies along. `sh /var/tmp/hov-guard-<id>/<project>/restore` puts back what the last command took in a project, when that has not been set aside yet, and lists all that was set aside with the command that brings it back.
-- **How long:** two weeks, and never more than 2 GB together. It stops copying while the disk has less than 1 GB free, and says so.
+- **How long:** two weeks. What an agent was told about gets up to 5 GB, and if that ever fills, the largest go first. The other copies, most of which can be made again, get up to 2 GB. It stops copying while the disk has less than 1 GB free, and says so.
 
 Copies of `.env` are copies of your secrets. They stay on this machine, in that folder. `HOV_GUARD_KEEP=off` in the environment Claude Code starts in turns this part off.
 
