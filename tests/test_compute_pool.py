@@ -908,6 +908,41 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertIn("vast-ssh 304 -- uptime", text)
         self.assertNotIn("vast-ssh 301 -- uptime", text)
 
+    def test_ls_asks_a_machine_vast_calls_idle_or_half_used(self):
+        # 2026-12-27: vast read 0% CPU for three machines whose 208 and 384 threads were all busy
+        def row(iid, gpu, cpu, cores):
+            return {**vast_row(iid, f"owner=a;expires={NOW + 3600}", dph=1.0), "gpu_util": gpu, "cpu_util": cpu,
+                    "cpu_cores_effective": cores, "mem_limit": 63.0, "public_ipaddr": "192.0.2.7 ",
+                    "ports": {"22/tcp": [{"HostIp": "0.0.0.0", "HostPort": str(40000 + iid)}]}}
+        self.write("vast_instances.json", [
+            row(1, 0.0, 0.0, 384.0),    # full, by its own counter
+            row(2, 0.0, 0.0, 256.0),    # idle, and it says so
+            row(3, 0.0, 0.0, 128.0),    # does not answer
+            row(4, 0.0, 42.0, 128.0),   # other tenants take the rest of its threads
+            row(5, 0.0, 42.0, 128.0),   # a program that wants no more than 54 threads
+            row(6, 0.0, 95.0, 256.0),   # well used: not asked
+            row(7, 99.0, 1.0, 256.0),   # a GPU job: not asked
+            {**row(8, 0.0, 0.0, 256.0), "actual_status": "exited"},
+        ])
+        self.fake_vast_ssh('echo "$1 ${VAST_SSH_URL:-looked-up}" >> "$FAKE_DIR/asked"; case $1 in 1) echo "wait 0.00 threads 369.0 gpu 0";; '
+                           '2) echo "wait 0.00 threads 0.0 gpu 0";; 4) echo "wait 45.01 threads 54.0 gpu 0";; '
+                           '5) echo "wait 2.10 threads 54.0 gpu 0";; *) exit 255;; esac\n')
+        rows = {r["id"]: r for r in json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]}
+        self.assertEqual([(rows[str(i)]["idle_now"], rows[str(i)]["crowded"], rows[str(i)]["load_from"]) for i in range(1, 9)],
+                         [(False, False, "machine"), (True, False, "machine"), (True, False, "vast"), (False, True, "machine"),
+                          (False, False, "machine"), (False, False, "vast"), (False, False, "vast"), (None, False, "vast")])
+        asked = (self.d / "asked").read_text().split("\n")
+        self.assertEqual(sorted({a.split()[0] for a in asked if a}), ["1", "2", "3", "4", "5"])
+        self.assertIn("1 ssh://root@192.0.2.7:40001", asked)
+        self.assertEqual([a for a in asked if "looked-up" in a], ["3 looked-up"], "vast is asked for an address only after the listed one failed")
+        text = self.run_cli("ls", "--venue", "vast").stdout
+        self.assertIn("instance 1  Spain, ES  1x RTX 4090  running  busy  $1.000/h", text)
+        self.assertIn("instance 2  Spain, ES  1x RTX 4090  running  IDLE NOW  $1.000/h", text)
+        self.assertIn("instance 3  Spain, ES  1x RTX 4090  running  IDLE NOW by vast's reading; the machine did not answer  $1.000/h", text)
+        self.assertIn("instance 4  Spain, ES  1x RTX 4090  running  54 of 128 threads in use, more are waiting  $1.000/h", text)
+        self.assertIn("Crowded hosts: 1 running vast rental(s)", text)
+        self.assertIn("$0.58/h of their $1.00/h", text)
+
     def test_ls_says_when_a_rental_uses_few_of_its_threads(self):
         def row(iid, gpu, cpu, cores):
             return {**vast_row(iid, f"owner=a;expires={NOW + 3600}"), "gpu_util": gpu, "cpu_util": cpu,
@@ -950,6 +985,10 @@ class ComputePoolCLI(unittest.TestCase):
                     self.assertNotIn("threads", out)
                 else:
                     self.assertRegex(out, r"^threads 2\.0 gpu ")
+                (root / "cpu.pressure").write_text("some avg10=9.00 avg60=45.01 avg300=1.00 total=5\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+                out = subprocess.run(["sh", "-c", f"printf '{first}' > {root}/{name}; {cmd}"],
+                                     capture_output=True, text=True, timeout=20).stdout
+                self.assertTrue(out.startswith("wait 45.01 " + ("" if name == "nothing" else "threads 2.0 gpu ")), out)
 
     def test_stamp_for_one_venue_prints_the_label_alone(self):
         # 2026-12-16: the whole report was passed as --label and vast refused it (over 256 characters)
@@ -1195,6 +1234,14 @@ class AzureAdapter(unittest.TestCase):
         out = json.loads(p.stdout)
         self.assertTrue(any("no read access" in e for e in out["errors"]), out["errors"])
         self.assertIn(self.ip, {r["id"] for r in out["resources"]})
+
+    def test_ls_says_when_a_machine_in_a_group_is_switched_off(self):
+        # 2026-12-27: a deallocated VM with 13 days left read as a machine without a price
+        vms = json.loads((self.d / "az_vms.json").read_text())
+        vms[0]["powerState"] = "VM deallocated"
+        self.write("az_vms.json", vms)
+        rows = {r["id"]: r for r in json.loads(self.run_cli("ls", "--json").stdout)["resources"]}
+        self.assertEqual(rows[az_id(self.rental)]["what"], "resource group: vm Standard_NC24ads_A100_v4 Spot (switched off), disk 30 GiB")
 
     def test_without_the_group_list_no_loose_resource_can_be_swept(self):
         # a rental group renewed to the future, its VM still carrying the stamp's past expiry:

@@ -51,7 +51,10 @@ case "$instance" in
 esac
 
 here=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
-answer=$("$here/vastai" ssh-url "$instance") || {
+# VAST_SSH_URL: the address, for a caller that has just read it from the list of
+# instances. vast answers 429 when it is asked for one address after another.
+answer=${VAST_SSH_URL:-}
+[ -n "$answer" ] || answer=$("$here/vastai" ssh-url "$instance") || {
   echo "vast-ssh: vastai ssh-url failed: $answer" >&2
   exit 3
 }
