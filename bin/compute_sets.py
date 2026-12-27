@@ -1486,7 +1486,8 @@ def wanted(args, old, name):
     spec.update({k: v for k, v in given.items() if v is not None})
     spec.setdefault("disk", 40)
     spec.setdefault("image", CARD_IMAGE if spec["gpu"] else "ubuntu:24.04")
-    spec.update(venue=venue, owner=pool.check_owner(args.owner) if args.owner else spec.get("owner") or name, session=pool.session_token() or spec.get("session"))
+    spec.update(venue=venue, owner=pool.check_owner(args.owner) if args.owner else spec.get("owner") or name)
+    spec.setdefault("session", pool.session_token())  # who made it (None: a person at a shell), not who last ran a list on it
     if args.kit:
         if not os.path.isdir(args.kit):
             raise pool.UsageError(f"--kit {args.kit}: not a folder")
