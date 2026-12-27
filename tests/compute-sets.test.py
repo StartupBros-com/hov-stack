@@ -1020,6 +1020,13 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.cli("down", "s")
         self.cli("up", "s", "--gpu", "RTX_5090")
         self.assertEqual({m["label"].rpartition(";")[2] for m in self.world()["machines"].values()}, {".s-99999999"}, "a new set of the same name")
+        self.cli("down", "s")
+        self.env["CLAUDE_CODE_SESSION_ID"] = ""
+        self.cli("up", "s", "--gpu", "RTX_5090")
+        self.env["CLAUDE_CODE_SESSION_ID"] = "99999999aa"
+        self.cli("each", "s", self.units(4), "--count", "2", "--", "sleep 0.3; : {}")
+        self.until(lambda: len(self.having("ready")) == 2, "both ready")
+        self.assertFalse([m["label"] for m in self.world()["machines"].values() if ".s-" in m["label"]], "made by a person at a shell")
 
     def test_label_keeps_a_machine_in_its_set(self):
         self.cli("up", "s", "--gpu", "RTX_5090")
