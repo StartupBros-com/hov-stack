@@ -1047,20 +1047,29 @@ func (c *checkout) hears(agent string) bool {
 // sweeps reports a command that goes over the whole checkout without a name, or that removes it
 // or a folder it is in.
 func (c *checkout) sweeps(ev Event) bool {
-	in := c.spots(ev)
-	for _, part := range removal.FindAllString(ev.Command, -1) {
-		for _, word := range words(part) {
-			for _, dir := range append([]string{"/"}, in.in...) { // cd ..; rm -rf shop
-				if filepath.IsAbs(word) != (dir == "/") || word == "." {
-					continue
-				}
+	at := c.spots(ev)
+	for _, one := range parts(filled(ev.Command)) {
+		if len(one.words) > 1 && one.words[0] == "sudo" {
+			one.words = one.words[1:]
+		}
+		if len(one.words) == 0 || one.words[0] != "rm" && one.words[0] != "shred" && one.words[0] != "trash" {
+			continue
+		}
+		for _, word := range arguments(one.call) { // none for a word with an expansion in it
+			word, from := atHome(word), at.in
+			if filepath.IsAbs(word) {
+				from = []string{"/"}
+			} else if at.lost || word == "." {
+				continue
+			}
+			for _, dir := range from { // cd ..; rm -rf shop
 				if strings.HasPrefix(c.Top+"/", strings.TrimSuffix(filepath.Join(dir, word), "/")+"/") {
 					return true
 				}
 			}
 		}
 	}
-	return sweeps.MatchString(ev.Command) && !in.lost && (c.names != nil || in.inside(c.Top))
+	return sweeps.MatchString(ev.Command) && !at.lost && (c.names != nil || at.inside(c.Top))
 }
 
 // likely reports whether a command that does not name a file can still be what changed it: it
@@ -1115,7 +1124,6 @@ var (
 	// Work can be in a commit in other words, when a hook of the project writes it anew.
 	commits  = regexp.MustCompile(`\bgit\b[^\n;|&]*\scommit\b`)
 	sweeps   = regexp.MustCompile(`\b(?:rm|shred|trash)\b[^\n;|&]*\s["']?(?:\./?|(?:\./)?\*[^\s/]*)["']?(?:$|[\s;|&)])|\bfind\b[^\n|&]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|\bxargs\b[^\n;|&]*\brm\b`)
-	removal  = regexp.MustCompile(`\b(?:rm|shred|trash)\s[^\n;|&]*`)
 	removing = regexp.MustCompile(`\b(?:rm|rmdir|rmtree|rmSync|unlink|shred|truncate|trash|remove|removedirs|delete)\b`)
 )
 

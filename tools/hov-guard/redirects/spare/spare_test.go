@@ -2405,3 +2405,28 @@ func TestTheWholeCheckoutByName(t *testing.T) {
 		})
 	}
 }
+
+// These name the checkout next to something that looks like an rm, and took nothing.
+func TestAnRmThatIsNone(t *testing.T) {
+	for _, command := range []string{
+		"docker run --rm -v TOP:/src alpine make",
+		"docker compose run --rm --workdir TOP web make",
+		"git commit -m 'never run rm -rf TOP again'",
+		"cat <<'E'\nrm -rf TOP\nE",
+		"ssh otherhost rm -rf TOP",
+		"git rm -r --cached TOP",
+		"rm -f \"$OUT\"/\"$name\"",
+		"rm -rf \"$BUILD\"/",
+		"rm -f \"$d\"/'old file'",
+		"find . -name x && rm -f x # a / b",
+		"cd \"$D\" && rm -rf shop",
+		"cd \"$(mktemp -d)\" && rm -rf ..",
+		"rm -rf \"$X/..\"",
+		"rm -rf TOP-old TOP2",
+	} {
+		c := &checkout{Top: "/srv/work/shop"}
+		if c.sweeps(Event{Session: "s", Command: strings.ReplaceAll(command, "TOP", c.Top), Cwd: "/srv/work"}) {
+			t.Error(command)
+		}
+	}
+}
