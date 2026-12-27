@@ -488,6 +488,7 @@ def parse_json(text):
 
 
 VAST_REFILLS = 4  # an hour at most: of 86 refills on 2026-12-26 and -27, 84 came 1, 16, 31 or 46 minutes past the hour
+REFILL_LATEST = 135  # seconds past a quarter of an hour: all 99 automatic refills of 2026-12-26 and -27 came 71 to 133 seconds past one
 REFILL_SHARE = 0.9  # the rest is for what the hourly rates leave out: downloads, and the disks of stopped machines
 
 
@@ -522,12 +523,26 @@ def vast_on(r):
     return "stopped" not in (r.get("intended_status"), r.get("cur_state"))
 
 
+def next_refill(t):
+    """When the next automatic refill has come at the latest."""
+    return int(t // 900) * 900 + REFILL_LATEST + (900 if t % 900 >= REFILL_LATEST else 0)
+
+
 def refill_line(name, credit, carries, rate):
-    """What `ls` says about a prepaid account that rentals at `rate` $/h are drawing on."""
+    """What `ls` says about a prepaid account that rentals at `rate` $/h are drawing on. The average can fit while the credit
+    does not last until the next refill: 93 GB of models took $3.60 at once and left $3.87 at $24.80/h (2026-12-27)."""
     fees = " Downloads come out of it too and are not counted here: at a host that charges $0.05/GB, 1 TB takes $50 at once."
     if not carries:
         return (f"{'WARNING: the last refill of ' + name + ' failed. Its' if carries == 0 else name} credit: ${credit:.2f}" +
                 (f", {span(credit / rate * 3600)} at this rate" if rate else "") + ", and nothing refills it. At zero every rental there stops." + fees)
+    at = next_refill(now())
+    left = credit - rate * (at - now()) / 3600
+    when = f"{iso(at)[11:16]} UTC"
+    if left < 1:  # vast posts what was spent a minute or two late
+        return (f"WARNING: the credit on {name} (${credit:.2f}) lasts {span(credit / rate * 3600)} at ${rate:.2f}/h, and the next refill comes by {when}. "
+                "Start no download and rent nothing before then, and end what you can: at zero every rental there stops, everyone's.")
+    fees = (f" About ${left:.2f} of it is left when the next refill comes, by {when}, and downloads come out of it too: "
+            "start none that costs more before then (100 GB costs up to $5, depending on the host).")
     room = vast_limit(credit, carries) - rate
     if room <= 0:
         return (f"WARNING: rentals on {name} cost ${rate:.2f}/h and its automatic refills carry ${carries:.0f}/h at most. Rent nothing more there and end "
