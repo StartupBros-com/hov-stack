@@ -641,21 +641,19 @@ func lock(path string, waiting time.Duration) (free func()) {
 // What ends a word in most commands.
 const ends = "\\s'\"`;|&<>()=,:"
 
-var (
-	spelled = regexp.MustCompile("[^" + ends + "]+")
-	cut     = regexp.MustCompile("[" + ends + "]")
-)
+var spelled = regexp.MustCompile("[^" + ends + "]+")
 
-// words are the paths a command spells out, and the words that could be one.
-func words(command string) []string {
-	words := spelled.FindAllString(command, 400)
-	for _, word := range arguments(command) { // "My Documents/a.txt"
-		if len(words) < 800 && len(word) < 4<<10 && cut.MatchString(word) && !strings.Contains(word, "\n") {
-			words = append(words, word)
+// words are the paths a command spells out, and the words that could be one, each once. What the
+// shell itself is given comes before the rest of a long script. No path is as long as 4 KB, and
+// looking for one that is takes seconds.
+func words(command string) (words []string) {
+	all, seen := spelled.FindAllString(command, 20_000), map[string]bool{}
+	first := min(400, len(all))
+	for _, word := range slices.Concat(all[:first], arguments(command), all[first:]) {
+		if !seen[word] && len(words) < 5000 && len(word) < 4<<10 && !strings.Contains(word, "\n") {
+			seen[word] = true
+			words = append(words, atHome(word))
 		}
-	}
-	for i, word := range words {
-		words[i] = atHome(word)
 	}
 	return words
 }
@@ -703,15 +701,22 @@ func reached(store string, ev Event) (tops []string) {
 	if filepath.IsAbs(ev.Ends) {
 		climb(ev.Ends)
 	}
-	for _, word := range words(ev.Command) {
-		if len(tops) == reach {
-			break
-		}
-		switch {
-		case strings.HasPrefix(word, "/"):
-			climb(word)
-		case !strings.HasPrefix(word, "-"): // a checkout in this one, or in this folder
-			climb(filepath.Join(ev.Cwd, word))
+	lists := [][]string{words(ev.Command)}
+	if removing.MatchString(ev.Command) { // where it deletes has places of its own
+		lists = append(lists, ev.doomed())
+	}
+	for _, named := range lists {
+		most := len(tops) + reach
+		for _, word := range named {
+			if len(tops) >= most {
+				break
+			}
+			switch {
+			case strings.HasPrefix(word, "/"):
+				climb(word)
+			case !strings.HasPrefix(word, "-"): // a checkout in this one, or in this folder
+				climb(filepath.Join(ev.Cwd, word))
+			}
 		}
 	}
 	return tops
@@ -1272,7 +1277,7 @@ func (c *checkout) reading(text string) *reading {
 	r := c.texts[text]
 	if r == nil {
 		r = &reading{text: text}
-		for _, word := range spelled.FindAllString(text, 400) {
+		for _, word := range words(text) {
 			pattern := filepath.Base(word)
 			if strings.ContainsAny(pattern, "*?[") && len(strings.Trim(strings.TrimSuffix(pattern, filepath.Ext(pattern)), "*?[].")) >= 2 {
 				r.patterns = append(r.patterns, pattern)
