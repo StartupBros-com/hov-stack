@@ -149,7 +149,7 @@ Ready means the detector reports it `installed` and a Python 3.12 or later is on
 
 ### synthetic-panel
 
-**Card:** Tells you which of your headlines, offers, email subjects or product ideas a simulated panel of your customers likes best. Claude writes each simulated customer's reaction, and synthetic-panel scores them on this computer, with no account or key. Free and open source, from StartupBros. It ranks your options against each other; it does not predict sales. The download is large: about 1.1 GB on a Mac and 1.3 GB on Linux, plus about 90 MB the first time it scores. Good for marketers testing copy.
+**Card:** Shows you how a simulated panel of your customers reacts to your headlines, offers, email subjects or product ideas, so you can fix objections before you launch. Claude writes each simulated customer's reaction, and synthetic-panel scores them on this computer, with no account or key. Free and open source, from StartupBros. It is for finding objections and ideas, not for picking a winner: on 98 published email tests, its top score did about as well as a coin flip. The download is large: about 1.1 GB on a Mac and 1.3 GB on Linux, plus about 90 MB the first time it scores. Good for marketers testing copy.
 
 Check:
 
@@ -162,15 +162,15 @@ Ready means the first prints its commands (`emit-prompts` and `score-reactions`)
 
 1. uv. If its `needs` entry for uv has no `path`, install uv first with that entry's `next` line, then run the detector again.
 2. Say it downloads for a minute or two, then run its `next` line. On Linux that line asks for the version that runs on the computer's main processor; without it the download would be about 5.6 GB.
-3. Its skill, which runs a panel with the user. Fetch the corrected skill for v0.1.0 at its fixed commit:
+3. Its skill, which runs a panel with the user. Fetch it at its fixed commit; it works with v0.1.0:
 
    ```bash
    mkdir -p "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ce-synthetic-panel-beta"
-   curl -fsSL https://raw.githubusercontent.com/StartupBros-com/synthetic-panel/a47b0b06aa27d9d516dcb573093a21bc426a44bf/skill/ce-synthetic-panel-beta/SKILL.md -o "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ce-synthetic-panel-beta/SKILL.md"
+   curl -fsSL https://raw.githubusercontent.com/StartupBros-com/synthetic-panel/527e2e69a539ef767dd5b19f4d5a63c070ae121f/skill/ce-synthetic-panel-beta/SKILL.md -o "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ce-synthetic-panel-beta/SKILL.md"
    ```
 
 4. Run the check.
-5. Ask the user to type `/reload-skills` so this window picks up the new skill. Then tell them how to use it: type `/ce-synthetic-panel-beta`, and it asks about their customer and the options to compare.
+5. Ask the user to type `/reload-skills` so this window picks up the new skill. Then tell them how to use it: type `/ce-synthetic-panel-beta`, and it asks about their customer and the versions to react to.
 
 ### wacli
 

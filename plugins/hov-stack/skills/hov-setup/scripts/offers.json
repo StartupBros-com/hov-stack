@@ -42,7 +42,7 @@
       "kind": "tool",
       "group": "everyday",
       "publisher": "StartupBros",
-      "what": "ranks your headlines, offers or product ideas by how a simulated customer panel reacts",
+      "what": "shows how a simulated customer panel reacts to your headlines, offers or product ideas, so you can fix objections",
       "bin": "synthetic-panel",
       "needs": ["uv"],
       "install": {
