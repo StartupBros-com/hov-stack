@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	_ "embed"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
@@ -26,22 +28,36 @@ var (
 	winMeans   = regexp.MustCompile(`(?is)^\s*\$env:` + keep.Named + `\s*=\s*(.*)$`)
 	// What can keep the PATH of this one shell for every later one, as installers do.
 	winSaves = regexp.MustCompile(`(?i)\bSetEnvironmentVariable\b|\bsetx\b|\b(?:HKCU|HKEY_CURRENT_USER|HKLM|HKEY_LOCAL_MACHINE)\b`)
+	// What a statement runs. An & in front of it ends the statement before.
+	winRuns    = regexp.MustCompile(`^\s*(?:\$[\w:]+\s*=\s*)?(?:\.\s+)?("[^"]+"|'[^']+'|[^\s;|&"']+)`)
+	winScripts = regexp.MustCompile(`(?i)\$(?:\{psscriptroot\}|psscriptroot\b)`)
+	winBefore  = regexp.MustCompile(`(?i)split-path\s+(?:-(?:path|parent)\s+)*\$(?:script:)?myinvocation\.mycommand\.(?:path|definition)(?:\s+-parent)?`) // PowerShell had that
 	// What PowerShell only takes as the first thing in a text.
 	winFirst = regexp.MustCompile(`(?i)^\s*(?:using\s|param\s*\(|\[\s*cmdletbinding|(?:dynamicparam|begin|process|end|clean)\s*\{)`)
 )
 
-// unasked is a command of the PowerShell tool that runs without anybody being asked. Only such a
-// one can have the stand-ins put in front of it: elsewhere Claude Code asks about a command with
-// such a line in it, and looks at what a Remove-Item names by itself.
-func (ev event) unasked() bool {
-	return host.Windows && ev.Tool == powerShell && ev.Mode == "bypassPermissions"
-}
+func (ev event) inWindowsShell() bool { return host.Windows && ev.Tool == powerShell }
+
+// unasked is a command of the PowerShell tool in a session where Claude Code asks about nothing.
+func (ev event) unasked() bool { return ev.inWindowsShell() && ev.Mode == "bypassPermissions" }
 
 // withStandIns is the input of the tool with that function and the folder of links in front of the
 // command, nil when it does not need them. calls says that it runs a script that names a tool, and
 // saves that one of its scripts could keep PATH for good, which then has to stay as it is.
+//
+// Outside bypassPermissions a rule that lets one exact command run without a question does not
+// cover that command with our line in front, so there only one that hides a delete gets it.
 func (ev event) withStandIns(calls, saves bool) map[string]any {
-	if !ev.unasked() || !calls && !winReaches.MatchString(ev.Input.Command) || winFirst.MatchString(winPlain(ev.Input.Command)) {
+	if !ev.inWindowsShell() || winFirst.MatchString(winPlain(ev.Input.Command)) {
+		return nil
+	}
+	if ev.unasked() {
+		if !calls && !winReaches.MatchString(ev.Input.Command) {
+			return nil
+		}
+	} else if hides, keeps := ev.hides(); hides {
+		saves = saves || keeps
+	} else {
 		return nil
 	}
 	var asked struct {
@@ -56,6 +72,85 @@ func (ev event) withStandIns(calls, saves bool) map[string]any {
 	}
 	asked.Input["command"] = line + ev.Input.Command
 	return asked.Input
+}
+
+// hides looks for a delete that only shows when the command runs, in the command and in the scripts
+// it starts: of a folder that the text does not tell, or in a script one that is refused when it is
+// typed. saves is the one of withStandIns.
+func (ev event) hides() (found, saves bool) {
+	type part struct {
+		heard
+		ps bool // for PowerShell, and not for Bash
+	}
+	const parts = 50
+	todo, seen := []part{{heard{filepath.Clean(ev.Cwd), ev.Input.Command}, true}}, map[string]bool{}
+	until := time.After(patience)
+	for n := 0; n < len(todo); n++ {
+		one := todo[n]
+		saves = saves || winSaves.MatchString(one.text)
+		read := func(command string) (*decider, answer) {
+			d := newDecider()
+			d.plugin, d.native, d.timeout, d.hears = true, one.ps, until, make(chan heard, parts)
+			a := d.decide(request{Command: command, Cwd: one.cwd, NoStandIn: true})
+			for more := true; more; {
+				select {
+				case script := <-d.hears:
+					todo = append(todo, part{script, false})
+				default:
+					more = false
+				}
+			}
+			return d, a
+		}
+		command := one.text
+		if one.ps {
+			d, a := read("powershell -Command " + quoted(command))
+			if d.unsure.Load() || n > 0 && a.Decision == "deny" || a.Rule == ruleSlow {
+				return true, saves
+			}
+			for _, script := range winStarted(one.cwd, command) {
+				path := script.text
+				text, err := os.ReadFile(path)
+				// It is in a folder nobody can tell, not in UTF-8, or written on the way.
+				if err != nil || len(todo) > parts || bytes.IndexByte(text, 0) >= 0 ||
+					n == 0 && strings.Count(strings.ToLower(command), strings.ToLower(filepath.Base(path))) > 1 {
+					return true, saves
+				}
+				if !seen[path] {
+					seen[path] = true
+					folder := os.Native(filepath.Dir(path))
+					script.text = winScripts.ReplaceAllLiteralString(winBefore.ReplaceAllLiteralString(string(text), winLiteral(folder)), folder)
+					todo = append(todo, part{script, true})
+				}
+			}
+			command = forEveryShell(command)
+		}
+		if d, a := read(command); d.calls.Load() || n > 0 && a.Decision == "deny" && a.known() || a.Rule == ruleSlow {
+			return true, saves
+		}
+	}
+	return false, saves
+}
+
+// winStarted gives the PowerShell scripts that a text runs by name, each with the folder it runs in.
+func winStarted(cwd, text string) (scripts []heard) {
+	for _, s := range winStatements(cwd, winPlain(text)) {
+		for _, one := range winParts(s.text) {
+			m := winRuns.FindStringSubmatch(one)
+			if m == nil {
+				continue
+			}
+			name := strings.Trim(m[1], `"'`)
+			at := into(s.cwd, name)
+			switch ext := strings.ToLower(filepath.Ext(name)); {
+			case ext == ".ps1":
+				scripts = append(scripts, heard{s.cwd, at})
+			case strings.ContainsAny(name, `\/`) && isRegular(at+".ps1"):
+				scripts = append(scripts, heard{s.cwd, at + ".ps1"})
+			}
+		}
+	}
+	return scripts
 }
 
 // winFront puts the folder of links first on PATH.
@@ -82,7 +177,7 @@ func removeItemLine() string {
 			return ""
 		}
 	}
-	return "Invoke-Expression ([System.IO.File]::ReadAllText(" + winLiteral(os.Native(file)) + "))\n"
+	return "Invoke-Expression ([System.IO.File]::ReadAllText(" + winLiteral(os.Native(file)) + ")) # hov-guard looks at each folder this deletes\n"
 }
 
 // inPowerShell adds how that shell sets the variable a refusal speaks of.

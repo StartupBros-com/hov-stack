@@ -198,10 +198,72 @@ func TestRemoveItem(t *testing.T) {
 					t.Errorf("%s: put in front of a command that does not need it, or cannot have it", command)
 				}
 			}
-			if in := (event{Tool: powerShell, Mode: "default", raw: []byte(`{"tool_input":{}}`)}).with(`Remove-Item x`); in != nil {
-				t.Error("put in where Claude Code asks")
-			}
 		})
+	}
+}
+
+// Where Claude Code asks, only a command that hides a delete gets the line: a rule for one exact
+// command does not cover it.
+func TestHiddenDeletes(t *testing.T) {
+	l := newLab(t)
+	t.Setenv("HOME", l.home)
+	t.Setenv("HOV_GUARD_KEEP", "off")
+	t.Setenv("TEMP", os.Native(l.root+"/tmp"))
+	t.Setenv("TMP", os.Native(l.root+"/tmp"))
+	for name, text := range map[string]string{
+		"clean.ps1":       "$p = (Get-Item ..).FullName\nRemove-Item -Recurse -Force $p\n",
+		"piped.ps1":       "Get-ChildItem .. -Directory | Where-Object Name -like 'r*' | Remove-Item -Recurse -Force\n",
+		"above.ps1":       "Remove-Item -Recurse -Force ..\\repo-a\n",
+		"wide.ps1":        "\xff\xfeR\x00e\x00",
+		"outer.ps1":       "& \"$PSScriptRoot\\tools\\inner.ps1\"\n",
+		"dotted.ps1":      ". .\\clean.ps1\n",
+		"down.ps1":        "hcloud server delete web\n",
+		"block.ps1":       "if (Test-Path dist) {\n  Remove-Item -Recurse -Force ${out}\n}\n",
+		"tools/inner.ps1": "param($d)\nrm -r -fo $d\n",
+		"tools/build.ps1": "$out = Join-Path $PSScriptRoot 'out'\nif (Test-Path $out) { Remove-Item -Recurse -Force $out }\ngit rev-parse HEAD\nnpm run build\n",
+		"dist.ps1":        "Remove-Item dist, build -Recurse -Force -ErrorAction SilentlyContinue 2>$null\nRemove-Item *.log\nRemove-Item $file\n",
+		"older.ps1":       "$here = Split-Path -Parent $MyInvocation.MyCommand.Path\n& \"$here\\tools\\inner.ps1\"\n",
+		"Add.Tests.ps1":   "$here = Split-Path -Parent $MyInvocation.MyCommand.Path\n. \"$here\\dist.ps1\"\n",
+		"narrow.ps1":      "Remove-Item dist\\* -Recurse -Include *.map -Force:$true\n",
+		"deploy.sh":       "terraform destroy -auto-approve\n",
+		"package.json":    `{"scripts": {"build": "git rev-parse HEAD && node build.js && rm -rf dist", "down": "npm run stop && npm run gone", "stop": "echo", "gone": "terraform destroy -auto-approve", "ship": "bash deploy.sh"}}`,
+		"build.js":        "require('child_process').execSync('git status')\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(l.repo+"/"+name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(l.repo+"/"+name, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	given := func(mode, command string) bool {
+		raw, err := json.Marshal(map[string]any{"tool_input": map[string]any{"command": command}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return (event{Tool: powerShell, Mode: mode, Cwd: os.Native(l.repo), raw: raw}).with(command) != nil
+	}
+	for _, mode := range []string{"default", "acceptEdits", "auto", "dontAsk", "plan", ""} {
+		for _, command := range []string{
+			`.\clean.ps1`, `.\clean`, `& .\clean.ps1`, `& "$PWD\clean.ps1"`, `.\piped.ps1 -Force`, `.\above.ps1`, `.\wide.ps1`, `.\outer.ps1`,
+			`.\dotted.ps1`, `.\older.ps1`, `.\down.ps1`, `.\block.ps1`, `if ($x) { .\clean.ps1 }`, `$r = .\clean.ps1`, `cd ..; .\repo-a\clean.ps1`, `.\new.ps1`,
+			`Set-Content dist.ps1 'ri -r -fo $d'; .\dist.ps1`, `npm run down`, `npm run ship`, `bash deploy.sh`,
+			`$p = (Get-Item ..).FullName; Remove-Item -Recurse $p`, `Get-ChildItem $d | Remove-Item -Recurse`, `ls $d | % { ri $_ -Recurse }`, `ls dist | % { ri "$d\$_" -Recurse }`,
+			`Get-ChildItem .. -Filter r* | Remove-Item -Recurse`, `& "$d\clean.ps1"`, `& (Join-Path $PWD clean.ps1)`,
+		} {
+			if !given(mode, command) {
+				t.Errorf("%s: %s: runs unseen", mode, command)
+			}
+		}
+		for _, command := range []string{
+			`.\tools\build.ps1`, `.\dist.ps1`, `.\narrow.ps1`, `.\Add.Tests.ps1`, `npm run build`, `git add clean.ps1`, `Get-Content .\clean.ps1`, `git status`, `node build.js`,
+			`Remove-Item -Recurse -Force dist`, `Remove-Item $file`, `if (Test-Path dist) { Remove-Item -Recurse dist } else { "no" }`,
+			`Get-ChildItem | Select-Object Name`, `dotnet build; .\tools\build.ps1`, `Get-ChildItem dist | Remove-Item -Recurse`, `ls dist | % { ri $_.FullName -Recurse }`, `$x = 1; $x`, `& $python build.py`,
+		} {
+			if given(mode, command) {
+				t.Errorf("%s: %s: asks about an ordinary command", mode, command)
+			}
+		}
 	}
 }
 

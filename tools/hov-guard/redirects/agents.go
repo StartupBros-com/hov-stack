@@ -190,7 +190,7 @@ func (ev *event) asTyped() {
 	if bin := sharedFolder(); ev.foreign() && ev.Tool == "Bash" && bin != "" {
 		ev.Input.Command = strings.TrimPrefix(ev.Input.Command, firstLine(bin))
 	}
-	if ev.unasked() {
+	if ev.inWindowsShell() && strings.Contains(ev.Input.Command, "remove-item.ps1") {
 		ev.Input.Command = strings.TrimPrefix(strings.TrimPrefix(ev.Input.Command, ev.winFront()), removeItemLine())
 	}
 }

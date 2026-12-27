@@ -41,6 +41,23 @@ func namesTool(text string) bool {
 	return toolNames().MatchString(text) || startsMore.MatchString(text)
 }
 
+// heard is the text of a script for a shell, and the folder it runs in.
+type heard struct{ cwd, text string }
+
+// names reports a script that names a tool. Where somebody asks for the scripts themselves, it
+// hands this one over instead, and the search goes on.
+func (d *decider) names(cwd, text string) bool {
+	if d.hears == nil {
+		return namesTool(text)
+	}
+	select {
+	case d.hears <- heard{cwd, text}:
+	default:
+		d.calls.Store(true) // more than are looked at
+	}
+	return false
+}
+
 // scriptsAtMost is how much of them is read for one command, about a tenth of a second.
 const scriptsAtMost = 512 << 10
 
@@ -131,10 +148,10 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 	}
 	runs := func(path string) bool { // a script that is not there yet can be written on the way
 		text, ok := d.scriptText(at(path))
-		return !ok || namesTool(text)
+		return !ok || d.names(run.cwd, text)
 	}
 	if ours {
-		if text, ok := d.scriptText(at(run.file)); ok && namesTool(text) || !isRegular(at(run.file)) {
+		if text, ok := d.scriptText(at(run.file)); ok && d.names(run.cwd, text) || !isRegular(at(run.file)) {
 			return true
 		}
 	}
@@ -183,7 +200,7 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 			}
 		}
 		text, ok := d.scriptText(file)
-		return !ok || namesTool(text)
+		return !ok || d.hears == nil && namesTool(text)
 	case runners[run.name]:
 		if d.packageRuns(args, run.cwd, at) {
 			return true
@@ -218,7 +235,7 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 		listed := scriptFiles[filepath.Ext(arg)]
 		if isRegular(at(arg)) && (listed || interprets && !found || named(at(arg))) {
 			found = true
-			if text, ok := d.scriptText(at(arg)); ok && namesTool(text) {
+			if text, ok := d.scriptText(at(arg)); ok && (d.hears == nil || !interprets) && d.names(run.cwd, text) {
 				return true
 			}
 		} else if _, err := os.Stat(at(arg)); listed && interprets && err != nil {
@@ -292,9 +309,11 @@ func (d *decider) packageRuns(args []string, cwd string, at func(string) string)
 					if !ok {
 						text, ok = d.scriptText(path + ".js")
 					}
-					return ok && namesTool(text)
+					return ok && d.hears == nil && namesTool(text)
 				}
-				if toolNames().MatchString(line) || startsMore.MatchString(line) && !onlyPackage.MatchString(line) || slices.ContainsFunc(words, starts) {
+				if d.hears != nil {
+					d.names(filepath.Dir(file), line)
+				} else if toolNames().MatchString(line) || startsMore.MatchString(line) && !onlyPackage.MatchString(line) || slices.ContainsFunc(words, starts) {
 					return true
 				}
 				asked, more = append(asked, words...), true

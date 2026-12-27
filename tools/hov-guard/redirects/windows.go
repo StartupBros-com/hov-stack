@@ -47,6 +47,9 @@ var (
 	winOption   = regexp.MustCompile(`(?i)^(?:-(?:c|command|commandwithargs)|/[ckr])$`)
 	winDrive    = regexp.MustCompile(`^[A-Za-z]:/[^/]`)
 	aDrive      = regexp.MustCompile(`^` + host.Drives + `[a-z](?:/|$)`)
+	winBeside   = regexp.MustCompile(`(?i)\s-(?:fi\w*|inc\w*|exc\w*|e\w*a\w*|ea)[\s:]+[^\s;|]+|\s[\d*]?>\S+`) // options with a value that is no folder
+	winBraced   = regexp.MustCompile(`\$\{([\w:]+)\}`)
+	winConstant = regexp.MustCompile(`(?i)^\$(?:true|false|null|(?:_|psitem)(?:\.(?:fullname|pspath))?)$`) // the last is what a pipe feeds
 	winStarts   = regexp.MustCompile(`(?i)^(?:~|\$home|\$\{home\}|\$env:(\w+)|%(\w+)%)(?:/|$)`)
 	winAssigns  = regexp.MustCompile(`^\s*\$[\w:]+\s*=\s*`)
 	winGroup    = regexp.MustCompile(`[({][^(){}]*[)}]`)
@@ -146,6 +149,15 @@ func (d *decider) windows(run running) {
 		if !winRecurse.MatchString(rest) && (m == nil || !winRecurse.MatchString(m[0])) {
 			continue
 		}
+		named, told := tells(s.cwd, statement[at[1]:])
+		if told && !named { // it takes what it is fed
+			if told = m != nil && !winNarrowed.MatchString(m[1]); told {
+				_, told = tells(s.cwd, m[1])
+			}
+		}
+		if !told {
+			d.unsure.Store(true)
+		}
 		placed = append(placed, onDrives(s.cwd, statement[at[1]:])...)
 		if m != nil && !winNarrowed.MatchString(m[1]) {
 			if namesWhole(m[1]) {
@@ -178,6 +190,28 @@ func onDrives(cwd, text string) (paths []string) {
 		}
 	}
 	return paths
+}
+
+// tells says of what a delete or a list is handed whether it names a folder, and whether the text
+// tells which ones.
+func tells(cwd, text string) (named, told bool) {
+	text = winBeside.ReplaceAllString(winBraced.ReplaceAllString(text, "$$$1"), " ")
+	for i := 0; i < len(text); i++ { // what comes behind the block it is in is not handed to it
+		if text[i] == '}' {
+			text = text[:i]
+		} else if n := strings.IndexByte(text[i+1:], text[i]); n >= 0 && (text[i] == '"' || text[i] == '\'') {
+			i += n + 1
+		}
+	}
+	for _, w := range winWord.FindAllString(text, -1) {
+		if w = inWindows(strings.ReplaceAll(strings.Trim(w, `"'`), `\`, "/")); w == "" || w[0] == '-' || winConstant.MatchString(w) {
+			continue
+		}
+		if named = true; strings.ContainsAny(w, "$%") || w != "*" && len(onDrives(cwd, `"`+w+`"`)) == 0 {
+			return true, false
+		}
+	}
+	return named, true
 }
 
 // goes gives the folder a Windows shell is in after a statement, "" when the text does not
