@@ -86,7 +86,7 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 case "$STUB_MODE" in
-  literal) printf '%s' "$STUB_STDOUT"; printf '%s' "$STUB_STDERR" >&2; exit "$STUB_EXIT" ;;
+  literal) cat "$STUB_OUT/stdout"; cat "$STUB_OUT/stderr" >&2; exit "$STUB_EXIT" ;;
   circuit) printf 'rate limit reached\n' >&2; exit 7 ;;
   nonzero) exit 7 ;;
 esac
@@ -139,6 +139,12 @@ OUTCOMES = {
     "codex: plan used up": ("codex", "", codex_log("ERROR: You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at 2:33 PM."), 1, 3, ""),
     "codex: no credit": ("codex", "", codex_log("ERROR: Quota exceeded. Check your plan and billing details."), 1, 3, ""),
     "codex: killed, no error line": ("codex", "", codex_log("turn interrupted"), 1, 2, "turn interrupted"),
+    "codex: killed after a long log": ("codex", "", codex_log(*["a line of tool output"] * 12000, "turn interrupted"), 1, 2, "turn interrupted"),
+    "codex: killed in a folder named for limits": ("codex", "", "workdir: /home/u/rate-limiter\n" + codex_log("turn interrupted"), 1, 2, "turn interrupted"),
+    "codex: long error": ("codex", "", codex_log("ERROR: it broke " + "x" * 200000), 1, 2, "it broke"),
+    "codex: error over several lines": ("codex", "", codex_log("ERROR: {", '  "message": "You exceeded your current quota."', "}"), 1, 3, ""),
+    "codex: zero byte before the error": ("codex", "", codex_log("a\0b", "ERROR: exceeded retry limit, last status: 429 Too Many Requests"), 1, 3, ""),
+    "claude: long error": ("claude", claude_failure(503, "API Error: 503 " + "x" * 200000), "", 1, 2, "API Error: 503"),
     "grok: 429 inside longer values": ("grok", '{"sessionId":"0b7d4290-1429-4a6e-b429-9c0e1f2a3b4c","ms":14290,"usd":0.429}', "", 0, 0, "no changes"),
     "grok: (429)": ("grok", '{"error":"request failed (429)"}', "", 1, 3, ""),
     "grok: 429 at the end of a sentence": ("grok", "", "server said 429.\n", 1, 3, ""),
@@ -247,9 +253,15 @@ def main():
         # A run that failed is never "nothing to change", and a good one is never a rate limit.
         limits_prompt = tmp / "limits-prompt"
         limits_prompt.write_text(PROMPT_TEXT)
+        def literal(out, err, cli_exit):
+            (tmp / "stdout").write_text(out)
+            (tmp / "stderr").write_text(err)
+            return dict(env, STUB_MODE="literal", STUB_OUT=str(tmp), STUB_EXIT=str(cli_exit))
+
         for name, (adapter, out, err, cli_exit, want, says) in OUTCOMES.items():
             got = run([bash, str(ROOT / SCRIPT_DIR / f"delegate-{adapter}.sh"), str(tmp / "clean"), str(limits_prompt), "", ""],
-                      dict(env, STUB_MODE="literal", STUB_STDOUT=out, STUB_STDERR=err, STUB_EXIT=str(cli_exit)))
+                      literal(out, err, cli_exit))
+            assert got.stdout, (name, got.returncode, got.stderr[-300:])
             body = json.loads(got.stdout)
             assert got.returncode == want, (name, got.returncode, body, got.stderr)
             assert body["ok"] is (want == 0), (name, body)
@@ -267,7 +279,7 @@ def main():
             f'exec "{real_jq}" "$@"\n')
         (bin_dir / "jq").chmod(0o755)
         got = run([bash, str(ROOT / SCRIPT_DIR / "delegate-claude.sh"), str(tmp / "clean"), str(prompt), "", ""],
-                  dict(env, STUB_MODE="literal", STUB_STDOUT="", STUB_STDERR="connect ECONNREFUSED", STUB_EXIT="1"))
+                  literal("", "connect ECONNREFUSED", 1))
         assert got.returncode == 2 and "circuit_breaker" not in json.loads(got.stdout), got
         count += 1
         (bin_dir / "jq").unlink()

@@ -77,7 +77,7 @@ fi
 # balance: exit 1, .is_error true, .api_error_status the HTTP status, .result the message (and
 # .subtype "success"). An error result with no .result carries its text in .errors. ---
 if [ "$CLAUDE_EXIT" -ne 0 ] || jq -e '.is_error == true' "$ENV" >/dev/null; then
-  WHY="$(jq -r '[.result, (.errors // [] | if type == "array" then .[] else . end)] | map(select(. != null and . != "") | tostring) | join("; ")' "$ENV" 2>/dev/null || true)"
+  WHY="$(jq -r '[.result, (.errors // [] | if type == "array" then .[] else . end)] | map(select(. != null and . != "") | tostring) | join("; ") | .[0:2000]' "$ENV" 2>/dev/null || true)"
   if jq -e '.api_error_status == 429' "$ENV" >/dev/null || { printf '%s\n' "$WHY"; cat "$ERRLOG"; } | grep -iE "$CB_REGEX" >/dev/null; then
     credits_exhausted
   fi

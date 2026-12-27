@@ -42,13 +42,17 @@ set -e
 
 # Why did it fail? codex echoes the whole prompt and the model's prose to stderr, and both may
 # speak of rate limits, so a run that finished is never searched. codex-cli 0.180.0 exits 1 on a
-# 400, 401, 429, 503 or a used-up plan, and its last "ERROR: " line is the reason. Without such a
-# line, take whatever it printed that is not the prompt.
-WHY=""
+# 400, 401, 429, 503 or a used-up plan, and its last "ERROR: " message, which may run over several
+# lines, is the reason. Without one, take the end of whatever it printed that is neither the prompt
+# nor the repository's path. Both are cut short: a log can be longer than an argument may be.
+WHY=""; SAID=""
 if [ "$CODEX_EXIT" -ne 0 ]; then
-  WHY="$(grep '^ERROR: ' "$ERRLOG" | tail -n 1 || true)"
-  WHY="${WHY#ERROR: }"
-  [ -n "$WHY" ] || WHY="$(cat "$STDOUT" "$ERRLOG" | grep -vxFf "$PROMPT" || true)"
+  WHY="$(awk '/^ERROR: /{b="";f=1} f{b=b $0 "\n"} END{printf "%s",substr(b,1,2000)}' "$ERRLOG")"
+  WHY="${WHY#ERROR: }"; SAID="${WHY:0:300}"
+  if [ -z "$WHY" ]; then
+    WHY="$(cat "$STDOUT" "$ERRLOG" | grep -avxFf "$PROMPT" | grep -av '^workdir: ' | tail -c 2000 || true)"
+    SAID="$(printf '%s' "$WHY" | tail -c 300)"
+  fi
 fi
 
 # Circuit breaker: credit or rate-limit signal in a failed run's error.
@@ -60,8 +64,8 @@ fi
 # --- non-zero exit without a circuit-breaker match is an invoke/CLI failure ---
 if [ "$CODEX_EXIT" -ne 0 ] && [ ! -s "$RESULT" ]; then
   if command -v jq >/dev/null; then
-    jq -n --argjson exit "$CODEX_EXIT" --arg why "$WHY" --arg log "$ERRLOG" \
-      '{adapter:"codex", ok:false, codex_exit:$exit, summary:("codex exited \($exit) with no result: " + $why[0:300] + "; see " + $log)}'
+    jq -n --argjson exit "$CODEX_EXIT" --arg why "$SAID" --arg log "$ERRLOG" \
+      '{adapter:"codex", ok:false, codex_exit:$exit, summary:("codex exited \($exit) with no result: " + $why + "; see " + $log)}'
   else
     printf '{"adapter":"codex","ok":false,"codex_exit":%s,"summary":"codex exited %s with no result; see %s"}\n' "$CODEX_EXIT" "$CODEX_EXIT" "$ERRLOG"
   fi
