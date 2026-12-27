@@ -743,8 +743,10 @@ class Keeper:
     def can_keep(self, into):
         """Raises NotKept when it is this side after all: a full disk, or a mount that refuses times or permissions."""
         with tempfile.TemporaryDirectory() as made:
-            (Path(made) / "a").write_bytes(bytes(1 << 16))
-            p = subprocess.run(["rsync", *COMING, f"{made}/", f"{into}/.probe/"], input="a\n", capture_output=True, text=True, errors="replace")
+            (Path(made) / "d").mkdir()
+            (Path(made) / "d/a").write_bytes(bytes(1 << 16))
+            os.utime(Path(made) / "d", (1, 1))  # results are folders, and some mounts refuse only a folder's time
+            p = subprocess.run(["rsync", *COMING, f"{made}/", f"{into}/.probe/"], input="d\n", capture_output=True, text=True, errors="replace")
         clear(into / ".probe")
         if p.returncode:
             raise NotKept(pool.last_line(p.stderr) or f"rsync exit {p.returncode}")
