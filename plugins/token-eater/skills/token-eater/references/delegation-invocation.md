@@ -259,7 +259,7 @@ It prints a JSON object and returns an exit code the loop acts on:
 | exit | meaning | loop action |
 | --- | --- | --- |
 | 0 | grok ran; `made_changes` + `files_modified` derived from `git` | if `made_changes`: run the gate (keep on pass, roll back on fail); else no-op (skip PR) |
-| 2 | invoke error (grok missing, no JSON envelope) | task failure - roll back |
+| 2 | invoke error (grok missing, no JSON envelope, or claude reporting its own failure such as an outage) | task failure - roll back |
 | 3 | `circuit_breaker` (credit / rate-limit signal matched) | park grok for the run (R16) - roll back |
 | 4 | `scope_violation` - grok changed a file outside the allowed list | roll back (R12) |
 

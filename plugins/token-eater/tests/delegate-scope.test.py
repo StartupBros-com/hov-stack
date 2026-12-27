@@ -86,7 +86,8 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 case "$STUB_MODE" in
-  circuit) printf 'rate limit reached\n' >&2; exit 7 ;;
+  literal) cat "$STUB_OUT/stdout"; cat "$STUB_OUT/stderr" >&2; exit "$STUB_EXIT" ;;
+  circuit) printf 'ERROR: rate limit reached\n' >&2; exit 7 ;;
   nonzero) exit 7 ;;
 esac
 if [ "$STUB_MODE" = malformed ]; then payload='{invalid'; else payload='{}'; fi
@@ -94,6 +95,62 @@ if [ -n "$result" ]; then printf '%s\n' "$payload" > "$result"; fi
 printf '%s\n' "$payload"
 if [ "$STUB_MODE" = nonzero_result ]; then exit 7; fi
 '''
+
+
+# What Claude Code 2.1.358 printed for each failure, against a local server returning it.
+def claude_failure(status, text, **extra):
+    return json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                       "api_error_status": status, "result": text, "duration_ms": 668,
+                       "terminal_reason": "api_error", "total_cost_usd": 0, **extra})
+
+
+GOOD_RUN = {"type": "result", "subtype": "success", "is_error": False, "duration_ms": 14290,
+            "session_id": "0b7d4290-1429-4a6e-b429-9c0e1f2a3b4c", "total_cost_usd": 0.1429,
+            "result": "Read the rate limit and usage limit handling. Nothing to change."}
+
+# codex-cli 0.180.0 echoes the prompt to stderr before anything else. This one speaks of limits, as
+# token-eater's own recipe does.
+PROMPT_TEXT = "Dispatch them serially - see the rate-limit rule.\nOn a usage limit or 429 Too Many Requests, wait.\nERROR: rate limit exceeded in worker\n"
+
+
+def codex_log(*lines):
+    return "OpenAI Codex v0.180.0\n--------\nuser\n" + PROMPT_TEXT + "\n" + "".join(x + "\n" for x in lines)
+
+
+# (adapter, stdout, stderr, exit of the CLI) -> exit of the runner, text its summary holds
+OUTCOMES = {
+    "outage": ("claude", claude_failure(503, "API Error: 503 upstream unavailable."), "", 1, 2, "503 upstream unavailable"),
+    "overloaded": ("claude", claude_failure(529, "API Error: 529 Overloaded."), "", 1, 2, "529 Overloaded"),
+    "bad key": ("claude", claude_failure(401, "Invalid API key"), "", 1, 2, "Invalid API key"),
+    "error, exit 0": ("claude", claude_failure(503, "API Error: 503"), "", 0, 2, "503"),
+    "error text in .errors": ("claude", json.dumps({"type": "result", "is_error": True, "errors": ["it crashed"]}), "", 1, 2, "it crashed"),
+    "outage whose id and time hold 429": ("claude", claude_failure(503, "API Error: 503", session_id=GOOD_RUN["session_id"], uuid="429"), "", 1, 2, "503"),
+    "rate limit": ("claude", claude_failure(429, "API Error: Request rejected (429)"), "", 1, 3, ""),
+    "rate limit, status only": ("claude", claude_failure(429, "Try again later"), "", 1, 3, ""),
+    "no credit": ("claude", claude_failure(400, "Credit balance is too low"), "", 1, 3, ""),
+    "nothing printed": ("claude", "", "Error: connect ECONNREFUSED\n", 1, 2, "no parseable JSON"),
+    "limit named on stderr": ("claude", "", "error 429.\n", 1, 3, ""),
+    "good run that mentions limits": ("claude", json.dumps(GOOD_RUN), "", 0, 0, "no changes"),
+    "good run after a retry notice": ("claude", json.dumps(GOOD_RUN), "429, retrying\n", 0, 0, "no changes"),
+    "codex: good run": ("codex", "Read the rate limit handling.", codex_log("codex", "Read the rate limit handling.", "tokens used", "2"), 0, 0, "no changes"),
+    "codex: outage": ("codex", "", codex_log("ERROR: Reconnecting... 1/1", "ERROR: unexpected status 503 Service Unavailable: upstream unavailable, url: http://127.0.0.1:8811/v1/responses"), 1, 2, "503 Service Unavailable"),
+    "codex: outage after talk of limits": ("codex", "", codex_log("codex", "I read the rate limit code.", "ERROR: unexpected status 401 Unauthorized: Incorrect API key provided"), 1, 2, "401 Unauthorized"),
+    "codex: rate limit": ("codex", "", codex_log("ERROR: exceeded retry limit, last status: 429 Too Many Requests. Try again later."), 1, 3, ""),
+    "codex: plan used up": ("codex", "", codex_log("ERROR: You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at 2:33 PM."), 1, 3, ""),
+    "codex: no credit": ("codex", "", codex_log("ERROR: Quota exceeded. Check your plan and billing details."), 1, 3, ""),
+    "codex: killed, no error line": ("codex", "", codex_log("turn interrupted"), 1, 2, "turn interrupted"),
+    "codex: killed after a long log": ("codex", "", codex_log(*["a line of tool output"] * 12000, "turn interrupted"), 1, 2, "turn interrupted"),
+    "codex: killed in a folder named for limits": ("codex", "", "workdir: /home/u/rate-limiter\n" + codex_log("turn interrupted"), 1, 2, "turn interrupted"),
+    "codex: killed after talk of limits": ("codex", "", codex_log("codex", "I will now read the rate limit middleware."), 137, 2, "rate limit middleware"),
+    "codex: killed after a command in a folder named for limits": ("codex", "", codex_log("bash -lc 'cat x' in /x/rate-limiter", "ok"), 137, 2, "ok"),
+    "codex: long error": ("codex", "", codex_log("ERROR: it broke " + "x" * 200000), 1, 2, "it broke"),
+    "codex: error over several lines": ("codex", "", codex_log("ERROR: {", '  "message": "You exceeded your current quota."', "}"), 1, 3, ""),
+    "codex: zero byte before the error": ("codex", "", codex_log("a\0b", "ERROR: exceeded retry limit, last status: 429 Too Many Requests"), 1, 3, ""),
+    "claude: long error": ("claude", claude_failure(503, "API Error: 503 " + "x" * 200000), "", 1, 2, "API Error: 503"),
+    "grok: 429 inside longer values": ("grok", '{"sessionId":"0b7d4290-1429-4a6e-b429-9c0e1f2a3b4c","ms":14290,"usd":0.429}', "", 0, 0, "no changes"),
+    "grok: (429)": ("grok", '{"error":"request failed (429)"}', "", 1, 3, ""),
+    "grok: 429 at the end of a sentence": ("grok", "", "server said 429.\n", 1, 3, ""),
+}
 
 
 def normalized(result):
@@ -153,7 +210,7 @@ def main():
                     expected_exit = 3
                     assert actual[1]["circuit_breaker"] is True
                 elif (adapter == "codex" and mode == "nonzero") or (
-                        adapter == "claude" and mode in ("malformed", "nonzero")):
+                        adapter == "claude" and mode in ("malformed", "nonzero", "nonzero_result")):
                     expected_exit = 2
                     assert actual[1]["ok"] is False
                 else:
@@ -194,6 +251,41 @@ def main():
             allow.write_text("")
             for mode in ("circuit", "nonzero", "malformed", "nonzero_result"):
                 exercise(tmp / kind, str(allow), mode, EXPECTED[kind], EXPECTED[kind])
+
+        # A run that failed is never "nothing to change", and a good one is never a rate limit.
+        limits_prompt = tmp / "limits-prompt"
+        limits_prompt.write_text(PROMPT_TEXT)
+        def literal(out, err, cli_exit):
+            (tmp / "stdout").write_text(out)
+            (tmp / "stderr").write_text(err)
+            return dict(env, STUB_MODE="literal", STUB_OUT=str(tmp), STUB_EXIT=str(cli_exit))
+
+        for name, (adapter, out, err, cli_exit, want, says) in OUTCOMES.items():
+            got = run([bash, str(ROOT / SCRIPT_DIR / f"delegate-{adapter}.sh"), str(tmp / "clean"), str(limits_prompt), "", ""],
+                      literal(out, err, cli_exit))
+            assert got.stdout, (name, got.returncode, got.stderr[-300:])
+            body = json.loads(got.stdout)
+            assert got.returncode == want, (name, got.returncode, body, got.stderr)
+            assert body["ok"] is (want == 0), (name, body)
+            assert body.get("circuit_breaker", False) is (want == 3), (name, body)
+            assert says in body["summary"], (name, body)
+            count += 1
+
+        # jq 1.6, still shipped by some systems, exits 0 on an empty file whatever `-e` asks. An
+        # empty envelope must not read as a 429 there.
+        real_jq = (bin_dir / "jq").resolve()
+        (bin_dir / "jq").unlink()
+        (bin_dir / "jq").write_text(
+            f'#!{bash}\nfor last; do :; done\n'
+            f'if [ "$1" = -e ] && [ -f "$last" ] && [ ! -s "$last" ]; then exit 0; fi\n'
+            f'exec "{real_jq}" "$@"\n')
+        (bin_dir / "jq").chmod(0o755)
+        got = run([bash, str(ROOT / SCRIPT_DIR / "delegate-claude.sh"), str(tmp / "clean"), str(prompt), "", ""],
+                  literal("", "connect ECONNREFUSED", 1))
+        assert got.returncode == 2 and "circuit_breaker" not in json.loads(got.stdout), got
+        count += 1
+        (bin_dir / "jq").unlink()
+        (bin_dir / "jq").symlink_to(real_jq)
 
         # A run directory that cannot be made is an invoke error like the other
         # pre-flight failures: one JSON object on stdout and exit 2, never a bare

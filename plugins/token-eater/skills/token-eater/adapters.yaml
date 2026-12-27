@@ -38,19 +38,22 @@ adapters:
     invoke: "grok --prompt-file {prompt_file} --json-schema {schema_json} --always-approve"
     structured_output: "--json-schema (soft)"
     result_capture: "stdout:.structuredOutput"
-    circuit_breaker: "(usage limit reached|rate.?limit|out of credits|429)"
+    circuit_breaker: "(usage limit reached|rate.?limit|out of credits|(^|[^0-9A-Za-z.-])429([^0-9A-Za-z.]|[.]?$|[.][^0-9]))"
     balance_signal: "onwatch"       # optional; only scripts/onwatch-usage.sh grok + stop_when_low use it
 
   - id: codex
     invoke: "codex exec -s workspace-write --output-schema {schema_file} -o {result_file} - < {prompt_file}"
     structured_output: "--output-schema (hard)"
     result_capture: "file:{result_file}"
-    circuit_breaker: "(usage limit reached|rate.?limit|429 too many requests)"
+    # Only in the last `ERROR: ` line of a run that exited non-zero: codex echoes the prompt to stderr.
+    circuit_breaker: "(usage limit|rate.?limit|quota exceeded|exceeded your current quota|429 too many requests)"
     balance_signal: "onwatch"       # optional; only scripts/onwatch-usage.sh codex + stop_when_low use it
 
   - id: claude
     invoke: "claude -p {prompt_text} --output-format json --json-schema {schema_json} --permission-mode acceptEdits"
     structured_output: "--output-format json --json-schema (hard)"
     result_capture: "stdout:.structured_output"
-    circuit_breaker: "(usage limit|rate.?limit|429)"
+    # Only in the error text of a failed run (exit code not 0, or `is_error: true` in the envelope),
+    # or when its `api_error_status` is 429. The envelope of a good run can hold these words too.
+    circuit_breaker: "(usage limit|rate.?limit|credit balance is too low|(^|[^0-9A-Za-z.-])429([^0-9A-Za-z.]|[.]?$|[.][^0-9]))"
     balance_signal: "onwatch"       # optional; only scripts/onwatch-usage.sh anthropic + stop_when_low use it
