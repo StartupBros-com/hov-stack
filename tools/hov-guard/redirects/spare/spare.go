@@ -699,19 +699,22 @@ func reached(store string, ev Event) (tops []string) {
 	if filepath.IsAbs(ev.Ends) {
 		climb(ev.Ends)
 	}
-	named := words(ev.Command)
-	if removing.MatchString(ev.Command) { // where it deletes goes before what it reads
-		named = append(ev.doomed(), named...)
+	lists := [][]string{words(ev.Command)}
+	if removing.MatchString(ev.Command) { // where it deletes has places of its own
+		lists = append(lists, ev.doomed())
 	}
-	for _, word := range named {
-		if len(tops) == reach {
-			break
-		}
-		switch {
-		case strings.HasPrefix(word, "/"):
-			climb(word)
-		case !strings.HasPrefix(word, "-"): // a checkout in this one, or in this folder
-			climb(filepath.Join(ev.Cwd, word))
+	for _, named := range lists {
+		most := len(tops) + reach
+		for _, word := range named {
+			if len(tops) >= most {
+				break
+			}
+			switch {
+			case strings.HasPrefix(word, "/"):
+				climb(word)
+			case !strings.HasPrefix(word, "-"): // a checkout in this one, or in this folder
+				climb(filepath.Join(ev.Cwd, word))
+			}
 		}
 	}
 	return tops

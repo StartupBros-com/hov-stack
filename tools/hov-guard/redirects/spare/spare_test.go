@@ -2695,21 +2695,25 @@ func TestALongCommand(t *testing.T) {
 	})
 
 	t.Run("that looks at others first", func(t *testing.T) {
-		for _, how := range []string{"rm -rf %s/notes", "python3 - <<'E'\nimport shutil\nshutil.rmtree('%s/notes')\nE"} {
+		for _, how := range []string{"rm -rf %s/notes", "python3 - <<'E'\nimport shutil\nshutil.rmtree('%s/notes')\nE", ": > %s/notes/plan.md"} {
 			for _, last := range []bool{false, true} {
+				if last && how[0] == ':' {
+					continue // four are looked at when nothing says that it deletes
+				}
 				top := shop(t)
-				here, others := t.TempDir(), "ls"
+				here, others := t.TempDir(), "grep -s delete"
 				for i := range 5 {
 					other := filepath.Join(filepath.Dir(top), fmt.Sprint("other", i))
 					put(t, other, "a.txt", "a\n")
 					shell(t, other, "git init -q")
-					others += " " + other
+					others += " " + other + "/a.txt"
 				}
 				put(t, top, "notes/plan.md", "the work of a day\n")
 				ev := Event{Session: "s", Command: fmt.Sprintf(how, top) + "\n" + others, Cwd: here}
 				if last {
 					ev.Command = others + "\n" + fmt.Sprintf(how, top)
 				}
+				ev.Command = strings.Replace(ev.Command, others, others+" || true", 1)
 				Before(ev)
 				shell(t, here, ev.Command)
 				if said := After(ev); !strings.Contains(said, "notes/plan.md") {
