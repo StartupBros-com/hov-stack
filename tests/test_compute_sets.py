@@ -386,11 +386,21 @@ class Sets(unittest.TestCase):
         self.until(self.results, "a first result")
         (kit / "v").write_text("B")
         self.assertRegex(self.cli("up", "s", "--kit", "kit"), "unfinished units of the earlier command are dropped, because the kit")
+        self.assertIn("dropped by a later one", self.cli("wait", "s", ok=1))
         self.cli("each", "s", "units.txt", *words)
         got = {d.name: (d / "v").read_text() for d in (self.dir / "work/s-out").glob("[!.]*")}
         self.assertEqual(list(got.values()).count("B"), 6)
         self.assertEqual(len({n.rsplit("-", 1)[0] for n, v in got.items() if v == "B"}), 6, "one folder for each line")
         self.assertLess(list(got.values()).count("A"), 6)
+
+    def test_a_list_cut_short_by_another_command_does_not_look_done(self):
+        waiting = subprocess.Popen([str(CLI), "each", "s", self.units(6), "--gpu", "RTX_5090", "--", "sleep 1; : {}"], env=self.env, cwd=self.dir / "work",
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.until(self.results, "a first result")
+        self.cli("up", "s", "--setup", "true")
+        said = waiting.communicate(timeout=60)[0]
+        self.assertEqual(waiting.returncode, 1, said)
+        self.assertRegex(said, r"\d of the 6 units of this command did not succeed, or were dropped by a later one")
 
     def test_a_script_made_executable_is_another_kit(self):
         kit = self.dir / "work/kit"
@@ -453,6 +463,17 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.assertNotIn("cannot be written here", said)
         self.assertEqual(sorted(rc for rc, _ in self.results().values()), ["0", "0", "0", "0", "23"])
         self.assertTrue(any("not everything it wrote could be copied home: rsync:" in (d / "log").read_text() for rc, d in self.results().values() if rc == "23"))
+
+    def test_a_folder_here_that_takes_no_times_is_not_the_units_fault(self):
+        real = shutil.which("rsync")  # as on some network and FAT mounts: the bytes arrive, and rsync ends with 23
+        (self.dir / "bin/rsync").write_text(f'#!/bin/sh\n{real} "$@"; rc=$?\ncase "$*" in *files-from*) [ -e {self.dir}/mended ] || {{ echo "rsync: [generator] failed to set times" >&2; exit 23; }};; esac\nexit $rc\n')
+        (self.dir / "bin/rsync").chmod(0o755)
+        self.cli("each", "s", self.units(3), "--gpu", "RTX_5090", "--detach", "--", "echo {} >> $HOSTDIR/../../ran; echo {} > $OUT/a")
+        self.until(lambda: self.state().get("not_kept"), "the trouble seen")
+        self.assertEqual(self.results(), {})
+        (self.dir / "mended").touch()
+        self.cli("each", "s", "units.txt", "--", "echo {} >> $HOSTDIR/../../ran; echo {} > $OUT/a")
+        self.assertEqual(sorted((self.dir / "ran").read_text().split()), ["0", "1", "2"], "nothing ran twice")
 
     @unittest.skipIf(os.geteuid() == 0, "root writes anywhere")
     def test_results_that_cannot_be_written_here_stay_on_the_machine(self):
@@ -739,6 +760,12 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.cli("up", "s", "--count", "2")
         self.until(lambda: len(self.having("ready")) == 2, "one of them back")
         self.assertEqual((len(self.having("stopped")), len(self.calls("create", "instance"))), (1, 3))
+
+    def test_the_count_that_was_typed_is_the_count(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--at-least", "2", "--detach")
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "1", "--detach")
+        spec = json.loads((self.dir / "state/compute-pool/sets/s/spec.json").read_text())
+        self.assertEqual((spec["count"], spec["at_least"]), (1, 1))
 
     def test_a_set_being_ended_is_not_forgotten_by_a_new_one(self):
         self.cli("up", "s", "--gpu", "RTX_5090")

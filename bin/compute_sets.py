@@ -68,6 +68,8 @@ BROKE = 0.5               # vast stops everything at about zero
 FINAL = ("succeeded", "failed", "timeout", "cancelled", "ended")
 LIVE = ("buying", "booting", "ready", "cut")
 
+COMING = ("-a", "--no-links", "--no-D", "--chmod=Du+rwx,Fu+rw,go-w", "-r", "--files-from=-")  # how results are copied home
+
 # Not put on a rented machine: its host can read everything there
 LEFT_HOME = (".git", "__pycache__", ".venv", "node_modules", ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ecdsa*",
              "id_ed25519*", ".secrets", "credentials.json", ".aws", ".ssh", ".gnupg", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials")
@@ -168,6 +170,16 @@ class Home:
                     if rc == 0 or i >= listing["from"]:
                         found[uid] = (folder, cmd, rc, i >= listing["at"])
         return found
+
+    def typed(self, spec):
+        """The result folders of the last list that was typed, dropped or not."""
+        found, listing = {}, spec.get("list")
+        with contextlib.suppress(FileNotFoundError), open(self.dir / "units.jsonl", encoding="utf-8") as f:
+            for i, line in enumerate(f) if listing else []:
+                if i >= listing["typed"]:
+                    with contextlib.suppress(ValueError):
+                        found[json.loads(line)[1]] = True
+        return [Path(listing["out"]) / folder for folder in found]
 
     def lines(self):
         try:
@@ -712,9 +724,8 @@ class Keeper:
 
     def rsync(self, *args, timeout=3600, only=None):
         """Copy to a machine; or, given names in `only`, from one. Then no link or device comes along, and nothing nobody asked for."""
-        coming = ["--no-links", "--no-D", "--chmod=Du+rwx,Fu+rw,go-w", "-r", "--files-from=-"] if only is not None else []
         try:
-            p = subprocess.run(["rsync", "-a", *coming, "--timeout=120", "-e", f"{shlex.quote(SSH)} -F {shlex.quote(str(self.home.ssh_config))}", *map(str, args)],
+            p = subprocess.run(["rsync", *(COMING if only is not None else ["-a"]), "--timeout=120", "-e", f"{shlex.quote(SSH)} -F {shlex.quote(str(self.home.ssh_config))}", *map(str, args)],
                                input="".join(f"{n}\n" for n in only or []), capture_output=True, text=True, errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
             raise Unreachable("a copy took over an hour") from None
@@ -730,9 +741,7 @@ class Keeper:
             self.rsync(f"{host}:.pool/done/", f"{into}/", only=uids)
             return []
         except Partly as exc:
-            probe = into / ".probe"
-            probe.write_bytes(bytes(1 << 16))  # an OSError here says that it is this disk after all
-            probe.unlink()
+            self.can_keep(into)
             if len(uids) > 1:
                 half = len(uids) // 2
                 return self.collect(host, into, uids[:half]) + self.collect(host, into, uids[half:])
@@ -742,6 +751,15 @@ class Keeper:
                 with contextlib.suppress(OSError), open(there / "log", "a", encoding="utf-8") as f:
                     f.write(f"\ncompute-pool: not everything it wrote could be copied home: {exc}\n")
             return uids
+
+    def can_keep(self, into):
+        """Raises NotKept when it is this side after all: a full disk, or a mount that refuses times or permissions."""
+        with tempfile.TemporaryDirectory() as made:
+            (Path(made) / "a").write_bytes(bytes(1 << 16))
+            p = subprocess.run(["rsync", *COMING, f"{made}/", f"{into}/.probe/"], input="a\n", capture_output=True, text=True, errors="replace")
+        clear(into / ".probe")
+        if p.returncode:
+            raise NotKept(pool.last_line(p.stderr) or f"rsync exit {p.returncode}")
 
     def visit(self, k, ask, digest, units, kit):
         """Runs in a thread, and touches no state: the kit there if it is not, one exchange, and what is finished brought home."""
@@ -1411,7 +1429,8 @@ def wanted(args, old, name):
         for one in args.gpu.split(","):
             names += pool.gpu_family(one)[1]
         same = not fresh and bool(old["gpu"])  # typed again, with nothing said of the size: it stays
-        spec.update(gpu=names, count=args.count or (old["count"] if same else 1), at_least=args.at_least or (old["at_least"] if same else 1))
+        count = args.count or (old["count"] if same else 1)
+        spec.update(gpu=names, count=count, at_least=args.at_least or (min(count, old["at_least"]) if same else 1))
     elif args.cores:
         spec.update(gpu=None, count=args.cores, at_least=args.at_least or (min(args.cores, old["at_least"]) if not fresh and not old["gpu"] else min(args.cores, 16)))
     elif args.count:
@@ -1486,9 +1505,9 @@ def logged(name):
         return 0
 
 
-def follow(name, until, at, as_json=False, whole=False):
+def follow(name, until, at, as_json=False, mine=None):
     """Print what the keeper writes down, from byte `at` of its log, until the set is in one of these states.
-    With `whole`, a unit of the last command that did not succeed makes the exit status 1."""
+    The exit status is 1 when a unit in `mine` (folders of results) did not succeed, whoever changed the list meanwhile."""
     home, missing = Home(name), 0
     while True:
         st, spec = home.state(), home.spec()
@@ -1507,7 +1526,11 @@ def follow(name, until, at, as_json=False, whole=False):
         time.sleep(2 / RUSH)
     doc = document(name)
     show(doc, as_json)
-    return pool.JOB_EXIT_CODES.get(doc["state"], 0) or int(whole and any(rc != 0 for _, _, rc, now in home.units(home.spec()).values() if now))
+    lost = [f for f in mine or [] if exit_status(f) != 0]
+    if lost and doc["state"] not in ("failed", "timeout", "cancelled"):
+        print(f"compute-pool: {len(lost)} of the {len(mine)} units of this command did not succeed, or were dropped by a later one: {lost[0].name}"
+              + (" ..." if len(lost) > 1 else ""), file=sys.stderr)
+    return pool.JOB_EXIT_CODES.get(doc["state"], 0) or int(bool(lost))
 
 
 def spare(name, spec):
@@ -1526,13 +1549,13 @@ def spare(name, spec):
     return found
 
 
-def started(name, args, until, at, whole=False):
+def started(name, args, until, at, mine=None):
     for n in left_home(args.kit):
         print(f"compute-pool: {n} stays here: a rented machine's host can read what is on it", file=sys.stderr)
     if args.detach:
         show(document(name), args.json)
         return 0
-    return follow(name, until, at, args.json, whole)
+    return follow(name, until, at, args.json, mine)
 
 
 def cmd_up(args):
@@ -1584,7 +1607,7 @@ def drop_rest(home, old, spec, named=()):
 
 def cmd_each(args):
     name = check_name(args.name)
-    commands, at = read_units(args), logged(name)
+    commands, at, mine = read_units(args), logged(name), []
 
     def change(old):
         spec, fresh = wanted(args, old, name)
@@ -1610,10 +1633,12 @@ def cmd_each(args):
             drop_rest(home, old, spec, new)
         else:
             spec["list"].update({"at": 0 if fresh else home.lines(), "from": listing.get("from", 0)})
+        spec["list"]["typed"] = 0 if fresh else home.lines()
+        mine.extend(Path(out) / folder for _, folder, _ in new.values())
         return spec, fresh, list(new.values())
 
     spec = begin(name, change)
-    return started(name, args, ("stopped", *FINAL) if spec["once"] else ("ready", "stopped", *FINAL), at, whole=True)
+    return started(name, args, ("stopped", *FINAL) if spec["once"] else ("ready", "stopped", *FINAL), at, mine)
 
 
 def cmd_wait(args):
@@ -1622,7 +1647,8 @@ def cmd_wait(args):
         raise pool.UsageError(f"no set called {args.name}" + (f"; there is {', '.join(known())}" if known() else ""))
     if doc["state"] not in FINAL and doc["state"] != "stopped":
         wake_keeper(args.name)
-    return follow(args.name, ("ready", "stopped", *FINAL), logged(args.name), args.json, whole=True)
+    spec, at = Home(args.name).spec(), logged(args.name)
+    return follow(args.name, ("ready", "stopped", *FINAL), at, args.json, Home(args.name).typed(spec))
 
 
 def cmd_down(args):
