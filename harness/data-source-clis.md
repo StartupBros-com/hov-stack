@@ -1025,7 +1025,8 @@ minutes (84 of 86 refills of 2026-12-26 and -27 came at 1, 16, 31 or 46 past) an
 `autobill_amount` when it is under `autobill_threshold`, so refills carry four times the smaller
 of the two an hour, $40 at $10 and $10. Past that the credit reaches zero and every instance on
 the account stops, as happened four times on 2026-12-25 and -26. `compute-pool ls` prints the
-room left, and a set waits for room before it buys. Label every instance with the
+room left (90% of that rate and a day's share of the credit, less what runs), and a set waits for
+room before it buys or restarts a machine. Label every instance with the
 job or issue it serves, destroy it when done, and audit with
 `vastai show instances --raw` before and after. `actual_status` says nothing
 about the job: a box whose trainer had died stayed `running` and billing for

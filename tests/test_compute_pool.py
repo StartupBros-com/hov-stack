@@ -980,13 +980,21 @@ class ComputePoolCLI(unittest.TestCase):
             p = self.run_cli("ls", "--venue", "vast", env={"FAKE_VAST_USER": json.dumps(user)})
             self.assertEqual(p.returncode, 0, p.stderr)
             return p.stdout
-        self.assertIn("Room on vast: about $16.00/h more. Its automatic refills carry $40/h at most", said(autobill_amount=10.0, autobill_threshold=10.0))
+        self.assertIn("Room on vast: about $16.24/h more. Its automatic refills carry $40/h at most", said(autobill_amount=10.0, autobill_threshold=10.0))
         self.assertIn("carry $40/h at most", said(autobill_amount=100.0, autobill_threshold=10.0), "a check adds nothing while the credit is over the threshold")
         self.assertIn("WARNING: rentals on vast cost $20.00/h and its automatic refills carry $20/h at most", said(autobill_amount=5.0, autobill_threshold=10.0))
-        for user in ({}, {"autobill_amount": 10.0, "autobill_threshold": 10.0, "billing_failed": True}):
-            self.assertIn("vast credit: $5.65, 16m at this rate, and nothing refills it", said(**user))
+        self.assertIn("vast credit: $5.65, 16m at this rate, and nothing refills it", said())
+        self.assertIn("WARNING: the last refill of vast failed. Its credit: $5.65, 16m at this rate, and nothing refills it",
+                      said(autobill_amount=10.0, autobill_threshold=10.0, billing_failed=True))
         d = json.loads(self.run_cli("ls", "--venue", "vast", "--json", env={"FAKE_VAST_USER": '{"credit": "?"}'}).stdout)
         self.assertEqual((d["prepaid"]["vast"]["credit"], d["errors"]), (None, []), "a credit that was not read does not fail the list")
+        new, off = ({**vast_row(i, f"owner=a;expires={NOW + 3600}"), "dph_total": 10.0, "actual_status": s, "intended_status": w}
+                    for i, s, w in ((1, "loading", "running"), (2, "exited", "stopped")))
+        self.write("vast_instances.json", [new, off])
+        self.assertIn("about $26.24/h more", said(autobill_amount=10.0, autobill_threshold=10.0), "one that is still starting has its price reserved")
+        self.write("vast_instances.json", [])
+        self.assertIn("about $36.24/h more", said(autobill_amount=10.0, autobill_threshold=10.0))
+        self.assertIn("vast credit: $5.65, and nothing refills it", said())
 
     def test_ls_reaches_a_machine_whose_own_port_is_dead_over_vasts_relay(self):
         # 68299934, 2026-12-27: its direct port never answered, and vast named that port again when it was asked
