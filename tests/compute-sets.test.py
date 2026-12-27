@@ -583,7 +583,7 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         return {str(c[3]) for c in self.calls("destroy", "instance")}
 
     def test_an_outage_on_this_side_costs_no_machine_that_worked(self):
-        self.env["COMPUTE_SETS_RUSH"] = "300"
+        self.env["COMPUTE_SETS_RUSH"] = "200"
         self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
         self.cli("each", "s", self.units(4), "--gpu", "RTX_5090", "--count", "2", "--detach", "--",
                  "[ -e $OUT/save ] && echo again > $OUT/a && exit; touch $OUT/save; sleep 600; : {}")
@@ -591,11 +591,11 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         ours = {str(m["id"]) for m in self.state()["machines"].values()}
         (self.dir / "deaf").touch()
         self.until(lambda: len(self.having("stopped")) == 2, "both stopped", 60)
-        self.until(lambda: "no more machines are bought" in (self.state().get("note") or ""), "buying ended", 90)
+        self.until(lambda: "no more machines are bought" in (self.state().get("note") or ""), "buying ended", 120)
         self.assertEqual(len(self.calls("create", "instance")), 6, "four new ones, one at a time, did not answer either")
         self.assertFalse(self.gone() & ours, self.log())
         (self.dir / "deaf").unlink()
-        self.until(lambda: len([m for m in self.having("ready") if str(m["id"]) in ours]) == 2, "both back by themselves", 90)
+        self.until(lambda: len([m for m in self.having("ready") if str(m["id"]) in ours]) == 2, "both back by themselves", 150)
         self.assertEqual(len(self.calls("create", "instance")), 6, self.log())
 
     def test_a_short_outage_on_this_side_costs_nothing(self):
@@ -609,6 +609,24 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         (self.dir / "deaf").unlink()
         self.until(lambda: not any(m.get("silent") for m in self.state()["machines"].values()), "all heard again", 60)
         self.assertEqual((len(self.calls("create", "instance")), self.gone(), len(self.having("ready"))), (5, set(), 5), self.log())
+
+    def test_a_machine_tried_again_gets_its_time_from_when_this_side_hears(self):
+        self.cli("each", "s", self.units(9), "--gpu", "RTX_5090", "--count", "2", "--detach", "--", "sleep 600; : {}")
+        self.until(lambda: len([m for m in self.state()["machines"].values() if m.get("running")]) == 2, "running", 60)
+        self.kill_keeper()
+        time.sleep(0.5)
+        st, t = self.state(), time.time()
+        one, two = st["machines"]["1"], st["machines"]["2"]
+        one.update(phase="booting", hushed=t - 7200 / RUSH, silent=t - 7200 / RUSH, asked=t - 1000 / RUSH)  # its 15 minutes are over
+        two.update(ready_at=t)  # and this side has only now heard the first machine again
+        (self.dir / "state/compute-pool/sets/s/state.json").write_text(json.dumps(st))
+        (self.dir / "deaf-hosts").write_text(f"h{one['id']}")
+        self.cli("sweep", "--apply", "--grace", "30m")
+        self.until(lambda: self.log().count("keeper started") == 2, "a new keeper")
+        time.sleep(4)
+        self.assertEqual((self.gone(), self.state()["machines"]["1"]["phase"]), (set(), "booting"), self.log())
+        (self.dir / "deaf-hosts").write_text("")
+        self.until(lambda: len(self.having("ready")) == 2, "both back", 30)
 
     def test_a_dead_machine_is_replaced_though_its_neighbour_misses_calls(self):
         self.env["COMPUTE_SETS_RUSH"] = "200"

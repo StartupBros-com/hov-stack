@@ -965,6 +965,8 @@ class Keeper:
                     self.vendor.start(m)
             elif m["phase"] == "booting":
                 since = max(m["asked"], m.get("setup_since", 0))
+                if m.get("hushed"):  # its time begins when this side hears someone
+                    since = max(since, min([o["ready_at"] for _, o in ready if not o.get("silent") and o.get("ready_at")], default=0))
                 limit = self.spec["setup_limit"] if m.get("setup_since") else BOOT_LIMIT
                 if m.get("error"):
                     self.give_up(k, f"it could not start the image {self.spec['image']}")
