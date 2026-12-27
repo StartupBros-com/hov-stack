@@ -714,7 +714,7 @@ class ComputePoolCLI(unittest.TestCase):
 
     def test_prices_for_cpu_work_rank_by_thread_hour_and_mark_unverified_hosts(self):
         def offer(oid, threads, dph, verification="verified", **more):
-            return {"id": oid, "machine_id": oid, "gpu_name": "RTX 4090", "dph_total": dph, "min_bid": dph / 4,
+            return {"id": oid, "machine_id": oid, "gpu_name": "RTX 4090", "num_gpus": 2, "dph_total": dph, "min_bid": dph / 4,
                     "cpu_cores_effective": threads, "cpu_name": "AMD EPYC  7K62", "cpu_ghz": 2.6, "cpu_ram": 262144,
                     "verification": verification, "reliability2": 0.99, "geolocation": "VN", **more}
         offers = [offer(1, 192.0, 0.60, inet_down_cost=0.039), offer(2, 64.0, 0.30), offer(3, 384.0, 0.96, "unverified"),
@@ -730,8 +730,36 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual([(r["offer"], r["usd_per_thread_hour"]) for r in od], [("3", 0.0025), ("1", 0.00312), ("2", 0.00469)])
         self.assertEqual([r["verified"] for r in od], [False, True, True])
         text = self.run_cli("prices", "--cores", "64").stdout
-        self.assertIn("384 threads  on-demand     AMD EPYC 7K62 2.6 GHz, 256 GB  VN  offer 3  rel 0.990  UNVERIFIED host", text)
+        self.assertIn("384 threads  on-demand     AMD EPYC 7K62 2.6 GHz, 256 GB, 2x RTX 4090  VN  offer 3  rel 0.990  UNVERIFIED host", text)
+        self.assertIn("compute-pool prices --gpu CARD --cores 64", text)
         self.assertIn("offer 1  rel 0.990  download $0.039/GB", text)
+
+    def test_prices_for_cards_and_threads_together_say_what_they_cost_apart(self):
+        # 2026-12-27: four 5090s and 128 threads in one machine were 4 cards and a CPU machine for the price of the cards
+        def offer(oid, cards, threads, dph, bid, **more):
+            return {"id": oid, "machine_id": oid, "gpu_name": "RTX 5090", "num_gpus": cards, "dph_total": dph, "min_bid": bid,
+                    "cpu_cores_effective": threads, "cpu_name": "AMD EPYC 7B13", "cpu_ram": 131072, "verification": "verified",
+                    "reliability2": 0.99, "geolocation": "CA", **more}
+        offers = [offer(1, 1, 16.0, 0.45, 0.20), offer(2, 4, 128.0, 1.88, 1.40), offer(3, 4, 192.0, 1.95, 1.30), offer(4, 1, 256.0, 0.768, 0.50),
+                  offer(5, 2, 100.0, 1.0, 0.8, cpu_ram=1024)]
+        self.write("vast_od.json", offers)
+        self.write("vast_bid.json", offers)
+        p = self.run_cli("prices", "--gpu", "RTX5090", "--cores", "100", "--mem", "100G", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d = json.loads(p.stdout)
+        # fewest cards first, one offer for each number of cards; offer 1 lacks the threads and offer 5 the memory
+        self.assertEqual([(r["tier"], r["offer"], r["cards"], r["threads"]) for r in d["rows"]],
+                         [("on-demand", "4", 1, 256), ("on-demand", "2", 4, 128), ("interruptible", "4", 1, 256), ("interruptible", "3", 4, 192)])
+        # a card alone is offer 1; 100 threads at offer 4's $0.003 are $0.30, whatever the machine has beyond them
+        self.assertEqual([r.get("usd_apart") for r in d["rows"]], [0.75, 2.1, None, None])
+        text = self.run_cli("prices", "--gpu", "RTX5090", "--cores", "100", "--mem", "100").stdout
+        self.assertIn("4x RTX 5090  128 threads  on-demand     AMD EPYC 7B13, 128 GB  CA  offer 2  rel 0.990  $0.22/h less than apart", text)
+        self.assertIn("offer 4  rel 0.990  $0.02/h more than apart", text)
+        self.assertEqual(text.count("than apart"), 2, "a bid's floor is not set against on-demand prices")
+        for args, why in ((("--gpu", "RTX5090", "--cores", "64", "--duration", "2h"), "--duration"),
+                          (("--gpu", "RTX5090", "--cores", "64", "--venue", "nebius"), "vast only"), ((), "or both")):
+            p = self.run_cli("prices", *args)
+            self.assertEqual((p.returncode, why in p.stderr), (2, True), (args, p.stderr))
 
     def test_prices_for_cpu_work_keep_a_hosts_whole_machine_beside_its_parts(self):
         # vast lists one host in several sizes: 90 of 547 machines on 2026-12-24
@@ -763,8 +791,8 @@ class ComputePoolCLI(unittest.TestCase):
             self.assertIn("Our own machines cost nothing: `fleet --", first, args)
         self.assertIn("compute-pool prices --gpu H100", self.run_cli("status", "--offline").stdout.splitlines()[0])
 
-    def test_prices_takes_one_kind_of_machine(self):
-        for args in (("--gpu", "H100", "--cores", "64"), (), ("--cores", "0"), ("--cores", "x"),
+    def test_prices_refuses_what_it_cannot_read(self):
+        for args in ((), ("--gpu", ""), ("--cores", "0"), ("--cores", "x"),
                      ("--gpu", "H100", "--mem", "64"), ("--cores", "8", "--mem", "nan"),
                      ("--cores", "8", "--venue", "nebius")):
             p = self.run_cli("prices", *args)

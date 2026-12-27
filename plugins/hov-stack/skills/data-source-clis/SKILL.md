@@ -264,7 +264,7 @@ Agents should spell reads as `wacli --store <store> --read-only --json ...`, wit
 2. **A list of pieces that do not wait for each other** (seeds, cases, configurations): `compute-pool each`. It rents the machines, tries one before it buys the rest, spreads the list, brings every result home and ends the machines.
 3. **Machines you go on using** (training, a model server, a runner of your own): `compute-pool up`. It rents them, prints the ssh config, stops one that does nothing for 15 minutes with its disk kept for a day, and starts it again when you type `up` or give it a list.
 4. **One command that credit already pays for**: `compute-pool run`, on Colab's subscription or an Azure A100 or T4.
-5. **Judge the next batch by what the last one bought.** `each` prints the cost of a finished piece as it goes. `compute-pool prices --gpu H100 --duration 2h` (or `--cores 64`) compares venues, and `compute-pool ls --days 3` shows what each campaign spends, Azure model calls included.
+5. **Judge the next batch by what the last one bought.** `each` prints the cost of a finished piece as it goes. `compute-pool prices --gpu H100 --duration 2h` (or `--cores 64`) compares venues, `compute-pool prices --gpu RTX5090 --cores 100` finds one machine for a GPU job and a CPU job, and `compute-pool ls --days 3` shows what each campaign spends, Azure model calls included.
 
 `compute-pool status` says which venues work today. Detail: `harness/data-source-clis.md`, "Compute venues, prices and leftovers".
 
@@ -300,7 +300,8 @@ For what a set does not do: a bid, a machine image with `bwrap`, user namespaces
 
 - **The account tops itself up and has no spend cap**: the label and the destroy are the only stop. A timer destroys a machine once its label passes, so renew it with `compute-pool label`.
 - **Settle a create before you repeat it.** After a timeout the machine may exist, and after `"success": false` a stopped one is left behind holding a disk: look for your label in `compute-pool ls`, and destroy what you do not use.
-- An interruptible offer takes `--bid_price <$/h for the whole machine>`. You pay your bid; outbid, the machine stops without notice and its disk goes on billing. On our longest GPU search, bids cost more per finished piece than ordinary rentals.
+- An interruptible offer takes `--bid_price <$/h for the whole machine>`. You pay your bid; outbid, the machine stops without notice and its disk goes on billing. On our longest GPU search, bids cost more per finished piece than ordinary rentals. For CPU batches of a few minutes that are copied home as they finish, a machine well under the ordinary price is worth a bid; most floors are not. After a stop, `vastai start instance <id>` queues it, and it carries on when the host is free again.
+- `vast-ssh` timing out on a running machine means its own port is dead. Go through vast's relay: `VAST_SSH_URL=ssh://root@<ssh_host>:<ssh_port> vast-ssh <id>`, both from `vastai show instance <id> --raw`.
 - Pass `--raw` to anything you parse, and check the exit status. Exit 5 is Bitwarden's rate limit: wait a minute and retry, never re-seed the key.
 
 ### Nebius — `nebius`, through the host's helper
