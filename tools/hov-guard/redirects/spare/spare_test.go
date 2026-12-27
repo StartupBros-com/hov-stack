@@ -1687,6 +1687,97 @@ func TestGoneWhileItIsCopied(t *testing.T) {
 	}
 }
 
+// On a busy machine the hook after an edit can give up before its turn comes. The edit is kept, and
+// its agent hears of its loss, all the same.
+func TestAnEditWhoseHookGaveUp(t *testing.T) {
+	top := shop(t)
+	code := strings.Repeat("a line of the shop\n", 30)
+	put(t, top, "shop.py", code)
+	shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+	around(t, "one", top, "touch a")
+	pull := Event{Session: "two", Command: "python3 ../ops/pull.py", Cwd: top}
+	Before(pull)
+	limit(t, (*int64)(&waiting), int64(20*time.Millisecond))
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := lock(filepath.Join(folder(store, top), "lock"), 0)
+	mine := code + "def added():\n    return 1\n"
+	put(t, top, "shop.py", mine)
+	Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "shop.py"), []byte(code))
+	free()
+	put(t, top, "shop.py", code)
+	said := After(pull) + around(t, "one", top, "touch b")
+	if !strings.Contains(said, "shop.py") {
+		t.Fatalf("said %q", said)
+	}
+	if got := text(t, keptFile(t, said, "shop.py")); got != mine {
+		t.Fatalf("kept %q", got)
+	}
+	if left, _ := filepath.Glob(filepath.Join(folder(store, top), "written", "*")); len(left) != 0 {
+		t.Fatalf("left %q", left)
+	}
+}
+
+// The hook compares the files with their copies and then asks Git for a list, which takes a while on
+// a busy machine. What is written over in that time is kept, and its agent hears of it, unless
+// somebody can have gone on with the edit.
+func TestAnEditGoesWhileGitIsListing(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := strings.Repeat("a line of the shop\n", 30)
+	mine := code + "def added():\n    return 1\n"
+	for name, now := range map[string]string{"back": code, "other": code + "def other():\n    return 2\n", "gone": ""} {
+		t.Run(name, func(t *testing.T) {
+			top := shop(t)
+			put(t, top, "shop.py", code)
+			shell(t, top, "git add -A; git -c user.name=dev -c user.email=dev@example.com commit -qm x")
+			around(t, "one", top, "touch a")
+			for _, busy := range []string{"three", "four"} { // nobody can say who did it
+				Before(Event{Session: busy, Command: "python3 ../ops/" + busy + ".py", Cwd: top})
+			}
+			put(t, top, "shop.py", mine)
+			Wrote(Event{Session: "one", Cwd: top}, filepath.Join(top, "shop.py"), []byte(code))
+
+			bin, next := t.TempDir(), filepath.Join(t.TempDir(), "next")
+			if err := os.WriteFile(next, []byte(now), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			does := "mv " + next + " " + filepath.Join(top, "shop.py")
+			if now == "" {
+				does = "rm " + next + " " + filepath.Join(top, "shop.py")
+			}
+			script := "#!/bin/sh\ncase \"$*\" in *status*) [ -e " + next + " ] && " + does + ";; esac\nexec " + git + " \"$@\"\n"
+			if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			around(t, "two", top, "touch b")
+			if _, err := os.Stat(next); err == nil {
+				t.Fatal("the file has not changed")
+			}
+			said := around(t, "one", top, "touch c")
+			if name == "other" {
+				store, _ := open()
+				kept, _ := filepath.Glob(filepath.Join(folder(store, top), "taken", "*", "files", "shop.py"))
+				if len(kept) != 1 || text(t, kept[0]) != mine {
+					t.Fatalf("kept %q", kept)
+				}
+				return
+			}
+			if !strings.Contains(said, "of yours") || !strings.Contains(said, "shop.py") {
+				t.Fatalf("said %q", said)
+			}
+			if got := text(t, keptFile(t, said, "shop.py")); got != mine {
+				t.Fatalf("kept %q", got)
+			}
+		})
+	}
+}
+
 // An edit that goes between two commands: only the one that made it can say whether that is right.
 func TestAnEditTakenByNobody(t *testing.T) {
 	const more = "int a = 1;\nint b = 2;\nint c = 3;\n"

@@ -192,9 +192,10 @@ func After(ev Event) string {
 		ev.Cwd, ev.Ends = from, ev.Cwd
 	}
 	each(ev, func(store string, c *checkout) {
+		back := time.Now() // what changes from here on is not this command's, and settle can miss it
 		c.settle(ev, true)
 		if !ev.Goes {
-			c.done(ev)
+			c.done(ev, back)
 		}
 		c.Hears[sessionOf(ev.Session)] = time.Now().Unix()
 		said = append(said, c.told(ev.Session)...)
@@ -283,63 +284,123 @@ func both(one, other string) string {
 	return ""
 }
 
+// written is what an agent has just written with a tool of its own, on its way to the copies.
+type written struct {
+	By     string      `json:"by"`
+	Path   string      `json:"path"`
+	Is     known       `json:"is"`
+	Mode   fs.FileMode `json:"mode"`
+	Text   []byte      `json:"text"`
+	Before []byte      `json:"before"` // what the tool found in the file, nil if that is not known
+}
+
 // Wrote copies a file that an agent has just written with a tool of its own: no command shows
-// whose it is, and one of another agent that is running now can write over it. before is what
-// the tool found in the file, nil if that is not known.
+// whose it is, and one of another agent that is running now can write over it. The text is put
+// down first, and each files it. When that takes too long on a busy machine, the next hook does.
 func Wrote(ev Event, path string, before []byte) {
 	path, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return
 	}
 	ev.Command, ev.Cwd, ev.Said = "", filepath.Dir(path), ""
-	each(ev, func(store string, c *checkout) {
-		c.Here[ev.Session] = time.Now().Unix()
-		c.Hears[sessionOf(ev.Session)] = time.Now().Unix()
-		name, err := filepath.Rel(c.Top, path)
-		was, had := c.Files[name]
-		if err != nil || slices.Contains(strings.Split(name, "/"), ".git") || !had && rebuilt(name) {
+	store, err := open()
+	if err != nil {
+		return
+	}
+	for _, top := range reached(store, ev) {
+		one := written{By: ev.Session, Before: before}
+		if one.Path, err = filepath.Rel(top, path); err != nil || slices.Contains(strings.Split(one.Path, "/"), ".git") {
 			return
 		}
 		now, info, err := look(path)
 		if err != nil || !info.Mode().IsRegular() {
 			return
 		}
-		now.By, now.Edit = ev.Session, !had || was.Edit
-		is, err := read(path)
-		if err != nil {
+		one.Is, one.Mode = now, info.Mode().Perm()
+		if one.Text, err = read(path); err != nil {
 			return
 		}
-		if !utf8.Valid(is) || bytes.IndexByte(is, 0) >= 0 {
-			before = nil // it reached the hook as other bytes
+		if again, _, err := look(path); err != nil || !again.same(now) { // the text is what counts then
+			one.Is = known{Size: int64(len(one.Text)), Ctime: now.Ctime}
 		}
-		last := sync.OnceValue(func() map[string][]byte { return c.committed(name) })
-		if held, ok := last()[name]; !had && before != nil && !(ok && bytes.Equal(plainEnds(before), plainEnds(held))) {
-			// nobody has copied it since it was changed: what the tool found is that copy
-			if by := c.others(ev, name, before, last); int64(len(before)) <= largest && room(store, int64(len(before))) == nil &&
-				folders(c.Top, filepath.Join(c.dir, "files"), name, map[string]bool{}) == nil && os.WriteFile(c.copyOf(name), before, 0o600) == nil {
-				c.Files[name], had = known{Size: int64(len(before)), By: by, Edit: true}, true
-			}
+		if int64(len(before)) > largest {
+			one.Before = nil
 		}
-		if had {
-			c.passed(ev, name, before, is, last)
-		}
-		if by := c.others(ev, name, before, last); by != ev.Session {
-			theirs := without(before, last()[name])
-			if left := without([]byte(strings.Join(theirs, "\n")), is); before == nil || len(left) < len(theirs) {
-				now.By = both(by, ev.Session) // there is work of both in it
-			}
-		}
-		if now.Size == 0 || now.Size > largest {
-			c.forget(name)
+		text, err := json.Marshal(one)
+		dir := filepath.Join(folder(store, top), "written")
+		if err != nil || room(store, int64(len(text))) != nil || os.MkdirAll(dir, 0o700) != nil {
 			return
 		}
-		if room(store, now.Size) != nil {
+		name := fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid())
+		if os.WriteFile(filepath.Join(dir, "."+name), text, 0o600) != nil || os.Rename(filepath.Join(dir, "."+name), filepath.Join(dir, name)) != nil {
+			os.Remove(filepath.Join(dir, "."+name))
 			return
 		}
-		if folders(c.Top, filepath.Join(c.dir, "files"), name, map[string]bool{}) == nil && c.take(name, now, info.Mode().Perm()) {
-			c.copied(store, now.Size)
+	}
+	each(ev, func(string, *checkout) {})
+}
+
+// arrived files what agents have written since the last hook here, the oldest first. The notes go
+// when the state is saved: a hook can be stopped at any time.
+func (c *checkout) arrived(store string) (notes []string) {
+	all, _ := os.ReadDir(filepath.Join(c.dir, "written"))
+	for _, entry := range all {
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
 		}
-	})
+		path := filepath.Join(c.dir, "written", entry.Name())
+		notes = append(notes, path)
+		var one written
+		if text, err := os.ReadFile(path); err == nil && json.Unmarshal(text, &one) == nil {
+			c.wrote(store, one)
+		}
+	}
+	return notes
+}
+
+func (c *checkout) wrote(store string, one written) {
+	ev, name, before, is, now := Event{Session: one.By, Cwd: filepath.Dir(filepath.Join(c.Top, one.Path))}, one.Path, one.Before, one.Text, one.Is
+	c.Here[ev.Session] = time.Now().Unix()
+	c.Hears[sessionOf(ev.Session)] = time.Now().Unix()
+	was, had := c.Files[name]
+	if !had && rebuilt(name) || had && was.By == one.By && was.same(now) {
+		return
+	}
+	late := had && was.Ctime >= now.Ctime // the copy is of this version, or of one that came after it
+	now.By, now.Edit = ev.Session, !had || was.Edit
+	if !utf8.Valid(is) || bytes.IndexByte(is, 0) >= 0 {
+		before = nil // it reached the hook as other bytes
+	}
+	put := func(text []byte, mode fs.FileMode) bool {
+		return room(store, int64(len(text))) == nil && folders(c.Top, filepath.Join(c.dir, "files"), name, map[string]bool{}) == nil &&
+			os.WriteFile(c.copyOf(name), text, mode|0o600) == nil
+	}
+	last := sync.OnceValue(func() map[string][]byte { return c.committed(name) })
+	if held, ok := last()[name]; !had && before != nil && !(ok && bytes.Equal(plainEnds(before), plainEnds(held))) {
+		// nobody has copied it since it was changed: what the tool found is that copy
+		if by := c.others(ev, name, before, last); int64(len(before)) <= largest && put(before, 0) {
+			c.Files[name], had = known{Size: int64(len(before)), By: by, Edit: true}, true
+		}
+	}
+	if had && !late {
+		c.passed(ev, name, before, is, last)
+	}
+	if by := c.others(ev, name, before, last); by != ev.Session {
+		theirs := without(before, last()[name])
+		if left := without([]byte(strings.Join(theirs, "\n")), is); before == nil || len(left) < len(theirs) {
+			now.By = both(by, ev.Session) // there is work of both in it
+		}
+	}
+	if now.Size == 0 || now.Size > largest {
+		c.forget(name)
+		return
+	}
+	if put(is, one.Mode) {
+		os.Chmod(c.copyOf(name), one.Mode)
+		os.Chtimes(c.copyOf(name), time.Unix(0, now.Mtime), time.Unix(0, now.Mtime))
+		c.Files[name] = now
+		c.copied(store, now.Size)
+	}
 }
 
 // clear drops the copies from a folder outside any checkout once no command that could need
@@ -352,10 +413,10 @@ func (c *checkout) clear() {
 }
 
 // done notes that the event's command has come back.
-func (c *checkout) done(ev Event) {
+func (c *checkout) done(ev Event, back time.Time) {
 	for i, one := range c.Busy {
 		if one.By == ev.Session && strings.HasPrefix(ev.Command, one.Command) {
-			one.To = time.Now().UnixNano()
+			one.To = back.UnixNano()
 			c.Busy = slices.Delete(c.Busy, i, i+1)
 			c.Did = append(c.Did, one)
 			break
@@ -412,8 +473,15 @@ func each(ev Event, work func(store string, c *checkout)) {
 		if time.Since(start) > patience {
 			return
 		}
-		free := lock(filepath.Join(dir, "lock"), min(waiting, patience-time.Since(start)))
+		wait := min(waiting, patience-time.Since(start))
+		if ev.Command == "" { // an edit is written down, and the next hook can file it
+			wait /= 10
+		}
+		free := lock(filepath.Join(dir, "lock"), wait)
 		if free == nil {
+			if ev.Command != "" {
+				keep.Record(map[string]any{"via": "copies", "reason": "others at work", "path": top})
+			}
 			continue
 		}
 		c := &checkout{Top: top, dir: dir}
@@ -439,8 +507,15 @@ func each(ev Event, work func(store string, c *checkout)) {
 			}
 		}
 		c.Busy = slices.DeleteFunc(c.Busy, func(one run) bool { return start.UnixNano()-one.From > int64(busy) })
+		var notes []string
+		if one.names == nil {
+			notes = c.arrived(store)
+		}
 		work(store, c)
 		c.save()
+		for _, note := range notes {
+			os.Remove(note)
+		}
 		free()
 	}
 }
@@ -827,12 +902,17 @@ func (c *checkout) others(ev Event, path string, before []byte, last func() map[
 // is set aside. after says that the event's command has just run; else what is found came
 // about between two commands: by one that is still running, an editor or a person.
 func (c *checkout) settle(ev Event, after bool) {
-	c.found = map[string]known{}
+	if c.found == nil {
+		c.found = map[string]known{}
+	}
 	var lost []loss
 	last := sync.OnceValue(func() map[string][]byte { return c.committed() })
 	for path, was := range c.Files {
 		now, info, err := look(filepath.Join(c.Top, path))
 		if err == nil && was.same(now) || err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		if c.compared(path, now) {
 			continue
 		}
 		c.found[path] = now
@@ -869,10 +949,16 @@ func (c *checkout) settle(ev Event, after bool) {
 	c.keep(ev, lost)
 }
 
+// compared reports whether settle has looked at the file as it is now.
+func (c *checkout) compared(path string, now known) bool {
+	seen, ok := c.found[path]
+	return ok && seen.same(now)
+}
+
 // news reports whether a file went on after the last command came back: what changed before that
 // was looked at then.
 func (c *checkout) news(now known) bool {
-	return !c.throwaway() && !slices.ContainsFunc(c.Did, func(one run) bool { return now.Ctime <= one.To+int64(tick) })
+	return !c.throwaway() && !slices.ContainsFunc(c.Did, func(one run) bool { return now.Ctime <= one.To })
 }
 
 func (c *checkout) throwaway() bool {
@@ -1627,6 +1713,9 @@ func (c *checkout) copy(store, session string) {
 		c.Link = info.Mode()&fs.ModeSymlink != 0
 	}
 	files, ok, whole := c.list()
+	// On a busy machine that takes a while, and others go on. What a file has lost since settle
+	// looked is only in its copy, which is not to go before the two have been compared.
+	c.settle(Event{Session: session}, false)
 	if !whole { // the files known already count too
 		listed := map[string]bool{}
 		for _, file := range files {
@@ -1659,9 +1748,9 @@ func (c *checkout) copy(store, session string) {
 			if wanted[path] {
 				continue
 			}
-			// Committed by now, or too large. One that went after settle looked has the only copy here.
+			// Committed by now, or too large, or it has just changed and the next settle looks at it.
 			now, _, err := look(filepath.Join(c.Top, path))
-			if seen, ok := c.found[path]; (err != nil || now.Size == 0) && !(ok && seen.same(now)) {
+			if !c.compared(path, now) && (err != nil || !c.Files[path].same(now)) {
 				continue
 			}
 			c.forget(path)
@@ -1701,7 +1790,8 @@ func (c *checkout) copy(store, session string) {
 			count++
 			continue
 		}
-		if time.Since(start) > working || time.Now().After(c.until) || room(store, one.now.Size) != nil {
+		late := was.Size > 0 && !c.compared(one.path, one.now)
+		if late || time.Since(start) > working || time.Now().After(c.until) || room(store, one.now.Size) != nil {
 			if had {
 				c.bytes += was.Size
 				count++
@@ -1745,13 +1835,14 @@ func (c *checkout) copied(store string, size int64) {
 	}
 }
 
-// take copies a file as it is now, unless it is being written.
+// take copies a file as it is now. The copy there is stays when the file is being written.
 func (c *checkout) take(path string, now known, mode fs.FileMode) bool {
-	if copyFile(filepath.Join(c.Top, path), c.copyOf(path), mode) != nil {
+	next := filepath.Join(c.dir, "next")
+	if copyFile(filepath.Join(c.Top, path), next, mode) != nil {
 		return false
 	}
-	if again, _, err := look(filepath.Join(c.Top, path)); err != nil || !again.same(now) {
-		c.forget(path)
+	if again, _, err := look(filepath.Join(c.Top, path)); err != nil || !again.same(now) || os.Rename(next, c.copyOf(path)) != nil {
+		os.Remove(next)
 		return false
 	}
 	c.Files[path] = now
