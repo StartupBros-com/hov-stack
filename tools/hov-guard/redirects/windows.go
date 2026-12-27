@@ -11,6 +11,7 @@ import (
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
 // A session on Windows runs PowerShell, and one in WSL can start it. Windows holds the
@@ -116,6 +117,9 @@ func (d *decider) windows(run running) {
 	}()
 	for _, s := range winStatements(run.cwd, text) {
 		statement := s.text
+		for _, value := range winMeant(statement) {
+			d.meantOnWindows(s.cwd, value)
+		}
 		if winDry.MatchString(statement) {
 			continue
 		}
@@ -250,7 +254,12 @@ func winParts(statement string) (parts []string) {
 // does with something unknown in the place of its brackets.
 func forEveryShell(text string) string {
 	var out []string
+	meant := ""
 	for _, s := range winStatements("", strings.ReplaceAll(winPlain(text), `\`, "/")) {
+		if values := winMeant(s.text); values != nil {
+			meant = keep.Named + "=" + quoted(strings.Join(values, ":")) + " "
+			continue
+		}
 		text := strings.ReplaceAll(s.text, `\`, "/")
 		parts := winParts(text)
 		if whole := text; len(parts) > 1 || strings.ContainsAny(whole, "(){}") {
@@ -262,7 +271,7 @@ func forEveryShell(text string) string {
 		for _, part := range parts {
 			part = strings.TrimSpace(winAssigns.ReplaceAllString(part, ""))
 			if _, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(part), ""); err == nil {
-				out = append(out, part)
+				out = append(out, meant+part)
 			}
 		}
 	}

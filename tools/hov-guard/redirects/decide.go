@@ -41,6 +41,8 @@ type request struct {
 	NoStandIn bool   `json:"noStandIn"` // the calling hook cannot confirm runtime coverage
 	Rules     string `json:"rules"`     // the file of house rules this command could meet, "" for none
 	Agent     string `json:"agent"`     // which agent asks: a rule can hold for some of them only
+	Removes   string `json:"removes"`   // in place of a command: a folder Remove-Item is about to delete
+	Meant     string `json:"meant"`     // and what HOV_GUARD_REMOVE holds there
 	Scripted  bool   `json:"-"`         // a stand-in asks, for a call a script made
 }
 
@@ -237,7 +239,12 @@ func (d *decider) decide(req request) answer {
 				sh.cwd = real
 			}
 		}
-		d.script(req.Command, sh)
+		if req.Removes != "" {
+			d.meantOnWindows(sh.cwd, req.Meant)
+			d.removes(running{name: "powershell", cwd: sh.cwd}, req.Removes)
+		} else {
+			d.script(req.Command, sh)
+		}
 		d.ruledText(d.unread)
 		if d.unread != "" && (d.unseen || uncoveredIn(d.unread)) {
 			what := "hov-guard could not read part of this command as shell and cannot confirm that a runtime check covers it."
@@ -2554,6 +2561,9 @@ func decisions(in io.Reader, out io.Writer) error {
 			return fmt.Errorf("expected one JSON object per line")
 		}
 		a := answered(req, "hook")
+		if req.Removes != "" {
+			a = a.inPowerShell()
+		}
 		a.KeepsRm = a.Rule == ruleUnchecked && !movesRm(req.Command)
 		if err := enc.Encode(a); err != nil {
 			return err

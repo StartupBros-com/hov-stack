@@ -1,0 +1,131 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
+)
+
+// The test program stands in for the installed one when Remove-Item asks it.
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "--decide" {
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// What the hook gives back for a PowerShell command is run in PowerShell, on throwaway folders.
+func TestRemoveItem(t *testing.T) {
+	const say = "; Write-Output \"end $? $LASTEXITCODE\""
+	for _, shell := range []string{"powershell", "pwsh"} {
+		if _, err := exec.LookPath(shell); err != nil {
+			t.Logf("no %s here", shell)
+			continue
+		}
+		t.Run(shell, func(t *testing.T) {
+			l := newLab(t)
+			t.Setenv("HOME", l.home)
+			t.Setenv("USERPROFILE", os.Native(l.home))
+			t.Setenv("XDG_STATE_HOME", l.root+"/state")
+			t.Setenv("HOV_GUARD_KEEP", "off")
+			for _, name := range []string{"TEMP", "TMP"} {
+				t.Setenv(name, os.Native(l.root+"/tmp"))
+			}
+			there := func(name string) bool { _, err := os.Lstat(filepath.Join(l.repo, name)); return err == nil }
+			run := func(command string) (given, out string) {
+				event, err := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "PowerShell", "permission_mode": "bypassPermissions",
+					"cwd": os.Native(l.repo), "tool_input": map[string]any{"command": command, "timeout": 5000}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var said bytes.Buffer
+				if err := hook(bytes.NewReader(event), &said); err != nil {
+					t.Fatalf("%s: %v", command, err)
+				}
+				var answer struct {
+					Hook struct {
+						Decision string `json:"permissionDecision"`
+						Input    struct {
+							Command string
+							Timeout int
+						} `json:"updatedInput"`
+					} `json:"hookSpecificOutput"`
+				}
+				if said.Len() > 0 {
+					if err := json.Unmarshal(said.Bytes(), &answer); err != nil || answer.Hook.Decision != "" || answer.Hook.Input.Timeout != 5000 {
+						t.Fatalf("%s: %v %s", command, err, said.String())
+					}
+				}
+				given = command
+				if answer.Hook.Input.Command != "" {
+					given = answer.Hook.Input.Command
+				}
+				cmd := exec.Command(shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", given)
+				cmd.Dir = os.Native(l.repo)
+				text, _ := cmd.CombinedOutput()
+				return given, string(text)
+			}
+
+			for _, command := range []string{
+				`$p = $HOME + "x"; Remove-Item -Recurse -Force ($p -replace "x$", "")`,
+				`$p = (Get-Item $HOME).FullName; $p = $p.ToString(); rm -r -fo $p`,
+				`$p = "{0}" -f $HOME; Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $p`,
+				`$p = "{0}" -f $HOME; try { Remove-Item -Recurse -Force $p } catch { "caught" }`,
+				`$p = "{0}\*" -f $HOME; Remove-Item -Recurse -Force $p`,
+				`$p = "{0}\SITES\rep*" -f $HOME; Remove-Item -Recurse -Force $p`,
+				`$env:HOV_GUARD_REMOVE = "$HOME\SITES\repo-b"; $p = "{0}" -f $PWD; Remove-Item -Recurse -Force $p`,
+				`Set-Content clean.ps1 'param($d) ri -r -fo $d'; .\clean.ps1 ("{0}" -f $PWD)`,
+				`$n = "{0}" -f "SITES"; Get-ChildItem $HOME -Directory | Where-Object Name -eq $n | Remove-Item -Recurse -Force`,
+				`function Clean($d) { Remove-Item -LiteralPath $d -Recurse -Force }; Clean ("{0}" -f $PWD)`,
+			} {
+				given, out := run(command + say)
+				if given == command+say || !strings.Contains(out, "hov-guard refused") || !there("README.md") || !there("../../notes.txt") {
+					t.Fatalf("%s: not refused, or something is gone\n%s", command, out)
+				}
+			}
+			for _, one := range []struct{ command, ends string }{
+				{`mkdir dist/a, build | Out-Null; Remove-Item -Recurse dist, build; Test-Path dist, build`, "False False"},
+				{`mkdir dist/a, build | Out-Null; "dist", "build" | Remove-Item -Recurse; Test-Path dist, build`, "False False"},
+				{`mkdir b1, b2 | Out-Null; Remove-Item b* -Recurse; Test-Path b1, b2`, "False False"},
+				{`mkdir star/a | Out-Null; Remove-Item star\* -Recurse; Test-Path star, star/a`, "True False"},
+				{`mkdir "it's [1]" | Out-Null; Remove-Item -LiteralPath "it's [1]" -Recurse; Test-Path -LiteralPath "it's [1]"`, "False"},
+				{`mkdir wi | Out-Null; Remove-Item wi -Recurse -WhatIf 6>$null | Out-Null; Remove-Item wi -Recurse; Test-Path wi`, "False"},
+				{`Set-Content one.txt 1; Remove-Item one.txt; Test-Path one.txt`, "False"},
+				{`cmd /c exit 7; mkdir seven | Out-Null; Remove-Item seven -Recurse; $LASTEXITCODE`, "7"},
+				{`Remove-Item nothere -Recurse -ErrorAction SilentlyContinue; "went on"`, "went on"},
+				{`try { Remove-Item nothere -ErrorAction Stop } catch { $_.CategoryInfo.Category.ToString() }`, "ObjectNotFound"},
+				{`$env:HG_X = "1"; Remove-Item Env:HG_X; Test-Path Env:HG_X`, "False"},
+				{`$x = 1; Remove-Item Variable:x; Test-Path Variable:x`, "False"},
+				{`function gone { }; Remove-Item Function:gone; Test-Path Function:gone`, "False"},
+				{`Set-StrictMode -Version Latest; $ErrorActionPreference = "Stop"; mkdir dist | Out-Null; Remove-Item -Recurse -Force dist; Test-Path dist`, "False"},
+				{`1..40 | ForEach-Object { mkdir "many/$_" } | Out-Null; Get-ChildItem many | Remove-Item -Recurse -Force; (Get-ChildItem many).Count; Remove-Item many`, "0"},
+				{`$p = "{0}\SITES\repo-b" -f $HOME; git init -q $p; Set-Content $p\a 1; $env:HOV_GUARD_REMOVE = "$HOME\SITES\repo-b"; Remove-Item -Recurse -Force $p; Test-Path $p`, "False"},
+				{`$p = "{0}\SITES\repo-c" -f $HOME; git init -q $p; $env:HOV_GUARD_REMOVE = "/" + $HOME.Substring(0, 1).ToLower() + $HOME.Substring(2).Replace("\", "/") + "/SITES/repo-c"; Remove-Item -Recurse -Force $p; Test-Path $p`, "False"},
+			} {
+				given, out := run(one.command)
+				if given == one.command || !strings.HasSuffix(strings.Join(strings.Fields(out), " "), one.ends) || strings.Contains(out, "Error") {
+					t.Errorf("%s: want %s\n%s", one.command, one.ends, out)
+				}
+			}
+			for _, command := range []string{`Get-ChildItem .`, `git status --short`, `npm run build`, "param($a)\nRemove-Item $a", `using namespace System.IO; rm x.txt`} {
+				if in := (event{Tool: powerShell, Mode: "bypassPermissions", raw: []byte(`{"tool_input":{}}`)}).with(command); in != nil {
+					t.Errorf("%s: put in front of a command that does not need it, or cannot have it", command)
+				}
+			}
+			if in := (event{Tool: powerShell, Mode: "default", raw: []byte(`{"tool_input":{}}`)}).with(`Remove-Item x`); in != nil {
+				t.Error("put in where Claude Code asks")
+			}
+		})
+	}
+}
+
+func (ev event) with(command string) map[string]any {
+	ev.Input.Command = command
+	return ev.withRemoveItem()
+}
