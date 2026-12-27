@@ -884,6 +884,73 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(text.count("IDLE NOW"), 1)
         self.assertIn("vast-ssh 301 -- uptime", text)
 
+    def fake_vast_ssh(self, body):
+        path = self.d / "vast-ssh"
+        path.write_text("#!/usr/bin/env bash\n" + body)
+        path.chmod(0o755)
+
+    def test_ls_asks_a_machine_vast_has_no_readings_for(self):
+        # 2026-12-27: a 208-thread proof machine ran 2 threads for hours; vast sent zeros, and ls only told somebody to look
+        zeros = {"gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 208.0, "mem_limit": 0.0}
+        self.write("vast_instances.json", [
+            {**vast_row(i, f"owner=a;expires={NOW + 3600}", dph=0.80), **zeros} for i in (301, 302, 303, 304)])
+        self.fake_vast_ssh('case $1 in 301) echo "threads 26.0 gpu 0";; 302) echo "threads 200.4 gpu 0";; '
+                           '303) echo "threads 0.1 gpu 0";; *) echo "Connection refused" >&2; exit 255;; esac\n')
+        rows = {r["id"]: r for r in json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]}
+        self.assertEqual([(rows[i]["threads_in_use"], rows[i]["idle_now"], rows[i]["underused"])
+                          for i in ("301", "302", "303", "304")],
+                         [(26.0, False, True), (200.4, False, False), (0.1, True, False), (None, None, False)])
+        text = self.run_cli("ls", "--venue", "vast").stdout
+        self.assertIn("instance 301  Spain, ES  1x RTX 4090  running  26 of 208 threads in use, GPU 0%  $0.800/h", text)
+        self.assertIn("instance 302  Spain, ES  1x RTX 4090  running  busy  $0.800/h", text)
+        self.assertIn("Unused threads: 1 running vast rental(s) use under a quarter of 64 or more paid threads, "
+                      "$0.70/h of their $0.80/h", text)
+        self.assertIn("vast-ssh 304 -- uptime", text)
+        self.assertNotIn("vast-ssh 301 -- uptime", text)
+
+    def test_ls_says_when_a_rental_uses_few_of_its_threads(self):
+        def row(iid, gpu, cpu, cores):
+            return {**vast_row(iid, f"owner=a;expires={NOW + 3600}"), "gpu_util": gpu, "cpu_util": cpu,
+                    "cpu_cores_effective": cores, "mem_limit": 63.0}
+        self.write("vast_instances.json", [
+            row(1, 0.0, 10.0, 256.0),   # a CPU rental at 26 threads
+            row(2, 0.0, 95.0, 256.0),   # the same machine, used
+            row(3, 99.0, 3.0, 256.0),   # a GPU job needs few threads
+            row(4, 0.0, 6.25, 16.0),    # a GPU job between two steps, on a small host
+            row(5, 0.0, 0.1, 256.0),    # idle is said already
+        ])
+        rows = {r["id"]: r for r in json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]}
+        self.assertEqual([rows[str(i)]["underused"] for i in range(1, 6)], [True, False, False, False, False])
+        self.assertEqual(rows["1"]["threads_in_use"], 25.6)
+        self.assertNotIn('["vast-ssh"', (self.d / "calls.log").read_text())
+
+    def test_a_reading_that_is_not_one_stays_unreported(self):
+        # nvidia-smi prints its errors on stdout; a host can also answer anything at all
+        zeros = {"gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 208.0, "mem_limit": 0.0}
+        answers = ["threads 0.1 gpu Failed to initialize NVML: Driver/library version mismatch", "threads 26.0 gpu [N/A]",
+                   "threads 26.0 gpu No devices were found", "threads 26.0 gpu ", "threads 1.2.3 gpu 0", "\\377\\376 gpu 0", ""]
+        self.write("vast_instances.json", [
+            {**vast_row(301 + n, f"owner=a;expires={NOW + 3600}"), **zeros} for n in range(len(answers))])
+        self.fake_vast_ssh("case $1 in " + " ".join(f"{301 + n}) printf '{a}\\n';;" for n, a in enumerate(answers)) + " esac\n")
+        rows = json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]
+        self.assertEqual([(r["threads_in_use"], r["idle_now"], r["underused"]) for r in rows],
+                         [(None, None, False)] * len(answers))
+
+    def test_thread_count_keeps_the_time_of_processes_that_ended(self):
+        # the first version summed /proc: 8 threads of short jobs read as 0 threads, which ls would call idle
+        for name, first, second in (("cpu.stat", "usage_usec 1000000\\nuser_usec 5\\n", "usage_usec 7000000\\nuser_usec 5\\n"),
+                                    ("cpuacct/cpuacct.usage", "1000000000\\n", "7000000000\\n"), ("nothing", "", "")):
+            with self.subTest(name):
+                root = Path(tempfile.mkdtemp(dir=self.d))
+                (root / "cpuacct").mkdir()
+                cmd = pool.THREADS_CMD.replace("/sys/fs/cgroup", str(root)).replace("sleep 3", f"printf '{second}' > {root}/{name}")
+                out = subprocess.run(["sh", "-c", f"printf '{first}' > {root}/{name}; {cmd}"],
+                                     capture_output=True, text=True, timeout=20).stdout
+                if name == "nothing":
+                    self.assertNotIn("threads", out)
+                else:
+                    self.assertRegex(out, r"^threads 2\.0 gpu ")
+
     def test_stamp_for_one_venue_prints_the_label_alone(self):
         # 2026-12-16: the whole report was passed as --label and vast refused it (over 256 characters)
         env = {"ANTIGRAVITY_CONVERSATION_ID": "6fcc085b-1111-2222-3333-444444444444"}
