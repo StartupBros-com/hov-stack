@@ -33,22 +33,26 @@ function global:Remove-Item {
     $hgRun.Begin($PSCmdlet)
   }
   process {
+    # Remove-Item a\* -Filter *.txt deletes all of a, -Include * leaves nothing out either, and
+    # -Exclude .git next to nothing.
     $hgNarrowed = @{}
-    foreach ($hgOne in 'Filter', 'Include', 'Exclude') { if ($PSBoundParameters.ContainsKey($hgOne)) { $hgNarrowed[$hgOne] = $PSBoundParameters[$hgOne] } }
+    if ($Include -and -not ($Include -notmatch '[^*?.]')) {
+      foreach ($hgOne in 'Include', 'Exclude') { if ($PSBoundParameters.ContainsKey($hgOne)) { $hgNarrowed[$hgOne] = $PSBoundParameters[$hgOne] } }
+    }
     $hgNames = if ($WhatIfPreference) { } elseif ($LiteralPath) { $LiteralPath } else {
       foreach ($hgName in $Path) {
         # Everything in a folder is asked about as that folder with a \* behind it.
-        $hgIn = if ($hgNarrowed.Count) { $hgName } else { $hgName -replace '^\*(\.\*)?$', '.\*' -replace '[\\/]\*(\.\*)?$', '' }
+        $hgIn = if ($hgNarrowed.Count) { $hgName } else { $hgName -replace '^[*?]*\*[*?]*(\.\*)?$', '.\*' -replace '[\\/][*?]*\*[*?]*(\.\*)?$', '' }
         if ($hgName -notmatch '[*?\[`]' -or $hgIn -match '(^|:)$') { $hgName } else {
           $hgAll = if ($hgIn -ne $hgName) { '\*' } else { '' }
-          Get-Item -Path $hgIn -Force:$Force @hgNarrowed -ErrorAction SilentlyContinue | ForEach-Object { $_.PSPath + $hgAll }
+          Get-Item -Path $hgIn -Force:($Force -or $hgAll) @hgNarrowed -ErrorAction SilentlyContinue | ForEach-Object { $_.PSPath + $hgAll }
         }
       }
     }
     foreach ($hgName in $hgNames) {
       $hgProvider = $hgDrive = $null
       try { $hgFolder = $PSCmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath($hgName, [ref]$hgProvider, [ref]$hgDrive) } catch { continue }
-      if ($hgProvider.Name -ne 'FileSystem' -or -not ($hgFolder -match '\.vhdx?$' -or $Recurse -and -not [System.IO.File]::Exists($hgFolder))) { continue }
+      if ($hgProvider.Name -ne 'FileSystem' -or -not ($hgFolder -match '\.vhdx?$' -or ($Recurse -and -not [System.IO.File]::Exists($hgFolder)))) { continue }
       try { $hgSaid = HovGuardAsk $hgFolder } catch { $hgSaid = $null }
       if ($hgSaid.decision -ne 'allow') {
         $hgWhy = if ($hgSaid) { $hgSaid.message } else { "hov-guard could not check the delete of $hgFolder, so nothing was removed. Tell the user." }

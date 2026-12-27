@@ -191,7 +191,7 @@ func (ev *event) asTyped() {
 		ev.Input.Command = strings.TrimPrefix(ev.Input.Command, firstLine(bin))
 	}
 	if ev.unasked() {
-		ev.Input.Command = strings.TrimPrefix(ev.Input.Command, ev.standInsLine())
+		ev.Input.Command = strings.TrimPrefix(strings.TrimPrefix(ev.Input.Command, ev.winFront()), removeItemLine())
 	}
 }
 

@@ -24,6 +24,8 @@ var (
 	// What can get to Remove-Item: its names, a script, a module, and text that is run.
 	winReaches = regexp.MustCompile(`(?im)\b(?:remove-item|ri|rm|rmdir|rd|del|erase|import-module|ipmo|invoke-expression|iex)\b|\.psm?1\b|^\s*[.&]|[;|{(]\s*[.&]\s`)
 	winMeans   = regexp.MustCompile(`(?is)^\s*\$env:` + keep.Named + `\s*=\s*(.*)$`)
+	// What can keep the PATH of this one shell for every later one, as installers do.
+	winSaves = regexp.MustCompile(`(?i)\bSetEnvironmentVariable\b|\bsetx\b|\b(?:HKCU|HKEY_CURRENT_USER|HKLM|HKEY_LOCAL_MACHINE)\b`)
 	// What PowerShell only takes as the first thing in a text.
 	winFirst = regexp.MustCompile(`(?i)^\s*(?:using\s|param\s*\(|\[\s*cmdletbinding|(?:dynamicparam|begin|process|end|clean)\s*\{)`)
 )
@@ -36,15 +38,19 @@ func (ev event) unasked() bool {
 }
 
 // withStandIns is the input of the tool with that function and the folder of links in front of the
-// command, nil when it does not need them. calls says that it runs a script that names a tool.
-func (ev event) withStandIns(calls bool) map[string]any {
+// command, nil when it does not need them. calls says that it runs a script that names a tool, and
+// saves that one of its scripts could keep PATH for good, which then has to stay as it is.
+func (ev event) withStandIns(calls, saves bool) map[string]any {
 	if !ev.unasked() || !calls && !winReaches.MatchString(ev.Input.Command) || winFirst.MatchString(winPlain(ev.Input.Command)) {
 		return nil
 	}
 	var asked struct {
 		Input map[string]any `json:"tool_input"`
 	}
-	line := ev.standInsLine()
+	line := removeItemLine()
+	if line != "" && !saves && !winSaves.MatchString(ev.Input.Command) {
+		line = ev.winFront() + line
+	}
 	if line == "" || json.Unmarshal(ev.raw, &asked) != nil {
 		return nil
 	}
@@ -52,9 +58,18 @@ func (ev event) withStandIns(calls bool) map[string]any {
 	return asked.Input
 }
 
-// standInsLine loads the function, which is in a file beside this program. It is read as text
+// winFront puts the folder of links first on PATH.
+func (ev event) winFront() string {
+	folder := sessionFolder(ev.Session)
+	if _, err := os.Stat(filepath.Join(folder, links)); folder == "" || err != nil {
+		return ""
+	}
+	return "$env:PATH = " + winLiteral(os.Native(filepath.Join(folder, links))+";") + " + $env:PATH; "
+}
+
+// removeItemLine loads the function, which is in a file beside this program. It is read as text
 // because a machine can refuse to run script files.
-func (ev event) standInsLine() string {
+func removeItemLine() string {
 	self, err := os.Executable()
 	if err != nil {
 		return ""
@@ -67,13 +82,7 @@ func (ev event) standInsLine() string {
 			return ""
 		}
 	}
-	first := ""
-	if folder := sessionFolder(ev.Session); folder != "" {
-		if _, err := os.Stat(filepath.Join(folder, links)); err == nil {
-			first = "$env:PATH = " + winLiteral(os.Native(filepath.Join(folder, links))+";") + " + $env:PATH; "
-		}
-	}
-	return first + "Invoke-Expression ([System.IO.File]::ReadAllText(" + winLiteral(os.Native(file)) + "))\n"
+	return "Invoke-Expression ([System.IO.File]::ReadAllText(" + winLiteral(os.Native(file)) + "))\n"
 }
 
 // inPowerShell adds how that shell sets the variable a refusal speaks of.

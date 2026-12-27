@@ -121,6 +121,7 @@ type decider struct {
 	native   bool         // the command was typed in PowerShell itself, with no shell in between
 	brings   bool         // the stand-ins are on PATH only for a command that brings them
 	calls    atomic.Bool  // this one runs a script that names a program with one
+	saves    atomic.Bool  // and one that keeps settings for good, PATH maybe
 	scripts  atomic.Int64 // how much of its scripts has been read
 	// open is true until everything the stand-in will not check again has been judged.
 	open atomic.Bool

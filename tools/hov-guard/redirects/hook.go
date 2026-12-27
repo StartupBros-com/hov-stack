@@ -211,13 +211,13 @@ func hook(in io.Reader, out io.Writer) error {
 	}
 	var d *decider
 	var a answer
-	calls := false
+	calls, saves := false, false
 	if ev.Tool == powerShell { // as such, and then the tools that are the same in every shell
 		req.Command = "powershell -Command " + quoted(ev.Input.Command)
 		if d, a = judge(); a.Decision != "deny" {
 			req.Command = forEveryShell(ev.Input.Command)
 			other, b := judge()
-			if calls = other.calls.Load(); b.Decision == "deny" && b.known() {
+			if calls, saves = other.calls.Load(), other.saves.Load(); b.Decision == "deny" && b.known() {
 				d, a = other, b
 			}
 		}
@@ -241,7 +241,7 @@ func hook(in io.Reader, out io.Writer) error {
 		}
 		return ev.answer(out, reply{Decision: "deny", Reason: a.Message})
 	}
-	if in := ev.withStandIns(calls); in != nil {
+	if in := ev.withStandIns(calls, saves); in != nil {
 		ev.copies(io.Discard)
 		return ev.answer(out, reply{Input: in}) // and no word on whether it may run
 	}

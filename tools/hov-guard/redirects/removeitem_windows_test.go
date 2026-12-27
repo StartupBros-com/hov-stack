@@ -91,6 +91,13 @@ func TestRemoveItem(t *testing.T) {
 				`cd ..; attrib +h repo-a; $p = "{0}*" -f "repo-"; Remove-Item -Recurse -Force $p`,
 				`$p = "{0}*" -f ".g"; Remove-Item -Recurse -Force $p`,
 				`$p = "{0}" -f "*"; Remove-Item -Recurse -Force $p`,
+				`$p = "{0}*" -f "*"; Remove-Item -Recurse $p`,
+				`$p = "{0}" -f "*"; $x = "{0}" -f ".git"; Remove-Item -Recurse -Force $p -Exclude $x`,
+				`$p = "{0}" -f "*"; $x = "{0}.tmp" -f "*"; Remove-Item -Recurse $p -Filter $x`,
+				`$p = "{0}" -f "*"; $x = "*.md", ("{0}" -f "*"); Remove-Item -Recurse -Force $p -Include $x`,
+				`cd ..; attrib +h repo-a; $p = "{0}\*" -f "repo-a"; Remove-Item -Recurse $p`,
+				`$p = "{0}\*" -f ".git"; Remove-Item -Recurse $p`,
+				`$p = "{0}.vhdx" -f "disk"; Set-Content $p 1; Remove-Item $p; if (-not (Test-Path $p)) { Remove-Item README.md }`,
 				`cd ..; git init -q "r[1]"; Set-Content -LiteralPath "r[1]\a" 1; $p = [WildcardPattern]::Escape("$PWD\r[1]"); Remove-Item -Recurse -Force $p; if (-not (Test-Path -LiteralPath "r[1]\a")) { Remove-Item repo-a\README.md }`,
 				`Set-Content clean.ps1 'param($d) ri -r -fo $d'; .\clean.ps1 ("{0}" -f $PWD)`,
 				`$n = "{0}" -f "SITES"; Get-ChildItem $HOME -Directory | Where-Object Name -eq $n | Remove-Item -Recurse -Force`,
@@ -118,7 +125,7 @@ func TestRemoveItem(t *testing.T) {
 			if err := os.MkdirAll(l.root+"/real", 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(l.root+"/real/terraform", []byte("#!/bin/sh\necho \"real $*\" | sed s/real/really/\n"), 0o755); err != nil {
+			if err := os.WriteFile(l.root+"/real/terraform", []byte("#!/bin/sh\n[ \"$1\" = show ] && exec cmd.exe //c echo native \"$@\"\necho \"real $*\" | sed s/real/really/\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			path := os.Native(l.root + "/real")
@@ -128,7 +135,7 @@ func TestRemoveItem(t *testing.T) {
 				}
 			}
 			t.Setenv("PATH", path)
-			for file, text := range map[string]string{"plan.ps1": "terraform plan 'a b' 'x&y'\n", "deploy.ps1": "terraform destroy -auto-approve\n", "package.json": `{"scripts": {"down": "terraform destroy -auto-approve"}}`} {
+			for file, text := range map[string]string{"plan.ps1": "terraform plan 'a b' 'x&y'\n", "show.ps1": "terraform show /v9/a --path=/b '/c;/d' //e /subscriptions/a:/b\n", "install.ps1": "terraform version; [Environment]::SetEnvironmentVariable('Path', $env:Path, 'User')\n", "deploy.ps1": "terraform destroy -auto-approve\n", "package.json": `{"scripts": {"down": "terraform destroy -auto-approve"}}`} {
 				if err := os.WriteFile(l.repo+"/"+file, []byte(text), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -141,8 +148,16 @@ func TestRemoveItem(t *testing.T) {
 			if _, out := run(`.\plan.ps1`); !strings.Contains(out, "really plan a b x&y") {
 				t.Errorf("terraform plan did not reach the real one\n%s", out)
 			}
+			if _, out := run(`.\show.ps1`); !strings.Contains(out, `native show /v9/a --path=/b /c;/d //e /subscriptions/a:/b`) {
+				t.Errorf("a program of Windows got other words\n%s", out)
+			}
 			if given := ask(`npm run down`); !strings.Contains(given, "sessions") {
 				t.Errorf("npm run: %s", given)
+			}
+			for _, command := range []string{`.\install.ps1`, `rm x.txt; setx PATH "$env:PATH;C:\tool"`} { // which would keep the folder for good
+				if given := ask(command); strings.Contains(given, "sessions") {
+					t.Errorf("%s: %s", command, given)
+				}
 			}
 
 			for _, one := range []struct{ command, ends string }{
@@ -186,5 +201,5 @@ func TestRemoveItem(t *testing.T) {
 
 func (ev event) with(command string) map[string]any {
 	ev.Input.Command = command
-	return ev.withStandIns(false)
+	return ev.withStandIns(false, false)
 }

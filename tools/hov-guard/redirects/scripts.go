@@ -67,6 +67,9 @@ func (d *decider) scriptText(path string) (text string, ok bool) {
 	}
 	rest, err := io.ReadAll(io.LimitReader(f, scriptsAtMost))
 	text = string(head[:n]) + string(rest)
+	if winSaves.MatchString(text) {
+		d.saves.Store(true)
+	}
 	if strings.HasPrefix(text, "#!") { // names what runs this one
 		_, text, _ = strings.Cut(text, "\n")
 	}
