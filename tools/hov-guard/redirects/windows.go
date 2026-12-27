@@ -362,7 +362,8 @@ type winStatement struct{ cwd, text, piped string }
 // winStatements cuts the text at what separates statements. Quoted text is left whole,
 // except a command for another shell, which is cut up as well.
 func winStatements(cwd, text string) (out []winStatement) {
-	first, start, piped, values := cwd, 0, "", winValues{}
+	text = winRows(text)
+	first, start, piped, values := cwd, 0, "", winValues{map[string][]string{}, text, map[string]bool{}}
 	for i := 0; i < len(text); i++ {
 		switch c := text[i]; c {
 		case ';', '|', '&', '\n':
