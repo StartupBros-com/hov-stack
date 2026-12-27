@@ -1,9 +1,10 @@
 package main
 
 import (
-	"os"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -11,6 +12,9 @@ import (
 // The program is built, linked under each tool's name, and put ahead of a pretend tool
 // that only writes down how it was called.
 func TestCloudToolsStartedByAScript(t *testing.T) {
+	if host.Windows {
+		t.Skip("tests/git-bash.sh does this there")
+	}
 	root, err := filepath.EvalSymlinks(t.TempDir()) // a link on macOS, and refusals name the real place
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +67,7 @@ func TestCloudToolsStartedByAScript(t *testing.T) {
 		"aws rds delete-db-instance --db-instance-identifier app":      "deletes a hosted database",
 		"pulumi destroy --yes":                                         "deletes every resource",
 		"tofu -chdir=infra apply -destroy":                             "deletes every resource",
+		`terraform -chdir="$DIR" destroy -auto-approve`:                "deletes every resource",
 		"terraform apply -auto-approve":                                "Save the plan",
 		"terraform apply kills":                                        "This plan destroys hcloud_server.web",
 		"HOV_GUARD_REMOVE=" + path("kills") + " terraform apply kills": "This plan destroys hcloud_server.web",
@@ -98,6 +103,9 @@ func TestCloudToolsStartedByAScript(t *testing.T) {
 
 // The installer links the names this program answers to, no more and no fewer.
 func TestInstallerLinksTheCloudTools(t *testing.T) {
+	if host.Windows {
+		t.Skip("tests/git-bash.sh does this there")
+	}
 	text, err := os.ReadFile("../../../scripts/install-hov-guard-rm.sh")
 	if err != nil {
 		t.Fatal(err)

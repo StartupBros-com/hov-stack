@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
 // Named is the variable that lists the folders to remove on purpose, separated like

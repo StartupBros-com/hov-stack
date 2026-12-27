@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
 	"slices"
 	"testing"
 
@@ -41,6 +42,11 @@ func TestDecideWindows(t *testing.T) {
 		{"this home, from outside", "", `powershell.exe -c 'Remove-Item -Recurse \\wsl.localhost\Ubuntu\home\me'`, ruleWindows, "", "fixed"},
 		{"the disk of this system", "", `powershell.exe -c 'Remove-Item C:\Users\me\AppData\Local\wsl\{ab12}\ext4.vhdx'`, ruleWindows, "", "fixed"},
 
+		{"a profile, after a switch's colon", "", `powershell.exe -c 'Remove-Item -Recurse -LiteralPath:C:\Users\me'`, ruleWindows, "", "fixed"},
+		{"a profile, by its long prefix", "", `powershell.exe -c 'Remove-Item -Recurse \\?\C:\Users\me'`, ruleWindows, "", "fixed"},
+		{"a profile, through its share", "", `powershell.exe -c 'Remove-Item -Recurse "\\localhost\c$\Users\me"'`, ruleWindows, "", "fixed"},
+		{"a profile, with a dot Windows drops", "", `powershell.exe -c 'Remove-Item -Recurse C:\Users\me.'`, ruleWindows, "", "fixed"},
+		{"a disk, by its module", "", `powershell.exe -c 'Storage\Clear-Disk -Number 1'`, ruleWindows, "", "fixed"},
 		{"a profile, listed into it", "", `powershell.exe -c 'Get-ChildItem C:\Users\me -Force | Remove-Item -Recurse -Force'`, ruleWindows, "", "fixed"},
 		{"a physical disk", "", `powershell.exe -c 'Reset-PhysicalDisk -FriendlyName x'`, ruleWindows, "", "fixed"},
 		{"a disk, in capitals", "", `PowerShell.exe -c 'Clear-Disk -Number 1'`, ruleWindows, "", "fixed"},
@@ -51,6 +57,13 @@ func TestDecideWindows(t *testing.T) {
 		{"a disk, the answer kept", "", `powershell.exe -c '$null = Clear-Disk -Number 1'`, ruleWindows, "", "fixed"},
 		{"format, options first", "", `cmd.exe /c 'format /q E:'`, ruleWindows, "", "fixed"},
 		{"a disk, second for another shell", "", `powershell.exe -c "Start-Process pwsh -ArgumentList '-NoProfile -Command \"cd x; Clear-Disk -Number 1\"'"`, ruleWindows, "", "fixed"},
+		{"a profile, after a comment with an apostrophe", "", "powershell.exe -c \"# Don't keep it\nRemove-Item -Recurse C:/Users/me\nWrite-Host 'done'\"", ruleWindows, "", "fixed"},
+		{"a profile, after such a text", "", "pwsh.exe -c \"@'\nDon't\n'@ | Out-File a; Remove-Item -Recurse C:/Users/me; echo 'x'\"", ruleWindows, "", "fixed"},
+		{"a profile, on the next line", "", "powershell.exe -c 'Remove-Item -Recurse `\n  C:\\Users\\me'", ruleWindows, "", "fixed"},
+		{"a profile, listed on one line and deleted on the next", "", "powershell.exe -c 'gci C:\\Users\\me `\r\n | ri -Recurse'", ruleWindows, "", "fixed"},
+		{"a profile, handed on", "", `powershell.exe -c 'Get-Item C:\Users\me | Remove-Item -Recurse'`, ruleWindows, "", "fixed"},
+		{"a profile, cmd has no such comments", "", `cmd.exe /c 'echo # & rd /s /q C:\Users\me'`, ruleWindows, "", "fixed"},
+		{"a profile, in a comment", "", "powershell.exe -c '# not (rm -r C:\\Users\\me)\n<# Clear-Disk\nor diskpart #> echo ok'", "", "", ""},
 		{"looking for the words", "", `powershell.exe -c "Select-String -Path x.log -Pattern 'error|diskpart'"`, "", "", ""},
 		{"looking for the words in a pipe", "", `powershell.exe -c "Get-Content x.log | Select-String 'timeout|Clear-Disk'"`, "", "", ""},
 		{"a word kept", "", `powershell.exe -c '$name = "Clear-Disk"; Get-Command $name'`, "", "", ""},
@@ -75,12 +88,22 @@ func TestDecideWindowsDrives(t *testing.T) {
 		cwd, command string
 		judged       []string
 	}{
-		{"", `powershell.exe -c 'Remove-Item -Recurse -Force Q:\Old\Documents'`, []string{"/mnt/q/Old/Documents"}},
-		{"", `cmd.exe /c 'rd /s /q "Q:\Users\me\Documents"'`, []string{"/mnt/q/Users/me/Documents"}},
-		{"", `powershell.exe -c 'gci Q:\Old\Documents | ri -Recurse'`, []string{"/mnt/q/Old/Documents"}},
-		{"", `powershell.exe -c 'Remove-Item -Recurse Q:\Old\*'`, []string{"/mnt/q/Old"}},
-		{"/mnt/q/Old", `powershell.exe -c 'Remove-Item -Recurse Documents'`, []string{"/mnt/q/Old/Documents"}},
+		{"", `powershell.exe -c 'Remove-Item -Recurse -Force Q:\Old\Documents'`, []string{host.Drives + "q/Old/Documents"}},
+		{"", `cmd.exe /c 'rd /s /q "Q:\Users\me\Documents"'`, []string{host.Drives + "q/Users/me/Documents"}},
+		{"", `powershell.exe -c 'gci Q:\Old\Documents | ri -Recurse'`, []string{host.Drives + "q/Old/Documents"}},
+		{"", `powershell.exe -c 'Remove-Item -Recurse Q:\Old\*'`, []string{host.Drives + "q/Old"}},
+		{host.Drives + "q/Old", `powershell.exe -c 'Remove-Item -Recurse Documents'`, []string{host.Drives + "q/Old/Documents"}},
 		{"/home/me", `powershell.exe -c 'Remove-Item -Recurse Documents'`, nil},
+		{"", `powershell.exe -c 'cd Q:\Users\me; Remove-Item -Recurse Documents'`, []string{host.Drives + "q/Users/me/Documents"}},
+		{"", `powershell.exe -c 'Set-Location -Path "Q:\Users\me"; if ($x) { cd Pictures }; ri -r Old'`, []string{host.Drives + "q/Users/me/Pictures/Old"}},
+		{"", `cmd.exe /c 'cd /d Q:\ && rd /s /q Users'`, []string{host.Drives + "q/Users"}},
+		{host.Drives + "q/dev/app", `powershell.exe -c 'cd ..; Remove-Item -Recurse app'`, []string{host.Drives + "q/dev/app"}},
+		{host.Drives + "q/dev/app", `cmd.exe /c 'cd \Users\me & rd /s /q Documents'`, []string{host.Drives + "q/Users/me/Documents"}},
+		{host.Drives + "q/dev/app", `powershell.exe -c 'Push-Location web; npm ci; Pop-Location; Remove-Item -Recurse dist'`, []string{host.Drives + "q/dev/app/dist"}},
+		{host.Drives + "q/dev/app", `powershell.exe -c 'cmd /c "cd .. && dir"; Remove-Item -Recurse dist'`, []string{host.Drives + "q/dev/app/dist"}},
+		{host.Drives + "q/dev/app", `powershell.exe -c 'cd $where; Remove-Item -Recurse dist'`, nil},
+		{"", "powershell.exe -c 'cd Q:\\Old; Get-ChildItem Documents |\n Remove-Item -Recurse'", []string{host.Drives + "q/Old/Documents"}},
+		{"", `powershell.exe -c 'Get-ChildItem Q:\Old -Filter *.tmp | Remove-Item -Recurse'`, nil},
 		{"", `powershell.exe -c 'Copy-Item -Recurse Q:\Old\Documents E:\x; Remove-Item a.txt'`, nil},
 		{"", `powershell.exe -c 'Remove-Item -Recurse Q:\Old\Documents -WhatIf'`, nil},
 	} {

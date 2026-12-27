@@ -1,5 +1,3 @@
-//go:build unix
-
 package git
 
 import (
@@ -7,9 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -17,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 )
@@ -656,8 +654,8 @@ func (c call) git(input, command string, args ...string) (string, error) {
 	}
 	ctx, stop := context.WithTimeout(context.Background(), checking)
 	defer stop()
-	run := exec.CommandContext(ctx, program, append(append(append([]string{}, c.global...), command), args...)...)
-	run.Env = append(append(os.Environ(), "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0"), c.env...)
+	run := exec.CommandContext(ctx, os.Native(program), os.Handed(append(append(append([]string{}, c.global...), command), args...))...)
+	run.Env = append(append(os.Environ(), "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0"), os.Handed(c.env)...)
 	run.Stdin = strings.NewReader(input)
 	run.WaitDelay = time.Second
 	out, err := run.Output()

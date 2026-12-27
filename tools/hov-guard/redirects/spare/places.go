@@ -1,13 +1,12 @@
-//go:build unix
-
 package spare
 
 import (
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
 // spots are the places that the words of a command lead to, from the folders it works in.

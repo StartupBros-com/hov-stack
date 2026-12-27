@@ -1,5 +1,3 @@
-//go:build unix
-
 // Package spare keeps a copy of the work Git does not hold, for the command that turns out
 // to destroy it. Before a command runs, the small files of its checkout that are in no
 // commit (untracked, ignored or edited) are copied to a private folder outside the home
@@ -19,9 +17,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -33,6 +29,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
@@ -561,13 +559,10 @@ func open() (string, error) {
 	case base == "off":
 		return "", errOff
 	case !filepath.IsAbs(base) || os.MkdirAll(base, 0o700) != nil:
-		base = "/var/tmp"
-		if _, err := os.Stat(base); err != nil {
-			base = os.TempDir()
-		}
+		base = shared()
 	}
-	store := filepath.Join(base, fmt.Sprintf("hov-guard-%d", os.Getuid()))
-	if err := os.Mkdir(store, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+	store := filepath.Join(base, "hov-guard-"+account())
+	if err := create(store); err != nil && !errors.Is(err, fs.ErrExist) {
 		return "", err
 	} else if err == nil {
 		os.WriteFile(filepath.Join(store, "README"), []byte(about), 0o600)
@@ -578,14 +573,8 @@ func open() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	owner, ok := info.Sys().(*syscall.Stat_t)
-	if !info.IsDir() || !ok || int(owner.Uid) != os.Getuid() || info.Mode().Perm()&0o022 != 0 {
+	if !info.IsDir() || !own(store, info) {
 		return "", fmt.Errorf("%s is not a folder that only you can write to", store)
-	}
-	if info.Mode().Perm() != 0o700 {
-		if err := os.Chmod(store, 0o700); err != nil {
-			return "", err
-		}
 	}
 	return store, nil
 }
@@ -618,12 +607,12 @@ func lock(path string, waiting time.Duration) (free func()) {
 		if os.MkdirAll(filepath.Dir(path), 0o700) != nil {
 			return nil
 		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|plainly, 0o600)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		if err == nil {
-			if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+			if hold(f) {
 				// The folder can have been removed since it was opened, and the lock with it.
 				held, err := f.Stat()
 				if there, no := os.Lstat(path); err == nil && no == nil && os.SameFile(held, there) {
@@ -647,7 +636,7 @@ var spelled = regexp.MustCompile("[^" + ends + "]+")
 // shell itself is given comes before the rest of a long script. No path is as long as 4 KB, and
 // looking for one that is takes seconds.
 func words(command string) (words []string) {
-	all, seen := spelled.FindAllString(command, 20_000), map[string]bool{}
+	all, seen := spelled.FindAllString(filepath.Spelled(command), 20_000), map[string]bool{}
 	first := min(400, len(all))
 	for _, word := range slices.Concat(all[:first], arguments(command), all[first:]) {
 		if !seen[word] && len(words) < 5000 && len(word) < 4<<10 && !strings.Contains(word, "\n") {
@@ -663,10 +652,10 @@ func atHome(word string) string {
 	for _, name := range []string{"~", "$HOME", "${HOME}"} {
 		if rest, ok := strings.CutPrefix(word, name); ok && (rest == "" || rest[0] == '/') {
 			home, _ := os.UserHomeDir()
-			return home + rest
+			return filepath.FromShell(home + rest)
 		}
 	}
-	return word
+	return filepath.FromShell(word)
 }
 
 // reached lists the checkouts a command can reach, the one it runs in first. One that is
@@ -827,11 +816,8 @@ func look(path string) (known, fs.FileInfo, error) {
 	if err != nil {
 		return known{}, nil, err
 	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return known{}, info, errors.New("no such record")
-	}
-	return known{Size: info.Size(), Mtime: info.ModTime().UnixNano(), Ctime: changed(stat), Inode: uint64(stat.Ino)}, info, nil
+	changed, inode := record(info)
+	return known{Size: info.Size(), Mtime: info.ModTime().UnixNano(), Ctime: changed, Inode: inode}, info, nil
 }
 
 func (k known) same(now known) bool {
@@ -1479,7 +1465,7 @@ func letter(r rune) rune {
 
 // read takes a file of the checkout, unless it is no plain file by now or has grown large.
 func read(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|plainly|atOnce, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -2149,7 +2135,7 @@ func filters(top string) (off []string, err error) {
 func ask(top, input string, off []string, args ...string) (string, error) {
 	ctx, stop := context.WithTimeout(context.Background(), listing)
 	defer stop()
-	off = append([]string{"-C", top, "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"}, off...)
+	off = append([]string{"-C", os.Native(top), "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"}, off...)
 	run := exec.CommandContext(ctx, "git", append(off, args...)...)
 	for _, pair := range os.Environ() {
 		if name, _, _ := strings.Cut(pair, "="); !strings.HasPrefix(name, "GIT_") {
@@ -2165,7 +2151,7 @@ func ask(top, input string, off []string, args ...string) (string, error) {
 
 // copyFile replaces the copy in one step.
 func copyFile(from, to string, mode fs.FileMode) error {
-	in, err := os.OpenFile(from, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	in, err := os.OpenFile(from, os.O_RDONLY|plainly|atOnce, 0)
 	if err != nil {
 		return err
 	}
@@ -2191,11 +2177,11 @@ func copyFile(from, to string, mode fs.FileMode) error {
 
 // room reports whether the disk has space for so many bytes more.
 func room(store string, size int64) error {
-	var disk syscall.Statfs_t
-	if err := syscall.Statfs(store, &disk); err != nil {
+	free, err := left(store)
+	if err != nil {
 		return err
 	}
-	if int64(disk.Bavail)*int64(disk.Bsize)-size < spareDisk {
+	if free-size < spareDisk {
 		return syscall.ENOSPC
 	}
 	return nil
@@ -2240,8 +2226,8 @@ var tidy = func(store string) {
 	if err != nil {
 		return
 	}
-	run := exec.Command(self, Tidy)
-	run.Dir, run.SysProcAttr = "/", &syscall.SysProcAttr{Setsid: true}
+	run := exec.Command(os.Native(self), Tidy)
+	apart(run)
 	if run.Start() == nil {
 		run.Process.Release()
 	}
@@ -2249,7 +2235,7 @@ var tidy = func(store string) {
 
 // Sweep is what that process does.
 func Sweep() {
-	syscall.Setpriority(syscall.PRIO_PROCESS, 0, 19)
+	yield()
 	time.AfterFunc(rest, func() { os.Exit(1) })
 	if store, err := open(); err == nil {
 		sweep(store)

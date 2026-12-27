@@ -1,86 +1,20 @@
-//go:build unix
-
 // Package standin hands a call on from a program that sits ahead of the real one on
 // PATH under the same name.
 package standin
 
 import (
 	"crypto/sha256"
-	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
-	"time"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
 // MaxDepth is how many times one call may come back before the system's own program runs.
 const MaxDepth = 16
-
-// Next replaces this process with the next program of that name: the first one on PATH
-// after this file's own folder, as a shell would have found had this file not been
-// there. It runs under the same name, so its messages read as its own. depthVar counts
-// how many times this stand-in has passed one call on.
-func Next(name, depthVar string, args []string) {
-	target := next(name, depthVar, args)
-	err := syscall.Exec(target, append([]string{name}, args...), os.Environ())
-	if err == syscall.ENOEXEC {
-		// A script that names no interpreter: a shell would run it with sh.
-		err = syscall.Exec("/bin/sh", append([]string{"sh", target}, args...), os.Environ())
-	}
-	fmt.Fprintf(os.Stderr, "%s: %s: %v\n", name, target, err)
-	os.Exit(126)
-}
-
-// Run is Next for a caller with something left to do once the program has run. It returns
-// how to end as the program did.
-func Run(name, depthVar string, args []string) (end func()) {
-	target := next(name, depthVar, args)
-	command := func(path string, args ...string) *exec.Cmd {
-		return &exec.Cmd{Path: path, Args: args, Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr}
-	}
-	// A terminal sends these two to the program as well, and it decides what they do.
-	// One that was set to be ignored, as nohup does, stays so for both.
-	heed := func(to chan os.Signal, signals ...os.Signal) {
-		for _, sent := range signals {
-			if !signal.Ignored(sent) {
-				signal.Notify(to, sent)
-			}
-		}
-	}
-	heed(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGQUIT)
-	told := make(chan os.Signal, 4)
-	heed(told, syscall.SIGTERM, syscall.SIGHUP)
-	run := command(target, append([]string{name}, args...)...)
-	err := run.Start()
-	if errors.Is(err, syscall.ENOEXEC) {
-		run = command("/bin/sh", append([]string{"sh", target}, args...)...)
-		err = run.Start()
-	}
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%s: %s: %v\n", name, target, err)
-		return func() { os.Exit(126) }
-	}
-	go func() {
-		for sent := range told {
-			run.Process.Signal(sent)
-		}
-	}()
-	run.Wait()
-	return func() {
-		if status, ok := run.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-			signal.Reset(status.Signal())
-			syscall.Kill(os.Getpid(), status.Signal())
-			time.Sleep(time.Second)
-			os.Exit(128 + int(status.Signal()))
-		}
-		os.Exit(run.ProcessState.ExitCode())
-	}
-}
 
 // next finds the program to hand a call to, and notes in the environment that it had it.
 func next(name, depthVar string, args []string) string {
@@ -147,9 +81,9 @@ func locate(name, depthVar, handed string, again bool) (target string, depth int
 	}
 	// Reached when PATH has no other, or when a wrapper further along keeps handing the
 	// call back to the front of PATH.
-	for _, system := range []string{"/bin/" + name, "/usr/bin/" + name} {
-		if target == "" && runnable(system, self) {
-			target = system
+	for _, system := range []string{"/bin", "/usr/bin"} {
+		if path := candidate(name, system); target == "" && runnable(path, self) {
+			target = path
 		}
 	}
 	if target == "" && handed != "" && depth < MaxDepth {
@@ -198,12 +132,12 @@ func candidate(name, entry string) string {
 	if entry == "" {
 		entry = "."
 	}
-	return filepath.Join(entry, name)
+	return Named(filepath.Join(entry, name))
 }
 
 func runnable(path string, self os.FileInfo) bool {
 	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || syscall.Access(path, 1) != nil { // 1: may run it
+	if err != nil || !info.Mode().IsRegular() || !mayRun(path) {
 		return false
 	}
 	return self == nil || !os.SameFile(info, self)

@@ -1,6 +1,6 @@
 # hov-guard: offline decisions and experiments
 
-Nothing here grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories. Five parts can act on a live command, and only after they are installed and switched on: [the rm stand-in](#the-rm-stand-in-linux-off-by-default), which judges a removal while it runs, [the git stand-in](#the-git-stand-in-linux-off-by-default), which copies uncommitted work before a command discards it, [the cloud stand-in](#the-cloud-stand-in-linux-off-by-default), which reads a Terraform or Hetzner call a script makes, [the command check](#the-command-check-linux-off-by-default), which the `bash-all` hook asks before a command runs, and [the file copies](#the-file-copies-linux-and-macos), which refuse nothing and keep what Git does not hold.
+Nothing here grants permission or changes DCG. The child-scope and [batch](#transactional-batch-trial-linux) trials run fixed workloads in disposable directories. Five parts can act on a live command, and only after they are installed and switched on: [the rm stand-in](#the-rm-stand-in-linux-off-by-default), which judges a removal while it runs, [the git stand-in](#the-git-stand-in-linux-off-by-default), which copies uncommitted work before a command discards it, [the cloud stand-in](#the-cloud-stand-in-linux-off-by-default), which reads a Terraform or Hetzner call a script makes, [the command check](#the-command-check-linux-off-by-default), which the `bash-all` hook asks before a command runs, and [the file copies](#the-file-copies-linux-macos-and-windows), which refuse nothing and keep what Git does not hold.
 
 [compare/](compare/README.md) runs 848 invented commands against hov-guard, DCG and three more guards in a sandbox and reports what is left afterwards.
 
@@ -308,7 +308,9 @@ If the checker is missing, broken or slower than five seconds, the hook refuses 
 
 **Tests.** `go test -run 'Decide|Decisions' .` in `tools/hov-guard/redirects` judges invented folders under a scratch root; no destructive command is run, because the mode only answers. `hooks/tests/hov-guard.test.js` drives the hook with stand-in checkers, and `hooks/tests/native-hooks-parity.test.js` holds the compiled hook to the same bytes as the Node one.
 
-## The file copies (Linux and macOS)
+**Tools that come later.** A stand-in for `terraform`, `hcloud` and the like is made only where the tool is installed, since a link on its own would tell a script that the machine has it. An agent that installs one in the middle of a session gets the stand-in with its next command: the hook looks whether a folder on `PATH` has changed since. A script that installs a tool and calls it in the same command reaches the tool itself.
+
+## The file copies (Linux, macOS and Windows)
 
 `redirects/spare` keeps the work that is in no commit, for the command that turns out to destroy it: an untracked or ignored file such as `.env`, a local SQLite database, an edit that was not staged. `redirects --keep` is the hook on both sides of a command. It reads Claude Code's hook event, never refuses, and never answers with an error. The plugin runs the same code from its `--hook`.
 
@@ -350,6 +352,20 @@ The copies are in `/var/tmp/hov-guard-<user id>`, mode 0700: outside the home fo
 [scripts/work-copies.py](../../scripts/work-copies.py) is the other copier in this repository. It runs on a timer, covers every worktree and unpushed commits, and leaves out ignored files. This one runs around each command and covers those too.
 
 **Switch on without the plugin.** `scripts/install-hov-guard-rm.sh` installs the program as `~/.local/lib/hov-guard/decide`. Register `~/.local/lib/hov-guard/decide --keep` for the `Bash` and `Monitor` tools on `PreToolUse`, `PostToolUse` and `PostToolUseFailure`, and for `Edit`, `Write`, `MultiEdit` and `NotebookEdit` on `PostToolUse`. `./setup` does not do that. In Codex and agy the hook that checks the command starts the copies too, once it has let the command run. Those agents are told nothing afterwards: the copies are there, with their `restore` scripts, for someone who looks.
+
+## On Windows
+
+An agent's shell on Windows is Git Bash, which has its own names for files: `/c/Users/me`, `/tmp`, `/usr/bin`. The checker thinks in those names, so every rule for a path is the same code on all systems. The packages `redirects/host`, `redirects/host/os` and `redirects/host/filepath` turn a name into Windows' own at the moment a file is opened or a program is started, and back; on Linux and macOS they hand the call on. A name typed the Windows way (`C:\Users\me`, `C:/Users/me`, another case) is read as the same file.
+
+- **What it refuses.** Everything it refuses elsewhere, and on every drive what the table above has for `/mnt/<one letter>`: the drive, `Users` and a home folder in it, a system folder, `Documents`, `AppData`, a OneDrive folder.
+- **PowerShell.** Claude Code has a tool of that name on Windows. Its command is judged like one handed to `powershell.exe`, and statements that mean the same in Bash (`git push --force`, `terraform destroy`) are judged by the rules for those. There is no PowerShell parser: a `cd` before the delete is followed, and `ForEach-Object { Remove-Item $_ }` on a listing is read, but a name that is put together from variables is not known, and is let through.
+- **The stand-ins** are `rm.exe`, `git.exe` and so on, hard links to the program, and `redirects/standin` starts the real one as a child, since Windows cannot replace a running program.
+- **The copies** are in `%ProgramData%\hov-guard-<id>`, open to that user only. A folder of that name that somebody else made is not used.
+- **It needs Git for Windows.** Without it there is no shell for the plugin's hooks, and nothing is checked.
+
+A Windows agent and one in WSL can work in the same folder under two names (`C:\dev\app`, `/mnt/c/dev/app`). Each side has copies of its own and does not know the other's agents. Tried on 2026-12-27, both ways round: an edit that the other side's command took always had a copy. When `git checkout` took it, that agent was told of a loss, but not that it was somebody else's; when a program wrote an old text back, nobody was told. Two agents on the same side are both told.
+
+`go test ./...` runs there too, and `tests/git-bash.sh <hov-guard.exe>` is a session in Git Bash. CI does both.
 
 ## The plugin in Codex, agy and omp (Linux and macOS)
 

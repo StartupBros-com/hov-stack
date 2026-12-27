@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -17,6 +15,9 @@ import (
 
 	"mvdan.cc/sh/v3/syntax"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
@@ -1017,7 +1018,7 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 			return false
 		}
 		name := words[0].text
-		base := filepath.Base(name)
+		base := strings.TrimSuffix(filepath.Base(name), exe)
 		w, wraps := wrappers[base]
 		if !wraps {
 			if base == "rm" && strings.Contains(name, "/") && run.skip == "" {
@@ -1795,6 +1796,7 @@ func (d *decider) nested(st *syntax.Stmt, run running, sh *shell, fillsNames boo
 // spot gives a written-out path in full. A path that ends in "." or ".." is resolved,
 // since those name a folder and not an entry in one.
 func spot(cwd, text string) (string, bool) {
+	text = filepath.FromShell(text)
 	if text == "" {
 		return "", false
 	}
@@ -2412,6 +2414,9 @@ func (d *decider) onPurpose(path string) bool {
 // blockDevice reports whether path is a disk or a partition and, when it is in use, a
 // sentence that says how. Where the mounts cannot be read, no disk counts as spare.
 func blockDevice(path string) (block bool, busy string) {
+	if host.Disk(path) {
+		return true, "hov-guard cannot see from here what is on it, so it cannot say the disk is spare."
+	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return false, ""
@@ -2486,6 +2491,10 @@ func verb(args []word, valued ...string) []word {
 
 func (d *decider) terraform(run running) {
 	args := verb(run.args)
+	hidden := false
+	for len(args) > 1 && !args[0].known { // -chdir="$DIR", or options in a variable
+		args, hidden = verb(args[1:]), true
+	}
 	if len(args) == 0 || !args[0].known || hasWord(args, "-help", "--help", "-h") {
 		return
 	}
@@ -2499,7 +2508,7 @@ func (d *decider) terraform(run running) {
 			askFirst)
 		return
 	}
-	if sub == "apply" {
+	if sub == "apply" && !hidden {
 		d.apply(run, args[1:])
 	}
 }

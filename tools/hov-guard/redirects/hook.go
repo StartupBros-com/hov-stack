@@ -6,21 +6,23 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"maps"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/spare"
-	"mvdan.cc/sh/v3/syntax"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 )
 
 // The hov-guard plugin (plugins/hov-guard) runs this program as its hook, so an install
@@ -48,7 +50,7 @@ type event struct {
 }
 
 func (ev event) runs() bool {
-	return (ev.Tool == "Bash" || ev.Tool == "Monitor") && ev.Input.Command != "" || ev.patch() != nil
+	return (ev.Tool == "Bash" || ev.Tool == "Monitor" || ev.Tool == powerShell) && ev.Input.Command != "" || ev.patch() != nil
 }
 
 // wrote names the files that a tool of the agent has written, none for any other event.
@@ -168,7 +170,19 @@ func keepOnly(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if self, err := os.Executable(); err == nil && ev.runs() {
+		lateTools(filepath.Join(filepath.Dir(self), links)) // where our installer puts them
+	}
 	return ev.copies(out)
+}
+
+// powerShell is the tool of Claude Code that runs a command there and not in Bash.
+const powerShell = "PowerShell"
+
+// known reports a refusal over something the check has seen, and not over what it could not
+// read or would leave to a stand-in.
+func (a answer) known() bool {
+	return !slices.Contains([]string{ruleUnread, ruleUnchecked, ruleSlow, ruleFault}, a.Rule)
 }
 
 // hook answers a PreToolUse event: nothing for a command that may run, a denial for one
@@ -177,6 +191,11 @@ func hook(in io.Reader, out io.Writer) error {
 	ev, err := readEvent(in)
 	if err != nil {
 		return err
+	}
+	if folder := sessionFolder(ev.Session); ev.runs() && folder != "" && !ev.foreign() {
+		lateTools(filepath.Join(folder, links))
+	} else if ev.Host == "omp" {
+		lateTools(sharedFolder())
 	}
 	if !ev.runs() || ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {
 		return ev.copies(out)
@@ -190,7 +209,19 @@ func hook(in io.Reader, out io.Writer) error {
 		d.plugin, d.cells, d.brings = true, ev.Host == "omp", ev.foreign() && ev.Host != "omp"
 		return d, d.decide(req)
 	}
-	d, a := judge()
+	var d *decider
+	var a answer
+	if ev.Tool == powerShell { // as such, and then the tools that are the same in every shell
+		req.Command = "powershell -Command " + quoted(ev.Input.Command)
+		if d, a = judge(); a.Decision != "deny" {
+			req.Command = forEveryShell(ev.Input.Command)
+			if other, b := judge(); b.Decision == "deny" && b.known() {
+				d, a = other, b
+			}
+		}
+	} else {
+		d, a = judge()
+	}
 	with := "" // the command with the stand-in put in front, where the shells do not have it
 	if a.Decision == "deny" && (a.Rule == ruleUnchecked || a.Rule == ruleUnread) {
 		if ev.foreign() {
@@ -253,6 +284,11 @@ func startSession(in io.Reader) error {
 	if folder == "" || envFile == "" {
 		return errors.New("Claude Code named no session, or no file for its shells to load")
 	}
+	// The person can have set this variable to a file that the shells of all sessions load, and
+	// what does not come from Claude Code finds that one.
+	if !strings.HasPrefix(filepath.Base(envFile), "sessionstart-hook-") && !strings.Contains(envFile, ev.Session) {
+		return errors.New(envFile + " is not a file of this session alone, and is left as it is")
+	}
 	if err := standIns(filepath.Join(folder, links)); err != nil {
 		return err
 	}
@@ -293,42 +329,70 @@ func standIns(bin string) error {
 	if err := os.MkdirAll(bin, 0o700); err != nil {
 		return err
 	}
+	defer looked(bin, time.Now())
 	names := append(slices.Collect(maps.Keys(cloudTools)), "git", "rm")
 	for _, name := range names {
 		if !onThisHost(name) { // or `command -v` would say it is
-			os.Remove(filepath.Join(bin, name))
-		} else if err := link(self, filepath.Join(bin, name)); err != nil {
+			os.Remove(filepath.Join(bin, name+exe))
+		} else if err := link(self, filepath.Join(bin, name+exe)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// link points a name at this program, in one step: a shell of the same session may be
-// looking the name up.
-func link(self, name string) error {
-	if to, err := os.Readlink(name); err == nil && to == self {
-		return nil
+// lateTools adds the tools that were installed since a folder of links was filled, or a script
+// could call one unchecked until the next session. Installing one changes the folder it goes
+// into, so most commands only cost a look at how old those are.
+func lateTools(bin string) {
+	filled, err := os.Stat(bin)
+	if err != nil {
+		return
 	}
-	staged := fmt.Sprintf("%s.%d", name, os.Getpid())
-	if err := os.Symlink(self, staged); err != nil {
-		return err
+	if !slices.ContainsFunc(toolFolders(), func(dir string) bool {
+		if !host.Windows && aDrive.MatchString(dir) { // slow to ask, and no tool there has a name without .exe
+			return false
+		}
+		info, err := os.Stat(dir)
+		return err == nil && info.ModTime().After(filled.ModTime()) && !os.SameFile(info, filled)
+	}) {
+		return
 	}
-	return os.Rename(staged, name)
+	self, err := os.Executable()
+	if err != nil {
+		return
+	}
+	defer looked(bin, time.Now())
+	for name := range cloudTools {
+		if _, err := os.Lstat(filepath.Join(bin, name+exe)); err != nil && onThisHost(name) {
+			link(self, filepath.Join(bin, name+exe))
+		}
+	}
 }
 
-// onThisHost looks where the session's shells may find a tool. A hook can have a shorter
-// PATH than they do.
-func onThisHost(name string) bool {
+// looked notes when a folder of links was last filled. The time of a file can be a little
+// behind the clock.
+func looked(bin string, at time.Time) {
+	at = at.Add(-time.Second)
+	os.Chtimes(bin, at, at)
+}
+
+// toolFolders are where the session's shells may find a tool. A hook can have a shorter PATH
+// than they do.
+func toolFolders() []string {
 	home, _ := os.UserHomeDir()
-	for _, dir := range append(filepath.SplitList(os.Getenv("PATH")),
+	return append(filepath.SplitList(os.Getenv("PATH")),
 		filepath.Join(home, ".local/bin"), filepath.Join(home, "bin"), filepath.Join(home, ".local/share/mise/shims"),
-		"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/snap/bin") {
-		path := filepath.Join(dir, name)
+		"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/snap/bin")
+}
+
+func onThisHost(name string) bool {
+	for _, dir := range toolFolders() {
+		path := standin.Named(filepath.Join(dir, name))
 		if real, err := filepath.EvalSymlinks(path); err != nil || isThisProgram(real) {
 			continue
 		}
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && (exe != "" || info.Mode()&0o111 != 0) {
 			return true
 		}
 	}
@@ -607,7 +671,7 @@ func standInComing(session, command string) bool {
 		return false
 	}
 	standIn := filepath.Join(folder, links, "rm")
-	if real, err := filepath.EvalSymlinks(standIn); err != nil || !isThisProgram(real) && !otherVersion(real) {
+	if real, err := filepath.EvalSymlinks(standIn + exe); err != nil || !isThisProgram(real) && !otherVersion(real) {
 		return false
 	}
 	note, err := os.ReadFile(filepath.Join(folder, envNote))
@@ -627,6 +691,6 @@ func standInComing(session, command string) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	found, err := exec.CommandContext(ctx, "bash", args...).Output()
+	found, err := exec.CommandContext(ctx, host.Shell(), os.Handed(args)...).Output()
 	return err == nil && strings.TrimSpace(string(found)) == standIn
 }

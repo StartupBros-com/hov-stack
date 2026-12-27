@@ -1,5 +1,3 @@
-//go:build unix
-
 // Package git is the stand-in for git. A program installed under that name, in the folder
 // that holds the rm stand-in, is reached by a script that calls git and by every script
 // that script starts. Before a command that can throw away changes no commit holds, it
@@ -17,14 +15,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 )
 
@@ -198,7 +196,7 @@ func ask(global []string, args ...string) string {
 	}
 	ctx, stop := context.WithTimeout(context.Background(), patience)
 	defer stop()
-	out, err := exec.CommandContext(ctx, git, append(append([]string{}, global...), args...)...).Output()
+	out, err := exec.CommandContext(ctx, os.Native(git), os.Handed(append(append([]string{}, global...), args...))...).Output()
 	if err != nil {
 		return ""
 	}
@@ -221,7 +219,7 @@ func copier() string {
 
 // copyFirst has the copier save a checkout, and reports that there is a way back.
 func copyFirst(saver, top string, ignored bool) bool {
-	args := []string{"-IB", saver, "save", "--worktree", top}
+	args := []string{"-IB", os.Native(saver), "save", "--worktree", os.Native(top)}
 	if ignored {
 		args = append(args, "--ignored")
 	}

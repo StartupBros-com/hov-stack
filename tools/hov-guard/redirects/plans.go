@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"io"
 	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
@@ -110,7 +111,7 @@ func destroyed(plan []byte) (gone []string, ok bool) {
 // readPlan opens a saved plan, a zip file with the plan itself under "tfplan". A plan kept
 // by HCP Terraform is a line of JSON that points at it, and is not one.
 func readPlan(path string) (gone []string, ok bool) {
-	file, err := zip.OpenReader(path)
+	file, err := zip.OpenReader(os.Native(path))
 	if err != nil {
 		return nil, false
 	}

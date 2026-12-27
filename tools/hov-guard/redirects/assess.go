@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
 )
 
 // An assessment describes syntax, not authorization. Keep independent reasons:
@@ -111,7 +113,11 @@ func leadingParamSuffix(parts []syntax.WordPart, name string) (string, bool) {
 	}
 	inside, fixed := literal(quoted, true)
 	outside, tailFixed := literal(rest, false)
-	return inside + outside, fixed && tailFixed
+	suffix := inside + outside
+	if host.Windows {
+		suffix = strings.ReplaceAll(suffix, `\`, "/")
+	}
+	return suffix, fixed && tailFixed
 }
 
 // Recognize a home spelling without resolving it. Keep the suffix relative:

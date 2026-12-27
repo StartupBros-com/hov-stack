@@ -3,12 +3,13 @@ package main
 import (
 	"errors"
 	"io/fs"
-	"os"
 	"path"
 	"regexp"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
 // The shell can replace these values even between adjacent commands.

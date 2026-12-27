@@ -2,14 +2,15 @@ package main
 
 import (
 	"maps"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
@@ -26,6 +27,12 @@ var ownNames = regexp.MustCompile(`^(?:HOME|PATH|PWD|OLDPWD|IFS|CDPATH|RANDOM|SR
 // handedDown are variables whose value the command gets from the agent that runs it, the
 // same one this check was started with.
 var handedDown = []string{"CLAUDE_JOB_DIR", "CLAUDE_PROJECT_DIR"}
+
+func init() {
+	if host.Windows {
+		handedDown = append(handedDown, "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "PUBLIC", "OneDrive", "ProgramData")
+	}
+}
 
 // steady reports a variable that only plain assignments give a value.
 func (d *decider) steady(name string) bool {

@@ -1,12 +1,13 @@
 package main
 
 import (
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 )
 
 // Code typed into a command for Python, Node, Ruby, Perl or PHP that deletes a folder by

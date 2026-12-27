@@ -5,8 +5,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
 // Programs that write over every device they are given.

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	host "github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
 func TestDiscards(t *testing.T) {
@@ -124,13 +126,13 @@ func TestACopyThatHangsIsGivenUp(t *testing.T) {
 	if err := os.WriteFile(saver, []byte("import time\ntime.sleep(60)\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	defer func(d time.Duration, f *os.File) { patience, os.Stderr = d, f }(patience, os.Stderr)
+	defer func(d time.Duration, f *os.File) { patience, host.Stderr = d, f }(patience, host.Stderr)
 	patience = 300 * time.Millisecond
 	said, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	os.Stderr = said
+	host.Stderr = said
 	start := time.Now()
 	copyFirst(saver, "/home/user/app", false)
 	if took := time.Since(start); took > 5*time.Second {

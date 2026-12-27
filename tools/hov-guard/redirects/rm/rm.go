@@ -1,5 +1,3 @@
-//go:build unix
-
 // Package rm is the stand-in for rm. A program installed under that name, in a folder of
 // its own that goes ahead of the real one on PATH, is reached by a script that calls rm
 // and by every script that script starts. It refuses a recursive removal the keep package
@@ -13,10 +11,10 @@ package rm
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 )

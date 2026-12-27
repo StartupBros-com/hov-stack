@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"os"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -50,7 +51,7 @@ func newLab(t *testing.T) lab {
 		}
 	}
 	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"add", "README.md"}, {"commit", "-q", "-m", "first"}} {
-		cmd := exec.Command("git", append([]string{"-C", l.repo}, args...)...)
+		cmd := exec.Command("git", append([]string{"-C", os.Native(l.repo)}, args...)...)
 		cmd.Env = append(os.Environ(), "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
 			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -405,6 +406,9 @@ func TestDecidePathsOnlyTheRunCanName(t *testing.T) {
 // (under `env -i` and sudo it is not). So the script is placed only where both lead to
 // the same folder.
 func TestDecideFoldersReachedThroughALink(t *testing.T) {
+	if host.Windows {
+		t.Skip("Windows takes `..` out of a path without looking where a link leads")
+	}
 	l := newLab(t)
 	// A link next to the checkout that points into scratch, and one in scratch that
 	// points at the checkout.
@@ -447,6 +451,9 @@ func TestDecideFoldersReachedThroughALink(t *testing.T) {
 // A cd through a folder that is not there fails in the shell, whatever the path comes
 // to once its `..` is taken out, and the script stays where it was.
 func TestDecideFoldersACdCannotReach(t *testing.T) {
+	if host.Windows {
+		t.Skip("Windows takes `..` out of a path without looking where a link leads")
+	}
 	l := newLab(t)
 	if err := os.Symlink(l.root+"/tmp/nowhere", l.root+"/tmp/dangling"); err != nil {
 		t.Fatal(err)
@@ -670,7 +677,7 @@ func TestDecideLinkedWorktrees(t *testing.T) {
 	l := newLab(t)
 	l.where.Clean = keep.Here().Clean
 	for _, name := range []string{"dirty", "clean"} {
-		cmd := exec.Command("git", "-C", l.repo, "worktree", "add", "-q", "-b", name, l.home+"/SITES/wt-"+name)
+		cmd := exec.Command("git", "-C", os.Native(l.repo), "worktree", "add", "-q", "-b", name, os.Native(l.home+"/SITES/wt-"+name))
 		cmd.Env = append(os.Environ(), "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git worktree add: %v\n%s", err, out)
@@ -719,6 +726,9 @@ func TestDecideShellInput(t *testing.T) {
 }
 
 func TestDecideRelativeDiskThroughLink(t *testing.T) {
+	if host.Windows {
+		t.Skip("Windows takes `..` out of a path without looking where a link leads")
+	}
 	l := newLab(t)
 	if err := os.Symlink(l.home+"/plain/a", l.root+"/link"); err != nil {
 		t.Fatal(err)
