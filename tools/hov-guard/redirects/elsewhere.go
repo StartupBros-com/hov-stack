@@ -1,8 +1,6 @@
 package main
 
 import (
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"net"
 	"path"
 	"regexp"
@@ -10,6 +8,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 

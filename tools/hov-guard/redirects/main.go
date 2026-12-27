@@ -10,8 +10,6 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"io"
 	"slices"
 	"strings"
@@ -20,6 +18,9 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/rm"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/spare"
 )
@@ -45,14 +46,17 @@ func literal(parts []syntax.WordPart, quoted bool) (string, bool) {
 	for _, part := range parts {
 		switch p := part.(type) {
 		case *syntax.Lit:
-			value := p.Value
+			value, special := p.Value, "\\$`"
+			if quoted && host.Windows { // "C:\Users" is what it says
+				value, special = unescape(value, "$`\"\\"), "$`"
+			}
 			if !quoted {
 				value = strings.ReplaceAll(value, `\ `, " ")
 				if strings.ContainsAny(value, "~*?[]{}") {
 					return "", false
 				}
 			}
-			if strings.ContainsAny(value, "\\$`") {
+			if strings.ContainsAny(value, special) {
 				return "", false
 			}
 			b.WriteString(value)

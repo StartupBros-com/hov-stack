@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -15,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 )

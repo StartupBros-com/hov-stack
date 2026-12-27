@@ -9,14 +9,15 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os/exec"
 	"os/user"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
 // Reasons a removal is refused.

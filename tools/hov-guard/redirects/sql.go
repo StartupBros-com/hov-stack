@@ -1,13 +1,14 @@
 package main
 
 import (
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 )
 
 // A client with an explicit command/file may never read stdin. Resolve

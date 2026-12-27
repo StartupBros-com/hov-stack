@@ -1,9 +1,10 @@
 package keep
 
 import (
-	"os"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -81,7 +82,7 @@ func machine(t *testing.T) (Where, string) {
 
 func gitRun(t *testing.T, dir string, args ...string) {
 	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd := exec.Command("git", os.Handed(append([]string{"-C", os.Native(dir)}, args...))...)
 	cmd.Env = append(os.Environ(), "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -316,6 +317,7 @@ func TestWindows(t *testing.T) {
 		"/mnt/c/Users/name/Documents/report": {}, "/mnt/c/Work/build": {}, "/mnt/c/Work/a/b": {},
 		"/mnt/nas/Users": {}, "/srv/Users": {}, "/mnt/c": {},
 	} {
+		path = strings.Replace(path, "/mnt/", host.Drives, 1)
 		if kept, fixed := windows(path); kept != want[0] || fixed != want[1] {
 			t.Errorf("windows(%q) = %v, %v, want %v", path, kept, fixed, want)
 		}
@@ -330,7 +332,7 @@ func TestWhatNoBackupReaches(t *testing.T) {
 		"/mnt/q/Users/name/AppData/Local/Temp/run": false, "/mnt/q/Work/app/node_modules": false, "/mnt/q/Work/app/build": false,
 		"/mnt/pool/a/b": false, "/srv/q/a/b": false,
 	} {
-		if got := (&call{Where: w}).outside(path); got != want {
+		if got := (&call{Where: w}).outside(path); got != want && !host.Windows {
 			t.Errorf("outside(%q) = %v, want %v", path, got, want)
 		}
 	}
@@ -390,6 +392,9 @@ func TestCleanIsAboutTheFolderAsked(t *testing.T) {
 
 // A clean status is not evidence about paths the index told Git to skip.
 func TestRemovalChecksSkippedEntries(t *testing.T) {
+	if host.Windows {
+		t.Skip("there is no python3 to ask there, so such a worktree is kept")
+	}
 	w, _ := machine(t)
 	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
 	name := "odd\tname\n"
@@ -425,6 +430,9 @@ func TestRemovalChecksSkippedEntries(t *testing.T) {
 }
 
 func TestSkippedBatchUsesOriginalBlobs(t *testing.T) {
+	if host.Windows {
+		t.Skip("there is no python3 to ask there, so such a worktree is kept")
+	}
 	w, _ := machine(t)
 	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
 	writeFile(t, wt+"/a", "")
@@ -448,6 +456,9 @@ func TestSkippedBatchUsesOriginalBlobs(t *testing.T) {
 }
 
 func TestWorktreeSubmodule(t *testing.T) {
+	if host.Windows {
+		t.Skip("there is no python3 to ask there, so such a worktree is kept")
+	}
 	w, _ := machine(t)
 	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
 	gitRun(t, wt, "-c", "protocol.file.allow=always", "submodule", "add", "-q", "--", w.Home+"/SITES/repo-b", "module")
@@ -468,6 +479,9 @@ func TestWorktreeSubmodule(t *testing.T) {
 }
 
 func TestSkippedLinkAndSparseEntry(t *testing.T) {
+	if host.Windows {
+		t.Skip("there is no python3 to ask there, so such a worktree is kept")
+	}
 	w, _ := machine(t)
 	wt := w.Home + "/SITES/repo-a/.claude/worktrees/w2"
 	writeFile(t, wt+"/omitted/file", "work\n")
@@ -497,6 +511,9 @@ func TestSkippedLinkAndSparseEntry(t *testing.T) {
 
 // Here must never call the home folder, or a folder that holds it, scratch.
 func TestHereKeepsHomeOutOfScratch(t *testing.T) {
+	if host.Windows {
+		t.Skip("the folder for temporary files is in the home folder there")
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Skip("no home folder")

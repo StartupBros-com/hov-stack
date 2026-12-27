@@ -4,6 +4,9 @@
 // and back. Elsewhere a file has one name.
 package host
 
+// Windows reports the system itself, and not WSL on it.
+const Windows = false
+
 // Drives is where the drives of Windows are, as WSL has them.
 const Drives = "/mnt/"
 

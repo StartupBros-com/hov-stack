@@ -91,7 +91,11 @@ func SameFile(a, b FileInfo) bool        { return os.SameFile(a, b) }
 func Setenv(name, value string) error    { return os.Setenv(name, value) }
 func Stat(name string) (FileInfo, error) { return os.Stat(host.Native(name)) }
 
+// UserHomeDir is what ~ stands for in Git Bash.
 func UserHomeDir() (string, error) {
+	if home := Getenv("HOME"); home != "" {
+		return home, nil
+	}
 	name, err := os.UserHomeDir()
 	return host.Unix(name), err
 }

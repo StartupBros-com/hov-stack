@@ -1,9 +1,9 @@
 package main
 
 import (
-	"os"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os/exec"
-	"path/filepath"
 	"testing"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
@@ -408,7 +408,7 @@ func TestDecideUnusedGitFolder(t *testing.T) {
 	}
 	git := func(args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", fresh}, args...)...)
+		cmd := exec.Command("git", append([]string{"-C", os.Native(fresh)}, args...)...)
 		cmd.Env = append(os.Environ(), "HOME=/nonexistent", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)

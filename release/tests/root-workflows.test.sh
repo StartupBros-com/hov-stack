@@ -115,15 +115,16 @@ cat >"$TMP/public-ci.jq" <<'PUBLICCI'
   (.on | keys == ["merge_group","pull_request","push"])
   and .on.pull_request == null and .on.merge_group == null and .on.push == {"branches":["main"]}
   and .permissions == {"contents":"read"}
-  and (.jobs | keys == ["hooks","hov-guard-go","hov-search","native-hooks","public-safety","setup","suites-1","suites-2","suites-3","test"])
+  and (.jobs | keys == ["hooks","hov-guard-go","hov-guard-windows","hov-search","native-hooks","public-safety","setup","suites-1","suites-2","suites-3","test"])
   and .jobs.test.name == "setup, hooks, suites, secrets"
   and .jobs["public-safety"].name == "public-safety scan"
   and any(.jobs["suites-1"].steps[]; .run? == "bash tests/run-claude-tests.sh --shard 1/3")
   and any(.jobs["suites-2"].steps[]; .run? == "bash tests/run-claude-tests.sh --shard 2/3")
   and any(.jobs["suites-3"].steps[]; .run? == "bash tests/run-claude-tests.sh --shard 3/3")
+  and .jobs["hov-guard-windows"]["runs-on"] == "windows-2025"
+  and all(.jobs | del(.["hov-guard-windows"])[]; .["runs-on"] == "ubuntu-26.04")
   and all(.jobs[];
-    .["runs-on"] == "ubuntu-26.04"
-    and (has("permissions") | not) and (has("environment") | not)
+    (has("permissions") | not) and (has("environment") | not)
     and ([.steps[] | select((.uses // "") | startswith("actions/checkout@"))] | length == 1)
     and all(.steps[] | select((.uses // "") | startswith("actions/checkout@"));
       .with["persist-credentials"] == false))

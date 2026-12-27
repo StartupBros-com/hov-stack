@@ -4,11 +4,12 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"io"
 	"runtime"
 	"strings"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
 // The plugin also runs in Codex, agy (Antigravity CLI) and omp. Codex hands its hooks what

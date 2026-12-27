@@ -1,2 +1,4 @@
 # A shell script checked out with CRLF does not run, and a hook that does not run can block every command.
 *.sh text eol=lf
+VERSION text eol=lf
+programs.sha256 text eol=lf

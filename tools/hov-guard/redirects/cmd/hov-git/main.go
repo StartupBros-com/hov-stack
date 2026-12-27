@@ -2,9 +2,8 @@
 package main
 
 import (
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
-
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/git"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
 func main() { git.Main(os.Args[1:]) }

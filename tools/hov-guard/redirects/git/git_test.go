@@ -4,7 +4,6 @@ package git
 
 import (
 	"bytes"
-	host "github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	host "github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
 func TestDiscards(t *testing.T) {

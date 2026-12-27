@@ -5,11 +5,12 @@ package standin
 import (
 	"crypto/sha256"
 	"fmt"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
 // MaxDepth is how many times one call may come back before the system's own program runs.

@@ -6,8 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"io"
 	"io/fs"
 	"maps"
@@ -17,11 +15,14 @@ import (
 	"strings"
 	"time"
 
+	"mvdan.cc/sh/v3/syntax"
+
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/spare"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
-	"mvdan.cc/sh/v3/syntax"
 )
 
 // The hov-guard plugin (plugins/hov-guard) runs this program as its hook, so an install
@@ -205,7 +206,7 @@ func hook(in io.Reader, out io.Writer) error {
 	if ev.Tool == powerShell { // as such, and then the tools that are the same in every shell
 		req.Command = "powershell -Command " + quoted(ev.Input.Command)
 		if d, a = judge(); a.Decision != "deny" {
-			req.Command = ev.Input.Command
+			req.Command = forEveryShell(ev.Input.Command)
 			if other, b := judge(); b.Decision == "deny" && b.known() {
 				d, a = other, b
 			}

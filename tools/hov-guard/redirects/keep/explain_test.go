@@ -1,16 +1,16 @@
 package keep
 
 import (
-	"os"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestOnlyHere(t *testing.T) {
-	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
-	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
 	for _, c := range []struct {
 		name, script, reason string
 		all                  bool
@@ -41,7 +41,7 @@ func TestOnlyHere(t *testing.T) {
 git config user.name t; git config user.email t@example.invalid
 echo 1 >first; git add first; git commit -qm begin; git remote add origin ../far.git; git push -q origin main
 `+c.script)
-			run.Dir = filepath.Join(top, "repo")
+			run.Dir = os.Native(filepath.Join(top, "repo"))
 			if err := os.Mkdir(run.Dir, 0o755); err != nil {
 				t.Fatal(err)
 			}

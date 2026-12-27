@@ -1,9 +1,10 @@
 package main
 
 import (
-	"os"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -11,6 +12,9 @@ import (
 // The program is built, linked under each tool's name, and put ahead of a pretend tool
 // that only writes down how it was called.
 func TestCloudToolsStartedByAScript(t *testing.T) {
+	if host.Windows {
+		t.Skip("tests/git-bash.sh does this there")
+	}
 	root, err := filepath.EvalSymlinks(t.TempDir()) // a link on macOS, and refusals name the real place
 	if err != nil {
 		t.Fatal(err)
@@ -98,6 +102,9 @@ func TestCloudToolsStartedByAScript(t *testing.T) {
 
 // The installer links the names this program answers to, no more and no fewer.
 func TestInstallerLinksTheCloudTools(t *testing.T) {
+	if host.Windows {
+		t.Skip("tests/git-bash.sh does this there")
+	}
 	text, err := os.ReadFile("../../../scripts/install-hov-guard-rm.sh")
 	if err != nil {
 		t.Fatal(err)

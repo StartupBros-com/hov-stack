@@ -1,13 +1,14 @@
 package spare
 
 import (
-	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 )
 
 // readers write to no file of a checkout, whatever their arguments are.

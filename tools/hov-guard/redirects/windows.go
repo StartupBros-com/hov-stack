@@ -1,17 +1,21 @@
 package main
 
 import (
+	"cmp"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
 
+	"mvdan.cc/sh/v3/syntax"
+
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 )
 
-// A WSL session can start Windows programs, and Windows holds the physical disks and
-// the one file this whole system lives in. What a Windows shell is handed is read as
-// text, one statement at a time: there is no PowerShell or cmd parser here.
+// A session on Windows runs PowerShell, and one in WSL can start it. Windows holds the
+// physical disks and the one file a whole WSL system lives in. What a Windows shell is handed
+// is read as text, one statement at a time: there is no PowerShell or cmd parser here.
 
 // Windows programs an agent can start by themselves that are judged like a statement.
 var winTools = map[string]bool{"diskpart": true, "diskpart.exe": true, "vssadmin": true, "vssadmin.exe": true,
@@ -39,6 +43,9 @@ var (
 	winOption   = regexp.MustCompile(`(?i)^(?:-(?:c|command|commandwithargs)|/[ckr])$`)
 	winDrive    = regexp.MustCompile(`^[A-Za-z]:/[^/]`)
 	aDrive      = regexp.MustCompile(`^` + host.Drives + `[a-z](?:/|$)`)
+	winStarts   = regexp.MustCompile(`(?i)^(?:~|\$home|\$\{home\}|\$env:(\w+)|%(\w+)%)(?:/|$)`)
+	winOpens    = regexp.MustCompile(`^(?:[^"']*[{(]|\s*\$[\w:]+\s*=)\s*`)
+	winJoined   = strings.NewReplacer("`\r\n", " ", "`\n", " ", "`", "", `\`, "/")
 	winHands    = regexp.MustCompile(`(?i)[-/](?:c|k|command)\s*$`)
 	winHanded   = regexp.MustCompile(`(?i)(?:^|\s)[-/](?:c|k|command)\s`)
 	winScript   = regexp.MustCompile(`(?i)^-f(?:i(?:le?)?)?$`)
@@ -72,10 +79,14 @@ func (d *decider) windows(run running) {
 	}
 	// A quote written \" for the shell in between is a quote to the one that reads it.
 	text = strings.ReplaceAll(text, `\"`, `"`)
+	from := []string{"It would be deleted from the Windows side."}
+	if host.Windows {
+		from = nil
+	}
 	var placed []string
 	defer func() {
 		if len(placed) > 0 {
-			d.jobs = append(d.jobs, job{unchecked: true, run: func() { d.judge(run, placed, "It would be deleted from the Windows side.") }})
+			d.jobs = append(d.jobs, job{unchecked: true, run: func() { d.judge(run, placed, from...) }})
 		}
 	}()
 	for _, m := range winListed.FindAllStringSubmatch(text, -1) {
@@ -93,7 +104,7 @@ func (d *decider) windows(run running) {
 		}
 		if winDisk.MatchString(statement) {
 			d.refuse(answer{Rule: ruleWindows, Fixed: true}, refused,
-				"This erases a disk, a volume or the backups on the Windows side, and nothing on this machine keeps a copy.", askFirst)
+				"This erases a disk, a volume or the backups of Windows, and nothing on this machine keeps a copy.", askFirst)
 			return
 		}
 		at := winDelete.FindStringIndex(statement)
@@ -118,7 +129,7 @@ func (d *decider) windows(run running) {
 // counts when that is on a drive.
 func onDrives(cwd, text string) (paths []string) {
 	for _, w := range winWord.FindAllString(text, -1) {
-		w = strings.ReplaceAll(strings.Trim(w, `"'`), `\`, "/")
+		w = inWindows(strings.ReplaceAll(strings.Trim(w, `"'`), `\`, "/"))
 		w = strings.TrimSuffix(strings.TrimSuffix(w, "/*.*"), "/*")
 		switch {
 		case winDrive.MatchString(w):
@@ -129,6 +140,33 @@ func onDrives(cwd, text string) (paths []string) {
 		}
 	}
 	return paths
+}
+
+// inWindows writes out the home folder or a variable that a path starts with. In WSL these
+// have other values here than they have on the Windows side.
+func inWindows(name string) string {
+	at := winStarts.FindStringSubmatch(name)
+	if at == nil || !host.Windows {
+		return name
+	}
+	value := os.Getenv(cmp.Or(at[1], at[2], "HOME"))
+	if value == "" {
+		return name
+	}
+	return strings.ReplaceAll(os.Native(value), `\`, "/") + "/" + name[len(at[0]):]
+}
+
+// forEveryShell gives the statements of a PowerShell command that read the same in Bash:
+// `if ($x) { terraform destroy }` has one.
+func forEveryShell(text string) string {
+	var out []string
+	for _, statement := range winStatements(winJoined.Replace(text)) {
+		statement = strings.Trim(winOpens.ReplaceAllString(statement, ""), " \t\r})")
+		if _, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(statement), ""); err == nil {
+			out = append(out, statement)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // winStatements cuts the text at what separates statements. Quoted text is left whole,
@@ -162,7 +200,10 @@ func namesWhole(text string) bool {
 }
 
 func (d *decider) wholesaleOnWindows() {
-	d.refuse(answer{Rule: ruleWindows, Fixed: true}, refused,
-		"This deletes a drive, Windows itself, a user's folder or the disk file of a virtual machine on the Windows side. This WSL system is one such file.",
+	what := "This deletes a drive, Windows itself, a user's folder or the disk file of a virtual machine"
+	if !host.Windows {
+		what += " on the Windows side. This WSL system is one such file"
+	}
+	d.refuse(answer{Rule: ruleWindows, Fixed: true}, refused, what+".",
 		"If a path came out shorter than you meant, name the folder inside it.", askFirst)
 }

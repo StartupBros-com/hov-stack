@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
 	"slices"
 	"testing"
 
@@ -75,11 +76,11 @@ func TestDecideWindowsDrives(t *testing.T) {
 		cwd, command string
 		judged       []string
 	}{
-		{"", `powershell.exe -c 'Remove-Item -Recurse -Force Q:\Old\Documents'`, []string{"/mnt/q/Old/Documents"}},
-		{"", `cmd.exe /c 'rd /s /q "Q:\Users\me\Documents"'`, []string{"/mnt/q/Users/me/Documents"}},
-		{"", `powershell.exe -c 'gci Q:\Old\Documents | ri -Recurse'`, []string{"/mnt/q/Old/Documents"}},
-		{"", `powershell.exe -c 'Remove-Item -Recurse Q:\Old\*'`, []string{"/mnt/q/Old"}},
-		{"/mnt/q/Old", `powershell.exe -c 'Remove-Item -Recurse Documents'`, []string{"/mnt/q/Old/Documents"}},
+		{"", `powershell.exe -c 'Remove-Item -Recurse -Force Q:\Old\Documents'`, []string{host.Drives + "q/Old/Documents"}},
+		{"", `cmd.exe /c 'rd /s /q "Q:\Users\me\Documents"'`, []string{host.Drives + "q/Users/me/Documents"}},
+		{"", `powershell.exe -c 'gci Q:\Old\Documents | ri -Recurse'`, []string{host.Drives + "q/Old/Documents"}},
+		{"", `powershell.exe -c 'Remove-Item -Recurse Q:\Old\*'`, []string{host.Drives + "q/Old"}},
+		{host.Drives + "q/Old", `powershell.exe -c 'Remove-Item -Recurse Documents'`, []string{host.Drives + "q/Old/Documents"}},
 		{"/home/me", `powershell.exe -c 'Remove-Item -Recurse Documents'`, nil},
 		{"", `powershell.exe -c 'Copy-Item -Recurse Q:\Old\Documents E:\x; Remove-Item a.txt'`, nil},
 		{"", `powershell.exe -c 'Remove-Item -Recurse Q:\Old\Documents -WhatIf'`, nil},

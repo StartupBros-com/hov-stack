@@ -13,6 +13,9 @@ import (
 	"sync"
 )
 
+// Windows reports the system itself, and not WSL on it.
+const Windows = true
+
 // Drives is where the drives of Windows are, as Git Bash has them.
 const Drives = "/"
 

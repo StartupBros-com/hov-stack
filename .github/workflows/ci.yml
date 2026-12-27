@@ -204,6 +204,32 @@ jobs:
           go vet ./...
           go test ./...
 
+  # The check on Windows itself, where agents work in Git Bash.
+  hov-guard-windows:
+    name: hov-guard on Windows
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: tools/hov-guard/redirects
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tools/hov-guard/redirects/go.mod
+          cache-dependency-path: tools/hov-guard/redirects/go.sum
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test ./...
+      - name: A session in Git Bash
+        run: |
+          go build -o "$RUNNER_TEMP/hov-guard.exe" .
+          bash tests/git-bash.sh "$RUNNER_TEMP/hov-guard.exe"
+
   suites-1:
     name: suites (1/3) and secrets scan
     runs-on: ubuntu-26.04
@@ -290,7 +316,7 @@ jobs:
   # cancels the parts, and they fail it too.
   test:
     name: setup, hooks, suites, secrets
-    needs: [setup, hooks, native-hooks, hov-search, hov-guard-go, suites-1, suites-2, suites-3]
+    needs: [setup, hooks, native-hooks, hov-search, hov-guard-go, hov-guard-windows, suites-1, suites-2, suites-3]
     if: always()
     runs-on: ubuntu-26.04
     timeout-minutes: 10

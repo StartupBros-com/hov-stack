@@ -1,7 +1,7 @@
 package main
 
 import (
-	"os"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"testing"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
