@@ -1547,9 +1547,7 @@ func folders(from, to, path string, made map[string]bool) error {
 	for _, part := range append([]string{"."}, strings.Split(filepath.Dir(path), "/")...) {
 		at = filepath.Join(at, part)
 		err := os.Mkdir(filepath.Join(to, at), 0o700)
-		if errors.Is(err, fs.ErrExist) {
-			continue
-		} else if err != nil {
+		if err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 		if info, err := os.Stat(filepath.Join(from, at)); err == nil {

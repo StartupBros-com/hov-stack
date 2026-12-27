@@ -2330,6 +2330,21 @@ func TestFoldersOfAProgramsOwn(t *testing.T) {
 	}
 }
 
+// A folder made again under the same name is judged by the permissions it has now.
+func TestAProgramsFolderThenAPersons(t *testing.T) {
+	top := shop(t)
+	made := filepath.Join(top, "tmpresearch")
+	for _, mode := range []os.FileMode{0o700, 0o755} {
+		put(t, top, "tmpresearch/notes.md", "what I found\n")
+		os.Chmod(made, mode)
+		around(t, "s", top, "touch a")
+		said := around(t, "s", top, "python3 -c 'import shutil; shutil.rmtree(\"tmpre\" + \"search\")'")
+		if strings.Contains(said, "notes.md") != (mode == 0o755) {
+			t.Fatalf("%o: said %q", mode, said)
+		}
+	}
+}
+
 // Every version is kept, also the one that goes soon after another.
 func TestEachVersionInAProgramsFolderIsKept(t *testing.T) {
 	for name, c := range map[string]struct {
