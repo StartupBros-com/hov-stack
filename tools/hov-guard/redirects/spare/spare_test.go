@@ -1499,6 +1499,8 @@ func TestWhoseCommandItWas(t *testing.T) {
 		{name: "after a folder of its own", command: "(cd tries/two && make); cp was.java tries/one/run-4/src/", other: "make all", does: long, told: "this command undid"},
 		{name: "by a script in the folder above", command: "python3 fit.py", does: long, told: "while this command ran, something undid"},
 		{name: "in a folder nobody can tell", command: `cd "$(mktemp -d)" && ./fit`, does: long, owner: "a change of yours"},
+		{name: "in one, by a name that fits", command: `cd "$(mktemp -d)" && printf x > src/Rat.java`, does: long, owner: "a change of yours"},
+		{name: "in one, back to the commit", command: `cd "$D" && git checkout -q main`, does: long, owner: "a change of yours"},
 		{name: "one that cannot be read", command: "cd /usr; for ( ./fit", does: long, owner: "a change of yours"},
 		{name: "a very long one", command: "cd /usr && cat > /dev/null <<'E'\n" + strings.Repeat("some text\n", 4000) + "E\n", does: long, owner: "a change of yours"},
 		{name: "after a cd", command: "cd tries/one && cp /tmp/x run-4/src/Rat.java", ends: "tries/one", other: "make all", does: long, told: "this command undid"},
@@ -1577,6 +1579,33 @@ func TestTheFolderAfterACommand(t *testing.T) {
 	}
 	if left := shell(t, top, "find ../copies -name '.from-*'"); left != "" {
 		t.Errorf("left %s", left)
+	}
+}
+
+func TestWhereACommandStarted(t *testing.T) {
+	store := t.TempDir()
+	one, two := Event{Session: "s", Command: "cd a && make", Cwd: "/one"}, Event{Session: "s", Command: "cd a && make", Cwd: "/two"}
+	starts(store, one)
+	starts(store, two)
+	if a, b, c := started(store, one), started(store, one), started(store, one); a != "/two" || b != "/one" || c != "" {
+		t.Errorf("got %q, %q and %q", a, b, c)
+	}
+	starts(store, one)
+	if err := os.WriteFile(startOf(store, one), nil, 0o600); err != nil { // as a full disk leaves it
+		t.Fatal(err)
+	}
+	if from := started(store, one); from != "" {
+		t.Errorf("got %q", from)
+	}
+	if left, _ := filepath.Glob(filepath.Join(store, ".from-*")); len(left) > 0 {
+		t.Errorf("left %q", left)
+	}
+}
+
+func TestPartsOfWhatNoShellTakes(t *testing.T) {
+	for _, command := range []string{"()0", "() { :; }", "a() b", "(", "cd ()", "$(", "function"} {
+		parts(command) // must not panic
+		spotsOf(command, "/one")
 	}
 }
 
@@ -1733,6 +1762,40 @@ func TestAnEditTakenByNobody(t *testing.T) {
 			t.Fatalf("two: said %q", said)
 		}
 		if said := around(t, "two", top, "printf 'cake\\n' > Rat.java") + around(t, "one", top, "touch there"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("again, after the way back", func(t *testing.T) {
+		top := start(t)
+		fit := Event{Session: "two", Command: "cd /usr && ./fit", Cwd: top}
+		Before(fit) // it goes on all the time
+		for range 3 {
+			time.Sleep(2 * tick)
+			put(t, top, "Rat.java", long)
+			said := around(t, "one", top, "touch there")
+			if !strings.Contains(said, "a change of yours") {
+				t.Fatalf("said %q", said)
+			}
+			around(t, "one", top, back.FindStringSubmatch(said)[1])
+			if got := text(t, filepath.Join(top, "Rat.java")); got != long+more {
+				t.Fatalf("back: %q", got)
+			}
+		}
+	})
+	t.Run("of an agent that no message reaches", func(t *testing.T) {
+		top := start(t)
+		edit := Event{Session: "codex", Command: "printf 'int d = 4;\\nint e = 5;\\nint f = 6;\\n' >> tea.java", Cwd: top}
+		put(t, top, "tea.java", long)
+		shell(t, top, "git add tea.java; git -c user.name=dev -c user.email=dev@example.com commit -qm tea")
+		around(t, "two", top, "touch here")
+		Before(edit) // it has no hook after a command
+		time.Sleep(tick)
+		shell(t, top, edit.Command)
+		around(t, "two", top, "touch there")
+		fit := Event{Session: "two", Command: "cd /usr && ./fit", Cwd: top}
+		Before(fit)
+		put(t, top, "tea.java", long)
+		if said := After(fit) + around(t, "three", top, "touch there"); !strings.Contains(said, "undid work of somebody else") {
 			t.Fatalf("said %q", said)
 		}
 	})

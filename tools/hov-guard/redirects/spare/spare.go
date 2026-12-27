@@ -124,14 +124,15 @@ type checkout struct {
 	Top   string           `json:"top"`
 	Main  string           `json:"main,omitempty"` // the checkout this one is a worktree of
 	Files map[string]known `json:"files"`
-	Kept  map[string]int64 `json:"kept,omitempty"` // until when a version that is written over is not news
-	Tell  []message        `json:"tell,omitempty"` // what the hook after a command says
-	Slow  int64            `json:"slow,omitempty"` // no listing before this time
-	Seen  int64            `json:"seen,omitempty"` // the last listing
-	Busy  []run            `json:"busy,omitempty"` // the commands that have not come back
-	Did   []run            `json:"did,omitempty"`  // the ones that have, since the last listing
-	Here  map[string]int64 `json:"here,omitempty"` // the sessions at work here, and when last
-	Link  bool             `json:"link,omitempty"` // the folder is one by a link
+	Kept  map[string]int64 `json:"kept,omitempty"`  // until when a version that is written over is not news
+	Tell  []message        `json:"tell,omitempty"`  // what the hook after a command says
+	Slow  int64            `json:"slow,omitempty"`  // no listing before this time
+	Seen  int64            `json:"seen,omitempty"`  // the last listing
+	Busy  []run            `json:"busy,omitempty"`  // the commands that have not come back
+	Did   []run            `json:"did,omitempty"`   // the ones that have, since the last listing
+	Here  map[string]int64 `json:"here,omitempty"`  // the sessions at work here, and when last
+	Hears map[string]int64 `json:"hears,omitempty"` // those that have a hook after a command, and when last
+	Link  bool             `json:"link,omitempty"`  // the folder is one by a link
 
 	dir   string
 	until time.Time // when to leave the rest for the next command
@@ -149,8 +150,8 @@ func Before(ev Event) {
 	if ev.Command == "" || Reads(ev.Command) {
 		return
 	}
-	if store, err := open(); err == nil && goes.MatchString(ev.Command) {
-		os.WriteFile(startOf(store, ev), []byte(ev.Cwd), 0o600)
+	if store, err := open(); err == nil {
+		starts(store, ev)
 	}
 	each(ev, func(store string, c *checkout) {
 		if !c.restoredBy(ev.Command) {
@@ -186,16 +187,15 @@ func After(ev Event) string {
 	if err != nil {
 		return unusable(err)
 	}
-	// The hook after a command is given the folder that a cd in it led to.
-	if from, err := os.ReadFile(startOf(store, ev)); err == nil {
-		os.Remove(startOf(store, ev))
-		ev.Cwd, ev.Ends = string(from), ev.Cwd
+	if from := started(store, ev); from != "" {
+		ev.Cwd, ev.Ends = from, ev.Cwd
 	}
 	each(ev, func(store string, c *checkout) {
 		c.settle(ev, true)
 		if !ev.Goes {
 			c.done(ev)
 		}
+		c.Hears[sessionOf(ev.Session)] = time.Now().Unix()
 		said = append(said, c.told(ev.Session)...)
 		c.clear()
 		if c.names == nil { // what this one wrote can be gone before the next one starts
@@ -210,9 +210,45 @@ func After(ev Event) string {
 
 var goes = regexp.MustCompile(`\b(?:cd|pushd|popd)\b`)
 
-// startOf is where the folder that a command started in is noted until it comes back.
+// startOf is where the folder that a command started in is noted until it comes back: the hook
+// after it is given the one that a cd in it led to. Two of the same command take a line each.
 func startOf(store string, ev Event) string {
 	return filepath.Join(store, fmt.Sprintf(".from-%x", sha256.Sum256([]byte(ev.Session+"\x00"+ev.Command)))[:30])
+}
+
+func starts(store string, ev Event) {
+	if !goes.MatchString(ev.Command) || !filepath.IsAbs(ev.Cwd) || strings.Contains(ev.Cwd, "\n") {
+		return
+	}
+	if note, err := os.OpenFile(startOf(store, ev), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		note.WriteString(ev.Cwd + "\n")
+		note.Close()
+	}
+}
+
+func started(store string, ev Event) (from string) {
+	if !goes.MatchString(ev.Command) {
+		return ""
+	}
+	text, err := os.ReadFile(startOf(store, ev))
+	if err != nil {
+		return ""
+	}
+	rest, last, _ := cutLast(strings.TrimSuffix(string(text), "\n"), "\n")
+	if rest == "" || os.WriteFile(startOf(store, ev), []byte(rest+"\n"), 0o600) != nil {
+		os.Remove(startOf(store, ev))
+	}
+	if !filepath.IsAbs(last) {
+		return ""
+	}
+	return last
+}
+
+func cutLast(text, at string) (before, after string, found bool) {
+	if i := strings.LastIndex(text, at); i >= 0 {
+		return text[:i], text[i+len(at):], true
+	}
+	return "", text, false
 }
 
 // Agent names a helper of a session. What it makes is the session's; what it writes into a file
@@ -257,6 +293,7 @@ func Wrote(ev Event, path string, before []byte) {
 	ev.Command, ev.Cwd, ev.Said = "", filepath.Dir(path), ""
 	each(ev, func(store string, c *checkout) {
 		c.Here[ev.Session] = time.Now().Unix()
+		c.Hears[sessionOf(ev.Session)] = time.Now().Unix()
 		name, err := filepath.Rel(c.Top, path)
 		was, had := c.Files[name]
 		if err != nil || slices.Contains(strings.Split(name, "/"), ".git") || !had && rebuilt(name) {
@@ -386,6 +423,14 @@ func each(ev Event, work func(store string, c *checkout)) {
 		c.Files, c.Kept = renamed(c.Files, unescaped), renamed(c.Kept, unescaped)
 		if c.Here == nil {
 			c.Here = map[string]int64{}
+		}
+		if c.Hears == nil {
+			c.Hears = map[string]int64{}
+		}
+		for session, last := range c.Hears {
+			if start.Sub(time.Unix(last, 0)) > stays {
+				delete(c.Hears, session)
+			}
 		}
 		for session, last := range c.Here {
 			if start.Sub(time.Unix(last, 0)) > 12*time.Hour {
@@ -693,6 +738,7 @@ type loss struct {
 	told bool
 	near bool   // the command ran meanwhile, and nothing in it names the file
 	far  bool   // and most likely it was not that command, or nobody knows of any
+	lost bool   // the command works in a folder that nobody can tell
 	by   string // the session whose command took it, "" when nobody can say
 }
 
@@ -709,7 +755,7 @@ func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func()
 	have := c.Files[one.path]
 	one.most = int64(len(is)) < have.Size/2
 	lacks, sure = erased(was, is, took.Command, ran)
-	back := ran && discards.MatchString(took.Command) && !commits.MatchString(took.Command) && c.spots(took).inside(c.Top)
+	back := ran && discards.MatchString(took.Command) && !commits.MatchString(took.Command) && (one.lost || c.spots(took).inside(c.Top))
 	if have.Edit && (back || have.By != took.Session) {
 		held, ok := last()[one.path]
 		one.back = ok && back && bytes.Equal(plainEnds(is), plainEnds(held))
@@ -734,7 +780,7 @@ func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func()
 func (c *checkout) passed(ev Event, path string, before, is []byte, last func() map[string][]byte) {
 	if before != nil {
 		took, ran, named := c.whose(ev, path, false)
-		one := loss{path: path, by: took.Session, near: !named, far: !ran || !named && !c.likely(took, path)}
+		one := loss{path: path, by: took.Session, near: !named, far: !ran || !named && !c.likely(took, path), lost: ran && c.spots(took).lost}
 		if gone, sure := c.lacks(&one, before, took, ran, last); gone {
 			// Its own maker has just read the file.
 			one.told = sure && (ran && !c.meant(took, path, c.Files[path], one) || !ran && one.edit && c.Files[path].By != ev.Session && !c.throwaway())
@@ -789,7 +835,7 @@ func (c *checkout) settle(ev Event, after bool) {
 		}
 		c.found[path] = now
 		took, ran, named := c.whose(ev, path, after)
-		one := loss{path: path, by: took.Session, near: !named, far: !ran || !named && !c.likely(took, path)}
+		one := loss{path: path, by: took.Session, near: !named, far: !ran || !named && !c.likely(took, path), lost: ran && c.spots(took).lost}
 		switch {
 		case err != nil:
 			one.gone = true
@@ -853,7 +899,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 		size, soon := c.Files[one.path].Size, now < c.Kept[one.path]
 		// Nobody can say that this command did it. To blame it could make its agent put the old
 		// version back over what the other one has written since.
-		unclear := one.far && !one.back
+		unclear := one.far && (!one.back || one.lost)
 		owner := strings.TrimPrefix(c.Files[one.path].By, nobody)
 		_, here := c.Here[owner]
 		switch {
@@ -862,11 +908,11 @@ func (c *checkout) keep(ev Event, lost []loss) {
 				c.forget(one.path)
 			}
 			continue
-		case unclear && owner != "" && owner != one.by && (here || !one.gone) && one.told:
+		case unclear && owner != "" && owner != one.by && c.hears(owner) && (here || !one.gone) && one.told:
 			next[one.path] = nobody
 			to := whom{owner, !one.gone}
 			owners[to] = append(owners[to], one.path)
-		case unclear && one.edit && !one.gone && (owner != "" || one.by == ""):
+		case unclear && one.edit && !one.gone && (owner != "" && c.hears(owner) || owner == "" && one.by == ""):
 			quiet = append(quiet, one.path)
 		case one.told && !shown && (one.gone || one.most || one.edit || one.back || !soon):
 			if one.edit {
@@ -874,7 +920,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 			}
 			to := whom{one.by, one.edit && !one.gone}
 			tell[to] = append(tell[to], one.path)
-			named[one.by] = named[one.by] || !one.near || one.back
+			named[one.by] = named[one.by] || !one.near || one.back && !one.lost
 		case one.edit && !one.told:
 			quiet = append(quiet, one.path)
 			continue
@@ -959,6 +1005,11 @@ func (c *checkout) whose(ev Event, path string, after bool) (took Event, ran, na
 	var others []Event
 	var near *Event
 	for _, one := range c.Busy {
+		// Nothing says when a command is over whose agent has no hook after it. What it wrote is
+		// in the copy already.
+		if was := c.Files[path]; !c.hears(one.By) && one.By == was.By && one.From < was.Ctime {
+			continue
+		}
 		if one.By != ev.Session || !after { // some agents have no hook after a command
 			others = append(others, Event{Session: one.By, Command: one.Command, Cwd: one.Cwd})
 		}
@@ -978,12 +1029,24 @@ func (c *checkout) whose(ev Event, path string, after bool) (took Event, ran, na
 	case near != nil:
 		return *near, true, true
 	case !after && len(others) == 1:
-		return others[0], true, sweeps.MatchString(others[0].Command)
+		return others[0], true, c.sweeps(others[0])
 	}
 	if !after {
 		return Event{}, false, false // nobody knows of one that did
 	}
-	return ev, true, sweeps.MatchString(ev.Command)
+	return ev, true, c.sweeps(ev)
+}
+
+// hears reports whether a message can reach an agent: Codex and agy can be set up with the hook
+// before a command only.
+func (c *checkout) hears(agent string) bool {
+	_, ok := c.Hears[sessionOf(agent)]
+	return ok
+}
+
+// sweeps reports a command that goes over the whole checkout without a name.
+func (c *checkout) sweeps(ev Event) bool {
+	return sweeps.MatchString(ev.Command) && !c.spots(ev).lost && (c.names != nil || c.spots(ev).inside(c.Top))
 }
 
 // likely reports whether a command that does not name a file can still be what changed it: it
@@ -1691,7 +1754,8 @@ func (c *checkout) maker(path string, at int64, agent string) string {
 			continue
 		}
 		ran = append(ran, one.By)
-		if file, folder := c.points(Event{Command: one.Command, Cwd: one.Cwd}, path); file {
+		// The way back is a script of the store, which names no file.
+		if file, folder := c.points(Event{Command: one.Command, Cwd: one.Cwd}, path); file || strings.Contains(one.Command, filepath.Join(c.dir, "taken")+"/") {
 			named = append(named, one.By)
 		} else if folder {
 			near = append(near, one.By)

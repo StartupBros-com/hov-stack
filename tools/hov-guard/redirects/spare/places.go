@@ -125,9 +125,9 @@ func spotsOf(command, cwd string) *spots {
 	return s
 }
 
-// inside reports whether a git in the command can be one of this checkout.
+// inside reports whether a git in the command is one of this checkout.
 func (s *spots) inside(top string) bool {
-	return s.lost || s.over(top) || s.exact[top] ||
+	return s.over(top) || s.exact[top] ||
 		slices.ContainsFunc(s.in, func(dir string) bool { return strings.HasPrefix(dir+"/", top+"/") })
 }
 
@@ -183,6 +183,9 @@ func (s *spots) has(top, path string, whole bool) (file, folder bool) {
 		if along(names, full) {
 			note(names, len(names))
 		}
+	}
+	if s.lost && !whole { // the rest could be about a folder anywhere
+		return file, folder
 	}
 	for _, names := range s.ends {
 		for at := from; at+len(names) <= len(full); at++ {

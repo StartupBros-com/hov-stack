@@ -134,7 +134,9 @@ func parts(command string) (all []part) {
 	syntax.Walk(file, func(node syntax.Node) bool {
 		switch x := node.(type) {
 		case *syntax.FuncDecl:
-			functions[x.Name.Value] = true
+			if x.Name != nil {
+				functions[x.Name.Value] = true
+			}
 		case *syntax.BinaryCmd:
 			if end := x.X.End().Offset(); (x.Op == syntax.Pipe || x.Op == syntax.PipeAll) && end > piped {
 				all, piped = append(all, part{text: text(x.X), loose: true}), end
