@@ -1055,7 +1055,10 @@ func (c *checkout) sweeps(ev Event) bool {
 		if len(one.words) == 0 || one.words[0] != "rm" && one.words[0] != "shred" && one.words[0] != "trash" {
 			continue
 		}
-		for _, word := range arguments(one.call) { // none for a word with an expansion in it
+		for _, word := range one.words[1:] { // "" for one with an expansion in it
+			if word == "" {
+				continue
+			}
 			word, from := atHome(word), at.in
 			if filepath.IsAbs(word) {
 				from = []string{"/"}

@@ -2387,6 +2387,7 @@ func TestTheWholeCheckoutByName(t *testing.T) {
 		{"cd ELSE; ls TOP; X=1 rm -rf TOP 2>&1", true},
 		{"ls TOP; rm -rf PARENT/old PARENT", true},
 		{"rm -rf shop", true},
+		{"d=TOP; rm -rf -- \"$d\"", true},
 		{"cd TOP/.. && rm -rf ./shop", true},
 		{"cd TOP && rm -f ELSE/log && python3 x.py", false},
 		{"ls TOP; python3 TOP/x.py", false},
@@ -2423,6 +2424,10 @@ func TestAnRmThatIsNone(t *testing.T) {
 		"cd \"$(mktemp -d)\" && rm -rf ..",
 		"rm -rf \"$X/..\"",
 		"rm -rf TOP-old TOP2",
+		"cd TOP && rm -rf \"$(cd TOP && pwd)/dist\"",
+		"cd TOP && rm -f \"$(ls TOP | head -1)\"",
+		"cd TOP && rm -f \"${X:-/}\"log",
+		"TMPDIR=TOP rm -f /tmp/x",
 	} {
 		c := &checkout{Top: "/srv/work/shop"}
 		if c.sweeps(Event{Session: "s", Command: strings.ReplaceAll(command, "TOP", c.Top), Cwd: "/srv/work"}) {
