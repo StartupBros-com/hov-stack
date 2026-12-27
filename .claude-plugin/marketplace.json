@@ -341,13 +341,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-guard",
-        "sha": "0d9281a05a830087261e95b6036f7455156ca5cd"
+        "sha": "a6b61f89d3a6a0a2dd632090827d37d1e52cccce"
       },
       "description": "Stops an agent from destroying what you can't get back: your home folder, a server, and a database when the agent types the command. Small files git doesn't hold, such as .env, are copied as you work in a project; if one is deleted or mostly wiped, the agent is told how to restore it. Everyday deletes go straight through. A terraform apply needs a saved plan first. No model call, works with bypassPermissions on. It prevents accidents; it is not a sandbox.",
       "metadata": {
-        "version": "0.1.5",
-        "releaseId": 497420106,
-        "releaseTag": "hov-guard--v0.1.5"
+        "version": "0.1.6",
+        "releaseId": 499200666,
+        "releaseTag": "hov-guard--v0.1.6"
       },
       "card": {
         "tagline": "Claude Code, Codex, omp and agy \u00b7 Linux, macOS, WSL",
