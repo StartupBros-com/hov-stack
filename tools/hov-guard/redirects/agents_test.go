@@ -242,21 +242,22 @@ func TestAfterTheLine(t *testing.T) {
 func TestOmpCells(t *testing.T) {
 	p, home := install(t), os.Getenv("HOME")
 	for command, stops := range map[string]bool{
-		`python3 -c 'sh("dd if=/dev/zero of=/dev/sda")'`:          true,
-		`python3 -c 'sh(command="find ` + home + ` -delete")'`:    true,
-		`node -e 'await sh("find ` + home + ` -delete")'`:         true,
-		"node -e 'await sh`mkfs.ext4 /dev/sda && echo ${x}`'":     true,
-		"node -e 'await sh`ls ${x} && rm -r ${y}`'":               false, // checked when it runs
-		`python3 -c 'sh("ls"); print("sh(\"mkfs /dev/sda\")")'`:   false,
-		`python3 -c '# sh("mkfs.ext4 /dev/sda")'`:                 false,
-		`python3 -c 'sh("""mkfs.ext4 /dev/sda""")'`:               true,
-		"node -e 'print(`out: ${await sh`mkfs.ext4 /dev/sda`}`)'": true,
-		"node -e 'print(`out: ${await sh(\"ls\")}`)'":             false,
-		`python3 -c 'print(f"{sh("mkfs.ext4 /dev/sda")}")'`:       true,
-		"node -e 'if (x) { // sh(\"mkfs.ext4 /dev/sda\")\n}'":     false,
-		"node -e '// sh`mkfs.ext4 /dev/sda`\nsh(\"ls\")'":         false,
-		"node -e 'print(\"sh`mkfs.ext4 /dev/sda`\")'":             false,
+		`python3 -c 'sh("rm -r {home}")'`:                             true,
+		`python3 -c 'sh(command="find {home} -delete")'`:              true,
+		`node -e 'await sh("find {home} -delete")'`:                   true,
+		"node -e 'await sh`find {home} -delete && echo ${x}`'":        true,
+		"node -e 'await sh`ls ${x} && rm -r ${y}`'":                   false, // checked when it runs
+		`python3 -c 'sh("ls"); print("sh(\"find {home} -delete\")")'`: false,
+		`python3 -c '# sh("find {home} -delete")'`:                    false,
+		`python3 -c 'sh("""find {home} -delete""")'`:                  true,
+		"node -e 'print(`out: ${await sh`find {home} -delete`}`)'":    true,
+		"node -e 'print(`out: ${await sh(\"ls\")}`)'":                 false,
+		`python3 -c 'print(f"{sh("find {home} -delete")}")'`:          true,
+		"node -e 'if (x) { // sh(\"find {home} -delete\")\n}'":        false,
+		"node -e '// sh`find {home} -delete`\nsh(\"ls\")'":            false,
+		"node -e 'print(\"sh`find {home} -delete`\")'":                false,
 	} {
+		command = strings.ReplaceAll(command, "{home}", home)
 		got := p.in("--hook", map[string]any{"hook_event_name": "PreToolUse", "session_id": "s-1", "cwd": "/usr", "tool_name": "Bash", "harness": "omp", "tool_input": map[string]any{"command": command}})
 		if strings.Contains(got, `"permissionDecision":"deny"`) != stops {
 			t.Errorf("%s: %s", command, got)
