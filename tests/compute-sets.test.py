@@ -793,7 +793,7 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.assertEqual({p: p.stat().st_mtime_ns for p in before}, before, "only what was missing ran")
 
     def test_a_spent_credit_buys_nothing(self):
-        for name, change in (("used", {"usd": 96}), ("held", {"usd": 10, "held": 86}), ("old", {"usd": 10, "at": time.time() - 2 * 86400})):
+        for name, change in (("used", {"usd": 96}), ("nearly", {"usd": 94.9}), ("held", {"usd": 10, "held": 86}), ("old", {"usd": 10, "at": time.time() - 2 * 86400})):
             with self.subTest(name):
                 self.azure_credit(used=0)
                 self.used(**change)

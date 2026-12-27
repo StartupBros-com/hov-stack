@@ -382,7 +382,8 @@ class Vast:
 class Azure:
     """CPU machines on the credit. Each is alone in a resource group named before it is made, so a lost
     answer is settled by name and deleting the group leaves nothing behind."""
-    guard, user, cards, total = None, "pool", False, 0
+    guard, user, cards, total, limit = None, "pool", False, 0, None
+    above, least = None, 0.0  # dollars: of the credit over what is kept back, and for one lease of the cheapest machine
     SERIES = (("F", "als_v7", 2, 1.3), ("D", "als_v7", 2, 1.3), ("D", "as_v7", 4, 1.3), ("D", "als_v6", 2, 1.1), ("D", "as_v6", 4, 1.1))
 
     def __init__(self, venue):
@@ -419,6 +420,7 @@ class Azure:
             n, speed, series = sizes[size]
             found[size, region] = {"offer": f"{size}@{region}", "host": f"{series}@{region}", "model": f"Azure {series}", "amount": n,
                                    "usd_h": price, "where": region, "speed": speed}
+        self.least = min([o["usd_h"] for o in found.values()], default=0) * LEASE / 3600
         return list(found.values()), []
 
     def _group(self, spec, nonce):
@@ -478,7 +480,9 @@ class Azure:
 
     @contextlib.contextmanager
     def room(self, again=None):
-        yield None, {}
+        """What the credit above its reserve can carry for one lease, in $/h. Not asked of a machine that is started again:
+        that is for the results on it."""
+        yield None if again or self.above is None else self.above * 3600 / LEASE, {}
 
     def settle(self, answers):
         pass
@@ -503,7 +507,8 @@ class Azure:
         if time.time() - entry.get("read_at", 0) > pool.AZURE_COST_STALE:
             return f"what is left of the {name} credit could not be read just now ({'; '.join(got['errors'])}), and {card}"
         kept = entry["whole"] * pool.AZURE_RESERVE
-        if entry["usd"] <= kept:
+        self.above = entry["usd"] - kept
+        if self.above <= self.least:  # not one more machine
             return (f"the {name} credit is spent but for ${entry['usd']:,.2f}, counting what runs there now, and {card}; "
                     f"${kept:,.2f} is kept back because its report runs a day late")
         return None
@@ -1121,6 +1126,8 @@ class Keeper:
         """Why nothing is bought or started, and what would change it."""
         v = self.vendor
         why = f"waiting {what} at ${usd_h:.2f}/h: "
+        if v.limit is None:
+            return why + f"the credit left there does not cover {pool.span(LEASE)} of it"
         if usd_h > v.limit:
             return why + f"this account's credit and automatic refills carry ${v.limit:.2f}/h in all. It takes a larger refill or one that works, or `down` and a cheaper machine"
         return why + (f"rentals on this account cost ${v.burning:.2f}/h of the ${v.limit:.2f}/h that its credit and automatic refills carry. When the "

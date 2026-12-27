@@ -283,7 +283,7 @@ compute-pool down liver
 - **`--count` and `--cores` are the whole set.** Twice the machines cost the same for the same list and finish sooner, up to the point where starting them takes longer than their share of the work; the set does not buy past that point.
 - **On a set made by `up`, `each NAME units.txt -- ...` runs a list on the machines you have.** For a service that uses little CPU, say `--idle off`, and `down` it yourself.
 - `--datacenter` keeps data that is not ours to show off private hosts. `.env`, `.git` and key files in a kit stay home; put no secret on a rented machine.
-- **Processor work that can wait and fits machines of 64 threads or fewer: add `--venue azure` while its credit lasts.** The same work takes 5 to 7 times as many dollars there (2026-12-27), but they are credit that expires, and vast is cash. When the credit is spent the set stops buying, lets what runs finish and ends its machines: type the command again with `--venue vast`, and only what is missing runs. Urgent work, or more than a few hundred threads at once, goes to vast, which is what you get without `--venue`.
+- **Processor work that can wait and fits machines of 64 threads or fewer: add `--venue azure` while its credit lasts.** The same work takes 5 to 7 times as many dollars there (2026-12-27), but they are credit that expires, and vast is cash. When the credit is spent, `each` lets what runs finish, ends its machines and says so: type the command again with `--venue vast`, and only what is missing runs. A set made by `up` is yours to `down`. Urgent work, or more than a few hundred threads at once, goes to vast, which is what you get without `--venue`.
 
 ### A job with a time limit — `compute-pool run`
 
