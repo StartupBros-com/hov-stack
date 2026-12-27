@@ -234,7 +234,36 @@ def shared(name, age, read):
         return value, at
 
 
-class Vast:
+class Asked:
+    """What the keepers on this host asked a vendor for that its last reading cannot show yet."""
+    remembers = 900
+
+    def unseen(self, asked, again):
+        t = time.time()
+        return sum(a["usd_h"] for key, a in asked.items() if key != again and (a["made"] > self.read_at if a["made"] else t - a["at"] < 120 / RUSH))
+
+    def settle(self, answers):
+        """`answers`: for each thing noted, whether it may have been made or started."""
+        with self._asked() as asked:
+            for k, made in answers.items():
+                if k in asked and made:  # one asked to start is listed as stopped until its host has it up
+                    asked[k]["made"] = time.time() + (120 / RUSH if k.startswith("start-") else 0)
+                else:
+                    asked.pop(k, None)
+
+    @contextlib.contextmanager
+    def _asked(self):
+        path = between_keepers() / f"{self.venue['name']}-asked.json"
+        with held(path.with_suffix(".lock")):
+            try:
+                asked = {k: a for k, a in json.loads(path.read_text(encoding="utf-8")).items() if time.time() - a["at"] < self.remembers}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                asked = {}
+            yield asked
+            write_json(path, asked)
+
+
+class Vast(Asked):
     guard, user, cards, total, burning, limit, read_at = "vast", "root", True, 0, 0.0, None, 0
 
     def __init__(self, venue):
@@ -342,30 +371,9 @@ class Vast:
             self.limit = None
         with self._asked() as asked:
             t = time.time()
-            unseen = sum(a["usd_h"] for key, a in asked.items() if key != again and (a["made"] > self.read_at if a["made"] else t - a["at"] < 120 / RUSH))
             new = {}
-            yield None if self.limit is None else self.limit - self.burning - unseen, new
+            yield None if self.limit is None else self.limit - self.burning - self.unseen(asked, again), new
             asked.update({k: {"usd_h": usd, "at": t, "made": None} for k, usd in new.items()})
-
-    def settle(self, answers):
-        """`answers`: for each thing noted, whether it may have been made or started."""
-        with self._asked() as asked:
-            for k, made in answers.items():
-                if k in asked and made:  # one asked to start is listed as stopped until its host has it up
-                    asked[k]["made"] = time.time() + (120 / RUSH if k.startswith("start-") else 0)
-                else:
-                    asked.pop(k, None)
-
-    @contextlib.contextmanager
-    def _asked(self):
-        path = between_keepers() / f"{self.venue['name']}-asked.json"
-        with held(path.with_suffix(".lock")):
-            try:
-                asked = {k: a for k, a in json.loads(path.read_text(encoding="utf-8")).items() if time.time() - a["at"] < 900}
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                asked = {}
-            yield asked
-            write_json(path, asked)
 
     def broke(self, age):
         """The balance, when it is too low for anything to run; else None. A failed read is no reason to wait."""
@@ -375,15 +383,16 @@ class Vast:
             return None
         return credit if credit < BROKE else None
 
-    def dry(self):
+    def dry(self, known):
         return None  # nothing runs past the balance here
 
 
-class Azure:
+class Azure(Asked):
     """CPU machines on the credit. Each is alone in a resource group named before it is made, so a lost
     answer is settled by name and deleting the group leaves nothing behind."""
     guard, user, cards, total, limit = None, "pool", False, 0, None
-    above, least = None, 0.0  # dollars: of the credit over what is kept back, and for one lease of the cheapest machine
+    above, cheapest, read_at = None, 0.0, 0  # dollars of the credit over what is kept back; the cheapest offer, in $/h
+    remembers = 3 * 3600  # the reading of the credit may be over an hour old
     SERIES = (("F", "als_v7", 2, 1.3), ("D", "als_v7", 2, 1.3), ("D", "as_v7", 4, 1.3), ("D", "als_v6", 2, 1.1), ("D", "as_v6", 4, 1.1))
 
     def __init__(self, venue):
@@ -420,7 +429,7 @@ class Azure:
             n, speed, series = sizes[size]
             found[size, region] = {"offer": f"{size}@{region}", "host": f"{series}@{region}", "model": f"Azure {series}", "amount": n,
                                    "usd_h": price, "where": region, "speed": speed}
-        self.least = min([o["usd_h"] for o in found.values()], default=0) * LEASE / 3600
+        self.cheapest = min([o["usd_h"] for o in found.values()], default=0)
         return list(found.values()), []
 
     def _group(self, spec, nonce):
@@ -480,18 +489,18 @@ class Azure:
 
     @contextlib.contextmanager
     def room(self, again=None):
-        """What the credit above its reserve can carry for one lease, in $/h. Not asked of a machine that is started again:
-        that is for the results on it."""
-        yield None if again or self.above is None else self.above * 3600 / LEASE, {}
-
-    def settle(self, answers):
-        pass
+        """What the credit above its reserve can carry for one lease, in $/h, less what was asked for since it was read."""
+        with self._asked() as asked:
+            t, new = time.time(), {}
+            yield None if self.above is None else self.above * 3600 / LEASE - self.unseen(asked, again), new
+            asked.update({k: {"usd_h": usd, "at": t, "made": None} for k, usd in new.items()})
 
     def broke(self, age):
         return None
 
-    def dry(self):
-        """In words, that the credit is spent; else None. Nothing stops there by itself: from then on the card pays."""
+    def dry(self, known):
+        """In words, that the credit is spent; else None. Nothing stops there by itself: from then on the card pays.
+        `known`: the $/h of the cheapest machine this set has, for as long as no offers were read."""
         held, name = [c for c in self.venue.get("credit") or [] if c.get("since")], self.venue["name"]
         if not held:
             return None  # the host has not said what there is
@@ -507,8 +516,8 @@ class Azure:
         if time.time() - entry.get("read_at", 0) > pool.AZURE_COST_STALE:
             return f"what is left of the {name} credit could not be read just now ({'; '.join(got['errors'])}), and {card}"
         kept = entry["whole"] * pool.AZURE_RESERVE
-        self.above = entry["usd"] - kept
-        if self.above <= self.least:  # not one more machine
+        self.above, self.read_at = entry["usd"] - kept, entry["read_at"]
+        if self.above <= (self.cheapest or known) * LEASE / 3600:  # not one more machine
             return (f"the {name} credit is spent but for ${entry['usd']:,.2f}, counting what runs there now, and {card}; "
                     f"${kept:,.2f} is kept back because its report runs a day late")
         return None
@@ -1017,7 +1026,7 @@ class Keeper:
         if broke is not None:
             self.once("broke", f"the {self.spec['venue']} balance is ${broke:.2f}: everything there is stopped until it is topped up", every=3600)
         self.st["broke"] = broke
-        dry = self.st["dry"] = self.vendor.dry()
+        dry = self.st["dry"] = self.vendor.dry(min([m["usd_h"] for m in self.machines.values() if m.get("usd_h")], default=0))
         if dry:
             self.once("dry", f"{dry}. Nothing more is started there", every=3600)
         ready = self.having("ready")
@@ -1090,7 +1099,7 @@ class Keeper:
                     self.end(k, "no answer for 24 h" if m.get("hushed") else "stopped for 24 h")
             elif unkept and m["phase"] == "ready" and t - unkept["since"] > HOME_LIMIT / RUSH and not m.get("running") and not m.get("queued"):
                 m["holds"] = self.put_down(k, f"results cannot be written here ({unkept['why']}), and are still on it")
-            elif m["phase"] == "ready" and not m.get("silent") and not self.on(k) and (not self.pending or dry):
+            elif m["phase"] == "ready" and not m.get("silent") and not self.on(k) and (not self.pending or dry and not m.get("holds")):
                 rested = min(m.get("idle", 0), (t - self.spec["wake"]) * RUSH)
                 if self.spec.get("once") and self.units:
                     self.end(k, "nothing left for it to do")
@@ -1105,7 +1114,7 @@ class Keeper:
         """Ask for a stopped machine again. The vendor's complaint, "" for none; None when the account has no room for it now."""
         t, key = time.time(), f"start-{m['id']}"
         with self.vendor.room(again=key) as (room, new):
-            fits = room is None or (m["usd_h"] or 0) <= room
+            fits = room is None or (m["usd_h"] or 0) <= room or bool(self.st.get("dry"))  # then it is for the results on it
             if fits:
                 new[key] = m["usd_h"] or 0
         if not fits:
@@ -1127,7 +1136,7 @@ class Keeper:
         v = self.vendor
         why = f"waiting {what} at ${usd_h:.2f}/h: "
         if v.limit is None:
-            return why + f"the credit left there does not cover {pool.span(LEASE)} of it"
+            return why + f"the credit left there does not cover {LEASE // 3600} hours of it"
         if usd_h > v.limit:
             return why + f"this account's credit and automatic refills carry ${v.limit:.2f}/h in all. It takes a larger refill or one that works, or `down` and a cheaper machine"
         return why + (f"rentals on this account cost ${v.burning:.2f}/h of the ${v.limit:.2f}/h that its credit and automatic refills carry. When the "
@@ -1149,7 +1158,10 @@ class Keeper:
     def give_up(self, k, why):
         m = self.machines[k]
         booted = m["phase"] == "booting"
-        if m.get("hushed") and (not booted or all(o.get("silent") for _, o in self.having("ready"))):
+        if m.get("holds"):
+            if self.put_down(k, why):
+                m["stuck"] = time.time()
+        elif m.get("hushed") and (not booted or all(o.get("silent") for _, o in self.having("ready"))):
             if self.put_down(k, why) and not booted:  # it never ran again, or nobody answers: nothing says that it is dead
                 m["stuck"] = time.time()
         elif m.get("was_ready") and not self.spec.get("once"):
@@ -1275,7 +1287,7 @@ class Keeper:
     @property
     def spent(self):
         """The credit is, and nothing that a machine still holds would be lost with it."""
-        return self.st.get("dry") and not self.st["on"] and not self.st.get("not_kept") and not any(m.get("hushed") or m.get("holds") for m in self.machines.values())
+        return self.st.get("dry") and not self.st["on"] and not (self.st.get("not_kept") and self.machines) and not any(m.get("hushed") or m.get("holds") for m in self.machines.values())
 
     def verdict(self):
         """What the set comes to, once it has come to something. Asked before anything is bought."""

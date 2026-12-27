@@ -124,7 +124,9 @@ AZURE = textwrap.dedent('''\
         (home / "bin/nvidia-smi").write_text("#!/bin/sh\\nexit 9\\n"); (home / "bin/nvidia-smi").chmod(0o755)
     elif a[:2] == ["vm", "deallocate"]:
         if w.pop("deaf_stop", None) is None: mine()["actual_status"] = "deallocated"
-    elif a[:2] == ["vm", "start"]: mine()["actual_status"] = "running"
+    elif a[:2] == ["vm", "start"]:
+        if w.get("full"): sys.exit("(AllocationFailed) no capacity")
+        mine()["actual_status"] = "running"
     elif a[0] == "rest":
         at, url = "/subscriptions/sub/resourceGroups/%s/x", opt("--url")
         if "/resourcegroups?" in url: value = [{"name": g, "tags": t, "properties": {}} for g, t in groups.items()]
@@ -848,14 +850,35 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         out.chmod(0o500)
         self.until(lambda: self.state().get("not_kept"), "a result with nowhere to go")
         self.used(96)
-        self.assertIn("results cannot be written here", self.cli("wait", "s", ok=None))
-        self.assertEqual([m["actual_status"] for m in self.world()["machines"].values()], ["deallocated"], "its disk is kept")
+
+        def kept(said, why):
+            self.assertIn(why, said)
+            self.assertEqual([m["actual_status"] for m in self.world()["machines"].values()], ["deallocated"], "its disk is kept")
+            self.assertEqual(self.state()["state"], "stopped")
+        kept(self.cli("wait", "s", ok=None), "results cannot be written here")
+        kept(self.cli(*asked, "--", "sleep 3; echo {} > $OUT/a", ok=None), "results cannot be written here")  # nothing was mended
         out.chmod(0o700)
+        self.world(full=True)
+        kept(self.cli(*asked, "--", "sleep 3; echo {} > $OUT/a", ok=None), "it does not start")
+        self.world(full=False)
         said = self.cli(*asked, "--", "sleep 3; echo {} > $OUT/a", ok=None)
         home = len(self.results())
         self.assertGreater(home, 0, said)
         self.assertIn(f"{3 - home} units are left", said)
         self.assertEqual((self.world()["machines"], len(self.calls("vm", "create"))), ({}, 1))
+
+    def test_machines_on_azure_are_counted_against_the_credit_before_it_shows_them(self):
+        self.azure_credit(used=94.8)  # $0.20 over what is kept back, and one machine takes $0.16 of it for one lease
+        self.cli("up", "k", "--venue", "azure", "--cores", "40", "--at-least", "4", "--idle", "off")
+        time.sleep(4)
+        self.assertEqual(len(self.calls("vm", "create")), 1, self.log())
+        self.assertIn("the credit left there does not cover 2 hours of it", self.log())
+        self.used(10)
+        self.cli("up", "m", "--venue", "azure", "--cores", "12", "--at-least", "4", "--idle", "1m")
+        self.until(lambda: self.state("m")["state"] == "stopped" and len(self.state("m")["machines"]) == 3, "three, stopped for idling", 60)
+        self.used(94.9)
+        self.assertIn("credit is spent but for", self.cli("up", "m", ok=None))
+        self.assertEqual(self.calls("vm", "start"), [], "not enough for one of them")
 
     def test_a_lost_answer_never_buys_a_second_machine(self):
         self.world(create=["lost"])
