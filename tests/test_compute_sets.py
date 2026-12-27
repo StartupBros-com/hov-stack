@@ -86,7 +86,7 @@ VASTAI = textwrap.dedent('''\
     elif a[:2] == ["stop", "instance"]:
         halt(a[2]); w["machines"][a[2]].update(intended_status="stopped", cur_state="stopped", actual_status="exited"); save()
     elif a[:2] == ["start", "instance"]:
-        if w["credit"] > 0: w["machines"][a[2]].update(intended_status="running", cur_state="running", actual_status="running"); save()
+        if w["credit"] > 0 and not w.get("taken"): w["machines"][a[2]].update(intended_status="running", cur_state="running", actual_status="running"); save()
     elif a[:2] == ["label", "instance"]:
         w["machines"][a[2]]["label"] = a[3]; save()
     else:
@@ -616,6 +616,30 @@ class Sets(unittest.TestCase):
         out = self.cli("down", "s")
         self.assertIn("ended", out)
         self.assertEqual(self.world()["machines"], {})
+
+    def test_a_list_starts_as_many_stopped_machines_as_it_needs(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "3")
+        self.until(lambda: len(self.having("ready")) == 3, "three ready")
+        self.cli("each", "s", self.units(9), "--", "sleep 0.2")
+        self.until(lambda: self.state()["state"] == "stopped", "all three resting")
+        self.assertEqual(self.calls("start", "instance"), [])
+        self.cli("each", "s", "--", "echo one more")
+        self.until(lambda: self.state()["state"] == "stopped", "resting again")
+        self.assertEqual(len({c[3] for c in self.calls("start", "instance")}), 1)
+        self.cli("up", "s", "--count", "4", "--idle", "off")
+        self.until(lambda: len(self.having("ready")) == 4, "all three back, and a fourth")
+        self.assertEqual(len(self.calls("create", "instance")), 4)
+
+    def test_a_card_that_went_to_someone_else_is_replaced_and_its_disk_kept(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m")
+        self.until(lambda: self.state()["state"] == "stopped", "stopped for idling")
+        self.world(taken=True)
+        self.cli("up", "s", "--idle", "off", "--detach")
+        self.until(lambda: self.having("ready"), "another machine")
+        self.assertIn("rented to someone else", self.log())
+        self.assertEqual((len(self.world()["machines"]), self.calls("destroy", "instance")), (2, []))
 
     def test_a_command_that_fails_does_not_cost_someone_their_machines(self):
         self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "off")

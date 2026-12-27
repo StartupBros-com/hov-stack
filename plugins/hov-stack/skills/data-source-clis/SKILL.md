@@ -262,7 +262,7 @@ Agents should spell reads as `wacli --store <store> --read-only --json ...`, wit
 
 1. **Our own machines cost nothing.** Where the host has `fleet`, `fleet --gpu cuda --gpu-mem 20G` or `fleet --cores 32 --mem 64G` names the one that can take the job now. Time one piece there.
 2. **A list of pieces that do not wait for each other** (seeds, cases, configurations): `compute-pool each`. It rents the machines, tries one before it buys the rest, spreads the list, brings every result home and ends the machines.
-3. **Machines you go on using** (training, a model server, a runner of your own): `compute-pool up`. It rents them, prints the ssh config, stops one that does nothing for 15 minutes with its disk kept for a day, and starts it again when you type `up` again.
+3. **Machines you go on using** (training, a model server, a runner of your own): `compute-pool up`. It rents them, prints the ssh config, stops one that does nothing for 15 minutes with its disk kept for a day, and starts it again when you type `up` or give it a list.
 4. **One command that credit already pays for**: `compute-pool run`, on Colab's subscription or an Azure A100 or T4.
 5. **Judge the next batch by what the last one bought.** `each` prints the cost of a finished piece as it goes. `compute-pool prices --gpu H100 --duration 2h` (or `--cores 64`) compares venues, and `compute-pool ls --days 3` shows what each campaign spends, Azure model calls included.
 
@@ -278,7 +278,7 @@ compute-pool down liver
 ```
 
 - **Start `each` in the background and go on with something else.** It returns when the list is done or when it needs you: the setup failed, or the first pieces all failed. `wait NAME` picks it up again from any session, and a keeper carries on when your shell or session ends.
-- **One line of the file is one piece.** It starts in `~/kit` and writes to `$OUT`, which comes home whole as `--out/<line>/` with `log` and `rc`. Exit status 0 means done; anything else is tried once more. Typing the command again runs only what is missing, and new lines are added to a list that is still running.
+- **One line of the file is one piece.** It starts in `~/kit` and writes to `$OUT`, which comes home whole as `--out/<line>/` with `log` and `rc`. Exit status 0 means done; anything else is tried once more. Typing the command again runs only what is missing, and new lines are added to a list that is still running. The kit is copied when you type the command, so edit it freely; to use the new version, type the command again, which drops what had not finished.
 - **A piece longer than about 20 minutes** should write its state to `$OUT/save` and start from what it finds there: that folder comes home every 2 minutes and goes along if the piece has to move.
 - **`--count` and `--cores` are the whole set.** Twice the machines cost the same for the same list and finish sooner, up to the point where starting them takes longer than their share of the work; the set does not buy past that point.
 - **On a set made by `up`, `each NAME units.txt -- ...` runs a list on the machines you have.** For a service that uses little CPU, say `--idle off`, and `down` it yourself.

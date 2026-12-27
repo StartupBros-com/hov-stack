@@ -1,7 +1,7 @@
 ## Highlights
 
 - `compute-pool each NAME units.txt --gpu RTX_5090 --count 24 -- ./search {}` runs a list of commands on rented machines. It tries one machine first, spreads the list, brings every result home and ends the machines.
-- `compute-pool up NAME --gpu RTX_5090` rents machines you go on using. An idle one is stopped with its disk kept for a day, and `up` starts it again.
+- `compute-pool up NAME --gpu RTX_5090` rents machines you go on using. An idle one is stopped with its disk kept for a day, and `up` or a new list starts it again.
 - `compute-pool run --venue vast` rents one machine for one command.
 
 ## Details

@@ -1323,18 +1323,26 @@ State is under `~/.local/state/compute-pool/sets/NAME/`: `spec.json`, `state.jso
 
 | What happens | What the keeper does |
 |---|---|
-| A new set | Buys one machine. Buys the rest when its setup and first unit have worked, or that unit has run 5 minutes. Buys no machine that would start after the list is done. |
+| A new set | Buys one machine. Buys the rest when its setup and first unit have worked, or that unit has run 5 minutes. Buys no machine that would start after the list is done. Two setups that fail in a row, or four machines that never answer, end the buying (twice that once one has worked). |
 | Which machine | Price, with the image download spread over 3 hours, by a rough speed for the CPU. Once units have finished, by what each model did on this list. A host that failed is left out for a day. |
-| A create without a clear answer | The attempt is written down first and sent once. The vendor's list decides; nothing else is bought for that place until three reads over 4 minutes agree. A refused create that left a machine, and a second machine for one ask, are deleted. |
+| A create without a clear answer | The attempt is written down first and sent once. The vendor's list decides; nothing else is bought for that place until three reads over 4 minutes agree. A refused create that left a machine, and a second machine for one ask, are deleted. A list in which all of the set is missing at once is believed after 15 minutes. |
+| The kit | Copied into the set's folder when the command is typed, so every machine runs the same one whatever is edited later. A new kit or setup drops the units that had not finished. |
+| A list that does not work | When the first three units fail twice each, the list ends. A set made by `up` keeps its machines. |
+| Results cannot be written here | Nothing more is bought or handed out. After 10 minutes a machine with nothing left to run is stopped with its results on it; typing the command again brings them home. |
+| What a host answers | Checked: only names this side gave out are copied, and no links or devices. |
 | A machine vanishes | Its units go back in line, with what they kept in `$OUT/save`. A unit that was running on four machines that died is given up. |
 | A machine goes silent | It is replaced after 25 minutes if others answer. When all are silent, nothing is ended. A machine someone keeps with `up` is left alone. |
 | The vast balance runs out | Nothing is bought or ended. Machines are started again once there is a balance. |
-| Nothing to do | A set made by `each` ends. One made by `up` stops a machine after `--idle` (15 minutes): no unit, under half a core, no GPU load and under 50 kB/s of network, all read on the machine. Its disk is kept for 24 hours. |
+| Nothing to do | A set made by `each` ends. One made by `up` stops a machine after `--idle` (15 minutes, or 5 on a set that has run a list): no unit, under half a core, no GPU load and under 50 kB/s of network, all read on the machine. Its disk is kept for 24 hours. A new list starts as many as it needs, `up` starts all of them, and one whose cards were rented to someone else meanwhile is replaced. |
+| `--for` is over (3 days) | A set made by `each` ends. One made by `up` stops its machines and keeps the disks for 24 hours. |
 | This workstation is off | Machines carry on. A vast machine stops itself after an hour without a call when it is idle, and after 6 hours whatever it runs, with its disk kept. An Azure machine does not. On return the sweep starts the keepers again, and leaves their machines alone for 6 hours past the lease. |
 
 Tried on 2026-12-27: vast machines were usable 1 to 1.5 minutes after they were asked for, Azure ones 2 minutes. The same
 96 units cost 7.3 times as much per unit on an Azure D32als_v6 as on a vast Xeon E5-2673 v4, and each took 11% less time.
 Azure had no capacity for the newer als_v7 sizes that day; the keeper goes on to the next size or region by itself.
+
+The idle limits come from a replay of one day of real demand, 32 busy machine-hours out of 90 paid. Stopping after 5 minutes would have cost
+61% of what was paid, after 15 minutes 73%, and after an hour 89%, with the last result at the same minute each time.
 
 Not in it, on purpose: bids (on the longest GPU search here they cost more per finished unit than ordinary rentals, and
 two thirds of the machines finished nothing), a spending cap, dependencies between units, and a pool shared between
@@ -1342,8 +1350,8 @@ campaigns. When another set here has a matching idle machine, `up` and `each` sa
 SkyPilot and dstack were read and not used: neither bids above the floor on vast, and SkyPilot copies
 cloud credentials to the machines it rents unless told not to.
 
-Tests: `tests/compute-sets.test.sh` runs the real keeper, runner and rsync against a fake vendor that loses
-answers, makes machines twice, refuses lists and takes machines away.
+Tests: `tests/compute-sets.test.sh` runs the real keeper, runner and rsync against fake vendors that lose
+answers, make machines twice, refuse lists and take machines away, and against hosts that lie.
 
 - **Compare the same saved work.** For a resumable GPU job, `prices --gpu H100
   --duration 2h --bid-yield 0.6` estimates how long Vast bids need to do two

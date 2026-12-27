@@ -50,6 +50,8 @@ KEY = "~/.ssh/vastai_ed25519"  # the agents' key: on the vast.ai account, and pu
 LEASE = 2 * 3600          # what a machine in use is labelled with; the sweep ends it when nobody renews
 CARD_IMAGE = "vastai/pytorch:cuda-12.8.1-auto"  # what a 50-series card needs, and older ones run
 DISK_KEPT = 24 * 3600     # how long a stopped machine keeps its disk
+IDLE_AFTER_LIST = 300     # the next list starts what it needs by itself. On a day of real demand 5 minutes cost 16% less than 15
+STUCK = 3600              # a stopped machine whose cards went to someone else is asked for again after this long
 BOOT_LIMIT = 15 * 60      # from bought, or started again, to answering
 SILENT_LIMIT = 25 * 60
 SETTLE = 240              # a create without an answer may appear in the list this much later
@@ -889,11 +891,12 @@ class Keeper:
                 self.log(f"{self.alias(k)} was stopped by {self.spec['venue']}" + (": no balance" if broke is not None else ""))
             elif m["phase"] == "cut":
                 if m.get("listed") != "stopped":
-                    m.update(phase="booting", asked=t, called=0, was_ready=True)
+                    m.update(phase="booting", asked=t, called=0, was_ready=True, stuck=None)
                 elif broke is not None:
                     m["cut"] = t
                 elif t - m["cut"] > CUT_WAIT / RUSH:
-                    self.give_up(k, "it was stopped and does not start again")
+                    m["stuck"] = t
+                    self.give_up(k, "it does not start: its cards or cores are rented to someone else for now")
                 elif t - m["asked_start"] > 120 / RUSH:
                     m["asked_start"] = t + random.uniform(0, 30 / RUSH)  # everyone's machines come back at once
                     self.vendor.start(m)
@@ -913,7 +916,7 @@ class Keeper:
                 if m.get("listed") == "running" and t - max(m["stopped"], m.get("again", 0)) > 300 / RUSH:
                     m["again"] = t  # it was told to stop, and is still charged for
                     self.vendor.stop(m)
-                elif self.spec.get("wake", 0) > m["stopped"] and over < 0 and not self.st.get("finishing"):
+                elif over < 0 and self.wants_back(m):
                     over += m["amount"]
                     err = self.vendor.start(m)
                     m.update(phase="cut", cut=t, asked_start=t)
@@ -929,8 +932,16 @@ class Keeper:
                 elif m["amount"] <= over and rested > 60:
                     over -= m["amount"]
                     self.put_down(k, f"the set is to have {self.spec['count']}")
-                elif self.spec.get("idle") and rested > self.spec["idle"] and t - m["heard"] < 120:
+                elif self.spec.get("idle") and rested > (min(IDLE_AFTER_LIST, self.spec["idle"]) if self.units and not self.spec.get("idle_given") else
+                                                         self.spec["idle"]) and t - m["heard"] < 120:
                     self.put_down(k, f"idle for {pool.span(m['idle'])}")
+
+    def wants_back(self, m):
+        """Whether to start a stopped machine: when units wait that need it, or when someone typed `up`."""
+        stuck = m.get("stuck")
+        if self.st.get("finishing") or stuck and self.spec["wake"] < stuck and time.time() < stuck + STUCK / RUSH:
+            return False
+        return self.short() > 0 if self.pending else self.spec.get("up", 0) > m["stopped"]
 
     def give_up(self, k, why):
         m = self.machines[k]
@@ -971,16 +982,14 @@ class Keeper:
         live = self.having(*LIVE)
         if self.st.get("finishing") or self.st.get("broke") is not None or self.st.get("not_kept") or self.hopeless:
             return 0
-        if self.units and not self.halted:
-            if not self.pending:
-                return 0  # the rest is on machines already, and a new one could take none of it
+        if self.pending:
             slots = sum(m.get("slots") or 0 for _, m in live)
             usual = self.median()
             took = [m["took"] for _, m in live if m.get("took")]
             if slots >= self.left or (usual and slots and took and self.left * usual / slots < 2 * min(took)):
                 return 0  # what is here is done before a new machine has started
-        elif self.spec.get("wake", 0) < max([m["stopped"] for _, m in self.having("stopped")], default=0):
-            return 0  # put down for being idle: nobody has asked for it back
+        elif self.spec.get("once") or self.spec.get("up", 0) < max([m["stopped"] for _, m in self.having("stopped") if not m.get("stuck")], default=0):
+            return 0  # what is left of the list is on machines already; or one was put down for being idle, and nobody has asked for it back
         if live and not self.st.get("proved"):
             return 0
         return self.spec["count"] - sum(m["amount"] for _, m in live)
@@ -1387,7 +1396,7 @@ def wanted(args, old, name):
     if fresh or args.kit or args.setup:
         spec["digest"], spec["kit"] = snapshot(Home(name), args.kit or spec["kit"], spec["setup"])
     if args.idle or "idle" not in spec:
-        spec["idle"] = None if args.idle == "off" else pool.duration(args.idle or "15m", "--idle")
+        spec.update(idle=None if args.idle == "off" else pool.duration(args.idle or "15m", "--idle"), idle_given=bool(args.idle))
     if args.for_ or fresh or spec["until"] < time.time():
         spec["until"] = int(time.time()) + pool.duration(args.for_ or "3d", "--for")
     spec.setdefault("setup_limit", 3600)
@@ -1491,6 +1500,7 @@ def cmd_up(args):
 
     def change(old):
         spec, fresh = wanted(args, old, name)
+        spec.update(up=spec["asked"], once=False)  # start all of them, and keep them when a list is done
         for line in spare(name, spec) if fresh else []:
             print(line, file=sys.stderr)
         return spec, fresh, []
