@@ -399,9 +399,7 @@ func (d *decider) script(text string, sh *shell) {
 		return true
 	})
 	for _, w := range named {
-		if list, ok := d.path(w.Parts); ok {
-			d.purpose = append(d.purpose, list)
-		}
+		d.meant(w)
 	}
 	d.settle(file)
 	d.stmts(file.Stmts, sh)
@@ -1200,9 +1198,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		}
 	}
 	for _, w := range run.named {
-		if list, ok := d.path(d.filled(w, sh).Parts); ok {
-			d.purpose = append(d.purpose, list)
-		}
+		d.meant(d.filled(w, sh))
 	}
 	switch {
 	case run.name == "cd" || run.name == "pushd" || run.name == "popd":
@@ -2313,6 +2309,70 @@ func confinedFind(roots []string) bool {
 		}
 	}
 	return true
+}
+
+// meant takes in a value of HOV_GUARD_REMOVE: the names in it that are written out, or
+// that start at the home folder. ~ in quotes means it too, though a shell leaves it.
+// Braces can make several settings of one, so nothing is read from a value with them.
+func (d *decider) meant(w *syntax.Word) {
+	if slices.ContainsFunc(w.Parts, func(p syntax.WordPart) bool {
+		lit, ok := p.(*syntax.Lit)
+		return ok && strings.Contains(lit.Value, "{")
+	}) {
+		return
+	}
+	for _, parts := range splitList(w.Parts) {
+		name, ok := d.path(parts)
+		if rest, tilde := strings.CutPrefix(name, "~/"); tilde {
+			name, ok = filepath.Join(d.homeVar, rest), d.homeVar != "" && !d.homeless
+		}
+		if ok && name != "" && !strings.ContainsRune(name, elsewhere) {
+			d.purpose = append(d.purpose, name)
+		}
+	}
+}
+
+// splitList cuts a word at the colons written in it, in quotes or not.
+func splitList(parts []syntax.WordPart) [][]syntax.WordPart {
+	list := [][]syntax.WordPart{nil}
+	add := func(pieces []string, part func(string) syntax.WordPart) {
+		for i, piece := range pieces {
+			if i > 0 {
+				list = append(list, nil)
+			}
+			if piece != "" {
+				list[len(list)-1] = append(list[len(list)-1], part(piece))
+			}
+		}
+	}
+	for _, part := range parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if !strings.Contains(p.Value, `\`) {
+				add(strings.Split(p.Value, ":"), func(s string) syntax.WordPart { return &syntax.Lit{Value: s} })
+				continue
+			}
+		case *syntax.SglQuoted:
+			if !p.Dollar {
+				add(strings.Split(p.Value, ":"), func(s string) syntax.WordPart { return &syntax.SglQuoted{Value: s} })
+				continue
+			}
+		case *syntax.DblQuoted:
+			if !p.Dollar {
+				for i, inner := range splitList(p.Parts) {
+					if i > 0 {
+						list = append(list, nil)
+					}
+					if inner != nil {
+						list[len(list)-1] = append(list[len(list)-1], &syntax.DblQuoted{Parts: inner})
+					}
+				}
+				continue
+			}
+		}
+		list[len(list)-1] = append(list[len(list)-1], part)
+	}
+	return list
 }
 
 // onPurpose reports a path the command itself lists in HOV_GUARD_REMOVE.

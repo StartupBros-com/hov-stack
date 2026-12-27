@@ -384,9 +384,7 @@ func (d *decider) set(assigns []*syntax.Assign, sh *shell) {
 			continue
 		}
 		if a.Name.Value == keep.Named && a.Value != nil {
-			if list, ok := d.path(d.filled(a.Value, sh).Parts); ok {
-				d.purpose = append(d.purpose, list)
-			}
+			d.meant(d.filled(a.Value, sh))
 			continue
 		}
 		name, value := a.Name.Value, ""
