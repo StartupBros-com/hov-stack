@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // Windows reports the system itself, and not WSL on it.
@@ -21,6 +22,9 @@ const Drives = "/"
 
 var (
 	onDrive = regexp.MustCompile(`^(?:/([A-Za-z])|([A-Za-z]):)(/|$)`)
+	// Other names of a drive: //localhost/c$, //?/C:, and the one Git Bash has in /proc.
+	aliased = regexp.MustCompile(`(?i)^(?://(?:localhost|127\.0\.0\.1|[.?])/([a-z])[$:]|/proc/cygdrive/([a-z]))(/|$)`)
+	short   = regexp.MustCompile(`~\d`)
 	disk    = regexp.MustCompile(`^/dev/sd[a-z]+\d*$`)
 )
 
@@ -28,16 +32,34 @@ var (
 func Disk(name string) bool { return disk.MatchString(path.Clean(name)) }
 
 // Unix gives a name the form Git Bash has for it: C:\Users\me and C:/Users/me are
-// /c/Users/me. A name that starts nowhere only gets its slashes turned.
+// /c/Users/me, and so is /c/USERS~1/me. A name that starts nowhere only gets its slashes turned.
 func Unix(name string) string {
-	name = strings.TrimPrefix(strings.ReplaceAll(name, `\`, "/"), "//?/")
+	name = aliased.ReplaceAllString(strings.ReplaceAll(name, `\`, "/"), "/$1$2$3")
 	if m := onDrive.FindStringSubmatch(name); m != nil {
 		name = "/" + strings.ToLower(m[1]+m[2]) + name[2:]
+		if short.MatchString(name) {
+			name = long(name[:2], name[2:])
+		}
 		if git := unrooted(gitRoot()); len(name) >= len(git) && strings.EqualFold(name[:len(git)], git) && (len(name) == len(git) || name[len(git)] == '/') {
 			name = "/" + strings.TrimPrefix(name[len(git):], "/")
 		}
 	}
 	return name
+}
+
+// long writes out the short names (PROGRA~1) in a path on a drive, as far as it exists.
+func long(drive, rest string) string {
+	buf := make([]uint16, 1<<15)
+	for end := len(rest); end > 1; end = strings.LastIndexByte(rest[:end], '/') {
+		from, err := syscall.UTF16PtrFromString(drive[1:] + ":" + filepath.FromSlash(rest[:end]))
+		if err != nil {
+			break
+		}
+		if n, err := syscall.GetLongPathName(from, &buf[0], uint32(len(buf))); err == nil && n > 0 && int(n) < len(buf) {
+			return drive + filepath.ToSlash(syscall.UTF16ToString(buf[:n])[2:]) + rest[end:]
+		}
+	}
+	return drive + rest
 }
 
 func unrooted(name string) string {

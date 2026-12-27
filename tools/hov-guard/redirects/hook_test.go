@@ -315,6 +315,35 @@ func TestSessionStart(t *testing.T) {
 
 // Claude Code may name the plugin's folder through a link. The program that is running, and
 // one a session still uses, stay whatever the name is.
+// An agent that lacks a tool installs it, and a script it then writes calls it.
+func TestAToolThatCameLate(t *testing.T) {
+	p := install(t)
+	if _, err := p.run("--session-start", map[string]any{"session_id": "s-1"}); err != nil {
+		t.Fatal(err)
+	}
+	own := filepath.Dir(p.program) + "/bin" // as our installer has it
+	if err := os.MkdirAll(own, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	looked(own, time.Now())
+	calls := p.data + "/calls"
+	if err := os.WriteFile(p.data+"/tools/hcloud", []byte("#!/bin/sh\necho \"$1\" >>"+calls+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for mode, bin := range map[string]string{"--hook": p.data + "/sessions/s-1/bin", "--keep": own} {
+		if _, err := p.run(mode, map[string]any{"hook_event_name": "PostToolUse", "session_id": "s-1", "tool_name": "Bash", "cwd": p.data, "tool_input": map[string]any{"command": "ls"}}); err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(calls)
+		cmd := exec.Command("sh", "-c", "hcloud version; hcloud server delete web")
+		cmd.Env = []string{"PATH=" + bin + ":" + p.path, "HOME=" + p.data, "XDG_STATE_HOME=" + p.data + "/state"}
+		said, err := cmd.CombinedOutput()
+		if reached, _ := os.ReadFile(calls); err == nil || string(reached) != "version\n" {
+			t.Errorf("%s: the tool was called with %q, and said %s", mode, reached, said)
+		}
+	}
+}
+
 func TestTidyKeepsProgramsInUse(t *testing.T) {
 	p := install(t)
 	program, _ := os.ReadFile(p.program)

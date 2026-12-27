@@ -13,12 +13,14 @@ is() { # name, wanted, got
   if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1"; printf '  wanted: %s\n  got:    %s\n' "$2" "$3"; failed=1; fi
 }
 
-mkdir -p "$top/data/1-windows-amd64" "$top/names"
+mkdir -p "$top/data/1-windows-amd64" "$top/names" "$top/tools"
+printf '#!/bin/sh\nprintf "<%%s>" "$@"\n' >"$top/tools/terraform" # a tool that is a script shows what reaches it
+PATH=$PATH:$top/tools
 cp "$program" "$top/data/1-windows-amd64/hov-guard.exe"
 printf '{"hook_event_name": "SessionStart", "session_id": "s", "cwd": "%s"}' "$(cygpath -m "$top")" |
   "$top/data/1-windows-amd64/hov-guard.exe" --session-start || exit 1
 . "$top/env.sh"
-for tool in rm git; do
+for tool in rm git terraform; do
   is "$tool is the stand-in" yes "$([ "$(command -v "$tool")" -ef "$top/data/sessions/s/bin/$tool" ] && echo yes)"
 done
 
@@ -33,6 +35,20 @@ rm not-there 2>/dev/null
 is 'a failure of rm is handed on' 1 $?
 rm ./*.tsx
 is 'a pattern still works' 'a b x' "$(ls | xargs)"
+
+odd=(plan 'C:\a\' 'my project' 'C:\x\\y' 'back\slash\' '"' "it's \\\"" '' '@x' '*' $'two\nlines' '$HOME' '`x`' 'é')
+is 'odd words arrive as typed' "$(printf '<%s>' "${odd[@]}")" "$(terraform "${odd[@]}")"
+terraform destroy >/dev/null 2>&1
+is 'and a destroy does not reach it' 1 $?
+
+# A tool that comes in the middle of a session, and a script that calls it.
+hook() { printf '{"hook_event_name": "%s", "session_id": "s", "cwd": "%s", "tool_name": "Bash", "tool_input": {"command": "ls"}}' "$1" "$(cygpath -m "$top")" |
+  "$top/data/1-windows-amd64/hov-guard.exe" --hook >/dev/null; }
+printf '#!/bin/sh\necho "$1" >>"%s/calls"\n' "$top" >"$top/tools/hcloud"
+printf 'hcloud version\nhcloud server delete web\n' >"$top/late.sh"
+hook PostToolUse
+sh "$top/late.sh" 2>/dev/null
+is 'a script cannot delete a server with a tool that came late' version "$(xargs <"$top/calls")"
 
 mkdir -p "$top/work/app/pages"
 cd "$top/work/app" || exit 1

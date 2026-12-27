@@ -14,7 +14,9 @@ import (
 func TestNames(t *testing.T) {
 	for name, want := range map[string]string{
 		`C:\Users\me`: "/c/Users/me", `c:/Users/me/`: "/c/Users/me/", `/C/Users`: "/c/Users", `\\?\D:\a`: "/d/a",
-		`D:\`: "/d/", `a\b`: "a/b", "/dev/null": "/dev/null", "/tmp/a": "/tmp/a",
+		`D:\`: "/d/", `a\b`: "a/b",
+		"/proc/cygdrive/c/Windows": "/c/Windows", "//localhost/c$/Users": "/c/Users", "//server/c$/a": "//server/c$/a",
+		`C:\PROGRA~1`: "/c/Program Files", `C:\PROGRA~1\none~1\a`: "/c/Program Files/none~1/a", "/c/none~1/a": "/c/none~1/a", "/dev/null": "/dev/null", "/tmp/a": "/tmp/a",
 	} {
 		if got := host.Unix(name); got != want {
 			t.Errorf("Unix(%q) = %q, want %q", name, got, want)
@@ -76,6 +78,27 @@ func TestThePowerShellTool(t *testing.T) {
 		`Remove-Item -Recurse -Force "$HOME\SITES\repo-a"`:           true,
 		`rm -r -fo "$env:USERPROFILE\SITES\repo-a"`:                  true,
 		`Remove-Item -Recurse -Force .\node_modules`:                 false,
+		`cd ~; Remove-Item -Recurse SITES`:                           true,
+		`cd ~; Remove-Item -Recurse -Force *`:                        true,
+		`Set-Location $HOME; Get-ChildItem | Remove-Item -Recurse`:   true,
+		`cd ~\SITES; Remove-Item -Recurse -Force .\repo-a`:           true,
+		`cd dist; Remove-Item -Recurse -Force *`:                     false,
+		`terraform destroy -auto-approve 2>&1`:                       true,
+		`terraform destroy -auto-approve *>&1 | Tee-Object a.log`:    true,
+		`gh repo delete (gh repo view) --yes`:                        true,
+		`gh repo delete o/n --yes # (old one)`:                       true,
+		`terraform "-chdir=$(Resolve-Path .)" destroy`:               true,
+		`Remove-Item -Recurse -Force -LiteralPath:$HOME`:             true,
+		`Remove-Item -Recurse -Force ${env:USERPROFILE}`:             true,
+		"Re`move-Item -Recurse ~":                                    true,
+		`. Remove-Item -Recurse ~`:                                   true,
+		`Microsoft.PowerShell.Management\Remove-Item -Recurse ~`:     true,
+		`Get-ChildItem ~ -Recurse | Remove-Item -Force`:              true,
+		`gci ~ | % { ri $_.FullName -Recurse }`:                      true,
+		`npm test 2>&1 | Select-Object -Last 5`:                      false,
+		`Remove-Item -Recurse (Join-Path $PWD dist)`:                 false,
+		`Get-ChildItem -Recurse -Filter *.tmp | Remove-Item`:         false,
+		`Get-ChildItem dist | Remove-Item -Recurse`:                  false,
 		`Get-ChildItem $HOME | ForEach-Object { $_.Name }`:           false,
 		`foreach ($f in Get-ChildItem *.tmp) { Remove-Item $f }`:     false,
 		`terraform destroy -auto-approve`:                            true,

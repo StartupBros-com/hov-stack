@@ -67,6 +67,7 @@ func TestCloudToolsStartedByAScript(t *testing.T) {
 		"aws rds delete-db-instance --db-instance-identifier app":      "deletes a hosted database",
 		"pulumi destroy --yes":                                         "deletes every resource",
 		"tofu -chdir=infra apply -destroy":                             "deletes every resource",
+		`terraform -chdir="$DIR" destroy -auto-approve`:                "deletes every resource",
 		"terraform apply -auto-approve":                                "Save the plan",
 		"terraform apply kills":                                        "This plan destroys hcloud_server.web",
 		"HOV_GUARD_REMOVE=" + path("kills") + " terraform apply kills": "This plan destroys hcloud_server.web",

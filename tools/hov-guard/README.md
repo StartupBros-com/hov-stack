@@ -308,6 +308,8 @@ If the checker is missing, broken or slower than five seconds, the hook refuses 
 
 **Tests.** `go test -run 'Decide|Decisions' .` in `tools/hov-guard/redirects` judges invented folders under a scratch root; no destructive command is run, because the mode only answers. `hooks/tests/hov-guard.test.js` drives the hook with stand-in checkers, and `hooks/tests/native-hooks-parity.test.js` holds the compiled hook to the same bytes as the Node one.
 
+**Tools that come later.** A stand-in for `terraform`, `hcloud` and the like is made only where the tool is installed, since a link on its own would tell a script that the machine has it. An agent that installs one in the middle of a session gets the stand-in with its next command: the hook looks whether a folder on `PATH` has changed since. A script that installs a tool and calls it in the same command reaches the tool itself.
+
 ## The file copies (Linux, macOS and Windows)
 
 `redirects/spare` keeps the work that is in no commit, for the command that turns out to destroy it: an untracked or ignored file such as `.env`, a local SQLite database, an edit that was not staged. `redirects --keep` is the hook on both sides of a command. It reads Claude Code's hook event, never refuses, and never answers with an error. The plugin runs the same code from its `--hook`.
@@ -356,9 +358,9 @@ The copies are in `/var/tmp/hov-guard-<user id>`, mode 0700: outside the home fo
 An agent's shell on Windows is Git Bash, which has its own names for files: `/c/Users/me`, `/tmp`, `/usr/bin`. The checker thinks in those names, so every rule for a path is the same code on all systems. The packages `redirects/host`, `redirects/host/os` and `redirects/host/filepath` turn a name into Windows' own at the moment a file is opened or a program is started, and back; on Linux and macOS they hand the call on. A name typed the Windows way (`C:\Users\me`, `C:/Users/me`, another case) is read as the same file.
 
 - **What it refuses.** Everything it refuses elsewhere, and on every drive what the table above has for `/mnt/<one letter>`: the drive, `Users` and a home folder in it, a system folder, `Documents`, `AppData`, a OneDrive folder.
-- **PowerShell.** Claude Code has a tool of that name on Windows. Its command is judged like one handed to `powershell.exe`, and statements that mean the same in Bash (`git push --force`, `terraform destroy`) are judged by the rules for those. A folder that the command itself goes to with `cd` or `Set-Location` is not followed, so `cd ~; Remove-Item -Recurse Documents` goes through.
+- **PowerShell.** Claude Code has a tool of that name on Windows. Its command is judged like one handed to `powershell.exe`, and statements that mean the same in Bash (`git push --force`, `terraform destroy`) are judged by the rules for those. There is no PowerShell parser: a `cd` before the delete is followed, and `ForEach-Object { Remove-Item $_ }` on a listing is read, but a name that is put together from variables is not known, and is let through.
 - **The stand-ins** are `rm.exe`, `git.exe` and so on, hard links to the program, and `redirects/standin` starts the real one as a child, since Windows cannot replace a running program.
-- **The copies** are in `%ProgramData%\hov-guard-<id>`, open to that user, the administrators and the system only.
+- **The copies** are in `%ProgramData%\hov-guard-<id>`, open to that user only. A folder of that name that somebody else made is not used.
 - **It needs Git for Windows.** Without it there is no shell for the plugin's hooks, and nothing is checked.
 
 A Windows agent and one in WSL can work in the same folder under two names (`C:\dev\app`, `/mnt/c/dev/app`). Each side has copies of its own and does not know the other's agents. Tried on 2026-12-27, both ways round: an edit that the other side's command took always had a copy. When `git checkout` took it, that agent was told of a loss, but not that it was somebody else's; when a program wrote an old text back, nobody was told. Two agents on the same side are both told.

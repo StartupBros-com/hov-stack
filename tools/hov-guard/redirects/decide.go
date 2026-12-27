@@ -2491,6 +2491,10 @@ func verb(args []word, valued ...string) []word {
 
 func (d *decider) terraform(run running) {
 	args := verb(run.args)
+	hidden := false
+	for len(args) > 1 && !args[0].known { // -chdir="$DIR", or options in a variable
+		args, hidden = verb(args[1:]), true
+	}
 	if len(args) == 0 || !args[0].known || hasWord(args, "-help", "--help", "-h") {
 		return
 	}
@@ -2504,7 +2508,7 @@ func (d *decider) terraform(run running) {
 			askFirst)
 		return
 	}
-	if sub == "apply" {
+	if sub == "apply" && !hidden {
 		d.apply(run, args[1:])
 	}
 }

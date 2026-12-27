@@ -63,7 +63,7 @@ var systemHolders = set("/usr", "/var", "/home", "/mnt", "/Users", "/Volumes", "
 // Folders at the top of the home folder that hold keys, logins, the settings and records
 // of the tools agents run, or a person's own files. Nothing routine removes one whole.
 var accountTop = set(".ssh", ".gnupg", ".age", ".password-store", ".aws", ".azure", ".kube", ".docker", ".config", ".local", ".claude", ".codex",
-	".mozilla", ".thunderbird", "AppData", "OneDrive", "Documents", "Desktop", "Pictures", "Movies", "Videos", "Music", "Library")
+	".mozilla", ".thunderbird", "Documents", "Desktop", "Pictures", "Movies", "Videos", "Music", "Library")
 
 // Where services keep their data: a folder for each. The store of a database or of
 // containers is no less so further down.
@@ -356,7 +356,7 @@ func (c *call) removal(cwd string, operands []string) Verdict {
 // search is still owed: it is when path is in no checkout.
 func (c *call) tree(path string) (Verdict, bool) {
 	drive, fixed := windows(path)
-	drive = drive && !(c.Home != "" && under(path, c.Home)) // the home folder on a drive is like any other
+	drive = drive && !(host.Windows && c.Home != "" && under(path, c.Home)) // every home folder is on a drive there
 	only, whole := c.onlyCopy(path)
 	switch {
 	case path == c.Home:
@@ -369,7 +369,7 @@ func (c *call) tree(path string) (Verdict, bool) {
 		return Verdict{Reason: Drive, Path: path, Fixed: fixed}, false
 	case only:
 		return Verdict{Reason: Records, Path: path, Fixed: whole}, false
-	case c.Home != "" && (filepath.Dir(path) == c.Home && accountTop[filepath.Base(path)] || filepath.Dir(path) == c.Home+"/AppData"):
+	case c.Home != "" && (filepath.Dir(path) == c.Home && accountTop[filepath.Base(path)] || host.Windows && ofWindows(c.Home, path)):
 		return Verdict{Reason: Account, Path: path}, false
 	case c.scratch(path):
 		return Verdict{}, false
@@ -701,6 +701,13 @@ func windows(path string) (kept, fixed bool) {
 	return len(below) == 1 || users, users && len(below) < 3
 }
 
+// ofWindows reports the folders in which Windows and its programs keep a person's settings
+// and records, and the ones it copies to the cloud.
+func ofWindows(home, path string) bool {
+	in, name := filepath.Dir(path), filepath.Base(path)
+	return in == home+"/AppData" || in == home && (name == "AppData" || strings.HasPrefix(name, "OneDrive"))
+}
+
 // Folders a build or an install makes again.
 var rebuilt = set("build", "dist", "out", "output", "target", "node_modules", "venv", ".venv", "scratch")
 
@@ -720,8 +727,7 @@ func Disposable(path string) bool {
 // and the folder of backups in the home folder or one directly in it: the backup of a home
 // folder reaches none of them, the last because a copy of copies is mostly left out.
 func (c *call) outside(path string) bool {
-	_, windows := onDrive(c.Home)
-	if below, ok := onDrive(path); ok && len(below) > 1 && !windows {
+	if below, ok := onDrive(path); ok && len(below) > 1 && !host.Windows {
 		return !Disposable(path)
 	}
 	if serviceData[filepath.Dir(path)] || stores.MatchString(path) && !Disposable(path) {

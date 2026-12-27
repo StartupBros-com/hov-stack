@@ -37,24 +37,16 @@ func command(target string, args []string) *exec.Cmd {
 	if path.Ext(target) == ".exe" && !strings.HasPrefix(host.Unix(target), "/usr/") && !strings.HasPrefix(host.Unix(target), "/bin/") {
 		return exec.Command(host.Native(target), args...)
 	}
-	line := `"` + host.Shell() + `" --noprofile --norc -c "exec \"$0\" \"$@\""`
-	for _, arg := range append([]string{host.Unix(target)}, args...) {
-		line += " " + quoted(arg)
+	// Not on its command line: there Git Bash takes a word for a pattern, @x for a file with
+	// more words, and the backslash at the end of C:\a\ for a part of the next one.
+	words := make([]string, 0, len(args)+1)
+	for _, word := range append([]string{host.Unix(target)}, args...) {
+		words = append(words, "'"+strings.ReplaceAll(word, "'", `'\''`)+"'")
 	}
 	run := exec.Command(host.Shell())
-	run.SysProcAttr = &syscall.SysProcAttr{CmdLine: line}
+	run.Env = append(os.Environ(), "HOV_GUARD_WORDS="+strings.Join(words, " "))
+	run.SysProcAttr = &syscall.SysProcAttr{CmdLine: `"` + host.Shell() + `" --noprofile --norc -c "eval \"set -- $HOV_GUARD_WORDS\"; unset HOV_GUARD_WORDS; exec \"$@\""`}
 	return run
-}
-
-// quoted keeps Git Bash from taking an argument for a pattern, and from reading one that
-// starts with @ as the name of a file with more arguments: it does both with the arguments a
-// program of Windows hands it, unless they are in quotes. It leaves the backslashes of
-// C:\Users as they are, and reads those in other words as Unix does.
-func quoted(arg string) string {
-	if len(arg) < 2 || arg[1] != ':' {
-		arg = strings.ReplaceAll(arg, `\`, `\\`)
-	}
-	return `"` + strings.ReplaceAll(arg, `"`, `\"`) + `"`
 }
 
 // Named gives the file Git Bash runs under a name.

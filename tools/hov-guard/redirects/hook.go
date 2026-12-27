@@ -170,6 +170,9 @@ func keepOnly(in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if self, err := os.Executable(); err == nil && ev.runs() {
+		lateTools(filepath.Join(filepath.Dir(self), links)) // where our installer puts them
+	}
 	return ev.copies(out)
 }
 
@@ -188,6 +191,11 @@ func hook(in io.Reader, out io.Writer) error {
 	ev, err := readEvent(in)
 	if err != nil {
 		return err
+	}
+	if folder := sessionFolder(ev.Session); ev.runs() && folder != "" && !ev.foreign() {
+		lateTools(filepath.Join(folder, links))
+	} else if ev.Host == "omp" {
+		lateTools(sharedFolder())
 	}
 	if !ev.runs() || ev.Name == "PostToolUse" || ev.Name == "PostToolUseFailure" {
 		return ev.copies(out)
@@ -316,6 +324,7 @@ func standIns(bin string) error {
 	if err := os.MkdirAll(bin, 0o700); err != nil {
 		return err
 	}
+	defer looked(bin, time.Now())
 	names := append(slices.Collect(maps.Keys(cloudTools)), "git", "rm")
 	for _, name := range names {
 		if !onThisHost(name) { // or `command -v` would say it is
@@ -327,13 +336,53 @@ func standIns(bin string) error {
 	return nil
 }
 
-// onThisHost looks where the session's shells may find a tool. A hook can have a shorter
-// PATH than they do.
-func onThisHost(name string) bool {
+// lateTools adds the tools that were installed since a folder of links was filled, or a script
+// could call one unchecked until the next session. Installing one changes the folder it goes
+// into, so most commands only cost a look at how old those are.
+func lateTools(bin string) {
+	filled, err := os.Stat(bin)
+	if err != nil {
+		return
+	}
+	if !slices.ContainsFunc(toolFolders(), func(dir string) bool {
+		if !host.Windows && aDrive.MatchString(dir) { // slow to ask, and no tool there has a name without .exe
+			return false
+		}
+		info, err := os.Stat(dir)
+		return err == nil && info.ModTime().After(filled.ModTime()) && !os.SameFile(info, filled)
+	}) {
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return
+	}
+	defer looked(bin, time.Now())
+	for name := range cloudTools {
+		if _, err := os.Lstat(filepath.Join(bin, name+exe)); err != nil && onThisHost(name) {
+			link(self, filepath.Join(bin, name+exe))
+		}
+	}
+}
+
+// looked notes when a folder of links was last filled. The time of a file can be a little
+// behind the clock.
+func looked(bin string, at time.Time) {
+	at = at.Add(-time.Second)
+	os.Chtimes(bin, at, at)
+}
+
+// toolFolders are where the session's shells may find a tool. A hook can have a shorter PATH
+// than they do.
+func toolFolders() []string {
 	home, _ := os.UserHomeDir()
-	for _, dir := range append(filepath.SplitList(os.Getenv("PATH")),
+	return append(filepath.SplitList(os.Getenv("PATH")),
 		filepath.Join(home, ".local/bin"), filepath.Join(home, "bin"), filepath.Join(home, ".local/share/mise/shims"),
-		"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/snap/bin") {
+		"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/snap/bin")
+}
+
+func onThisHost(name string) bool {
+	for _, dir := range toolFolders() {
 		path := standin.Named(filepath.Join(dir, name))
 		if real, err := filepath.EvalSymlinks(path); err != nil || isThisProgram(real) {
 			continue

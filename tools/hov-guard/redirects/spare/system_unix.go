@@ -26,8 +26,7 @@ func shared() string {
 
 func account() string { return fmt.Sprint(os.Getuid()) }
 
-// shut keeps others out of a new folder.
-func shut(string) error { return nil } // it was made so
+func create(store string) error { return os.Mkdir(store, 0o700) }
 
 // own reports a folder of this user that others cannot write to, and keeps them from reading
 // it as well.

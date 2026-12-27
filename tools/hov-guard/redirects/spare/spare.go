@@ -562,13 +562,9 @@ func open() (string, error) {
 		base = shared()
 	}
 	store := filepath.Join(base, "hov-guard-"+account())
-	if err := os.Mkdir(store, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := create(store); err != nil && !errors.Is(err, fs.ErrExist) {
 		return "", err
 	} else if err == nil {
-		if err := shut(store); err != nil {
-			os.Remove(store)
-			return "", err
-		}
 		os.WriteFile(filepath.Join(store, "README"), []byte(about), 0o600)
 		os.WriteFile(filepath.Join(store, ".full"), nil, 0o600) // a full disk has no room for it
 		os.Chtimes(filepath.Join(store, ".full"), time.Time{}, time.Unix(0, 0))
