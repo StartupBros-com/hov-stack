@@ -912,7 +912,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 			next[one.path] = nobody
 			to := whom{owner, !one.gone}
 			owners[to] = append(owners[to], one.path)
-		case unclear && one.edit && !one.gone && (owner != "" && c.hears(owner) || owner == "" && one.by == ""):
+		case unclear && one.edit && !one.gone && (owner != "" && c.hears(owner) || one.by == ""):
 			quiet = append(quiet, one.path)
 		case one.told && !shown && (one.gone || one.most || one.edit || one.back || !soon):
 			if one.edit {
@@ -1005,11 +1005,6 @@ func (c *checkout) whose(ev Event, path string, after bool) (took Event, ran, na
 	var others []Event
 	var near *Event
 	for _, one := range c.Busy {
-		// Nothing says when a command is over whose agent has no hook after it. What it wrote is
-		// in the copy already.
-		if was := c.Files[path]; !c.hears(one.By) && one.By == was.By && one.From < was.Ctime {
-			continue
-		}
 		if one.By != ev.Session || !after { // some agents have no hook after a command
 			others = append(others, Event{Session: one.By, Command: one.Command, Cwd: one.Cwd})
 		}
@@ -1059,7 +1054,8 @@ func (c *checkout) likely(ev Event, path string) bool {
 // points tells how a command names a file of the checkout: by its own name or by a folder it
 // is in. A command on tries/two/src says nothing of tries/one/src.
 func (c *checkout) points(ev Event, path string) (file, folder bool) {
-	return c.spots(ev).has(c.Top, path, c.names != nil)
+	by := c.Files[path].By
+	return c.spots(ev).has(c.Top, path, c.names != nil, by != "" && by == ev.Session)
 }
 
 func (c *checkout) spots(ev Event) *spots {

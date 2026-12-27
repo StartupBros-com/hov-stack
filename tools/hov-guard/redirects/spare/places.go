@@ -152,7 +152,7 @@ func (s *spots) end(tail string) {
 // has tells how the command names a file of a checkout: by its own name, or by one of the
 // folders it is in, the checkout itself only when whole is set. A pattern that says no more than
 // an ending stands for its folder.
-func (s *spots) has(top, path string, whole bool) (file, folder bool) {
+func (s *spots) has(top, path string, whole, own bool) (file, folder bool) {
 	full, from := parted(filepath.Join(top, path)), len(parted(top))
 	if whole {
 		from--
@@ -184,7 +184,7 @@ func (s *spots) has(top, path string, whole bool) (file, folder bool) {
 			note(names, len(names))
 		}
 	}
-	if s.lost && !whole { // the rest could be about a folder anywhere
+	if s.lost && !whole && !own { // the rest could be about a folder anywhere
 		return file, folder
 	}
 	for _, names := range s.ends {

@@ -1543,6 +1543,38 @@ func TestWhoseCommandItWas(t *testing.T) {
 	}
 }
 
+// ago makes what a list in the state has so much older.
+func ago(t *testing.T, top, list, field string, by time.Duration) {
+	t.Helper()
+	for _, state := range strings.Fields(shell(t, top, "ls $PWD/../copies/*/*/state.json")) {
+		var body map[string]json.RawMessage
+		var all []map[string]any
+		numbers := json.NewDecoder(strings.NewReader(text(t, state)))
+		if err := numbers.Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		numbers = json.NewDecoder(bytes.NewReader(body[list]))
+		numbers.UseNumber() // a time in nanoseconds has more digits than a float
+		if err := numbers.Decode(&all); err != nil {
+			t.Fatal(err)
+		}
+		for _, one := range all {
+			at, err := one[field].(json.Number).Int64()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if field == "from" {
+				one[field] = at - int64(by)
+			} else {
+				one[field] = at - int64(by.Seconds())
+			}
+		}
+		body[list], _ = json.Marshal(all)
+		out, _ := json.Marshal(body)
+		put(t, filepath.Dir(state), "state.json", string(out))
+	}
+}
+
 func away(t *testing.T, top, session string) { // for more than twelve hours
 	t.Helper()
 	for _, state := range strings.Fields(shell(t, top, "ls $PWD/../copies/*/*/state.json")) {
@@ -1659,20 +1691,7 @@ func TestAnEditTakenByNobody(t *testing.T) {
 		around(t, "one", top, "printf '"+strings.ReplaceAll(more, "\n", "\\n")+"' >> Rat.java")
 		return top
 	}
-	later := func(t *testing.T, top string, by time.Duration) { // as if that much time had gone by
-		for _, state := range strings.Fields(shell(t, top, "ls $PWD/../copies/*/*/state.json")) {
-			body := map[string]any{}
-			if err := json.Unmarshal([]byte(text(t, state)), &body); err != nil {
-				t.Fatal(err)
-			}
-			for _, one := range body["tell"].([]any) {
-				one := one.(map[string]any)
-				one["at"] = one["at"].(float64) - by.Seconds()
-			}
-			out, _ := json.Marshal(body)
-			put(t, filepath.Dir(state), "state.json", string(out))
-		}
-	}
+	later := func(t *testing.T, top string, by time.Duration) { ago(t, top, "tell", "at", by) }
 	mine := func(t *testing.T, top, said string) {
 		t.Helper()
 		if !strings.Contains(said, "a change of yours") || !strings.Contains(said, "Rat.java") {
@@ -1789,13 +1808,38 @@ func TestAnEditTakenByNobody(t *testing.T) {
 		shell(t, top, "git add tea.java; git -c user.name=dev -c user.email=dev@example.com commit -qm tea")
 		around(t, "two", top, "touch here")
 		Before(edit) // it has no hook after a command
-		time.Sleep(tick)
 		shell(t, top, edit.Command)
 		around(t, "two", top, "touch there")
+		ago(t, top, "busy", "from", busy+time.Minute)
 		fit := Event{Session: "two", Command: "cd /usr && ./fit", Cwd: top}
 		Before(fit)
 		put(t, top, "tea.java", long)
 		if said := After(fit) + around(t, "three", top, "touch there"); !strings.Contains(said, "undid work of somebody else") {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("of such an agent, by nobody's command", func(t *testing.T) {
+		top := start(t)
+		edit := Event{Session: "codex", Command: "printf 'int d = 4;\\n' >> app.ts", Cwd: top}
+		Before(edit)
+		shell(t, top, edit.Command)
+		around(t, "two", top, "touch there")
+		ago(t, top, "busy", "from", busy+time.Minute)
+		time.Sleep(2 * tick)
+		shell(t, top, "git checkout -q -- app.ts") // a person, on purpose
+		if said := around(t, "two", top, "touch here"); said != "" {
+			t.Fatalf("said %q", said)
+		}
+	})
+	t.Run("its own file, from a folder nobody can tell", func(t *testing.T) {
+		top := start(t)
+		around(t, "one", top, "mkdir out; echo so far > out/r.txt")
+		tidy := Event{Session: "one", Command: `D=$(pwd)/out; cd "$D" && rm r.txt`, Cwd: top}
+		Before(tidy)
+		other := Event{Session: "two", Command: "cd /usr && ./fit", Cwd: top}
+		Before(other)
+		shell(t, top, tidy.Command)
+		if said := After(other) + After(tidy) + around(t, "one", top, "touch there"); said != "" {
 			t.Fatalf("said %q", said)
 		}
 	})
