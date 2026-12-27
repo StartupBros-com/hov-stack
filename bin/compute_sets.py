@@ -1099,7 +1099,7 @@ class Keeper:
                     self.end(k, "no answer for 24 h" if m.get("hushed") else "stopped for 24 h")
             elif unkept and m["phase"] == "ready" and t - unkept["since"] > HOME_LIMIT / RUSH and not m.get("running") and not m.get("queued"):
                 m["holds"] = self.put_down(k, f"results cannot be written here ({unkept['why']}), and are still on it")
-            elif m["phase"] == "ready" and not m.get("silent") and not self.on(k) and (not self.pending or dry and not m.get("holds")):
+            elif m["phase"] == "ready" and not m.get("silent") and not self.on(k) and (not self.pending or dry and not (m.get("holds") or unkept)):
                 rested = min(m.get("idle", 0), (t - self.spec["wake"]) * RUSH)
                 if self.spec.get("once") and self.units:
                     self.end(k, "nothing left for it to do")
