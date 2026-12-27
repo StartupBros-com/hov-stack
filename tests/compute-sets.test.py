@@ -768,6 +768,8 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
     def used(self, usd, held=0, **more):
         kept = self.dir / "cache/compute-pool/azure-used.json"
         kept.parent.mkdir(parents=True, exist_ok=True)
+        for old in kept.parent.glob("azure-credit-*"):
+            old.unlink()
         (kept.parent / "new").write_text(json.dumps({"since": "2026-12-07", "used": usd, "at": time.time(), "held": {"usd": held, "machines": 1, "jobs": 0}, **more}))
         os.replace(kept.parent / "new", kept)
 
@@ -795,7 +797,6 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
             with self.subTest(name):
                 self.azure_credit(used=0)
                 self.used(**change)
-                (self.dir / "cache/compute-pool/azure-credit.json").unlink(missing_ok=True)
                 said = self.cli("each", name, self.units(2), "--venue", "azure", "--cores", "4", "--at-least", "4", "--", "true", ok=None)
                 self.assertIn("could not be read" if name == "old" else "credit is spent but for", said)
                 self.assertEqual(self.calls("vm", "create"), [])
@@ -807,6 +808,54 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.until(lambda: "Nothing more is started" in (self.state("k").get("note") or ""), "said so")
         self.assertEqual([m["actual_status"] for m in self.world()["machines"].values()], ["running"])
         self.until(lambda: self.state("k")["state"] == "stopped", "stopped for idling")
+        self.assertIn("credit is spent but for", self.cli("up", "k", ok=None))
+        self.assertEqual(self.calls("vm", "start"), [], "typing it again starts nothing")
+        self.used(10)
+        self.cli("up", "k")
+        self.assertEqual(len(self.calls("vm", "start")), 1, "credit that is back does")
+
+    def test_a_command_on_a_spent_credit_always_returns(self):
+        self.azure_credit(used=96)
+        four = ("--venue", "azure", "--cores", "4", "--at-least", "4")
+        self.assertIn("Nothing was rented: say --venue vast", self.cli("up", "new", *four, ok=None, timeout=40))
+        self.used(10)
+        self.cli("up", "k", *four, "--idle", "off")
+        self.used(96)
+        self.until(lambda: self.state("k").get("dry"), "seen to be spent")
+        self.assertIn("3 units wait", self.cli("each", "k", self.units(3), "--", "true", ok=None, timeout=40))
+        self.assertEqual([m["actual_status"] for m in self.world()["machines"].values()], ["running"])
+        self.used(10)
+        self.cli("each", "k", "units.txt", "--", "true")
+        self.assertEqual(len(self.results("k-out")), 3, "and goes on when there is credit again")
+
+    def test_a_machine_azure_stops_after_the_credit_is_spent_does_not_hold_the_list(self):
+        self.azure_credit(used=10)
+        self.cli("each", "s", self.units(2), "--cores", "4", "--at-least", "4", "--per", "4cores", "--venue", "azure", "--detach", "--", "sleep 600")
+        self.until(lambda: any(m.get("running") for m in self.state()["machines"].values()), "a unit runs")
+        self.used(96)
+        self.until(lambda: self.state().get("dry"), "seen to be spent")
+        self.world(machines=lambda ms: {k: {**m, "actual_status": "stopped"} for k, m in ms.items()})
+        self.assertIn("2 units are left", self.cli("wait", "s", ok=None, timeout=60))
+        self.assertEqual((self.world()["machines"], self.calls("vm", "start")), ({}, []))
+
+    def test_results_still_on_a_machine_outlive_the_credit(self):
+        self.azure_credit(used=10)
+        asked = ("each", "s", self.units(3), "--cores", "4", "--at-least", "4", "--per", "4cores", "--venue", "azure")
+        self.cli(*asked, "--detach", "--", "sleep 3; echo {} > $OUT/a")
+        self.until(lambda: self.state()["on"], "handed out")
+        out = self.dir / "work/s-out"
+        self.addCleanup(out.chmod, 0o700)
+        out.chmod(0o500)
+        self.until(lambda: self.state().get("not_kept"), "a result with nowhere to go")
+        self.used(96)
+        self.assertIn("results cannot be written here", self.cli("wait", "s", ok=None))
+        self.assertEqual([m["actual_status"] for m in self.world()["machines"].values()], ["deallocated"], "its disk is kept")
+        out.chmod(0o700)
+        said = self.cli(*asked, "--", "sleep 3; echo {} > $OUT/a", ok=None)
+        home = len(self.results())
+        self.assertGreater(home, 0, said)
+        self.assertIn(f"{3 - home} units are left", said)
+        self.assertEqual((self.world()["machines"], len(self.calls("vm", "create"))), ({}, 1))
 
     def test_a_lost_answer_never_buys_a_second_machine(self):
         self.world(create=["lost"])
