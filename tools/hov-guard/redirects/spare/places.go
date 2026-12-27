@@ -1,10 +1,8 @@
-//go:build unix
-
 package spare
 
 import (
-	"os"
-	"path/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"regexp"
 	"slices"
 	"strings"

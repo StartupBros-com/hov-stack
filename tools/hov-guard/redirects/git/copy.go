@@ -1,15 +1,13 @@
-//go:build unix
-
 package git
 
 import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"io"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"

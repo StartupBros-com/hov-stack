@@ -2,7 +2,7 @@ package main
 
 import (
 	"fmt"
-	"os"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"strings"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"

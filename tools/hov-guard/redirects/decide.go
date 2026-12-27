@@ -6,9 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"io"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -1017,7 +1018,7 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 			return false
 		}
 		name := words[0].text
-		base := filepath.Base(name)
+		base := strings.TrimSuffix(filepath.Base(name), exe)
 		w, wraps := wrappers[base]
 		if !wraps {
 			if base == "rm" && strings.Contains(name, "/") && run.skip == "" {
@@ -1795,6 +1796,7 @@ func (d *decider) nested(st *syntax.Stmt, run running, sh *shell, fillsNames boo
 // spot gives a written-out path in full. A path that ends in "." or ".." is resolved,
 // since those name a folder and not an entry in one.
 func spot(cwd, text string) (string, bool) {
+	text = filepath.FromShell(text)
 	if text == "" {
 		return "", false
 	}
@@ -2412,6 +2414,9 @@ func (d *decider) onPurpose(path string) bool {
 // blockDevice reports whether path is a disk or a partition and, when it is in use, a
 // sentence that says how. Where the mounts cannot be read, no disk counts as spare.
 func blockDevice(path string) (block bool, busy string) {
+	if host.Disk(path) {
+		return true, "hov-guard cannot see from here what is on it, so it cannot say the disk is spare."
+	}
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return false, ""

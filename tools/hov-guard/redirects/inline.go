@@ -1,7 +1,7 @@
 package main
 
 import (
-	"path/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 	"regexp"
 	"slices"
 	"strings"

@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
 )
 
 // A WSL session can start Windows programs, and Windows holds the physical disks and
@@ -36,6 +38,7 @@ var (
 	winDiskFile = regexp.MustCompile(`(?i)\.vhdx?$`)
 	winOption   = regexp.MustCompile(`(?i)^(?:-(?:c|command|commandwithargs)|/[ckr])$`)
 	winDrive    = regexp.MustCompile(`^[A-Za-z]:/[^/]`)
+	aDrive      = regexp.MustCompile(`^` + host.Drives + `[a-z](?:/|$)`)
 	winHands    = regexp.MustCompile(`(?i)[-/](?:c|k|command)\s*$`)
 	winHanded   = regexp.MustCompile(`(?i)(?:^|\s)[-/](?:c|k|command)\s`)
 	winScript   = regexp.MustCompile(`(?i)^-f(?:i(?:le?)?)?$`)
@@ -119,9 +122,9 @@ func onDrives(cwd, text string) (paths []string) {
 		w = strings.TrimSuffix(strings.TrimSuffix(w, "/*.*"), "/*")
 		switch {
 		case winDrive.MatchString(w):
-			paths = append(paths, "/mnt/"+strings.ToLower(w[:1])+strings.TrimRight(w[2:], "/"))
+			paths = append(paths, host.Drives+strings.ToLower(w[:1])+strings.TrimRight(w[2:], "/"))
 		case w == "" || strings.ContainsAny(w[:1], "-/$%~*") || strings.ContainsAny(w, ":{}[]"):
-		case strings.HasPrefix(cwd, "/mnt/"):
+		case aDrive.MatchString(cwd):
 			paths = append(paths, path.Join(cwd, w))
 		}
 	}

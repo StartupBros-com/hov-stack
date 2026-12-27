@@ -10,9 +10,9 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -228,7 +228,7 @@ func stream(in io.Reader, out io.Writer, assessmentMode bool) error {
 }
 
 func main() {
-	switch name := filepath.Base(os.Args[0]); {
+	switch name := strings.TrimSuffix(filepath.Base(os.Args[0]), exe); {
 	case cloudTools[name]:
 		cloud(name, os.Args[1:])
 	case name == "rm":

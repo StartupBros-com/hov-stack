@@ -6,20 +6,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"io"
 	"io/fs"
 	"maps"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/spare"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/standin"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -48,7 +49,7 @@ type event struct {
 }
 
 func (ev event) runs() bool {
-	return (ev.Tool == "Bash" || ev.Tool == "Monitor") && ev.Input.Command != "" || ev.patch() != nil
+	return (ev.Tool == "Bash" || ev.Tool == "Monitor" || ev.Tool == powerShell) && ev.Input.Command != "" || ev.patch() != nil
 }
 
 // wrote names the files that a tool of the agent has written, none for any other event.
@@ -171,6 +172,15 @@ func keepOnly(in io.Reader, out io.Writer) error {
 	return ev.copies(out)
 }
 
+// powerShell is the tool of Claude Code that runs a command there and not in Bash.
+const powerShell = "PowerShell"
+
+// known reports a refusal over something the check has seen, and not over what it could not
+// read or would leave to a stand-in.
+func (a answer) known() bool {
+	return !slices.Contains([]string{ruleUnread, ruleUnchecked, ruleSlow, ruleFault}, a.Rule)
+}
+
 // hook answers a PreToolUse event: nothing for a command that may run, a denial for one
 // that may not. After a command it says what the command destroyed.
 func hook(in io.Reader, out io.Writer) error {
@@ -190,7 +200,19 @@ func hook(in io.Reader, out io.Writer) error {
 		d.plugin, d.cells, d.brings = true, ev.Host == "omp", ev.foreign() && ev.Host != "omp"
 		return d, d.decide(req)
 	}
-	d, a := judge()
+	var d *decider
+	var a answer
+	if ev.Tool == powerShell { // as such, and then the tools that are the same in every shell
+		req.Command = "powershell -Command " + quoted(ev.Input.Command)
+		if d, a = judge(); a.Decision != "deny" {
+			req.Command = ev.Input.Command
+			if other, b := judge(); b.Decision == "deny" && b.known() {
+				d, a = other, b
+			}
+		}
+	} else {
+		d, a = judge()
+	}
 	with := "" // the command with the stand-in put in front, where the shells do not have it
 	if a.Decision == "deny" && (a.Rule == ruleUnchecked || a.Rule == ruleUnread) {
 		if ev.foreign() {
@@ -296,25 +318,12 @@ func standIns(bin string) error {
 	names := append(slices.Collect(maps.Keys(cloudTools)), "git", "rm")
 	for _, name := range names {
 		if !onThisHost(name) { // or `command -v` would say it is
-			os.Remove(filepath.Join(bin, name))
-		} else if err := link(self, filepath.Join(bin, name)); err != nil {
+			os.Remove(filepath.Join(bin, name+exe))
+		} else if err := link(self, filepath.Join(bin, name+exe)); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-// link points a name at this program, in one step: a shell of the same session may be
-// looking the name up.
-func link(self, name string) error {
-	if to, err := os.Readlink(name); err == nil && to == self {
-		return nil
-	}
-	staged := fmt.Sprintf("%s.%d", name, os.Getpid())
-	if err := os.Symlink(self, staged); err != nil {
-		return err
-	}
-	return os.Rename(staged, name)
 }
 
 // onThisHost looks where the session's shells may find a tool. A hook can have a shorter
@@ -324,11 +333,11 @@ func onThisHost(name string) bool {
 	for _, dir := range append(filepath.SplitList(os.Getenv("PATH")),
 		filepath.Join(home, ".local/bin"), filepath.Join(home, "bin"), filepath.Join(home, ".local/share/mise/shims"),
 		"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/snap/bin") {
-		path := filepath.Join(dir, name)
+		path := standin.Named(filepath.Join(dir, name))
 		if real, err := filepath.EvalSymlinks(path); err != nil || isThisProgram(real) {
 			continue
 		}
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && (exe != "" || info.Mode()&0o111 != 0) {
 			return true
 		}
 	}
@@ -607,7 +616,7 @@ func standInComing(session, command string) bool {
 		return false
 	}
 	standIn := filepath.Join(folder, links, "rm")
-	if real, err := filepath.EvalSymlinks(standIn); err != nil || !isThisProgram(real) && !otherVersion(real) {
+	if real, err := filepath.EvalSymlinks(standIn + exe); err != nil || !isThisProgram(real) && !otherVersion(real) {
 		return false
 	}
 	note, err := os.ReadFile(filepath.Join(folder, envNote))
@@ -627,6 +636,6 @@ func standInComing(session, command string) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	found, err := exec.CommandContext(ctx, "bash", args...).Output()
+	found, err := exec.CommandContext(ctx, host.Shell(), os.Handed(args)...).Output()
 	return err == nil && strings.TrimSpace(string(found)) == standIn
 }

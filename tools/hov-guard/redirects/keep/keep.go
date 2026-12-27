@@ -9,10 +9,11 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
-	"os"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"os/exec"
 	"os/user"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -61,7 +62,7 @@ var systemHolders = set("/usr", "/var", "/home", "/mnt", "/Users", "/Volumes", "
 // Folders at the top of the home folder that hold keys, logins, the settings and records
 // of the tools agents run, or a person's own files. Nothing routine removes one whole.
 var accountTop = set(".ssh", ".gnupg", ".age", ".password-store", ".aws", ".azure", ".kube", ".docker", ".config", ".local", ".claude", ".codex",
-	".mozilla", ".thunderbird", "Documents", "Desktop", "Pictures", "Movies", "Videos", "Music", "Library")
+	".mozilla", ".thunderbird", "AppData", "OneDrive", "Documents", "Desktop", "Pictures", "Movies", "Videos", "Music", "Library")
 
 // Where services keep their data: a folder for each. The store of a database or of
 // containers is no less so further down.
@@ -354,6 +355,7 @@ func (c *call) removal(cwd string, operands []string) Verdict {
 // search is still owed: it is when path is in no checkout.
 func (c *call) tree(path string) (Verdict, bool) {
 	drive, fixed := windows(path)
+	drive = drive && !(c.Home != "" && under(path, c.Home)) // the home folder on a drive is like any other
 	only, whole := c.onlyCopy(path)
 	switch {
 	case path == c.Home:
@@ -366,7 +368,7 @@ func (c *call) tree(path string) (Verdict, bool) {
 		return Verdict{Reason: Drive, Path: path, Fixed: fixed}, false
 	case only:
 		return Verdict{Reason: Records, Path: path, Fixed: whole}, false
-	case c.Home != "" && filepath.Dir(path) == c.Home && accountTop[filepath.Base(path)]:
+	case c.Home != "" && (filepath.Dir(path) == c.Home && accountTop[filepath.Base(path)] || filepath.Dir(path) == c.Home+"/AppData"):
 		return Verdict{Reason: Account, Path: path}, false
 	case c.scratch(path):
 		return Verdict{}, false
@@ -678,17 +680,24 @@ func (c *call) worktreesUnder(root, path string) []string {
 	return below
 }
 
-// windows reports a folder on a Windows drive, seen from WSL at /mnt/<letter>, that
-// nothing routine removes whole: a folder at the top of the drive, a home folder, or a
-// folder at the top of a home folder. The folder of home folders and each home folder
-// are fixed. The drive itself is a system folder.
+// onDrive gives the folders that lead to a path from the top of a Windows drive, which WSL
+// has at /mnt/c and Git Bash at /c.
+func onDrive(path string) (below []string, ok bool) {
+	rest, ok := strings.CutPrefix(path, host.Drives)
+	parts := strings.Split(rest, "/")
+	return parts[1:], ok && len(parts[0]) == 1
+}
+
+// windows reports a folder on a Windows drive that nothing routine removes whole: a folder at
+// the top of the drive, a home folder, or a folder at the top of a home folder. The folder of
+// home folders and each home folder are fixed. The drive itself is a system folder.
 func windows(path string) (kept, fixed bool) {
-	parts := strings.Split(path, "/")
-	if len(parts) < 4 || len(parts) > 6 || parts[1] != "mnt" || len(parts[2]) != 1 {
+	below, ok := onDrive(path)
+	if !ok || len(below) < 1 || len(below) > 3 {
 		return false, false
 	}
-	users := strings.EqualFold(parts[3], "users")
-	return len(parts) == 4 || users, users && len(parts) < 6
+	users := strings.EqualFold(below[0], "users")
+	return len(below) == 1 || users, users && len(below) < 3
 }
 
 // Folders a build or an install makes again.
@@ -706,11 +715,12 @@ func Disposable(path string) bool {
 	return false
 }
 
-// outside reports a folder further down a Windows drive, the data of a service, and the
-// folder of backups in the home folder or one directly in it: the backup of a home folder
-// reaches none of them, the last because a copy of copies is mostly left out.
+// outside reports a folder further down a Windows drive as WSL sees it, the data of a service,
+// and the folder of backups in the home folder or one directly in it: the backup of a home
+// folder reaches none of them, the last because a copy of copies is mostly left out.
 func (c *call) outside(path string) bool {
-	if parts := strings.Split(path, "/"); len(parts) > 4 && parts[1] == "mnt" && len(parts[2]) == 1 {
+	_, windows := onDrive(c.Home)
+	if below, ok := onDrive(path); ok && len(below) > 1 && !windows {
 		return !Disposable(path)
 	}
 	if serviceData[filepath.Dir(path)] || stores.MatchString(path) && !Disposable(path) {
@@ -739,7 +749,7 @@ func gitIn(ctx context.Context, dir string) (func(args ...string) ([]byte, error
 		}
 	}
 	return func(args ...string) ([]byte, error) {
-		base := []string{"-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "--no-optional-locks", "-C", dir}
+		base := []string{"-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "--no-optional-locks", "-C", os.Native(dir)}
 		cmd := exec.CommandContext(ctx, "git", append(base, args...)...)
 		cmd.Env = env
 		cmd.WaitDelay = 100 * time.Millisecond // a program Git started may hold its output open
@@ -763,7 +773,7 @@ func gitClean(worktree string) bool {
 	}
 	for record := range bytes.SplitSeq(index, []byte{0}) {
 		if len(record) != 0 && (!bytes.HasPrefix(record, ordinaryCached) || bytes.HasPrefix(record, []byte("H 160000 "))) {
-			cmd := exec.CommandContext(ctx, "python3", "-I", "-S", "-c", skippedCheck, worktree)
+			cmd := exec.CommandContext(ctx, "python3", "-I", "-S", "-c", skippedCheck, os.Native(worktree))
 			cmd.Env = env
 			cmd.Stdin = bytes.NewReader(index)
 			return cmd.Run() == nil
@@ -780,7 +790,7 @@ func locate(cwd, operand string) (full string, dir, ok bool) {
 	if operand == "" {
 		return "", false, false
 	}
-	path := operand
+	path := filepath.FromShell(operand)
 	if !filepath.IsAbs(path) {
 		if !filepath.IsAbs(cwd) {
 			return "", false, false
