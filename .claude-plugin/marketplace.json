@@ -294,13 +294,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "853e4e18693e8a3ff30b948ebf510e24cc91f803"
+        "sha": "f6de8ef000a931fb6bca73189f9504684f7b0503"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.20.5",
-        "releaseId": 499231387,
-        "releaseTag": "hov-stack--v0.20.5"
+        "version": "0.20.6",
+        "releaseId": 499341095,
+        "releaseTag": "hov-stack--v0.20.6"
       },
       "card": {
         "rows": [
