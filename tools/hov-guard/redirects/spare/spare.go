@@ -47,7 +47,8 @@ const (
 	most     = 1000      // files of one checkout
 	reach    = 4         // checkouts one command can name, and folders outside any
 	stays    = 14 * 24 * time.Hour
-	rest     = 10 * time.Minute // before a checkout that took too long to list is listed again
+	pause    = 15 * time.Second // before a checkout that took too long to list is listed again
+	rest     = 10 * time.Minute // the same when it takes too long every time: each pause is twice the last
 	busy     = 10 * time.Minute // a command that has no hook after it counts as running this long
 	small    = 100 << 10        // a version this small is kept every time
 )
@@ -128,6 +129,8 @@ type checkout struct {
 	Kept  map[string]int64 `json:"kept,omitempty"`  // until when a version that is written over is not news
 	Tell  []message        `json:"tell,omitempty"`  // what the hook after a command says
 	Slow  int64            `json:"slow,omitempty"`  // no listing before this time
+	Rest  time.Duration    `json:"rest,omitempty"`  // the last pause, while every listing takes too long
+	Filed []string         `json:"filed,omitempty"` // the notes on edits that the last hook has filed
 	Seen  int64            `json:"seen,omitempty"`  // the last listing
 	Busy  []run            `json:"busy,omitempty"`  // the commands that have not come back
 	Did   []run            `json:"did,omitempty"`   // the ones that have, since the last listing
@@ -342,20 +345,28 @@ func Wrote(ev Event, path string, before []byte) {
 
 // arrived files what agents have written since the last hook here, the oldest first. The notes go
 // when the state is saved: a hook can be stopped at any time.
-func (c *checkout) arrived(store string) (notes []string) {
+func (c *checkout) arrived(store string) {
 	all, _ := os.ReadDir(filepath.Join(c.dir, "written"))
+	filed := c.Filed
+	c.Filed = nil
 	for _, entry := range all {
-		if strings.HasPrefix(entry.Name(), ".") {
+		path := filepath.Join(c.dir, "written", entry.Name())
+		if strings.HasPrefix(entry.Name(), ".") { // on its way, or left there
+			if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > time.Minute {
+				os.Remove(path)
+			}
 			continue
 		}
-		path := filepath.Join(c.dir, "written", entry.Name())
-		notes = append(notes, path)
+		if slices.Contains(filed, entry.Name()) {
+			os.Remove(path)
+			continue
+		}
+		c.Filed = append(c.Filed, entry.Name())
 		var one written
 		if text, err := os.ReadFile(path); err == nil && json.Unmarshal(text, &one) == nil {
 			c.wrote(store, one)
 		}
 	}
-	return notes
 }
 
 func (c *checkout) wrote(store string, one written) {
@@ -367,18 +378,31 @@ func (c *checkout) wrote(store string, one written) {
 		return
 	}
 	late := had && was.Ctime >= now.Ctime // the copy is of this version, or of one that came after it
+	if late && !was.same(now) {
+		// The other one stays when it has this edit in it. Else both are kept.
+		if has, err := os.ReadFile(c.copyOf(name)); err == nil && goesOn(before, is, has) {
+			was.By = both(was.By, ev.Session)
+			c.Files[name] = was
+			return
+		}
+		if there, _, err := look(filepath.Join(c.Top, name)); err != nil || !was.same(there) {
+			c.setAside([]string{name}, false)
+		}
+	}
 	now.By, now.Edit = ev.Session, !had || was.Edit
 	if !utf8.Valid(is) || bytes.IndexByte(is, 0) >= 0 {
 		before = nil // it reached the hook as other bytes
 	}
 	put := func(text []byte, mode fs.FileMode) bool {
+		next := filepath.Join(c.dir, "next")
+		os.Remove(next)
 		return room(store, int64(len(text))) == nil && folders(c.Top, filepath.Join(c.dir, "files"), name, map[string]bool{}) == nil &&
-			os.WriteFile(c.copyOf(name), text, mode|0o600) == nil
+			os.WriteFile(next, text, 0o600) == nil && os.Chmod(next, mode) == nil && os.Rename(next, c.copyOf(name)) == nil
 	}
 	last := sync.OnceValue(func() map[string][]byte { return c.committed(name) })
 	if held, ok := last()[name]; !had && before != nil && !(ok && bytes.Equal(plainEnds(before), plainEnds(held))) {
 		// nobody has copied it since it was changed: what the tool found is that copy
-		if by := c.others(ev, name, before, last); int64(len(before)) <= largest && put(before, 0) {
+		if by := c.others(ev, name, before, last); int64(len(before)) <= largest && put(before, 0o600) {
 			c.Files[name], had = known{Size: int64(len(before)), By: by, Edit: true}, true
 		}
 	}
@@ -396,11 +420,16 @@ func (c *checkout) wrote(store string, one written) {
 		return
 	}
 	if put(is, one.Mode) {
-		os.Chmod(c.copyOf(name), one.Mode)
 		os.Chtimes(c.copyOf(name), time.Unix(0, now.Mtime), time.Unix(0, now.Mtime))
 		c.Files[name] = now
 		c.copied(store, now.Size)
 	}
+}
+
+// goesOn reports whether a version of a file has the edit that made is of before.
+func goesOn(before, is, has []byte) bool {
+	added, removed := without(is, before), without(before, is)
+	return len(without([]byte(strings.Join(added, "\n")), has)) == 0 && len(without([]byte(strings.Join(removed, "\n")), has)) == len(removed)
 }
 
 // clear drops the copies from a folder outside any checkout once no command that could need
@@ -507,14 +536,14 @@ func each(ev Event, work func(store string, c *checkout)) {
 			}
 		}
 		c.Busy = slices.DeleteFunc(c.Busy, func(one run) bool { return start.UnixNano()-one.From > int64(busy) })
-		var notes []string
 		if one.names == nil {
-			notes = c.arrived(store)
+			c.arrived(store)
 		}
 		work(store, c)
-		c.save()
-		for _, note := range notes {
-			os.Remove(note)
+		if c.save() {
+			for _, name := range c.Filed {
+				os.Remove(filepath.Join(dir, "written", name))
+			}
 		}
 		free()
 	}
@@ -775,17 +804,15 @@ func renamed[V any](from map[string]V, name func(string) string) map[string]V {
 	return to
 }
 
-func (c *checkout) save() {
+func (c *checkout) save() bool {
 	out := *c
 	out.Files, out.Kept = renamed(c.Files, escaped), renamed(c.Kept, escaped)
 	text, err := json.Marshal(out)
 	if err != nil {
-		return
+		return false
 	}
 	staged := filepath.Join(c.dir, "state.new")
-	if os.WriteFile(staged, text, 0o600) == nil {
-		os.Rename(staged, filepath.Join(c.dir, "state.json"))
-	}
+	return os.WriteFile(staged, text, 0o600) == nil && os.Rename(staged, filepath.Join(c.dir, "state.json")) == nil
 }
 
 func look(path string) (known, fs.FileInfo, error) {
@@ -833,10 +860,11 @@ func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func()
 	one.most = int64(len(is)) < have.Size/2
 	lacks, sure = erased(was, is, took.Command, ran)
 	back := ran && discards.MatchString(took.Command) && !commits.MatchString(took.Command) && (one.lost || c.spots(took).inside(c.Top))
-	if have.Edit && (back || have.By != took.Session) {
+	theirs := have.By != took.Session || took.Session == "" // two that nobody knows are not one
+	if have.Edit && (back || theirs) {
 		held, ok := last()[one.path]
 		one.back = ok && back && bytes.Equal(plainEnds(is), plainEnds(held))
-		if ok && have.By != took.Session {
+		if ok && theirs {
 			gone, clear := c.undone(one.path, was, held, is, have.By != "" && have.By != nobody && !strings.HasSuffix(have.By, "#"))
 			if gone && (clear || !lacks && have.Size <= small) {
 				one.edit, lacks, sure = true, true, clear
@@ -2000,10 +2028,12 @@ func (c *checkout) list() (files []listedFile, ok, whole bool) {
 	out, err := c.git(c.Top, "", "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all")
 	if err != nil {
 		if time.Since(start) >= listing {
-			c.Slow = time.Now().Add(rest).Unix()
+			c.Rest = min(max(2*c.Rest, pause), rest)
+			c.Slow = time.Now().Add(c.Rest).Unix()
 		}
 		return nil, false, false
 	}
+	c.Rest = 0
 	for _, entry := range strings.Split(out, "\x00") {
 		if len(entry) < 4 || strings.Contains(entry, "\n") {
 			continue
