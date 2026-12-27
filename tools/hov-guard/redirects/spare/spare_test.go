@@ -2286,3 +2286,35 @@ func TestWrittenByATool(t *testing.T) {
 		}
 	})
 }
+
+// A test run makes a folder for itself and removes it. Another command in between has it copied.
+func TestFoldersOfAProgramsOwn(t *testing.T) {
+	for folder, news := range map[string]bool{
+		"tmpj42x3rm1/private":          false,
+		"tests/tmp.Xa81kQzPw2":         false,
+		"apps/site/.wrangler/tmp/dep1": false,
+		"supabase/.temp/env":           false,
+		"tmp":                          true, // agents keep work in these
+		"tmpresearch":                  true,
+		"tmp_results":                  true,
+		"docs.tmp":                     true,
+	} {
+		t.Run(folder, func(t *testing.T) {
+			top := shop(t)
+			around(t, "s", top, "touch a")
+			tests := Event{Session: "s", Command: "python3 -m unittest", Cwd: top}
+			Before(tests)
+			put(t, top, folder+"/page.json", "a page\n")
+			around(t, "s", top, "touch b")
+			os.RemoveAll(filepath.Join(top, folder))
+			said := After(tests)
+			if strings.Contains(said, "page.json") != news {
+				t.Fatalf("said %q", said)
+			}
+			kept, _ := filepath.Glob(filepath.Join(os.Getenv("HOV_GUARD_KEEP"), "*", "*", "taken", "*", "files", folder, "page.json"))
+			if len(kept) != 1 {
+				t.Fatalf("kept %q", kept)
+			}
+		})
+	}
+}
