@@ -437,6 +437,16 @@ class OneRound(RoundCase):
         self.assertIn("r1w3: ", shown)
         self.assertIn("brought in 2, best 33", shown)
 
+    def test_a_scorer_wrong_on_a_known_answer_starts_no_worker(self):
+        self.write(self.root, "cases/good.txt", "n 4\n3 4\n")
+        self.write(self.root, "cases.jsonl", '{"file": "cases/good.txt", "score": 8}\n')
+        proc = self.round({"*": [["try", "n 4\n1\n", "sum"]]}, expect=1)
+        self.assertIn("must score 8, and the scorer gave it 7", proc.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "rounds", "r1")))
+        self.write(self.root, "cases.jsonl", '{"file": "cases/good.txt", "score": 7}\n')
+        self.round({"*": [["try", "n 4\n1\n", "sum"]]})
+        self.assertEqual([row["kind"] for row in self.rows(self.root)], ["case", "try"])
+
     def test_a_score_a_worker_wrote_itself_counts_for_nothing(self):
         """The record scores what it is handed. A worker's own line only says which candidates to hand over."""
         plan = {"*": [["forge", forged("tries/forged/real.txt"), "n 4\n5\n"]]}

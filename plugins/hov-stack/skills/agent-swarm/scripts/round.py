@@ -1007,7 +1007,7 @@ def cmd_run(args) -> int:
     for flag, count in (("--top", args.top), ("--keep", args.keep)):
         if count < 0:  # a negative count would drop tries from the wrong end of the list
             raise record.RecordError("%s must be 0 or more. No round was opened and no worker was started." % flag)
-    args.scorer, _spec = record.load_scorer(root, args.scorer)  # refuses here, before any worker starts
+    args.scorer, spec = record.load_scorer(root, args.scorer)  # refuses here, before any worker starts
     several = len(read_json(os.path.join(root, record.SCORER_FILE)) or {}) > 1
     scorer_flag = " --scorer %s" % args.scorer if several else ""
     briefs = []
@@ -1019,6 +1019,7 @@ def cmd_run(args) -> int:
     if held is None:
         raise record.RecordError("another run of round.py holds round %d of %s. Wait for it, or stop it first."
                                  % (args.round, root))
+    record.check_cases(root, args.scorer, spec)  # a scorer that is wrong on a known answer costs no worker
     state = open_round(root, args)
     scratch = os.path.abspath(args.scratch) if args.scratch else os.path.join(scratch_home(root), "r%d" % args.round)
     os.makedirs(scratch, exist_ok=True)

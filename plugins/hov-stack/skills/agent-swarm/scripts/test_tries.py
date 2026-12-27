@@ -451,6 +451,203 @@ class OneTry(TriesCase):
         self.assertEqual(stat.S_IMODE(os.stat(outside).st_mode), 0o644, "a file outside the record was made a program")
 
 
+# Prints a line per number as it goes, then its verdict over several lines, as a scorer of many cases does.
+PROGRESS_THEN_VERDICT = r"""
+import json, sys
+numbers = [int(word) for word in open(sys.argv[1]).read().split() if word.lstrip("-").isdigit()]
+for number in numbers:
+    print(json.dumps({"valid": True, "score": number}))
+print(json.dumps({"valid": min(numbers) >= 0, "score": sum(numbers), "each": [{"n": n} for n in numbers]}, indent=2))
+if "chatty" in open(sys.argv[1]).read():
+    print("done in 3 s")
+"""
+
+
+class ReadingTheVerdict(TriesCase):
+    """What the record takes from a scorer's output is the verdict the scorer ended on."""
+
+    def test_progress_lines_before_a_verdict_over_several_lines_are_not_the_score(self):
+        self.declare(self.plain, PROGRESS_THEN_VERDICT, pin=None)
+        self.tried(self.plain, "3 5\n")
+        self.tried(self.plain, "1 5\n")
+        self.tried(self.plain, "3 6 chatty\n")
+        self.assertEqual([row["score"] for row in self.rows(self.plain)], [8, 6, 9])
+
+    def test_an_invalid_verdict_is_not_hidden_by_a_valid_progress_line(self):
+        self.declare(self.plain, PROGRESS_THEN_VERDICT, pin=None)
+        self.tried(self.plain, "-2 5\n")
+        row = self.rows(self.plain)[0]
+        self.assertEqual((row["valid"], row["score"]), (False, None))
+
+    def test_a_verdict_that_cannot_be_read_is_no_score_and_not_the_progress_line_before_it(self):
+        self.declare(self.plain, "print('{\"valid\": true, \"score\": 3}')\nprint('{\\n  \"valid\": true,\\n  \"score\": ')\n",
+                     pin=None)
+        self.tried(self.plain, "x\n")
+        self.assertIsNone(self.rows(self.plain)[0]["score"])
+
+    def test_what_counts_as_the_verdict(self):
+        read = load_module().last_json_object
+        progress = '{"score": 1}\n'
+        for printed, score in (('{"score": 7}', 7), ('log\n  {"score": 7}', 7), (progress + '  {"score": 7}', 7),
+                               (progress + '{\n "a": [\n  {"score": 3}\n ],\n "score": 7\n}\nbye', 7),
+                               (progress + '{\n "a": [\n  {"score": 3}\n ],\n "score": ', None),
+                               (progress + "{'score': 7}", None), (progress + '{"score": 7} or so', None),
+                               ("{'score': 1}\n" + '{"score": 7}', 7), ("no object", None), ("", None)):
+            with self.subTest(printed=printed):
+                self.assertEqual((read(printed) or {}).get("score"), score)
+
+    def test_only_the_json_value_true_says_a_candidate_is_valid(self):
+        for said in ("'false'", "'true'", "1", "[0]"):
+            with self.subTest(said=said):
+                self.declare(self.plain, "import json\nprint(json.dumps({'valid': %s, 'score': 8}))\n" % said, pin=None)
+                self.tried(self.plain, "%s\n" % said)
+                row = self.rows(self.plain)[-1]
+                self.assertEqual((row["valid"], row["score"]), (False, None))
+                self.assertIn("not the JSON value true", row["reason"])
+
+
+class KnownAnswers(TriesCase):
+    """cases.jsonl names answers the scorer must get right before the record takes a score from it."""
+
+    GOOD, BAD = "n 4\n3 4\n", "n 4\n3 bad\n"
+
+    def known(self, root, *cases):
+        """Write each case's candidate and cases.jsonl. A case is (name, body, expected score or None, extra)."""
+        lines = []
+        for name, body, score, *extra in cases:
+            if body is not None:
+                self.write(root, "cases/" + name, body)
+            lines.append(json.dumps({"file": "cases/" + name, "score": score, **(extra[0] if extra else {})}))
+        self.write(root, "cases.jsonl", "".join(line + "\n" for line in lines))
+
+    def kinds(self, root):
+        return [row["kind"] for row in self.rows(root)]
+
+    def refused(self, root, *words):
+        """A try is refused with these words, and leaves neither a line nor a kept copy."""
+        before = self.rows(root)
+        out = self.tried(root, "n 4\n%d\n" % (100 + self.count), expect=1)
+        for word in words + ("Nothing was scored",):
+            self.assertIn(word, out.stderr)
+        self.assertEqual([row for row in self.rows(root) if row["kind"] == "try"],
+                         [row for row in before if row["kind"] == "try"])
+        return out
+
+    def test_a_scorer_that_gets_them_right_is_checked_once_and_scores(self):
+        self.declare(self.plain)
+        self.known(self.plain, ("good.txt", self.GOOD, 7), ("bad.txt", self.BAD, None, {"why": "holds a bad word"}))
+        self.tried(self.plain, "n 4\n1\n")
+        self.tried(self.plain, "n 4\n2\n")
+        self.assertEqual(self.kinds(self.plain), ["case", "case", "try", "try"])
+        shown = self.record("tries", self.plain).stdout
+        self.assertIn("right on 2 known answers", shown)
+        self.assertNotIn("not ranked", shown)
+
+    def test_a_scorer_that_accepts_everything_is_refused(self):
+        self.declare(self.plain, "print('{\"valid\": true, \"score\": 7, \"instance\": \"n=4\"}')\n")
+        self.known(self.plain, ("good.txt", self.GOOD, 7), ("bad.txt", self.BAD, None))
+        self.refused(self.plain, "cases/bad.txt", "must be refused", "gave it 7")
+        self.assertFalse(os.path.exists(os.path.join(self.plain, "tries")))
+
+    def test_a_scorer_that_refuses_everything_is_refused(self):
+        self.declare(self.plain, "print('{\"valid\": false}')\n")
+        self.known(self.plain, ("good.txt", self.GOOD, 7), ("bad.txt", self.BAD, None))
+        self.refused(self.plain, "cases/good.txt", "must score 7", "not valid")
+
+    def test_a_scorer_that_is_off_by_one_is_refused(self):
+        self.declare(self.plain)
+        self.known(self.plain, ("good.txt", self.GOOD, 8))
+        self.refused(self.plain, "must score 8", "gave it 7")
+
+    def test_a_score_with_decimals_matches_but_a_large_whole_number_must_be_exact(self):
+        self.declare(self.plain, DIGITS, valid=None, pin=None)
+        self.known(self.plain, ("third.txt", "0.30000000000000004", 0.3))
+        self.tried(self.plain, "1.5\n")
+        self.known(self.plain, ("large.txt", "9007199254740", 9007199254741))
+        self.refused(self.plain, "must score 9007199254741")
+
+    def test_running_out_of_time_is_not_a_refusal(self):
+        self.declare(self.plain, timeout=1)
+        self.known(self.plain, ("hang.txt", "n 4\nhang\n", None))
+        self.refused(self.plain, "cases/hang.txt", "stopped after 1 seconds")
+
+    def test_a_case_added_later_is_checked_and_leaves_the_scorer_the_same_one(self):
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\n1\n")
+        self.known(self.plain, ("good.txt", self.GOOD, 7))
+        self.tried(self.plain, "n 4\n2\n")
+        self.assertEqual(self.kinds(self.plain), ["try", "case", "try"])
+        self.assertEqual(len({row["scorer"] for row in self.rows(self.plain)}), 1)
+        self.known(self.plain, ("good.txt", self.GOOD, 7), ("fooled.txt", "n 4\n5\n", None))
+        self.refused(self.plain, "cases/fooled.txt")
+        self.assertIn("NOT shown right on 1 of its 2 known answers", self.record("tries", self.plain).stdout)
+
+    def test_a_changed_scorer_or_another_machine_is_checked_again(self):
+        self.declare(self.plain)
+        self.known(self.plain, ("good.txt", self.GOOD, 7))
+        self.tried(self.plain, "n 4\n1\n")
+        self.declare(self.plain, SCORER + "\n")
+        self.tried(self.plain, "n 4\n1\n")
+        self.assertEqual(self.kinds(self.plain), ["case", "try", "case", "try"])
+        rows = self.rows(self.plain)
+        self.write(self.plain, "tries.jsonl", "".join(json.dumps({**row, "host": "elsewhere"}) + "\n" for row in rows))
+        self.tried(self.plain, "n 4\n2\n")
+        self.assertEqual(self.kinds(self.plain)[4:], ["case", "try"])
+
+    def test_a_case_is_for_every_scorer_unless_it_names_one(self):
+        spec = self.declare(self.plain)
+        os.chmod(os.path.join(self.plain, "frozen/scorer.json"), 0o644)
+        self.write(self.plain, "frozen/scorer.json", json.dumps({"a": spec, "b": {**spec, "better": "lower"}}))
+        self.known(self.plain, ("good.txt", self.GOOD, 7), ("only-b.txt", "n 4\n5\n", 6, {"scorer": "b"}))
+        self.tried(self.plain, "n 4\n1\n", "--scorer", "a")
+        out = self.tried(self.plain, "n 4\n1\n", "--scorer", "b", expect=1)
+        self.assertIn("cases/only-b.txt", out.stderr)
+
+    def test_a_case_that_could_never_run_is_an_error_and_not_skipped(self):
+        self.declare(self.plain)
+        self.write(self.plain, "cases/good.txt", self.GOOD)
+        for line, word in (("{not json", "line 2"), ('{"file": "cases/good.txt"}', "score"), ('["x"]', "line 2"),
+                           ('{"file": "cases/good.txt", "score": "high"}', "score"),
+                           ('{"file": "cases/good.txt", "score": true}', "score"),
+                           ('{"file": "cases/gone.txt", "score": 7}', "cases/gone.txt"),
+                           ('{"file": "../outside.txt", "score": 7}', "outside.txt"),
+                           ('{"file": "cases", "score": 7}', "takes a file"),
+                           ('{"file": "cases/good.txt", "score": 7, "scorer": "mian"}', "mian")):
+            with self.subTest(line=line):
+                self.write(self.plain, "cases.jsonl", '{"file": "cases/good.txt", "score": 7}\n' + line + "\n")
+                self.refused(self.plain, word)
+
+    def test_a_folder_case_is_scored_on_a_copy(self):
+        self.declare(self.plain, WRITES_INTO_CANDIDATE, valid=None, pin=None, candidate="folder")
+        self.write(self.plain, "cases/two/a", "1\n")
+        self.write(self.plain, "cases/two/b", "2\n")
+        self.write(self.plain, "cases.jsonl", '{"file": "cases/two", "score": 3}\n')
+        self.write(self.tmp, "made/a", "5\n")
+        self.record("try", self.plain, os.path.join(self.tmp, "made"))
+        self.assertEqual(sorted(os.listdir(os.path.join(self.plain, "cases/two"))), ["a", "b"])
+        self.assertEqual(self.kinds(self.plain), ["case", "try"])
+
+    def test_a_record_without_cases_works_as_before_and_says_so_where_its_scores_are_read(self):
+        self.declare(self.plain)
+        self.tried(self.plain, "n 4\n1\n")
+        self.assertEqual(self.kinds(self.plain), ["try"])
+        self.assertIn("never checked on a known answer", self.record("tries", self.plain).stdout)
+
+    def test_sync_names_the_scorers_in_use_that_no_known_answer_checks(self):
+        self.open_a()
+        root = self.a
+        self.declare(root)
+        self.assertNotIn("cases.jsonl", self.record("sync", root, "-m", "scorer").stdout)
+        self.tried(root, "n 4\n1\n")
+        self.assertIn("cases.jsonl", self.record("sync", root, "-m", "a try").stdout)
+        self.known(root, ("good.txt", self.GOOD, 7))
+        self.assertIn("must be refused", self.record("sync", root, "-m", "one kind").stdout)
+        self.known(root, ("good.txt", self.GOOD, 7), ("bad.txt", self.BAD, None))
+        self.assertNotIn("must be refused", self.record("sync", root, "-m", "both kinds").stdout)
+        self.write(root, "cases.jsonl", "{broken\n")
+        self.assertIn("cases.jsonl", self.record("sync", root, "-m", "broken").stdout)
+
+
 class OtherScorers(TriesCase):
     def test_a_scorer_that_prints_a_bare_number(self):
         self.declare(self.plain, source="import sys\nprint('checking')\nprint(len(open(sys.argv[1]).read()))\n",

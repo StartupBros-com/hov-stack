@@ -34,6 +34,14 @@ machine can see what it would have to copy.
       result is final. --none records a run that produced no candidate.
       Works in a plain folder too: a worker's own copy of a record need not be a
       git checkout.
+      cases.jsonl in the record names answers the scorer must get right, one line each:
+        {"file": "cases/good.txt", "score": 164}
+        {"file": "cases/bad.txt", "score": null, "why": "three points on one line"}
+      A number is the exact score the file must get; null says it must be refused. Each
+      runs once per scorer and machine, before the first try. When one comes out wrong,
+      `try` scores nothing until the scorer (or the case) is mended. "scorer": "<name>"
+      keeps a case to one declared scorer. A wrong answer that ever got through is
+      worth a line.
   record.py tries <root> [--line <name>] [--top <n>] [--json]
       Rank the tries that `try` recorded, best first, per scorer. Lines written any
       other way are counted and left out.
@@ -88,7 +96,7 @@ PUSH_ATTEMPTS = 5
 LOCK_WAIT_SECONDS = 300
 PLACEHOLDER_EMAIL = "campaign-record@users.noreply.github.com"
 # The campaign's memory. Never kept out for size: a record without them is no record.
-MEMORY_FILES = ("BOARD.md", "brief.md", "tries.jsonl", "notes.md")
+MEMORY_FILES = ("BOARD.md", "brief.md", "tries.jsonl", "cases.jsonl", "notes.md")
 
 GITIGNORE = """\
 # Environments, caches, build output and credential files stay on the machine that
@@ -129,6 +137,7 @@ KEEP = """
 !/BOARD.md
 !/brief.md
 !/tries.jsonl
+!/cases.jsonl
 !/notes.md
 !/README.md
 !/record.py
@@ -139,6 +148,7 @@ KEEP = """
 GITATTRIBUTES = """\
 # Two writers appending to these files both keep their lines.
 /tries.jsonl merge=union
+/cases.jsonl merge=union
 /notes.md merge=union
 """
 
@@ -168,7 +178,9 @@ This branch never merges into main. A result reaches main through a normal pull 
   `frozen/scorer.json` declares the scorer, let the record run it:
   `python3 <folder>/record.py try <folder> <candidate> --line <name>` scores the candidate,
   keeps a copy of it under `tries/<name>/` and writes the result line itself, and
-  `python3 <folder>/record.py tries <folder>` lists what has been tried, best first. Without
+  `python3 <folder>/record.py tries <folder>` lists what has been tried, best first.
+  `cases.jsonl` names answers the scorer must get right (`record.py --help` shows a line):
+  `try` scores nothing while one comes out wrong. Without
   a declared scorer, or for a result that is not one number for one candidate, use the
   command `brief.md` gives and append the line yourself.
 - `sync` commits, merges what other writers pushed, and pushes. It names anything it left out
@@ -1493,7 +1505,7 @@ def cmd_sync(args) -> int:
         if off_note:
             parts.append(off_note)
         print(" · ".join(parts))
-        for line in extra + board_reminders(root):
+        for line in extra + board_reminders(root) + case_reminders(root):
             print(line)
         link = web_url(url, branch)
         if link:
@@ -1523,6 +1535,7 @@ def cmd_list(args) -> int:
 
 SCORER_FILE = "frozen/scorer.json"
 TRY_LOG = "tries.jsonl"
+CASE_FILE = "cases.jsonl"  # beside the scorer, not part of it: a case added later leaves the tries comparable
 LINE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # A copy still being written, or left by a writer that was killed (scratch_beside).
 SCRATCH_COPY = re.compile(r"tries/[^/]+/[^/]+\.part-\d+-[0-9a-f]{8}(?:/|\Z)")
@@ -1696,6 +1709,140 @@ def read_tries(root: str, log: str = TRY_LOG) -> list:
     except FileNotFoundError:
         pass
     return rows
+
+
+def read_cases(root: str) -> list:
+    """The known answers in cases.jsonl, as {file, path, want, scorer}. want is None for one to be refused.
+
+    A line that cannot be used is an error. Skipped, it would be a check nobody knows is not running.
+    """
+    try:
+        with open(os.path.join(root, CASE_FILE), encoding="utf-8-sig") as handle:
+            lines = handle.read().splitlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as error:
+        raise RecordError("%s cannot be read (%s). Nothing was scored." % (os.path.join(root, CASE_FILE), error))
+    try:
+        with open(os.path.join(root, SCORER_FILE), encoding="utf-8") as handle:
+            declared = json.load(handle)
+    except (OSError, ValueError):
+        declared = None  # load_scorer says what is wrong with it
+    cases, inside = [], os.path.realpath(root) + os.sep
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            case = json.loads(line)
+        except (ValueError, RecursionError):
+            case = None
+        problem = None
+        if not isinstance(case, dict) or not isinstance(case.get("file"), str):
+            problem = 'it must be a JSON object with a "file"'
+        elif "score" not in case or (case["score"] is not None and as_number(case["score"])[0] is None):
+            problem = 'its "score" must be the number the file must get, or null when it must be refused'
+        elif case.get("scorer") is not None and (not isinstance(declared, dict) or case["scorer"] not in declared):
+            problem = "%s declares no scorer named %s" % (SCORER_FILE, case["scorer"])
+        else:
+            path = os.path.realpath(os.path.join(root, case["file"]))
+            if not path.startswith(inside) or not os.path.exists(path):
+                problem = "%s is not in this folder" % case["file"]
+        if problem:
+            raise RecordError("%s line %d cannot be used: %s. Nothing was scored." % (CASE_FILE, number, problem))
+        cases.append({"file": case["file"], "path": path, "want": as_number(case["score"])[0],
+                      "scorer": case.get("scorer")})
+    return cases
+
+
+def same_score(got, want) -> bool:
+    """Whole numbers must be equal. A float may differ in its last digits from one machine to the next."""
+    if isinstance(got, int) and isinstance(want, int):
+        return got == want
+    return math.isclose(got, want, rel_tol=1e-9)
+
+
+def check_cases(root: str, name: str, spec: dict, rows=None) -> None:
+    """Refuse a scorer that gets a known answer wrong. Each case runs once per scorer and machine.
+
+    Per machine, because a scorer that is right on one can lack a library or a file on the next.
+    """
+    cases = [case for case in read_cases(root) if case["scorer"] in (None, name)]
+    if not cases:
+        return
+    mark, host = scorer_id(root, spec), socket.gethostname()
+    kind = spec.get("candidate", "file")
+    rows = read_tries(root) if rows is None else rows
+    passed = {(row.get("id"), json.dumps(row.get("want"))) for row in rows
+              if row.get("kind") == "case" and row.get("scorer") == mark and row.get("host") == host}
+    for case in cases:
+        path, want, wrong = case["path"], case["want"], None
+        if not (os.path.isdir if kind == "folder" else os.path.isfile)(path):
+            raise RecordError("%s names %s, and scorer %s takes a %s. Nothing was scored."
+                              % (CASE_FILE, case["file"], name, kind))
+        case_id = candidate_id(path, kind)
+        if (case_id, json.dumps(want)) in passed:
+            continue
+        ran = run_scorer_on_a_copy(root, spec, path) if kind == "folder" else run_scorer(root, spec, path)
+        score, exact, valid, reason, _printed = judge(spec, ran)
+        if ran["failure"]:  # no answer at all, so not a refusal either
+            wrong = "got no answer: %s" % reason
+        elif want is None and valid:
+            wrong = "must be refused, and the scorer gave it %s" % (exact or score)
+        elif want is not None and not valid:
+            wrong = "must score %s, and it got no score: %s" % (want, reason)
+        elif want is not None and not same_score(score, want):
+            wrong = "must score %s, and the scorer gave it %s" % (want, exact or score)
+        if wrong:
+            raise RecordError("scorer %s is wrong on a known answer: %s %s. Nothing was scored. Mend the scorer, or "
+                              "the line in %s if that is what is wrong; its earlier scores need a second look."
+                              % (name, case["file"], wrong, CASE_FILE))
+        row = {"id": case_id, "kind": "case", "want": want, "scorer": mark, "scorer_name": name, "file": case["file"]}
+        row.update(stamps(), scorer_seconds=ran["seconds"])
+        held = append_lock(root)
+        try:
+            append_line(root, row)
+        finally:
+            held.close()
+
+
+def known_answers(root: str, rows: list, group: dict) -> str:
+    """What is known of the scorer behind a ranking: how many of today's known answers it got right."""
+    right = {(row.get("id"), json.dumps(row.get("want"))) for row in rows
+             if row.get("kind") == "case" and row.get("scorer") == group["scorer"]}
+    try:
+        name, spec = load_scorer(root, group["name"])
+        if scorer_id(root, spec) == group["scorer"]:
+            kind = spec.get("candidate", "file")
+            asked = {(candidate_id(case["path"], kind), json.dumps(case["want"]))
+                     for case in read_cases(root) if case["scorer"] in (None, name)}
+            if asked - right:
+                return "NOT shown right on %d of its %d known answers" % (len(asked - right), len(asked))
+            right &= asked
+    except (RecordError, OSError):
+        pass  # an older scorer, or a case that cannot be used: the next `try` says which and why
+    return ("right on %d known answer%s" % (len(right), "" if len(right) == 1 else "s") if right
+            else "never checked on a known answer")
+
+
+def case_reminders(root: str) -> list:
+    """The scorers in use that no known answer checks, in one line for whoever syncs the record."""
+    try:
+        cases = read_cases(root)
+        with open(os.path.join(root, SCORER_FILE), encoding="utf-8") as handle:
+            declared = json.load(handle)
+    except RecordError as error:
+        return ["  %s" % error]
+    except (OSError, ValueError):
+        return []
+    in_use = {row.get("scorer_name") for row in read_tries(root) if by_try_command(row) and row.get("valid")}
+    bare = [name for name in sorted(declared) if name in in_use
+            and len({case["want"] is None for case in cases if case["scorer"] in (None, name)}) < 2]
+    if not bare:
+        return []
+    return ["  %s lacks known answers for %s: one file it must score exactly and one that must be refused, so `try` "
+            "stops when the scorer is wrong (a line each, shown by `record.py --help`)"
+            % (CASE_FILE, "scorer " + bare[0] if len(bare) == 1 else "%d scorers (%s%s)"
+               % (len(bare), ", ".join(bare[:4]), ", ..." if len(bare) > 4 else ""))]
 
 
 def by_try_command(row: dict) -> bool:
@@ -1967,15 +2114,31 @@ def run_scorer_on_a_copy(root: str, spec: dict, kept: str) -> dict:
 
 
 def last_json_object(printed: str):
-    """The JSON object a scorer printed: its whole output, or else the last line that is one."""
-    for piece in [printed] + [line for line in reversed(printed.splitlines()) if line.lstrip().startswith("{")]:
-        try:
-            found = json.loads(piece, parse_float=decimal.Decimal)
-        except ValueError:
-            continue
-        if isinstance(found, dict):
-            return found
-    return None
+    """The JSON object a scorer ended on: the last one that starts a line, over as many lines as it takes.
+
+    Text after it is let through. One that starts a line and cannot be read is what the scorer ended on
+    too, so an earlier object, a line of progress say, never stands in for it, and neither does a piece of it.
+    """
+    decoder = json.JSONDecoder(parse_float=decimal.Decimal)
+    found, broken, at = None, None, 0  # broken: how far in the unreadable object started
+    while at < len(printed):
+        end = line_end(printed, at)
+        start = at + len(printed[at:end]) - len(printed[at:end].lstrip())
+        if printed.startswith("{", start) and (broken is None or start - at <= broken):
+            try:
+                found, stop = decoder.raw_decode(printed, start)
+                broken, end = None, line_end(printed, stop)
+                if printed[stop:end].strip():
+                    found = None
+            except (ValueError, RecursionError):
+                found, broken = None, start - at
+        at = end + 1
+    return found
+
+
+def line_end(printed: str, at: int) -> int:
+    end = printed.find("\n", at)
+    return len(printed) if end < 0 else end
 
 
 def dig(found, path: str):
@@ -2039,8 +2202,12 @@ def judge(spec: dict, ran: dict):
         value = matches[-1] if matches else None
     number, exact = as_number(value)
     reason = ran["failure"]
-    if reason is None and found is not None and spec.get("valid") and not dig(found, spec["valid"]):
-        reason = "the scorer says the candidate is not valid"
+    if reason is None and found is not None and spec.get("valid"):
+        said = dig(found, spec["valid"])
+        if said is not True:  # "false" in quotes is text, and text counts as true in Python
+            reason = "the scorer says the candidate is not valid"
+            if said is not False and said is not None:
+                reason += ": %s is %s, not the JSON value true" % (spec["valid"], json.dumps(said, default=float)[:80])
     ok_exit = spec.get("ok_exit")  # the declaration check lets a null through as not given
     if reason is None and ran["exit"] not in ([0] if ok_exit is None else ok_exit):
         reason = "the scorer exited %s" % ran["exit"]
@@ -2089,6 +2256,7 @@ def submit(root: str, candidate: str, scorer=None, line="main", parent=None, **w
     if parent is not None and not any(by_try_command(row) and row["id"] == parent for row in rows):
         raise RecordError("refused: --parent %s is not a try in %s. Nothing was scored and nothing was written. "
                           "`record.py tries %s` lists the ids." % (parent, root, root))
+    check_cases(root, name, spec, rows)
     with tempfile.SpooledTemporaryFile(max_size=8 << 20) as snapshot:
         if kind == "file":
             try_id, bits = snapshot_file(candidate, snapshot)
@@ -2170,6 +2338,8 @@ def ranked_tries(rows: list, line=None):
         if row.get("kind") == "empty":
             counts["empty"] += 1
             continue
+        if row.get("kind") == "case":
+            continue
         if not by_try_command(row):
             counts["other_lines"] += 1
             continue
@@ -2246,7 +2416,10 @@ def cmd_try(args) -> int:
 
 def cmd_tries(args) -> int:
     root = os.path.abspath(args.root)
-    groups, counts = ranked_tries(read_tries(root), line=args.line)
+    rows = read_tries(root)
+    groups, counts = ranked_tries(rows, line=args.line)
+    for group in groups:
+        group["known_answers"] = known_answers(root, rows, group)
     if args.json:
         print(json.dumps({"scorers": groups, **counts}, default=float))
         return 0
@@ -2254,8 +2427,9 @@ def cmd_tries(args) -> int:
         print("record: no ranked tries in %s%s" % (root, " on line %s" % args.line if args.line else ""))
     for group in groups:
         ranked = group["ranked"]
-        print("scorer %s (%s), %s is better: %d valid tr%s"
-              % (group["name"] or "?", group["scorer"], group["better"], len(ranked), "y" if len(ranked) == 1 else "ies"))
+        print("scorer %s (%s), %s is better: %d valid tr%s, %s"
+              % (group["name"] or "?", group["scorer"], group["better"], len(ranked), "y" if len(ranked) == 1 else "ies",
+                 group["known_answers"]))
         best = best_of_each_line(ranked)
         if len(best) > 1:
             print("  best of each line:")
