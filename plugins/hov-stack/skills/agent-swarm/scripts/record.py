@@ -260,6 +260,10 @@ class RecordError(Exception):
         self.status = status
 
 
+class CaseError(RecordError):
+    """The scorer is wrong on a known answer, or a known answer cannot be used. It says nothing about a candidate."""
+
+
 class LockHeld(RecordError):
     """The record's lock was not free within the wait. Nothing was written: the same call works once it is."""
 
@@ -447,6 +451,18 @@ def support_files(root: str, repo=None) -> None:
     if not os.path.lexists(attributes):
         with open(attributes, "w", encoding="utf-8") as handle:
             handle.write(GITATTRIBUTES)
+    if os.path.exists(os.path.join(root, CASE_FILE)):  # a record opened before there was such a file
+        if git(root, "check-ignore", "-q", CASE_FILE, check=False).returncode == 0:
+            add_rule(ignore, "!/" + CASE_FILE)
+        if "unspecified" in text(git(root, "check-attr", "merge", CASE_FILE)):
+            add_rule(attributes, "/%s merge=union" % CASE_FILE)
+
+
+def add_rule(path: str, rule: str) -> None:
+    with open(path, "a+", encoding="utf-8") as handle:
+        handle.seek(0)
+        held = handle.read()
+        handle.write(("" if not held or held.endswith("\n") else "\n") + rule + "\n")
 
 
 def write_guide(root: str, branch: str, url) -> None:
@@ -469,6 +485,24 @@ def write_guide(root: str, branch: str, url) -> None:
         except OSError:
             return
     shutil.copyfile(source, target)
+
+
+def renew_script(root: str) -> None:
+    """Replace the record's own copy of this script when it is one that would pass over cases.jsonl.
+
+    Only that one: machines hold different versions, and replacing any other would have them take turns.
+    """
+    target = os.path.join(root, "record.py")
+    try:
+        with open(target, encoding="utf-8", errors="replace") as handle:
+            held = handle.read()
+        if SCRIPT_MARKER not in held[:400] or CASE_FILE in held or not os.path.exists(os.path.join(root, CASE_FILE)):
+            return
+        scratch = "%s.part-%d-%s" % (target, os.getpid(), os.urandom(4).hex())
+        shutil.copyfile(os.path.abspath(__file__), scratch)
+        os.replace(scratch, target)
+    except OSError:
+        pass  # no copy here, or not ours to change
 
 
 def set_identity(root: str) -> None:
@@ -1442,6 +1476,7 @@ def cmd_sync(args) -> int:
             raise RecordError("%s has a merge in progress: finish it (git commit) or drop it (git merge --abort), then sync" % root)
         ensure_checkout(root)
         support_files(root)
+        renew_script(root)
         cache = HashCache(root)
         listing_path(root)  # a moved folder drops its old listing here, before the removal is staged
         gone = [rel for rel in nul_list(git(root, "ls-files", "-z", "--deleted")) if rel.startswith("off-git/")]
@@ -1722,13 +1757,13 @@ def read_cases(root: str) -> list:
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as error:
-        raise RecordError("%s cannot be read (%s). Nothing was scored." % (os.path.join(root, CASE_FILE), error))
+        raise CaseError("%s cannot be read (%s). Nothing was scored." % (os.path.join(root, CASE_FILE), error))
     try:
         with open(os.path.join(root, SCORER_FILE), encoding="utf-8") as handle:
             declared = json.load(handle)
     except (OSError, ValueError):
         declared = None  # load_scorer says what is wrong with it
-    cases, inside = [], os.path.realpath(root) + os.sep
+    cases, first, inside = [], {}, os.path.realpath(root) + os.sep
     for number, line in enumerate(lines, 1):
         if not line.strip():
             continue
@@ -1747,8 +1782,12 @@ def read_cases(root: str) -> list:
             path = os.path.realpath(os.path.join(root, case["file"]))
             if not path.startswith(inside) or not os.path.exists(path):
                 problem = "%s is not in this folder" % case["file"]
+            else:  # a merge keeps both machines' lines, so one corrected on one of them can come back
+                earlier = first.setdefault((path, case.get("scorer")), (number, as_number(case["score"])[0]))
+                if earlier[1] != as_number(case["score"])[0]:
+                    problem = "it and line %d give %s different scores; delete the wrong one" % (earlier[0], case["file"])
         if problem:
-            raise RecordError("%s line %d cannot be used: %s. Nothing was scored." % (CASE_FILE, number, problem))
+            raise CaseError("%s line %d cannot be used: %s. Nothing was scored." % (CASE_FILE, number, problem))
         cases.append({"file": case["file"], "path": path, "want": as_number(case["score"])[0],
                       "scorer": case.get("scorer")})
     return cases
@@ -1769,6 +1808,7 @@ def check_cases(root: str, name: str, spec: dict, rows=None) -> None:
     cases = [case for case in read_cases(root) if case["scorer"] in (None, name)]
     if not cases:
         return
+    renew_script(root)
     mark, host = scorer_id(root, spec), socket.gethostname()
     kind = spec.get("candidate", "file")
     rows = read_tries(root) if rows is None else rows
@@ -1777,14 +1817,14 @@ def check_cases(root: str, name: str, spec: dict, rows=None) -> None:
     for case in cases:
         path, want, wrong = case["path"], case["want"], None
         if not (os.path.isdir if kind == "folder" else os.path.isfile)(path):
-            raise RecordError("%s names %s, and scorer %s takes a %s. Nothing was scored."
+            raise CaseError("%s names %s, and scorer %s takes a %s. Nothing was scored."
                               % (CASE_FILE, case["file"], name, kind))
         case_id = candidate_id(path, kind)
         if (case_id, json.dumps(want)) in passed:
             continue
         ran = run_scorer_on_a_copy(root, spec, path) if kind == "folder" else run_scorer(root, spec, path)
         score, exact, valid, reason, _printed = judge(spec, ran)
-        if ran["failure"]:  # no answer at all, so not a refusal either
+        if ran["failure"] or ran["exit"] < 0:  # out of time or killed (no memory, say): not a refusal either
             wrong = "got no answer: %s" % reason
         elif want is None and valid:
             wrong = "must be refused, and the scorer gave it %s" % (exact or score)
@@ -1793,14 +1833,16 @@ def check_cases(root: str, name: str, spec: dict, rows=None) -> None:
         elif want is not None and not same_score(score, want):
             wrong = "must score %s, and the scorer gave it %s" % (want, exact or score)
         if wrong:
-            raise RecordError("scorer %s is wrong on a known answer: %s %s. Nothing was scored. Mend the scorer, or "
+            raise CaseError("scorer %s is wrong on a known answer: %s %s. Nothing was scored. Mend the scorer, or "
                               "the line in %s if that is what is wrong; its earlier scores need a second look."
                               % (name, case["file"], wrong, CASE_FILE))
         row = {"id": case_id, "kind": "case", "want": want, "scorer": mark, "scorer_name": name, "file": case["file"]}
         row.update(stamps(), scorer_seconds=ran["seconds"])
         held = append_lock(root)
         try:
-            append_line(root, row)
+            if not any(all(seen.get(key) == row[key] for key in ("kind", "id", "want", "scorer", "host"))
+                       for seen in read_tries(root)):  # another writer ran it meanwhile
+                append_line(root, row)
         finally:
             held.close()
 
@@ -1811,15 +1853,19 @@ def known_answers(root: str, rows: list, group: dict) -> str:
              if row.get("kind") == "case" and row.get("scorer") == group["scorer"]}
     try:
         name, spec = load_scorer(root, group["name"])
-        if scorer_id(root, spec) == group["scorer"]:
-            kind = spec.get("candidate", "file")
+        current = scorer_id(root, spec) == group["scorer"]
+    except (RecordError, OSError):
+        current = False
+    if current:
+        kind = spec.get("candidate", "file")
+        try:
             asked = {(candidate_id(case["path"], kind), json.dumps(case["want"]))
                      for case in read_cases(root) if case["scorer"] in (None, name)}
-            if asked - right:
-                return "NOT shown right on %d of its %d known answers" % (len(asked - right), len(asked))
-            right &= asked
-    except (RecordError, OSError):
-        pass  # an older scorer, or a case that cannot be used: the next `try` says which and why
+        except (RecordError, OSError):
+            return "NOT shown right: %s has a line that cannot be used" % CASE_FILE
+        if asked - right:
+            return "NOT shown right on %d of its %d known answers" % (len(asked - right), len(asked))
+        right &= asked
     return ("right on %d known answer%s" % (len(right), "" if len(right) == 1 else "s") if right
             else "never checked on a known answer")
 
@@ -2113,6 +2159,9 @@ def run_scorer_on_a_copy(root: str, spec: dict, kept: str) -> dict:
             copies.discard(scratch)
 
 
+JSON_OPENS = re.compile(r'\{\s*["}]')
+
+
 def last_json_object(printed: str):
     """The JSON object a scorer ended on: the last one that starts a line, over as many lines as it takes.
 
@@ -2120,12 +2169,15 @@ def last_json_object(printed: str):
     too, so an earlier object, a line of progress say, never stands in for it, and neither does a piece of it.
     """
     decoder = json.JSONDecoder(parse_float=decimal.Decimal)
+    printed = printed.replace("\r", "\n")  # a counter that rewrites its line, then the verdict
     found, broken, at = None, None, 0  # broken: how far in the unreadable object started
     while at < len(printed):
         end = line_end(printed, at)
         start = at + len(printed[at:end]) - len(printed[at:end].lstrip())
         if printed.startswith("{", start) and (broken is None or start - at <= broken):
             try:
+                if not JSON_OPENS.match(printed, start):  # a Python dict, say; each failed read counts every line so far
+                    raise ValueError
                 found, stop = decoder.raw_decode(printed, start)
                 broken, end = None, line_end(printed, stop)
                 if printed[stop:end].strip():

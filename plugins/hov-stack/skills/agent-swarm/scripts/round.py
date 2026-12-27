@@ -818,7 +818,7 @@ def collect(root: str, state: str, folder: str, worker: str, args, ended, who: d
                 line, _wrote = record.submit(root, source, scorer=args.scorer, line=str(row.get("line") or "main"),
                                              parent=parent if parent in in_record else None, round_no=args.round,
                                              worker=worker, **who)
-            except record.LockHeld:
+            except (record.LockHeld, record.CaseError):
                 raise  # nothing is wrong with the try: the worker is left unfinished and the same command brings it in
             except (record.RecordError, OSError) as error:
                 errors.append("%s: %s" % (row.get("id"), str(error)[:300]))
@@ -1019,6 +1019,10 @@ def cmd_run(args) -> int:
     if held is None:
         raise record.RecordError("another run of round.py holds round %d of %s. Wait for it, or stop it first."
                                  % (args.round, root))
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        if signum == signal.SIGHUP and signal.getsignal(signum) == signal.SIG_IGN:
+            continue  # started under nohup: a hangup stays ignored, as whoever started the round asked
+        signal.signal(signum, stop_everything)
     record.check_cases(root, args.scorer, spec)  # a scorer that is wrong on a known answer costs no worker
     state = open_round(root, args)
     scratch = os.path.abspath(args.scratch) if args.scratch else os.path.join(scratch_home(root), "r%d" % args.round)
@@ -1030,10 +1034,6 @@ def cmd_run(args) -> int:
     if args.lines is not None and lines_held > args.lines:
         say("--lines %d: each worker is handed the best try of %d of the %d lines of attack; the rest are in "
             "its list of tries without their files" % (args.lines, args.lines, lines_held))
-    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        if signum == signal.SIGHUP and signal.getsignal(signum) == signal.SIG_IGN:
-            continue  # started under nohup: a hangup stays ignored, as whoever started the round asked
-        signal.signal(signum, stop_everything)
     # Worker i gets brief i, going round the list again when there are more workers than briefs.
     workers = [("r%dw%d" % (args.round, index + 1), briefs[index % len(briefs)]) for index in range(args.workers)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:

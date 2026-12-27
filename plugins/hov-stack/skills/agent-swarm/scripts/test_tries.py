@@ -492,7 +492,8 @@ class ReadingTheVerdict(TriesCase):
                                (progress + '{\n "a": [\n  {"score": 3}\n ],\n "score": 7\n}\nbye', 7),
                                (progress + '{\n "a": [\n  {"score": 3}\n ],\n "score": ', None),
                                (progress + "{'score': 7}", None), (progress + '{"score": 7} or so', None),
-                               ("{'score': 1}\n" + '{"score": 7}', 7), ("no object", None), ("", None)):
+                               ("{'score': 1}\n" + '{"score": 7}', 7), ("no object", None), ("", None),
+                               ('working 50%\r{"score": 7}', 7)):
             with self.subTest(printed=printed):
                 self.assertEqual((read(printed) or {}).get("score"), score)
 
@@ -571,6 +572,55 @@ class KnownAnswers(TriesCase):
         self.known(self.plain, ("hang.txt", "n 4\nhang\n", None))
         self.refused(self.plain, "cases/hang.txt", "stopped after 1 seconds")
 
+    def test_writers_that_check_at_once_leave_one_line_for_each_case(self):
+        self.declare(self.plain)
+        self.known(self.plain, ("good.txt", self.GOOD, 7), ("bad.txt", self.BAD, None))
+        for proc in [self.start(self.plain, "n 4\n%d nap\n" % n) for n in range(6)]:
+            _out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(sorted(self.kinds(self.plain)), ["case"] * 2 + ["try"] * 6)
+
+    def test_a_scorer_that_was_killed_did_not_refuse(self):
+        self.declare(self.plain, "import json, os, sys\nif 'big' in open(sys.argv[1]).read():\n    os.kill(os.getpid(), 9)\n"
+                                 "print(json.dumps({'score': 7}))\n", valid=None, pin=None)
+        self.known(self.plain, ("big.txt", "big\n", None))
+        self.refused(self.plain, "cases/big.txt", "got no answer")
+
+    def test_two_lines_that_disagree_are_named(self):
+        self.declare(self.plain)
+        self.known(self.plain, ("good.txt", self.GOOD, 7), ("good.txt", self.GOOD, 7), ("good.txt", self.GOOD, 9))
+        self.refused(self.plain, "line 3", "line 1", "delete the wrong one")
+
+    def test_a_copy_of_this_script_from_before_there_were_cases_is_renewed_once_there_are(self):
+        self.declare(self.plain)
+        with open(SCRIPT, encoding="utf-8") as handle:
+            now = handle.read()
+        old = now.replace("cases.jsonl", "gone.jsonl")
+        self.write(self.plain, "record.py", old)
+        self.tried(self.plain, "n 4\n1\n")
+        self.assertEqual(self.read(self.plain, "record.py"), old)
+        self.known(self.plain, ("good.txt", self.GOOD, 7))
+        self.tried(self.plain, "n 4\n2\n")
+        self.assertEqual(self.read(self.plain, "record.py"), now)
+        self.write(self.plain, "record.py", "# the campaign's own\n")
+        self.tried(self.plain, "n 4\n3\n")
+        self.assertEqual(self.read(self.plain, "record.py"), "# the campaign's own\n")
+
+    def test_a_record_opened_before_there_were_cases_still_shares_them(self):
+        self.open_a()
+        self.declare(self.a)
+        self.write(self.a, ".gitignore", "*.jsonl\n!/tries.jsonl")
+        self.write(self.a, ".gitattributes", "/tries.jsonl merge=union\n")
+        self.record("sync", self.a, "-m", "as it was")
+        self.assertNotIn("cases", self.read(self.a, ".gitignore") + self.read(self.a, ".gitattributes"))
+        self.known(self.a, ("good.txt", self.GOOD, 7))
+        for _again in range(2):
+            self.record("sync", self.a, "-m", "a case")
+        self.assertEqual(self.read(self.a, ".gitignore"), "*.jsonl\n!/tries.jsonl\n!/cases.jsonl\n")
+        self.assertEqual(self.read(self.a, ".gitattributes"), "/tries.jsonl merge=union\n/cases.jsonl merge=union\n")
+        tracked = subprocess.run(["git", "-C", self.a, "ls-files", "cases.jsonl"], capture_output=True, text=True)
+        self.assertEqual(tracked.stdout, "cases.jsonl\n")
+
     def test_a_case_added_later_is_checked_and_leaves_the_scorer_the_same_one(self):
         self.declare(self.plain)
         self.tried(self.plain, "n 4\n1\n")
@@ -616,6 +666,10 @@ class KnownAnswers(TriesCase):
             with self.subTest(line=line):
                 self.write(self.plain, "cases.jsonl", '{"file": "cases/good.txt", "score": 7}\n' + line + "\n")
                 self.refused(self.plain, word)
+        self.known(self.plain, ("good.txt", self.GOOD, 7))
+        self.tried(self.plain, "n 4\n1\n")
+        os.unlink(os.path.join(self.plain, "cases/good.txt"))
+        self.assertIn("cannot be used", self.record("tries", self.plain).stdout)
 
     def test_a_folder_case_is_scored_on_a_copy(self):
         self.declare(self.plain, WRITES_INTO_CANDIDATE, valid=None, pin=None, candidate="folder")

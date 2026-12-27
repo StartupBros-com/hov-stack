@@ -447,6 +447,36 @@ class OneRound(RoundCase):
         self.round({"*": [["try", "n 4\n1\n", "sum"]]})
         self.assertEqual([row["kind"] for row in self.rows(self.root)], ["case", "try"])
 
+    def test_a_known_answer_that_fails_while_a_worker_runs_loses_none_of_its_tries(self):
+        started = os.path.join(self.tmp, "started")
+        plan = {"*": [["try", "n 4\n1\n", "sum"], ["touch", started], ["sleep", 3]]}
+        running = self.start_round(plan)
+        self.wait_for(started)
+        self.write(self.root, "cases/fooled.txt", "n 4\n5\n")
+        self.write(self.root, "cases.jsonl", '{"file": "cases/fooled.txt", "score": null}\n')
+        out, _err = running.communicate(timeout=60)
+        self.assertIn("must be refused, and the scorer gave it 5", out)
+        self.assertEqual(self.tries(), [])
+        self.write(self.root, "cases.jsonl", "")
+        self.round(plan)
+        self.assertEqual([row["score"] for row in self.tries()], [1])
+
+    def test_a_round_stopped_while_it_checks_the_scorer_leaves_no_scorer_running(self):
+        self.declare(self.root, "import os, time\nopen('scorer.pid', 'w').write(str(os.getpid()))\ntime.sleep(120)\n")
+        self.write(self.root, "cases/good.txt", "n 4\n1\n")
+        self.write(self.root, "cases.jsonl", '{"file": "cases/good.txt", "score": 1}\n')
+        running = self.start_round({"*": []})
+        deadline = time.monotonic() + 30
+        pid = ""
+        while not pid:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+            if os.path.exists(os.path.join(self.root, "scorer.pid")):
+                pid = self.read(self.root, "scorer.pid")
+        running.terminate()
+        running.communicate(timeout=30)
+        self.assertTrue(self.gone(int(pid)), "the scorer outlived the round")
+
     def test_a_score_a_worker_wrote_itself_counts_for_nothing(self):
         """The record scores what it is handed. A worker's own line only says which candidates to hand over."""
         plan = {"*": [["forge", forged("tries/forged/real.txt"), "n 4\n5\n"]]}
