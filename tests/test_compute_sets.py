@@ -256,8 +256,6 @@ class Sets(unittest.TestCase):
             except OSError:
                 continue
 
-    # -- a list
-
     def test_a_list_starts_with_one_machine_and_ends_with_none(self):
         self.cli("each", "s", self.units(12), "--gpu", "RTX_5090", "--count", "3", "--", 'echo "did {}" > $OUT/answer; echo said {}; sleep 0.3')
         got = self.results()
@@ -490,8 +488,6 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.assertEqual(len(self.results()), 3)
         self.assertLessEqual(len((self.dir / "ran").read_text().split()), max(3, ran), "nothing that had finished ran again")
 
-    # -- a host that lies
-
     def evil(self, code):
         (self.dir / "evil.py").write_text('r = {"cores": 4, "gpus": 1, "slots": 2, "queued": [], "running": [], "done": [], "saves": [], "idle": 0, '
                                           '"free_gb": 9, "setup": None}\n' + textwrap.dedent(code) + "\nprint(json.dumps(r))")
@@ -539,8 +535,6 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.assertNotIn("fell over", self.log())
         self.cli("down", "s0")
 
-    # -- a vendor that lies
-
     def test_a_list_without_any_of_ours_is_not_believed_at_once(self):
         self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "off")
         self.until(lambda: len(self.having("ready")) == 2, "both ready")
@@ -564,6 +558,7 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.env["COMPUTE_SETS_RUSH"] = "200"
         self.cli("each", "s", self.units(6), "--gpu", "RTX_5090", "--detach", "--", "sleep 0.6")
         self.until(self.results, "a first result")
+
         def off(machines):
             for m in machines.values():
                 m["actual_status"] = "offline"
@@ -661,8 +656,6 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.cli("wait", "s")
         self.assertEqual(len(self.results()), 6)
         self.assertEqual(len(self.calls("create", "instance")), 2, "the same machines came back")
-
-    # -- a set someone uses
 
     def test_an_idle_machine_is_stopped_with_its_disk_and_comes_back(self):
         out = self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m")
@@ -821,8 +814,6 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         (rc, folder), = self.results().values()
         self.assertEqual(((folder / "a").read_text(), (folder / "ls").read_text().split()), ("42", ["data", "tool.sh"]))
 
-    # -- the other commands
-
     def test_run_on_vast_is_one_command_on_one_machine(self):
         (self.dir / "work/in.txt").write_text("7")
         self.cli("run", "--venue", "vast", "--key", "job", "--accelerator", "RTX5090", "--timeout", "5m", "--input", "in.txt", "--output", "sub/out.txt", "--",
@@ -847,6 +838,7 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
     def test_the_sweep_leaves_a_late_machine_to_its_keeper(self):
         self.cli("up", "s", "--gpu", "RTX_5090")
         self.kill_keeper()
+
         def late(hours):
             def change(machines):
                 for m in machines.values():

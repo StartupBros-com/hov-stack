@@ -84,8 +84,6 @@ def thread_speed(cpu):
     return next((v for p, v in SPEEDS if re.search(p, cpu, re.I)), .6)
 
 
-# ---------------------------------------------------------------- files
-
 def root():
     base = os.environ.get("XDG_STATE_HOME")
     return (Path(base) if base else Path.home() / ".local/state") / "compute-pool" / "sets"
@@ -209,7 +207,6 @@ def read_tag(text):
     return tuple(parts) if len(parts) == 3 and all(parts) else None
 
 
-# ---------------------------------------------------------------- vendors
 # What a keeper needs of one: offers, create, listed, start, stop, destroy, renew, broke.
 # create answers "yes", "no" or "unknown"; listed raises RuntimeError when it could not be read.
 
@@ -348,6 +345,7 @@ class Azure:
             for n in {*fits[:1], *[n for n in fits if n <= spec["count"]][-1:]}:  # a longer list of sizes is refused, or answered in pages
                 sizes[f"Standard_{family}{n}{series}"] = (n, speed, series)
         regions = self.venue.get("cpu_regions") or self.venue.get("regions") or []
+
         def read():  # list prices, which the public API gives out a few times a minute for everyone here
             for wait in (3, 8, 0):  # it refuses about one call in three, with allowance left
                 items, errors = pool.azure_retail_items(self.venue, sorted(sizes), regions)
@@ -475,8 +473,6 @@ def vendor(name):
     return VENDORS[venue["adapter"]](venue)
 
 
-# ---------------------------------------------------------------- the keeper
-
 class Unreachable(Exception):
     """The machine did not answer, or answered nonsense."""
 
@@ -516,8 +512,6 @@ class Keeper:
         self.visits, self.said, self.warned = {}, 0.0, {}
         self.load_units()
 
-    # -- small things
-
     @property
     def machines(self):
         return self.st["machines"]
@@ -538,8 +532,6 @@ class Keeper:
 
     def alias(self, k):
         return f"{self.spec['name']}-{k}"
-
-    # -- units
 
     def load_units(self):
         """What is finished is what is in --out, whoever put it there."""
@@ -593,8 +585,6 @@ class Keeper:
             else:
                 self.pending.insert(0, uid)
 
-    # -- ends
-
     def end(self, k, why):
         """Delete a machine. It stays in the state until the vendor's list no longer has it."""
         m = self.machines[k]
@@ -629,8 +619,6 @@ class Keeper:
     def hopeless(self):
         """Two machines whose setup failed, or four that never answered; twice that once one has worked."""
         return self.st.get("duds", 0) >= (8 if self.st.get("proved") else 4)
-
-    # -- one round
 
     def match(self):
         """Bring what we think we have in line with what the vendor lists."""
@@ -1010,8 +998,6 @@ class Keeper:
                 else:
                     m["expires"] = t + LEASE
 
-    # -- buying
-
     def speed(self, offer):
         """Units a second one slot should do: measured on this set where it can be, else guessed from what was."""
         def guess(model):
@@ -1096,8 +1082,6 @@ class Keeper:
             else:
                 m["lost"] = True
                 self.log(f"{self.alias(k)}: no clear answer ({detail}); the vendor's list will say whether it was made")
-
-    # -- the whole
 
     def verdict(self):
         """What the set comes to, once it has come to something. Asked before anything is bought."""
@@ -1284,8 +1268,6 @@ def guard_sweep(row, start=True):
         wake_keeper(mine[0])
     return True
 
-
-# ---------------------------------------------------------------- commands
 
 def progress(spec, st, total, good, bad):
     live = [m for m in st["machines"].values() if m["phase"] in ("booting", "ready")]
