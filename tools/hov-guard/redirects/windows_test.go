@@ -111,13 +111,18 @@ func TestDecideWindowsDrives(t *testing.T) {
 		{"", `powershell.exe -c '$p = Join-Path "Q:\Old" "web"; Remove-Item -Recurse (Join-Path -Path $p -ChildPath dist)'`, []string{host.Drives + "q/Old/web/dist"}},
 		{"", `powershell.exe -c 'Remove-Item -Recurse (Join-Path (Join-Path Q:\Old web) dist)'`, []string{host.Drives + "q/Old/web/dist"}},
 		{"", `powershell.exe -c '$all = @("Q:\a", "Q:\b"); foreach ($d in $all) { Remove-Item -Recurse $d }'`, []string{host.Drives + "q/a", host.Drives + "q/b"}},
-		{"", "powershell.exe -c 'foreach ($d in \"Q:\\a\", \"Q:\\b\") {\n  Remove-Item -Recurse $d\\out\n}'", nil},
+		{"", "powershell.exe -c 'foreach ($d in \"Q:\\a\", \"Q:\\b\") {\n  Remove-Item -Recurse $d\\out\n}'", []string{host.Drives + "q/a/out", host.Drives + "q/b/out"}},
 		{"", `powershell.exe -c '"Q:\a", "Q:\b" | Remove-Item -Recurse'`, []string{host.Drives + "q/a", host.Drives + "q/b"}},
 		{"", `powershell.exe -c '$p = "Q:\Old"; cd $p; Remove-Item -Recurse web'`, []string{host.Drives + "q/Old/web"}},
 		{"", `powershell.exe -c '$p = "Q:\Old"; $p = Get-Scratch; Remove-Item -Recurse $p'`, nil},
 		{"", `powershell.exe -c '$p = "Q:\Old"; $p += Get-Name; Remove-Item -Recurse $p'`, nil},
 		{"", `powershell.exe -c '$p = Get-Item "Q:\Old"; Remove-Item -Recurse $p.Parent'`, nil},
 		{"", `powershell.exe -c '$p = "Q:\Old"; Remove-Item -Recurse $pq, $env:p'`, nil},
+		{"", `powershell.exe -c 'Remove-Item -Recurse (Join-Path -ChildPath web -Path Q:\Old)'`, []string{host.Drives + "q/Old/web"}},
+		{"", `powershell.exe -c '$r = "Q:\Old"; foreach ($n in "a", "b") { Remove-Item -Recurse "$r\$n" }'`, []string{host.Drives + "q/Old/a", host.Drives + "q/Old/b"}},
+		{"", `powershell.exe -c '$p = "Q:\Old"; function Clear-Out($p) { Remove-Item -Recurse $p }'`, nil},
+		{"", `powershell.exe -c '$p = "Q:\Old"; foreach ($p in (Get-Scratch)) { Remove-Item -Recurse $p }'`, nil},
+		{"", `powershell.exe -c '$p = "Q:\Old"; $p, $q = Get-Two; Remove-Item -Recurse $p'`, nil},
 	} {
 		var judged []string
 		d := l.decider()
