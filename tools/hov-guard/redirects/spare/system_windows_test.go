@@ -25,8 +25,15 @@ func TestOnlyThisUserCanRead(t *testing.T) {
 		t.Error("it is not this user's own")
 	}
 	said, err := exec.Command("icacls", host.Native(store)).Output()
-	if err != nil || strings.Count(string(said), ":(") != 1 {
-		t.Errorf("others can get at it: %s %v", said, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Count(string(said), ":(")
+	for _, who := range []string{`NT AUTHORITY\SYSTEM:(`, `BUILTIN\Administrators:(`} { // who can open any folder
+		all -= strings.Count(string(said), who)
+	}
+	if all != 1 {
+		t.Errorf("others can get at it: %s", said)
 	}
 	if own(host.Unix(os.Getenv("SystemRoot")), nil) {
 		t.Error("a folder of the system counts as this user's own")
