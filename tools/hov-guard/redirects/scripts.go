@@ -167,6 +167,8 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 			option := args[0]
 			args = args[1:]
 			switch {
+			case option == "--version" || option == "--help":
+				return false
 			case option == "--rcfile" || option == "--init-file" || option[1] != '-' && strings.ContainsAny(option, "oO"):
 				args = args[min(1, len(args)):]
 			case option[1] == '-':

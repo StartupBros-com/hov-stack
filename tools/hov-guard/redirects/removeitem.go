@@ -30,7 +30,7 @@ var (
 	winMeans   = regexp.MustCompile(`(?is)^\s*\$env:` + keep.Named + `\s*=\s*(.*)$`)
 	// What can keep the PATH of this one shell for every later one, as installers do. In the
 	// registry that is a key of the name Environment.
-	winSaves = regexp.MustCompile(`(?i)\bSetEnvironmentVariable\b|\bsetx\b|[\\/:'"]Environment\b`)
+	winSaves = regexp.MustCompile(`(?i)\bSetEnvironmentVariable\b|\bsetx\b|\b(?:HKCU|HKEY_CURRENT_USER|HKLM|HKEY_LOCAL_MACHINE)\b[^\n]*[:\\/]Environment\b|SubKey\(\s*["']Environment\b`)
 	// What a statement runs or takes in. An & in front of it ends the statement before.
 	winRuns    = regexp.MustCompile(`(?i)^\s*(?:(\$[\w:]+)\s*\+?=\s*)?(\.\s+|return\s+|(?:import-module|ipmo|using\s+module)\s+(?:-(?:name|force)\s+)*)?("[^"]+"|'[^']+'|[^\s;|&"']+)`)
 	winLooks   = regexp.MustCompile(`(?i)^\s*(?:test-path|resolve-path|split-path|select-string|unblock-file|get-\w+|write-\w+|echo|gci|gc|gi|ls|dir|cat|type|git\s+(?:add|blame|diff|log|show|status))\b[^>]*$`)
@@ -40,7 +40,7 @@ var (
 	winBefore = regexp.MustCompile(`(?i)\$\(\s*` + winOwn + `\s*\)|` + winOwn)
 	// The same in a Bash script, and the folder that a cd in brackets prints.
 	ownFolder   = regexp.MustCompile("\\$\\(\\s*dirname\\s+(?:--\\s+)?\"?\\$(?:0|\\{0\\}|BASH_SOURCE\\b|\\{BASH_SOURCE(?:\\[0\\])?(?::-\\$0)?\\})\"?\\s*\\)|\\$\\{(?:0|BASH_SOURCE(?:\\[0\\])?)%/\\*\\}")
-	otherFolder = regexp.MustCompile("\\$\\(\\s*(?:CDPATH=\\s*)?cd\\s+(?:-P\\s+)?(?:--\\s+)?\"?([^\"()`&;|<>]+?)\"?\\s*(?:>\\s*/dev/null(?:\\s+2>&1)?\\s*)?&&\\s*pwd(?:\\s+-P)?\\s*\\)")
+	otherFolder = regexp.MustCompile("([\"=])\\$\\(\\s*(?:CDPATH=\\s*)?cd\\s+(?:-P\\s+)?(?:--\\s+)?\"?([^\"()`&;|<>]+?)\"?\\s*(?:>\\s*/dev/null(?:\\s+2>&1)?\\s*)?&&\\s*pwd(?:\\s+-P)?\\s*\\)")
 	// What PowerShell only takes as the first thing in a text.
 	winFirst = regexp.MustCompile(`(?i)^\s*(?:using\s|param\s*\(|\[\s*cmdletbinding|(?:dynamicparam|begin|process|end|clean)\s*\{)`)
 )
@@ -152,11 +152,17 @@ func (ev event) hides() (found, saves bool) {
 				todo = append(todo, part{script, true})
 			}
 			command = forEveryShell(command)
-		} else if one.file != "" && !strings.ContainsAny(one.file, "\"$`") {
-			command = ownFolder.ReplaceAllLiteralString(command, filepath.Dir(one.file))
-		}
-		if !one.ps {
-			command = otherFolder.ReplaceAllString(command, "$1")
+		} else {
+			if one.file != "" && ownFolder.MatchString(command) {
+				command = "hov_guard_own=" + quoted(filepath.Dir(one.file)) + "\n" + ownFolder.ReplaceAllLiteralString(command, "${hov_guard_own}")
+			}
+			command = otherFolder.ReplaceAllStringFunc(command, func(cd string) string {
+				if m := otherFolder.FindStringSubmatch(cd); m[1] == "=" {
+					return `="` + m[2] + `"`
+				} else {
+					return m[1] + m[2]
+				}
+			})
 		}
 		d, a := read(command)
 		if a.Rule == ruleSlow {
