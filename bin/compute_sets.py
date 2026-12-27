@@ -936,10 +936,11 @@ class Keeper:
         ready = self.having("ready")
         none_answers = all(m.get("silent") for _, m in ready)
         if ready and none_answers:
-            self.st["deaf"] = True
-        elif self.st.pop("deaf", None):  # the first one is heard again: the others get their time from now
+            self.st["deaf"] = max(m["silent"] for _, m in ready)
+        elif self.st.get("deaf"):  # one is heard again: the time in which nobody was heard counts against no machine
+            away = t - self.st.pop("deaf")
             for _, m in ready:
-                m.update(silent=t) if m.get("silent") else None
+                m.update(silent=min(t, m["silent"] + away)) if m.get("silent") else None
         alone = len(ready) + len([k for k, m in self.having("stopped") if m.get("hushed")]) == 1
         longest = min([m["silent"] for _, m in ready if m.get("silent")], default=t)  # they go together: one after the other, the last would look alone
         over = sum(m["amount"] for _, m in self.having(*LIVE)) - self.spec["count"]

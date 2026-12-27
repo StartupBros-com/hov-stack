@@ -610,6 +610,20 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.until(lambda: not any(m.get("silent") for m in self.state()["machines"].values()), "all heard again", 60)
         self.assertEqual((len(self.calls("create", "instance")), self.gone(), len(self.having("ready"))), (5, set(), 5), self.log())
 
+    def test_a_dead_machine_is_replaced_though_its_neighbour_misses_calls(self):
+        self.env["COMPUTE_SETS_RUSH"] = "200"
+        self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
+        self.cli("each", "s", self.units(9), "--gpu", "RTX_5090", "--count", "2", "--detach", "--", "sleep 600; : {}")
+        self.until(lambda: len([m for m in self.state()["machines"].values() if m.get("running")]) == 2, "running", 60)
+        dead, other = (f"h{m['id']}" for m in self.state()["machines"].values())
+        ends = time.time() + 40
+        while time.time() < ends and dead[1:] not in self.gone():
+            (self.dir / "deaf-hosts").write_text(f"{dead} {other}")
+            self.until(lambda: self.state()["machines"].get("2", {}).get("silent"), "a missed call", 20)
+            (self.dir / "deaf-hosts").write_text(dead)
+            time.sleep(2)
+        self.assertEqual(self.gone(), {dead[1:]}, self.log())
+
     def test_a_silent_machine_whose_cards_went_to_someone_else_keeps_its_disk(self):
         self.env["COMPUTE_SETS_RUSH"] = "200"
         self.world(offers=[gpu(i, 0.40 + i / 100) for i in range(1, 30)])
