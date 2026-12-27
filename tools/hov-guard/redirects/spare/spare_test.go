@@ -2289,36 +2289,59 @@ func TestWrittenByATool(t *testing.T) {
 
 // A test run makes a folder for itself and removes it. Another command in between has it copied.
 func TestFoldersOfAProgramsOwn(t *testing.T) {
-	for folder, news := range map[string]bool{
-		"tmpj42x3rm1/private":          false,
-		"tests/tmp.Xa81kQzPw2":         false,
-		"apps/site/.wrangler/tmp/dep1": false,
-		"supabase/.temp/env":           false,
-		"tmp":                          true, // agents keep work in these
-		"tmpresearch":                  true,
-		"tmp_run_001":                  true,
-		"tmp20261227":                  true,
-		"tmp.results":                  true,
-		"tmp.Results":                  true,
-		"docs.tmp":                     true,
+	for _, c := range []struct {
+		folder string
+		mode   os.FileMode
+		news   bool
+	}{
+		{"tmpj42x3rm1/private", 0o700, false},
+		{"tmpecnzjzkh", 0o700, false},
+		{"tests/tmp.Xa81kQzPw2", 0o700, false},
+		{"apps/site/.wrangler/tmp/dep1", 0o755, false},
+		{"supabase/.temp/env", 0o755, false},
+		{"tmp", 0o700, true}, // agents keep work in these
+		{"tmpresearch", 0o755, true},
+		{"tmp_run_001", 0o755, true},
+		{"tmp20261227", 0o775, true},
+		{"tmp.results", 0o755, true},
+		{"docs.tmp", 0o700, true},
 	} {
-		t.Run(folder, func(t *testing.T) {
+		t.Run(c.folder, func(t *testing.T) {
 			top := shop(t)
 			around(t, "s", top, "touch a")
 			tests := Event{Session: "s", Command: "python3 -m unittest", Cwd: top}
 			Before(tests)
-			put(t, top, folder+"/page.json", "a page\n")
+			put(t, top, c.folder+"/page.json", "a page\n")
+			made := filepath.Join(top, c.folder)
+			for ; filepath.Dir(made) != top && !strings.HasPrefix(filepath.Base(made), "tmp"); made = filepath.Dir(made) {
+			}
+			os.Chmod(made, c.mode)
 			around(t, "s", top, "touch b")
-			os.RemoveAll(filepath.Join(top, folder))
+			os.RemoveAll(filepath.Join(top, c.folder))
 			said := After(tests)
-			if strings.Contains(said, "page.json") != news {
+			if strings.Contains(said, "page.json") != c.news {
 				t.Fatalf("said %q", said)
 			}
-			kept, _ := filepath.Glob(filepath.Join(os.Getenv("HOV_GUARD_KEEP"), "*", "*", "taken", "*", "files", folder, "page.json"))
+			kept, _ := filepath.Glob(filepath.Join(os.Getenv("HOV_GUARD_KEEP"), "*", "*", "taken", "*", "files", c.folder, "page.json"))
 			if len(kept) != 1 {
 				t.Fatalf("kept %q", kept)
 			}
 		})
+	}
+}
+
+// A folder made again under the same name is judged by the permissions it has now.
+func TestAProgramsFolderThenAPersons(t *testing.T) {
+	top := shop(t)
+	made := filepath.Join(top, "tmpresearch")
+	for _, mode := range []os.FileMode{0o700, 0o755} {
+		put(t, top, "tmpresearch/notes.md", "what I found\n")
+		os.Chmod(made, mode)
+		around(t, "s", top, "touch a")
+		said := around(t, "s", top, "python3 -c 'import shutil; shutil.rmtree(\"tmpre\" + \"search\")'")
+		if strings.Contains(said, "notes.md") != (mode == 0o755) {
+			t.Fatalf("%o: said %q", mode, said)
+		}
 	}
 }
 

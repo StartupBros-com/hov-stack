@@ -859,7 +859,7 @@ func (c *checkout) settle(ev Event, after bool) {
 			}
 			one.told = sure && (ran && !c.meant(took, path, was, one) || !ran && one.edit && c.news(now))
 		}
-		one.temp = passing(path)
+		one.temp = c.passing(path)
 		if main, ok := journalOf(path); ok && one.told {
 			_, err := os.Lstat(filepath.Join(c.Top, main))
 			one.told = err != nil
@@ -1152,21 +1152,22 @@ func (r *reading) moves() []string {
 	return r.taken
 }
 
-var madeUp = regexp.MustCompile(`(?:^|/)(?:tmp([a-z0-9][a-z0-9_]{7})|tmp\.([A-Za-z0-9]{6,12})|\.te?mp|\.wrangler/tmp)/`)
+var madeUp = regexp.MustCompile(`(?:^|/)(?:(tmp[a-z0-9_]{8}|tmp\.[A-Za-z0-9]{6,12})|\.te?mp|\.wrangler/tmp)/`)
 
 // passing reports whether a file is in a folder that a program makes for itself and removes: a
-// tool's own, or one with a name nobody types, as Python's tempfile and mktemp give. Its files
-// are kept, but that they went is not news. One named tmp can hold work.
-func passing(path string) bool {
-	return slices.ContainsFunc(madeUp.FindAllStringSubmatch(path, -1), func(m []string) bool {
-		name := m[1] + m[2]
-		if name == "" {
+// tool's own, or one that Python's tempfile or mktemp made. Its files are kept, but that they
+// went is not news. One named tmp can hold work.
+func (c *checkout) passing(path string) bool {
+	for _, at := range madeUp.FindAllStringSubmatchIndex(path, -1) {
+		if at[2] < 0 {
 			return true
 		}
-		// A person's are tmpresearch, tmp.results and tmp20261227.
-		return strings.Trim(name, "0123456789_") != "" &&
-			(strings.ContainsAny(name, "0123456789") || strings.ToLower(name[1:]) != name[1:])
-	})
+		// These two let nobody but the user in, unlike the mkdir of a person's tmpresearch.
+		if made, err := os.Stat(filepath.Join(c.dir, "files", path[:at[3]])); err == nil && made.Mode().Perm()&0o077 == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // journalOf gives the SQLite database that a file belongs to. SQLite removes the file when
@@ -1546,9 +1547,7 @@ func folders(from, to, path string, made map[string]bool) error {
 	for _, part := range append([]string{"."}, strings.Split(filepath.Dir(path), "/")...) {
 		at = filepath.Join(at, part)
 		err := os.Mkdir(filepath.Join(to, at), 0o700)
-		if errors.Is(err, fs.ErrExist) {
-			continue
-		} else if err != nil {
+		if err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
 		if info, err := os.Stat(filepath.Join(from, at)); err == nil {
