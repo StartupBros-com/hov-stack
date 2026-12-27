@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bash tests/run.test.sh
+node --test tests/omp.test.js
 
 # What a release will do: build the four programs and compare them with the pinned hashes.
 out=$(mktemp -d) || exit 1

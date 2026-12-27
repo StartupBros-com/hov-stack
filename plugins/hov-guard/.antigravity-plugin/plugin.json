@@ -1,0 +1,13 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "hov-guard",
+  "displayName": "hov-guard",
+  "description": "Stops an agent from destroying what you cannot get back: your home folder, a server, a database, a cluster, a bucket. Changes that git would throw away are saved first, so everyday work goes through.",
+  "author": {
+    "name": "StartupBros / House of Vibe",
+    "url": "https://houseofvibe.ai"
+  },
+  "homepage": "https://houseofvibe.ai",
+  "repository": "https://github.com/StartupBros-com/hov-stack",
+  "license": "MIT"
+}

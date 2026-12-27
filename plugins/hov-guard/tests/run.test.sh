@@ -73,6 +73,31 @@ check 'a download in the middle of a session says what is not checked yet' true 
 check 'once' 'exit 0' "$(run midway quiet --hook "$(typed 'git clean -n')")"
 mv "$tmp/pins" "$tmp/plugin/hooks/programs.sha256"
 
+# Codex and omp
+turnoff() { sed -n 's/.*To turn the guard off: \([^"]*\).*/\1/p' | head -n 1; }
+check 'in Claude Code it says how to turn it off there' 'claude plugin disable hov-guard@hov' "$(run none empty --session-start '{}' | turnoff)"
+check 'in Codex' 'codex plugin remove hov-guard@hov' "$(PLUGIN_DATA="$tmp/none" run none empty --session-start '{}' | turnoff)"
+check 'in omp' 'omp plugin uninstall hov-guard@hov' "$(HOV_GUARD_AGENT=omp run none empty --session-start '{}' | turnoff)"
+check 'and what a refusal says too' 'codex plugin remove hov-guard@hov' "$(PLUGIN_DATA="$tmp/none" run none empty --hook "$(typed 'rm -rf x')" | turnoff)"
+
+# agy, which runs a command when its hook fails or says nothing that is JSON
+agy() { # <share folder> <release folder> <mode> <input>, with what an agent around it has set
+  local code=0
+  printf '%s' "$4" | XDG_DATA_HOME="$tmp/$1" PLUGIN_DATA="$tmp/data" CLAUDE_PLUGIN_DATA="$tmp/data" HOV_GUARD_DOWNLOADS="file://$tmp/$2" sh "$tmp/plugin/hooks/run.sh" "$3" agy 2>/dev/null || code=$?
+  echo "exit $code"
+}
+called() { jq -cn --arg c "$1" '{hookEventName: "PreToolUse", toolCall: {name: "run_command", args: {CommandLine: $c}}}'; }
+check 'agy: with no program a harmless command runs' $'{}\nexit 0' "$(agy no-agy empty --hook "$(called 'git status')")"
+refusal=$(agy no-agy empty --hook "$(called 'rm -rf x')")
+check 'agy: and one that looks like a delete is denied' true "$(sed '$d' <<<"$refusal" | jq '.decision == "deny" and (.reason | test("agy plugin disable hov-guard"))')"
+check 'agy: in an answer, not with a failure' 'exit 0' "$(tail -n 1 <<<"$refusal")"
+check 'agy: nothing else is said that it cannot read' $'{}\nexit 0 {}\nexit 0' "$(agy no-agy empty --session-start '{}') $(agy no-agy empty --after '{}')"
+check 'agy: the program is kept in a folder of its own' $'--session-start: {}\nexit 0' "$(agy with-agy release --session-start '{}')"
+check 'agy: whatever folder is set' "with-agy/hov-guard/$version-$os-$arch/hov-guard" "$(cd "$tmp" && find with-agy -type f)"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/with-agy/hov-guard/$version-$os-$arch/hov-guard"
+broken=$(agy with-agy release --hook "$(called ls)")
+check 'agy: a check that breaks denies the command' 'deny exit 0' "$(sed '$d' <<<"$broken" | jq -r .decision) $(tail -n 1 <<<"$broken")"
+
 mkdir "$tmp/wrong"
 echo 'echo something else' | gzip -n >"$tmp/wrong/$name.gz"
 check 'a program with another hash is not run' 'exit 2' "$(run bad wrong --hook "$(typed 'rm -rf x')" | tail -n 1)"

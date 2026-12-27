@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -30,6 +31,9 @@ var (
 	quotedPath = regexp.MustCompile("^[rRfFbBuU]{0,2}[\"'`]([^\"'`\\n]+)[\"'`]$")
 	handedPath = regexp.MustCompile(`^(?:(.+)\.expanduser\(\)|(?:os\.path\.)?expanduser\((.+)\)|(?:pathlib\.Path|Path|str)\((.+)\))$`)
 	pathNamed  = regexp.MustCompile(`^\s*path\s*=\s*`)
+	// A path with one more written out behind it.
+	pathJoined = regexp.MustCompile("^(.+?)(?:\\s*([/+])\\s*|\\.joinpath\\()([rRbBuU]{0,2}[\"'`][^\"'`\\n]+[\"'`])\\)?$")
+	pathJoin   = regexp.MustCompile(`^(?:(?:os\.path|path|require\(["'](?:node:)?path["']\))\.)?(?:join|resolve)\(`)
 )
 
 // hashed reports a language whose comments start with #, not with //.
@@ -38,7 +42,7 @@ func hashed(language string) bool {
 }
 
 // inline judges the folders such code deletes, when they are written out in the call.
-// A folder in a variable, or one that is joined together, is left alone.
+// A folder in a variable is left alone.
 func (d *decider) inline(st *syntax.Stmt, run running, sh *shell) {
 	// Which of them start a comment with # and which with //.
 	python := hashed(run.name)
@@ -155,8 +159,36 @@ func (d *decider) folder(arg string, expands bool) (string, bool) {
 		}
 		return text, !strings.ContainsAny(text, "{$"+string(elsewhere))
 	}
+	if start := pathJoin.FindString(arg); start != "" && strings.HasSuffix(arg, ")") {
+		parts := arguments(arg[len(start):], false)
+		for i, part := range parts {
+			text, ok := d.folder(part, expands)
+			if !ok {
+				return "", false
+			}
+			if parts[i] = text; i > 0 && !filepath.IsAbs(text) {
+				parts[i] = filepath.Join(parts[i-1], text)
+			}
+		}
+		if len(parts) > 0 {
+			return parts[len(parts)-1], true
+		}
+	}
 	if m := handedPath.FindStringSubmatch(arg); m != nil {
 		return d.folder(m[1]+m[2]+m[3], expands || m[3] == "")
+	}
+	if m := pathJoined.FindStringSubmatch(arg); m != nil {
+		front, ok := d.folder(m[1], expands)
+		behind, plain := d.folder(m[3], false)
+		switch {
+		case !ok || !plain:
+			return "", false
+		case m[2] == "+":
+			return front + behind, true
+		case filepath.IsAbs(behind):
+			return behind, true
+		}
+		return filepath.Join(front, behind), true
 	}
 	return "", false
 }

@@ -111,6 +111,8 @@ type decider struct {
 	jobs     []job              // judgements that search the disk, put off until the command is read
 	cleared  []keep.Verdict     // refusals an override in the command let through
 	refusal  atomic.Pointer[answer]
+	brings   bool        // the stand-ins are on PATH only for a command that brings them
+	calls    atomic.Bool // this one runs a script that names a program with one
 	// open is true until everything the stand-in will not check again has been judged.
 	open atomic.Bool
 }
@@ -979,6 +981,7 @@ type running struct {
 	login  bool           // sudo -i or -s: with no program, a shell
 	named  []*syntax.Word // HOV_GUARD_REMOVE values a wrapper sets for the program
 	path   bool           // named by its path, and so not the one that is first on PATH
+	file   string         // that path
 	set    string         // what is exported before it, and the command as it is written
 }
 
@@ -1006,7 +1009,9 @@ func unwrap(words []word, raw []*syntax.Word, run *running) bool {
 				run.skip = "it names rm by a full path, which goes around the one on PATH"
 			}
 			run.name, run.args, run.raw = base, words[1:], raw[1:]
-			run.path = strings.Contains(name, "/")
+			if run.path = strings.Contains(name, "/"); run.path {
+				run.file = name
+			}
 			return true
 		}
 		note := func(why string) {
@@ -1171,6 +1176,9 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		return
 	}
 	defer func() { d.busy = d.busy || writesPlan(run) }()
+	if d.brings && !d.calls.Load() && run.callsTools() {
+		d.calls.Store(true)
+	}
 	if d.away {
 		run.skip = "" // the stand-in is on this machine
 	}
