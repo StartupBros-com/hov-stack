@@ -418,13 +418,16 @@ func winQuoted(text string, at int) (inner string, length int) {
 }
 
 // winStatement is one statement, the folder it runs in and the one whose output it is fed.
-type winStatement struct{ cwd, text, piped string }
+type winStatement struct {
+	cwd, text, piped string
+	called           bool // an & stands in front of it
+}
 
 // winStatements cuts the text at what separates statements. Quoted text is left whole,
 // except a command for another shell, which is cut up as well.
 func winStatements(cwd, text string) (out []winStatement) {
 	text = winRows(text)
-	first, start, piped, values := cwd, 0, "", winValues{map[string][]string{}, text, map[string]bool{}}
+	first, start, piped, called, values := cwd, 0, "", false, winValues{map[string][]string{}, text, map[string]bool{}}
 	for i := 0; i < len(text); i++ {
 		switch c := text[i]; c {
 		case ';', '|', '&', '\n':
@@ -436,7 +439,8 @@ func winStatements(cwd, text string) (out []winStatement) {
 			if c == '\n' && strings.TrimSpace(statement) == "" {
 				continue
 			}
-			out = append(out, winStatement{cwd, statement, piped})
+			out = append(out, winStatement{cwd, statement, piped, called})
+			called = c == '&'
 			cwd, piped = goes(first, cwd, statement), ""
 			if c == '|' {
 				piped = statement
@@ -453,7 +457,7 @@ func winStatements(cwd, text string) (out []winStatement) {
 			i += n + 1
 		}
 	}
-	return append(out, winStatement{cwd, values.in(text[start:], false), piped})
+	return append(out, winStatement{cwd, values.in(text[start:], false), piped, called})
 }
 
 func namesWhole(text string) bool {

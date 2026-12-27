@@ -123,6 +123,7 @@ type decider struct {
 	calls    atomic.Bool  // this one runs a script that names a program with one
 	saves    atomic.Bool  // and one that keeps settings for good, PATH maybe
 	unsure   atomic.Bool  // it deletes a folder that the text does not tell
+	missing  atomic.Bool  // a shell is given a script that cannot be read
 	hears    chan heard   // takes in the scripts the command runs, nil when nobody asks for them
 	scripts  atomic.Int64 // how much of its scripts has been read
 	// open is true until everything the stand-in will not check again has been judged.

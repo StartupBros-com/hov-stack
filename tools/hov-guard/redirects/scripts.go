@@ -41,17 +41,17 @@ func namesTool(text string) bool {
 	return toolNames().MatchString(text) || startsMore.MatchString(text)
 }
 
-// heard is the text of a script for a shell, and the folder it runs in.
-type heard struct{ cwd, text string }
+// heard is the text of a script for a shell, the folder it runs in, and its file if it has one.
+type heard struct{ cwd, text, file string }
 
 // names reports a script that names a tool. Where somebody asks for the scripts themselves, it
 // hands this one over instead, and the search goes on.
-func (d *decider) names(cwd, text string) bool {
+func (d *decider) names(cwd, text, file string) bool {
 	if d.hears == nil {
 		return namesTool(text)
 	}
 	select {
-	case d.hears <- heard{cwd, text}:
+	case d.hears <- heard{cwd, text, file}:
 	default:
 		d.calls.Store(true) // more than are looked at
 	}
@@ -146,13 +146,19 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 		r := stdinDocument(d.redirs(st, sh))
 		return r != nil && (r.Hdoc != nil || r.Op == syntax.WordHdoc)
 	}
+	unread := func(is bool) bool {
+		if is {
+			d.missing.Store(true)
+		}
+		return is
+	}
 	runs := func(path string) bool { // a script that is not there yet can be written on the way
 		text, ok := d.scriptText(at(path))
-		return !ok || d.names(run.cwd, text)
+		return !ok || d.names(run.cwd, text, at(path))
 	}
 	if ours {
-		if text, ok := d.scriptText(at(run.file)); ok && d.names(run.cwd, text) || !isRegular(at(run.file)) {
-			return true
+		if text, ok := d.scriptText(at(run.file)); ok && d.names(run.cwd, text, at(run.file)) || !isRegular(at(run.file)) {
+			return unread(filepath.Ext(run.file) == ".sh") || d.hears == nil
 		}
 	}
 	switch {
@@ -165,17 +171,18 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 				args = args[min(1, len(args)):]
 			case option[1] == '-':
 			case strings.Contains(option, "c"): // read like the rest of the command
-				return d.hears != nil && len(args) > 0 && d.names(run.cwd, args[0])
+				return d.hears != nil && len(args) > 0 && d.names(run.cwd, args[0], "")
 			case strings.Contains(option, "s"):
-				return !typed()
+				return unread(!typed())
 			}
 		}
 		if len(args) == 0 || args[0] == "-" {
-			return !typed()
+			return unread(!typed())
 		}
-		return runs(args[0])
+		return unread(runs(args[0]))
 	case run.name == "." || run.name == "source":
-		return len(args) > 0 && runs(args[0])
+		is := len(args) > 0 && runs(args[0])
+		return unread(is && !d.native) || is // a dot in PowerShell is read as that
 	case makers[run.name]:
 		dir, file := run.cwd, ""
 		for len(args) > 0 {
@@ -235,7 +242,7 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 		listed := scriptFiles[filepath.Ext(arg)]
 		if isRegular(at(arg)) && (listed || interprets && !found || named(at(arg))) {
 			found = true
-			if text, ok := d.scriptText(at(arg)); ok && (d.hears == nil || !interprets) && d.names(run.cwd, text) {
+			if text, ok := d.scriptText(at(arg)); ok && (d.hears == nil || !interprets) && d.names(run.cwd, text, at(arg)) {
 				return true
 			}
 		} else if _, err := os.Stat(at(arg)); listed && interprets && err != nil {
@@ -312,7 +319,7 @@ func (d *decider) packageRuns(args []string, cwd string, at func(string) string)
 					return ok && d.hears == nil && namesTool(text)
 				}
 				if d.hears != nil {
-					d.names(filepath.Dir(file), line)
+					d.names(filepath.Dir(file), line, "")
 				} else if toolNames().MatchString(line) || startsMore.MatchString(line) && !onlyPackage.MatchString(line) || slices.ContainsFunc(words, starts) {
 					return true
 				}
