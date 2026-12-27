@@ -1048,7 +1048,7 @@ class Keeper:
                         over += m["amount"]
                         m.update(phase="cut", cut=t)
                         self.log(f"{self.alias(k)} asked to start again" + (f": {err}" if err else ""))
-                elif t > (m.get("hushed") or m["stopped"]) + DISK_KEPT:
+                elif t > max(m.get("hushed") or m["stopped"], m.get("waits", 0)) + DISK_KEPT:
                     self.end(k, "no answer for 24 h" if m.get("hushed") else "stopped for 24 h")
             elif unkept and m["phase"] == "ready" and t - unkept["since"] > HOME_LIMIT / RUSH and not m.get("running") and not m.get("queued"):
                 self.put_down(k, f"results cannot be written here ({unkept['why']}), and are still on it")
@@ -1075,6 +1075,7 @@ class Keeper:
             self.st["reason"] = self.no_room(f"to start {self.alias(k)} again", m["usd_h"])
             return self.once("room", self.st["reason"], every=1800)
         m["asked_start"] = t + random.uniform(0, 30 / RUSH)  # everyone's machines come back at once
+        self.st["reason"] = None
         err = self.vendor.start(m)
         self.vendor.settle({key: not err})
         return err or ""
@@ -1088,7 +1089,7 @@ class Keeper:
         v = self.vendor
         why = f"waiting {what} at ${usd_h:.2f}/h: "
         if usd_h > v.limit:
-            return why + f"this account's credit and automatic refills carry ${v.limit:.2f}/h in all. It takes a larger refill, or a refill that works"
+            return why + f"this account's credit and automatic refills carry ${v.limit:.2f}/h in all. It takes a larger refill or one that works, or `down` and a cheaper machine"
         return why + (f"rentals on this account cost ${v.burning:.2f}/h of the ${v.limit:.2f}/h that its credit and automatic refills carry. When the "
                       "credit runs out, every machine on it stops. It goes on when others end, or when the refill is raised")
 
