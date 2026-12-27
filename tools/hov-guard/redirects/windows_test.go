@@ -106,6 +106,18 @@ func TestDecideWindowsDrives(t *testing.T) {
 		{"", `powershell.exe -c 'Get-ChildItem Q:\Old -Filter *.tmp | Remove-Item -Recurse'`, nil},
 		{"", `powershell.exe -c 'Copy-Item -Recurse Q:\Old\Documents E:\x; Remove-Item a.txt'`, nil},
 		{"", `powershell.exe -c 'Remove-Item -Recurse Q:\Old\Documents -WhatIf'`, nil},
+		{"", `powershell.exe -c '$p = "Q:\Old"; if (Test-Path $p) { Remove-Item $p -Recurse }'`, []string{host.Drives + "q/Old"}},
+		{"", `powershell.exe -c '$r = "Q:\Old"; $p = "$r\web"; rm -r "$p\dist", $p\out'`, []string{host.Drives + "q/Old/web/dist", host.Drives + "q/Old/web/out"}},
+		{"", `powershell.exe -c '$p = Join-Path "Q:\Old" "web"; Remove-Item -Recurse (Join-Path -Path $p -ChildPath dist)'`, []string{host.Drives + "q/Old/web/dist"}},
+		{"", `powershell.exe -c 'Remove-Item -Recurse (Join-Path (Join-Path Q:\Old web) dist)'`, []string{host.Drives + "q/Old/web/dist"}},
+		{"", `powershell.exe -c '$all = @("Q:\a", "Q:\b"); foreach ($d in $all) { Remove-Item -Recurse $d }'`, []string{host.Drives + "q/a", host.Drives + "q/b"}},
+		{"", "powershell.exe -c 'foreach ($d in \"Q:\\a\", \"Q:\\b\") {\n  Remove-Item -Recurse $d\\out\n}'", nil},
+		{"", `powershell.exe -c '"Q:\a", "Q:\b" | Remove-Item -Recurse'`, []string{host.Drives + "q/a", host.Drives + "q/b"}},
+		{"", `powershell.exe -c '$p = "Q:\Old"; cd $p; Remove-Item -Recurse web'`, []string{host.Drives + "q/Old/web"}},
+		{"", `powershell.exe -c '$p = "Q:\Old"; $p = Get-Scratch; Remove-Item -Recurse $p'`, nil},
+		{"", `powershell.exe -c '$p = "Q:\Old"; $p += Get-Name; Remove-Item -Recurse $p'`, nil},
+		{"", `powershell.exe -c '$p = Get-Item "Q:\Old"; Remove-Item -Recurse $p.Parent'`, nil},
+		{"", `powershell.exe -c '$p = "Q:\Old"; Remove-Item -Recurse $pq, $env:p'`, nil},
 	} {
 		var judged []string
 		d := l.decider()

@@ -50,6 +50,14 @@ var (
 	winAssigns  = regexp.MustCompile(`^\s*\$[\w:]+\s*=\s*`)
 	winGroup    = regexp.MustCompile(`[({][^(){}]*[)}]`)
 	winTyped    = strings.NewReplacer("“", `"`, "”", `"`, "„", `"`, "‘", "'", "’", "'", "‚", "'", "‛", "'", "–", "-", "—", "-", "―", "-") // the same to PowerShell
+	winSets     = regexp.MustCompile(`(?is)^\s*(?:\[[\w.]+\]\s*)?\$(\w+)\s*([-+*/%?]*)=(.*)$`)
+	winEach     = regexp.MustCompile(`(?is)^\s*\$(\w+)\s+in\s+(.*)$`)
+	winList     = regexp.MustCompile(`@\([^()]*\)`)
+	winAlone    = regexp.MustCompile(`\(\s*(?:("[^"]*")|('[^']*'))\s*\)`)
+	winNamed    = regexp.MustCompile(`\$(\{\w+\}|\w+)([\\/][^\s,()"';|&{}$]*)?`)
+	winStays    = regexp.MustCompile(`^(?:[.:\[]|\s*[-+*/%?]*=)`) // $p.Parent, $env:p, $p[0], $p = 1
+	winText     = regexp.MustCompile(`^(?:"[^"']*"|'[^"']*'|\$[\w:]+(?:[\\/][^\s,()"';|&{}]*)?)$`)
+	winJoins    = regexp.MustCompile(`(?i)\bjoin-path(?:\s+(?:"[^"]*"|'[^']*'|[^\s,()"';|&{}]+))+`)
 	winHere     = regexp.MustCompile(`^[ \t]*\r?\n`)
 	winHands    = regexp.MustCompile(`(?i)[-/](?:c|k|command)\s*$`)
 	winHanded   = regexp.MustCompile(`(?i)(?:^|\s)[-/](?:c|k|command)\s`)
@@ -134,6 +142,9 @@ func (d *decider) windows(run running) {
 			return
 		}
 		m := winListed.FindStringSubmatch(s.piped)
+		if m == nil && winWritten(s.piped) { // 'C:\a' | Remove-Item
+			m = []string{"", s.piped}
+		}
 		if !winRecurse.MatchString(rest) && (m == nil || !winRecurse.MatchString(m[0])) {
 			continue
 		}
@@ -356,14 +367,14 @@ type winStatement struct{ cwd, text, piped string }
 // winStatements cuts the text at what separates statements. Quoted text is left whole,
 // except a command for another shell, which is cut up as well.
 func winStatements(cwd, text string) (out []winStatement) {
-	first, start, piped := cwd, 0, ""
+	first, start, piped, values := cwd, 0, "", winValues{}
 	for i := 0; i < len(text); i++ {
 		switch c := text[i]; c {
 		case ';', '|', '&', '\n':
 			if c == '&' && i > 0 && text[i-1] == '>' { // 2>&1
 				continue
 			}
-			statement := text[start:i]
+			statement := values.in(text[start:i])
 			start = i + 1
 			if c == '\n' && strings.TrimSpace(statement) == "" {
 				continue
@@ -385,7 +396,108 @@ func winStatements(cwd, text string) (out []winStatement) {
 			i += n + 1
 		}
 	}
-	return append(out, winStatement{cwd, text[start:], piped})
+	return append(out, winStatement{cwd, values.in(text[start:]), piped})
+}
+
+// winValues are the variables a text has given a value that is written out, as it is written.
+type winValues map[string]string
+
+// in gives a statement with those values and with each Join-Path put together, and takes in
+// what the statement sets.
+func (v winValues) in(statement string) string {
+	statement = v.filled(statement)
+	for before := ""; before != statement; {
+		before = statement
+		statement = winList.ReplaceAllStringFunc(statement, func(list string) string {
+			if inner := list[2 : len(list)-1]; winWritten(inner) {
+				return inner
+			}
+			return list
+		})
+		statement = winAlone.ReplaceAllString(winJoins.ReplaceAllStringFunc(statement, joined), `$1$2`)
+	}
+	for _, part := range winParts(statement) {
+		if m := winSets.FindStringSubmatch(part); m != nil {
+			v.set(m[1], m[3], m[2] == "")
+		} else if m := winEach.FindStringSubmatch(part); m != nil {
+			v.set(m[1], m[2], true)
+			statement = v.filled(statement)
+		}
+	}
+	return statement
+}
+
+func joined(call string) string {
+	var parts []string
+	for _, w := range winWord.FindAllString(call, -1)[1:] {
+		if w[0] != '-' {
+			parts = append(parts, strings.Trim(w, `"'`))
+		}
+	}
+	return `"` + strings.Join(parts, `\`) + `"`
+}
+
+// set keeps one value or a list of them. Anything that has to be worked out is not known.
+func (v winValues) set(name, value string, whole bool) {
+	name = strings.ToLower(name)
+	if delete(v, name); whole && len(value) < 4<<10 && winWritten(value) { // $a = "$a$a" doubles each time
+		v[name] = strings.TrimSpace(value)
+	}
+}
+
+func winWritten(value string) bool {
+	return !slices.ContainsFunc(strings.Split(value, ","), func(one string) bool { return !winText.MatchString(strings.TrimSpace(one)) })
+}
+
+// filled writes the values out, but not in single quotes, and not where one is set.
+func (v winValues) filled(statement string) string {
+	if len(v) == 0 {
+		return statement
+	}
+	var out strings.Builder
+	put := func(text string, quoted bool) {
+		end := 0
+		for _, at := range winNamed.FindAllStringSubmatchIndex(text, -1) {
+			name, below := strings.ToLower(strings.Trim(text[at[2]:at[3]], "{}")), ""
+			if at[4] >= 0 {
+				below = text[at[4]:at[5]]
+			}
+			value, ok := v[name]
+			after := text[at[1]:]
+			switch list := strings.Contains(value, ","); {
+			case !ok || winStays.MatchString(after) && !(quoted && after[0] == '.') || list && (quoted || below != ""):
+				continue
+			case quoted:
+				value = strings.Trim(value, `"'`) + below
+			case below != "":
+				value = `"` + strings.Trim(value, `"'`) + below + `"`
+			}
+			out.WriteString(text[end:at[0]] + value)
+			end = at[1]
+		}
+		out.WriteString(text[end:])
+	}
+	start := 0
+	for i := 0; i < len(statement); i++ {
+		c := statement[i]
+		if c != '"' && c != '\'' {
+			continue
+		}
+		n := strings.IndexByte(statement[i+1:], c)
+		if n < 0 {
+			continue
+		}
+		put(statement[start:i], false)
+		if quoted := statement[i : i+n+2]; c == '"' {
+			put(quoted, true)
+		} else {
+			out.WriteString(quoted)
+		}
+		i += n + 1
+		start = i + 1
+	}
+	put(statement[start:], false)
+	return out.String()
 }
 
 func namesWhole(text string) bool {
