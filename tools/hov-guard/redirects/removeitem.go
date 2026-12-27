@@ -22,16 +22,21 @@ import (
 //go:embed remove-item.ps1
 var removeItem string
 
+const winOwn = `split-path\s+(?:-(?:path|parent)\s+)*\$(?:script:)?myinvocation\.mycommand\.(?:path|definition)(?:\s+-parent)?`
+
 var (
 	// What can get to Remove-Item: its names, a script, a module, and text that is run.
 	winReaches = regexp.MustCompile(`(?im)\b(?:remove-item|ri|rm|rmdir|rd|del|erase|import-module|ipmo|invoke-expression|iex)\b|\.psm?1\b|^\s*[.&]|[;|{(]\s*[.&]\s`)
 	winMeans   = regexp.MustCompile(`(?is)^\s*\$env:` + keep.Named + `\s*=\s*(.*)$`)
 	// What can keep the PATH of this one shell for every later one, as installers do.
 	winSaves = regexp.MustCompile(`(?i)\bSetEnvironmentVariable\b|\bsetx\b|\b(?:HKCU|HKEY_CURRENT_USER|HKLM|HKEY_LOCAL_MACHINE)\b`)
-	// What a statement runs. An & in front of it ends the statement before.
-	winRuns    = regexp.MustCompile(`^\s*(?:\$[\w:]+\s*=\s*)?(?:\.\s+)?("[^"]+"|'[^']+'|[^\s;|&"']+)`)
+	// What a statement runs or takes in. An & in front of it ends the statement before.
+	winRuns    = regexp.MustCompile(`(?i)^\s*(?:(\$[\w:]+)\s*\+?=\s*)?(\.\s+|return\s+|(?:import-module|ipmo|using\s+module)\s+(?:-(?:name|force)\s+)*)?("[^"]+"|'[^']+'|[^\s;|&"']+)`)
+	winLooks   = regexp.MustCompile(`(?i)^\s*(?:test-path|resolve-path|split-path|select-string|unblock-file|get-\w+|write-\w+|echo|gci|gc|gi|ls|dir|cat|type|git\s+(?:add|blame|diff|log|show|status))\b[^>]*$`)
+	winText    = regexp.MustCompile(`(?im)(?:^|[;|&({=])\s*(?:invoke-expression|iex)\b`)
 	winScripts = regexp.MustCompile(`(?i)\$(?:\{psscriptroot\}|psscriptroot\b)`)
-	winBefore  = regexp.MustCompile(`(?i)split-path\s+(?:-(?:path|parent)\s+)*\$(?:script:)?myinvocation\.mycommand\.(?:path|definition)(?:\s+-parent)?`) // PowerShell had that
+	// The folder of a script as it was asked for before that, inside a text or as a value.
+	winBefore = regexp.MustCompile(`(?i)\$\(\s*` + winOwn + `\s*\)|` + winOwn)
 	// What PowerShell only takes as the first thing in a text.
 	winFirst = regexp.MustCompile(`(?i)^\s*(?:using\s|param\s*\(|\[\s*cmdletbinding|(?:dynamicparam|begin|process|end|clean)\s*\{)`)
 )
@@ -51,15 +56,14 @@ func (ev event) withStandIns(calls, saves bool) map[string]any {
 	if !ev.inWindowsShell() || winFirst.MatchString(winPlain(ev.Input.Command)) {
 		return nil
 	}
-	if ev.unasked() {
-		if !calls && !winReaches.MatchString(ev.Input.Command) {
-			return nil
-		}
-	} else if hides, keeps := ev.hides(); hides {
-		saves = saves || keeps
-	} else {
+	if ev.unasked() && !calls && !winReaches.MatchString(ev.Input.Command) {
 		return nil
 	}
+	hides, keeps := ev.hides()
+	if !ev.unasked() && !hides {
+		return nil
+	}
+	saves = saves || keeps
 	var asked struct {
 		Input map[string]any `json:"tool_input"`
 	}
@@ -84,7 +88,7 @@ func (ev event) hides() (found, saves bool) {
 	}
 	const parts = 50
 	todo, seen := []part{{heard{filepath.Clean(ev.Cwd), ev.Input.Command}, true}}, map[string]bool{}
-	until := time.After(patience)
+	until := time.Now().Add(patience)
 	for n := 0; n < len(todo); n++ {
 		one := todo[n]
 		if key := fmt.Sprint(one.ps, one.cwd, "\n", one.text); n >= parts || seen[key] {
@@ -96,8 +100,9 @@ func (ev event) hides() (found, saves bool) {
 		saves = saves || winSaves.MatchString(one.text)
 		read := func(command string) (*decider, answer) {
 			d := newDecider()
-			d.plugin, d.native, d.timeout, d.hears = true, one.ps, until, make(chan heard, parts)
+			d.plugin, d.native, d.timeout, d.hears = true, one.ps, time.After(time.Until(until)), make(chan heard, parts)
 			a := d.decide(request{Command: command, Cwd: one.cwd, NoStandIn: true})
+			saves = saves || d.saves.Load()
 			for more := true; more; {
 				select {
 				case script := <-d.hears:
@@ -114,15 +119,20 @@ func (ev event) hides() (found, saves bool) {
 			if a.Rule == ruleSlow {
 				return true, true
 			}
-			found = found || d.unsure.Load() || n > 0 && a.Decision == "deny"
+			found = found || d.unsure.Load() || n > 0 && a.Decision == "deny" || winText.MatchString(winPlain(command))
 			for _, script := range winStarted(one.cwd, command) {
 				path := script.text
 				text, err := os.ReadFile(path)
 				// It is in a folder nobody can tell, not in UTF-8, or written on the way.
-				found = found || err != nil || bytes.IndexByte(text, 0) >= 0 ||
-					n == 0 && strings.Count(strings.ToLower(command), strings.ToLower(filepath.Base(path))) > 1
+				found = found || err != nil || bytes.IndexByte(text, 0) >= 0 || n == 0 && winWrites(command, filepath.Base(path))
 				folder := os.Native(filepath.Dir(path))
-				script.text = winScripts.ReplaceAllLiteralString(winBefore.ReplaceAllLiteralString(string(text), winLiteral(folder)), folder)
+				script.text = winBefore.ReplaceAllStringFunc(strings.TrimPrefix(string(text), "\ufeff"), func(own string) string {
+					if own[0] == '$' {
+						return folder
+					}
+					return winLiteral(folder)
+				})
+				script.text = winScripts.ReplaceAllLiteralString(script.text, folder)
 				todo = append(todo, part{script, true})
 			}
 			command = forEveryShell(command)
@@ -131,9 +141,22 @@ func (ev event) hides() (found, saves bool) {
 		if a.Rule == ruleSlow {
 			return true, true
 		}
-		found = found || d.calls.Load() || n > 0 && a.Decision == "deny" && a.known()
+		found = found || d.calls.Load() || n > 0 && a.Decision == "deny" && a.known() || !one.ps && d.unsure.Load()
 	}
 	return found, saves
+}
+
+// winWrites reports a command that names its script in a place where it can be written.
+func winWrites(text, name string) bool {
+	for _, s := range winStatements("", winPlain(text)) {
+		for _, one := range winParts(s.text) {
+			has := func(text string) bool { return strings.Contains(strings.ToLower(text), strings.ToLower(name)) }
+			if m := winRuns.FindStringSubmatch(one); has(one) && (m == nil || !has(m[3])) && !winLooks.MatchString(one) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // winStarted gives the PowerShell scripts that a text runs by name, each with the folder it runs in.
@@ -141,13 +164,14 @@ func winStarted(cwd, text string) (scripts []heard) {
 	for _, s := range winStatements(cwd, winPlain(text)) {
 		for _, one := range winParts(s.text) {
 			m := winRuns.FindStringSubmatch(one)
-			if m == nil {
+			// A text in quotes is run where an & or a dot stands in front of it.
+			if m == nil || strings.ContainsAny(m[3][:1], `"'`) && m[2] == "" && !strings.HasPrefix(strings.TrimSpace(s.text), m[3]) {
 				continue
 			}
-			name := strings.Trim(m[1], `"'`)
+			name := strings.Trim(m[3], `"'`)
 			at := into(s.cwd, name)
 			switch ext := strings.ToLower(filepath.Ext(name)); {
-			case ext == ".ps1":
+			case ext == ".ps1" || ext == ".psm1":
 				scripts = append(scripts, heard{s.cwd, at})
 			case strings.ContainsAny(name, `\/`) && isRegular(at+".ps1"):
 				scripts = append(scripts, heard{s.cwd, at + ".ps1"})

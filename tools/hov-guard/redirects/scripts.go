@@ -164,8 +164,8 @@ func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 			case option == "--rcfile" || option == "--init-file" || option[1] != '-' && strings.ContainsAny(option, "oO"):
 				args = args[min(1, len(args)):]
 			case option[1] == '-':
-			case strings.Contains(option, "c"):
-				return false // read like the rest of the command
+			case strings.Contains(option, "c"): // read like the rest of the command
+				return d.hears != nil && len(args) > 0 && d.names(run.cwd, args[0])
 			case strings.Contains(option, "s"):
 				return !typed()
 			}

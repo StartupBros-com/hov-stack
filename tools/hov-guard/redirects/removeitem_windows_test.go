@@ -226,12 +226,21 @@ func TestHiddenDeletes(t *testing.T) {
 		"Add.Tests.ps1":   "$here = Split-Path -Parent $MyInvocation.MyCommand.Path\n. \"$here\\dist.ps1\"\n",
 		"narrow.ps1":      "Remove-Item dist\\* -Recurse -Include *.map -Force:$true\n",
 		"deploy.sh":       "terraform destroy -auto-approve\n",
-		"package.json":    `{"scripts": {"build": "git rev-parse HEAD && node build.js && rm -rf dist", "down": "npm run stop && npm run gone", "stop": "echo", "gone": "terraform destroy -auto-approve", "ship": "bash deploy.sh"}}`,
+		"package.json":    `{"scripts": {"build": "git rev-parse HEAD && node build.js && rm -rf dist", "down": "npm run stop && npm run gone", "stop": "echo", "gone": "terraform destroy -auto-approve", "ship": "bash deploy.sh", "clean": "rm -rf \"$TARGET\"", "tidy": "bash sure.sh"}}`,
 		"round.ps1":       ".\\round.ps1\nbash a.sh\n",
 		"a.sh":            "bash b.sh; git status\n",
 		"b.sh":            "bash a.sh; git status\n",
 		"both.ps1":        ".\\clean.ps1\n.\\saves.ps1\n",
 		"saves.ps1":       "setx PATH \"$env:PATH;C:\\tool\"\n",
+		"bom.ps1":         "\ufeffRemove-Item -Recurse -Force (Join-Path $args[0] x)\n",
+		"py.ps1":          "Remove-Item -Recurse -Force $args[0]\npython setup.py\n",
+		"setup.py":        "import os\nos.system('setx PATH x')\n",
+		"var.sh":          "d=$(dirname \"$PWD\")\nrm -rf \"$d/other\"\n",
+		"shcall.ps1":      "bash var.sh\n",
+		"splat.ps1":       "$a = @{Path = (Get-Item ..).FullName; Recurse = $true}\nRemove-Item @a\n",
+		"mod.psm1":        "function Clear-Out { Remove-Item -Recurse (Get-Item ..).FullName }\n",
+		"idiom.ps1":       "& \"$(Split-Path -Parent $MyInvocation.MyCommand.Path)\\tools\\build.ps1\"\n",
+		"sure.sh":         "rm -rf dist build\n",
 		"build.js":        "require('child_process').execSync('git status')\n",
 	} {
 		if err := os.MkdirAll(filepath.Dir(l.repo+"/"+name), 0o755); err != nil {
@@ -251,6 +260,9 @@ func TestHiddenDeletes(t *testing.T) {
 	if found, saves := (event{Tool: powerShell, Cwd: os.Native(l.repo)}).asked(`.\both.ps1`); !found || !saves {
 		t.Errorf("the script behind the first one: %t %t", found, saves)
 	}
+	if found, saves := (event{Tool: powerShell, Cwd: os.Native(l.repo)}).asked(`.\py.ps1 x`); !found || !saves {
+		t.Errorf("the program that a script runs: %t %t", found, saves)
+	}
 	for _, mode := range []string{"default", "acceptEdits", "auto", "dontAsk", "plan", ""} {
 		for _, command := range []string{
 			`.\clean.ps1`, `.\clean`, `& .\clean.ps1`, `& "$PWD\clean.ps1"`, `.\piped.ps1 -Force`, `.\above.ps1`, `.\wide.ps1`, `.\outer.ps1`,
@@ -258,6 +270,10 @@ func TestHiddenDeletes(t *testing.T) {
 			`Set-Content dist.ps1 'ri -r -fo $d'; .\dist.ps1`, `npm run down`, `npm run ship`, `bash deploy.sh`,
 			`$p = (Get-Item ..).FullName; Remove-Item -Recurse $p`, `Get-ChildItem $d | Remove-Item -Recurse`, `ls $d | % { ri $_ -Recurse }`, `ls dist | % { ri "$d\$_" -Recurse }`,
 			`Get-ChildItem .. -Filter r* | Remove-Item -Recurse`, `& "$d\clean.ps1"`, `& (Join-Path $PWD clean.ps1)`,
+			`Remove-Item -Recurse -Force (Get-Item ..).FullName`, `rm -r -fo (gc target.txt)`, `ri -r -fo (Resolve-Path ..)`, `rm -r -fo (git rev-parse --show-toplevel)`, `Remove-Item -Recurse @(gc t.txt)`,
+			`Remove-Item -Recurse ('..\repo-b').Replace('b', 'a')`, `Remove-Item @args`, `Remove-Item dist -Recurse:$deep`, `.\splat.ps1`, `.\bom.ps1`, `.\py.ps1 x`, `bash var.sh`, `.\shcall.ps1`, `npm run clean`,
+			`bash -c 'rm -rf "$x"'`, `Import-Module .\mod.psm1; Clear-Out`, `iex (Get-Content .\clean.ps1 -Raw)`, `Get-Content .\clean.ps1 -Raw | iex`, `return .\clean.ps1`, `$x += .\clean.ps1`,
+			`'x' > dist.ps1; .\dist.ps1`, `echo x > dist.ps1; .\dist.ps1`, `$f = '.\dist.ps1'; Set-Content $f $text; & $f`,
 		} {
 			if !given(mode, command) {
 				t.Errorf("%s: %s: runs unseen", mode, command)
@@ -267,6 +283,9 @@ func TestHiddenDeletes(t *testing.T) {
 			`.\tools\build.ps1`, `.\dist.ps1`, `.\narrow.ps1`, `.\Add.Tests.ps1`, `.\round.ps1`, `.\saves.ps1`, `npm run build`, `git add clean.ps1`, `Get-Content .\clean.ps1`, `git status`, `node build.js`,
 			`Remove-Item -Recurse -Force dist`, `Remove-Item $file`, `if (Test-Path dist) { Remove-Item -Recurse dist } else { "no" }`,
 			`Get-ChildItem | Select-Object Name`, `dotnet build; .\tools\build.ps1`, `Get-ChildItem dist | Remove-Item -Recurse`, `ls dist | % { ri $_.FullName -Recurse }`, `$x = 1; $x`, `& $python build.py`,
+			`if (Test-Path .\dist.ps1) { .\dist.ps1 }`, `.\dist.ps1; .\dist.ps1`, `git add dist.ps1; .\dist.ps1`, `$f = 'gen.ps1'; Set-Content $f 'x'`, `$files = 'a.ps1', 'b.ps1'`, `$files = @('a.ps1', 'b.ps1')`, `.\idiom.ps1`,
+			`Remove-Item -Recurse @('dist', "build")`, `if ((Remove-Item -Recurse dist) -eq $null) { git status }`, `Remove-Item dist -Recurse:$false`, `Remove-Item dist -Recurse -Confirm:$false`, `Remove-Item dist\* -Recurse -Filter "a b"`,
+			`Remove-Item '@scope' -Recurse`, `bash sure.sh`, `npm run tidy`, `bash -c 'rm -rf dist'`, `Import-Module Pester`,
 		} {
 			if given(mode, command) {
 				t.Errorf("%s: %s: asks about an ordinary command", mode, command)

@@ -47,7 +47,10 @@ var (
 	winOption   = regexp.MustCompile(`(?i)^(?:-(?:c|command|commandwithargs)|/[ckr])$`)
 	winDrive    = regexp.MustCompile(`^[A-Za-z]:/[^/]`)
 	aDrive      = regexp.MustCompile(`^` + host.Drives + `[a-z](?:/|$)`)
-	winBeside   = regexp.MustCompile(`(?i)\s-(?:fi\w*|inc\w*|exc\w*|e\w*a\w*|ea)[\s:]+[^\s;|]+|\s[\d*]?>\S+`) // options with a value that is no folder
+	winBeside   = regexp.MustCompile(`(?i)\s-(?:fi\w*|inc\w*|exc\w*|e\w*a\w*|ea)[\s:]+(?:"[^"]*"|'[^']*'|[^\s;|]+)|\s[\d*]?>\S+`) // options with a value that is no folder
+	winTold     = regexp.MustCompile(`(?i)^(?:[\s,@()]|"[^"]*"|'[^']*'|\$(?:_|psitem)\b(?:\.\w+)?)*$`)                            // in brackets, and not worked out there
+	winSplat    = regexp.MustCompile(`(?i)\s@[a-z_]|\s-r[a-z]*:\s*(?:\(|\$(?:[^ft\s]|[ft][^ar]))`)                                // whether it is recursive only shows then
+	winSpoken   = regexp.MustCompile(`"[^"]*"|'[^']*'`)
 	winBraced   = regexp.MustCompile(`\$\{([\w:]+)\}`)
 	winConstant = regexp.MustCompile(`(?i)^\$(?:true|false|null|(?:_|psitem)(?:\.(?:fullname|pspath))?)$`) // the last is what a pipe feeds
 	winStarts   = regexp.MustCompile(`(?i)^(?:~|\$home|\$\{home\}|\$env:(\w+)|%(\w+)%)(?:/|$)`)
@@ -146,6 +149,9 @@ func (d *decider) windows(run running) {
 		if texts, ok := winWritten(s.piped); m == nil && ok { // 'C:\a' | Remove-Item
 			m = []string{"", texts}
 		}
+		if winSplat.MatchString(winSpoken.ReplaceAllString(rest, "")) {
+			d.unsure.Store(true)
+		}
 		if !winRecurse.MatchString(rest) && (m == nil || !winRecurse.MatchString(m[0])) {
 			continue
 		}
@@ -196,12 +202,24 @@ func onDrives(cwd, text string) (paths []string) {
 // tells which ones.
 func tells(cwd, text string) (named, told bool) {
 	text = winBeside.ReplaceAllString(winBraced.ReplaceAllString(text, "$$$1"), " ")
-	for i := 0; i < len(text); i++ { // what comes behind the block it is in is not handed to it
-		if text[i] == '}' {
+	var open []int
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case c == '"' || c == '\'':
+			i += max(0, strings.IndexByte(text[i+1:], c)+1)
+		case c == '(':
+			open = append(open, i)
+		case c == ')' && len(open) > 0:
+			if len(open) == 1 && (!winTold.MatchString(text[open[0]:i]) || i+1 < len(text) && strings.IndexByte(".[", text[i+1]) >= 0) {
+				return true, false
+			}
+			open = open[:len(open)-1]
+		case c == ')' || c == '}': // what comes behind the block it is in is not handed to it
 			text = text[:i]
-		} else if n := strings.IndexByte(text[i+1:], text[i]); n >= 0 && (text[i] == '"' || text[i] == '\'') {
-			i += n + 1
 		}
+	}
+	if len(open) > 0 {
+		return true, false
 	}
 	for _, w := range winWord.FindAllString(text, -1) {
 		if w = inWindows(strings.ReplaceAll(strings.Trim(w, `"'`), `\`, "/")); w == "" || w[0] == '-' || winConstant.MatchString(w) {

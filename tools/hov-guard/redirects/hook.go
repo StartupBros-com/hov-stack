@@ -245,7 +245,7 @@ func hook(in io.Reader, out io.Writer) error {
 		ev.copies(io.Discard)
 		r := reply{Input: in} // and no word on whether it may run
 		if !ev.unasked() {
-			r.Context = "hov-guard put a line in front of this command, because it deletes something that only shows when it runs. The line has hov-guard look at each folder first. " +
+			r.Context = "hov-guard put a line in front of this command, because it can delete something that only shows when it runs. The line has hov-guard look at each folder first. " +
 				"If Claude Code refuses the command, a rule for this exact command does not cover that line: tell the user, who can allow it or run it in a terminal."
 		}
 		return ev.answer(out, r)
