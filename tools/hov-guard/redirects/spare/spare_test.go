@@ -2296,7 +2296,10 @@ func TestFoldersOfAProgramsOwn(t *testing.T) {
 		"supabase/.temp/env":           false,
 		"tmp":                          true, // agents keep work in these
 		"tmpresearch":                  true,
-		"tmp_results":                  true,
+		"tmp_run_001":                  true,
+		"tmp20261227":                  true,
+		"tmp.results":                  true,
+		"tmp.Results":                  true,
 		"docs.tmp":                     true,
 	} {
 		t.Run(folder, func(t *testing.T) {
@@ -2314,6 +2317,36 @@ func TestFoldersOfAProgramsOwn(t *testing.T) {
 			kept, _ := filepath.Glob(filepath.Join(os.Getenv("HOV_GUARD_KEEP"), "*", "*", "taken", "*", "files", folder, "page.json"))
 			if len(kept) != 1 {
 				t.Fatalf("kept %q", kept)
+			}
+		})
+	}
+}
+
+// Every version is kept, also the one that goes soon after another.
+func TestEachVersionInAProgramsFolderIsKept(t *testing.T) {
+	for name, c := range map[string]struct {
+		lines   int
+		command string
+	}{
+		"emptied":            {4, ": > .tmp/notes.md"},
+		"a large one, gone":  {40_000, "python3 clean.py"},
+		"a small one, gone":  {4, "python3 clean.py"},
+		"a large one, empty": {40_000, ": > .tmp/notes.md"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := shop(t)
+			put(t, top, "clean.py", "import os\nos.remove('.tmp/no' + 'tes.md')\n")
+			around(t, "s", top, "mkdir .tmp")
+			for _, version := range []string{"first", "second"} {
+				put(t, top, ".tmp/notes.md", strings.Repeat(version+" line\n", c.lines))
+				around(t, "other", top, "touch a")
+				if said := around(t, "s", top, c.command); said != "" {
+					t.Fatal(said)
+				}
+				copies, _ := filepath.Glob(filepath.Join(os.Getenv("HOV_GUARD_KEEP"), "*", "*", "taken", "*", "files", ".tmp", "notes.md"))
+				if !slices.ContainsFunc(copies, func(path string) bool { return strings.HasPrefix(text(t, path), version) }) {
+					t.Fatalf("the %s version is not in %q", version, copies)
+				}
 			}
 		})
 	}

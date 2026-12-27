@@ -740,6 +740,7 @@ type loss struct {
 	near bool   // the command ran meanwhile, and nothing in it names the file
 	far  bool   // and most likely it was not that command, or nobody knows of any
 	lost bool   // the command works in a folder that nobody can tell
+	temp bool   // the file is in a folder that a program made for itself
 	by   string // the session whose command took it, "" when nobody can say
 }
 
@@ -858,7 +859,7 @@ func (c *checkout) settle(ev Event, after bool) {
 			}
 			one.told = sure && (ran && !c.meant(took, path, was, one) || !ran && one.edit && c.news(now))
 		}
-		one.told = one.told && !passing(path)
+		one.temp = passing(path)
 		if main, ok := journalOf(path); ok && one.told {
 			_, err := os.Lstat(filepath.Join(c.Top, main))
 			one.told = err != nil
@@ -910,6 +911,8 @@ func (c *checkout) keep(ev Event, lost []loss) {
 				c.forget(one.path)
 			}
 			continue
+		case one.temp && one.told && (one.gone || one.most || one.edit || one.back || !soon):
+			quiet = append(quiet, one.path)
 		case unclear && owner != "" && owner != one.by && c.hears(owner) && (here || !one.gone) && one.told:
 			next[one.path] = nobody
 			to := whom{owner, !one.gone}
@@ -1149,14 +1152,20 @@ func (r *reading) moves() []string {
 	return r.taken
 }
 
-var madeUp = regexp.MustCompile(`(?:^|/)(?:tmp([a-z0-9_]{8})|tmp\.[A-Za-z0-9]{6,12}|\.te?mp|\.wrangler/tmp)/`)
+var madeUp = regexp.MustCompile(`(?:^|/)(?:tmp([a-z0-9][a-z0-9_]{7})|tmp\.([A-Za-z0-9]{6,12})|\.te?mp|\.wrangler/tmp)/`)
 
 // passing reports whether a file is in a folder that a program makes for itself and removes: a
 // tool's own, or one with a name nobody types, as Python's tempfile and mktemp give. Its files
 // are kept, but that they went is not news. One named tmp can hold work.
 func passing(path string) bool {
 	return slices.ContainsFunc(madeUp.FindAllStringSubmatch(path, -1), func(m []string) bool {
-		return m[1] == "" || strings.ContainsAny(m[1], "0123456789") // tmpresearch is a person's
+		name := m[1] + m[2]
+		if name == "" {
+			return true
+		}
+		// A person's are tmpresearch, tmp.results and tmp20261227.
+		return strings.Trim(name, "0123456789_") != "" &&
+			(strings.ContainsAny(name, "0123456789") || strings.ToLower(name[1:]) != name[1:])
 	})
 }
 
