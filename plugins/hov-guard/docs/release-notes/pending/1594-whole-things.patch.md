@@ -14,4 +14,6 @@ A folder you give a container with `-v` or `--mount` is judged like the same fol
 
 Before the change went in, we asked the old and the new version about 19,080 commands that agents had really run, as text, without running them, and about 3,524 ordinary commands from the test sets. None of the ordinary ones is newly refused. Of the real ones ten are, and each deletes a whole database, local stack or channel.
 
+On DCG's list of 706 commands that lose something for good, this version saves 486, up from 473. DCG with all its packs saves 676. [The comparison](https://github.com/StartupBros-com/hov-stack/blob/main/tools/hov-guard/compare/README.md) says what the rest are.
+
 It also covers a set of secrets deleted at Doppler, CircleCI or Azure Pipelines, a mailing list with its members at Amazon SES, Mailchimp or Mailgun, a Discord channel or server, a Sentry project, and a bucket emptied from Python.
