@@ -926,14 +926,17 @@ done < <(default_names)
 # This checkout's own copy of hov-guard counts only where it runs: its hook is in settings.json, its
 # checker is built, and the switch is one that every agent sees. In every case but the first
 # something of that is missing, and the plugin is asked for.
-for where in overlay environment settings unhooked unbuilt off; do
+for where in overlay environment settings unhooked unbuilt off unexported; do
   FS=$WORK/fake-own-$where HS=$WORK/home-own-$where on=
   new_fake "$FS" 2.1.310
   mkdir -p "$HS/.claude" "$HS/.config/hov-stack" "$HS/.local/lib/hov-guard"
   [ "$where" = unbuilt ] || install -m 755 /dev/null "$HS/.local/lib/hov-guard/decide"
   case $where in
     environment) on=on ;;
-    overlay|unhooked|unbuilt|off) printf 'export HOV_GUARD_COMMANDS=on\n' > "$HS/.config/hov-stack/env" ;;
+    unexported) on=off ;;
+  esac
+  case $where in
+    overlay|unhooked|unbuilt|off|unexported) printf 'export HOV_GUARD_COMMANDS=on\n' > "$HS/.config/hov-stack/env" ;;
   esac
   case $where in
     settings) printf '{"env":{"HOV_GUARD_COMMANDS":"on"}}\n' > "$HS/.config/hov-stack/settings.json" ;;

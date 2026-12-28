@@ -731,7 +731,8 @@ done
 # (hooks/PreToolUse/hov-guard.js). With the plugin beside it every command is checked twice, so
 # setup leaves the plugin out, but only where that copy runs for sure: settings.json has the hook
 # that runs it, its checker is built, and the switch is in the overlay's env file. One that is only
-# exported or in settings.json can be gone in the next session, or never reach agy and omp.
+# exported or in settings.json can be gone in the next session, or never reach agy and omp. An
+# "off" there counts, since it beats the overlay's "on".
 hov_guard_here() {
   guard_hooked "$CFG/settings.json" hov-guard && node -e '
     const fs = require("fs");
@@ -739,9 +740,10 @@ hov_guard_here() {
     const { switchedOn, decideProgram } = require(hook);
     const own = (JSON.parse(fs.readFileSync(file, "utf8")).env || {}).HOV_GUARD_COMMANDS;
     const env = { ...process.env, HOV_STACK_OVERLAY: overlay };
+    const off = [own, env.HOV_GUARD_COMMANDS].some((value) => value && value !== "on");
     delete env.HOV_GUARD_COMMANDS;
     fs.accessSync(decideProgram(env), fs.constants.X_OK);
-    process.exit((!own || own === "on") && switchedOn(env) ? 0 : 1);
+    process.exit(!off && switchedOn(env) ? 0 : 1);
   ' "$HOV_STACK/hooks/PreToolUse/hov-guard.js" "$OVERLAY" "$CFG/settings.json" 2>/dev/null
 }
 defaults=()
