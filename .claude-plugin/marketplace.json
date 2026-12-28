@@ -85,13 +85,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/memory-dream",
-        "sha": "3276652b3ac116597875b761c334dc09542079d3"
+        "sha": "d6543585dd92f686745d9cae6b353482edfc3934"
       },
       "description": "The sleep cycle for Claude Code's auto-memory. /memory-dream:dream runs an operator-gated consolidation pass: deterministic triage finds superseded, stale, and oversized notes, a zero-tool subagent drafts the fixes it cannot apply, and you approve each change by hand before anything is written. /memory-dream:eval measures whether recall actually improved. Also a standalone stdlib-only CLI; it never merges, deletes, or compresses a note on its own.",
       "metadata": {
-        "version": "0.4.7",
-        "releaseId": 494541789,
-        "releaseTag": "memory-dream--v0.4.7"
+        "version": "0.4.8",
+        "releaseId": 501546753,
+        "releaseTag": "memory-dream--v0.4.8"
       },
       "card": {
         "rows": [
@@ -154,13 +154,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/rent-check",
-        "sha": "9b941724ac4262d48b11d37707ca062e1b6f46a1"
+        "sha": "63f758243f593b977da3c1620cbf5adbceab6dee"
       },
       "description": "Every always-loaded line pays rent or gets cut. /rent-check audits CLAUDE.md, AGENTS.md, rules dirs and the always-loaded surface around them: load-class costing, enforcement-backing analysis (which rules are just words), reality drift against the live repo, and evidence-tiered verdicts with folklore labeled as folklore \u2014 report-first, verified draft diffs, never auto-applied.",
       "metadata": {
-        "version": "0.3.3",
-        "releaseId": 495181660,
-        "releaseTag": "rent-check--v0.3.3"
+        "version": "0.3.4",
+        "releaseId": 501563491,
+        "releaseTag": "rent-check--v0.3.4"
       },
       "card": {
         "rows": [
@@ -223,13 +223,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/sign-it",
-        "sha": "7cb5a6f407466fe1e23c0e61c89432d8938df100"
+        "sha": "f6781d3d958f0f9a9a574df6607f1534e07f56f0"
       },
       "description": "Agent-native PDF signing: type /sign-it with a document and get <file>-signed.pdf back; Claude never starts it on its own. Finds the signature line in form fields, the text layer (typed or drawn rules, captions under the rule), or scanned pages, stamps your stored signature and today's date, previews the result, and never stamps over an existing signature. Converts Word documents, opens owner-password forms, fails closed when the line is missing or ambiguous, and can add a PAdES seal. Your own signature only, never a counterparty's.",
       "metadata": {
-        "version": "0.6.3",
-        "releaseId": 444990788,
-        "releaseTag": "sign-it--v0.6.3"
+        "version": "0.6.4",
+        "releaseId": 501578863,
+        "releaseTag": "sign-it--v0.6.4"
       },
       "card": {
         "rows": [
@@ -246,13 +246,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/harness-optimizer",
-        "sha": "4757f4726657eb86e80a606cdbfc1d7e363371b1"
+        "sha": "7c469f9c1117c7f1ea64561c2ef606253a220a96"
       },
       "description": "Investigate recurring Claude Code setup problems across six evidence lanes, select up to three repair families, and independently challenge the diagnosis, changes and outcome. Explicitly invoked, with existing permissions and specialist consent preserved. Attempt limits are not spending caps.",
       "metadata": {
-        "version": "0.2.2",
-        "releaseId": 495552427,
-        "releaseTag": "harness-optimizer--v0.2.2"
+        "version": "0.2.3",
+        "releaseId": 501538852,
+        "releaseTag": "harness-optimizer--v0.2.3"
       },
       "card": {
         "tagline": "Claude Code plugin: investigate recurring setup problems before changing things",
@@ -270,13 +270,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov",
-        "sha": "5df1f9c3f356b4b22f7f085da968e3442f9a81cd"
+        "sha": "a36a79003f671cbe8ed0c939e10acf8fff34b703"
       },
       "description": "Fleet mailbox for coding agents. A per-host SQLite mailbox with FTS5 search, a stdlib-only CLI (send, inbox, thread, search, ls), hooks that deliver mail into Claude Code sessions as hook context text at the next prompt or tool call and wake a session idle at its prompt when direct mail arrives, an outbound ssh link that carries mail between hosts store-and-forward, and an MCP server plus a count-only notifier for agents without a Claude Code hook (Codex, oh-my-pi). Mail changes what a session reads, never what it may do.",
       "metadata": {
-        "version": "0.3.1",
-        "releaseId": 495600775,
-        "releaseTag": "hov--v0.3.1"
+        "version": "0.3.2",
+        "releaseId": 501574103,
+        "releaseTag": "hov--v0.3.2"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 macOS, Linux, WSL \u00b7 needs Python 3.9+ \u00b7 auto-updates",
@@ -317,13 +317,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/git-guard",
-        "sha": "da94da62a8c6c570ae09f72874fb5e3188d40c8d"
+        "sha": "cebf509eeb80e3cb05097da9a97136741fee86b1"
       },
       "description": "Stops an agent before a git command that is hard to take back: a commit or push on main, a force push, a hard reset, a clean that takes your .env. It names the safer command, so the agent carries on. One hook, no model call, works with bypassPermissions on. It prevents accidents; it is not a sandbox.",
       "metadata": {
-        "version": "0.1.1",
-        "releaseId": 497414855,
-        "releaseTag": "git-guard--v0.1.1"
+        "version": "0.1.2",
+        "releaseId": 501587142,
+        "releaseTag": "git-guard--v0.1.2"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 one hook \u00b7 needs Node.js 18+ \u00b7 auto-updates",
@@ -341,13 +341,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-guard",
-        "sha": "c6a7f679b7c21f9474ef0413320a3ad0d9625f8e"
+        "sha": "67f97f359adc82ea8e4076bda27cb6a80b9baf38"
       },
       "description": "Stops an agent from destroying what you can't get back: your home folder, a server, and a database when the agent types the command. Small files git doesn't hold, such as .env, are copied as you work in a project; if one is deleted or mostly wiped, the agent is told how to restore it. Everyday deletes go straight through. A terraform apply needs a saved plan first. No model call, works with bypassPermissions on. It prevents accidents; it is not a sandbox.",
       "metadata": {
-        "version": "0.1.18",
-        "releaseId": 501378071,
-        "releaseTag": "hov-guard--v0.1.18"
+        "version": "0.1.19",
+        "releaseId": 501554575,
+        "releaseTag": "hov-guard--v0.1.19"
       },
       "card": {
         "tagline": "Claude Code, Codex, omp, agy \u00b7 Linux, macOS, WSL \u00b7 Claude Code on Windows",
