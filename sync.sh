@@ -1341,7 +1341,8 @@ reconcile_runtime_env() (
   scratch=$(mktemp -d /tmp/claude-runtime-env.XXXXXX) || return 1
   tmp=$scratch/settings.json
   if [ ! -e "$live" ]; then
-    if ! jq --arg env_target "$env_target" --argjson canonical "$canonical_defenses" --arg home "$HOME" '
+    if ! jq --arg env_target "$env_target" --argjson canonical "$canonical_defenses" --arg home "$HOME" \
+        --arg no_dcg "$(dcg_installed || printf %s "$DCG_SYMLINK")" '
         .env.CLAUDE_ENV_FILE = $env_target
         | .env.ANTHROPIC_BASE_URL = $canonical.env.ANTHROPIC_BASE_URL
         | if ($canonical.env | has("CLAUDE_CODE_PLUGIN_DIRS"))
@@ -1351,6 +1352,8 @@ reconcile_runtime_env() (
         | .permissions.disableAutoMode = $canonical.disableAutoMode
         | .permissions.defaultMode = $canonical.defaultMode
         | .env |= with_entries(.value |= (if type == "string" and startswith("$HOME/") then $home + .[5:] else . end))
+        | if $no_dcg != "" and (.hooks.PreToolUse | type) == "array"
+          then .hooks.PreToolUse |= (map(.hooks |= map(select(.command != $no_dcg))) | map(select(.hooks != []))) else . end
       ' "$canonical" >"$tmp"; then
       echo "runtime-env reconcile: could not render portable settings; live settings.json was not changed" >&2
       return 1
