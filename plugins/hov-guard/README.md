@@ -53,7 +53,7 @@ In a Claude Code session that was already open, the first command that looks lik
 
 It runs on Linux, macOS and Windows, in WSL or without it. On Windows it needs [Git for Windows](https://git-scm.com/downloads/win), which Claude Code uses as its shell there, and it was tried there with Claude Code and the engine of Claude Desktop only. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
 
-If you install the whole harness with `./setup`, it installs this plugin in Claude Code and in `agy`, and `hov-omp` loads it from there. The harness also holds a copy of its own that is off. Where you turned that on (`HOV_GUARD_COMMANDS=on`), `./setup` leaves the plugin out.
+If you install the whole harness with `./setup`, it installs this plugin in Claude Code and in `agy`, and `hov-omp` loads it from there. The harness also holds a copy of its own that is off. Where you built that and turned it on for every agent (`HOV_GUARD_COMMANDS=on` in your overlay's `env` file), `./setup` leaves the plugin out and says so.
 
 ## What differs between the agents
 

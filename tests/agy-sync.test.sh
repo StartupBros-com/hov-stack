@@ -403,13 +403,14 @@ esac
 SH
 guard_version=$(cat "$REPO/plugins/hov-guard/VERSION")
 agy_setup() {
-  HOME="$H/guard-home" PATH="$H/stub-with-agy:$NODE_DIR:/usr/bin:/bin" HOV_GUARD_COMMANDS="${own:-}" bash "$REPO/setup" "$@" 2>&1
+  HOME="$H/guard-home" PATH="$H/stub-with-agy:$NODE_DIR:/usr/bin:/bin" HOV_STACK_OVERLAY="$H/guard-home/overlay" HOV_GUARD_COMMANDS='' HOV_GUARD_DECIDE='' bash "$REPO/setup" "$@" 2>&1
 }
 installs() { grep -c . "$H/guard-home/agy-calls" 2>/dev/null || true; }
-mkdir -p "$H/guard-home"
-own=on
+mkdir -p "$H/guard-home/overlay" "$H/guard-home/.local/lib/hov-guard"
+install -m 755 /dev/null "$H/guard-home/.local/lib/hov-guard/decide"
+echo 'export HOV_GUARD_COMMANDS=on' >"$H/guard-home/overlay/env"
 assert_omits "$(agy_setup)" "agy-guard" "setup leaves agy's hov-guard out where the checkout's own copy is on"
-own=
+echo >"$H/guard-home/overlay/env"
 assert_contains "$(agy_setup --check)" "agy-guard    missing" "setup --check misses hov-guard in agy"
 assert_contains "$(agy_setup)" "agy-guard    ok       hov-guard $guard_version" "setup installs hov-guard in agy"
 assert_eq "$(cat "$H/guard-home/agy-calls")" "plugin install $REPO/plugins/hov-guard" "agy is given the checkout's plugin"

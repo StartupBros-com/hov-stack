@@ -99,7 +99,7 @@ ln -s "$(readlink -f "$real_node")" "$WORK/bin/node"
 ln -s "$(readlink -f "$(command -v git)")" "$WORK/bin/git"
 export PATH=$WORK/bin:/usr/bin:/bin
 export HOME=$WORK/home
-unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME HOV_STACK_OVERLAY HOV_GUARD_COMMANDS HOV_GUARD_RM
+unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME HOV_STACK_OVERLAY HOV_GUARD_COMMANDS HOV_GUARD_RM HOV_GUARD_DECIDE
 # The downloader, stubbed so dcg/install.sh never reaches GitHub. Each call is logged. By
 # default it fails the way curl does offline; CURL_MODE=garbage "downloads" junk instead.
 # minisign is a stub too, so install.sh's tool check passes on a host without it; no case
@@ -923,16 +923,17 @@ while read -r p; do
   [ "$(calls_of "$FK" "plugin install $p@hov --scope user")" = 1 ] || { cat "$FK/calls"; fail "$p@hov was not installed exactly once at user scope"; }
 done < <(default_names)
 [ "$(grep -c '^plugin install ' "$FK/calls")" = "$(default_names | wc -l | tr -d ' ')" ] || { cat "$FK/calls"; fail "setup installed a plugin lib/default-plugins.txt does not list"; }
-# This checkout's own copy of hov-guard counts only where it runs: its hook is in settings.json, and
-# the switch is one that agy and omp see too. Each case: <name> <plugin asked for: yes or no>.
-for own in environment:no overlay:no settings:yes unhooked:yes off:yes; do
-  where=${own%:*} wants=${own#*:}
+# This checkout's own copy of hov-guard counts only where it runs: its hook is in settings.json, its
+# checker is built, and the switch is one that every agent sees. In every case but the first
+# something of that is missing, and the plugin is asked for.
+for where in overlay environment settings unhooked unbuilt off; do
   FS=$WORK/fake-own-$where HS=$WORK/home-own-$where on=
   new_fake "$FS" 2.1.310
-  mkdir -p "$HS/.claude" "$HS/.config/hov-stack"
+  mkdir -p "$HS/.claude" "$HS/.config/hov-stack" "$HS/.local/lib/hov-guard"
+  [ "$where" = unbuilt ] || install -m 755 /dev/null "$HS/.local/lib/hov-guard/decide"
   case $where in
     environment) on=on ;;
-    overlay|unhooked|off) printf 'export HOV_GUARD_COMMANDS=on\n' > "$HS/.config/hov-stack/env" ;;
+    overlay|unhooked|unbuilt|off) printf 'export HOV_GUARD_COMMANDS=on\n' > "$HS/.config/hov-stack/env" ;;
   esac
   case $where in
     settings) printf '{"env":{"HOV_GUARD_COMMANDS":"on"}}\n' > "$HS/.config/hov-stack/settings.json" ;;
@@ -943,7 +944,7 @@ for own in environment:no overlay:no settings:yes unhooked:yes off:yes; do
   [ "$(calls_of "$FS" 'plugin install papercut@hov --scope user')" = 1 ] || fail "the other default plugins were not installed ($where)"
   grep -q -x -F '  - hov-guard, which stops a command that would delete what nothing can bring back.' "$WORK/run-own.log" \
     || { cat "$WORK/run-own.log"; fail "the ending does not name hov-guard ($where)"; }
-  if [ "$wants" = yes ]; then
+  if [ "$where" != overlay ]; then
     [ "$(calls_of "$FS" 'plugin install hov-guard@hov --scope user')" = 1 ] \
       || { cat "$WORK/run-own.log"; fail "the checkout's own copy does not run everywhere ($where), and the plugin was left out"; }
     continue

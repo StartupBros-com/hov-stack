@@ -185,8 +185,9 @@
 #                       is set up; omp/overlay.yml and the rest of omp/ are read by bin/hov-omp.
 #   5. With Claude Code 2.1.295 or later on PATH (hov-guard's hooks need it), adds the hov
 #      marketplace and installs the plugins lib/default-plugins.txt names. hov-guard is left
-#      out where HOV_GUARD_COMMANDS=on: this checkout's own copy of it runs there. When agy is
-#      on PATH, hov-guard is installed there too, from this checkout.
+#      out where this checkout's own copy of it runs: built, hooked in settings.json and turned on
+#      with HOV_GUARD_COMMANDS=on in the overlay's env file. When agy is on PATH, hov-guard is
+#      installed there too, from this checkout.
 #      Then it turns on auto-update for the hov marketplace when settings.json is setup's
 #      own unedited seed (step 3's exception) or one setup has a record of creating (with a
 #      copy of the old file kept), so those plugins get new versions by themselves; for
@@ -561,8 +562,8 @@ dcg_hook_fix() {  # dcg_hook_fix <dcg_hooked status>
 }
 
 # The git guard runs only when a hook or a plugin starts it. guard_hooked <settings file> [hov-guard]:
-# 0 when a PreToolUse hook for Bash there runs it (or this checkout's hov-guard, which has no
-# switch among HOOK_DISABLED and HOOK_PROFILE), 1 when none does, 2 when the file cannot be
+# 0 when a PreToolUse hook for Bash there runs it (or this checkout's hov-guard, which bash-all
+# runs whatever HOOK_DISABLED and HOOK_PROFILE say), 1 when none does, 2 when the file cannot be
 # read or parsed, 3 when disableAllHooks stops every hook, 4 when the entry is there and
 # HOOK_DISABLED or HOOK_PROFILE (that env, or this shell) turns the guard off, 5 when a Bash hook names
 # the guard in a form this cannot judge, such as one behind timeout. A command counts only
@@ -611,10 +612,10 @@ guard_hooked() {
       if (!words || words.length < 2) return null;
       const [launcher, script, ...args] = words;
       if (path.basename(launcher) !== "node" && !ours(launcher, "bin/node-hook")) return null;
-      const gated = (id, profiles) => (name !== "git-guard" || switchedOn(id, profiles) ? "on" : "off");
+      const gated = (id, profiles) => (switchedOn(id, profiles) ? "on" : "off");
       if (ours(script, "bin/hov-hooks.js") && args.length === 1) {
-        if (args[0] === "bash-all" || args[0] === name) return gated("pre:git-guard", "standard,strict");
-        return args[0] === `${name}-raw` ? "on" : null;
+        if (args[0] !== "bash-all" && args[0] !== name) return args[0] === "git-guard-raw" && name === "git-guard" ? "on" : null;
+        return name === "git-guard" ? gated("pre:git-guard", "standard,strict") : "on";
       }
       if (ours(script, "run-with-flags.js") && args[1] === `PreToolUse/${name}.js`) return gated(args[0], args[2]);
       return ours(script, `PreToolUse/${name}.js`) && !args.length ? "on" : null;
@@ -729,15 +730,18 @@ done
 # This checkout holds a copy of hov-guard, which HOV_GUARD_COMMANDS=on turns on
 # (hooks/PreToolUse/hov-guard.js). With the plugin beside it every command is checked twice, so
 # setup leaves the plugin out, but only where that copy runs for sure: settings.json has the hook
-# that runs it, and the switch is one agy and omp see too, in the overlay's env file or exported.
-# A switch that only Claude Code's settings.json sets does not reach them.
+# that runs it, its checker is built, and the switch is in the overlay's env file. One that is only
+# exported or in settings.json can be gone in the next session, or never reach agy and omp.
 hov_guard_here() {
   guard_hooked "$CFG/settings.json" hov-guard && node -e '
+    const fs = require("fs");
     const [hook, overlay, file] = process.argv.slice(1);
-    const own = (JSON.parse(require("fs").readFileSync(file, "utf8")).env || {}).HOV_GUARD_COMMANDS;
+    const { switchedOn, decideProgram } = require(hook);
+    const own = (JSON.parse(fs.readFileSync(file, "utf8")).env || {}).HOV_GUARD_COMMANDS;
     const env = { ...process.env, HOV_STACK_OVERLAY: overlay };
-    if (own) delete env.HOV_GUARD_COMMANDS;
-    process.exit((!own || own === "on") && require(hook).switchedOn(env) ? 0 : 1);
+    delete env.HOV_GUARD_COMMANDS;
+    fs.accessSync(decideProgram(env), fs.constants.X_OK);
+    process.exit((!own || own === "on") && switchedOn(env) ? 0 : 1);
   ' "$HOV_STACK/hooks/PreToolUse/hov-guard.js" "$OVERLAY" "$CFG/settings.json" 2>/dev/null
 }
 defaults=()
