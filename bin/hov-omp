@@ -244,6 +244,7 @@ while IFS=$'\t' read -r kind col1 col2; do
       args+=(--plugin-dir "$col1")
       if [ "$col2" = 1 ]; then hook_dirs="${hook_dirs:+$hook_dirs:}$col1"; fi
       ;;
+    X) args+=(--trusted-extension "$col1") ;;
   esac
 done <<< "$launch_tsv"
 unset launch_tsv

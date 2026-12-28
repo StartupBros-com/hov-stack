@@ -12,6 +12,8 @@ rm: If a variable was empty or a path came out wrong, print the path and name th
 
 A check that reads only the command an agent types sees `make clean`. This one also stands in for `rm`, `git`, `terraform`, `kubectl`, `aws` and most of the big cloud tools, so it sees what a script really calls, with the paths filled in. Smaller tools, such as `supabase` and `wrangler`, are checked only when the agent types them. A script may still delete a single server or disk at AWS, Google, Azure or DigitalOcean.
 
+We made it after two losses of our own. A test script with an empty variable ran `rm -rf /home` on our main machine. Months before that, a push took a production server's block out of our Terraform files, and the pipeline deleted the server. Nobody had typed a destructive command either time. Run again in sealed containers with hov-guard, the home folder is still there and the push is refused. [How we ran them, and the scores](https://houseofvibe.ai/blog/hov-guard-vs-dcg?utm_source=github&utm_medium=repo&utm_campaign=hov-stack).
+
 It works in Claude Code, Codex, omp and Antigravity CLI, in every permission mode, `bypassPermissions` included.
 
 ## Install
@@ -51,7 +53,7 @@ In a Claude Code session that was already open, the first command that looks lik
 
 It runs on Linux, macOS and Windows, in WSL or without it. On Windows it needs [Git for Windows](https://git-scm.com/downloads/win), which Claude Code uses as its shell there, and it was tried there with Claude Code and the engine of Claude Desktop only. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
 
-If you installed the whole harness with `./setup`, it brings a copy of this guard that is off. If you turned that on (`HOV_GUARD_COMMANDS=on`), leave the plugin out.
+If you install the whole harness with `./setup`, it installs this plugin in Claude Code and in `agy`, and `hov-omp` loads it from there. The harness also holds a copy of its own that is off. Where you built that and turned it on for every agent (`HOV_GUARD_COMMANDS=on` in your overlay's `env` file), `./setup` leaves the plugin out and says so.
 
 ## What differs between the agents
 
@@ -81,7 +83,8 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
 
 1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI. Keep it for those, and for Codex, omp and Antigravity CLI on Windows, where we have not tried hov-guard.
 2. Take DCG out of the same agents: `dcg uninstall` for Claude Code and `dcg uninstall --agy` for Antigravity CLI. In Codex, delete its entry in `~/.codex/hooks.json`. In omp, delete `~/.omp/agent/extensions/dcg-guard.ts`.
-3. Open a new session.
+3. If hov-stack's `./setup` installed DCG, delete `~/.local/bin/dcg` and `~/.local/lib/dcg`, or its next run keeps DCG up to date and asks for its hook back.
+4. Open a new session.
 
 In that order there is always a guard on. While both are, either can refuse a command, so DCG's refusals stay until step 2. To go back, run `dcg install` and [remove hov-guard](#update-or-remove-it).
 

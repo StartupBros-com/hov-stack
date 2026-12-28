@@ -4,6 +4,9 @@ This directory owns the first-install path for the DCG binary. Agent hook wiring
 lives with each agent's canonical configuration; the installer deliberately does
 not rewrite Claude, Pi, Codex, or shell configuration.
 
+`./setup` runs `install.sh` with `--dcg`, or where dcg is installed already;
+otherwise the guard it installs is the hov-guard plugin.
+
 There are two install paths. `install.sh` here bootstraps a machine with no dcg
 from one pinned release. After that, the nightly updater owns the version.
 

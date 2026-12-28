@@ -127,6 +127,26 @@ dirs=$(arg_after --plugin-dir | paste -sd' ')
 launch "$WORK/proj/sub"
 dirs=$(arg_after --plugin-dir | paste -sd' ')
 [ "$dirs" = "$P/guarded $P/hov $P/proj $P/envplug $H/.claude/skills/skp $ROOT/omp/plugin" ] || fail "plugin folders inside the project: $dirs"
+# hov-guard's own omp extension is loaded, and its hooks.json is not run beside it.
+cp "$H/.claude/settings.json" "$WORK/settings.keep"
+cp "$H/.claude/plugins/installed_plugins.json" "$WORK/installed.keep"
+python3 - "$H" "$ROOT/plugins/hov-guard" <<'PY'
+import json, sys
+home, guard = sys.argv[1:]
+for path, change in (
+    ("settings.json", lambda data: data["enabledPlugins"].update({"hov-guard@hov": True})),
+    ("plugins/installed_plugins.json", lambda data: data["plugins"].update({"hov-guard@hov": [{"scope": "user", "installPath": guard}]})),
+):
+    data = json.load(open(f"{home}/.claude/{path}"))
+    change(data)
+    json.dump(data, open(f"{home}/.claude/{path}", "w"))
+PY
+launch "$WORK"
+[ "$(arg_after --trusted-extension | paste -sd' ')" = "$ROOT/omp/extension/index.ts $ROOT/plugins/hov-guard/hooks/omp.js" ] || fail "hov-guard's omp extension is not loaded: $(arg_after --trusted-extension)"
+[[ :$(envv HOV_OMP_HOOK_DIRS): != *:$ROOT/plugins/hov-guard:* ]] || fail "hov-guard's hooks.json is run beside its extension"
+mv "$WORK/settings.keep" "$H/.claude/settings.json"
+mv "$WORK/installed.keep" "$H/.claude/plugins/installed_plugins.json"
+ok "hov-guard comes as its own omp extension, not through the hook shim"
 ok "plugin folders: user and project installs, the env list minus mods and no-manifest folders, skill-plugins; hov's hooks left to hov-mail"
 
 O=$H/.config/hov-stack

@@ -67,13 +67,12 @@ x=$( unset DOTFILES_ROLE; profile_role satellite-host 2>&1 )
 # 6. No role's timer set enables backup-harness.timer: it is opt-in, because
 #    scripts/backup-harness.sh refuses a public origin. A satellite install still
 #    disables it, since a second host writing the canonical backup duplicates or
-#    clobbers the workstation's copy. Reads both _enable sets directly rather than
-#    the first "satellite)" in sync.sh, which is an unrelated case statement.
-sets=$(grep -o '_enable="[^"]*"' "$REPO/sync.sh" | grep -v "\$_enable")
-n=$(printf '%s\n' "$sets" | grep -c .)
+#    clobbers the workstation's copy. Reads every line that puts a timer in the
+#    set, which both roles share, the gates for dcg and the tools included.
+sets=$(grep -o '\b_enable="[^"]*"' "$REPO/sync.sh")
 leak=$(printf '%s\n' "$sets" | grep -F backup-harness || true)
-if [ "$n" -eq 2 ] && [ -z "$leak" ]; then ok
-else bad "expected 2 role timer sets without backup-harness, found $n: $sets"; fi
+if grep -Fq dcg-auto-update.timer <<<"$sets" && grep -Fq tools-auto-update.timer <<<"$sets" && [ -z "$leak" ]; then ok
+else bad "expected the dcg and tools timers in the set, and no backup-harness, found: $sets"; fi
 if grep -Fq "satellite) all_role_units=\"backup-harness.timer \$all_role_units\"" "$REPO/sync.sh"; then ok
 else bad "a satellite install no longer disables backup-harness.timer"; fi
 

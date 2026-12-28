@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# hov-stack setup: link this checkout into Claude Code's config directory, install dcg, and
-# install the default plugins from the hov marketplace.
+# hov-stack setup: link this checkout into Claude Code's config directory and install the
+# default plugins from the hov marketplace, hov-guard among them: the guard against commands
+# that delete what cannot be brought back.
 #
 #   ./setup            run every step below
-#   ./setup --no-dcg   the same, without downloading or installing dcg
+#   ./setup --dcg      the same, and installs dcg, a third-party guard, beside hov-guard. Where
+#                      dcg is installed already, every run keeps it as if --dcg were given.
+#   ./setup --no-dcg   leaves dcg alone, also where it is installed
 #   ./setup --check    change nothing: print each step's state, exit 1 if any is not in place
 #                      (add --no-dcg to leave dcg out of the check). A git guard that is not
 #                      running, or a default plugin turned off, is not in place, also when
@@ -126,8 +129,9 @@
 #      and vastai each say how to add theirs when it is missing.
 #      The same way, a "helpers" row links papercut (bin/papercut.py), open-deliverable,
 #      and hov-advise, the harness helper commands agents run by name (lib/manifest.sh's HELPER_CLIS).
-#   2. Installs dcg, the destructive-command guard, with dcg/install.sh: one pinned release,
-#      checked against its checksum and a minisign signature before it lands. Its licence
+#   2. With --dcg, or where dcg is installed already: installs dcg with dcg/install.sh, one
+#      pinned release (a newer one is kept), checked against its checksum and a minisign
+#      signature before it lands. Its licence
 #      is shown first. A platform with no build, a missing tool or no network is a skip; a
 #      refused verification is a failure and installs nothing.
 #   3. Seeds settings.json only when none exists, and keeps a record of that seed at
@@ -179,8 +183,11 @@
 #                       a shared bare name, a turned-off plugin and one Claude Code does not list.
 #        omp/models.yml linked as ~/.omp/agent/models.yml (omp's HoV Router lane) when omp
 #                       is set up; omp/overlay.yml and the rest of omp/ are read by bin/hov-omp.
-#   5. With Claude Code 2.1.76 or later on PATH (older releases refuse the hov manifest),
-#      adds the hov marketplace and installs the plugins lib/default-plugins.txt names.
+#   5. With Claude Code 2.1.295 or later on PATH (hov-guard's hooks need it), adds the hov
+#      marketplace and installs the plugins lib/default-plugins.txt names. hov-guard is left
+#      out where this checkout's own copy of it runs: built, hooked in settings.json and turned on
+#      with HOV_GUARD_COMMANDS=on in the overlay's env file. When agy is on PATH, hov-guard is
+#      installed there too, from this checkout.
 #      Then it turns on auto-update for the hov marketplace when settings.json is setup's
 #      own unedited seed (step 3's exception) or one setup has a record of creating (with a
 #      copy of the old file kept), so those plugins get new versions by themselves; for
@@ -198,7 +205,7 @@
 #      ~/.omp/agent and ~/.local/bin/hov-omp (only when omp 19.4.10 or later is on PATH) and this
 #      checkout (its git state, with --update, and with --adopt in a shallow checkout),
 #      apart from reading the overlay. No sudo.
-#      Only dcg's download and the claude plugin commands use the network; with --update
+#      Only the claude plugin commands and dcg's download use the network; with --update
 #      also git fetch, the program downloads of install-release.sh and uv; with --adopt in
 #      a shallow checkout, git fetch --unshallow.
 #
@@ -239,18 +246,20 @@ SEED_BASE=$CFG/.hov-stack/setup-settings-base.json
 SYNC_BASE=$CFG/.hov-stack/settings-base.json
 SETTINGS_BACKUPS=$HOME/.hov-stack-backups
 T0=$(date +%s)
-# 2.1.68 to 2.1.75 refuse `marketplace add` on the manifest's metadata and card keys
-# (restructure plan gate-2 record); 2.1.76 is the first release that accepts it.
-CLAUDE_FLOOR=2.1.76
+# What hov-guard's hooks need (plugins/hov-guard/README.md): on an older release the guard this
+# installs would not hold.
+CLAUDE_FLOOR=2.1.295
 MARKETPLACE=hov
 # The hov marketplace is this repository's root .claude-plugin/ manifest, served from
 # GitHub; it arrives with the repository flip (restructure plan U22, U23).
 MARKETPLACE_SOURCE=StartupBros-com/hov-stack
 DCG_LICENSE=https://github.com/Dicklesworthstone/destructive_command_guard/blob/main/LICENSE
+DCG_OFF="not installed: hov-guard is the guard setup installs, and ./setup --dcg adds dcg beside it"
 
 usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
 
 check=0
+with_dcg=0
 no_dcg=0
 update=0
 adopt=0
@@ -273,6 +282,7 @@ for arg in "$@"; do
   case "$arg" in
     -h|--help) usage; exit 0 ;;
     --check) check=1 ;;
+    --dcg) with_dcg=1 ;;
     --no-dcg) no_dcg=1 ;;
     --update) update=1 ;;
     --adopt) adopt=1 ;;
@@ -281,14 +291,18 @@ for arg in "$@"; do
     --enable-units) enable_units=1 ;;
     --root) root=1 ;;
     --no-pull) no_pull=1 ;;
-    *) echo "setup: unknown option $arg (--no-dcg, --check, --update, --adopt, --yes, --sync, --no-pull, --enable-units, --root, --help)" >&2; exit 2 ;;
+    *) echo "setup: unknown option $arg (--dcg, --no-dcg, --check, --update, --adopt, --yes, --sync, --no-pull, --enable-units, --root, --help)" >&2; exit 2 ;;
   esac
 done
 if [ "$enable_units" = 1 ] || [ "$root" = 1 ]; then
-  if [ $((enable_units + root + check + update + adopt + yes + sync + no_pull + no_dcg)) -ne 1 ]; then
+  if [ $((enable_units + root + check + update + adopt + yes + sync + no_pull + with_dcg + no_dcg)) -ne 1 ]; then
     echo "setup: --enable-units and --root each run on their own" >&2
     exit 2
   fi
+fi
+if [ "$with_dcg" = 1 ] && [ "$no_dcg" = 1 ]; then
+  echo "setup: --dcg installs dcg and --no-dcg leaves it alone; use one of them" >&2
+  exit 2
 fi
 if [ "$update" = 1 ] && [ "$check" = 1 ]; then
   echo "setup: --update changes things and --check changes nothing; use one of them" >&2
@@ -518,6 +532,9 @@ find_dcg() {  # the dcg the seeded hook will run: the one on PATH, else dcg/inst
     echo "$HOME/.local/bin/dcg"
   fi
 }
+# hov-guard is the guard setup installs. dcg is for whoever asks for it or has it already; a link
+# to nothing is a dcg that broke, which a run repairs.
+dcg_wanted() { [ "$with_dcg" = 1 ] || [ -n "$(find_dcg)" ] || [ -L "$HOME/.local/bin/dcg" ]; }
 
 # dcg guards nothing unless a PreToolUse hook runs it (#371). dcg_hooked <settings file>:
 # 0 when one does, 1 when none does, 2 when the file does not parse. A command counts when
@@ -536,15 +553,17 @@ dcg_hooked() {
 # The fix the settings row names when dcg is installed and settings.json has no hook for it.
 dcg_hook_fix() {  # dcg_hook_fix <dcg_hooked status>
   local none="$CFG/settings.json has no PreToolUse hook that runs dcg, so dcg guards nothing"
+  local gone="(gone over to hov-guard? delete $HOME/.local/bin/dcg and $HOME/.local/lib/dcg instead)"
   if [ "$1" = 2 ]; then echo "$CFG/settings.json does not parse, so no hook in it runs dcg"
-  elif settings_mergeable; then echo "$none, and the merge ./setup runs into it does not put back a hook that was removed or changed there: copy the entry that runs dcg from $CFG/settings.hov-stack.json, which ./setup writes, into it"
+  elif settings_mergeable; then echo "$none, and the merge ./setup runs into it does not put back a hook that was removed or changed there: copy the entry that runs dcg from $CFG/settings.hov-stack.json, which ./setup writes, into it $gone"
   elif untouched_seed "$CFG/settings.json"; then echo "$none: run ./setup, which seeds it again with the hook (it is the unedited seed of a run made before dcg was installed)"
-  else echo "$none: copy the entry that runs dcg from $CFG/settings.hov-stack.json, which ./setup writes, into it"
+  else echo "$none: copy the entry that runs dcg from $CFG/settings.hov-stack.json, which ./setup writes, into it $gone"
   fi
 }
 
-# The git guard runs only when a hook or a plugin starts it. guard_hooked <settings file>:
-# 0 when a PreToolUse hook for Bash there runs it, 1 when none does, 2 when the file cannot be
+# The git guard runs only when a hook or a plugin starts it. guard_hooked <settings file> [hov-guard]:
+# 0 when a PreToolUse hook for Bash there runs it (or this checkout's hov-guard, which bash-all
+# runs whatever HOOK_DISABLED and HOOK_PROFILE say), 1 when none does, 2 when the file cannot be
 # read or parsed, 3 when disableAllHooks stops every hook, 4 when the entry is there and
 # HOOK_DISABLED or HOOK_PROFILE (that env, or this shell) turns the guard off, 5 when a Bash hook names
 # the guard in a form this cannot judge, such as one behind timeout. A command counts only
@@ -553,7 +572,7 @@ dcg_hook_fix() {  # dcg_hook_fix <dcg_hooked status>
 guard_hooked() {
   node -e '
     const fs = require("fs"), path = require("path");
-    const [file, cfg, stack, home] = process.argv.slice(1);
+    const [file, cfg, stack, home, name] = process.argv.slice(1);
     let s;
     try { s = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { process.exit(e.code === "ENOENT" ? 1 : 2); }
     if (!s || typeof s !== "object" || Array.isArray(s)) process.exit(2);
@@ -595,11 +614,11 @@ guard_hooked() {
       if (path.basename(launcher) !== "node" && !ours(launcher, "bin/node-hook")) return null;
       const gated = (id, profiles) => (switchedOn(id, profiles) ? "on" : "off");
       if (ours(script, "bin/hov-hooks.js") && args.length === 1) {
-        if (args[0] === "bash-all" || args[0] === "git-guard") return gated("pre:git-guard", "standard,strict");
-        return args[0] === "git-guard-raw" ? "on" : null;
+        if (args[0] !== "bash-all" && args[0] !== name) return args[0] === "git-guard-raw" && name === "git-guard" ? "on" : null;
+        return name === "git-guard" ? gated("pre:git-guard", "standard,strict") : "on";
       }
-      if (ours(script, "run-with-flags.js") && args[1] === "PreToolUse/git-guard.js") return gated(args[0], args[2]);
-      return ours(script, "PreToolUse/git-guard.js") && !args.length ? "on" : null;
+      if (ours(script, "run-with-flags.js") && args[1] === `PreToolUse/${name}.js`) return gated(args[0], args[2]);
+      return ours(script, `PreToolUse/${name}.js`) && !args.length ? "on" : null;
     };
     const forBash = (m) => {
       if (m === undefined || m === "" || m === "*") return true;
@@ -614,12 +633,13 @@ guard_hooked() {
       for (const h of g.hooks) {
         if (!h || h.type !== "command" || typeof h.command !== "string" || h.async || h.if) continue;
         const words = Array.isArray(h.args) ? [h.command, ...h.args].map((w) => expand(String(w))) : split(h.command);
-        const named = /git-guard|hov-hooks\.js\W+bash-all/.test((words || [h.command]).join(" "));
+        const text = (words || [h.command]).join(" ");
+        const named = text.includes(name) || /hov-hooks\.js\W+bash-all/.test(text);
         found.push(guard(words) || (named ? "unclear" : null));
       }
     }
     process.exit(found.includes("on") ? 0 : found.includes("off") ? 4 : found.includes("unclear") ? 5 : 1);
-  ' "$1" "$CFG" "$HOV_STACK" "$HOME"
+  ' "$1" "$CFG" "$HOV_STACK" "$HOME" "${2:-git-guard}"
 }
 
 # What Claude Code itself writes into settings.json when setup's plugin step adds the hov
@@ -707,11 +727,48 @@ for skill in "$HOV_STACK"/plugins/hov-stack/skills/*/ "$HOV_STACK"/skills-stack/
   dsts+=("$CFG/skills/$name")
 done
 
+# This checkout holds a copy of hov-guard, which HOV_GUARD_COMMANDS=on turns on
+# (hooks/PreToolUse/hov-guard.js). With the plugin beside it every command is checked twice, so
+# setup leaves the plugin out, but only where that copy runs for sure: settings.json has the hook
+# that runs it, its checker is built, and the switch is in the overlay's env file. One that is only
+# exported or in settings.json can be gone in the next session, or never reach agy and omp. An
+# "off" there counts, since it beats the overlay's "on".
+hov_guard_here() {
+  guard_hooked "$CFG/settings.json" hov-guard && node -e '
+    const fs = require("fs");
+    const [hook, overlay, file] = process.argv.slice(1);
+    const { switchedOn, decideProgram } = require(hook);
+    const own = (JSON.parse(fs.readFileSync(file, "utf8")).env || {}).HOV_GUARD_COMMANDS;
+    const env = { ...process.env, HOV_STACK_OVERLAY: overlay };
+    const off = [own, env.HOV_GUARD_COMMANDS].some((value) => value && value !== "on");
+    delete env.HOV_GUARD_COMMANDS;
+    fs.accessSync(decideProgram(env), fs.constants.X_OK);
+    process.exit(!off && switchedOn(env) ? 0 : 1);
+  ' "$HOV_STACK/hooks/PreToolUse/hov-guard.js" "$OVERLAY" "$CFG/settings.json" 2>/dev/null
+}
 defaults=()
-while read -r name _ || [ -n "$name" ]; do
-  case "$name" in ''|'#'*) continue ;; esac
-  defaults+=("$name")
-done < "$HOV_STACK/lib/default-plugins.txt"
+hov_guard_plugin=1
+find_defaults() {  # the plugins to install here; after the settings step, which can add that hook
+  local name
+  defaults=()
+  hov_guard_plugin=1
+  while read -r name _ || [ -n "$name" ]; do
+    case "$name" in ''|'#'*) continue ;; esac
+    if [ "$name" = hov-guard ] && hov_guard_here; then
+      hov_guard_plugin=0
+      continue
+    fi
+    defaults+=("$name")
+  done < "$HOV_STACK/lib/default-plugins.txt"
+}
+hov_guard_row() {  # hov_guard_row <installed_plugins list>: says so where the plugin is left out
+  local twice=""
+  [ "$hov_guard_plugin" = 0 ] || return 0
+  if [ -n "$(version_of hov-guard "$1")" ] && ! disabled_of hov-guard "$1"; then
+    twice=". The plugin is here too and checks every command again: claude plugin uninstall hov-guard@$MARKETPLACE takes it out"
+  fi
+  row hov-guard ok "this checkout's own copy runs (HOV_GUARD_COMMANDS=on), so the plugin is not needed$twice"
+}
 
 # The claude CLI and its version, read once: the marketplace and plugin steps need it at
 # or above the floor. A version that does not parse is tried anyway and reported unknown.
@@ -729,7 +786,7 @@ claude_row() {
   case "$claude_state" in
     ok) row claude ok "$claude_version (needs $CLAUDE_FLOOR or later)" ;;
     missing) row claude missing "not on PATH: install Claude Code $CLAUDE_FLOOR or later, then re-run ./setup" ;;
-    old) row claude old "$claude_version is below the $CLAUDE_FLOOR floor, under which the CLI refuses the $MARKETPLACE manifest: run 'claude update', then re-run ./setup" ;;
+    old) row claude old "$claude_version is below the $CLAUDE_FLOOR floor, which hov-guard's hooks need: run 'claude update', then re-run ./setup" ;;
     *) row claude unknown "could not read a version from 'claude --version'; the plugin steps need $CLAUDE_FLOOR or later" ;;
   esac
 }
@@ -1575,6 +1632,34 @@ agy_row() {  # agy_row run|check
   row agy "$state" "$agy_text"
 }
 
+# agy keeps a copy of a plugin, so an older one is installed again. One turned off stays off.
+agy_guard_row() {  # agy_guard_row run|check
+  local version have
+  [ "$hov_guard_plugin" = 1 ] && command -v agy >/dev/null 2>&1 || return 0
+  read -r version < "$HOV_STACK/plugins/hov-guard/VERSION"
+  have=$(agy_guard_version)
+  if [ "$1" = run ] && [ "$have" != unreadable ] && [ "$have" != off ] && [ "$have" != "$version" ]; then
+    echo "hov-stack: installing hov-guard $version in agy"
+    agy plugin install "$HOV_STACK/plugins/hov-guard" < /dev/null 2>&1 | sed 's/^/  agy: /' || :
+    have=$(agy_guard_version)
+  fi
+  case $have in
+    "$version") row agy-guard ok "hov-guard $version" ;;
+    off) row agy-guard disabled "hov-guard is turned off in agy (your choice; to turn it on again: agy plugin enable hov-guard)" ;;
+    unreadable) row agy-guard skipped "could not read 'agy plugin list --json': update agy, then re-run ./setup" ;;
+    *) row agy-guard missing "hov-guard $version is not in agy, which has ${have:-none}: run ./setup, or agy plugin install $HOV_STACK/plugins/hov-guard" ;;
+  esac
+}
+agy_guard_version() {  # what agy has: a version, off, unreadable, or nothing
+  agy plugin list --json < /dev/null 2>/dev/null | node -e '
+    let list;
+    try { list = JSON.parse(require("fs").readFileSync(0, "utf8")); } catch {}
+    if (!Array.isArray(list)) { console.log("unreadable"); process.exit(0); }
+    const guard = list.find((p) => p && p.name === "hov-guard");
+    if (guard) console.log(guard.enabled === false ? "off" : guard.version || "one of no version");
+  ' || :
+}
+
 # omp (Oh My Pi) setup: silent unless there is an omp (on PATH, or hov-stack's own release binary,
 # omp/lib/binary.sh); when omp does not start (on the newest bun
 # found, omp/lib/bun.sh) or is below omp/OMP_VERSION's minimum, it prints why and what to do and
@@ -2416,7 +2501,9 @@ if [ "$check" = 1 ]; then
     row dcg off "left out of the check (--no-dcg)"
   else
     dcg_path=$(find_dcg)
-    if [ -n "$dcg_path" ]; then row dcg ok "$dcg_path"; else row dcg missing "not installed: run ./dcg/install.sh (./setup --check --no-dcg leaves it out)"; fi
+    if [ -n "$dcg_path" ]; then row dcg ok "$dcg_path"
+    elif dcg_wanted; then row dcg missing "not installed: run ./dcg/install.sh (./setup --check --no-dcg leaves it out)"
+    else row dcg off "$DCG_OFF"; fi
   fi
 
   hooked=0
@@ -2447,6 +2534,8 @@ if [ "$check" = 1 ]; then
   skill_plugins_row check
 
   claude_row
+  find_defaults
+  have=
   if claude_usable; then
     rc=0; marketplace_listed || rc=$?
     case "$rc" in
@@ -2471,9 +2560,11 @@ if [ "$check" = 1 ]; then
     row marketplace skipped "needs Claude Code $CLAUDE_FLOOR or later on PATH"
     row plugins skipped "needs Claude Code $CLAUDE_FLOOR or later on PATH"
   fi
+  hov_guard_row "$have"
 
   instructions_row --check
   agy_row check
+  agy_guard_row check
   omp_row check
   printf '%s\n' "${rows[@]}"
   if [ "$not_ok" -eq 0 ]; then
@@ -2505,9 +2596,11 @@ overlay_commands_row run
 if [ "$no_dcg" = 1 ]; then
   echo "dcg: skipped (--no-dcg). Run ./dcg/install.sh to add it later, then re-run ./setup."
   row dcg off "--no-dcg: ./dcg/install.sh adds it later"
+elif ! dcg_wanted; then
+  row dcg off "$DCG_OFF"
 else
   # OQ4: the licence, before anything is downloaded.
-  echo "dcg, the destructive-command guard, is MIT-licensed with an added rider that GitHub's"
+  echo "dcg, a third-party destructive-command guard, is MIT-licensed with an added rider that GitHub's"
   echo "licence detection does not recognise: it grants no rights to OpenAI or Anthropic, their"
   echo "affiliates, or anyone acting for them. Read it at"
   echo "  $DCG_LICENSE"
@@ -2683,9 +2776,8 @@ else
 fi
 overlay_row run
 skill_plugins_row run
-if [ -z "$dcg_path" ]; then
-  echo "  dcg (the destructive-command guard) is not installed, so its hook was left out."
-  echo "  It is the one third-party guard this setup leans on:"
+if [ -z "$dcg_path" ] && [ "$no_dcg" = 0 ] && dcg_wanted; then
+  echo "  dcg is not installed, so its hook was left out:"
   echo "    https://github.com/Dicklesworthstone/destructive_command_guard"
   echo "  Install it, then re-run ./setup: a settings.json setup has a record of creating gets the"
   echo "  hook merged in, an unedited seed from a run that kept no record is seeded again with it,"
@@ -2703,6 +2795,8 @@ process.exit(s?.extraKnownMarketplaces?.[process.argv[2]]?.autoUpdate === true ?
   au_merged=1
 fi
 claude_row
+find_defaults
+have=
 if ! claude_usable; then
   row marketplace skipped "needs Claude Code $CLAUDE_FLOOR or later on PATH; then re-run ./setup"
   row plugins skipped "needs the $MARKETPLACE marketplace"
@@ -2854,8 +2948,10 @@ if [ -x "$HOME/.local/bin/hov-skills" ] && [ -x "$HOME/.local/bin/jsm" ] && [ -x
   unset _hsk_shim_dir
 fi
 
+hov_guard_row "$have"
 instructions_row
 agy_row run
+agy_guard_row run
 omp_row run
 role_row refresh
 echo "hov-stack: status"
@@ -2890,6 +2986,18 @@ guard_hooked "$CFG/settings.json" || hooks_rc=$?
 if [ "$st_dcg" = ok ] && [ "$hooks_rc" != 3 ] && dcg_hooked "$CFG/settings.json"; then  # 3: disableAllHooks
   echo "  - dcg, which stops a command that would wipe files or git history before it runs."
   have_any=1
+fi
+if [ "$hooks_rc" != 3 ] && { [ "$hov_guard_plugin" = 0 ] \
+  || { [ -n "$(version_of hov-guard "$have")" ] && ! disabled_of hov-guard "$have"; }; }; then
+  echo "  - hov-guard, which stops a command that would delete what nothing can bring back."
+  if [ "$st_dcg" = ok ]; then
+    echo "    It does dcg's job too. While both are here either can refuse a command; to go on without"
+    echo "    dcg, see 'Coming from DCG' in plugins/hov-guard/README.md."
+  fi
+  have_any=1
+else
+  echo "  - Not yet: hov-guard, which stops a command that would delete what nothing can bring back."
+  echo "    The rows above say what it still needs."
 fi
 if [ "${st_agy:-}" = ok ]; then
   echo "  - Antigravity CLI (agy) rules, guards, skills and settings synced under ~/.gemini/."

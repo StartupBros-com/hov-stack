@@ -43,7 +43,7 @@ _Why it serves the approach:_ it is the thing whose decisions are being handed o
 
 ### Drop-in
 
-The public repo shape, the deterministic `./setup` with dcg by default, the guided in-session setup, and the flip to `StartupBros-com/hov-stack` (decisions in `docs/decisions/2026-10-20-hovstack-architecture.md`).
+The public repo shape, the deterministic `./setup`, the guided in-session setup, and the flip to `StartupBros-com/hov-stack` (decisions in `docs/decisions/2026-10-20-hovstack-architecture.md`).
 
 _Why it serves the approach:_ decisions nobody can install are not handed over; this track is the minute between clone and a working setup.
 

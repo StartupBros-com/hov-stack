@@ -58,7 +58,7 @@ What the launcher adds:
 
 - `omp/hov-omp.yml`, then the private overlay's `omp/overlay.yml`, as omp config overlays
   (`PI_CONFIG_FILES`).
-- `omp/extension/index.ts` as the one trusted extension. It delivers hov mail (`05-hov-mail`),
+- `omp/extension/index.ts` as the trusted extension. It delivers hov mail (`05-hov-mail`),
   enforces Claude Code's PreToolUse hooks and deny list on every omp tool call (`10-guards`,
   including `eval`, bash-mounted MCP commands and subagents), runs Claude Code's non-blocking
   lifecycle hooks (`20-hooks`: PostToolUse, PostToolUseFailure, UserPromptSubmit, SessionStart,
@@ -68,7 +68,8 @@ What the launcher adds:
 - Each Claude Code plugin folder (`omp/lib/plugin-dirs.py`) and `omp/plugin` (the hov MCP
   server plus `/hov-omp:sitrep`, a `side: true` `/btw` status command), so omp loads their skills,
   commands, rules, agents and MCP servers. omp skips their `hooks/hooks.json`; the extension runs
-  those hooks instead.
+  those hooks instead. `hov-guard` is the exception: its own omp extension is loaded as a second
+  trusted one, which also checks what a script calls.
 - The HoV Router key, read from Claude Code's `settings.json` into `HOV_ROUTER_KEY`. It is never
   printed.
 - The newest bun the host has, first on PATH (`omp/lib/bun.sh`), for omp and every tool it runs.
