@@ -179,7 +179,13 @@ func judged(program string) bool {
 // starts judges what a launcher runs, as if it had been typed without it.
 func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *shell) {
 	how, ok := launchers[run.name]
-	if len(run.raw) != len(run.args) || sh.depth >= maxDepth || runners[run.name] || run.name == "source" || run.name == "." {
+	if len(run.raw) != len(run.args) || runners[run.name] || run.name == "source" || run.name == "." {
+		return
+	}
+	if sh.depth >= maxDepth {
+		if ok {
+			d.lose(sh.written(st), sh.skipReason())
+		}
 		return
 	}
 	words := plain(run.args)
