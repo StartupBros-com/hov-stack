@@ -1,6 +1,6 @@
 {
   "name": "wsl-cdp",
-  "version": "0.11.4",
+  "version": "0.11.5",
   "description": "Use Chrome, Edge or Brave on Windows from Claude Code in WSL2. Sign in to a dedicated browser profile, then ask Claude to read a dashboard or take a screenshot.",
   "author": {
     "name": "StartupBros / House of Vibe",
