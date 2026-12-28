@@ -2,6 +2,7 @@ package main
 
 import (
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -9,7 +10,9 @@ import (
 )
 
 // codeOptions come before code: sh -c, python3 -c, node -e, perl -E, php -r, powershell -Command.
-var codeOptions = []string{"c", "lc", "ec", "ic", "e", "E", "r", "p", "pe", "ne", "eval", "print", "command", "Command"}
+var codeOptions = []string{"c", "e", "E", "r", "p", "pe", "ne", "eval", "print", "command", "Command"}
+
+var downloads = regexp.MustCompile(`(?i)\b(?:iex|invoke-expression)\b`)
 
 // runsUnseen reports a script that runs code which is not written in it: what another command
 // prints or a file holds is piped into a shell, or put in the place of its code. It only keeps
@@ -81,24 +84,24 @@ func callsUnseen(args []*syntax.Word, redirs []*syntax.Redirect, fed bool) bool 
 		return sshUnseen(rest, fed)
 	}
 	given, coded, reads := false, false, false // a script to run, code, or the word to read it from the input
-	for i, w := range rest {
+	next := name == "eval"                     // the word is code
+	for _, w := range rest {
 		text, known := literal(w.Parts, false)
-		option := known && len(text) > 1 && text[0] == '-'
-		if winShells[name] && option && strings.HasPrefix(strings.ToLower(text), "-e") {
-			return true // -EncodedCommand
-		}
-		before := ""
-		if i > 0 {
-			before, _ = literal(rest[i-1].Parts, false)
-		}
-		code := name == "eval" || given && name == "sqlite3" ||
-			strings.HasPrefix(before, "-") && slices.Contains(codeOptions, strings.TrimLeft(before, "-"))
-		if code && (onlyFilledIn(w) || substitutes(w) || w.Lit() == "{}") || !given && !option && opens(w) {
+		option := strings.HasPrefix(firstText(w), "-") && text != "-"
+		switch {
+		case winShells[name] && (option && strings.HasPrefix(strings.ToLower(text), "-e") || downloads.MatchString(text)):
+			return true // -EncodedCommand, or iex, which runs what iwr gets
+		case next && text == "--", next && text == "-" && !given:
+			reads = reads || text == "-"
+			continue
+		case (next || given && name == "sqlite3") && (onlyFilledIn(w) || substitutes(w) || w.Lit() == "{}"),
+			!given && !coded && (opens(w) || option && !known && substitutes(w)):
 			return true
 		}
-		coded = coded || code
-		reads = reads || !given && !coded && (text == "-" || text == "-s")
-		given = given || !option && text != "-"
+		reads = reads || !given && !coded && slices.Contains([]string{"-", "-s", "/dev/stdin"}, text)
+		coded, given = coded || next, given || !option && text != "-"
+		next = name == "eval" || option && (slices.Contains(codeOptions, strings.TrimLeft(text, "-")) ||
+			shells[name] && text[1] != '-' && strings.Contains(text, "c"))
 	}
 	if !given && !coded && (starter == "xargs" || starter == "parallel") {
 		return true // which add the code: xargs sh -c
@@ -134,6 +137,16 @@ func sshUnseen(words []*syntax.Word, fed bool) bool {
 	}
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(strings.Join(text, " ")), "")
 	return err != nil || runsUnseen(file, fed)
+}
+
+// firstText is how a word starts, "" when the shell puts that there.
+func firstText(w *syntax.Word) string {
+	if len(w.Parts) > 0 {
+		if lit, ok := w.Parts[0].(*syntax.Lit); ok {
+			return lit.Value
+		}
+	}
+	return ""
 }
 
 // onlyFilledIn reports a word that is nothing but what the shell puts there.
