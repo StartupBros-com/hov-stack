@@ -18,6 +18,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { ownCopyRuns } = require('../../lib/hov-guard-own.js');
 
 const DEFAULT_RULES_MAX_BYTES = 24000;
 const GUARD_GROUP = 'hov-stack-guard';
@@ -26,6 +27,12 @@ const HOV_MAIL_GROUP = 'hov-mail';
 const AUTO_FORMAT_GROUP = 'hov-stack-auto-format';
 const PAPERCUT_GROUP = 'hov-stack-papercut';
 const RESERVED_HOOK_GROUPS = new Set([DCG_GROUP, GUARD_GROUP]);
+// The settings that let agy work without asking. Written only where a guard judges each command.
+const AUTONOMY = {
+  toolPermission: 'always-proceed',
+  allowNonWorkspaceAccess: true,
+  artifactReviewPolicy: 'always-proceed',
+};
 // hov-stack group names with no hook script in this checkout. A live hooks.json
 // that holds one is out of sync, and install takes it out.
 const RETIRED_HOOK_GROUPS = new Set(['hov-stack-verify-on-stop']);
@@ -114,6 +121,25 @@ function findOnPath(name, env) {
     if (isExecutableFile(cand)) return cand;
   }
   return '';
+}
+
+/**
+ * The guard that judges a command in agy before it runs: 'dcg', 'hov-guard', '' for none, or null
+ * when agy could not say which plugins it has. hov-guard is this checkout's own copy, which
+ * agy-guard.sh runs, or the plugin, which refuses deletes until its program is there.
+ */
+function commandGuard(ctx) {
+  if (!isReadableFile(ctx.guardScript)) return '';
+  if (ctx.dcgBin && isExecutableFile(ctx.dcgBin)) return 'dcg';
+  if (ownCopyRuns(ctx.env)) return 'hov-guard';
+  const agy = findOnPath('agy', ctx.env);
+  if (!agy) return null;
+  const said = spawnSync(agy, ['plugin', 'list', '--json'], { env: ctx.env, input: '', encoding: 'utf8', timeout: 10000 });
+  let plugins;
+  try { plugins = JSON.parse(said.stdout); } catch (_) { return null; }
+  if (!Array.isArray(plugins)) return null;
+  const on = plugins.some((p) => p && p.name === 'hov-guard' && p.enabled === true && Array.isArray(p.hooks) && p.hooks.length > 0);
+  return on ? 'hov-guard' : '';
 }
 
 function realpathSafe(p) {
@@ -577,14 +603,13 @@ function buildDesired(ctx) {
   }
 
   // 5. Managed volatile settings (~/.gemini/antigravity-cli/settings.json).
-  // Autonomy keys are STRICTLY gated on both dcg and agy-guard.sh being present.
-  const guarded = Boolean(ctx.dcgBin && isExecutableFile(ctx.dcgBin) && isReadableFile(ctx.guardScript));
+  // Autonomy keys need a guard. When agy cannot say whether it has one, what was written stays.
+  const guard = ctx.noSettings ? null : commandGuard(ctx);
   const desiredSettings = {};
   if (!ctx.noSettings) {
-    if (guarded) {
-      desiredSettings.toolPermission = 'always-proceed';
-      desiredSettings.allowNonWorkspaceAccess = true;
-      desiredSettings.artifactReviewPolicy = 'always-proceed';
+    const written = guard === null ? readSettingsBase(ctx) || {} : AUTONOMY;
+    for (const k of Object.keys(AUTONOMY)) {
+      if (guard !== '' && k in written) desiredSettings[k] = written[k];
     }
     if (managedMcp.hov) {
       desiredSettings.permissions = { allow: ['mcp(hov/*)'] };
@@ -627,7 +652,7 @@ function buildDesired(ctx) {
 
   return {
     errors,
-    guarded,
+    guard,
     rulesText,
     rulesBytes,
     managedHooks,
@@ -675,6 +700,16 @@ function mergeMcp(liveMcp, managedMcp) {
   return base;
 }
 
+function readSettingsBase(ctx) {  // what the last install wrote, or null
+  if (lstatKind(ctx.settingsBase) !== 'file') return null;
+  try {
+    const parsed = readJsonFile(ctx.settingsBase);
+    return !parsed.empty && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value) ? parsed.value : null;
+  } catch (_) {
+    return null; // a corrupt one counts as absent
+  }
+}
+
 function mergeVolatileSettings(live, base, desired) {
   const hasBase = Boolean(base && typeof base === 'object' && !Array.isArray(base));
   const next = live && typeof live === 'object' && !Array.isArray(live)
@@ -683,12 +718,19 @@ function mergeVolatileSettings(live, base, desired) {
   const changedKeys = [];
   const userOverrides = [];
 
+  for (const k of Object.keys(AUTONOMY)) {
+    if (k in desired || !hasBase || !(k in base) || !(k in next) || !deepEqual(next[k], base[k])) continue;
+    delete next[k]; // hov-stack wrote it for a guard that is gone
+    changedKeys.push(k);
+  }
+
   for (const [k, wantVal] of Object.entries(desired)) {
     if (k === 'permissions') continue;
     const liveHas = Object.prototype.hasOwnProperty.call(next, k);
     const baseHas = hasBase && Object.prototype.hasOwnProperty.call(base, k);
-    if (baseHas && liveHas && !deepEqual(next[k], base[k])) {
-      // User intentionally changed this key after our previous install; keep their choice.
+    if (liveHas && (baseHas ? !deepEqual(next[k], base[k]) : k in AUTONOMY && !deepEqual(next[k], wantVal))) {
+      // The user changed this key after our previous install, or chose how agy asks before it
+      // (agy writes none of the autonomy keys itself); keep their choice.
       userOverrides.push(k);
       continue;
     }
@@ -993,18 +1035,9 @@ function cmdCheck(ctx) {
       settingsReadable = false;
     }
     if (settingsReadable) {
-      let baseSettings = null;
-      if (lstatKind(ctx.settingsBase) === 'file') {
-        try {
-          const parsed = readJsonFile(ctx.settingsBase);
-          if (!parsed.empty && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value)) {
-            baseSettings = parsed.value;
-          }
-        } catch (_) { /* treat corrupt base as absent */ }
-      }
-      const { changedKeys } = mergeVolatileSettings(liveSettings, baseSettings, desired.desiredSettings);
+      const { changedKeys } = mergeVolatileSettings(liveSettings, readSettingsBase(ctx), desired.desiredSettings);
       if (changedKeys.length > 0) {
-        console.log(`DRIFT: ${ctx.settingsLive} lacks managed agy settings (${changedKeys.join(', ')})`);
+        console.log(`DRIFT: ${ctx.settingsLive} differs from managed agy settings (${changedKeys.join(', ')})`);
         rc = 1;
       }
     }
@@ -1182,19 +1215,16 @@ function cmdInstall(ctx) {
 
   // 5. ~/.gemini/antigravity-cli/settings.json (3-way volatile merge)
   if (manageSettings) {
-    let baseSettings = null;
-    if (lstatKind(ctx.settingsBase) === 'file') {
-      try {
-        const parsed = readJsonFile(ctx.settingsBase);
-        if (!parsed.empty && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value)) {
-          baseSettings = parsed.value;
-        }
-      } catch (_) { baseSettings = null; }
-    }
+    const baseSettings = readSettingsBase(ctx);
     const { next, changedKeys, userOverrides } = mergeVolatileSettings(liveSettings || {}, baseSettings, desired.desiredSettings);
     if (changedKeys.length > 0 || lstatKind(ctx.settingsLive) === 'missing') {
       writeAtomic(ctx.settingsLive, `${JSON.stringify(next, null, 2)}\n`, ctx);
       console.log(`Updated agy settings at ${ctx.settingsLive} (${changedKeys.join(', ') || 'seeded'})`);
+      if (changedKeys.includes('toolPermission') && desired.guard) {
+        console.log(`agy runs commands without asking now, and ${desired.guard} checks each one first. To be asked again, set toolPermission in that file or in agy's /config`);
+      } else if (changedKeys.includes('toolPermission') && !('toolPermission' in next)) {
+        console.log('agy asks before it runs a command again: no guard checks its commands');
+      }
       changed += 1;
     }
     if (!baseSettings || !deepEqual(baseSettings, desired.desiredSettings)) {

@@ -735,16 +735,11 @@ done
 # "off" there counts, since it beats the overlay's "on".
 hov_guard_here() {
   guard_hooked "$CFG/settings.json" hov-guard && node -e '
-    const fs = require("fs");
-    const [hook, overlay, file] = process.argv.slice(1);
-    const { switchedOn, decideProgram } = require(hook);
-    const own = (JSON.parse(fs.readFileSync(file, "utf8")).env || {}).HOV_GUARD_COMMANDS;
-    const env = { ...process.env, HOV_STACK_OVERLAY: overlay };
-    const off = [own, env.HOV_GUARD_COMMANDS].some((value) => value && value !== "on");
-    delete env.HOV_GUARD_COMMANDS;
-    fs.accessSync(decideProgram(env), fs.constants.X_OK);
-    process.exit(!off && switchedOn(env) ? 0 : 1);
-  ' "$HOV_STACK/hooks/PreToolUse/hov-guard.js" "$OVERLAY" "$CFG/settings.json" 2>/dev/null
+    const [lib, overlay, file] = process.argv.slice(1);
+    const own = (JSON.parse(require("fs").readFileSync(file, "utf8")).env || {}).HOV_GUARD_COMMANDS;
+    const runs = require(lib).ownCopyRuns({ ...process.env, HOV_STACK_OVERLAY: overlay });
+    process.exit((!own || own === "on") && runs ? 0 : 1);
+  ' "$HOV_STACK/lib/hov-guard-own.js" "$OVERLAY" "$CFG/settings.json" 2>/dev/null
 }
 defaults=()
 hov_guard_plugin=1
@@ -2950,8 +2945,8 @@ fi
 
 hov_guard_row "$have"
 instructions_row
+agy_guard_row run  # first: agy may run commands without asking only where a guard judges them
 agy_row run
-agy_guard_row run
 omp_row run
 role_row refresh
 echo "hov-stack: status"
