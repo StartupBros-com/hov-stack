@@ -643,7 +643,7 @@ ok "--no-dcg fetches nothing, says dcg was skipped, and still links"
 HOME=$WORK/home-new bash "$ROOT/setup" > "$WORK/run-new.log" 2>&1 || { cat "$WORK/run-new.log"; fail "a plain setup exited non-zero"; }
 [ "$(curl_calls)" = "$n" ] || fail "a plain setup tried to download dcg"
 ! grep -q -F 'MIT-licensed' "$WORK/run-new.log" || fail "a plain setup showed dcg's licence notice"
-grep -q -E '^  dcg +off +not installed, .*\./setup --dcg adds it$' "$WORK/run-new.log" || { cat "$WORK/run-new.log"; fail "a plain setup has no 'dcg off' row naming --dcg"; }
+grep -q -E '^  dcg +off +not installed: .*\./setup --dcg adds dcg beside it$' "$WORK/run-new.log" || { cat "$WORK/run-new.log"; fail "a plain setup has no 'dcg off' row naming --dcg"; }
 ! grep -q -F 'its hook was left out' "$WORK/run-new.log" || fail "a plain setup tells you to install dcg"
 HOME=$WORK/home-new bash "$ROOT/setup" --check > "$WORK/check-new.log" 2>&1 || true
 grep -q -E '^  dcg +off ' "$WORK/check-new.log" || { cat "$WORK/check-new.log"; fail "--check wants a dcg nobody asked for"; }
