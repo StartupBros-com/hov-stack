@@ -1,7 +1,7 @@
 {
   "name": "token-eater",
   "version": "0.4.7",
-  "description": "Use expiring AI credits for repo maintenance. Workers send code to your chosen provider and run project checks. Use manual mode for a draft pull request without hov-router.",
+  "description": "Use expiring AI credits for repo maintenance. The default hov-router workflow sends code to xAI. In manual mode, pick a provider and get a draft pull request if the checks pass.",
   "author": {
     "name": "StartupBros / House of Vibe",
     "url": "https://houseofvibe.ai"

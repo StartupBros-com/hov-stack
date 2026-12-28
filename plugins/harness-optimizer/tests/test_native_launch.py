@@ -972,6 +972,12 @@ class NativeControls(unittest.TestCase):
             self.checks if checks is None else checks,
         )
 
+    def test_listing_icon_is_part_of_the_immutable_inventory(self):
+        icon = self.ctx["plugin"] / ".claude-plugin/icon.png"
+        icon.write_bytes(icon.read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "immutable fixture or plugin changed"):
+            native.validate(self.ctx)
+
     def test_prepare_exposes_independent_source_assignment(self):
         path = self.ctx["project"] / "assignments/friction.json"
         self.assertTrue(

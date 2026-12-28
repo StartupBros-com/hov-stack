@@ -8,7 +8,7 @@ Install it in Claude Code:
 /plugin install token-eater --marketplace StartupBros-com/hov-stack
 ```
 
-Run `/token-eater` with hov-router, or `/token-eater manual` to choose a CLI you're already signed in to. Both use credits and send code to the provider you choose.
+With hov-router, `/token-eater` sends repo code to xAI for Grok to work on. Use `/token-eater manual` to choose a signed-in CLI instead. That sends code to the provider you pick. Both modes use credits.
 
 ## What a run does
 
