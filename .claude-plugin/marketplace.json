@@ -85,13 +85,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/memory-dream",
-        "sha": "3276652b3ac116597875b761c334dc09542079d3"
+        "sha": "d6543585dd92f686745d9cae6b353482edfc3934"
       },
       "description": "The sleep cycle for Claude Code's auto-memory. /memory-dream:dream runs an operator-gated consolidation pass: deterministic triage finds superseded, stale, and oversized notes, a zero-tool subagent drafts the fixes it cannot apply, and you approve each change by hand before anything is written. /memory-dream:eval measures whether recall actually improved. Also a standalone stdlib-only CLI; it never merges, deletes, or compresses a note on its own.",
       "metadata": {
-        "version": "0.4.7",
-        "releaseId": 494541789,
-        "releaseTag": "memory-dream--v0.4.7"
+        "version": "0.4.8",
+        "releaseId": 501546753,
+        "releaseTag": "memory-dream--v0.4.8"
       },
       "card": {
         "rows": [
@@ -246,13 +246,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/harness-optimizer",
-        "sha": "4757f4726657eb86e80a606cdbfc1d7e363371b1"
+        "sha": "7c469f9c1117c7f1ea64561c2ef606253a220a96"
       },
       "description": "Investigate recurring Claude Code setup problems across six evidence lanes, select up to three repair families, and independently challenge the diagnosis, changes and outcome. Explicitly invoked, with existing permissions and specialist consent preserved. Attempt limits are not spending caps.",
       "metadata": {
-        "version": "0.2.2",
-        "releaseId": 495552427,
-        "releaseTag": "harness-optimizer--v0.2.2"
+        "version": "0.2.3",
+        "releaseId": 501538852,
+        "releaseTag": "harness-optimizer--v0.2.3"
       },
       "card": {
         "tagline": "Claude Code plugin: investigate recurring setup problems before changing things",
