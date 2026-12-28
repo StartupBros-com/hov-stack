@@ -226,6 +226,11 @@ func (d *decider) judgeInside(run running, folders []string, extra ...string) bo
 		}
 		// A delete here is copied first. One from inside a container is not.
 		here = slices.DeleteFunc(here, func(folder string) bool {
+			for _, m := range in.mounts { // .venv/lib/x/data
+				if below, ok := under(folder, m.from); ok && keep.Disposable(below) {
+					return true
+				}
+			}
 			entries, _ := os.ReadDir(folder)
 			parts := strings.Split(folder, "/") // its own name, and those of the two around it
 			return in.far || len(entries) == 0 || !keepsData("/"+strings.Join(parts[max(0, len(parts)-3):], "/")) || d.where.Temporary(folder)

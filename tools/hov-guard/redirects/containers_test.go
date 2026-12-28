@@ -11,7 +11,7 @@ import (
 // A folder of this system that a container is given is judged like the same folder here.
 func TestDecideFoldersGivenToAContainer(t *testing.T) {
 	l := newLab(t)
-	for _, file := range []string{l.repo + "/uploads/a.jpg", l.repo + "/media/cache/a.jpg", l.root + "/tmp/job/data/x"} {
+	for _, file := range []string{l.repo + "/uploads/a.jpg", l.repo + "/media/cache/a.jpg", l.repo + "/.venv/lib/a/b/plotly/data/x", l.root + "/tmp/job/data/x"} {
 		if err := os.MkdirAll(file[:strings.LastIndex(file, "/")], 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -51,6 +51,7 @@ func TestDecideFoldersGivenToAContainer(t *testing.T) {
 		{"data on purpose", "", `HOV_GUARD_REMOVE={repo}/uploads docker run --rm -v {repo}/uploads:/x alpine sh -c 'rm -rf /x/*'`, "", "", ""},
 		{"data that is not there", "", `docker run --rm -v {repo}:/work alpine rm -rf /work/backups`, "", "", ""},
 		{"a cache among data", "", `docker run --rm -v {repo}:/work alpine rm -rf /work/media/cache`, "", "", ""},
+		{"data of a package", "", `docker run --rm -v {repo}:/work alpine rm -rf /work/.venv/lib/a/b/plotly/data`, "", "", ""},
 		{"scratch data", "", `docker run --rm -v {root}/tmp/job:/work alpine rm -rf /work/data`, "", "", ""},
 		{"on purpose", "", `HOV_GUARD_REMOVE={repo} docker run --rm -v {repo}:/work node:22 rm -rf /work`, "", "", ""},
 		{"read only", "", `docker run --rm -v {repo}:/work:ro node:22 rm -rf /work`, "", "", ""},
