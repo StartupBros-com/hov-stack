@@ -5,6 +5,7 @@ The keeper, the on-machine runner, rsync and every command are the real ones. Th
 `vastai` and the Azure tool, whose machines are folders here, and `ssh`, which runs a command in such a
 folder. No account, key, network or money is used.
 """
+import fcntl
 import json
 import os
 import shutil
@@ -204,7 +205,6 @@ class Sets(unittest.TestCase):
         shutil.rmtree(self.dir, ignore_errors=True)
 
     def world(self, **change):
-        import fcntl
         with open(self.dir / "lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             path = self.dir / "world.json"
@@ -770,10 +770,12 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
     def used(self, usd, held=0, **more):
         kept = self.dir / "cache/compute-pool/azure-used.json"
         kept.parent.mkdir(parents=True, exist_ok=True)
-        for old in kept.parent.glob("azure-credit-*"):
-            old.unlink()
         (kept.parent / "new").write_text(json.dumps({"since": "2026-12-07", "used": usd, "at": time.time(), "held": {"usd": held, "machines": 1, "jobs": 0}, **more}))
         os.replace(kept.parent / "new", kept)
+        for old in kept.parent.glob("azure-credit-*.json"):
+            with open(old.with_suffix(".lock"), "a") as lock:  # a keeper that read the old figure has put it there by then
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                old.unlink(missing_ok=True)
 
     def test_a_list_on_azure_ends_when_the_credit_is_spent_and_vast_runs_the_rest(self):
         self.azure_credit(used=10)
