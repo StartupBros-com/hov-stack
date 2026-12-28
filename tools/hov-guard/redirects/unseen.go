@@ -20,6 +20,11 @@ var downloads = regexp.MustCompile(`(?i)\b(?:iex|invoke-expression)\b`)
 // that the command names (python3 build.py, npm test) is not that: people know what they start.
 // piped is whether the script as a whole reads what comes from elsewhere.
 func runsUnseen(file *syntax.File, piped bool) (unseen bool) {
+	defer func() {
+		if recover() != nil {
+			unseen = true // a fault here must not refuse the command, as one in the decider does
+		}
+	}()
 	fed := map[*syntax.Stmt]bool{} // reads what another command prints
 	set := map[string]bool{}       // the variables with a value that is written out
 	syntax.Walk(file, func(node syntax.Node) bool {
@@ -101,7 +106,7 @@ func callsUnseen(args []*syntax.Word, redirs []*syntax.Redirect, fed bool) bool 
 		reads = reads || !given && !coded && slices.Contains([]string{"-", "-s", "/dev/stdin"}, text)
 		coded, given = coded || next, given || !option && text != "-"
 		next = name == "eval" || option && (slices.Contains(codeOptions, strings.TrimLeft(text, "-")) ||
-			shells[name] && text[1] != '-' && strings.Contains(text, "c"))
+			shells[name] && !strings.HasPrefix(text, "--") && strings.Contains(text, "c"))
 	}
 	if !given && !coded && (starter == "xargs" || starter == "parallel") {
 		return true // which add the code: xargs sh -c

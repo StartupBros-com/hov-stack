@@ -66,6 +66,10 @@ func TestRunsUnseen(t *testing.T) {
 		`bash -euo pipefail -c 'make test'`:                         false,
 		`echo hi | bash -c 'cat - > out.txt'`:                       false,
 		`powershell.exe -c "Get-ChildItem"`:                         false,
+		`bash deploy.sh --env="$ENV"`:                               false,
+		`bash ./build.sh -j$(nproc)`:                                false,
+		`sh install.sh --prefix=$HOME/.local`:                       false,
+		`bash --rcfile="$HOME/.rc"`:                                 false,
 	} {
 		file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 		if err != nil {
@@ -74,5 +78,13 @@ func TestRunsUnseen(t *testing.T) {
 		if got := runsUnseen(file, false); got != want {
 			t.Errorf("%q: %v", command, got)
 		}
+	}
+}
+
+// Nothing the parser takes may refuse a command because of this check: a fault in it is not one of
+// the decider.
+func TestRunsUnseenFault(t *testing.T) {
+	if !runsUnseen(&syntax.File{Stmts: []*syntax.Stmt{{Cmd: &syntax.CallExpr{Args: []*syntax.Word{nil}}}}}, false) {
+		t.Error("a fault approves")
 	}
 }
