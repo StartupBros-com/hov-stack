@@ -1926,12 +1926,12 @@ sync_unlock() {
 # A run that is itself stopped (TERM: wt-done's cap, a hand kill) while its fetch runs ends the
 # fetch too. The fetch has a process group of its own (sync_fetch), so a signal to this run's
 # group never reaches it, and a hung transport would outlive the run that started it.
-sync_fetch_pid=
+sync_capped_pid=
 sync_fetch_stop() {
-  [ -n "$sync_fetch_pid" ] || return 0
-  kill -TERM -- "-$sync_fetch_pid" 2>/dev/null || kill "$sync_fetch_pid" 2>/dev/null || :
-  kill -CONT -- "-$sync_fetch_pid" 2>/dev/null || kill -CONT "$sync_fetch_pid" 2>/dev/null || :
-  sync_fetch_pid=
+  [ -n "$sync_capped_pid" ] || return 0
+  kill -TERM -- "-$sync_capped_pid" 2>/dev/null || kill "$sync_capped_pid" 2>/dev/null || :
+  kill -CONT -- "-$sync_capped_pid" 2>/dev/null || kill -CONT "$sync_capped_pid" 2>/dev/null || :
+  sync_capped_pid=
 }
 sync_cleanup() { sync_fetch_stop; sync_unlock; adopt_done; }
 
@@ -1993,41 +1993,46 @@ sync_route_gate() {
 sync_fetch() {  # sync_fetch <remote>
   local t=${HOV_SYNC_FETCH_TIMEOUT:-60}
   case $t in ''|*[!0-9]*) t=60 ;; esac
-  t=$((10#$t))  # 08 and 09 are decimal here, not bad octal
+  sync_capped "$t" env GIT_TERMINAL_PROMPT=0 git -C "$HOV_STACK" fetch --quiet "$1" > /dev/null 2>&1 < /dev/null
+}
+# sync_capped <seconds> <command...>: the command's exit status, or that of the signal that
+# ended it. 0 seconds is no cap, as it is for `timeout`.
+sync_capped() {
+  local t=$((10#$1)) pid steps=0 limit rc=0  # 08 and 09 are decimal here, not bad octal
+  shift
   if [ "$t" = 0 ]; then
-    # 0 is no cap, as it is for `timeout`.
-    GIT_TERMINAL_PROMPT=0 git -C "$HOV_STACK" fetch --quiet "$1" > /dev/null 2>&1 < /dev/null
-  else
-    # The cap is setup's own, not `timeout`'s: macOS has none, and the ones that exist differ
-    # on a stopped process group (Ubuntu 26.04's sends TERM to it and waits for ever). The
-    # fetch runs in the background and is watched from here, in 0.1 s steps, so nothing is
-    # left behind (no separate watchdog process to clean up) and the cap holds under bash 3.2.
-    local fpid steps=0 limit=$((t * 10)) frc=0
-    # Job control gives the background fetch its own process group, so the cap can end the
-    # transport child (ssh) with it.
-    set -m
-    GIT_TERMINAL_PROMPT=0 git -C "$HOV_STACK" fetch --quiet "$1" > /dev/null 2>&1 < /dev/null &
-    fpid=$!
-    sync_fetch_pid=$fpid
-    set +m
-    while kill -0 "$fpid" 2>/dev/null; do
-      if [ "$steps" -eq "$limit" ]; then
-        # TERM, then CONT, as GNU `timeout` does: in a hand run, an ssh that reads the terminal
-        # stops this background group (SIGTTIN), and a stopped process holds TERM until it is
-        # continued. KILL two seconds on if anything in the group is still there.
-        kill -TERM -- "-$fpid" 2>/dev/null || kill "$fpid" 2>/dev/null || :
-        kill -CONT -- "-$fpid" 2>/dev/null || kill -CONT "$fpid" 2>/dev/null || :
-      elif [ "$steps" -ge $((limit + 20)) ]; then
-        kill -KILL -- "-$fpid" 2>/dev/null || kill -KILL "$fpid" 2>/dev/null || :
-        break
-      fi
-      sleep 0.1 2>/dev/null || sleep 1
-      steps=$((steps + 1))
-    done
-    wait "$fpid" 2>/dev/null || frc=$?
-    sync_fetch_pid=
-    return "$frc"
+    "$@"
+    return
   fi
+  # The cap is setup's own, not `timeout`'s: macOS has none, and the ones that exist differ
+  # on a stopped process group (Ubuntu 26.04's sends TERM to it and waits for ever). The
+  # command runs in the background and is watched from here, in 0.1 s steps, so nothing is
+  # left behind (no separate watchdog process to clean up) and the cap holds under bash 3.2.
+  limit=$((t * 10))
+  # Job control gives the background command its own process group, so the cap can end what it
+  # started (a fetch's ssh) with it.
+  set -m
+  "$@" &
+  pid=$!
+  sync_capped_pid=$pid
+  set +m
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$steps" -eq "$limit" ]; then
+      # TERM, then CONT, as GNU `timeout` does: in a hand run, an ssh that reads the terminal
+      # stops this background group (SIGTTIN), and a stopped process holds TERM until it is
+      # continued. KILL two seconds on if anything in the group is still there.
+      kill -TERM -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || :
+      kill -CONT -- "-$pid" 2>/dev/null || kill -CONT "$pid" 2>/dev/null || :
+    elif [ "$steps" -ge $((limit + 20)) ]; then
+      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || :
+      break
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    steps=$((steps + 1))
+  done
+  wait "$pid" 2>/dev/null || rc=$?
+  sync_capped_pid=
+  return "$rc"
 }
 # The two gates between "the checkout is behind" and the move. HOV_UPDATE=notice reports and
 # stops; otherwise the merge that must follow the move is rehearsed first (a plan, which writes
@@ -2196,26 +2201,31 @@ sync_rules() {
 }
 
 # hov-guard's programs are compiled: a moved checkout goes on running the old ones, and lets
-# through what the new code refuses, until they are built again. The tree they were last built
-# from is kept, so a build that failed is tried again by the next sync.
+# through what the new code refuses, until they are built again. The installer builds and
+# compares, about a second when nothing changed, so it runs at every sync that pulls: a record
+# of what was built last could call a program current that something else had replaced.
 sync_guard_text='' sync_guard_failed=0
 sync_guard() {
-  local out rc=0 tree built=$CFG/.hov-stack/hov-guard-built installer=$HOV_STACK/scripts/install-hov-guard-rm.sh
+  local out='' log rc=0 why installer=$HOV_STACK/scripts/install-hov-guard-rm.sh t=${HOV_SYNC_BUILD_TIMEOUT:-300}
   sync_guard_text='' sync_guard_failed=0
   # --no-pull is settings-apply's foreground sync, inside a 15 s hook budget.
   [ "$no_pull" = 0 ] && [ -f "$installer" ] || return 0
-  tree=$(git_in rev-parse HEAD:tools/hov-guard/redirects 2>/dev/null) || return 0
-  [ "$(cat "$built" 2>/dev/null)" != "$tree" ] || return 0
-  out=$(HOV_STACK_OVERLAY=$OVERLAY bash "$installer" --if-wanted --best-effort 2>&1 < /dev/null) || rc=$?
+  case $t in ''|*[!0-9]*) t=300 ;; esac
+  log=$(mktemp "$CFG/.hov-stack/.hov-guard.XXXXXX" 2>/dev/null) || return 0
+  # Go can fetch modules or a toolchain, and one that hangs would hold the sync lock.
+  HOV_STACK_OVERLAY=$OVERLAY sync_capped "$t" bash "$installer" --if-wanted --best-effort > "$log" 2>&1 < /dev/null || rc=$?
+  out=$(cat "$log" 2>/dev/null) || :
+  rm -f "$log"
   case "$rc:$out" in
-    0:) return 0 ;;  # not wanted here
+    0:) ;;  # not wanted here
     0:*"skipped ("*|[!0]*)
+      # The installer's own line about the part that failed. Go's text stays out of the result:
+      # it can name a proxy.
+      why=$(printf '%s\n' "$out" | grep -E 'did not build|could not install|is a directory|skipped \(' | tail -n 1) || :
       sync_guard_failed=1
-      sync_guard_text="hov-guard NOT rebuilt, so the one from before this update still runs: $(printf '%s\n' "$out" | tail -n 1)"
-      return 0 ;;
+      sync_guard_text="hov-guard was not rebuilt whole, so a part from before this update can still run: ${why:-bash $installer shows why}" ;;
     *": installed ("*) sync_guard_text="hov-guard rebuilt" ;;
   esac
-  printf '%s\n' "$tree" > "$built" 2>/dev/null || :
 }
 
 # sync_main: 0 or 1, the exit status of the run.

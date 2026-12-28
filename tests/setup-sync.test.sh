@@ -871,10 +871,20 @@ ok "rules: --sync rewrites a stale rules/hov-stack-tools.md when claude is on PA
 # ---- 21. hov-guard's programs follow the checkout ----------------------------------------------
 # They are compiled, so a moved checkout ran the old ones until something else rebuilt them: a
 # merged guard fix could sit unused for hours. A stand-in go copies main.go to its output, so an
-# installed program says which source it came from.
+# installed program says which source it came from. $S/go-fault says how it goes wrong.
 world guard
-printf '#!/bin/sh\necho go >> "%s"\n[ ! -e "%s" ] || { echo "go: this one does not build" >&2; exit 1; }\nwhile [ $# -gt 0 ]; do [ "$1" != -o ] || { out=$2; shift; }; pkg=$1; shift; done\ncat "$pkg/main.go" > "$out"\n' \
-  "$S/go-calls" "$S/go-broken" > "$S/go" && chmod +x "$S/go"
+cat > "$S/go" <<EOF
+#!/bin/sh
+echo go >> "$S/go-calls"
+while [ \$# -gt 0 ]; do [ "\$1" != -o ] || { out=\$2; shift; }; pkg=\$1; shift; done
+case "\$(cat "$S/go-fault" 2>/dev/null):\$pkg" in
+  all:*) echo "go: fetching https://proxy.example/secret" >&2; exit 1 ;;
+  git:./cmd/hov-git) exit 1 ;;
+  hang:*) sleep 600 ;;
+esac
+cat "\$pkg/main.go" > "\$out"
+EOF
+chmod +x "$S/go"
 LIB=$H/.local/lib/hov-guard
 GMAIN=tools/hov-guard/redirects/main.go
 sy GO="$S/go" --sync
@@ -885,22 +895,31 @@ sy GO="$S/go" --sync --no-pull
 sy GO="$S/go" --sync
 [ "$(result_state)" = current ] && grep -Fq 'hov-guard rebuilt' <<<"$OUT" || { echo "$OUT"; fail "guard: stale programs were not rebuilt"; }
 cmp -s "$C/$GMAIN" "$LIB/decide" || fail "guard: the installed check is not built from the checkout"
-calls=$(wc -l < "$S/go-calls")
 sy GO="$S/go" --sync
-[ "$(wc -l < "$S/go-calls")" = "$calls" ] || fail "guard: built again with nothing changed"
 if grep -Fq hov-guard <<<"$OUT"; then echo "$OUT"; fail "guard: spoke with nothing changed"; fi
-advance "$GMAIN" '// a merged fix'
-: > "$S/go-broken"
+printf 'one from another build\n' > "$LIB/decide"
 sy GO="$S/go" --sync
-[ "$RC" = 0 ] && [ "$(result_state)" = warning ] || { echo "$OUT"; fail "guard: a failed build is rc $RC, $(result_state)"; }
-grep -Fq 'hov-guard NOT rebuilt' <<<"$OUT" || { echo "$OUT"; fail "guard: a failed build was not said"; }
-if grep -Fq 'a merged fix' "$LIB/decide"; then fail "guard: a failed build replaced the program"; fi
-rm -f "$S/go-broken"
+cmp -s "$C/$GMAIN" "$LIB/decide" || { echo "$OUT"; fail "guard: a program something else replaced was called current"; }
+advance "$GMAIN" '// a merged fix'
+for fault in all git hang; do
+  echo "$fault" > "$S/go-fault"
+  sy GO="$S/go" HOV_SYNC_BUILD_TIMEOUT=2 --sync
+  [ "$RC" = 0 ] && [ "$(result_state)" = warning ] || { echo "$OUT"; fail "guard: a failed build ($fault) is rc $RC, $(result_state)"; }
+  grep -Fq 'hov-guard was not rebuilt whole' <<<"$OUT" || { echo "$OUT"; fail "guard: a failed build ($fault) was not said"; }
+  case $fault in
+    git) grep -Fq 'the git stand-in did not build' <<<"$OUT" || { echo "$OUT"; fail "guard: the part that failed was not named"; } ;;
+    *) if grep -Fq proxy.example <<<"$OUT"; then echo "$OUT"; fail "guard: go's text is in the result"; fi ;;
+  esac
+  [ "$(head_of)" = "$(head_of "$SEED")" ] || fail "guard: a failed build ($fault) stopped the move"
+  no_lock "guard, $fault"
+  [ -z "$(find "$H/.claude/.hov-stack" -name '.hov-guard.*')" ] || fail "guard: a log was left behind ($fault)"
+done
+rm -f "$S/go-fault"
 sy GO="$S/go" --sync
 [ "$(result_state)" = current ] || { echo "$OUT"; fail "guard: the next sync is $(result_state)"; }
 grep -Fq 'a merged fix' "$LIB/decide" || { echo "$OUT"; fail "guard: the next sync did not try the build again"; }
 no_lock guard
-ok "guard: --sync rebuilds hov-guard's programs where they are installed and their source changed, says a failed build and tries it again, and never builds under --no-pull"
+ok "guard: --sync rebuilds hov-guard's programs where they are installed, also one that something else replaced; a build that fails, in part or by hanging, is a warning that names the part, and is tried again; never under --no-pull"
 
 # ---- no detached sync outlived the run --------------------------------------------------------
 if pgrep -f "$WORK/.*/setup --sync" > /dev/null 2>&1; then
