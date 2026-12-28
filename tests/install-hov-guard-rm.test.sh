@@ -42,7 +42,7 @@ cat >"$FAKE_GO" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 echo "cgo=\${CGO_ENABLED:-unset} cwd=\$PWD \$*" >>"$CALLS"
-echo "flags=\${GOFLAGS-unset} goos=\${GOOS-unset} goarch=\${GOARCH-unset} exp=[\${GOEXPERIMENT-unset}] amd64=\${GOAMD64-unset}" >>"$CALLS.env"
+echo "root=\${GOROOT-unset} flags=\${GOFLAGS-unset} goos=\${GOOS-unset} goarch=\${GOARCH-unset} exp=[\${GOEXPERIMENT-unset}] amd64=\${GOAMD64-unset}" >>"$CALLS.env"
 [ "\${GO_TEST:-ok}" != broken ] || { echo 'fake go: build failed' >&2; exit 1; }
 out="" pkg=""
 while [ \$# -gt 0 ]; do
@@ -252,9 +252,9 @@ chk 'no go without --best-effort exits 1' 1 "$rc"
 
 # The build runs in an environment of its own, whatever the caller exports.
 : >"$CALLS.env"
-rc=0; out=$(GOFLAGS=-v GOOS=freebsd GOARCH=arm64 GOEXPERIMENT=boringcrypto GOAMD64=v3 run --check --dir "$DEST") || rc=$?
-want='flags=unset goos=unset goarch=unset exp=[] amd64=unset'
-case $(uname -m) in x86_64|amd64) want='flags=unset goos=unset goarch=unset exp=[] amd64=v1' ;; esac
+rc=0; out=$(GOROOT=/gone GOFLAGS=-v GOOS=freebsd GOARCH=arm64 GOEXPERIMENT=boringcrypto GOAMD64=v3 run --check --dir "$DEST") || rc=$?
+want='root=unset flags=unset goos=unset goarch=unset exp=[] amd64=unset'
+case $(uname -m) in x86_64|amd64) want='root=unset flags=unset goos=unset goarch=unset exp=[] amd64=v1' ;; esac
 # One line a build: the two stand-ins, then the command check.
 chk 'the build environment is pinned for every build' "$want
 $want

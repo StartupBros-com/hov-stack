@@ -166,8 +166,10 @@ trap cleanup EXIT
 # No C library, no version-control stamp and no local paths in the file, and a build
 # environment of its own (the caller's GOFLAGS, GOOS, GOARCH, GOEXPERIMENT and GOAMD64
 # change the bytes): the same sources and Go release give the same bytes whoever runs
-# the installer. GOAMD64 exists only on an amd64 host.
-BUILD_ENV=(-u GOFLAGS -u GOOS -u GOARCH GOEXPERIMENT= CGO_ENABLED=0)
+# the installer. GOAMD64 exists only on an amd64 host. A session older than the last Go
+# upgrade still exports the GOROOT of the release that is gone, and nothing builds with it;
+# go finds its own.
+BUILD_ENV=(-u GOROOT -u GOTOOLDIR -u GOFLAGS -u GOOS -u GOARCH GOEXPERIMENT= CGO_ENABLED=0)
 case $(uname -m) in x86_64|amd64) BUILD_ENV+=(GOAMD64=v1) ;; esac
 build() {
   (cd "$SRC" && env "${BUILD_ENV[@]}" "$GO_BIN" build -trimpath -buildvcs=false -ldflags '-s -w' -o "$1" "$2")
