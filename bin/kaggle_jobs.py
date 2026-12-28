@@ -114,10 +114,11 @@ def execute(j, m):
         if len(cards) < 2 or not all('T4' in c.split() for c in cards[:2]):
             raise RuntimeError('Kaggle did not supply two T4 GPUs')
     else:
-        import jax
-        devices = jax.devices('tpu')
-        m['hardware'] = [d.device_kind for d in devices]
-        if len(devices) < 8 or not all('v5' in d.device_kind.lower() for d in devices):
+        # Release the TPU runtime before launching another JAX process.
+        probe = "import jax,json; print(json.dumps([d.device_kind for d in jax.devices('tpu')]))"
+        devices = json.loads(subprocess.check_output(['python3', '-c', probe], text=True).splitlines()[-1])
+        m['hardware'] = devices
+        if len(devices) < 8 or not all('v5' in d.lower() for d in devices):
             raise RuntimeError('Kaggle did not supply a v5 TPU slice')
     with tempfile.TemporaryDirectory() as tmp:
         for name, data in j['files'].items():
@@ -238,9 +239,11 @@ def submit(store, v, spec, payload, hours):
     doc = json.loads(record.read_text())
     if doc['fingerprint'] != fingerprint:
         raise ValueError('this key belongs to different work; use another --key')
+    misses = 0
     while True:
         result = status(store, v, key)
-        if spec['detach'] or result['state'] not in ('starting', 'running'):
+        misses = misses + 1 if result['state'] == 'unknown' else 0
+        if spec['detach'] or misses >= 3 or result['state'] not in ('starting', 'running', 'unknown'):
             return result
         if time.time() >= doc['created'] + doc['timeout'] + 600:
             return uncertain(doc, 'still waiting for Kaggle')
@@ -280,7 +283,8 @@ def status(store, v, key):
             if (not isinstance(receipt, dict) or receipt.get('nonce') != doc['nonce'] or
                     receipt.get('state') not in ('succeeded', 'failed', 'timeout') or
                     receipt['state'] == 'succeeded' and (receipt.get('exit_code') != 0 or
-                        len(receipt.get('hashes', [])) != len(doc['outputs']))):
+                        not isinstance(receipt.get('hashes'), list) or len(receipt['hashes']) != len(doc['outputs']) or
+                        not all(isinstance(h, str) and re.fullmatch('[0-9a-f]{64}', h) for h in receipt['hashes']))):
                 return uncertain(doc, 'wrong or incomplete Kaggle receipt')
             doc.update({k: receipt[k] for k in ('state', 'reason', 'log', 'hardware', 'exit_code', 'hashes') if k in receipt})
         store._atomic_write_json(record, doc)

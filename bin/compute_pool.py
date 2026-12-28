@@ -176,6 +176,12 @@ def load_pool():
         seen.add(v["name"])
         if v.get("state", "wired") not in STATES:
             raise UsageError(f"{where}: state must be one of {', '.join(STATES)}")
+        # Older installations ignore job-only venues rather than rejecting the
+        # entire map (including the rental sweep) on an unfamiliar adapter.
+        if "job_adapter" in v:
+            if v.get("adapter") is not None or v["job_adapter"] != "kaggle":
+                raise UsageError(f"{where}: job_adapter must be kaggle, without a rental adapter")
+            v["adapter"] = v["job_adapter"]
         adapter = v.get("adapter")
         if adapter is not None and adapter not in ADAPTERS:
             raise UsageError(f"{where}: adapter must be one of {', '.join(ADAPTERS)} or null")
@@ -3014,7 +3020,11 @@ def included(spec, args):
                 reason = str(exc)
                 continue
         else:
-            colab_runner.resolve_shape(spec)
+            shape = colab_runner.resolve_shape(spec)
+            if spec["gpu_mem_bytes"] > shape["vram_gb"] * 2**30 or spec["mem_bytes"] > shape["ram_gb"] * 2**30:
+                raise ValueError(f"Colab {shape['shape_name']} has {shape['vram_gb']} GiB per GPU and {shape['ram_gb']} GiB RAM; no included shape fits")
+            if (spec["gpu"] or "").lower() == "tpu" and shape["variant"] != "TPU":
+                raise ValueError("--gpu tpu conflicts with the requested accelerator")
             colab_runner.stage_inputs_tar(spec["inputs"], spec["transfer"])
             reason = f"Kaggle: {reason}; using Colab subscription"
         if not args.plan:
@@ -3080,9 +3090,22 @@ def cmd_run(args):
                 raise ValueError("use a short alphanumeric job id (also . _ -) and timeout of 1s to 1d")
             if args.cores is not None and args.cores < 1:
                 raise ValueError("--cores must be positive")
+            checked = []
             for filename in spec["inputs"]:
-                if any(fnmatch.fnmatchcase(part.lower(), pattern) for part in Path(filename).parts for pattern in sets.LEFT_HOME):
+                supplied = Path(filename)
+                resolved = supplied.resolve()
+                if supplied.is_symlink() or any(fnmatch.fnmatchcase(part.lower(), pattern)
+                                               for part in (*supplied.parts, *resolved.parts) for pattern in sets.LEFT_HOME):
                     raise ValueError("this input must stay home; use a non-sensitive file")
+                checked.append(str(resolved))
+            spec["inputs"] = checked
+            names = [Path(p).name for p in checked] + [colab_runner.safe_filename(n) for n in spec["outputs"]]
+            if len({n.casefold() for n in names}) != len(names):
+                raise ValueError("input and output names must be distinct, including case")
+            if not 1024 <= spec["transfer"] <= colab_runner.MAX_CONTENTS_TRANSFER_BYTES:
+                raise ValueError("--transfer must be between 1K and 64M")
+            if args.checkpoint_gen and not args.checkpoint_id:
+                raise ValueError("--checkpoint-gen requires --checkpoint-id")
             prepared = None
             if args.transfer and venue:
                 raise ValueError("--transfer is Colab only")

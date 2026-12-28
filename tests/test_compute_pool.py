@@ -2078,7 +2078,7 @@ class NotebookPlacement(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.d = Path(tmp.name)
         self.config = self.d / 'venues.json'
-        self.venues = [{'name': 'kaggle', 'adapter': 'kaggle', 'account': 'example', 'tool': 'unused'},
+        self.venues = [{'name': 'kaggle', 'job_adapter': 'kaggle', 'account': 'example', 'tool': 'unused'},
                        {'name': 'colab', 'adapter': 'colab', 'tool': 'unused'}]
         self.config.write_text(json.dumps({'venues': self.venues}))
         env = mock.patch.dict(os.environ, COMPUTE_POOL_FILE=str(self.config), COMPUTE_POOL_STATE_DIR=str(self.d))
@@ -2135,6 +2135,11 @@ class NotebookPlacement(unittest.TestCase):
         self.assertIn('12h', prices[0]['reason'])
         self.assertEqual(self.cli(*self.base, '--plan')['venue'], 'kaggle')
         self.assertFalse((self.d / 'included/case1.json').exists())
+        for flag, amount in [('--gpu-mem', '24G'), ('--mem', '96G')]:
+            self.assertIn('no included shape fits', self.cli(*self.base, flag, amount, '--plan', rc=4)['reason'])
+        self.assertEqual(self.cli(*self.base, '--timeout', '13h', '--plan')['venue'], 'colab')
+        self.cli(*self.base, '--input', 'credentials.json', '--plan', rc=4)
+        self.assertFalse(self.pushes)
         self.hours = self.hours.replace('0h,30h,30h', '30h,0h,30h')
         self.assertEqual(self.cli(*self.base, '--plan')['venue'], 'colab')
         self.assertFalse(self.pushes)
@@ -2184,6 +2189,50 @@ class NotebookPlacement(unittest.TestCase):
         fake.write_text('#!/bin/sh\nprintf "Tesla T4\\n"\n')
         subprocess.run([sys.executable, '-I', 'main.py'], cwd=self.d, check=True, env=env)
         self.assertEqual(json.loads((self.d / 'receipt.json').read_text())['state'], 'failed')
+
+    def test_protected_directory_alias_and_bad_outputs_never_bind(self):
+        private = self.d / '.secrets'
+        private.mkdir()
+        (private / 'data.txt').write_text('fixture')
+        alias = self.d / 'alias'
+        alias.symlink_to(private, target_is_directory=True)
+        for v in ('kaggle', 'included'):
+            doc = self.cli('run', '--key', 'case1', '--venue', v, '--accelerator', 'T4',
+                           '--detach', '--input', str(alias / 'data.txt'), rc=4)
+            self.assertIn('stay home', doc['reason'])
+        self.hours = 'unavailable'
+        for extra in (['--plan'], ['--detach']):
+            self.cli(*self.base, '--output', '../escape', *extra, rc=4)
+        self.assertFalse((self.d / 'included/case1.json').exists())
+        self.assertFalse(self.pushes)
+
+    def test_confirmed_push_survives_one_status_miss(self):
+        self.remote = 'COMPLETE'
+        def one_miss(v, *args, **kw):
+            if args[1] == 'status':
+                self.calls.side_effect = self.vendor
+                raise pool.kaggle.Unavailable('404')
+            return self.vendor(v, *args, **kw)
+        self.calls.side_effect = one_miss
+        with mock.patch.object(pool.kaggle, 'POLL', 0):
+            doc = self.cli(*self.base)
+        self.assertEqual(doc['state'], 'succeeded')
+        self.assertEqual(len(self.pushes), 1)
+
+    def test_no_outputs_still_needs_explicit_empty_hashes(self):
+        self.cli(*self.base[:-2], '--detach')
+        self.remote = 'COMPLETE'
+        def incomplete(v, *args, **kw):
+            out = self.vendor(v, *args, **kw)
+            if args[1] == 'output':
+                file = Path(args[args.index('-p') + 1]) / 'receipt.json'
+                receipt = json.loads(file.read_text())
+                del receipt['hashes']
+                file.write_text(json.dumps(receipt))
+            return out
+        self.calls.side_effect = incomplete
+        self.cli('job-status', 'case1', rc=7)
+        self.assertEqual(json.loads((self.d / 'kaggle/example/case1.json').read_text())['state'], 'starting')
 
     def test_two_launchers_one_push(self):
         args = pool.build_parser().parse_args([*self.base, '--detach', '--', 'python3', 'model.py'])
