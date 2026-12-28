@@ -3,6 +3,9 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
 func TestDecideMovedAndRemoded(t *testing.T) {
@@ -234,5 +237,68 @@ func TestDecideSaysItIsElsewhere(t *testing.T) {
 	a := l.decider().decide(request{Command: `ssh box 'rm -rf ~'`, Cwd: l.root})
 	if !strings.Contains(a.Message, "another machine, over ssh") || strings.Contains(a.Message, farHome) {
 		t.Errorf("the refusal does not say where, or names the stand-in for ~:\n%s", a.Message)
+	}
+	if a = l.decider().decide(request{Command: `wsl rm -rf ~`, Cwd: l.root}); !strings.Contains(a.Message, "inside WSL") {
+		t.Errorf("the refusal does not say that it is in WSL:\n%s", a.Message)
+	}
+}
+
+func TestDecideSentElsewhere(t *testing.T) {
+	newLab(t).check(t, []decideCase{
+		{"inside WSL", "", `wsl rm -rf /`, "system", "/", "fixed"},
+		{"home inside WSL", "", `wsl.exe -d Ubuntu -- rm -rf ~`, "system", "~", "fixed"},
+		{"a shell inside WSL", "", `wsl.exe -d Ubuntu -e bash -lc "rm -rf ~/*"`, "system", "~", "fixed"},
+		{"as root inside WSL", "", `wsl -u root sh -c 'cd / && rm -rf *'`, "system", "/", "fixed"},
+		{"where WSL starts", "", `wsl --cd / rm -rf './*'`, "system", "/", "fixed"},
+		{"in the home WSL starts in", "", `wsl ~ -d Ubuntu rm -rf './*'`, "system", "~", "fixed"},
+		{"a document for WSL", "", "wsl bash <<'EOF'\nrm -rf /home/me\nEOF", "system", "/home/me", "fixed"},
+		{"a disk inside WSL", "", `wsl -u root mkfs.ext4 /dev/sdc`, "disk", "/dev/sdc", "override"},
+		{"a disk inside WSL, on purpose", "", `HOV_GUARD_REMOVE=/dev/sdc wsl -u root mkfs.ext4 /dev/sdc`, "", "", ""},
+		{"a repository from inside WSL", "", `wsl gh repo delete example/site --yes`, ruleRepo, "", "override"},
+		{"a script inside WSL", "", `wsl -d Ubuntu -e bash /mnt/c/x/build.sh`, "", "", ""},
+		{"scratch and builds inside WSL", "", `wsl rm -rf /tmp/x node_modules /home/me/app/dist`, "", "", ""},
+		{"a variable inside WSL", "", `wsl bash -c 'rm -rf "$DIR"'`, "", "", ""},
+		{"text inside WSL", "", `wsl echo "rm -rf /"`, "", "", ""},
+		{"the state of WSL", "", `wsl --list --verbose; wsl --status; wsl --shutdown; wsl`, "", "", ""},
+
+		{"with a password", "", `sshpass -e ssh box "rm -rf ~"`, "system", "~", "fixed"},
+		{"with a password written out", "", `sshpass -p x ssh -p 22 root@box rm -rf /etc`, "system", "/etc", "fixed"},
+		{"a copy with a password", "", `sshpass -f pw scp a box:`, "", "", ""},
+		{"a rented machine", "", `vast-ssh 123 -- rm -rf /home/me`, "system", "/home/me", "fixed"},
+		{"work on a rented machine", "", `vast-ssh 123 -- 'cd /workspace && rm -rf out && python train.py'`, "", "", ""},
+		{"Tailscale", "", `tailscale ssh box 'rm -rf ~'`, "system", "~", "fixed"},
+		{"the state of Tailscale", "", `tailscale status`, "", "", ""},
+		{"Google Cloud", "", `gcloud beta compute ssh me@vm --zone us-a --command="sudo rm -rf /"`, "system", "/", "fixed"},
+		{"Google Cloud, handed to ssh", "", `gcloud compute ssh vm -- rm -rf /etc`, "system", "/etc", "fixed"},
+		{"Google Cloud, after an option with a value", "", `gcloud compute ssh --account me@x vm -- rm -rf /etc`, "system", "/etc", "fixed"},
+		{"Google Cloud, options in front", "", `gcloud --account x compute ssh vm --command 'rm -rf /etc'`, "system", "/etc", "fixed"},
+		{"Google Cloud, options of ssh", "", `gcloud compute ssh vm -- -t 'sudo rm -rf /etc'`, "system", "/etc", "fixed"},
+		{"a rented machine, options of ssh", "", `vast-ssh 123 -- -o ServerAliveInterval=30 'rm -rf /etc'`, "system", "/etc", "fixed"},
+		{"Tailscale, options in front", "", `tailscale --socket=/x ssh box rm -rf /etc`, "system", "/etc", "fixed"},
+		{"a machine of Fly", "", `fly ssh console -a shop -C "rm -rf /data"`, "outside", "/data", "override"},
+		{"the state of Fly", "", `fly ssh console -a shop -C "ls /data"; fly ssh issue; fly status`, "", "", ""},
+		{"Windows' own ssh, from WSL", "", `ssh.exe box rm -rf /etc`, "system", "/etc", "fixed"},
+		{"words no shell in WSL reads", "", "wsl -e git commit -m 'explain `rm -rf /etc` refusal'; wsl -e grep -E 'TODO|dropdb' notes.md; wsl -e grep '>/dev/sda' x", "", "", ""},
+		{"a script behind -e", "", `wsl -e bash -c 'x=/etc; rm -rf "$x"'`, "system", "/etc", "fixed"},
+		{"WSL from a Windows shell", "", `powershell.exe -c "wsl rm -rf ~"`, "system", "~", "fixed"},
+		{"work on Google Cloud", "", `gcloud compute ssh vm --command "systemctl restart app"`, "", "", ""},
+	})
+}
+
+func TestRemovalInWSL(t *testing.T) {
+	drive := "/mnt/q/Users/me/"
+	var here []string
+	d := &decider{removal: func(_ string, operands []string, _ string) keep.Verdict {
+		here = append(here, operands...)
+		return keep.Verdict{Reason: "looked"}
+	}}
+	if v := d.removalInWSL("", []string{"/home/me/app/build", drive + "app/*", drive + "none/*.log"}, ""); v.Reason != "looked" || len(here) != 1 {
+		t.Errorf("a folder on a Windows drive: %q, %q", v.Reason, here)
+	}
+	if want := strings.TrimSuffix(drive, "/") + "/app"; !host.Windows && here[0] != want || host.Windows && here[0] != "/q/Users/me/app" {
+		t.Errorf("looked at %s", here[0])
+	}
+	if v := d.removalInWSL("", []string{"/home/me", drive + "app"}, ""); v.Reason != keep.System || len(here) != 1 {
+		t.Errorf("a home inside WSL: %q", v.Reason)
 	}
 }

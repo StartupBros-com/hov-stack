@@ -144,24 +144,23 @@ func (d *decider) database(run running, input shellInputData) (inside int) {
 }
 
 // boxed reads those words as the command they are: docker exec web dropdb shop, or kubectl
-// exec db-0 -- dropdb shop. The names of
-// its neighbours have no dot.
-func (d *decider) boxed(run running, words int, written string) {
-	if words == 0 || words > len(run.args) || len(run.raw) != len(run.args) {
+// exec db-0 -- sh -c "dropdb shop". Its files are not judged, and the names of its neighbours
+// have no dot.
+func (d *decider) boxed(st *syntax.Stmt, c *syntax.CallExpr, run running, words int, sh *shell) {
+	if words == 0 || words > len(run.args) || len(run.raw) != len(run.args) || sh.depth >= maxDepth {
 		return
 	}
 	at := len(run.args) - words
-	run.name, run.args, run.raw, run.set = path.Base(run.args[at].text), run.args[at+1:], run.raw[at+1:], written
-	run.boxed = true
-	defer func(was func() bool) { contained = was }(contained)
-	contained = func() bool { return true }
-	d.framework(run, written, "")
-	switch run.name {
-	case "dropdb":
-		d.dropdb(run)
-	case "gh":
-		d.github(run, shellInputData{})
+	name := path.Base(run.args[at].text)
+	defer func(was func() bool, box bool, purpose []string) { contained, d.box, d.purpose = was, box, purpose }(contained, d.box, d.purpose)
+	contained, d.box = func() bool { return true }, true
+	in := *sh
+	in.depth++
+	in.env = ""
+	if shells[name] {
+		in.env = " " + run.set // docker exec -e RAILS_ENV=production web sh -c '...'
 	}
+	d.program(st, c, run.args[at:], run.raw[at:], running{away: run.away, boxed: true, inside: true}, &in)
 }
 
 // lost refuses what the reading of a database client found.

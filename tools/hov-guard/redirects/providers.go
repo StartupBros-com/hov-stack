@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"mvdan.cc/sh/v3/syntax"
+
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
@@ -826,7 +828,8 @@ var kindNames = map[string]string{
 var remade = []string{"pod", "pods", "po", "job", "jobs", "event", "events", "ev", "replicaset", "replicasets", "rs", "endpoints", "ep"}
 
 // kubectl refuses deleting the objects of a cluster that hold data or other objects.
-func (d *decider) kubectl(run running, input shellInputData) {
+func (d *decider) kubectl(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *shell) {
+	input := d.input(st, sh)
 	args := d.spelled(run)
 	if run.name == "k3s" || run.name == "microk8s" {
 		if len(args) == 0 || args[0] != "kubectl" {
@@ -842,7 +845,9 @@ func (d *decider) kubectl(run running, input shellInputData) {
 			defer func(was bool) { d.away = was }(d.away)
 			d.away = d.away || away
 			run.away = d.away
-			d.boxed(run, len(args)-k-1, run.set)
+			if k+1 < len(args) && !served(args[k+1]) {
+				d.boxed(st, c, run, len(args)-k-1, sh)
+			}
 		}
 		return
 	}
@@ -885,6 +890,12 @@ func (d *decider) kubectl(run running, input shellInputData) {
 }
 
 const redisValued = "-h -p -s -a --pass --user -u -n -r -i -t -d -D -X --eval --name --sni --cacert --cacertdir --cert --key --pattern --count"
+
+// served reports a client that the method of that name reads.
+func served(program string) bool {
+	name := filepath.Base(program)
+	return isSQLClient(name) || redisClients[name] || name == "mongosh" || name == "mongo"
+}
 
 // served judges what a client is told to do inside a container: `docker exec db psql ...`.
 // away says that the container is not on this machine.

@@ -98,40 +98,6 @@ func readRules(path, agent string) ([]houseRule, error) {
 	return held, nil
 }
 
-// launchers run the program named further along in their own words. Those marked true take
-// words of their own before it, so any of their words may be the program.
-var launchers = map[string]bool{
-	"npx": false, "pnpx": false, "bunx": false, "pnpm": false, "npm": false, "yarn": false, "bun": false,
-	"uv": false, "uvx": false, "pipx": false, "poetry": false, "pipenv": false,
-	"doppler": false, "op": false, "dotenv": false, "dotenvx": false, "source": false, ".": false,
-	"mise": true, "direnv": true, "flock": true, "watch": true, "parallel": true, "script": true,
-	"chronic": true, "unbuffer": true, "strace": true, "ltrace": true, "systemd-run": true,
-	"unshare": true, "runuser": true, "setpriv": true, "taskset": true,
-}
-
-// beforeProgram are the words of a launcher that the program, or another option, follows.
-var beforeProgram = map[string]bool{
-	"exec": true, "run": true, "dlx": true, "x": true, "tool": true, "-y": true, "--yes": true,
-	"-q": true, "--quiet": true, "-s": true, "--silent": true, "-r": true, "--recursive": true,
-}
-
-// launched finds the words of a launcher that may be the program it runs: the first plain
-// word, or one that may be an option's value instead. `npm view acme` runs no acme.
-func launched(words []string) (at []int) {
-	for i, w := range words {
-		switch {
-		case i > 0 && words[i-1] == "--":
-			return append(at, i)
-		case beforeProgram[w] || strings.HasPrefix(w, "-"):
-		case i > 0 && strings.HasPrefix(words[i-1], "-") && !beforeProgram[words[i-1]] || w == "workspace" || i > 0 && words[i-1] == "workspace":
-			at = append(at, i)
-		default:
-			return append(at, i)
-		}
-	}
-	return at
-}
-
 // scriptFile finds the script file among a shell's words, or -1: it was given its script
 // as text (-c), reads it from its input (-s), or only checks it (-n).
 func scriptFile(words []string) int {
@@ -154,12 +120,9 @@ func scriptFile(words []string) int {
 	return -1
 }
 
-// texters are the launchers that take a whole command as one word.
-var texters = map[string]bool{"flock": true, "watch": true, "parallel": true, "script": true, "runuser": true}
-
 // house applies the rules to one command.
 func (d *decider) house(run running, sh *shell) {
-	if len(d.rules) == 0 {
+	if len(d.rules) == 0 || d.box {
 		return
 	}
 	words := make([]string, len(run.args))
@@ -172,7 +135,6 @@ func (d *decider) house(run running, sh *shell) {
 		}
 	}
 	d.ruled(run.name, words)
-	anywhere, launcher := launchers[run.name]
 	switch {
 	case shells[run.name]:
 		// `bash deploy.sh` runs deploy.sh.
@@ -185,18 +147,11 @@ func (d *decider) house(run running, sh *shell) {
 				d.ruled(words[i+1], words[i+2:])
 			}
 		}
-	case launcher && !anywhere:
-		for _, i := range launched(words) {
-			d.ruled(words[i], words[i+1:])
-		}
-	case launcher:
-		for i, w := range words {
-			d.ruled(w, words[i+1:])
-			if texters[run.name] && strings.ContainsAny(w, " \t\n") {
-				d.inside(sh, func(in *shell) {
-					in.depth++
-					d.script(w, in)
-				})
+	default:
+		// Also `uv pip install`, which starts no program: a rule on pip is meant for it.
+		if how, ok := launchers[run.name]; ok && !how.far && !how.text {
+			for _, i := range launched(words) {
+				d.ruled(words[i], words[i+1:])
 			}
 		}
 	}

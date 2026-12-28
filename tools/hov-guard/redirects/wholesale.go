@@ -1,19 +1,21 @@
 package main
 
 import (
+	"cmp"
 	"regexp"
 	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
 // Losses that reach the home folder, a disk or a pool by another road than rm: moved
 // away, its modes overwritten, deleted from inside Python or Node, or deleted on
-// another machine over ssh.
+// another machine over ssh or inside WSL.
 
 // The folders a system cannot run without. Shorter than keep's own list on purpose: on
 // a server /data, /srv/app and /var/www are ordinary folders, and mv and chmod do
@@ -153,18 +155,147 @@ func remoteScript(args []string) (script string, ok bool) {
 	return "", ok
 }
 
-// ssh reads the script a command runs on another machine, with the same rules and
-// without looking at a disk: a folder there is judged by its path, and one that is not
-// written out is left alone.
-func (d *decider) ssh(st *syntax.Stmt, run running, sh *shell) {
-	script, ok := remoteScript(d.spelled(run))
-	if !ok || run.piped {
-		return
+// senders hand a command to a system of its own, where the stand-ins are not on PATH.
+var senders = set("ssh tailscale vast-ssh wsl")
+
+// sends reads the script a command runs on another machine or inside WSL, with the same rules
+// and without looking at a disk there: a folder is judged by its path, and one that is not
+// written out is left alone. It reports false for a command that sends none.
+func (d *decider) sends(st *syntax.Stmt, run running, sh *shell) bool {
+	args, over, cwd, script, ok := d.spelled(run), "ssh", farHome, "", false
+	// behind gives what ssh makes of the words after --, where options of its own can stand first.
+	behind := func(args []string) string {
+		script, _ := remoteScript(append([]string{"host"}, args...))
+		return script
 	}
-	if strings.TrimSpace(script) == "" {
-		script = "sh" // the login shell, which reads what ssh is handed
+	switch run.name {
+	case "ssh":
+		if script, ok = remoteScript(args); !ok {
+			return true
+		}
+	case "tailscale":
+		for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+			if _, rest, valued := valueOption(args, "--socket"); valued {
+				args = rest
+			} else {
+				args = args[1:]
+			}
+		}
+		if ok = len(args) > 0 && args[0] == "ssh"; ok {
+			script, ok = remoteScript(args[1:])
+		}
+	case "vast-ssh": // the number of a machine, and the command behind --
+		if ok = len(args) > 0; ok {
+			if args = args[1:]; len(args) > 0 && args[0] == "--" {
+				args = args[1:]
+			}
+			script = behind(args)
+		}
+	case "gcloud":
+		end := slices.Index(args, "--")
+		if end < 0 {
+			end = len(args)
+		}
+		if at := slices.Index(args[:end], "compute"); at >= 0 && at+1 < end && args[at+1] == "ssh" {
+			script, ok = readLine(args[at+2:end], []string{"--command"}).value("--command"), true
+			if script == "" && end < len(args) {
+				script = behind(args[end+1:])
+			}
+		}
+	case "fly", "flyctl":
+		if l := readLine(args, []string{"-C", "--command", "-a", "--app", "-s", "--select", "-r", "--region", "-u", "--user", "--machine", "-c", "--config"}); len(l.words) > 1 && l.words[0] == "ssh" && l.words[1] == "console" {
+			script, ok = l.value("-C", "--command"), true
+		}
+	case "wsl":
+		over = run.name
+		script, cwd, ok = insideWSL(args, run.cwd)
 	}
-	d.far(st, script, "ssh", sh)
+	if ok && !run.piped {
+		d.far(st, cmp.Or(strings.TrimSpace(script), "sh"), over, cwd, sh) // sh: the login shell, which reads what it is handed
+	}
+	return ok
+}
+
+// insideWSL gives what wsl hands the shell of a distribution, and the folder that starts in: the
+// one wsl is called from, where Windows' C: is /mnt/c. It is false for a command that only
+// manages distributions.
+func insideWSL(args []string, cwd string) (script, in string, ok bool) {
+	if in = cwd; host.Windows {
+		if in = ""; onDrive.MatchString("/mnt" + cwd) {
+			in = "/mnt" + cwd
+		}
+	}
+	for len(args) > 0 && (args[0] == "~" || strings.HasPrefix(args[0], "-")) {
+		option := args[0]
+		args = args[1:]
+		switch option {
+		case "~":
+			in = farHome
+		case "--cd":
+			if in = ""; len(args) > 0 && args[0] == "~" {
+				in = farHome
+			} else if len(args) > 0 && strings.HasPrefix(args[0], "/") {
+				in = args[0]
+			}
+			args = args[min(1, len(args)):]
+		case "-d", "--distribution", "--distribution-id", "-u", "--user", "--shell-type":
+			args = args[min(1, len(args)):]
+		case "--system":
+		case "-e", "--exec": // no shell reads these words
+			for i, word := range args {
+				args[i] = "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
+			}
+			return strings.Join(args, " "), in, true
+		case "--":
+			return typedAgain(args), in, true
+		default:
+			return "", "", false
+		}
+	}
+	return typedAgain(args), in, true
+}
+
+// typedAgain writes words as the line that wsl passes on, in which only a word with a space
+// in it still has quotes.
+func typedAgain(words []string) string {
+	line := make([]string, len(words))
+	for i, word := range words {
+		if line[i] = word; word == "" || strings.ContainsAny(word, " \t\n") {
+			line[i] = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(word) + `"`
+		}
+	}
+	return strings.Join(line, " ")
+}
+
+// onDrive is a folder of a Windows drive, as WSL calls it.
+var onDrive = regexp.MustCompile(`^/mnt(/[a-z](?:/.*)?)$`)
+
+// removalInWSL looks at what is on a Windows drive, which is on this machine, and judges the
+// rest by its path.
+func (d *decider) removalInWSL(cwd string, operands []string, onPurpose string) keep.Verdict {
+	var here, there []string
+	for _, path := range operands {
+		m := onDrive.FindStringSubmatch(path)
+		if m == nil {
+			there = append(there, path)
+			continue
+		}
+		if path = strings.TrimSuffix(path, "/*"); host.Windows {
+			path = strings.TrimPrefix(path, "/mnt")
+		}
+		if found, err := filepath.Glob(path); err == nil && strings.ContainsAny(path, "*?[") {
+			here = append(here, found...)
+		} else {
+			here = append(here, path)
+		}
+	}
+	v := farRemoval(cwd, there, onPurpose)
+	if v.Reason != "" || len(here) == 0 {
+		return v
+	}
+	local := d.removal(cwd, here, onPurpose)
+	local.Cleared = append(v.Cleared, local.Cleared...)
+	return local
 }
 
 // ansible reads the command its shell modules run on every machine they are given.
@@ -174,13 +305,13 @@ func (d *decider) ansible(st *syntax.Stmt, run running, sh *shell) {
 	switch module[strings.LastIndex(module, ".")+1:] {
 	case "", "command", "shell", "raw":
 		if !l.has("-C --check") {
-			d.far(st, l.value("-a", "--args"), "Ansible", sh)
+			d.far(st, l.value("-a", "--args"), "Ansible", farHome, sh)
 		}
 	}
 }
 
-// far judges a script that runs on another machine.
-func (d *decider) far(st *syntax.Stmt, script, over string, sh *shell) {
+// far judges a script that runs on another machine or inside WSL.
+func (d *decider) far(st *syntax.Stmt, script, over, cwd string, sh *shell) {
 	purpose := slices.Clone(d.purpose)
 	if d.homeVar != "" && d.homeVar != farHome {
 		// ~ in a folder named on purpose was filled in with this machine's home.
@@ -189,7 +320,11 @@ func (d *decider) far(st *syntax.Stmt, script, over string, sh *shell) {
 		}
 	}
 	far := &decider{away: true, homeVar: farHome, device: farDevice, removal: farRemoval, purpose: purpose, sent: d.redirs(st, sh), typed: d.typed, rules: d.rules}
-	far.script(script, &shell{cwd: farHome, depth: sh.depth + 1})
+	where := "It would run on another machine, over " + over + "."
+	if over == "wsl" {
+		where, far.removal = "It would run inside WSL.", d.removalInWSL
+	}
+	far.script(script, &shell{cwd: cwd, depth: sh.depth + 1})
 	for _, j := range far.jobs {
 		j.run()
 	}
@@ -198,7 +333,7 @@ func (d *decider) far(st *syntax.Stmt, script, over string, sh *shell) {
 		first, rest, _ := strings.Cut(strings.ReplaceAll(r.Message, farHome, "~"), "\n")
 		a := *r
 		a.Target = strings.ReplaceAll(a.Target, farHome, "~")
-		d.refuse(a, first, "It would run on another machine, over "+over+".", rest)
+		d.refuse(a, first, where, rest)
 	}
 }
 

@@ -132,7 +132,7 @@ func isRegular(path string) bool {
 func (d *decider) callsTools(st *syntax.Stmt, run running, sh *shell) bool {
 	// ./test is a script of the project, whatever the shell has under that name.
 	ours := strings.Contains(run.file, "/")
-	if run.away || run.boxed || !ours && (keepers[run.name] || spare.Reads(sh.written(st)) || run.name != "find" && spare.Reads(run.name+" x")) {
+	if run.away || run.boxed || !ours && (senders[run.name] || keepers[run.name] || spare.Reads(sh.written(st)) || run.name != "find" && spare.Reads(run.name+" x")) {
 		return false
 	}
 	args := d.spelled(run)
