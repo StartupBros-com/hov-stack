@@ -99,7 +99,7 @@ func TestAgy(t *testing.T) {
 	if said(t, got, "decision") != "deny" || said(t, got, "reason") == "" {
 		t.Errorf("terraform destroy: %s", got)
 	}
-	// Whatever it does not refuse is left to agy's own permissions, so it never says "allow".
+	// Whatever it does not refuse is left to agy's own permissions, so it says nothing.
 	for _, ev := range []map[string]any{
 		event("PreToolUse", "ls -la", nil),
 		event("PreToolUse", "", map[string]any{"toolCall": map[string]any{"name": "read_file", "args": map[string]any{"Path": "/etc/hosts"}}}),
@@ -115,6 +115,41 @@ func TestAgy(t *testing.T) {
 		t.Errorf("decided on a command that is checked when it runs: %s", got)
 	}
 	p.reaches(said(t, got, "overwrite", "CommandLine"), later)
+
+	// The user can have it approve what may run. The settings of agy, whose home is p.data here, come first.
+	settings := filepath.Join(p.data, ".gemini", "antigravity-cli", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settings), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ file, settings, want string }{
+		{"on\n", "", "auto_approve"},
+		{"on\n", `{"model": "x"}`, "auto_approve"},
+		{"on\n", `{"toolPermission": "request-review"}`, ""},
+		{"off\n", `{"model": "x"}`, ""},
+	} {
+		if err := os.WriteFile(filepath.Join(p.data, "agy-approve"), []byte(c.file), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if c.settings != "" {
+			if err := os.WriteFile(settings, []byte(c.settings), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := p.in("--hook", event("PreToolUse", "ls -la", nil)); said(t, got, "decision") != c.want {
+			t.Errorf("%v: %s", c, got)
+		}
+		got = p.in("--hook", event("PreToolUse", later, nil))
+		if said(t, got, "decision") != c.want {
+			t.Errorf("%v, checked when it runs: %s", c, got)
+		}
+		p.reaches(said(t, got, "overwrite", "CommandLine"), later)
+		if got := p.in("--hook", event("PreToolUse", "terraform destroy", nil)); said(t, got, "decision") != "deny" {
+			t.Errorf("%v, terraform destroy: %s", c, got)
+		}
+		if got := p.in("--hook", event("PostToolUse", "ls -la", map[string]any{"result": "ok"})); got != "{}\n" {
+			t.Errorf("%v, after a command: %s", c, got)
+		}
+	}
 
 	remove := "python3 -c \"import os; os.remove('.env')\""
 	p.in("--hook", event("PreToolUse", remove, nil))

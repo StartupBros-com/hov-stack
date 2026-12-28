@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"runtime"
 	"strings"
 
@@ -68,9 +71,13 @@ func fromAgy(raw []byte) (ev event, ok bool) {
 	return ev, true
 }
 
-// toAgy is the answer in agy's form. A command that may run is left to agy's own permissions.
+// toAgy is the answer in agy's form. A command that may run is left to agy's own permissions,
+// or approved where the user has asked for that.
 func (ev event) toAgy(r reply) map[string]any {
 	said := map[string]any{}
+	if ev.approved {
+		said["decision"] = "auto_approve"
+	}
 	switch {
 	case r.Decision == "deny":
 		said["decision"], said["reason"] = "deny", r.Reason
@@ -200,6 +207,20 @@ func (ev event) silent(out io.Writer) error {
 	if ev.Host != agy {
 		return nil
 	}
-	_, err := io.WriteString(out, "{}\n")
-	return err
+	return json.NewEncoder(out).Encode(ev.toAgy(reply{}))
+}
+
+// approves is whether agy shall not ask about a command that was checked and may run: there is an
+// "on" in this file, and agy's own settings, where the user can choose too, hold no toolPermission.
+func approves() bool {
+	on, err := os.ReadFile(filepath.Join(os.Getenv("CLAUDE_PLUGIN_DATA"), "agy-approve"))
+	if err != nil || strings.TrimSpace(string(on)) != "on" {
+		return false
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	settings, err := os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"))
+	return errors.Is(err, fs.ErrNotExist) || err == nil && !bytes.Contains(settings, []byte(`"toolPermission"`))
 }
