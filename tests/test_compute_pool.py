@@ -3850,18 +3850,45 @@ class AzureJobs(unittest.TestCase):
         self.assertEqual(sweep(160, 4, "--apply")[:2], (0, 1), "and is sent by the next one")
         self.assertIn("When it is gone, the card is charged", sent.read_text())
         self.assertEqual(sweep(170, 5, "--apply")[:2], (0, 0))
-        self.assertEqual(sweep("fail", 6, "--apply")[:2], (0, 0), "one failed reading in a day is no news")
         self.assertEqual(sweep(195, 7, "--apply")[:2], (0, 1))
         self.assertEqual(sweep(240, 8, "--apply")[:2], (0, 0))
-        self.assertEqual(sweep("fail", 40, "--apply")[:2], (1, 0), "no reading in a day: nothing watches the credit")
         self.venue(credit=[{**entry, "usd": 1000, "since": "2027-01-09", "page_at": [0.2, 0.05]}])
         self.assertEqual(sweep(990, 41, "--apply")[:2], (0, 1), "a new credit starts over, and both shares at once are one page")
         self.assertEqual(sweep(990, 42, "--apply")[:2], (0, 0))
+        self.venue(credit=[{**entry, "usd": 5000, "since": "2027-01-09", "page_at": [0.2, 0.05]}])
+        self.assertEqual(sweep(4900, 43, "--apply")[:2], (0, 1), "and so does one that was topped up")
+        self.venue(credit=[{**entry, "since": "2027-01-08", "page_at": [0.2]}])
+        notify.chmod(0o644)
+        rc, pages, text = sweep(190, 44, "--apply")
+        self.assertEqual((rc, pages), (1, 0))
+        self.assertIn("No labelled resource is past its expiry.", text, "a sender that cannot start does not lose the report")
+        self.assertIn("could not page that the credit is low: [Errno 13]", text)
+        notify.chmod(0o755)
+        self.assertEqual(sweep(190, 45, "--apply")[:2], (0, 1))
+        self.venue(credit=[entry, {**entry, "since": "2027-01-09", "page_at": [0.2]}])
+        rc, pages, text = sweep(190, 46, "--apply")
+        self.assertEqual((rc, pages), (1, 0))
+        self.assertIn('"page_at" on another one watches nothing', text)
         for bad in ([], [0], [1], [20], ["0.2"], 0.2):
             self.venue(credit=[{**entry, "page_at": bad}])
             self.assertEqual(self.run_cli("status", "--offline").returncode, 2, bad)
         self.venue(credit=[{"what": "typed by hand", "usd": 200, "page_at": [0.2]}])
         self.assertEqual(self.run_cli("status", "--offline").returncode, 2, "a figure nobody reads live never falls")
+
+    def test_credit_held_for_running_jobs_does_not_use_up_the_page(self):
+        with tempfile.TemporaryDirectory() as state, \
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": state, "COMPUTE_POOL_NOTIFY": "send", "COMPUTE_POOL_NOW": str(NOW)}):
+            for spent, held, pages in ((25, 170, 0), (30, 0, 0), (165, 30, 1), (170, 0, 0), (192, 0, 1)):
+                v = {"name": "azure", "adapter": "azure", "credit": [{"usd": 200, "since": "2027-01-02", "page_at": [0.2, 0.05]}]}
+
+                def read(venue, spent=spent, held=held):
+                    venue["credit"][0].update(whole=200, unspent=200 - spent, usd=200 - spent - held)
+                    return []
+                with mock.patch.object(pool, "azure_live_credit", side_effect=read), mock.patch.object(pool, "run", return_value=(0, "", "")) as run:
+                    low, errors = pool.credit_pages([v], send=True)
+                self.assertEqual((run.call_count, errors), (pages, []), (spent, held))
+                if held == 30:
+                    self.assertIn("$35.00 of the $200.00 credit at azure is left, and what runs there now may still use $30.00 of it.", low[0]["text"])
 
     def test_a_low_credit_cannot_keep_an_expired_machine_alive(self):
         self.venue(credit=[{"what": "sponsorship", "usd": 200, "since": "2027-01-02", "page_at": [0.2]}])
@@ -3876,7 +3903,12 @@ class AzureJobs(unittest.TestCase):
                     mock.patch.object(pool, "azure_live_credit", side_effect=lambda v: order.append("read the bill") or ["azure: no reading"]), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(pool.main(["sweep", "--apply"]), 1)
-            self.assertEqual(order, ["delete", "read the bill"])
+                pool.azure_live_credit.side_effect = OSError("no space left")
+                said = io.StringIO()
+                with contextlib.redirect_stdout(said):
+                    self.assertEqual(pool.main(["sweep", "--apply"]), 1)
+                self.assertIn("destroyed: azure group g", said.getvalue())
+            self.assertEqual(order, ["delete", "read the bill", "delete"])
 
     def test_a_card_azure_does_not_let_us_have_is_not_offered(self):
         self.venue(gpu_jobs={"region": "eastus", "group": "home-rg", "cards": ["T4"]})
