@@ -119,6 +119,7 @@ type decider struct {
 	refusal  atomic.Pointer[answer]
 	launched map[*syntax.Word]bool // the words judged as the program of a launcher
 	box      bool                  // the commands read now run in a container: none of its files are here
+	within   *container            // but for the ones it was given
 	cells    bool                  // Python and JavaScript code comes from cells of omp, which have a shell of their own
 	native   bool                  // the command was typed in PowerShell itself, with no shell in between
 	brings   bool                  // the stand-ins are on PATH only for a command that brings them
@@ -189,7 +190,7 @@ func (sh *shell) lost() { sh.cwd, sh.named, sh.fresh, sh.maybe = "", "", "", "" 
 
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
-var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|pg_dropcluster|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
 // Match the hook's fallback for words joined across quotes or escapes.
 var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
@@ -770,8 +771,8 @@ func (d *decider) reads(w *syntax.Word) word {
 }
 
 // aGlob is a pattern for the last part of a path that the shell and Go's filepath.Match
-// read the same way. The shell leaves out names that start with a dot.
-var aGlob = regexp.MustCompile(`^(?:[A-Za-z0-9_,:@%+=*?-]|\[[0-9A-Za-z_]+\]|\[0-9\])(?:[A-Za-z0-9_.,:@%+=*?-]|\[[0-9A-Za-z_]+\]|\[0-9\])*$`)
+// read the same way, but for the ! of [!.], which matching sees to.
+var aGlob = regexp.MustCompile(`^(?:[A-Za-z0-9_,:@%+=*?-]|\[[0-9A-Za-z_]+\]|\[0-9\]|\.(?:\[!\.\]|[A-Za-z0-9_*?-]))(?:[A-Za-z0-9_.,:@%+=*?-]|\[[0-9A-Za-z_]+\]|\[0-9\])*$`)
 
 // path reads a word that is written out, or that starts at the home folder: ~, ~/x,
 // $HOME/x, ${HOME}/x, "$HOME/x" or "$HOME"/x. Any other expansion leaves it unknown,
@@ -1017,6 +1018,7 @@ type running struct {
 	other  bool           // runs as another user
 	away   bool           // runs on another machine
 	boxed  bool           // runs inside a container
+	within *container     // the one whose files it deletes
 	login  bool           // sudo -i or -s: with no program, a shell
 	named  []*syntax.Word // HOV_GUARD_REMOVE values a wrapper sets for the program
 	path   bool           // named by its path, and so not the one that is first on PATH
@@ -1239,6 +1241,16 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 	if d.away {
 		run.skip = "" // the stand-in is on this machine
 	}
+	if d.within != nil && !shells[run.name] && !filesOnly(run.name) && run.name != "cd" && run.name != "pushd" && run.name != "popd" {
+		if d.within.offline {
+			return
+		}
+		run.cwd = "" // a folder of the container, where nothing here can read a plan or a manifest
+	}
+	started := run
+	if d.within != nil && dockerLike[run.name] == "" {
+		started.cwd = sh.cwd // flock x rm -rf dist
+	}
 	d.house(run, sh)
 	written := sh.written(st)
 	run.set = sh.env + " " + written
@@ -1246,10 +1258,15 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 	for _, w := range run.named {
 		d.meant(d.filled(w, sh))
 	}
-	if d.sends(st, run, sh) || d.box && filesOnly(run.name) {
+	if d.sends(st, run, sh) {
 		return
 	}
-	d.starts(st, c, run, sh)
+	if d.box && filesOnly(run.name) {
+		d.filesInside(run, sh)
+		return
+	}
+	started.set, started.named = run.set, run.named
+	d.starts(st, c, started, sh)
 	switch {
 	case run.name == "cd" || run.name == "pushd" || run.name == "popd":
 		if !run.inside {
@@ -1304,7 +1321,7 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 		d.migration(run, c.Assigns, input, sh.over)
 		if !isSQLClient(run.name) {
 			if inside > 0 && !served(run.args[len(run.args)-inside].text) {
-				d.boxed(st, c, run, inside, sh)
+				d.boxed(st, c, run, inside, d.container(run, inside, true, sh), sh)
 			}
 			d.volumes(run)
 		}
@@ -1384,19 +1401,27 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 				run.name, run.args, run.raw = name, run.args[cut:], run.raw[cut:]
 				d.inline(st, run, sh)
 			} else if cut := len(run.raw) - len(args) - 1; cut >= 0 && name != "" && judged(name) && !runners[name] {
-				d.program(st, c, run.args[cut:], run.raw[cut:], running{cwd: run.cwd, skip: run.skip, away: run.away, boxed: run.boxed, inside: true}, sh)
+				d.program(st, c, run.args[cut:], run.raw[cut:], running{cwd: started.cwd, skip: run.skip, away: run.away, boxed: run.boxed, inside: true}, sh)
 			} else {
 				d.unlisted(run)
 			}
 		}
 	case run.name == "dropdb":
 		d.dropdb(run)
+	case run.name == "pg_dropcluster":
+		if l := readLine(d.spelled(run), nil); len(l.words) == 2 { // 16 main
+			d.byName(run, "pg_dropcluster", "deletes a PostgreSQL server's whole data folder, with every database in it", "the cluster", l.words[1:])
+		}
 	case providers[run.name] != nil:
 		d.provider(run, d.input(st, sh))
 	case run.name == "kubectl" || run.name == "oc" || run.name == "k3s" || run.name == "microk8s":
 		d.kubectl(st, c, run, sh)
 	case redisClients[run.name]:
-		d.redis(d.spelled(run), d.input(st, sh), d.away)
+		input := d.input(st, sh)
+		d.redis(d.spelled(run), input, d.away)
+		if run.piped && input.pipe != nil && everyKey(sh.written(input.pipe)) {
+			d.redisKeys(run)
+		}
 	case run.name == "mongosh" || run.name == "mongo" || run.name == "mongorestore":
 		d.mongo(run, run.name, d.spelled(run), d.input(st, sh))
 	default:
@@ -1532,7 +1557,7 @@ func (d *decider) move(run running, sh *shell) {
 	if ofTheRun(run.cwd, target) {
 		return
 	}
-	if d.away {
+	if d.away || d.within != nil {
 		if !filepath.IsAbs(target) {
 			if run.cwd == "" {
 				return
@@ -1900,6 +1925,9 @@ func (d *decider) judge(run running, placed []string, extra ...string) bool {
 	if len(placed) == 0 {
 		return false
 	}
+	if run.within != nil {
+		return d.judgeInside(run, placed, extra...)
+	}
 	v := d.removal(run.cwd, placed, strings.Join(d.purpose, string(filepath.ListSeparator)))
 	d.cleared = append(d.cleared, v.Cleared...)
 	if v.Reason == "" {
@@ -1927,13 +1955,13 @@ func (d *decider) explained(v keep.Verdict, lines []string) {
 
 // place sorts operands into the ones written out in full and a count of the rest. A
 // trailing * is filled in as the shell would: the entries of the folder that do not
-// start with a dot. dots says whether a path that ends in "." or ".." counts; rm
+// start with a dot, unless the pattern does. dots says whether a path that ends in "." or ".." counts; rm
 // refuses those itself.
 func place(run running, operands []word, dots bool) (placed []string, unknown int) {
 	for _, o := range operands {
 		full, ok := "", false
 		if run.away {
-			if o.glob != "" { // judged as it is written: nobody can look there
+			if o.glob != "" && (run.within != nil || o.glob[0] != '.') { // judged as it is written: nobody can look there
 				o.known, o.text = true, o.in+o.glob
 			}
 			// Everything in a folder counts as the folder.
@@ -1980,8 +2008,10 @@ func matching(folder, pattern string) (names []string) {
 		return nil
 	}
 	entries, _ := os.ReadDir(real)
+	hidden := strings.HasPrefix(pattern, ".") // only .* and the like stand for a name with a dot in front
+	pattern = strings.ReplaceAll(pattern, "[!", "[^")
 	for _, entry := range entries {
-		if ok, _ := filepath.Match(pattern, entry.Name()); ok && !strings.HasPrefix(entry.Name(), ".") {
+		if ok, _ := filepath.Match(pattern, entry.Name()); ok && (hidden || !strings.HasPrefix(entry.Name(), ".")) {
 			names = append(names, filepath.Join(real, entry.Name()))
 		}
 	}
@@ -2199,7 +2229,7 @@ func (e *findExpr) primary(live bool) bool {
 // deletes everything, or nearly everything, below where it starts. One whose tests
 // cannot all be read is left alone.
 func (d *decider) find(run running, sh *shell) {
-	args := run.args
+	args, far := run.args, d.away || run.within != nil
 	mode := "-P"
 	for len(args) > 0 && args[0].known && !args[0].all {
 		switch a := args[0].text; {
@@ -2257,9 +2287,9 @@ func (d *decider) find(run running, sh *shell) {
 		recursive, named := removes(ran.args)
 		// Not `rm {}/.DS_Store` or `rm {}.orig`, which pick the file themselves.
 		whole := slices.ContainsFunc(named, func(w word) bool { return !w.known || strings.HasSuffix(w.text, "{}") })
-		rm[i] = whole && (!recursive || d.away)
+		rm[i] = whole && (!recursive || far)
 		tree[i] = whole && recursive
-		if recursive && ran.skip != "" && !d.away {
+		if recursive && ran.skip != "" && !far {
 			d.refuse(answer{Rule: ruleUnchecked}, refused,
 				"Its find runs a recursive rm that is not checked when it runs, because "+ran.skip+", and that rm removes whatever find hands it.",
 				"Run the find without that, read what it lists, and write out the paths you meant to remove.")
@@ -2287,7 +2317,7 @@ func (d *decider) find(run running, sh *shell) {
 	placed, unknown := place(run, roots, true)
 	what := "Its find removes files that none of its tests pick, so it deletes everything, or nearly everything, below where it starts."
 	d.jobs = append(d.jobs, job{unchecked: true, run: func() {
-		if mode != "-P" && !d.away {
+		if mode != "-P" && !far {
 			for i, path := range placed {
 				if real, err := filepath.EvalSymlinks(path); err == nil {
 					placed[i] = real
@@ -2297,11 +2327,11 @@ func (d *decider) find(run running, sh *shell) {
 			}
 		}
 		// In a checkout, one that leaves .git leaves the history, and the rest is copied first.
-		if !fires && sparesGit(args) && d.removal(run.cwd, placed, "").Reason == keep.Checkout {
+		if !fires && run.within == nil && sparesGit(args) && d.removal(run.cwd, placed, "").Reason == keep.Checkout {
 			return
 		}
 		// What else there is to say about a recursive rm, the stand-in says.
-		if d.judge(run, placed, what) || d.away || !fires {
+		if d.judge(run, placed, what) || far || !fires {
 			return
 		}
 		if mode == "-L" && !confinedFind(placed) {

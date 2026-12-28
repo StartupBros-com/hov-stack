@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"net"
 	"path"
 	"regexp"
@@ -110,7 +111,16 @@ func (d *decider) supabase(run running, input shellInputData) {
 		return
 	}
 	var t aim
+	folder, project, volumes, every := ".", "", false, false
 	for len(args) > 0 {
+		if value, rest, ok := valueOption(args, "--workdir"); ok {
+			folder, args = value, rest
+			continue
+		}
+		if value, rest, ok := valueOption(args, "--project-id"); ok {
+			project, args = value, rest
+			continue
+		}
 		if address, rest, ok := valueOption(args, "--db-url"); ok {
 			if onThisMachine(address) {
 				t.here = true
@@ -124,7 +134,7 @@ func (d *decider) supabase(run running, input shellInputData) {
 			t.remote, args = true, rest
 			continue
 		}
-		if _, rest, ok := valueOption(args, "--workdir", "--profile", "--output", "-o", "--output-format", "--log-level", "--agent", "--dns-resolver", "--network-id",
+		if _, rest, ok := valueOption(args, "--profile", "--output", "-o", "--output-format", "--log-level", "--agent", "--dns-resolver", "--network-id",
 			"--version", "--last", "--sql-paths", "--password", "-p", "--file", "-f"); ok {
 			args = rest
 			continue
@@ -140,12 +150,76 @@ func (d *decider) supabase(run running, input shellInputData) {
 			t.dry = true
 		case arg == "-r" || arg == "--recursive":
 			t.recursive = true
+		case arg == "--no-backup" || arg == "--no-backup=true":
+			volumes = true
+		case arg == "--all" || arg == "--all=true":
+			every = true
 		case !strings.HasPrefix(arg, "-"):
 			t.words = append(t.words, arg)
 		}
 		args = args[1:]
 	}
+	if volumes && len(t.words) > 0 && t.words[0] == "stop" {
+		d.stack(run, folder, project, every)
+		return
+	}
 	d.hosted(run, t, input)
+}
+
+var projectID = regexp.MustCompile(`(?m)^\s*project_id\s*=\s*["']([^"']+)["']`)
+
+// stack refuses stopping a local Supabase stack together with its data, which every checkout
+// with the same project id shares. One that has only a scratch folder can go.
+func (d *decider) stack(run running, folder, project string, every bool) {
+	keeps := "Leave --no-backup off: `supabase stop` keeps the data, and the next start has it."
+	if every {
+		d.refuse(answer{Rule: ruleVolume, Fixed: true}, refused, "With --all and --no-backup, `supabase stop` deletes the local database and files of every project on this machine.", keeps)
+		return
+	}
+	full, ok := spot(run.cwd, folder)
+	ok = ok && !run.away && !strings.ContainsRune(folder, elsewhere)
+	if !ok && project == "" {
+		return
+	}
+	if ok {
+		full = filepath.Clean(full)
+		own := "" // the id in the project's own settings, which the command looks for upwards too
+		for at := full; ; at = filepath.Dir(at) {
+			if text, err := os.ReadFile(at + "/supabase/config.toml"); err == nil {
+				if said := projectID.FindSubmatch(text); said != nil {
+					own = string(said[1])
+				}
+				full = at
+				break
+			}
+			if folder != "." || at == filepath.Dir(at) {
+				break
+			}
+		}
+		own = cmp.Or(own, filepath.Base(full))
+		if (project == "" || project == own) && d.scratchOnly(full) {
+			return
+		}
+		project = cmp.Or(project, own)
+	}
+	if project != "" && d.onlyAsked(run, []string{project}) {
+		return
+	}
+	d.refuse(answer{Rule: ruleVolume}, refused, "With --no-backup, `supabase stop` also deletes the project's local database and files. Every checkout with the same project id uses that one stack, other agents' too.",
+		keeps, keep.Meant("write the project's id out: %s=%s supabase stop --no-backup.", keep.Named, onlyName([]string{project})))
+}
+
+// scratchOnly reports a scratch folder that is no checkout of a project that is also elsewhere.
+func (d *decider) scratchOnly(folder string) bool {
+	if !d.where.Temporary(folder) {
+		return false
+	}
+	for at := folder; d.where.Temporary(at) && at != filepath.Dir(at); at = filepath.Dir(at) {
+		if _, err := os.Stat(at + "/.git"); err == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // testDatabase is the name of a database that a test run makes and drops: shop_test,

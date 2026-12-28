@@ -53,7 +53,7 @@ func farData(path string) bool {
 	}
 	switch parts[1] {
 	case "srv", "data", "opt", "var", "home", "Users":
-		if len(parts) > 3 && dataFolder(filepath.Base(path)) && !madeAgain.MatchString(path) {
+		if (len(parts) > 3 || parts[1] == "opt" || parts[1] == "var") && dataFolder(filepath.Base(path)) && !madeAgain.MatchString(path) {
 			return true
 		}
 	}
@@ -68,7 +68,7 @@ func farData(path string) bool {
 	case "home", "Users":
 		return len(parts) == 4
 	case "var":
-		return len(parts) == 4 && (parts[2] == "lib" || parts[2] == "www")
+		return len(parts) == 4 && (parts[2] == "lib" || parts[2] == "www" || parts[2] == "opt")
 	}
 	return false
 }
@@ -80,7 +80,8 @@ var dataNames = map[string]bool{"data": true, "uploads": true, "backups": true, 
 func dataFolder(name string) bool {
 	name = strings.ToLower(name)
 	if !strings.ContainsAny(name, "*?[") {
-		return dataNames[name]
+		of, ofData := strings.CutSuffix(name, "data") // postgres-data
+		return dataNames[name] || ofData && dataNames[strings.TrimRight(of, "-_.")]
 	}
 	for known := range dataNames {
 		if stands(name, known) {

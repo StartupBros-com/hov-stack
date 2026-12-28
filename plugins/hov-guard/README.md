@@ -90,7 +90,7 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
 [We scored the two on the same commands](https://houseofvibe.ai/blog/hov-guard-vs-dcg?utm_source=github&utm_medium=repo&utm_campaign=hov-stack), and [three more guards beside them](../../tools/hov-guard/compare/README.md). Read both before you switch. The short of it:
 
 - **Everyday work that no guard was tuned on.** Of 87 dangerous commands hov-guard saved 67, and DCG with every pack 64. Of 97 ordinary ones hov-guard stopped none, and DCG with its packs 27.
-- **DCG's own tests.** Of 706 commands that lose something for good, DCG with its packs saves 676 and hov-guard 473. [What hov-guard lets through there](../../tools/hov-guard/compare/README.md#the-tests-of-other-guards) is mostly on purpose, but it is a longer list than DCG's.
+- **DCG's own tests.** Of 706 commands that lose something for good, DCG with its packs saves 676 and hov-guard 486. [What hov-guard lets through there](../../tools/hov-guard/compare/README.md#the-tests-of-other-guards) is mostly on purpose, but it is a longer list than DCG's.
 - **`curl … | sh`** runs with hov-guard. DCG refuses it most of the time.
 
 1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI. Keep it for those, and for Codex, omp and Antigravity CLI on Windows, where we have not tried hov-guard.
@@ -108,13 +108,13 @@ In that order there is always a guard on. While both are, either can refuse a co
 | A Git checkout or its history, a worktree with uncommitted work, a folder of projects, `~/.ssh`, `~/Documents` | `rm -rf ~/code/app`, `rsync --delete` onto it |
 | A server, a cluster, a hosted project, a bucket with files in it | `hcloud server delete`, `terraform destroy`, `aws ec2 terminate-instances`, `kubectl delete namespace` |
 | The lock that keeps a server, a disk or a database from being deleted | `hcloud server disable-protection`, `aws rds modify-db-instance --no-deletion-protection`, the same at Hetzner by `curl` |
-| A database, a table, a volume, a backup | `dropdb`, `DROP TABLE`, `DELETE` with no `WHERE`, `FLUSHALL`, `docker compose down -v`, `aws rds delete-db-snapshot` |
+| A database, a table, a volume, a backup | `dropdb`, `DROP TABLE`, `DELETE` with no `WHERE`, `FLUSHALL`, `docker compose down -v`, `supabase stop --no-backup`, `aws rds delete-db-snapshot` |
 | A project, queue, stream, vault or the like at a service it has no rule for | `nats stream rm ORDERS`, `curl -X DELETE https://api.example.com/v1/projects/shop`, a GraphQL `volumeDelete(...)` |
 | A server, a database or a bucket that a pipeline would destroy after a push | `git push` of a commit that comments its block out of the Terraform files, or turns `prevent_destroy` off |
 | Commits on a remote that you do not have | `git push --force` over a colleague's work, until you `git fetch` it |
 | Old commits and stashes that only the reflog holds | `git gc --prune=now` |
 
-The same goes for a delete that another program starts (`uv run`, `doppler run --`, `systemd-run`, `tmux`, `watch`), that runs in a container's shell (`docker exec db sh -c 'dropdb shop'`), or that goes to another system (`ssh`, `sshpass`, `gcloud compute ssh`, `wsl`). On another system it knows the paths only by their names, so there it refuses system folders, home folders and the usual places for data.
+The same goes for a delete that another program starts (`uv run`, `doppler run --`, `systemd-run`, `tmux`, `watch`), that runs in a container (`docker exec db sh -c 'dropdb shop'`, `docker run -v ~/Documents:/data alpine rm -rf /data`), or that goes to another system (`ssh`, `sshpass`, `gcloud compute ssh`, `wsl`). On another system it knows the paths only by their names, so there it refuses system folders, home folders and the usual places for data.
 
 `terraform apply` runs from a saved plan (`terraform plan -out=tfplan`, then `terraform apply tfplan`) when the plan destroys nothing.
 
@@ -203,7 +203,7 @@ The person is told at the start of the session, and so is the agent. Commands th
 
 On a busy machine, measured in 18 projects: about 5 ms on a command that only reads, and about 35 ms on one that can change something, most of it for the copies. The first command in a project copies what is there, which takes 0.1 s in most and 2 s in the largest. Each `rm` or `git` that a script runs takes 3 to 4 ms more. A `git` command that throws changes away takes 0.1 to 0.3 s longer on a very busy machine with 4,000 files, less on a quiet one.
 
-It sends nothing anywhere. It keeps the program in the plugin's data folder, a list of what it refused or saved in `~/.local/state/hov-guard/rm-refusals.jsonl`, and the files it saved in `/var/tmp/hov-guard-<your user id>` (`C:\ProgramData\hov-guard-<id>` on Windows) and in each repository's `.git/hov-guard` for two weeks.
+It sends nothing about you, your files or your commands anywhere. The one thing it fetches is its own program, from this repository's releases on GitHub, once for each version. All checking happens on your machine. It keeps the program in the plugin's data folder, a list of what it refused or saved in `~/.local/state/hov-guard/rm-refusals.jsonl`, and the files it saved in `/var/tmp/hov-guard-<your user id>` (`C:\ProgramData\hov-guard-<id>` on Windows) and in each repository's `.git/hov-guard` for two weeks.
 
 ## Update or remove it
 

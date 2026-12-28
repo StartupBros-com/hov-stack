@@ -151,7 +151,7 @@ var (
 	onFiles = set("rm find dd cp ddrescue mv chmod chown chgrp rsync git lvm lvreduce lvresize diskutil btrfs")
 	// further are the programs with a rule in decide.go that reach something else, and are in no list of
 	// their own.
-	further = set("terraform tofu hcloud gh supabase rimraf dropdb kubectl oc k3s microk8s mongosh mongo mongorestore curl wget glab http https xh xhs ansible su eval")
+	further = set("terraform tofu hcloud gh supabase rimraf dropdb pg_dropcluster kubectl oc k3s microk8s mongosh mongo mongorestore curl wget glab http https xh xhs ansible su eval")
 )
 
 // offline is a container or a sandbox with no network, which reaches nothing.
@@ -203,7 +203,9 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 	if from < 0 || from >= len(words) {
 		return
 	}
-	if line := " " + strings.Join(words, " ") + " "; how.box && offline.MatchString(line) && !strings.Contains(line, " --share-net ") {
+	line := " " + strings.Join(words, " ") + " "
+	cut := how.box && offline.MatchString(line) && !strings.Contains(line, " --share-net ")
+	if cut && dockerLike[run.name] == "" {
 		return
 	}
 	in := *sh
@@ -211,8 +213,10 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 	in.cwd = run.cwd
 	next := running{cwd: run.cwd, skip: cmp.Or(run.skip, how.skip), piped: run.piped, inside: true, other: run.other, away: run.away, boxed: run.boxed || how.box}
 	if next.boxed {
-		defer func(box bool, purpose []string) { d.box, d.purpose = box, purpose }(d.box, d.purpose)
-		d.box = true
+		defer func(box bool, in *container, purpose []string) { d.box, d.within, d.purpose = box, in, purpose }(d.box, d.within, d.purpose)
+		if d.box = true; how.box {
+			d.within = nil
+		}
 	}
 	if d.launched == nil {
 		d.launched = map[*syntax.Word]bool{}
@@ -223,12 +227,29 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 		d.launched[run.raw[i]] = true
 		return !was
 	}
+	entry, starter, starterRaw := len(words), word{}, &syntax.Word{}
+	if i := slices.IndexFunc(words, func(w string) bool { return strings.HasPrefix(w, "--entrypoint=") }); i >= 0 {
+		entry, starter = i, word{text: strings.TrimPrefix(words[i], "--entrypoint="), known: true}
+	}
+	if i := slices.Index(words, "--entrypoint") + 1; i > 0 && i < len(words) {
+		entry, starter, starterRaw = i, run.args[i], run.raw[i]
+	}
+	compose := slices.Contains(words[:from], "compose") || strings.HasSuffix(run.name, "-compose")
 	for _, i := range slices.Backward(how.programs(words[from:])) { // the likeliest is the last
 		if i += from; strings.ContainsAny(words[i], " \t\n") || !first(i) {
 			continue // a whole command is read below
 		}
 		if dockerLike[run.name] != "" {
-			d.boxed(st, c, run, len(words)-i, sh)
+			own, seen := run, d.launched
+			if i > entry { // --entrypoint sh image -c '...': any later word may be the image
+				own.args = slices.Insert(slices.Clone(run.args), i+1, starter)
+				own.raw = slices.Insert(slices.Clone(run.raw), i+1, starterRaw)
+				d.launched = nil // --entrypoint flock image x rm ... starts one of the words behind it
+			}
+			within := d.container(own, len(words)-i, compose, sh)
+			within.offline = cut
+			d.boxed(st, c, own, len(words)-i, within, sh)
+			d.launched = seen
 		} else {
 			d.program(st, c, run.args[i:], run.raw[i:], next, &in)
 		}

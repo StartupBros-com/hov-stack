@@ -146,7 +146,7 @@ func (d *decider) database(run running, input shellInputData) (inside int) {
 // boxed reads those words as the command they are: docker exec web dropdb shop, or kubectl
 // exec db-0 -- sh -c "dropdb shop". Its files are not judged, and the names of its neighbours
 // have no dot.
-func (d *decider) boxed(st *syntax.Stmt, c *syntax.CallExpr, run running, words int, sh *shell) {
+func (d *decider) boxed(st *syntax.Stmt, c *syntax.CallExpr, run running, words int, within *container, sh *shell) {
 	if words == 0 || words > len(run.args) || len(run.raw) != len(run.args) {
 		return
 	}
@@ -156,15 +156,21 @@ func (d *decider) boxed(st *syntax.Stmt, c *syntax.CallExpr, run running, words 
 	}
 	at := len(run.args) - words
 	name := path.Base(run.args[at].text)
-	defer func(was func() bool, box bool, purpose []string) { contained, d.box, d.purpose = was, box, purpose }(contained, d.box, d.purpose)
-	contained, d.box = func() bool { return true }, true
+	defer func(was func() bool, box bool, in *container, purpose []string) {
+		contained, d.box, d.within, d.purpose = was, box, in, purpose
+	}(contained, d.box, d.within, d.purpose)
+	contained, d.box, d.within = func() bool { return true }, true, within
 	in := *sh
 	in.depth++
 	in.env = ""
 	if shells[name] {
 		in.env = " " + run.set // docker exec -e RAILS_ENV=production web sh -c '...'
 	}
-	d.program(st, c, run.args[at:], run.raw[at:], running{away: run.away, boxed: true, inside: true}, &in)
+	in.lost()
+	if within != nil {
+		in.cwd, in.named = within.cwd, within.cwd
+	}
+	d.program(st, c, run.args[at:], run.raw[at:], running{cwd: in.cwd, away: run.away, boxed: true, inside: true}, &in)
 }
 
 // lost refuses what the reading of a database client found.

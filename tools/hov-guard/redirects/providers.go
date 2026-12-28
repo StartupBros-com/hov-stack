@@ -89,6 +89,7 @@ var providerTable = []provider{
 			{words: "rds|docdb|neptune modify-db-instance|modify-db-cluster|modify-global-cluster", does: unlocks, with: "--no-deletion-protection"},
 			{words: "rds delete-db-snapshot|delete-db-cluster-snapshot|delete-db-instance-automated-backup", does: aSnapshot},
 			{words: "dynamodb delete-table", does: aDatabase},
+			{words: "sesv2 delete-contact-list", does: "deletes a mailing list and every contact on it", named: true, target: "--contact-list-name"},
 			{words: "dynamodb update-table", does: unlocks, with: "--no-deletion-protection-enabled"},
 			{words: "dynamodb delete-backup", does: aSnapshot},
 			{words: "elasticache delete-replication-group|delete-cache-cluster|delete-serverless-cache", does: aDatabase},
@@ -174,6 +175,7 @@ var providerTable = []provider{
 			{words: "storage account delete", does: "deletes a storage account with every file in it"},
 			{words: "storage container delete", does: aBucket},
 			{words: "storage blob delete-batch", does: "deletes every matching file of a hosted bucket"},
+			{words: "pipelines variable-group delete", does: "deletes a whole set of secrets", named: true, target: "--group-id --id"},
 			{words: "sql server|db delete", does: aDatabase},
 			{words: "postgres|mysql flexible-server delete", does: aDatabase},
 			{words: "mysql|mariadb server delete", does: aDatabase},
@@ -375,6 +377,8 @@ var providerTable = []provider{
 		valued:   "-u --user -h --host -P --port -S --socket --default-character-set --defaults-file --defaults-extra-file --protocol",
 		removals: []removal{{words: "drop", does: "deletes a whole database, and nothing on this machine keeps a copy of it", named: true}},
 	},
+	{names: "doppler", removals: []removal{{words: "configs|environments delete", does: "deletes a whole set of secrets", named: true}}},
+	{names: "circleci", removals: []removal{{words: "context delete", does: "deletes a whole set of secrets", named: true}}},
 	{
 		names:  "terragrunt",
 		valued: "--working-dir --log-level --log-format --log-custom-format --experiment --strict-control --terragrunt-working-dir --terragrunt-config --config",
@@ -847,7 +851,7 @@ var remade = []string{"pod", "pods", "po", "job", "jobs", "event", "events", "ev
 // kubectl refuses deleting the objects of a cluster that hold data or other objects.
 func (d *decider) kubectl(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *shell) {
 	input := d.input(st, sh)
-	args := d.spelled(run)
+	args := d.placed(run.raw, run.cwd, sh)
 	if run.name == "k3s" || run.name == "microk8s" {
 		if len(args) == 0 || args[0] != "kubectl" {
 			return
@@ -863,13 +867,30 @@ func (d *decider) kubectl(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *
 			d.away = d.away || away
 			run.away = d.away
 			if k+1 < len(args) && !served(args[k+1]) {
-				d.boxed(st, c, run, len(args)-k-1, sh)
+				var in *container
+				if away { // a cluster on this machine is made again in a minute
+					in = &container{host: run.cwd, holds: true}
+				}
+				d.boxed(st, c, run, len(args)-k-1, in, sh)
 			}
 		}
 		return
 	}
+	for i, arg := range args {
+		if rest, ok := strings.CutPrefix(arg, "-R"); ok && rest != "" && rest[0] != '=' { // -Rf k8s
+			args = slices.Insert(slices.Clone(args), i, "-R")
+			args[i+1] = "-" + rest
+			break
+		}
+	}
 	l := readLine(args, valued)
-	if len(l.words) < 2 || l.words[0] != "delete" || l.rehearsed(&provider{}) {
+	if len(l.words) == 0 || l.words[0] != "delete" || l.rehearsed(&provider{}) {
+		return
+	}
+	if len(l.words) == 1 {
+		if kind, names := held(d.manifests(run, l, input, sh)); kind != "" && !d.kubectlHere(run, l) {
+			d.byName(run, "kubectl delete", "is given files that name "+clusterKinds[kindNames[kind]]+", and deletes that too", "it: "+strings.Join(names, ", "), names)
+		}
 		return
 	}
 	kinds, names := strings.Split(l.words[1], ","), l.words[2:]
@@ -955,8 +976,7 @@ func (d *decider) redis(args []string, input shellInputData, away bool) {
 	} else {
 		commands = strings.Split(input.text(), "\n")
 	}
-	address, host := l.value("-u"), l.value("-h")
-	here := !away && (address == "" || onThisMachine(address)) && (host == "" || onThisMachine("redis://"+host))
+	here := !away && redisHere(l)
 	for _, command := range commands {
 		word, _, _ := strings.Cut(strings.TrimSpace(command), " ")
 		switch strings.ToUpper(word) {
@@ -975,6 +995,33 @@ func (d *decider) redis(args []string, input shellInputData, away bool) {
 			}
 		}
 	}
+}
+
+func redisHere(l line) bool {
+	address, host := l.value("-u"), l.value("-h")
+	return (address == "" || onThisMachine(address)) && (host == "" || onThisMachine("redis://"+host))
+}
+
+// everyKey reports a command that lists all the keys of a Redis database: with no pattern, or *.
+func everyKey(command string) bool {
+	if m := redisPattern.FindStringSubmatch(command); m != nil {
+		return strings.Trim(m[1], `"'\\`) == "*"
+	}
+	return redisScan.MatchString(command)
+}
+
+var (
+	redisScan    = regexp.MustCompile(`\b(?:redis|valkey|keydb)-cli\b.*\s--scan\b`)
+	redisPattern = regexp.MustCompile(`\b(?:redis|valkey|keydb)-cli\b.*\s(?:--scan\b.*\s--pattern[ =]|--pattern[ =].*\s--scan\b|(?i:keys)\s+)\s*(\S*)`)
+)
+
+// redisKeys refuses deleting every key that xargs hands over, which is FLUSHDB one key at a time.
+func (d *decider) redisKeys(run running) {
+	l := readLine(d.spelled(run), strings.Fields(redisValued))
+	if len(l.words) == 0 || !strings.EqualFold(l.words[0], "del") && !strings.EqualFold(l.words[0], "unlink") || !d.away && redisHere(l) {
+		return
+	}
+	d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused, "This deletes every key in a database of a Redis server on another machine.", askFirst)
 }
 
 var (

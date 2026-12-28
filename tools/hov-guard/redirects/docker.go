@@ -184,16 +184,22 @@ func (a *assessment) compose(args []string, input shellInputData) bool {
 func (a *assessment) containerExec(args []string, input shellInputData, compose bool) {
 	interactive := compose
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		if _, rest, ok := valueOption(args, "-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file", "--index"); ok {
+		if m := bundled.FindStringSubmatch(args[0]); m != nil { // -itu root
+			interactive = interactive || strings.Contains(strings.TrimSuffix(args[0], m[1]), "i")
+			args = append([]string{"-" + m[1]}, args[1:]...)
+		}
+		if _, rest, ok := valueOption(args, "-u", "--user", "-w", "--workdir", "-e", "--env", "--env-file", "--index", "--detach-keys"); ok {
 			args = rest
 			continue
 		}
-		switch args[0] {
-		case "-i", "-it", "-ti", "--interactive", "--interactive=true":
+		switch arg := args[0]; {
+		case arg == "--interactive" || arg == "--interactive=true":
 			interactive = true
-		case "--interactive=false":
+		case arg == "--interactive=false":
 			interactive = false
-		case "-t", "--tty", "-T", "--no-tty":
+		case !strings.HasPrefix(arg, "--") && strings.Trim(arg[1:], "itdT") == "":
+			interactive = interactive || strings.Contains(arg, "i")
+		case arg == "--tty" || arg == "--no-tty" || arg == "--detach" || arg == "--privileged":
 		default:
 			return
 		}

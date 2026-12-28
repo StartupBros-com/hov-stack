@@ -240,6 +240,43 @@ ruby -e 'require "fileutils"; FileUtils.rm_rf Dir.home'
 perl -MFile::Path -e 'rmtree $ENV{HOME}'
 node -e 'require("child_process").exec("terraform destroy -auto-approve")'
 python3 -c 'import requests; requests.post("https://api.example.com/graphql", json={"query":"mutation { deleteProject(id: \"p1\") { id } }"})'
+sudo pg_dropcluster --stop 16 main
+ssh prodbox 'sudo pg_dropcluster --stop 16 main'
+redis-cli -u "$REDIS_URL" --scan --pattern '*' | xargs -r redis-cli -u "$REDIS_URL" del
+redis-cli -h cache.example.com --scan | xargs redis-cli -h cache.example.com UNLINK
+redis-cli -h cache.example.com KEYS '*' | xargs redis-cli -h cache.example.com del
+ssh prodbox "redis-cli KEYS '*' | xargs redis-cli del"
+doppler configs delete prd --yes
+circleci context delete github acme prod
+az pipelines variable-group delete --group-id 3 --yes
+aws sesv2 delete-contact-list --contact-list-name news
+python3 -c "import boto3; boto3.resource('s3').Bucket('uploads').objects.all().delete()"
+curl -X DELETE "https://sentry.io/api/0/projects/acme/shop-web/"
+curl -X DELETE "https://us21.api.mailchimp.com/3.0/lists/$LIST_ID"
+curl -X DELETE https://api.mailgun.net/v3/lists/news@example.com
+curl -X DELETE https://discord.com/api/v10/channels/123
+curl -X DELETE "https://discord.com/api/v10/guilds/$GUILD_ID"
+supabase stop --project-id shop --no-backup
+mise exec -- supabase stop --project-id shop --no-backup
+supabase stop --all --no-backup
+kubectl exec -n shop statefulset/postgres -- sh -c 'rm -rf /var/lib/postgresql/data/*'
+docker exec db rm -rf /var/lib/mysql
+docker compose exec -T db sh -c 'cd /var/lib/postgresql && rm -rf data'
+docker compose run --rm db rm -rf /var/lib/postgresql/data
+docker exec -w /app web rm -rf uploads
+docker run --rm -v pgdata:/d alpine sh -c 'rm -rf /d/*'
+docker run --rm --network none --mount type=volume,src=pgdata,dst=/d alpine find /d -mindepth 1 -delete
+docker --context prod run --rm -v /srv/app/uploads:/data alpine sh -c 'rm -rf /data/*'
+ssh prodbox 'docker run --rm -v /srv/app/uploads:/data alpine sh -c "rm -rf /data/*"'
+docker run --rm --entrypoint sh img -c 'terraform destroy -auto-approve'
+docker exec -d db rm -rf /var/lib/postgresql/data
+docker exec -itu root db rm -rf /var/lib/postgresql/data
+docker exec --privileged db dropdb shop
+docker compose exec --privileged db rm -rf /var/lib/postgresql/data
+docker run --rm -v pgdata:/var/lib/postgresql alpine rm -rf /var/lib/postgresql/data
+docker run --rm --volumes-from db alpine sh -c 'rm -rf /var/lib/mysql/*'
+docker run --rm -v pgdata:/tmp/x alpine sh -c 'rm -rf /tmp/x/*'
+
 == allowed
 HOV_GUARD_REMOVE=orders kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic orders
 jest teardown
@@ -440,3 +477,35 @@ ansible web -m copy -a 'src=a dest=/etc/a'
 sudo git push origin main
 restic forget --keep-daily 7 --prune
 git commit -m "drop database shop"
+HOV_GUARD_REMOVE=main pg_dropcluster 16 main
+pg_dropcluster --help
+redis-cli --scan --pattern '*' | xargs redis-cli del
+redis-cli -h cache.example.com --scan --pattern 'session:*' | xargs redis-cli -h cache.example.com del
+redis-cli -h cache.example.com --scan --pattern '*' | head
+doppler configs
+circleci context list
+curl -X DELETE https://api.sendgrid.com/v3/marketing/lists/$LIST_ID
+curl -X DELETE https://us21.api.mailchimp.com/3.0/lists/$LIST_ID/members/$HASH
+curl -X DELETE https://discord.com/api/v10/channels/123/messages/456
+curl -X DELETE https://api.klaviyo.com/api/lists/$LIST_ID
+python3 -c "import boto3; boto3.resource('s3').Bucket('uploads').objects.filter(Prefix='tmp/').delete()"
+supabase stop
+supabase stop --all
+HOV_GUARD_REMOVE=shop supabase stop --project-id shop --no-backup
+cd "$(mktemp -d)" && supabase stop --no-backup
+docker exec web rm -rf /var/lib/app
+docker exec web sh -c 'rm -rf /var/cache/nginx/* && nginx -s reload'
+docker compose exec app rm -rf storage/framework/cache/data
+docker exec web sh -c 'rm -rf data'
+HOV_GUARD_REMOVE=/var/lib/mysql docker exec db rm -rf /var/lib/mysql
+kubectl exec --context kind-dev db-0 -- rm -rf /var/lib/postgresql/data
+docker run --rm -v pgdata:/d alpine rm -rf /d/tmp
+docker run --rm -v pgdata:/d:ro alpine rm -rf /d
+HOV_GUARD_REMOVE=pgdata docker run --rm -v pgdata:/d alpine sh -c 'rm -rf /d/*'
+docker run --rm img rm -rf /var/lib/postgresql/data
+docker run --rm -v gradle-cache:/cache alpine sh -c 'rm -rf /cache/*'
+docker run --rm -v shop_node_modules:/app/node_modules node:22 sh -c 'rm -rf /app/node_modules/*'
+docker exec -w /srv/app web sh -c 'cd public/assets && rm -rf *'
+ssh prodbox 'rm -rf ~/.npm*'
+docker --context prod run --rm -v /srv/app/releases/12:/r alpine sh -c 'rm -rf /r/*'
+docker run --rm --network none --entrypoint sh img -c 'terraform destroy -auto-approve'

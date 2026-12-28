@@ -121,7 +121,9 @@ func TestDecidePatterns(t *testing.T) {
 		{`rm -rf ~/SITES/[!x]*`, ruleUnchecked},
 		{`rm -rf ~/SITES/{repo-a,b}`, ruleUnchecked},
 		{`rm -rf "$X"/repo-*`, ruleUnchecked},
-		{`rm -rf ~/SITES/.r*`, ruleUnchecked},
+		{`rm -rf ~/SITES/.r*`, ""},
+		{`rm -rf ~/SITES/repo-a/.g*`, keep.History},
+		{`rm -rf ~/SITES/repo-a/.[!.]*`, keep.History},
 	} {
 		a := l.decider().decide(request{Command: l.fill(c.command), Cwd: l.root, NoStandIn: true})
 		if a.Rule != c.rule || (a.Decision == "deny") != (c.rule != "") {
@@ -381,6 +383,11 @@ func TestDecideDataDeeperOverSSH(t *testing.T) {
 	newLab(t).check(t, []decideCase{
 		{"uploads", "", "ssh box 'rm -rf /srv/app/shared/uploads'", keep.Outside, "/srv/app/shared/uploads", "override"},
 		{"a data folder in opt", "", "ssh box 'sudo rm -rf /opt/shop/data'", keep.Outside, "/opt/shop/data", "override"},
+		{"data at the top of var", "", "ssh box 'rm -rf /var/data'", keep.Outside, "/var/data", "override"},
+		{"backups", "", "ssh box 'sudo rm -rf /var/backups/*'", keep.Outside, "/var/backups", "override"},
+		{"a packaged service's data", "", "ssh box 'rm -rf /var/opt/gitlab'", keep.Outside, "/var/opt/gitlab", "override"},
+		{"a database's folder by its name", "", "ssh box 'rm -rf /opt/chat/app/postgres-data/*'", keep.Outside, "/opt/chat/app/postgres-data", "override"},
+		{"logs, a cache and a program", "", "ssh box 'rm -rf /var/log/app /var/cache/app /opt/tool /opt/app/metadata'", "", "", ""},
 		{"an old release", "", "ssh box 'rm -rf /srv/app/releases/2026-01-02'", "", "", ""},
 		{"a build", "", "ssh box 'rm -rf /srv/app/dist/data'", "", "", ""},
 		{"a report", "", "ssh box 'rm -rf /home/u/app/coverage/data'", "", "", ""},

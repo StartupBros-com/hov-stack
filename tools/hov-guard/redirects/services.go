@@ -382,6 +382,14 @@ var (
 	someText = regexp.MustCompile(`"(?:[^"\\]|\\[\s\S])*"`)
 )
 
+// goesWhole are things whose name says little by itself, with the services where everything in
+// one goes with it: the members of a list, the messages of a channel.
+var goesWhole = map[string]*regexp.Regexp{
+	"lists":    regexp.MustCompile(`(?:^|\.)(?:mailchimp\.com|mailgun\.net)$`),
+	"channels": regexp.MustCompile(`(?:^|\.)discord(?:app)?\.com$`),
+	"guilds":   regexp.MustCompile(`(?:^|\.)discord(?:app)?\.com$`),
+}
+
 // addressed gives what a DELETE at this address ends and its name there, "" when it is one
 // record, or a service on this machine.
 func addressed(address string) (what, name string) {
@@ -418,6 +426,12 @@ func addressed(address string) (what, name string) {
 	}
 	if n > 1 && what == "" && parts[n-2] == "branches" && branches.MatchString(host) {
 		what = "database branch"
+	}
+	if n > 1 && what == "" && goesWhole[parts[n-2]] != nil && goesWhole[parts[n-2]].MatchString(host) {
+		what = strings.TrimSuffix(parts[n-2], "s")
+	}
+	if n > 2 && what == "" && parts[n-3] == "projects" && strings.Contains(host, "sentry") {
+		what = "project" // /projects/acme/shop
 	}
 	if n > 2 && what == "" { // /repositories/acme/shop, /queues/vhost/orders
 		what = map[string]string{"repositories": "repository", "queues": "queue"}[parts[n-3]]
@@ -590,6 +604,7 @@ var (
 	codeDelete  = regexp.MustCompile("(?i)\\.delete\\(\\s*[fr]?[\"'`](https?://[^\"'`\\s]+)")
 	codeMethod  = regexp.MustCompile(`["']DELETE["']`)
 	awsCall     = regexp.MustCompile(`\.((?:delete|terminate|purge)_[a-z_]+)\(([^)]*)`)
+	awsEmpties  = regexp.MustCompile(`\.Bucket\(\s*["']([^"']+)["']\s*\)\.(?:objects|object_versions)\.(?:all\(\)\.)?delete\(`)
 	quotedWord  = regexp.MustCompile(`["']([^"']+)["']`)
 )
 
@@ -624,6 +639,9 @@ func (d *decider) codeAsks(run running, code string) {
 				l.words, l.behind, l.of = append(l.words, value[1]), append(l.behind, true), append(l.of, "")
 			}
 			d.service(run, "aws", l, strings.Fields(providers["aws"].spared))
+		}
+		if m := awsEmpties.FindStringSubmatch(code); m != nil {
+			d.byName(run, "objects.delete()", "deletes every file in a hosted bucket", "the bucket", []string{m[1]})
 		}
 	}
 }
