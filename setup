@@ -1923,17 +1923,17 @@ sync_unlock() {
   if [ "$(cat "$sync_lock_dir/pid" 2>/dev/null)" = "$$" ]; then rm -rf "$sync_lock_dir"; fi
   sync_locked=0
 }
-# A run that is itself stopped (TERM: wt-done's cap, a hand kill) while its fetch runs ends the
-# fetch too. The fetch has a process group of its own (sync_fetch), so a signal to this run's
-# group never reaches it, and a hung transport would outlive the run that started it.
-sync_capped_pid=
-sync_fetch_stop() {
+# A run that is itself stopped (TERM: wt-done's cap, a hand kill) while its fetch or its build
+# runs ends that too. It has a process group of its own (sync_capped), so a signal to this
+# run's group never reaches it, and a hung transport would outlive the run that started it.
+sync_capped_pid= sync_guard_log=
+sync_capped_stop() {
   [ -n "$sync_capped_pid" ] || return 0
   kill -TERM -- "-$sync_capped_pid" 2>/dev/null || kill "$sync_capped_pid" 2>/dev/null || :
   kill -CONT -- "-$sync_capped_pid" 2>/dev/null || kill -CONT "$sync_capped_pid" 2>/dev/null || :
   sync_capped_pid=
 }
-sync_cleanup() { sync_fetch_stop; sync_unlock; adopt_done; }
+sync_cleanup() { sync_capped_stop; [ -z "$sync_guard_log" ] || rm -f "$sync_guard_log"; sync_unlock; adopt_done; }
 
 # How this host merges settings.json: a member's install through setup's own record, a host
 # sync.sh keeps a record for through sync.sh (when its role applies settings), a host with a role
@@ -2206,16 +2206,21 @@ sync_rules() {
 # of what was built last could call a program current that something else had replaced.
 sync_guard_text='' sync_guard_failed=0
 sync_guard() {
-  local out='' log rc=0 why installer=$HOV_STACK/scripts/install-hov-guard-rm.sh t=${HOV_SYNC_BUILD_TIMEOUT:-300}
+  local out='' rc=0 why installer=$HOV_STACK/scripts/install-hov-guard-rm.sh t=${HOV_SYNC_BUILD_TIMEOUT:-300}
   sync_guard_text='' sync_guard_failed=0
   # --no-pull is settings-apply's foreground sync, inside a 15 s hook budget.
   [ "$no_pull" = 0 ] && [ -f "$installer" ] || return 0
   case $t in ''|*[!0-9]*) t=300 ;; esac
-  log=$(mktemp "$CFG/.hov-stack/.hov-guard.XXXXXX" 2>/dev/null) || return 0
-  # Go can fetch modules or a toolchain, and one that hangs would hold the sync lock.
-  HOV_STACK_OVERLAY=$OVERLAY sync_capped "$t" bash "$installer" --if-wanted --best-effort > "$log" 2>&1 < /dev/null || rc=$?
-  out=$(cat "$log" 2>/dev/null) || :
-  rm -f "$log"
+  if ! sync_guard_log=$(mktemp "$CFG/.hov-stack/.hov-guard.XXXXXX" 2>/dev/null); then
+    sync_guard_failed=1 sync_guard_text="hov-guard was not rebuilt: nothing can be written in $CFG/.hov-stack"
+    return 0
+  fi
+  # Go can fetch modules or a toolchain, and one that hangs would hold the sync lock. A timer
+  # or a session can have a shorter PATH than the shell a cloud tool was installed from, so a
+  # tool that is not found keeps its link.
+  HOV_STACK_OVERLAY=$OVERLAY sync_capped "$t" bash "$installer" --if-wanted --best-effort --keep-links > "$sync_guard_log" 2>&1 < /dev/null || rc=$?
+  out=$(cat "$sync_guard_log" 2>/dev/null) || :
+  rm -f "$sync_guard_log"
   case "$rc:$out" in
     0:) ;;  # not wanted here
     0:*"skipped ("*|[!0]*)

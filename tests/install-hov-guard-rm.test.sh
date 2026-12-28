@@ -134,6 +134,9 @@ chk 'the next install links it' "$TMP/cloud/decide" "$(readlink "$CLOUD/hcloud")
 rm "$TMP/later/hcloud"
 rc=0; out=$(PATH="$CLOUD:$PATH" HOME="$TMP/nobody" run --dir "$CLOUD" --check) || rc=$?
 has 'a link without its tool is stale' "$out" "hov-guard hcloud: STALE ($CLOUD/hcloud)"
+rc=0; out=$(with_tools --keep-links) || rc=$?
+chk 'an install that keeps links exits 0' 0 "$rc"
+[ -L "$CLOUD/hcloud" ] && ok || bad '--keep-links dropped the link of a tool that was not found'
 rc=0; out=$(with_tools) || rc=$?
 chk 'an install that drops a link exits 0' 0 "$rc"
 [ ! -L "$CLOUD/hcloud" ] && ok || bad 'the link outlived its tool'

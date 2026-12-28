@@ -14,7 +14,7 @@
 #
 # Usage:
 #   bash scripts/install-hov-guard-rm.sh [--if-stale|--check] [--best-effort] [--if-wanted]
-#                                        [--dir PATH] [--decide PATH] [--repo PATH] [--go PATH]
+#                                        [--keep-links] [--dir PATH] [--decide PATH] [--repo PATH] [--go PATH]
 set -euo pipefail
 
 # The same list as cloudTools in tools/hov-guard/redirects/cloud.go.
@@ -31,6 +31,7 @@ GO_BIN=${GO:-}
 MODE=if-stale
 BEST_EFFORT=0
 IF_WANTED=0
+KEEP_LINKS=0
 
 usage() {
   cat <<'EOF'
@@ -42,6 +43,8 @@ Options:
   --best-effort  Exit 0 with a skipped message when there is no go to build with
   --if-wanted    Do nothing, and say nothing, unless the rm stand-in is installed already or
                  hov-guard is switched on, here or in the overlay's env file
+  --keep-links   Leave the link of a cloud tool that is not found: for a caller whose PATH may
+                 lack the folder the tool is in
   --dir PATH     Folder that receives `rm` and `git` (default: ~/.local/lib/hov-guard/bin)
   --decide PATH  File the command check is installed as (default: `decide` next to that
                  folder, which is where the hook looks unless HOV_GUARD_DECIDE names another)
@@ -57,6 +60,7 @@ while [ $# -gt 0 ]; do
     --check) MODE=check ;;
     --best-effort) BEST_EFFORT=1 ;;
     --if-wanted) IF_WANTED=1 ;;
+    --keep-links) KEEP_LINKS=1 ;;
     --dir|--decide|--repo|--go)
       [ $# -ge 2 ] || { echo "install-hov-guard-rm: $1 requires a path" >&2; exit 2; }
       case "$1" in --dir) DEST=$2 ;; --decide) DECIDE=$2 ;; --repo) REPO=$2 ;; --go) GO_BIN=$2 ;; esac
@@ -229,7 +233,7 @@ link() {
     fi
     ln -sfn "$DECIDE" "$installed" || return 1
     echo "hov-guard $1: installed ($installed)"
-  elif [ "$installed" -ef "$DECIDE" ]; then
+  elif [ "$KEEP_LINKS" = 0 ] && [ "$installed" -ef "$DECIDE" ]; then
     if [ "$MODE" = check ]; then
       echo "hov-guard $1: STALE ($installed), the tool is gone"
       return 1
