@@ -1,6 +1,6 @@
 {
   "name": "memory-dream",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "description": "Find stale or conflicting notes in Claude Code auto-memory. Review each proposed edit before it’s applied, then test whether Claude finds the right answer more often.",
   "author": {
     "name": "StartupBros / House of Vibe",
