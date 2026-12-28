@@ -122,7 +122,7 @@ func scriptFile(words []string) int {
 
 // house applies the rules to one command.
 func (d *decider) house(run running, sh *shell) {
-	if len(d.rules) == 0 {
+	if len(d.rules) == 0 || d.box {
 		return
 	}
 	words := make([]string, len(run.args))
@@ -147,9 +147,12 @@ func (d *decider) house(run running, sh *shell) {
 				d.ruled(words[i+1], words[i+2:])
 			}
 		}
-	case runners[run.name] || run.name == "source" || run.name == ".":
-		for _, i := range launched(words) {
-			d.ruled(words[i], words[i+1:])
+	default:
+		// Also `uv pip install`, which starts no program: a rule on pip is meant for it.
+		if how, ok := launchers[run.name]; ok && !how.far && !how.text {
+			for _, i := range launched(words) {
+				d.ruled(words[i], words[i+1:])
+			}
 		}
 	}
 }

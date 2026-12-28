@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // What a launcher runs is judged like the same command without it.
@@ -47,6 +48,9 @@ func TestDecideLaunchersLeaveAlone(t *testing.T) {
 		"uv pip uninstall database", "uv tool uninstall terraform", "uv sync", "poetry remove database", "mise install terraform", "mise uninstall terraform@1",
 		"bundle install", "op item list", "doppler secrets", "direnv allow .", "tmux kill-session -t db", "tmux send-keys -t x 'please delete the project (now' Enter",
 		"nix build", "watch 'ls -la'", "cargo run -- git clean", "go run . -- rm -rf /", "tool --note 'terraform destroy' -- x",
+		"docker run --rm img echo dropdb shop", "docker run --rm img echo gh repo delete a/b", "flock /tmp/l echo rm -rf /etc", "watch echo rm -rf /",
+		"strace -f printf 'rm -rf /'", "tmux rename-window 'rm -rf /etc is blocked'", "tmux display-message 'rm -rf / was refused'",
+		"powershell.exe -c \"Write-Host \\\"next: \\`gh repo delete a/b\\` is refused\\\"\"",
 		// Files in a container or a sandbox are not the ones here.
 		"docker exec web rm -rf /var/lib/app", "docker exec web sh -c 'rm -rf /etc && echo x > /etc/passwd'", "docker run --rm img sh -c 'cat a > a; rm -rf ~'",
 		"docker run --rm -v /x:/y img python3 -c 'import shutil; shutil.rmtree(\"/home\")'", "bwrap --tmpfs /home rm -rf /home", "bwrap --tmpfs /home sh -c 'rm -rf /home'",
@@ -74,5 +78,34 @@ func TestDecideWhereTheStandInIsNot(t *testing.T) {
 		if a := underRules(t, "claude", command); a.Rule != rule {
 			t.Errorf("%s: %q instead of %q", command, a.Rule, rule)
 		}
+	}
+}
+
+func TestDecideLaunchersKeepTheRule(t *testing.T) {
+	for _, launcher := range []string{"docker run --rm img ", "flock /tmp/l ", "systemd-run --user --unit x ", "uv run --with a ", "docker exec web "} {
+		if a := underRules(t, "claude", launcher+"gh repo delete a/b --yes"); a.Rule != ruleRepo {
+			t.Errorf("%s: %q", launcher, a.Rule)
+		}
+	}
+}
+
+func TestDecideLaunchersKeepApart(t *testing.T) {
+	for _, command := range []string{
+		// What a container's script names on purpose is not named for the rest.
+		"docker run --rm img sh -c 'HOV_GUARD_REMOVE=shop true'; dropdb -h db.example.com shop",
+		// Files are this machine's again once the container is done.
+		"docker exec web sh -c 'rm -rf /etc'; sudo rm -rf /etc", "bwrap --dev-bind / / true; sudo rm -rf /etc",
+		"vast-ssh 123 sudo rm -rf -- /etc", "vast-ssh 123 rm -rf -- /home/me/data",
+		// A loop is read once more from the folder its first pass ends in.
+		"cd /tmp; for i in 1 2; do flock l sudo rm -rf ./*; cd /; done",
+	} {
+		if a := underRules(t, "claude", command); a.Decision != "deny" {
+			t.Errorf("let through: %s", command)
+		}
+	}
+	chain := strings.Repeat("watch a -- ", 200) + strings.Repeat("doppler run -x ", 200) + strings.Repeat("flock l ", 200)
+	start := time.Now()
+	if a := underRules(t, "claude", chain+"ls"); a.Decision == "deny" || time.Since(start) > time.Second {
+		t.Errorf("a long chain: %q after %s", a.Rule, time.Since(start))
 	}
 }

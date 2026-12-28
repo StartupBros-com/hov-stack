@@ -117,16 +117,17 @@ type decider struct {
 	jobs     []job              // judgements that search the disk, put off until the command is read
 	cleared  []keep.Verdict     // refusals an override in the command let through
 	refusal  atomic.Pointer[answer]
-	box      bool         // the commands read now run in a container: none of its files are here
-	cells    bool         // Python and JavaScript code comes from cells of omp, which have a shell of their own
-	native   bool         // the command was typed in PowerShell itself, with no shell in between
-	brings   bool         // the stand-ins are on PATH only for a command that brings them
-	calls    atomic.Bool  // this one runs a script that names a program with one
-	saves    atomic.Bool  // and one that keeps settings for good, PATH maybe
-	unsure   atomic.Bool  // it deletes a folder that the text does not tell
-	missing  atomic.Bool  // a shell is given a script that cannot be read
-	hears    chan heard   // takes in the scripts the command runs, nil when nobody asks for them
-	scripts  atomic.Int64 // how much of its scripts has been read
+	launched map[*syntax.Word]bool // the words judged as the program of a launcher
+	box      bool                  // the commands read now run in a container: none of its files are here
+	cells    bool                  // Python and JavaScript code comes from cells of omp, which have a shell of their own
+	native   bool                  // the command was typed in PowerShell itself, with no shell in between
+	brings   bool                  // the stand-ins are on PATH only for a command that brings them
+	calls    atomic.Bool           // this one runs a script that names a program with one
+	saves    atomic.Bool           // and one that keeps settings for good, PATH maybe
+	unsure   atomic.Bool           // it deletes a folder that the text does not tell
+	missing  atomic.Bool           // a shell is given a script that cannot be read
+	hears    chan heard            // takes in the scripts the command runs, nil when nobody asks for them
+	scripts  atomic.Int64          // how much of its scripts has been read
 	// open is true until everything the stand-in will not check again has been judged.
 	open atomic.Bool
 }
@@ -357,9 +358,9 @@ func (d *decider) script(text string, sh *shell) {
 	if sh.depth > maxDepth || strings.IndexByte(text, 0) >= 0 {
 		return
 	}
-	outer := sh.src
-	sh.src = text
-	defer func() { sh.src = outer }()
+	outer, launched := sh.src, d.launched
+	sh.src, d.launched = text, nil // a loop in it is read twice, from two folders
+	defer func() { sh.src, d.launched = outer, launched }()
 	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(text), "")
 	if err != nil {
 		var at syntax.ParseError
@@ -1350,7 +1351,7 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 				"`wsl --unregister` deletes a whole WSL distribution and every file in it.", askFirst)
 		} else if winShells[run.name] {
 			d.windows(run)
-			if text := handedToWindows(d.spelled(run)); !d.native && sh.depth < maxDepth && isScript(text) {
+			if text := handedToWindows(d.spelled(run)); !d.native && sh.depth < maxDepth && !strings.Contains(text, "`") && isScript(text) {
 				d.inside(sh, func(in *shell) {
 					defer func(was bool) { d.box = was }(d.box)
 					d.box = true // windows has read what it does to files

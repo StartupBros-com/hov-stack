@@ -186,7 +186,10 @@ func (d *decider) sends(st *syntax.Stmt, run running, sh *shell) bool {
 		}
 	case "vast-ssh": // the number of a machine, and the command behind --
 		if ok = len(args) > 0; ok {
-			script = behind(args[min(len(args), 1+max(0, slices.Index(args, "--"))):])
+			if args = args[1:]; len(args) > 0 && args[0] == "--" {
+				args = args[1:]
+			}
+			script = behind(args)
 		}
 	case "gcloud":
 		end := slices.Index(args, "--")

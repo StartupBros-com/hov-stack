@@ -152,7 +152,7 @@ func (d *decider) boxed(st *syntax.Stmt, c *syntax.CallExpr, run running, words 
 	}
 	at := len(run.args) - words
 	name := path.Base(run.args[at].text)
-	defer func(was func() bool, box bool) { contained, d.box = was, box }(contained, d.box)
+	defer func(was func() bool, box bool, purpose []string) { contained, d.box, d.purpose = was, box, purpose }(contained, d.box, d.purpose)
 	contained, d.box = func() bool { return true }, true
 	in := *sh
 	in.depth++

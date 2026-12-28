@@ -43,7 +43,7 @@ var (
 		"runuser":     {far: true, text: true, skip: ownPath},
 		"sg":          {far: true, text: true},
 		"systemd-run": {far: true, skip: ownPath},
-		"tmux":        {far: true, text: true, skip: ownPath},
+		"tmux":        {verb: "new new-session neww new-window splitw split-window send send-keys respawn-pane respawn-window run run-shell popup display-popup", far: true, text: true, skip: ownPath},
 		"screen":      {far: true, text: true, skip: ownPath},
 		"bwrap":       {far: true, box: true},
 		"firejail":    {far: true, box: true},
@@ -80,40 +80,45 @@ func launched(words []string) (at []int) {
 // The words of its own that a launcher can have in front of a program, at most.
 const ownWords = 40
 
+// from gives the place behind the word that says a program follows, -1 when none does: `uv pip list`.
+func (l launch) from(words []string) int {
+	if l.verb == "" {
+		return 0
+	}
+	for i, w := range words {
+		switch {
+		case slices.Contains(strings.Fields(l.verb), w):
+			return i + 1
+		case strings.HasPrefix(w, "-") || beforeProgram[w] || w == "compose" || w == "container" || i > 0 && strings.HasPrefix(words[i-1], "-"):
+		default:
+			return -1
+		}
+	}
+	return -1
+}
+
 // programs finds the words that may be the program, in what a launcher is handed.
 func (l launch) programs(words []string) (at []int) {
-	from := 0
-	if l.verb != "" {
-		for from < len(words) && !slices.Contains(strings.Fields(l.verb), words[from]) {
-			if !strings.HasPrefix(words[from], "-") && !beforeProgram[words[from]] && words[from] != "compose" && words[from] != "container" && (from == 0 || !strings.HasPrefix(words[from-1], "-")) {
-				return nil // `uv pip list`
-			}
-			from++
-		}
-		from++
-	}
-	if from >= len(words) {
-		return nil
-	}
 	if !l.far {
-		for _, i := range launched(words[from:]) {
-			at = append(at, from+i)
-		}
-		return at
+		return launched(words)
 	}
-	for i := from; i < min(len(words), from+ownWords); i++ {
-		switch w := words[i]; {
-		case i > from && words[i-1] == "--":
+	for i, w := range words[:min(len(words), ownWords)] {
+		switch {
+		case i > 0 && words[i-1] == "--":
 			return append(at, i)
 		case w == "" || strings.HasPrefix(w, "-") || strings.ContainsAny(w, " \t\n="):
 		default:
-			if at = append(at, i); judged(w) {
+			// What follows a program that is known is its own: `flock x echo rm`.
+			if at = append(at, i); judged(w) || ofThisMachine[w] || prints[w] {
 				return at
 			}
 		}
 	}
 	return at
 }
+
+// prints are common programs that do nothing with a command they are given but show or look for it.
+var prints = set("printf egrep fgrep ag awk ls test true false sleep head tail wc sort less more tr cut date stat")
 
 var (
 	// onFiles are programs that lose nothing but files and disks of the system they run on.
@@ -148,40 +153,56 @@ func judged(program string) bool {
 // starts judges what a launcher runs, as if it had been typed without it.
 func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *shell) {
 	how, ok := launchers[run.name]
-	if !ok && !judged(run.name) && !ofThisMachine[run.name] {
+	if len(run.raw) != len(run.args) || sh.depth >= maxDepth || runners[run.name] || run.name == "source" || run.name == "." {
+		return
+	}
+	words := plain(run.args)
+	from := how.from(words)
+	if !ok {
 		// Behind -- of a tool that nothing here knows, a program with a rule is most likely run.
-		i := slices.IndexFunc(run.args, func(a word) bool { return a.known && a.text == "--" }) + 1
-		if ok = i > 0 && i < len(run.args) && run.args[i].known && judged(run.args[i].text); ok {
-			run.args, run.raw = run.args[i:], run.raw[i:]
+		from = slices.Index(words, "--") + 1
+		if from == 0 || from == len(words) || !judged(words[from]) || judged(run.name) || ofThisMachine[run.name] || prints[run.name] {
+			return
 		}
 	}
-	if !ok || runners[run.name] || run.name == "source" || run.name == "." || sh.depth >= maxDepth || len(run.raw) != len(run.args) {
+	if from < 0 || from >= len(words) {
+		return
+	}
+	if line := " " + strings.Join(words, " ") + " "; how.box && offline.MatchString(line) && !strings.Contains(line, " --share-net ") {
 		return
 	}
 	in := *sh
 	in.depth++
 	in.cwd = run.cwd
 	next := running{cwd: run.cwd, skip: cmp.Or(run.skip, how.skip), piped: run.piped, inside: true, other: run.other, away: run.away, boxed: run.boxed || how.box}
-	if next.boxed && !d.box {
+	if next.boxed {
+		defer func(box bool, purpose []string) { d.box, d.purpose = box, purpose }(d.box, d.purpose)
 		d.box = true
-		defer func() { d.box = false }()
 	}
-	words := plain(run.args)
-	if line := " " + strings.Join(words, " ") + " "; how.box && offline.MatchString(line) && !strings.Contains(line, " --share-net ") {
-		return
+	if d.launched == nil {
+		d.launched = map[*syntax.Word]bool{}
+		defer func() { d.launched = nil }()
 	}
-	for _, i := range how.programs(words) {
+	first := func(i int) bool { // one launcher in another gives the same word more than once
+		was := d.launched[run.raw[i]]
+		d.launched[run.raw[i]] = true
+		return !was
+	}
+	for _, i := range slices.Backward(how.programs(words[from:])) { // the likeliest is the last
+		if i += from; strings.ContainsAny(words[i], " \t\n") || !first(i) {
+			continue // a whole command is read below
+		}
 		if dockerLike[run.name] != "" {
 			d.boxed(st, c, run, len(words)-i, sh)
-			continue
+		} else {
+			d.program(st, c, run.args[i:], run.raw[i:], next, &in)
 		}
-		d.program(st, c, run.args[i:], run.raw[i:], next, &in)
 	}
 	if !how.text {
 		return
 	}
-	for _, text := range words {
-		if strings.ContainsAny(text, " \t\n") && isScript(text) {
+	for i, text := range words[from:] {
+		if strings.ContainsAny(text, " \t\n") && first(from+i) && isScript(text) {
 			d.inside(&in, func(in *shell) {
 				in.prefix = next.skip
 				d.script(text, in)

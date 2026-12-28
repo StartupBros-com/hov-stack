@@ -42,6 +42,15 @@ func TestRulesFindTheProgramHoweverItIsStarted(t *testing.T) {
 	}
 }
 
+func TestRulesOnAToolsOwnWords(t *testing.T) {
+	// The words of uv itself count for a rule on acme, a container's do not.
+	for command, held := range map[string]bool{"uv acme deploy --prod": true, "docker exec web acme deploy --prod": false, "docker run --rm img sh -c 'acme deploy --prod'": false} {
+		if a := underRules(t, "codex", command); (a.Rule == ruleHouse) != held {
+			t.Errorf("%q: %+v", command, a)
+		}
+	}
+}
+
 func TestRulesLeaveTextAlone(t *testing.T) {
 	for _, command := range []string{
 		"acme deploy", "acme deploy --prod --dry-run", "acme status --prod", "acme deploy --prod --help", "acme deploy --production",
