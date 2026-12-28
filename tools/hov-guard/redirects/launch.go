@@ -151,7 +151,7 @@ var (
 	onFiles = set("rm find dd cp ddrescue mv chmod chown chgrp rsync git lvm lvreduce lvresize diskutil btrfs")
 	// further are the programs with a rule in decide.go that reach something else, and are in no list of
 	// their own.
-	further = set("terraform tofu hcloud gh supabase rimraf dropdb kubectl oc k3s microk8s mongosh mongo mongorestore curl wget glab http https xh xhs ansible su eval")
+	further = set("terraform tofu hcloud gh supabase rimraf dropdb pg_dropcluster kubectl oc k3s microk8s mongosh mongo mongorestore curl wget glab http https xh xhs ansible su eval")
 )
 
 // offline is a container or a sandbox with no network, which reaches nothing.
@@ -203,7 +203,9 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 	if from < 0 || from >= len(words) {
 		return
 	}
-	if line := " " + strings.Join(words, " ") + " "; how.box && offline.MatchString(line) && !strings.Contains(line, " --share-net ") {
+	line := " " + strings.Join(words, " ") + " "
+	cut := how.box && offline.MatchString(line) && !strings.Contains(line, " --share-net ")
+	if cut && dockerLike[run.name] == "" {
 		return
 	}
 	in := *sh
@@ -223,12 +225,24 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 		d.launched[run.raw[i]] = true
 		return !was
 	}
+	entry := 0
+	if dockerLike[run.name] != "" {
+		entry = slices.Index(words, "--entrypoint") + 1
+	}
+	compose := slices.Contains(words[:from], "compose") || strings.HasSuffix(run.name, "-compose")
 	for _, i := range slices.Backward(how.programs(words[from:])) { // the likeliest is the last
 		if i += from; strings.ContainsAny(words[i], " \t\n") || !first(i) {
 			continue // a whole command is read below
 		}
 		if dockerLike[run.name] != "" {
-			d.boxed(st, c, run, len(words)-i, sh)
+			own, count := run, len(words)-i
+			if entry > 0 && i > entry { // --entrypoint sh image -c '...': any later word may be the image
+				own.args = slices.Insert(slices.Clone(run.args), i+1, run.args[entry])
+				own.raw = slices.Insert(slices.Clone(run.raw), i+1, run.raw[entry])
+			}
+			within := d.container(own, count, compose, sh)
+			within.offline = cut
+			d.boxed(st, c, own, count, within, sh)
 		} else {
 			d.program(st, c, run.args[i:], run.raw[i:], next, &in)
 		}

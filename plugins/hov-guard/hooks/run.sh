@@ -61,15 +61,15 @@ name=hov-guard-$system-$machine
 want=$(sed -n "s/^\([0-9a-f]\{64\}\)  $name\$/\1/p" "$here/programs.sha256")
 agent=${HOV_GUARD_AGENT-}
 [ "$agent" != '' ] || [ "${PLUGIN_DATA-}" != "$CLAUDE_PLUGIN_DATA" ] || agent=codex
+# Plugins are kept in a folder with the name of the marketplace they came from.
+market=hov from=$(printf '%s' "$here" | tr '\\' /) # Windows hands over C:\Users\...
+case $from in */plugins/cache/*/hov-guard/*) from=${from%/hov-guard/*} market=${from##*/} ;; esac
 off='To turn the guard off: '
 case $agent in
   agy) off=$off'agy plugin disable hov-guard' ;;
-  codex)
-    off=$off'codex plugin remove hov-guard@hov'
-    case $here in */hov-codex/hov-guard/*) off=$off-codex ;; esac # the marketplace on the branch codex
-    ;;
-  omp) off=$off'omp plugin uninstall hov-guard@hov' ;;
-  *) off=$off'claude plugin disable hov-guard@hov' ;;
+  codex) off=$off"codex plugin remove hov-guard@$market" ;;
+  omp) off=$off"omp plugin uninstall hov-guard@$market" ;;
+  *) off=$off"claude plugin disable hov-guard@$market" ;;
 esac
 
 say() { # event, message: to the person and to the agent
@@ -100,7 +100,7 @@ fetch() { # seconds it may take
 deletes() { # what the agent typed looks like a delete; its description of the command is not read
   typed=${input#*'"tool_input"'}
   printf '%s' "${typed#*'"CommandLine"'}" | sed -E 's/"description": *"(\\.|[^"\\])*"//g' |
-    grep -Eiq '(^|[^a-z0-9_]|\\[nrt])(rm|dd|mkfs[a-z0-9.]*|[sc]?fdisk|sgdisk|parted|blkdiscard|deletion|shred|wipefs|truncate|rmtree|rmsync|[lpv][gv]remove|(delete|destroy|drop|purge|prune|remove|reset|clean|terminate|uninstall|flush)[a-z]*|down|rb|push|checkout|restore|(terraform|tofu|pulumi)[^;&|]* (apply|up)|repo edit|(rmdir|rd|del|erase) [^;&|]*/[sq]|(rmdir|rd|del|erase|ri) ([^;&|]* )?-r[a-z]*|(clear|format|initialize)-(disk|volume)|diskpart)([^a-z0-9_]|$)|>[^;&|]*(\.ssh/|/dev/([shv]d|xvd|nvme|disk|mapper))'
+    grep -Eiq '(^|[^a-z0-9_]|\\[nrt])(rm|dd|mkfs[a-z0-9.]*|[sc]?fdisk|sgdisk|parted|blkdiscard|deletion|pg_dropcluster|no-backup|shred|wipefs|truncate|rmtree|rmsync|[lpv][gv]remove|(delete|destroy|drop|purge|prune|remove|reset|clean|terminate|uninstall|flush)[a-z]*|down|rb|push|checkout|restore|(terraform|tofu|pulumi)[^;&|]* (apply|up)|repo edit|(rmdir|rd|del|erase) [^;&|]*/[sq]|(rmdir|rd|del|erase|ri) ([^;&|]* )?-r[a-z]*|(clear|format|initialize)-(disk|volume)|diskpart)([^a-z0-9_]|$)|>[^;&|]*(\.ssh/|/dev/([shv]d|xvd|nvme|disk|mapper))'
 }
 
 if [ "$mode" != --hook ]; then

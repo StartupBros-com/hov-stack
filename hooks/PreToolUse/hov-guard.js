@@ -43,7 +43,7 @@ const KEEP_TIMEOUT_MS = 9000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
-const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
+const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|pg_dropcluster|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
 // A tool or a web API that no line below names: a word that ends something, and a thing
 // that holds data (services.go has the same lists). DROPS covers names run together, as in
@@ -77,17 +77,18 @@ function shapes(command, cwd) {
     || (/\b(terraform|tofu)\b/.test(command) && /destroy|apply/.test(command))
     || (/\bhcloud\b/.test(command) && /\b(delete|rebuild|disable-protection)\b/.test(command))
     || (/\b(aws|gcloud|gsutil|bq|az|kubectl|oc|k3s|microk8s|helm|pulumi|cdk|cdktf|serverless|sls|eksctl|doctl|vercel|vc|fly|flyctl|heroku|wrangler|netlify|ntl|firebase|railway|neon|neonctl|turso|pscale|atlas|influx|clickhouse|clickhouse-client|cqlsh|snowsql|cockroach|terragrunt|sam|eb|amplify|copilot|sst|rclone|s3cmd|s5cmd|mc|mcli|azcopy|borg|velero|argocd|etcdctl|runpodctl|mysqladmin|mariadb-admin|redis-cli|valkey-cli|keydb-cli|mongosh|mongo|mongorestore)\b/.test(command)
-      && /delet|destroy|remov|terminat|uninstall|purge|flush|drop|truncat|reset|empty|close-account|update|complete|\b(sync|rm|rb|r|d|del|un|down|dn)\b/i.test(command))
+      && /delet|destroy|remov|terminat|uninstall|purge|flush|drop|truncat|reset|empty|close-account|update|complete|\b(sync|rm|rb|r|d|del|unlink|un|down|dn)\b/i.test(command))
     || (/\bgh\b/.test(command) && repoThenDelete(command))
     || (/\bgh\b/.test(command) && /\bapi\b/.test(command) && /delete/i.test(command))
     || (/\b(docker|podman|nerdctl)\b/.test(command) && volumesToo(command))
-    || (/\bsupabase\b/.test(command) && /\b(reset|delete|push|down|query|unset|rm)\b/.test(command))
+    || (/\bsupabase\b/.test(command) && /\b(reset|delete|push|down|query|unset|rm|no-backup)\b/.test(command))
+    || (/\b(doppler|circleci|mailchimp|mailgun|discord(?:app)?)\b/.test(command) && /delete/i.test(command))
     || (/\bgh\b/.test(command) && /\b(issue|gist|release)\b/.test(command) && /\bdelete\b/.test(command))
     || (/\bgh\b/.test(command) && /visibility|\bprivate=/i.test(command))
     || (/\bgh\b/.test(command) && /\.env\b|\.netrc|\.pgpass|\.git-credentials|credentials\.json|\.npmrc|\.pypirc|\.ssh\/|\.aws\/|\/shadow\b/.test(command))
     || (/\bcurl\b/.test(command) && /DELETE/i.test(command) && /\bgithub\b/i.test(command))
     || (/\bcurl\b/.test(command) && /DELETE|rebuild/i.test(command) && /\bhetzner\b/i.test(command))
-    || /\bdropdb\b/.test(command)
+    || /\b(dropdb|pg_dropcluster)\b/.test(command)
     || (/\b(prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|sequelize-cli|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b/.test(command)
       && /reset|push|flush|drop|purge|setup|:load|truncate|replant|fresh|refresh|wipe|downgrade|undo|rollback|clean/.test(command))
     || /\b(lvremove|vgremove|pvremove|lvreduce|lvresize)\b/.test(command)
