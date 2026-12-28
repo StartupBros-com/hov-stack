@@ -1999,6 +1999,8 @@ class AwsListing(unittest.TestCase):
             rows, doc = self.rows(code=1)
             self.assertIn("i-old", rows)
             self.assertTrue(doc["errors"])
+        self.write("aws.json", {**self.answers, "us-east-1 describe-regions": {}})
+        self.assertIn("no list of regions", self.rows(code=1)[1]["errors"][0])
 
     def test_the_bill_is_the_whole_account_by_service(self):
         def group(service, usd, unit="USD"):

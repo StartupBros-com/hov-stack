@@ -1058,7 +1058,13 @@ def aws_cpu(venue, region, machine):
 
 def aws_resources(venue):
     """Machines, disks and snapshots in the venue's `regions`, or in every region the account has on."""
-    regions = venue.get("regions") or [r["RegionName"] for r in aws_read(venue, "us-east-1", "ec2", "describe-regions")["Regions"]]
+    regions = venue.get("regions")
+    if not regions:
+        answer = aws_read(venue, "us-east-1", "ec2", "describe-regions")
+        try:
+            regions = [r["RegionName"] for r in answer["Regions"]]
+        except (LookupError, TypeError) as exc:
+            raise RuntimeError(f"no list of regions in the answer ({type(exc).__name__}: {exc})") from exc
     found, errors, running = [], [], []
 
     def ask(fn, *args):
