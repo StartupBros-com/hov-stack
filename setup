@@ -1647,7 +1647,7 @@ agy_guard_row() {  # agy_guard_row run|check
     "$version") row agy-guard ok "hov-guard $version" ;;
     off) row agy-guard disabled "hov-guard is turned off in agy (your choice; to turn it on again: agy plugin enable hov-guard)" ;;
     unreadable) row agy-guard skipped "could not read 'agy plugin list --json': update agy, then re-run ./setup" ;;
-    *) row agy-guard missing "agy has ${have:-no hov-guard}, not $version: run ./setup, or agy plugin install $HOV_STACK/plugins/hov-guard" ;;
+    *) row agy-guard missing "hov-guard $version is not in agy, which has ${have:-none}: run ./setup, or agy plugin install $HOV_STACK/plugins/hov-guard" ;;
   esac
 }
 agy_guard_version() {  # what agy has: a version, off, unreadable, or nothing
