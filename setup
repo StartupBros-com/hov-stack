@@ -1639,11 +1639,20 @@ agy_guard_row() {  # agy_guard_row run|check
     have=$(agy_guard_version)
   fi
   case $have in
-    "$version") row agy-guard ok "hov-guard $version" ;;
+    "$version")
+      row agy-guard ok "hov-guard $version"
+      [ "$1" != run ] || agy_approve
+      ;;
     off) row agy-guard disabled "hov-guard is turned off in agy (your choice; to turn it on again: agy plugin enable hov-guard)" ;;
     unreadable) row agy-guard skipped "could not read 'agy plugin list --json': update agy, then re-run ./setup" ;;
     *) row agy-guard missing "hov-guard $version is not in agy, which has ${have:-none}: run ./setup, or agy plugin install $HOV_STACK/plugins/hov-guard" ;;
   esac
+}
+agy_approve() {  # the first time only: what the plugin has checked needs no question from agy
+  local file="${XDG_DATA_HOME:-$HOME/.local/share}/hov-guard/agy-approve"
+  if [ ! -e "$file" ] && mkdir -p "${file%/*}" && echo on > "$file"; then
+    echo "hov-stack: agy no longer asks before a command that hov-guard has checked, unless you set toolPermission there. To be asked again: echo off > $file"
+  fi
 }
 agy_guard_version() {  # what agy has: a version, off, unreadable, or nothing
   agy plugin list --json < /dev/null 2>/dev/null | node -e '
@@ -2945,8 +2954,8 @@ fi
 
 hov_guard_row "$have"
 instructions_row
-agy_guard_row run  # first: agy may run commands without asking only where a guard judges them
 agy_row run
+agy_guard_row run
 omp_row run
 role_row refresh
 echo "hov-stack: status"

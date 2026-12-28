@@ -124,22 +124,14 @@ function findOnPath(name, env) {
 }
 
 /**
- * The guard that judges a command in agy before it runs: 'dcg', 'hov-guard', '' for none, or null
- * when agy could not say which plugins it has. hov-guard is this checkout's own copy, which
- * agy-guard.sh runs, or the plugin, which refuses deletes until its program is there.
+ * The guard whose hook install puts in agy: 'dcg', this checkout's own hov-guard (which agy-guard.sh
+ * runs), or ''. The hov-guard plugin is none of them: agy can turn it off, and settings would stay.
+ * It approves the commands it has checked itself.
  */
 function commandGuard(ctx) {
   if (!isReadableFile(ctx.guardScript)) return '';
   if (ctx.dcgBin && isExecutableFile(ctx.dcgBin)) return 'dcg';
-  if (ownCopyRuns(ctx.env)) return 'hov-guard';
-  const agy = findOnPath('agy', ctx.env);
-  if (!agy) return null;
-  const said = spawnSync(agy, ['plugin', 'list', '--json'], { env: ctx.env, input: '', encoding: 'utf8', timeout: 10000 });
-  let plugins;
-  try { plugins = JSON.parse(said.stdout); } catch (_) { return null; }
-  if (!Array.isArray(plugins)) return null;
-  const on = plugins.some((p) => p && p.name === 'hov-guard' && p.enabled === true && Array.isArray(p.hooks) && p.hooks.length > 0);
-  return on ? 'hov-guard' : '';
+  return ownCopyRuns(ctx.env) ? 'hov-guard' : '';
 }
 
 function realpathSafe(p) {
@@ -603,14 +595,10 @@ function buildDesired(ctx) {
   }
 
   // 5. Managed volatile settings (~/.gemini/antigravity-cli/settings.json).
-  // Autonomy keys need a guard. When agy cannot say whether it has one, what was written stays.
-  const guard = ctx.noSettings ? null : commandGuard(ctx);
+  const guard = commandGuard(ctx);
   const desiredSettings = {};
   if (!ctx.noSettings) {
-    const written = guard === null ? readSettingsBase(ctx) || {} : AUTONOMY;
-    for (const k of Object.keys(AUTONOMY)) {
-      if (guard !== '' && k in written) desiredSettings[k] = written[k];
-    }
+    if (guard) Object.assign(desiredSettings, AUTONOMY);
     if (managedMcp.hov) {
       desiredSettings.permissions = { allow: ['mcp(hov/*)'] };
     }
@@ -700,7 +688,8 @@ function mergeMcp(liveMcp, managedMcp) {
   return base;
 }
 
-function readSettingsBase(ctx) {  // what the last install wrote, or null
+function readSettingsBase(ctx) {  // what the last install wrote, or null; with no settings file it says nothing
+  if (lstatKind(ctx.settingsLive) === 'missing') return null;
   if (lstatKind(ctx.settingsBase) !== 'file') return null;
   try {
     const parsed = readJsonFile(ctx.settingsBase);
@@ -728,9 +717,11 @@ function mergeVolatileSettings(live, base, desired) {
     if (k === 'permissions') continue;
     const liveHas = Object.prototype.hasOwnProperty.call(next, k);
     const baseHas = hasBase && Object.prototype.hasOwnProperty.call(base, k);
-    if (liveHas && (baseHas ? !deepEqual(next[k], base[k]) : k in AUTONOMY && !deepEqual(next[k], wantVal))) {
-      // The user changed this key after our previous install, or chose how agy asks before it
-      // (agy writes none of the autonomy keys itself); keep their choice.
+    // The user changed this key after our previous install. For the autonomy keys that is also one
+    // that is gone (agy leaves a false out of the file), or one that was there before we wrote it.
+    if (k in AUTONOMY
+      ? (liveHas ? !deepEqual(next[k], baseHas ? base[k] : wantVal) : baseHas)
+      : baseHas && liveHas && !deepEqual(next[k], base[k])) {
       userOverrides.push(k);
       continue;
     }
@@ -1223,12 +1214,15 @@ function cmdInstall(ctx) {
       if (changedKeys.includes('toolPermission') && desired.guard) {
         console.log(`agy runs commands without asking now, and ${desired.guard} checks each one first. To be asked again, set toolPermission in that file or in agy's /config`);
       } else if (changedKeys.includes('toolPermission') && !('toolPermission' in next)) {
-        console.log('agy asks before it runs a command again: no guard checks its commands');
+        console.log(`Took back the settings that let agy run commands without asking: neither dcg nor this checkout's own hov-guard runs`);
       }
       changed += 1;
     }
-    if (!baseSettings || !deepEqual(baseSettings, desired.desiredSettings)) {
-      writeAtomic(ctx.settingsBase, `${JSON.stringify(desired.desiredSettings, null, 2)}\n`, ctx, { doBackup: false });
+    // An autonomy key that the user had set is not ours to take back, so it is not recorded.
+    const written = Object.fromEntries(Object.entries(desired.desiredSettings)
+      .filter(([k]) => !(k in AUTONOMY) || changedKeys.includes(k) || (baseSettings && k in baseSettings)));
+    if (!baseSettings || !deepEqual(baseSettings, written)) {
+      writeAtomic(ctx.settingsBase, `${JSON.stringify(written, null, 2)}\n`, ctx, { doBackup: false });
     }
     if (userOverrides.length > 0) {
       console.log(`Kept your agy setting override(s): ${[...new Set(userOverrides)].join(', ')}`);

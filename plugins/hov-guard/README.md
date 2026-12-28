@@ -49,11 +49,19 @@ omp plugin install hov-guard@hov
 agy plugin install https://github.com/StartupBros-com/hov-stack/tree/main/plugins/hov-guard
 ```
 
+If `agy` asks before each command, you can have hov-guard answer for you. It then approves the commands it has checked and lets through. `agy` still follows your own permission rules, and it asks again when you turn the plugin off:
+
+```bash
+mkdir -p ~/.local/share/hov-guard && echo on > ~/.local/share/hov-guard/agy-approve
+```
+
+`off` in that file turns it off. So does a `toolPermission` in `agy`'s own settings, which decides there.
+
 In a Claude Code session that was already open, the first command that looks like a delete downloads the program. From then on hov-guard checks what the agent types there, but not what a script calls.
 
 It runs on Linux, macOS and Windows, in WSL or without it. On Windows it needs [Git for Windows](https://git-scm.com/downloads/win), which Claude Code uses as its shell there, and it was tried there with Claude Code and the engine of Claude Desktop only. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
 
-If you install the whole harness with `./setup`, it installs this plugin in Claude Code and in `agy`, and `hov-omp` loads it from there. The harness also holds a copy of its own that is off. Where you built that and turned it on for every agent (`HOV_GUARD_COMMANDS=on` in your overlay's `env` file), `./setup` leaves the plugin out and says so.
+If you install the whole harness with `./setup`, it installs this plugin in Claude Code and in `agy`, turns on the approval there, and `hov-omp` loads it from there. The harness also holds a copy of its own that is off. Where you built that and turned it on for every agent (`HOV_GUARD_COMMANDS=on` in your overlay's `env` file), `./setup` leaves the plugin out and says so.
 
 ## What differs between the agents
 
