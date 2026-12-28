@@ -236,11 +236,18 @@ func (r *removal) configuration(commit string) (hcl.Files, error) {
 		}
 		at[fields[2]] = append(at[fields[2]], folder)
 	}
+	unread := func(blob string) {
+		r.blobs[blob] = []hcl.Block{hcl.Unread}
+		for _, folder := range at[blob] {
+			files[folder] = append(files[folder], hcl.Unread)
+		}
+	}
 	out := ""
 	if len(ask) > 0 {
 		out, err = r.git(strings.Join(ask, "\n"), "cat-file", "--batch")
 	}
-	if err != nil { // it stops at the first file that a partial clone does not have
+	// At a file that a partial clone does not have, git 2.43 stops and 2.56 says "missing".
+	if err != nil {
 		all, _ := r.git("", "rev-list", "--objects", "--no-walk", "--missing=print", commit, "--")
 		lacks := map[string]bool{}
 		for _, line := range strings.Split(all, "\n") {
@@ -250,10 +257,7 @@ func (r *removal) configuration(commit string) (hcl.Files, error) {
 		}
 		ask = slices.DeleteFunc(ask, func(blob string) bool {
 			if lacks[blob] {
-				r.blobs[blob] = []hcl.Block{hcl.Unread}
-				for _, folder := range at[blob] {
-					files[folder] = append(files[folder], hcl.Unread)
-				}
+				unread(blob)
 			}
 			return lacks[blob]
 		})
@@ -270,6 +274,11 @@ func (r *removal) configuration(commit string) (hcl.Files, error) {
 	for len(out) > 0 {
 		head, rest, _ := strings.Cut(out, "\n")
 		fields := strings.Fields(head)
+		if len(fields) == 2 && fields[1] == "missing" {
+			unread(fields[0])
+			out = rest
+			continue
+		}
 		if len(fields) != 3 {
 			return nil, fmt.Errorf("git cat-file said %q", head)
 		}
