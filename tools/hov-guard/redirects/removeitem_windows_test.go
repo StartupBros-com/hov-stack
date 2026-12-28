@@ -304,6 +304,7 @@ func TestHiddenDeletes(t *testing.T) {
 			`Remove-Item -Recurse @('dist', "build")`, `if ((Remove-Item -Recurse dist) -eq $null) { git status }`, `Remove-Item dist -Recurse:$false`, `Remove-Item dist -Recurse -Confirm:$false`, `Remove-Item dist\* -Recurse -Filter "a b"`,
 			`Remove-Item '@scope' -Recurse`, `bash sure.sh`, `npm run tidy`, `bash -c 'rm -rf dist'`, `Import-Module Pester`,
 			`.\list.ps1`, `bash own.sh`, `bash root.sh`, `bash --version; git --version`, `sh --help`, `git commit -m "replace (iex) call; iex is gone"`, `rg -n "(iex|Invoke-Expression)" .`, `.\gradlew build`, `node gone.js`,
+			`wsl -d Ubuntu -e bash /mnt/c/gone.sh`, `Start-Job { wsl.exe -d Ubuntu -e bash "/mnt/c/gone.sh" }`, `wsl bash -c 'rm -rf "$x"'`, `ssh box bash gone.sh`,
 		} {
 			if given(mode, command) {
 				t.Errorf("%s: %s: asks about an ordinary command", mode, command)

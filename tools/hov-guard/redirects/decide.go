@@ -983,6 +983,7 @@ var wrappers = map[string]wrapper{
 	"builtin": {same: true},
 	"exec":    {short: "a"},
 	"nohup":   {},
+	"sshpass": {short: "pfdP"},
 	"nice":    {short: "n", long: []string{"--adjustment"}},
 	"ionice":  {short: "cn", long: []string{"--class", "--classdata"}},
 	"timeout": {short: "sk", long: []string{"--signal", "--kill-after"}, lead: 1},
@@ -1208,6 +1209,11 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		return
 	}
 	defer func() { d.busy = d.busy || writesPlan(run) }()
+	if name := strings.ToLower(run.name); winShells[name] || winTools[name] {
+		run.name = name // Windows finds a program in any case
+	} else if name == "wsl.exe" {
+		run.name = "wsl"
+	}
 	if d.hears != nil {
 		d.callsTools(st, run, sh)
 	} else if d.brings && !d.calls.Load() && d.callsTools(st, run, sh) {
@@ -1215,9 +1221,6 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	}
 	if d.away {
 		run.skip = "" // the stand-in is on this machine
-	}
-	if name := strings.ToLower(run.name); winShells[name] || winTools[name] || name == "wsl.exe" {
-		run.name = name // Windows finds a program in any case
 	}
 	d.house(run, sh)
 	written := sh.written(st)
@@ -1230,6 +1233,9 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	}
 	for _, w := range run.named {
 		d.meant(d.filled(w, sh))
+	}
+	if d.sends(st, run, sh) {
+		return
 	}
 	switch {
 	case run.name == "cd" || run.name == "pushd" || run.name == "popd":
@@ -1298,8 +1304,6 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		if !d.away {
 			d.rsync(run)
 		}
-	case run.name == "ssh":
-		d.ssh(st, run, sh)
 	case run.name == "ansible":
 		d.ansible(st, run, sh)
 	case run.name == "git":
@@ -1325,7 +1329,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 			run.name, run.args, run.raw = run.args[i].text, run.args[i+1:], run.raw[i+1:]
 			d.inline(st, run, sh)
 		}
-	case run.name == "wsl" || run.name == "wsl.exe" || winShells[run.name]:
+	case run.name == "wsl" || winShells[run.name]:
 		// A Windows shell is handed the command as text: `powershell.exe -c "wsl ..."`.
 		unregisters := hasWord(run.args, "--unregister")
 		if winShells[run.name] {
