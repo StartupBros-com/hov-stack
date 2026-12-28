@@ -2258,12 +2258,30 @@ class NotebookPlacement(unittest.TestCase):
 
     def test_two_launchers_one_push(self):
         args = pool.build_parser().parse_args([*self.base, '--detach', '--', 'python3', 'model.py'])
-        def launch(_):
-            return pool.cmd_run(args)
+        pushing, release = threading.Event(), threading.Event()
+        def delayed(v, *argv, **kw):
+            if argv[1] == 'push':
+                pushing.set()
+                self.assertTrue(release.wait(10))
+            elif argv[1] == 'status' and not release.is_set():
+                record = json.loads((self.d / 'kaggle/example/case1.json').read_text())
+                self.assertEqual(argv[2], record['kernel'] + '/1')
+                raise pool.kaggle.Unavailable('not visible yet')
+            return self.vendor(v, *argv, **kw)
+        self.calls.side_effect = delayed
         with concurrent.futures.ThreadPoolExecutor(2) as workers, mock.patch.object(pool, '_emit_job', side_effect=lambda d, *_: d):
-            docs = list(workers.map(launch, range(2)))
+            first = workers.submit(pool.cmd_run, args)
+            try:
+                self.assertTrue(pushing.wait(10))
+                second = workers.submit(pool.cmd_run, args).result(timeout=10)
+                self.assertEqual(second['state'], 'unknown')
+            finally:
+                release.set()
+            self.assertEqual(first.result()['kernel'], second['kernel'])
+            recovered = pool.cmd_run(args)
         self.assertEqual(len(self.pushes), 1)
-        self.assertEqual(docs[0]['kernel'], docs[1]['kernel'])
+        self.assertEqual(recovered['kernel'], second['kernel'])
+        self.assertEqual(recovered['state'], 'starting')
 
 
 class ComputePoolColab(unittest.TestCase):
