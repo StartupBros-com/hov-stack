@@ -1,3 +1,3 @@
 ## Highlights
 
-- Look for an hourglass beside token-eater. The plugin description now explains how to run maintenance without hov-router.
+- Look for an hourglass beside token-eater. The listing and README show how to install it and run maintenance without hov-router.

@@ -2,9 +2,13 @@
 
 Got AI credit that expires unused? token-eater puts it to work on maintenance your repos actually need.
 
+Install it in Claude Code:
+
+```text
+/plugin install token-eater --marketplace StartupBros-com/hov-stack
 ```
-/token-eater
-```
+
+Run `/token-eater` with hov-router, or `/token-eater manual` to choose a CLI you're already signed in to. Both use credits and send code to the provider you choose.
 
 ## What a run does
 
