@@ -2626,7 +2626,8 @@ def cmd_ls(args):
         print("Before scaling: `compute-pool ls --days 3` adds posted Vast, Azure and AWS charges, including model calls.")
     if idle:
         print(f"Idle now: {idle} running vast rental(s) billing ${idle_burn:.2f}/h read GPU 0% and CPU under half "
-              "of one core.")
+              "of one core. That is one short look, and a program between two batches reads the same: look again in a minute "
+              "before you end one.")
     few = [r for r in rows if r["underused"]]
     if few:
         paid = sum(r["usd_per_hour"] or 0.0 for r in few)
