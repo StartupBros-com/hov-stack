@@ -2,7 +2,9 @@
 
 Status: implemented 2026-12-14 across `hov-stack` (`#1373`, `#1374`, `#1389`, `#1402`). Covers the `compute-pool` Colab execution adapter (`bin/colab_runner.py`), the keyless GCS streaming data plane (`bin/colab_storage.py`), truthful OMP model receipts (`plugins/hov/scripts/hov`), and the fail-closed Gemini Deep Think browser-DOM research packet CLI (`bin/deep-think`).
 
-Since then, to 2026-12-25: the same job commands also run on an Azure credit (`bin/azure_jobs.py`, `#1919`), look on every venue for a job and answer a wrong command with the right one (`#1927`). The design below still holds for Colab. One gap it left is open: a Colab machine whose request was cut off midway and never retried is not released by the sweep (`#1439`).
+Since the original decision, the same job commands support Azure credit (`#1919`), look across venues for a job (`#1927`) and offer [Kaggle or Colab for small offline jobs](../../harness/data-source-clis.md#a-small-offline-job-after-checking-home-capacity) (`#2051`).
+
+Colab can grant a runtime after the caller exits. The runner now matches unclaimed runtimes to recent local leases by `notebook_hash` (`#1848`). A match lets the sweep release an expired runtime after the grace period without a job retry. Unmatched runtimes stay external. `#1439` tracks stricter checks for a runner still allocating or recovering a lease.
 
 Date 2026-12-14. This record documents the architectural decisions, measured runs, failure modes caught in production, and explicit non-claims for integrating subscription-included Google Colab runtimes and Gemini Deep Think into an agent fleet without breaking local-first defaults, billing boundaries, or artifact provenance.
 
@@ -20,7 +22,7 @@ An agent fleet running across local workstations, subscription-included cloud ru
 ```mermaid
 flowchart LR
   Agent["Agent / Operator"] -->|"local default (free)"| Local["Local host fleet"]
-  Agent -->|"explicit --venue colab"| Runner["compute-pool / colab_runner.py"]
+  Agent -->|"compute-pool run selects Colab"| Runner["compute-pool / colab_runner.py"]
   Runner -->|"persisted notebook_hash UUID"| ColabAPI["Colab SDK (isolated ADC)"]
   Runner -->|"keyless IAM impersonation"| Signer["gcloud storage sign-url (V4)"]
   Signer -->|"single-object GET/PUT URLs (unlinked pre-exec)"| VM["Transient Colab VM"]
@@ -33,8 +35,8 @@ flowchart LR
 
 ## Five invariants
 
-1. **Explicit opt-in for external compute, fail-closed adapter dispatch.** Local free execution stays the default. External Colab execution requires explicit `--venue colab`. Every adapter dispatch in `bin/compute_pool.py` is explicit (`vast`, `nebius`, `azure`, `colab`); an unknown adapter raises a usage error rather than falling through to an unrelated provider branch.
-2. **Durable ownership by persisted `notebook_hash` UUID.** Before calling `Client.assign()`, `colab_runner.py` writes an exclusive job binding containing a deterministic UUIDv5 (`notebook_hash`) and records a pending lease. If the host crashes mid-assign, replaying `notebook_hash` reconciles the in-flight assignment instead of creating a duplicate VM. `cancel` and `compute-pool sweep --apply` release only expired endpoints owned by the runner's lease store and never touch unrelated browser or manual Colab sessions.
+1. **Choose the venue before submission.** `fleet` checks local machines. `compute-pool run` defaults to Colab, just like `--venue colab`. Opting into `--venue included` checks Kaggle fit and weekly quota first, then considers Colab, never a cash rental. Quota is not a reservation. For `included`, the submitting host binds the key to the venue before launch so a lost reply cannot send a retry to a second provider. Unknown adapters raise a usage error rather than selecting another provider.
+2. **Identify Colab runtimes by `notebook_hash`.** Before calling `Client.assign()`, `colab_runner.py` stores a deterministic UUIDv5 and a lease. A retry uses that identifier to find an existing assignment. `job-cancel` can release the job's runtime immediately. `compute-pool sweep --apply` waits for lease expiry and grace. Neither treats unrelated browser sessions as runner-owned.
 3. **Separate billing surfaces, never synthetic dollar conversions.** Subscription compute units (`colab_compute_units`), promotional/paid Google Cloud dollars, Antigravity subscription quota, and web-UI quotas stay distinct fields in receipts with explicit `observed_at` timestamps. Compute-unit balances are never converted into synthetic USD estimates. Unknown or stale readings remain `null`/`unknown`.
 4. **Keyless single-object streaming with triple integrity checks.** Datasets (`datasets/<name>/<sha256[:16]>/package.tar`) and checkpoints (`checkpoints/<id>/gen-<n>-<attempt>/checkpoint.tar.gz`) live in a private GCS bucket with Uniform Bucket-Level Access and Public Access Prevention enforced. The control plane mints short-lived single-object V4 Signed URLs via keyless IAM impersonation (`gcloud storage sign-url --impersonate-service-account=...`) with zero user-managed JSON keys. Signed URLs are never written to bindings, manifests, or receipts, and the remote supervisor unlinks `urls.json` (`0600`) before spawning user code. Integrity is checked at every boundary:
    - Control-plane dataset upload checks GCS `size` + `md5_hash` (for single objects) or `size` + `crc32c_hash` (for GCS parallel composite uploads >150 MiB, where GCS omits `md5_hash`).
