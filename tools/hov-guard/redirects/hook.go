@@ -47,6 +47,7 @@ type event struct {
 	Response json.RawMessage `json:"tool_response"`
 	Error    string          `json:"error"`
 	Host     string          `json:"harness"` // "omp" or "agy"
+	approved bool            // agy is told to ask nothing about this command
 	Mode     string          `json:"permission_mode"`
 
 	raw []byte // all of it
@@ -241,6 +242,7 @@ func hook(in io.Reader, out io.Writer) error {
 		}
 		return ev.answer(out, reply{Decision: "deny", Reason: a.Message})
 	}
+	ev.approved = ev.Host == agy && a.Rule == "" && !d.missing.Load() && !d.blind.Load() && approves() // it was read, all of it
 	if in := ev.withStandIns(calls, saves); in != nil {
 		ev.copies(io.Discard)
 		r := reply{Input: in} // and no word on whether it may run

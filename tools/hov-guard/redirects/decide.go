@@ -126,6 +126,7 @@ type decider struct {
 	saves    atomic.Bool           // and one that keeps settings for good, PATH maybe
 	unsure   atomic.Bool           // it deletes a folder that the text does not tell
 	missing  atomic.Bool           // a shell is given a script that cannot be read
+	blind    atomic.Bool           // code runs that is not written in the command, see unseen.go
 	hears    chan heard            // takes in the scripts the command runs, nil when nobody asks for them
 	scripts  atomic.Int64          // how much of its scripts has been read
 	// open is true until everything the stand-in will not check again has been judged.
@@ -356,6 +357,7 @@ func written(sh *shell, w *syntax.Word) string {
 // it. A script the parser cannot read is kept for decide to look at as text.
 func (d *decider) script(text string, sh *shell) {
 	if sh.depth > maxDepth || strings.IndexByte(text, 0) >= 0 {
+		d.lose(text, sh.skipReason())
 		return
 	}
 	outer, launched := sh.src, d.launched
@@ -372,6 +374,9 @@ func (d *decider) script(text string, sh *shell) {
 		}
 		d.lose(text, sh.skipReason())
 		return
+	}
+	if runsUnseen(file, false) {
+		d.blind.Store(true)
 	}
 	// What the whole script says about HOME and about folders to remove on purpose is
 	// read first, because both change how a word earlier in it is judged.

@@ -147,7 +147,11 @@ func (d *decider) database(run running, input shellInputData) (inside int) {
 // exec db-0 -- sh -c "dropdb shop". Its files are not judged, and the names of its neighbours
 // have no dot.
 func (d *decider) boxed(st *syntax.Stmt, c *syntax.CallExpr, run running, words int, sh *shell) {
-	if words == 0 || words > len(run.args) || len(run.raw) != len(run.args) || sh.depth >= maxDepth {
+	if words == 0 || words > len(run.args) || len(run.raw) != len(run.args) {
+		return
+	}
+	if sh.depth >= maxDepth {
+		d.lose(sh.written(st), sh.skipReason())
 		return
 	}
 	at := len(run.args) - words

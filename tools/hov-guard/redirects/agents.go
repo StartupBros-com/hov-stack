@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"runtime"
 	"strings"
 
@@ -45,6 +48,7 @@ func fromAgy(raw []byte) (ev event, ok bool) {
 			Name string `json:"name"`
 			Args struct {
 				Command string `json:"CommandLine"`
+				Cwd     string `json:"Cwd"` // where this one runs, when that is not the agent's folder
 				Daemon  bool   `json:"IsDaemon"`
 				Path    string `json:"Path"`
 			} `json:"args"`
@@ -62,15 +66,24 @@ func fromAgy(raw []byte) (ev event, ok bool) {
 	switch in.Call.Name {
 	case "run_command":
 		ev.Tool, ev.Input.Command, ev.Input.Goes = "Bash", in.Call.Args.Command, in.Call.Args.Daemon
+		if filepath.IsAbs(in.Call.Args.Cwd) {
+			ev.Cwd = in.Call.Args.Cwd
+		} else {
+			ev.Cwd = filepath.Join(ev.Cwd, in.Call.Args.Cwd)
+		}
 	case "write_file", "edit_file":
 		ev.Tool, ev.Input.File = "Write", in.Call.Args.Path
 	}
 	return ev, true
 }
 
-// toAgy is the answer in agy's form. A command that may run is left to agy's own permissions.
+// toAgy is the answer in agy's form. A command that may run is left to agy's own permissions,
+// or approved where the user has asked for that.
 func (ev event) toAgy(r reply) map[string]any {
 	said := map[string]any{}
+	if ev.approved {
+		said["decision"] = "auto_approve"
+	}
 	switch {
 	case r.Decision == "deny":
 		said["decision"], said["reason"] = "deny", r.Reason
@@ -200,6 +213,20 @@ func (ev event) silent(out io.Writer) error {
 	if ev.Host != agy {
 		return nil
 	}
-	_, err := io.WriteString(out, "{}\n")
-	return err
+	return json.NewEncoder(out).Encode(ev.toAgy(reply{}))
+}
+
+// approves is whether agy shall not ask about a command that was read and may run: there is an
+// "on" in this file, and agy's own settings, where the user can choose too, hold no toolPermission.
+func approves() bool {
+	on, err := os.ReadFile(filepath.Join(os.Getenv("CLAUDE_PLUGIN_DATA"), "agy-approve"))
+	if err != nil || strings.TrimSpace(string(on)) != "on" {
+		return false
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	settings, err := os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"))
+	return errors.Is(err, fs.ErrNotExist) || err == nil && !bytes.Contains(settings, []byte(`"toolPermission"`))
 }
