@@ -79,7 +79,7 @@ A guard does well on its own tests by nature: they are what it was built to pass
 
 Most of that is on purpose, to stay out of the way. If you want it refused, use DCG with its packs.
 
-That lead comes from about fifty packs for single services: search engines, backup tools, clouds, GitLab, queues. They are not what stops the everyday work above. Of the 27 ordinary commands DCG stopped there, 17 were stopped by its own rules for files and Git. The packs cost something once an agent works with those services: 24 of 80 ordinary commands in the second table, nearly all of them by a pack.
+That lead comes from about fifty packs for single services: search engines, backup tools, clouds, GitLab, queues. They cost little on the everyday work above: DCG stops 18 of those 97 ordinary commands without any packs, and 27 with all of them. They cost more once an agent works with hosted services, where it goes from 1 of 80 to 24.
 
 **cc-safety-net's.** 2,384 commands, without those it refuses for another reason than loss. 243 of the ones it calls dangerous take something here. Many are spellings of the same few commands. Its own 243 of 243 is what you would expect on its own tests, and what counts as ordinary here is its verdict too.
 
