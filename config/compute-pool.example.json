@@ -68,7 +68,7 @@
       "rents": "CPU VMs and GPU jobs (A100, T4) today; GPU VMs, Spot and pay-as-you-go, once the GPU quota is raised",
       "allowed": "see the subscription's terms",
       "credit": [
-        {"what": "sponsorship credit", "usd": 200, "since": "2026-12-07", "expires": null, "as_of": "2026-12-08", "source": "operator read in the portal"}
+        {"what": "sponsorship credit", "usd": 200, "since": "2026-12-07", "page_at": [0.2, 0.05], "expires": null, "as_of": "2026-12-08", "source": "operator read in the portal"}
       ],
       "missing": ["Spot vCPU quota in the region at least the vCPUs of the size to rent"],
       "notes": "the tool runs az as the agents' identity and takes --exec CMD to run CMD with az signed in"
