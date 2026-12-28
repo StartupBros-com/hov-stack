@@ -2,7 +2,8 @@
 # plan R24). One plugin name per line. harness-vet and rent-check join once the author has
 # run them; until then setup stage 2, the hov-setup skill (plugins/hov-stack/skills/hov-setup),
 # offers them with harness-optimizer. The guided opt-ins (token-eater and the rest) belong to
-# that stage too, so none of these is listed here.
+# that stage too, so none of these is listed here. setup leaves hov-guard out where
+# HOV_GUARD_COMMANDS=on runs this checkout's own copy of it.
 #
 # Consumer: setup's plugin step and `./setup --check`. Gate: tests/repo/setup.test.sh
 # checks that a fake claude is asked to install each name here once, and that every plugin
@@ -11,3 +12,4 @@ papercut
 skill-tuner
 memory-dream
 design-rails
+hov-guard

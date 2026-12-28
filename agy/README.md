@@ -31,7 +31,13 @@ Autonomy keys in `~/.gemini/antigravity-cli/settings.json`
 (`toolPermission: "always-proceed"`, `allowNonWorkspaceAccess: true`,
 `artifactReviewPolicy: "always-proceed"`) are seeded **only** when both `dcg`
 and `hooks/agy/agy-guard.sh` resolve cleanly. Under `--no-dcg` (or without
-`dcg` installed), those keys are not written.
+`dcg` installed), those keys are not written, also when the hov-guard plugin is
+there: agy goes on asking before it runs a command.
+
+`./setup` installs that plugin in agy from this checkout (`agy plugin list` shows
+it), and again when the checkout has a newer version. It does not where
+`HOV_GUARD_COMMANDS=on` runs the in-tree copy through `agy-guard.sh`, and one you
+turned off stays off.
 
 Personal preferences (`model`, `colorScheme`, `trustedWorkspaces`,
 `altScreenMode`, etc.) are never modified. Public defaults also seed

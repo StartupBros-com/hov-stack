@@ -389,6 +389,40 @@ out=$(HOME="$H/home" CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-w
 assert_contains "$out" "agy" "setup --check with agy shows agy row"
 assert_omits "$out" "agy            missing" "setup --check with agy is not missing"
 
+# hov-guard in agy: installed from this checkout, again when agy's copy is older, never against a "disabled".
+cat >"$H/stub-with-agy/agy" <<'SH'
+#!/bin/sh
+have=$HOME/agy-has
+case "$*" in
+  'plugin list --json') [ ! -f "$HOME/agy-old" ] || { echo 'Error: unknown command'; exit 1; }
+    printf '['; [ ! -f "$have" ] || cat "$have"; echo ']' ;;
+  'plugin install '*) echo "$*" >>"$HOME/agy-calls"
+    printf '{"name":"hov-guard","enabled":true,"version":"%s"}' "$(cat "$3/VERSION")" >"$have" ;;
+  *) echo 1.6.4 ;;
+esac
+SH
+guard_version=$(cat "$REPO/plugins/hov-guard/VERSION")
+agy_setup() {
+  HOME="$H/guard-home" PATH="$H/stub-with-agy:$NODE_DIR:/usr/bin:/bin" HOV_GUARD_COMMANDS="${own:-}" bash "$REPO/setup" "$@" 2>&1
+}
+installs() { grep -c . "$H/guard-home/agy-calls" 2>/dev/null || true; }
+mkdir -p "$H/guard-home"
+own=on
+assert_omits "$(agy_setup)" "agy-guard" "setup leaves agy's hov-guard out where the checkout's own copy is on"
+own=
+assert_contains "$(agy_setup --check)" "agy-guard    missing" "setup --check misses hov-guard in agy"
+assert_contains "$(agy_setup)" "agy-guard    ok       hov-guard $guard_version" "setup installs hov-guard in agy"
+assert_eq "$(cat "$H/guard-home/agy-calls")" "plugin install $REPO/plugins/hov-guard" "agy is given the checkout's plugin"
+agy_setup >/dev/null
+assert_eq "$(installs)" "1" "a rerun installs nothing in agy"
+printf '{"name":"hov-guard","enabled":true,"version":"0.0.1"}' >"$H/guard-home/agy-has"
+agy_setup >/dev/null
+assert_eq "$(installs)" "2" "an older copy in agy is replaced"
+printf '{"name":"hov-guard","enabled":false,"version":"%s"}' "$guard_version" >"$H/guard-home/agy-has"
+assert_contains "$(agy_setup --check)" "agy-guard    disabled" "setup --check names a hov-guard turned off in agy"
+touch "$H/guard-home/agy-old"
+assert_contains "$(agy_setup)" "agy-guard    skipped" "an agy without plugins is a skip"
+
 if [ "$fail" -ne 0 ]; then
   echo "FAILED — agy sync contract: $pass passed, $fail failed" >&2
   exit 1

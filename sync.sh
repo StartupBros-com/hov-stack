@@ -2284,16 +2284,13 @@ install_role_selection() {
   #
   #   backup-harness      writes a SHARED REMOTE branch. Two machines pushing it
   #                       is a real conflict.
-  # It keeps dcg-auto-update (the guard must stay current everywhere) and
-  # tools-auto-update, which the presence gate after this case adds for either
-  # role only where one of its tools is installed.
+  # It keeps dcg-auto-update and tools-auto-update, which the presence gates
+  # after this function add for either role only where there is something to update.
   case "$(profile_role 2>/dev/null || echo unknown)" in
     workstation)
-      _role=workstation
-      _enable="dcg-auto-update.timer" ;;
+      _role=workstation ;;
     satellite)
-      _role=satellite
-      _enable="dcg-auto-update.timer" ;;
+      _role=satellite ;;
     *)
       # FATAL, not a warning. An unrecognised or missing role previously enabled
       # nothing while check() still reported the host as mapped, so a typo on a
@@ -2307,6 +2304,17 @@ install_role_selection() {
       return 1 ;;
   esac
 
+}
+
+install_dcg_gate() {
+  # The nightly dcg update needs a dcg. A host without one runs hov-guard, whose plugin updates
+  # itself; the timer could only fail and page there, every night.
+  _enable=
+  if [ -e "$HOME/.local/bin/dcg" ] || [ -L "$HOME/.local/bin/dcg" ]; then
+    _enable="dcg-auto-update.timer"
+  else
+    echo "  dcg-auto-update.timer: dcg is not installed here, so it stays off; after ./setup --dcg, re-run ./setup --enable-units"
+  fi
 }
 
 install_tools_gate() {
@@ -2830,6 +2838,7 @@ role_steps() {
       install_hygiene_posture
       install_daemon_reload || return 1
       install_role_selection || return 1
+      install_dcg_gate
       install_tools_gate
       install_role_timers || return 1
       [ "$posture_failed" = 0 ] || return 1

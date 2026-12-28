@@ -16,8 +16,9 @@ but not Claude Code's own registry, so bin/hov-omp asks this script. Sources, in
 A folder is listed once, and only when it has .claude-plugin/plugin.json. Output: one folder per
 line, or with --json one object per folder: {"dir", "name", "hooks"}. "hooks" is false for the
 plugin named hov (from any checkout or the marketplace), whose mail delivery
-omp/extension/modules/05-hov-mail.ts carries instead; the guard shim runs the PreToolUse hooks of
-every other listed folder.
+omp/extension/modules/05-hov-mail.ts carries instead, and for hov-guard, which has an "extension"
+for omp that bin/hov-omp loads; the guard shim runs the PreToolUse hooks of every other listed
+folder.
 
   python3 omp/lib/plugin-dirs.py [--json] [--config-dir DIR] [--cwd DIR]
 """
@@ -189,7 +190,13 @@ def main(argv: list[str]) -> int:
         if name is None:
             continue
         seen.add(real)
-        rows.append({"dir": os.path.abspath(folder), "name": name, "hooks": name != "hov"})
+        row = {"dir": os.path.abspath(folder), "name": name, "hooks": name != "hov"}
+        # hov-guard brings an extension for omp, which also checks what a script calls; its
+        # hooks.json beside it would check every command twice.
+        extension = os.path.join(row["dir"], "hooks", "omp.js")
+        if name == "hov-guard" and os.path.isfile(extension):
+            row.update(hooks=False, extension=extension)
+        rows.append(row)
 
     if fmt == "json":
         json.dump(rows, sys.stdout)
@@ -199,6 +206,8 @@ def main(argv: list[str]) -> int:
             sys.stdout.write("K\t" + extract_router_key(settings) + "\n")
             for row in rows:
                 sys.stdout.write("D\t" + row["dir"] + "\t" + ("1" if row["hooks"] else "0") + "\n")
+                if "extension" in row:
+                    sys.stdout.write("X\t" + row["extension"] + "\n")
         else:
             for row in rows:
                 sys.stdout.write(row["dir"] + "\t" + ("1" if row["hooks"] else "0") + "\n")

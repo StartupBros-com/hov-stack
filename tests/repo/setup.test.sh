@@ -99,7 +99,7 @@ ln -s "$(readlink -f "$real_node")" "$WORK/bin/node"
 ln -s "$(readlink -f "$(command -v git)")" "$WORK/bin/git"
 export PATH=$WORK/bin:/usr/bin:/bin
 export HOME=$WORK/home
-unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME HOV_STACK_OVERLAY
+unset CLAUDE_CONFIG_DIR XDG_CONFIG_HOME HOV_STACK_OVERLAY HOV_GUARD_COMMANDS HOV_GUARD_RM
 # The downloader, stubbed so dcg/install.sh never reaches GitHub. Each call is logged. By
 # default it fails the way curl does offline; CURL_MODE=garbage "downloads" junk instead.
 # minisign is a stub too, so install.sh's tool check passes on a host without it; no case
@@ -138,7 +138,7 @@ mem_before=$(cat "$HOME/.claude/projects/-home-someone-app/memory/MEMORY.md" "$H
 cred_before=$(sha256sum < "$HOME/.claude/.credentials.json")
 
 t0=$(date +%s%N)
-bash "$ROOT/setup" > "$WORK/run1.log" 2>&1 || { cat "$WORK/run1.log"; fail "setup exited non-zero"; }
+bash "$ROOT/setup" --dcg > "$WORK/run1.log" 2>&1 || { cat "$WORK/run1.log"; fail "setup --dcg exited non-zero"; }
 t1=$(date +%s%N)
 echo "setup took $(( (t1 - t0) / 1000000 )) ms on a clean HOME"
 sed 's/^/    | /' "$WORK/run1.log"
@@ -639,15 +639,34 @@ grep -q -x -F 'dcg: skipped (--no-dcg). Run ./dcg/install.sh to add it later, th
 grep -q -E '^  dcg +off ' "$WORK/run-nodcg.log" || fail "--no-dcg has no 'dcg off' status row"
 [ -L "$WORK/home-nodcg/.claude/hooks" ] || fail "--no-dcg skipped the links"
 ok "--no-dcg fetches nothing, says dcg was skipped, and still links"
+# A run that names neither: hov-guard is the guard, and dcg is only kept where it is.
+HOME=$WORK/home-new bash "$ROOT/setup" > "$WORK/run-new.log" 2>&1 || { cat "$WORK/run-new.log"; fail "a plain setup exited non-zero"; }
+[ "$(curl_calls)" = "$n" ] || fail "a plain setup tried to download dcg"
+! grep -q -F 'MIT-licensed' "$WORK/run-new.log" || fail "a plain setup showed dcg's licence notice"
+grep -q -E '^  dcg +off +not installed, .*\./setup --dcg adds it$' "$WORK/run-new.log" || { cat "$WORK/run-new.log"; fail "a plain setup has no 'dcg off' row naming --dcg"; }
+! grep -q -F 'its hook was left out' "$WORK/run-new.log" || fail "a plain setup tells you to install dcg"
+HOME=$WORK/home-new bash "$ROOT/setup" --check > "$WORK/check-new.log" 2>&1 || true
+grep -q -E '^  dcg +off ' "$WORK/check-new.log" || { cat "$WORK/check-new.log"; fail "--check wants a dcg nobody asked for"; }
+HOME=$WORK/home-new bash "$ROOT/setup" --check --dcg > "$WORK/check-new.log" 2>&1 || true
+grep -q -E '^  dcg +missing ' "$WORK/check-new.log" || { cat "$WORK/check-new.log"; fail "--check --dcg does not say dcg is missing"; }
+mkdir -p "$WORK/home-new/.local/bin"
+ln -s "$WORK/gone/dcg" "$WORK/home-new/.local/bin/dcg"
+HOME=$WORK/home-new bash "$ROOT/setup" --check > "$WORK/check-new.log" 2>&1 || true
+grep -q -E '^  dcg +missing ' "$WORK/check-new.log" || { cat "$WORK/check-new.log"; fail "--check says nothing of a dcg link that leads nowhere"; }
+HOME=$WORK/home-new bash "$ROOT/setup" > "$WORK/run-new.log" 2>&1 || { cat "$WORK/run-new.log"; fail "a run over a broken dcg link exited non-zero"; }
+[ "$(curl_calls)" = "$((n + 1))" ] || fail "a run over a broken dcg link did not try to install dcg again"
+rc=0; HOME=$WORK/home-new bash "$ROOT/setup" --dcg --no-dcg > "$WORK/run-new.log" 2>&1 || rc=$?
+[ "$rc" = 2 ] || fail "--dcg with --no-dcg exited $rc, not 2"
+ok "a plain run and --check leave dcg out; --dcg asks for it, and a dcg that broke is installed again"
 n=$(curl_calls)
-rc=0; DCG_UNAME_S=FreeBSD DCG_UNAME_M=amd64 HOME=$WORK/home-bsd bash "$ROOT/setup" > "$WORK/run-bsd.log" 2>&1 || rc=$?
+rc=0; DCG_UNAME_S=FreeBSD DCG_UNAME_M=amd64 HOME=$WORK/home-bsd bash "$ROOT/setup" --dcg > "$WORK/run-bsd.log" 2>&1 || rc=$?
 [ "$rc" = 0 ] || { cat "$WORK/run-bsd.log"; fail "a platform with no dcg build exited $rc"; }
 grep -q -F 'ships no build for FreeBSD/amd64' "$WORK/run-bsd.log" || { cat "$WORK/run-bsd.log"; fail "the unsupported platform was not named"; }
 grep -q -F 'https://github.com/Dicklesworthstone/destructive_command_guard/releases/tag/' "$WORK/run-bsd.log" || fail "the unsupported-platform skip does not link the release page"
 [ "$(curl_calls)" = "$n" ] || fail "an unsupported platform still tried a download"
 [ -L "$WORK/home-bsd/.claude/hooks" ] && [ -f "$WORK/home-bsd/.claude/settings.json" ] || fail "an unsupported platform stopped the links or the seed"
 ok "a platform with no dcg build is a skip naming the release page; links and seed still made"
-rc=0; CURL_MODE=garbage HOME=$WORK/home-bad bash "$ROOT/setup" > "$WORK/run-bad.log" 2>&1 || rc=$?
+rc=0; CURL_MODE=garbage HOME=$WORK/home-bad bash "$ROOT/setup" --dcg > "$WORK/run-bad.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || { cat "$WORK/run-bad.log"; fail "an archive that fails its checksum exited $rc, not 1"; }
 grep -q -F 'dcg: error: checksum mismatch for ' "$WORK/run-bad.log" || { cat "$WORK/run-bad.log"; fail "the checksum failure was not reported"; }
 grep -q -E '^  dcg +failed ' "$WORK/run-bad.log" || fail "the checksum failure has no 'dcg failed' status row"
@@ -840,7 +859,7 @@ new_fake() {  # new_fake <state dir> <version>: a claude with hov not added yet
   echo "$2" > "$1/version"
   # What hov serves. A project-scope papercut and another marketplace's plugin are already
   # installed; neither counts as a default plugin being in place.
-  printf 'papercut 0.4.0\nskill-tuner 1.0.0\nmemory-dream 0.9.0\ndesign-rails 0.13.0\n' > "$1/versions"
+  printf 'papercut 0.4.0\nskill-tuner 1.0.0\nmemory-dream 0.9.0\ndesign-rails 0.13.0\nhov-guard 0.1.15\n' > "$1/versions"
   printf 'papercut@hov 0.3.0 project\nother@elsewhere 1.0.0 user\n' > "$1/plugins"
   : > "$1/calls"
 }
@@ -904,6 +923,21 @@ while read -r p; do
   [ "$(calls_of "$FK" "plugin install $p@hov --scope user")" = 1 ] || { cat "$FK/calls"; fail "$p@hov was not installed exactly once at user scope"; }
 done < <(default_names)
 [ "$(grep -c '^plugin install ' "$FK/calls")" = "$(default_names | wc -l | tr -d ' ')" ] || { cat "$FK/calls"; fail "setup installed a plugin lib/default-plugins.txt does not list"; }
+for where in environment settings overlay; do
+  FS=$WORK/fake-own-$where HS=$WORK/home-own-$where on=
+  new_fake "$FS" 2.1.310
+  case $where in
+    environment) on=on ;;
+    settings) mkdir -p "$HS/.claude"; printf '{"env":{"HOV_GUARD_COMMANDS":"on"}}\n' > "$HS/.claude/settings.json" ;;
+    overlay) mkdir -p "$HS/.config/hov-stack"; printf 'export HOV_GUARD_COMMANDS=on\n' > "$HS/.config/hov-stack/env" ;;
+  esac
+  HOV_GUARD_COMMANDS=$on fake_setup "$FS" "$HS" "$WORK/run-own.log" || { cat "$WORK/run-own.log"; fail "setup with hov-guard's own copy on in the $where exited non-zero"; }
+  ! grep -q -F 'hov-guard@hov' "$FS/calls" || fail "the hov-guard plugin was installed beside the checkout's own copy (on in the $where)"
+  [ "$(calls_of "$FS" 'plugin install papercut@hov --scope user')" = 1 ] || fail "the other default plugins were not installed (on in the $where)"
+  HOV_GUARD_COMMANDS=$on fake_setup "$FS" "$HS" "$WORK/run-own.log" --check || true
+  grep -q -E '^  plugins +ok ' "$WORK/run-own.log" || { cat "$WORK/run-own.log"; fail "--check wants the hov-guard plugin beside the checkout's own copy (on in the $where)"; }
+done
+ok "where HOV_GUARD_COMMANDS=on (environment, settings.json, overlay env) the hov-guard plugin is neither installed nor missed"
 ok "a fake claude was asked to add hov once and to install each of the $(default_names | wc -l | tr -d ' ') default plugins once, at user scope"
 grep -q -E '^  marketplace +ok +added from StartupBros-com/hov-stack$' "$WORK/run-fake.log" || fail "no 'marketplace ok' row"
 grep -q -x -E "  plugins +ok +installed: $(default_names | tr '\n' ' ' | sed 's/ $//')" "$WORK/run-fake.log" || fail "the plugins row does not name each default plugin installed"
@@ -1121,20 +1155,20 @@ ok "the ending does not promise dcg when no hook in settings.json runs it, or ev
 rm "$WORK/home-plain/.claude/hooks"
 rc=0; HOME=$WORK/home-plain bash "$copy/setup" --check > "$WORK/check-partial.log" 2>&1 || rc=$?
 [ "$rc" = 1 ] || { cat "$WORK/check-partial.log"; fail "--check after a partial run exited $rc, not 1"; }
-for want_row in 'links +missing +not linked: hooks; run \./setup$' 'commands +ok ' 'dcg +missing ' 'claude +missing '; do
+for want_row in 'links +missing +not linked: hooks; run \./setup$' 'commands +ok ' 'dcg +off ' 'claude +missing '; do
   grep -q -E "^  $want_row" "$WORK/check-partial.log" || { cat "$WORK/check-partial.log"; fail "--check after a partial run has no '$want_row' row"; }
 done
 [ ! -e "$WORK/home-plain/.claude/hooks" ] || fail "--check made the missing link"
-ok "--check after a partial run names the missing link, dcg and claude, and makes nothing"
+ok "--check after a partial run names the missing link and claude, and makes nothing"
 # A CLI below the floor: named with the fix, nothing asked of it, the run goes on.
 FO=$WORK/fake-old
-new_fake "$FO" 2.1.75
+new_fake "$FO" 2.1.294
 rc=0; fake_setup "$FO" "$WORK/home-old" "$WORK/run-old.log" --no-dcg || rc=$?
 [ "$rc" = 0 ] || { cat "$WORK/run-old.log"; fail "an old claude exited $rc"; }
-grep -q -F '2.1.75 is below the 2.1.76 floor' "$WORK/run-old.log" || { cat "$WORK/run-old.log"; fail "the floor was not named for 2.1.75"; }
+grep -q -F '2.1.294 is below the 2.1.295 floor' "$WORK/run-old.log" || { cat "$WORK/run-old.log"; fail "the floor was not named for 2.1.294"; }
 [ "$(cat "$FO/calls")" = "--version" ] || { cat "$FO/calls"; fail "setup asked an old claude for more than its version"; }
 [ -L "$WORK/home-old/.claude/hooks" ] || fail "an old claude stopped the links"
-ok "claude 2.1.75 is named below the 2.1.76 floor; the run goes on and asks it nothing else"
+ok "claude 2.1.294 is named below the 2.1.295 floor; the run goes on and asks it nothing else"
 # Offline when adding the marketplace: reported with the command to run later.
 FN=$WORK/fake-offline
 new_fake "$FN" 2.1.310
@@ -2330,14 +2364,14 @@ got=$(grep -E '^plugin (marketplace )?update ' "$FA/calls" | LC_ALL=C sort)
 ! grep -q -E ' -y|--accept-command|-y$' "$FA/calls" || fail "a claude call carried -y or --accept-command"
 ! grep -q -x -E 'plugin marketplace update' "$FA/calls" || fail "the bare marketplace update was called"
 grep -q -x -F 'plugin install papercut@hov --scope user' "$FA/calls" || fail "the normal steps did not run under --update"
-grep -q -E '^  refresh +ok +refreshed 3 marketplaces, 6 plugin update commands completed$' "$WORK/upd-a.log" || fail "no refresh row naming 3 marketplaces and 6 plugin commands"
+grep -q -E '^  refresh +ok +refreshed 3 marketplaces, 7 plugin update commands completed$' "$WORK/upd-a.log" || fail "no refresh row naming 3 marketplaces and 7 plugin commands"
 grep -q -F -- "--history $C0 $C1" "$WORK/upd-a.log" || fail "no checkout-only comparison command"
 grep -q -x -F '  Installed sign-it@hov: 0.2.0 -> 0.2.2' "$WORK/upd-a.log" || fail "report did not use observed installed versions"
 grep -q -x -F '  0.2.1: Move the old fixture config.' "$WORK/upd-a.log" || fail "missing migration from an intermediate pin"
 grep -q -x -F '  New Claude Code sessions can load the installed plugin changes above.' "$WORK/upd-a.log" || fail "no restart guidance for a verified install change"
 grep -q -F 'No local marketplace pin evidence for 0.2.2' "$WORK/upd-a.log" || fail "missing warning about the differing installed target"
 ! grep -q -F -- '-> 0.2.1' "$WORK/upd-a.log" || fail "the checkout pin was presented as installed"
-ok "marketplace and plugin updates are exactly hov, the two offered marketplaces that are added (not the user's own, not compound-engineering) and the 6 installed offered plugins, with no -y"
+ok "marketplace and plugin updates are exactly hov, the two offered marketplaces that are added (not the user's own, not compound-engineering) and the 7 installed offered plugins, with no -y"
 grep -q -E '^  gh +ok +gh: 1\.0\.0 -> 2\.0\.0$' "$WORK/upd-a.log" || fail "gh was not updated 1.0.0 -> 2.0.0"
 [ "$("$HA/.local/bin/gh")" = "gh 2.0.0" ] || fail "the gh at ~/.local/bin is not 2.0.0"
 grep -q -E '^  uv +ok +uv: 1\.0\.0, current$' "$WORK/upd-a.log" || fail "uv at the pin was not reported current"
@@ -2472,12 +2506,12 @@ for t in uv jsm; do grep -q -E "^  $t +(ok|skipped) " "$WORK/upd-f.log" || fail 
 grep -q -E '^  uvtools ' "$WORK/upd-f.log" || fail "the uv tools did not run after gh failed"
 ok "a program whose update fails is a failed row and exit 1, the copy you had is untouched, and the rest still runs"
 grep -q -F 'Error: papercut@hov declares a command and needs --accept-command to update' "$WORK/upd-f.log" || { cat "$WORK/upd-f.log"; fail "Claude Code's refusal was not relayed"; }
-grep -q -E '^  refresh +skipped +refreshed 3 marketplaces, 5 plugin update commands completed; 0 marketplace and 1 plugin commands did not finish' "$WORK/upd-f.log" || { cat "$WORK/upd-f.log"; fail "the refresh row does not count the refused update"; }
+grep -q -E '^  refresh +skipped +refreshed 3 marketplaces, 6 plugin update commands completed; 0 marketplace and 1 plugin commands did not finish' "$WORK/upd-f.log" || { cat "$WORK/upd-f.log"; fail "the refresh row does not count the refused update"; }
 grep -q -F '0.2.1: Move the old fixture config.' "$WORK/upd-f.log" || fail "a refusal hid guidance for a successful upgrade"
 ! grep -q -F 'Installed papercut@hov:' "$WORK/upd-f.log" || fail "reported a refused update as an installed change"
-[ "$(grep -c -x -E 'plugin update .* --scope user' "$FF/calls")" = 6 ] || { cat "$FF/calls"; fail "the updates after the refused one did not go on"; }
+[ "$(grep -c -x -E 'plugin update .* --scope user' "$FF/calls")" = 7 ] || { cat "$FF/calls"; fail "the updates after the refused one did not go on"; }
 ! grep -q -E ' -y|--accept-command' "$FF/calls" || fail "setup retried a refused update with -y or --accept-command"
-ok "a plugin update Claude Code refuses is relayed, never forced with -y, and the other 5 updates go on"
+ok "a plugin update Claude Code refuses is relayed, never forced with -y, and the other 6 updates go on"
 
 # 5. uv's own record decides whether the git-tag offer is re-installed.
 git clone -q "$UPSTREAM" "$UP/clone-u"

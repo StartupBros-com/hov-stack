@@ -67,6 +67,7 @@ export const KNOWN = {
   "skill-tuner": { what: "tells you whether a change to your instructions for Claude helped", start: "/skill-tuner:tune" },
   "memory-dream": { what: "tidies Claude's memory notes, with your OK on every change", start: "/memory-dream:dream" },
   "design-rails": { what: "keeps Claude on your app's design system", start: "/design-rails:design-rails" },
+  "hov-guard": { what: "stops Claude from deleting what nothing can bring back", start: null },
   "hov-stack": { what: "the hov-stack skill pack", start: null },
 };
 

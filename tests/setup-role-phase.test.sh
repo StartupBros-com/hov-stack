@@ -15,7 +15,7 @@ ln -s "$(readlink -f "$real_node")" "$WORK/bin/node"
 export PATH="$WORK/bin:/usr/bin:/bin"
 unset DOTFILES_ROLE DOTFILES_ROLE_FILE DOTFILES XDG_CONFIG_HOME XDG_STATE_HOME REPO_ROUTE_STATE
 unset CLAUDE_MEMORY_LIVE_ROOT CLAUDE_SYNC_STATUSLINE_DIR CLAUDE_SYNC_CUTOVER_LOCK
-unset HOV_STACK_SYNC_LOCKED HOV_STACK_UPDATE_FROM HOV_ROUTER_URL_SATELLITE
+unset HOV_STACK_SYNC_LOCKED HOV_STACK_UPDATE_FROM HOV_ROUTER_URL_SATELLITE HOV_GUARD_COMMANDS HOV_GUARD_RM
 export CLAUDE_SYNC_SKIP_HOOK_RECONCILE=1
 export HOV_ROUTER_URL_SATELLITE=https://proxy.example.test
 export CLAUDE_MEMORY_MIRROR_ROOT="$WORK/mirror"
@@ -265,6 +265,13 @@ contains 'sync: warning:'
 contains 'refresh failed'
 ok 'refresh failure makes sync warning, not failed'
 
+select_home "$WORK/no-dcg-role" workstation
+rm -- "$HOME/.local/bin/dcg"
+run 0 setup --enable-units
+contains 'dcg-auto-update.timer: dcg is not installed here, so it stays off'
+[ ! -e "$HOME/enabled/dcg-auto-update.timer" ] && [ -f "$HOME/enabled/tools-auto-update.timer" ] || fail 'the dcg update timer was enabled on a host without dcg'
+ok 'a role host without dcg gets every role timer but the dcg update'
+
 select_home "$WORK/no-role" none
 run 0 setup --no-dcg
 while read -r label rest; do
@@ -274,7 +281,7 @@ done <<<"$output"
 for flag in --enable-units --root; do
   run 1 setup "$flag"
   contains "setup: $flag needs a host role: add this host's row to hosts.tsv in the overlay ($HOV_STACK_OVERLAY)"
-  for other in --check --update --adopt --yes --sync --no-pull --no-dcg; do run 2 setup "$flag" "$other"; done
+  for other in --check --update --adopt --yes --sync --no-pull --dcg --no-dcg; do run 2 setup "$flag" "$other"; done
 done
 run 2 setup --enable-units --root
 run 2 sync role

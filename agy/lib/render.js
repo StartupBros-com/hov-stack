@@ -1211,7 +1211,7 @@ function cmdInstall(ctx) {
     if (ctx.backupDir && isDirectory(ctx.backupDir)) {
       console.log(`Backed up replaced agy file(s) to ${ctx.backupDir}`);
     }
-    console.log("Restart agy to load them; run 'dcg doctor' to confirm the Antigravity line.");
+    console.log(`Restart agy to load them${ctx.dcgBin ? "; run 'dcg doctor' to confirm the Antigravity line" : ''}.`);
   }
   return 0;
 }

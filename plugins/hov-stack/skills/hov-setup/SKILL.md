@@ -7,7 +7,7 @@ argument-hint: "[one name, or blank for all]"
 
 # hov-setup
 
-`./setup` was stage 1. It linked hov-stack into Claude Code, installed dcg (a guard against destructive commands) and installed the default plugins. This skill is stage 2, and it is one conversation: show the user what they have, offer the rest, install what they pick, and get each one working before moving on. The rest is the optional hov plugins, plugins from other publishers that hov-stack works with, and a few programs Claude uses. All of it happens in this session. A plugin installed here loads when the user types `/reload-plugins`, and a skill added here when they type `/reload-skills`, so never ask them to restart Claude Code or to type `/hov-setup` a second time.
+`./setup` was stage 1. It linked hov-stack into Claude Code and installed the default plugins, `hov-guard` (a guard against commands that delete what can't be brought back) among them. This skill is stage 2, and it is one conversation: show the user what they have, offer the rest, install what they pick, and get each one working before moving on. The rest is the optional hov plugins, plugins from other publishers that hov-stack works with, and a few programs Claude uses. All of it happens in this session. A plugin installed here loads when the user types `/reload-plugins`, and a skill added here when they type `/reload-skills`, so never ask them to restart Claude Code or to type `/hov-setup` a second time.
 
 ## Who you're talking to
 

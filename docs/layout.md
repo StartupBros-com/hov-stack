@@ -123,8 +123,8 @@ live proof; see `harness/wsl-crontab-and-cookie-sync.md`.
 already-configured machine, `./setup` (or the narrower
 `sync.sh reconcile-dcg`) backs up the live file and merges only that hook. It
 does not replace other hooks, permissions, environment values, or runtime-owned
-settings. DCG must be installed at `~/.local/bin/dcg` before opening a
-new Claude Code session.
+settings. It is left out where DCG is not installed: `./setup` installs DCG
+only with `--dcg`, and keeps it where it already is.
 
 ## Project memory audit and sync
 
