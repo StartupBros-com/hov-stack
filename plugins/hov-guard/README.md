@@ -92,6 +92,7 @@ In that order there is always a guard on. While both are, either can refuse a co
 | Your home folder, a system folder, a disk | `rm -rf "$DIR"/*` with `DIR` empty, `find ~ -delete`, `mkfs`, `dd of=/dev/sda` |
 | A Git checkout or its history, a worktree with uncommitted work, a folder of projects, `~/.ssh`, `~/Documents` | `rm -rf ~/code/app`, `rsync --delete` onto it |
 | A server, a cluster, a hosted project, a bucket with files in it | `hcloud server delete`, `terraform destroy`, `aws ec2 terminate-instances`, `kubectl delete namespace` |
+| The lock that keeps a server, a disk or a database from being deleted | `hcloud server disable-protection`, `aws rds modify-db-instance --no-deletion-protection`, the same at Hetzner by `curl` |
 | A database, a table, a volume, a backup | `dropdb`, `DROP TABLE`, `DELETE` with no `WHERE`, `FLUSHALL`, `docker compose down -v`, `aws rds delete-db-snapshot` |
 | A project, queue, stream, vault or the like at a service it has no rule for | `nats stream rm ORDERS`, `curl -X DELETE https://api.example.com/v1/projects/shop`, a GraphQL `volumeDelete(...)` |
 | A server, a database or a bucket that a pipeline would destroy after a push | `git push` of a commit that comments its block out of the Terraform files, or turns `prevent_destroy` off |

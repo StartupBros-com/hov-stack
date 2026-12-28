@@ -61,6 +61,7 @@ const (
 	aKey       = "ends a key: nothing encrypted with it can be read again"
 	aFolder    = "deletes every file below a folder of a hosted bucket"
 	aBucket    = "deletes a hosted bucket with every file in it"
+	unlocks    = "switches off the protection that stops a delete"
 	everything = "deletes every resource this configuration manages: servers, databases, their disks and the data on them"
 )
 
@@ -76,12 +77,15 @@ var providerTable = []provider{
 			{words: "s3 rm", does: aFolder, with: "--recursive", named: true},
 			{words: "s3api delete-objects", does: "deletes a list of files from a hosted bucket"},
 			{words: "ec2 terminate-instances", does: aServer, rented: true},
+			{words: "ec2 modify-instance-attribute", does: unlocks, with: "--no-disable-api-termination"},
 			{words: "ec2 delete-volume", does: aDisk, rented: true},
 			{words: "ec2 delete-snapshot", does: aSnapshot},
 			{words: "rds delete-db-instance|delete-db-cluster", does: aDatabase},
 			{words: "docdb|neptune delete-db-cluster|delete-db-instance", does: aDatabase},
+			{words: "rds|docdb|neptune modify-db-instance|modify-db-cluster", does: unlocks, with: "--no-deletion-protection"},
 			{words: "rds delete-db-snapshot|delete-db-cluster-snapshot|delete-db-instance-automated-backup", does: aSnapshot},
 			{words: "dynamodb delete-table", does: aDatabase},
+			{words: "dynamodb update-table", does: unlocks, with: "--no-deletion-protection-enabled"},
 			{words: "dynamodb delete-backup", does: aSnapshot},
 			{words: "elasticache delete-replication-group|delete-cache-cluster|delete-serverless-cache", does: aDatabase},
 			{words: "redshift delete-cluster", does: aDatabase},
@@ -114,9 +118,11 @@ var providerTable = []provider{
 			{words: "secrets versions destroy", does: "destroys a version of a secret for good", named: true},
 			{words: "projects delete", does: aProject, named: true}, // it can be restored for 30 days
 			{words: "compute instances delete", does: aServer, rented: true},
+			{words: "compute instances update", does: unlocks, with: "--no-deletion-protection"},
 			{words: "compute disks delete", does: aDisk, rented: true},
 			{words: "compute snapshots delete", does: aSnapshot},
 			{words: "sql instances|databases delete", does: aDatabase},
+			{words: "sql instances patch", does: unlocks, with: "--no-deletion-protection"},
 			{words: "sql backups delete", does: aSnapshot},
 			{words: "spanner instances|databases delete", does: aDatabase},
 			{words: "bigtable instances delete", does: aDatabase},

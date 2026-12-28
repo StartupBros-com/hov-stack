@@ -364,18 +364,22 @@ func (d *decider) curl(run running) {
 	}); deletes && i >= 0 {
 		d.repositoryByAddress(run, "", args[i])
 	}
+	opens := slices.ContainsFunc(args, opensLock.MatchString)
 	for _, arg := range args {
-		if does := cloudCall(arg, deletes, d.typed); does != "" {
+		if does := cloudCall(arg, deletes, opens, d.typed); does != "" {
 			d.refuse(answer{Rule: ruleCloud, Fixed: true}, refused, "This call to the Hetzner API "+does+".", askFirst)
 		}
 	}
 }
 
+// opensLock is the data that switches a delete lock off at Hetzner. The same address switches it on.
+var opensLock = regexp.MustCompile(`"(?:delete|rebuild)"\s*:\s*false`)
+
 // What a curl to this address does to a cloud server or its data, as `hcloud` would say
 // it, or "". A rebuild is a POST, which curl also sends for any -d, and nothing else is
 // served at its address. The first part of the address may be in a variable, in a command
 // that names Hetzner.
-func cloudCall(address string, deletes bool, command string) string {
+func cloudCall(address string, deletes, opens bool, command string) string {
 	_, rest, ok := strings.Cut(address, "api.hetzner.cloud/v1/")
 	if !ok {
 		if !strings.HasPrefix(address, string(elsewhere)) || !strings.Contains(strings.ToLower(command), "hetzner") {
@@ -391,6 +395,8 @@ func cloudCall(address string, deletes bool, command string) string {
 		return destroysCloud[parts[0]+" delete"]
 	case len(parts) == 4 && parts[0] == "servers" && parts[2] == "actions" && parts[3] == "rebuild":
 		return destroysCloud["servers rebuild"]
+	case len(parts) == 4 && destroysCloud[parts[0]+" delete"] != "" && parts[2] == "actions" && parts[3] == "change_protection" && opens:
+		return unlocks
 	}
 	return ""
 }
