@@ -951,6 +951,8 @@ DCG_SYMLINK='$HOME/.local/bin/dcg'
 DCG_HOME_RE=$(printf '%s' "$HOME" | sed -e 's/[][\\.^$*+?(){}|/]/\\&/g')
 DCG_VERSIONED_RE="^(\\\$HOME|$DCG_HOME_RE)/\\.local/lib/dcg/v[0-9]+\\.[0-9]+\\.[0-9]+/dcg\$"
 DCG_PATH_RE="^(\\\$HOME|$DCG_HOME_RE)/\\.local/(lib/dcg/v[0-9]+\\.[0-9]+\\.[0-9]+|bin)/dcg\$"
+# A link that leads nowhere is a broken install, and still one.
+dcg_installed() { [ -e "$HOME/.local/bin/dcg" ] || [ -L "$HOME/.local/bin/dcg" ]; }
 reconcile_dcg_hook() {
   local write_canonical=0
   [ "${1:-}" = "--write-canonical" ] && write_canonical=1
@@ -1632,10 +1634,16 @@ push() {
       # re-enable a retired mod list.
       canonical_plugin_dirs=$(jq -r '.env.CLAUDE_CODE_PLUGIN_DIRS // empty' "$HERE/$f")
       canonical_plugin_dirs_present=$(jq -r '((.env | type) == "object") and (.env | has("CLAUDE_CODE_PLUGIN_DIRS"))' "$HERE/$f")
+      # A host without dcg has no hook for it (build_settings_desired). The template keeps its
+      # own, in its place, for the hosts that do have one.
+      canonical_dcg='[]'
+      dcg_installed || canonical_dcg=$(jq -c --arg dcg "$DCG_SYMLINK" '[.hooks.PreToolUse // [] | to_entries[]
+        | select([.value.hooks[]?.command] | index($dcg))]' "$HERE/$f") || exit 3
       # env paths rendered with this machine's home go back to the template's
       # $HOME/ spelling: the tracked copy names no real home.
-      jq --arg dirs "$canonical_plugin_dirs" --argjson present "$canonical_plugin_dirs_present" --arg home "$HOME" '
-        if (.env | type) == "object" then .env |= (del(.ANTHROPIC_AUTH_TOKEN) | del(.ANTHROPIC_CUSTOM_HEADERS)) else . end
+      jq --arg dirs "$canonical_plugin_dirs" --argjson present "$canonical_plugin_dirs_present" --arg home "$HOME" --argjson dcg "$canonical_dcg" '
+        (if ($dcg | length) > 0 then .hooks.PreToolUse |= (reduce $dcg[] as $group ((. // []) - ($dcg | map(.value)); .[:$group.key] + [$group.value] + .[$group.key:])) else . end)
+        | if (.env | type) == "object" then .env |= (del(.ANTHROPIC_AUTH_TOKEN) | del(.ANTHROPIC_CUSTOM_HEADERS)) else . end
         | if (.env | type) == "object"
           then (if $present then .env.CLAUDE_CODE_PLUGIN_DIRS = $dirs else del(.env.CLAUDE_CODE_PLUGIN_DIRS) end)
           else . end
@@ -2910,8 +2918,8 @@ build_settings_desired() (
   trap 'rm -rf "$tmp"' EXIT
   if dir=$(overlay_dir) && [ -f "$dir/settings.json" ]; then ov=$dir/settings.json; fi
   # A host without dcg wants no hook for it: Claude Code runs the command when a hook's program is
-  # missing. A link that leads nowhere is a broken install, which keeps the hook.
-  [ -e "$HOME/.local/bin/dcg" ] || [ -L "$HOME/.local/bin/dcg" ] || dcg=''
+  # missing.
+  dcg_installed || dcg=''
   SETTINGS_SEED_ALL_KEYS=1 node "$HERE/lib/settings-seed.js" "$src" "$tmp/seed.json" "$H" "$HOME" "$dcg" "$ov" >/dev/null || return 1
   env_file=$(target_in_harness_home "$(jq -r '.env.CLAUDE_ENV_FILE // empty' "$src")")
   plugin_dirs=$(plugin_dirs_with_overlay "$(mapped_plugin_dirs_of "$(jq -r '.env.CLAUDE_CODE_PLUGIN_DIRS // empty' "$src")")")

@@ -106,6 +106,16 @@ rm "$home/.local/bin/dcg"
 apply "$home" >/dev/null 2>&1
 has_dcg && bad "dcg uninstalled: its hook should be gone" || ok
 [ "$(others)" = "$before" ] && ok || bad "dcg uninstalled: the other hooks changed: $before -> $(others)"
+# A push from there leaves the template's dcg hook in its place, for the hosts that have dcg.
+where_dcg() { jq -c '[.hooks.PreToolUse[].hooks[].command] | [length, index("$HOME/.local/bin/dcg")]' "$1"; }
+cp "$SRC/settings.json" "$TMP/template.json"
+out=$(env -u XDG_CONFIG_HOME -u DOTFILES_ROLE HOME="$home" CLAUDE_HOME="$home/.claude" HOV_STACK_OVERLAY="$TMP/overlay" \
+  DOTFILES_ROLE_FILE="$SRC/hosts.tsv" CLAUDE_SYNC_MANAGED_LOCK="$SRC/managed-settings.json" CLAUDE_WINDOWS_HOME="$TMP/windows-absent" \
+  SYNC_ALLOW_PERMISSION_DROP=1 "$SYNC" push 2>&1) || true
+jq -e '.liveOnly.keep' "$SRC/settings.json" >/dev/null && ok || bad "the push did not reach the template: $out"
+want=$(where_dcg "$TMP/template.json") got=$(where_dcg "$SRC/settings.json")
+[ "${got#*,}" = "${want#*,}" ] && ok || bad "a push without dcg: [hooks, place of dcg's] was $want, is $got"
+cp "$TMP/template.json" "$SRC/settings.json"
 
 if [ "$FAILN" -eq 0 ]; then
   echo "ok - settings launcher apply: $PASS assertions passed"
