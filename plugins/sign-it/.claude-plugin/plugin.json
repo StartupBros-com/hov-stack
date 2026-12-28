@@ -1,6 +1,6 @@
 {
   "name": "sign-it",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Type /sign-it to put your own signature and the date on a PDF. It saves a signed copy and stops if it can’t tell which line is yours. Requires Node.js, Poppler and qpdf.",
   "author": {
     "name": "StartupBros / House of Vibe",
