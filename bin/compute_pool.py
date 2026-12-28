@@ -2861,6 +2861,7 @@ def cmd_sweep(args):
     if args.apply:
         sets.revive()
     rows, errors = gather(venues, args.venue)
+    inventory_complete = not errors
     by_name = {v["name"]: v for v in venues}
     t = now()
     # A job that overran its own expiry gets `grace` to finish or be renewed with `label`.
@@ -2910,7 +2911,7 @@ def cmd_sweep(args):
     if args.json:
         print(json.dumps(report, indent=1))
     else:
-        if not expired and not in_grace and not with_keeper:
+        if inventory_complete and not expired and not in_grace and not with_keeper:
             print("No labelled resource is past its expiry.")
         for r in with_keeper:
             print(f"left to its set's keeper: {r['venue']} {r['kind']} {r['id']} ({r['what']}, set {r['set']}, expired {iso(r['expires'])})")

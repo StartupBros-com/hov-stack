@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -441,6 +442,7 @@ class ComputePoolCLI(unittest.TestCase):
                 self.assertEqual(p.returncode, 1, p.stderr)
                 self.assertIn(error, p.stderr)
                 self.assertIn("429", p.stderr)
+                self.assertNotIn("No labelled resource is past its expiry.", p.stdout)
                 self.assertEqual(self.destroy_calls(), [])
 
     def test_sweep_apply_does_not_destroy_when_the_recheck_fails(self):
@@ -2534,6 +2536,69 @@ class ComputePoolColab(unittest.TestCase):
         self.assertEqual(opt["shape"], "H100")
         self.assertEqual(opt["compute_cap"], "9.0")
         self.assertEqual(opt["billing_surface"], "colab_compute_units")
+
+    def test_assignment_list_recovers_from_a_wrapped_tls_eof(self):
+        runner = pool.colab_runner
+        client = mock.Mock()
+        # Requests wraps urllib3's MaxRetryError even with retries set to zero.
+        error = OSError("Max retries exceeded")
+        error.__context__ = Exception("transport error")
+        error.__context__.__cause__ = ssl.SSLEOFError()
+        item = mock.Mock(endpoint="m-owned", accelerator="T4", variant="GPU", machine_shape="STANDARD")
+        client.list_assignments.side_effect = [error, [item]]
+        with mock.patch.object(runner, "_build_sdk_client", return_value=client), mock.patch.object(time, "sleep"):
+            self.assertEqual(runner._sdk_assignments()["assignments"][0]["endpoint"], "m-owned")
+        self.assertEqual(client.list_assignments.call_count, 2)
+
+    def test_assignment_list_retries_eof_wrapped_as_an_argument_but_not_a_bad_certificate(self):
+        runner = pool.colab_runner
+        for error in (ssl.SSLEOFError, ssl.SSLCertVerificationError):
+            with self.subTest(error=error):
+                # During a request urllib3 can keep the TLS exception only in SSLError.args.
+                wrapped = OSError("Max retries exceeded")
+                wrapped.__context__ = Exception("transport error")
+                wrapped.__context__.__cause__ = Exception(error())
+                client = mock.Mock()
+                client.list_assignments.side_effect = [wrapped, []]
+                with mock.patch.object(runner, "_build_sdk_client", return_value=client), mock.patch.object(time, "sleep"):
+                    if error is ssl.SSLEOFError:
+                        self.assertEqual(runner._sdk_assignments()["assignments"], [])
+                        self.assertEqual(client.list_assignments.call_count, 2)
+                    else:
+                        with self.assertRaises(OSError):
+                            runner._sdk_assignments()
+                        client.list_assignments.assert_called_once_with()
+
+    def test_assignment_list_propagates_persistent_eof_and_fails_fast_on_bad_certificates(self):
+        runner = pool.colab_runner
+        for error, attempts in ((ssl.SSLEOFError, 3), (ssl.SSLCertVerificationError, 1)):
+            with self.subTest(error=error):
+                client = mock.Mock()
+                client.list_assignments.side_effect = error
+                with mock.patch.object(runner, "_build_sdk_client", return_value=client), mock.patch.object(time, "sleep"), \
+                        self.assertRaises(error):
+                    runner._sdk_assignments()
+                self.assertEqual(client.list_assignments.call_count, attempts)
+
+    def test_tls_eof_during_release_verification_retries_only_the_read(self):
+        runner = pool.colab_runner
+        client = mock.Mock()
+        client.list_assignments.side_effect = [ssl.SSLEOFError(), []]
+        with mock.patch.object(runner, "_build_sdk_client", return_value=client), mock.patch.object(time, "sleep"):
+            self.assertTrue(runner._sdk_unassign({"endpoint": "m-owned"})["released"])
+        client.unassign.assert_called_once_with("m-owned")
+        self.assertEqual(client.list_assignments.call_count, 2)
+
+    def test_eof_on_unassign_does_not_make_a_different_read_error_retryable(self):
+        runner = pool.colab_runner
+        client = mock.Mock()
+        client.unassign.side_effect = ssl.SSLEOFError
+        client.list_assignments.side_effect = ssl.SSLCertVerificationError
+        with mock.patch.object(runner, "_build_sdk_client", return_value=client), mock.patch.object(time, "sleep"), \
+                self.assertRaises(ssl.SSLCertVerificationError):
+            runner._sdk_unassign({"endpoint": "m-owned"})
+        client.unassign.assert_called_once_with("m-owned")
+        client.list_assignments.assert_called_once_with()
 
     def test_sweep_destroys_only_expired_owned_endpoint_never_external_browser_notebook(self):
         (self.d / "assignments.json").write_text(json.dumps([
