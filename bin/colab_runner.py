@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import signal
+import ssl
 import subprocess
 import sys
 import tarfile
@@ -1665,9 +1666,30 @@ def _sdk_usage() -> dict[str, Any]:
     return _extract_consumption_info(client.get_consumption_user_info())
 
 
+def _list_assignments_with_eof_retry(client):
+    outer = sys.exc_info()[1]  # a failed unassign is not the cause of a failed GET
+    for attempt in range(3):
+        try:
+            return client.list_assignments() or []
+        except OSError as exc:
+            if attempt == 2:
+                raise
+            # Requests and urllib3 wrap SSLEOFError even when they make only one attempt.
+            cause: BaseException | None = exc
+            seen = {id(outer)}
+            while cause is not None and id(cause) not in seen:
+                if isinstance(cause, ssl.SSLEOFError) or (cause.args and isinstance(cause.args[0], ssl.SSLEOFError)):
+                    break
+                seen.add(id(cause))
+                cause = cause.__cause__ or cause.__context__
+            else:
+                raise
+            time.sleep(2 ** attempt)
+
+
 def _sdk_assignments() -> dict[str, Any]:
     client = _build_sdk_client()
-    items = client.list_assignments() or []
+    items = _list_assignments_with_eof_retry(client)
     out = []
     for a in items:
         accel = getattr(a.accelerator, "value", str(a.accelerator))
@@ -1712,13 +1734,13 @@ def _sdk_unassign(payload: dict[str, Any]) -> dict[str, Any]:
         client.unassign(endpoint)
     except Exception as exc:  # noqa: BLE001  # colab_cli / requests / urllib3 raise heterogeneous errors
         # Check if it's already gone before failing.
-        remaining = {a.endpoint for a in (client.list_assignments() or [])}
+        remaining = {a.endpoint for a in _list_assignments_with_eof_retry(client)}
         if endpoint not in remaining:
             return {"released": True, "already_gone": True}
         return {"released": False, "error": scrub_text(str(exc))}
     # Verify release against live server listing.
     for _ in range(3):
-        remaining = {a.endpoint for a in (client.list_assignments() or [])}
+        remaining = {a.endpoint for a in _list_assignments_with_eof_retry(client)}
         if endpoint not in remaining:
             return {"released": True}
         time.sleep(1.0)
