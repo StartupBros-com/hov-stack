@@ -1,6 +1,6 @@
 {
   "name": "hov-guard",
-  "version": "0.1.19",
+  "version": "0.1.20",
   "description": "Block destructive shell commands like terraform destroy and attempts to delete your home folder. Recover small files Git missed, including .env, from local copies. This is an accident guard, not a sandbox.",
   "author": {
     "name": "StartupBros / House of Vibe",
