@@ -171,6 +171,7 @@ A GitHub repository can go when you ask for it. The refusal gives your agent one
 - It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a script calls them.
 - In a login shell (`bash -lc`), `systemd-run`, `tmux` and `screen` the check inside `rm` may be missing, because they set their own `PATH`. A recursive `rm` of a folder that is only in a variable is refused there. Write the folder out instead.
 - It does not look into `chroot`, `nsenter` or `at`, nor at a folder of yours that a container has mounted.
+- On another machine it keeps no copies. `ssh box 'cd app && git reset --hard'` runs, and the uncommitted work there is gone. DCG refuses that one.
 - Before a `git push` it reads Terraform files only, and does not see an entry taken out of a `for_each` map, a folder deleted whole, or a change that makes Terraform replace the thing, such as another region. Turn on the provider's own lock too (`delete_protection`, `deletion_protection`): with it on, the provider refuses the delete whoever asks.
 - It lets a framework's reset through when nothing in the command says where it runs. `prisma migrate reset` on your own machine is ordinary work, and the check cannot see that your `.env` points at production. A database address in the command that names another machine is refused.
 - It does not guard files that an agent writes with its own file tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read. A patch in Codex that deletes a file is checked.
