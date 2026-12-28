@@ -217,6 +217,10 @@ def load_pool():
                     raise UsageError(f"{where}: credit {key} must be YYYY-MM-DD or null")
             if not isinstance(c.get("gpu", True), bool):
                 raise UsageError(f"{where}: credit gpu is true or false")
+            levels = c.get("page_at")
+            if levels is not None and not (adapter == "azure" and c.get("since") and isinstance(levels, list) and levels
+                                           and all(_reading(x) and 0 < x < 1 for x in levels)):
+                raise UsageError(f'{where}: credit "page_at" is a list of shares left, e.g. [0.2, 0.05], on an azure credit with a "since"')
     if data.get("storage") is not None:
         try:
             colab_storage.validate_storage_config(data["storage"], where=f"{path}: storage")
@@ -2654,6 +2658,65 @@ DESTROY_ADAPTERS = {
 }
 
 
+def credit_pages(venues, only=None, send=False):
+    """(credits at or under a "page_at" share, errors). Past such a credit the vendor charges the card, and only
+    what goes through this tool stops by itself. Each share pages once: it is written down before the send, and
+    taken back when the send fails, so a failed write cannot page at every sweep and a failed send is tried again.
+    It goes by what was spent: what running jobs still hold comes back when they end early, and would use a share up."""
+    low, errors = [], []
+    kept = sets.root().parent / "credit-pages.json"
+    for v in adapter_venues(venues, only):
+        entry = next((c for c in live_credit(v) if c.get("since")), None)
+        if any(c.get("page_at") and c is not entry for c in live_credit(v)):
+            errors.append(f'{v["name"]}: only its first credit with a "since" is read live, so "page_at" on another one watches nothing')
+        if v["adapter"] != "azure" or not entry or not entry.get("page_at"):
+            continue
+        failed = azure_live_credit(v)
+        if failed:  # no reading in a day: nothing watches the credit, and the sweep says so
+            errors += failed
+            continue
+        left, whole = entry["unspent"], entry["whole"]
+        crossed = [x for x in entry["page_at"] if left <= whole * x]
+        if not crossed:
+            continue
+        level, rate, held = min(crossed), entry.get("usd_per_hour"), left - entry["usd"]
+        row = {"venue": v["name"], "usd": left, "whole": whole, "level": level, "paged": False,
+               "text": f"${left:,.2f} of the ${whole:,.2f} credit at {v['name']} is left"
+                       + (f", and what runs there now may still use ${held:,.2f} of it" if held >= 0.01 else "")
+                       + (f". The machines use ${rate:,.2f} an hour" if rate else "")
+                       + ". When it is gone, the card is charged. compute-pool stops before that. Machines started by hand and "
+                         "paid model calls do not. The figure can be a day behind. `compute-pool ls --days 3` shows who uses it."}
+        low.append(row)
+        if not send:
+            continue
+        try:
+            before = json.loads(kept.read_text(encoding="utf-8"))
+            before = before if isinstance(before, dict) else {}
+        except (OSError, ValueError):
+            before = {}
+        last = before.get(v["name"])
+        mark = {"since": entry["since"], "whole": whole, "level": level}  # a new or a topped-up credit starts over
+        if (isinstance(last, dict) and all(last.get(k) == mark[k] for k in ("since", "whole"))
+                and _reading(last.get("level")) and last["level"] <= level):
+            continue
+        try:
+            sets.write_json(kept, {**before, v["name"]: {**mark, "at": int(now())}})
+        except OSError as exc:
+            errors.append(f"{v['name']}: did not page that the credit is low, {kept} cannot be written: {exc}. {row['text']}")
+            continue
+        notify = os.environ.get("COMPUTE_POOL_NOTIFY") or str(Path(__file__).resolve().parent.parent / "scripts/discord-notify.sh")
+        try:
+            rc, _, err = run([notify, "--title", f"The credit at {v['name']} is running low", "--", row["text"]], timeout=60)
+        except OSError as exc:  # it is there and cannot be started
+            rc, err = 126, str(exc)
+        row["paged"] = rc == 0
+        if rc != 0:
+            with contextlib.suppress(OSError):
+                sets.write_json(kept, before)
+            errors.append(f"{v['name']}: could not page that the credit is low: {last_line(err) or f'exit {rc}'}. {row['text']}")
+    return low, errors
+
+
 def cmd_sweep(args):
     grace = parse_grace(args.grace)
     _, venues = load_pool()
@@ -2699,6 +2762,13 @@ def cmd_sweep(args):
                 rc, out, err = del_fn(v, r)
             (report["destroyed"] if rc == 0 else report["failed"]).append(
                 {**r, "result": "ok" if rc == 0 else (last_line(err) or last_line(out) or f"exit {rc}")})
+    # after the deletes: reading a bill can take minutes, and must not hold one up
+    report["credit_low"] = []
+    try:
+        report["credit_low"], failed = credit_pages(venues, args.venue, send=args.apply)
+        errors += failed
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError) as exc:  # what was destroyed must still be reported
+        errors.append(f"the credit left could not be checked: {type(exc).__name__}: {exc}")
     if args.json:
         print(json.dumps(report, indent=1))
     else:
@@ -2722,6 +2792,8 @@ def cmd_sweep(args):
         for r in unlabelled:
             print(f"left alone, no owner/expiry label: {r['venue']} {r['kind']} {r['id']} ({r['what']}, {r['state']}); "
                   f"label it with `compute-pool label` or destroy it by hand")
+        for r in report["credit_low"]:
+            print(f"{'paged: ' if r['paged'] else ''}{r['text']}")
         if expired and not args.apply:
             print("Dry run. Re-run with --apply to destroy the rows above.")
         for e in errors:
