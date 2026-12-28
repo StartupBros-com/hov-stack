@@ -1,6 +1,6 @@
 {
   "name": "harness-optimizer",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Investigate recurring Claude Code problems, from stale instructions to repeated permission prompts. Separate reviewers check the diagnosis and proposed fixes. Runs only when you ask.",
   "author": {"name": "StartupBros / House of Vibe"},
   "license": "MIT",
