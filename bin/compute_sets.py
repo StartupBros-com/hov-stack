@@ -1231,7 +1231,8 @@ class Keeper:
             offers, errors = self.vendor.offers(self.spec)
         except (ValueError, KeyError, TypeError) as exc:  # an answer nobody has seen before must not end the keeper
             offers, errors = [], [f"{type(exc).__name__}: {exc}"]
-        most = self.spec.get("max_price") or self.st.get("first_price", math.inf) * 1.5
+        # Azure's list prices do not move, but its regions differ by up to twice: past the cheap one, the next is still credit well spent
+        most = self.spec.get("max_price") or self.st.get("first_price", math.inf) * (2 if self.spec.get("venue") == "azure" else 1.5)
         open_ = [o for o in offers if max(self.st["banned"].get(o["host"], 0), self.st["banned"].get(o["where"], 0)) < t and o["usd_h"] / o["amount"] <= most]
         open_.sort(key=lambda o: (o["usd_h"] + o.get("extra", 0)) / o["amount"] / self.speed(o))
         picked, hosts = [], set()

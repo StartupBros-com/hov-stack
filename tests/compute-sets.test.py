@@ -118,6 +118,7 @@ AZURE = textwrap.dedent('''\
         how = w["create"].pop(0) if w["create"] else "ok"
         if how != "ok":
             (W / "world.json").write_text(json.dumps(w)); sys.exit("(%s) The template deployment is not valid" % how)
+        if w.get("one_each") and any(m["region"] == opt("-l") for m in w["machines"].values()): sys.exit("exceeding approved Total Regional Cores quota")
         iid = str(w["next"]); w["next"] += 1
         w["machines"][iid] = {"group": opt("-g"), "actual_status": "running", "size": opt("--size"), "region": opt("-l")}
         home = W / "hosts" / ("h" + iid); (home / "cg").mkdir(parents=True); (home / "bin").mkdir()
@@ -754,6 +755,17 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.cli("down", "k")
         self.assertEqual((self.world()["machines"], self.world()["groups"]), ({}, {}))
         self.assertIn("no GPU machines", self.cli("up", "g", "--venue", "azure", "--gpu", "A100", ok=2))
+
+    def test_a_set_on_azure_goes_on_to_the_dearer_regions(self):
+        self.azure_credit(used=10)
+        (self.dir / "pool.json").write_text((self.dir / "pool.json").read_text().replace('["eastus"]', '["centralindia", "eastus", "japaneast"]'))
+        (self.dir / "prices.json").write_text(json.dumps({"Items": [
+            {"armSkuName": "Standard_F4als_v7", "skuName": "F4als v7", "productName": "Virtual Machines", "armRegionName": where, "retailPrice": 4 * p}
+            for where, p in (("centralindia", 0.026), ("eastus", 0.0402), ("japaneast", 0.0523))]}))
+        self.world(one_each=True)
+        self.cli("up", "s", "--venue", "azure", "--cores", "12", "--at-least", "4", "--idle", "off")
+        self.until(lambda: "at or under $0.052" in self.log(), "one region is still too dear", 60)
+        self.assertEqual(sorted(m["region"] for m in self.world()["machines"].values()), ["centralindia", "eastus"], self.log())
 
     def azure_credit(self, used):
         """Both venues, $100 of credit on Azure, and what its cost report says was used of it."""
