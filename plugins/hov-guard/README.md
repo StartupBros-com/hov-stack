@@ -97,6 +97,8 @@ In that order there is always a guard on. While both are, either can refuse a co
 | Commits on a remote that you do not have | `git push --force` over a colleague's work, until you `git fetch` it |
 | Old commits and stashes that only the reflog holds | `git gc --prune=now` |
 
+The same goes for a delete that another program starts (`uv run`, `doppler run --`, `systemd-run`, `tmux`, `watch`), that runs in a container's shell (`docker exec db sh -c 'dropdb shop'`), or that goes to another system (`ssh`, `sshpass`, `gcloud compute ssh`, `wsl`). On another system it knows the paths only by their names, so there it refuses system folders, home folders and the usual places for data.
+
 `terraform apply` runs from a saved plan (`terraform plan -out=tfplan`, then `terraform apply tfplan`) when the plan destroys nothing.
 
 Three things it refuses can be undone only in part: `supabase config push`, `gh repo edit --visibility`, and sending a file such as `.env` to GitHub.
@@ -165,6 +167,8 @@ A GitHub repository can go when you ask for it. The refusal gives your agent one
 - It prevents accidents. It is not a sandbox, and a command built to get around it will.
 - Inside a script it sees only programs found through `PATH`. A script that calls `/bin/rm`, or Python code that deletes files itself, is not seen.
 - It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a script calls them.
+- In a login shell (`bash -lc`), `systemd-run`, `tmux` and `screen` the check inside `rm` may be missing, because they set their own `PATH`. A recursive `rm` of a folder that is only in a variable is refused there. Write the folder out instead.
+- It does not look into `chroot`, `nsenter` or `at`, nor at a folder of yours that a container has mounted.
 - It lets a framework's reset through when nothing in the command says where it runs. `prisma migrate reset` on your own machine is ordinary work, and the check cannot see that your `.env` points at production. A database address in the command that names another machine is refused.
 - It does not guard files that an agent writes with its own file tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read. A patch in Codex that deletes a file is checked.
 - It does not stop an agent from committing to `main`. [git-guard](../git-guard) does, and the two work together.
