@@ -26,7 +26,7 @@ done
 IFS=$old_ifs
 set +f
 [ -n "$node" ] || node=$(command -v node) || {
-  echo "git-guard needs Node.js to check this command, and found none on PATH. Tell the user to install Node.js, or to turn the plugin off with: claude plugin disable git-guard@hov" >&2
+  echo "git-guard needs Node.js to check this command, and found none on PATH. Tell the user to install Node.js 18 or later, or to open /plugin in Claude Code and disable git-guard under Installed." >&2
   exit 2
 }
 printf '%s' "$input" | "$node" "${0%/*}/plugin.js" && exit 0

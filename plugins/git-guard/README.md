@@ -67,6 +67,10 @@ If the guard cannot start, for example because Node.js is missing, commands that
 
 ## Remove it
 
+If you added git-guard on claude.ai, remove it there. To turn it off just in Claude Code, open `/plugin`, choose **Installed**, and disable git-guard.
+
+If you installed it from the House of Vibe marketplace, run:
+
 ```text
 /plugin uninstall git-guard@hov
 ```

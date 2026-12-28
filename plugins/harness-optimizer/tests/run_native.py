@@ -8,6 +8,7 @@ not real specialists, resumed processes, wall-clock parallelism or fleet benefit
 import argparse
 import copy
 import fnmatch
+import hashlib
 import io
 import json
 import os
@@ -103,7 +104,12 @@ def snapshot(root):
         if path.is_symlink():
             raise ValueError("symlink in fixture inventory")
         if path.is_file():
-            files[str(path.relative_to(root))] = path.read_text()
+            # Keep the listing icon in the immutable inventory without decoding it as text.
+            files[str(path.relative_to(root))] = (
+                hashlib.sha256(path.read_bytes()).hexdigest()
+                if path.suffix == ".png"
+                else path.read_text()
+            )
         elif not path.is_dir():
             raise ValueError("non-regular fixture entry")
     return files

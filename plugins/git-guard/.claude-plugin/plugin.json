@@ -1,7 +1,7 @@
 {
   "name": "git-guard",
   "version": "0.1.1",
-  "description": "Stops an agent before a git command that is hard to take back: a commit or push on main, a force push, a hard reset, a clean, a deleted branch, or `git add -A`. The refusal names a safer command, so the agent carries on instead of stopping. Works in every permission mode, bypass included.",
+  "description": "Stop a push to main, a force push or a hard reset before it runs. The hook suggests a safer Git command. Requires Node.js 18 or later.",
   "author": {
     "name": "StartupBros / House of Vibe",
     "url": "https://houseofvibe.ai"

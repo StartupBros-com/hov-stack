@@ -91,6 +91,8 @@ test('blocks when it cannot check', () => {
   const missing = hook('git push origin main', { env: { PATH: bin } });
   assert.equal(missing.status, 2);
   assert.match(missing.stderr, /needs Node\.js/);
+  assert.match(missing.stderr, /\/plugin.*git-guard/);
+  assert.doesNotMatch(missing.stderr, /git-guard@hov/);
   assert.equal(hook('ls', { env: { PATH: bin } }).status, 0);
 
   // An old system Node behind a version manager's shim: the shim's Node is tried next.

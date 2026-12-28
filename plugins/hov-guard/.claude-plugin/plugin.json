@@ -1,7 +1,7 @@
 {
   "name": "hov-guard",
   "version": "0.1.18",
-  "description": "Stops an agent from destroying what you cannot get back: your home folder, a server, a database, a cluster, a bucket. Checks the command it types and the rm, git, terraform or kubectl call hidden in a script. Changes that git would throw away are saved first, so everyday work goes through. Works in Claude Code, Codex, omp and Antigravity CLI, in every permission mode, bypass included.",
+  "description": "Block destructive shell commands like terraform destroy and attempts to delete your home folder. Recover small files Git missed, including .env, from local copies. This is an accident guard, not a sandbox.",
   "author": {
     "name": "StartupBros / House of Vibe",
     "url": "https://houseofvibe.ai"
