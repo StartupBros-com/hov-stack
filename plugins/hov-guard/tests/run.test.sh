@@ -84,6 +84,9 @@ mv "$tmp/pins" "$tmp/plugin/hooks/programs.sha256"
 turnoff() { sed -n 's/.*To turn the guard off: \([^"]*\).*/\1/p' | head -n 1; }
 check 'in Claude Code it says how to turn it off there' 'claude plugin disable hov-guard@hov' "$(run none empty --session-start '{}' | turnoff)"
 check 'in Codex' 'codex plugin remove hov-guard@hov' "$(PLUGIN_DATA="$tmp/none" run none empty --session-start '{}' | turnoff)"
+mkdir -p "$tmp/hov-codex/hov-guard" && cp -R "$tmp/plugin" "$tmp/hov-codex/hov-guard/1"
+check 'in Codex, from the branch for it' 'codex plugin remove hov-guard@hov-codex' \
+  "$(CLAUDE_PLUGIN_DATA="$tmp/none" PLUGIN_DATA="$tmp/none" HOV_GUARD_DOWNLOADS="$files/empty" sh "$tmp/hov-codex/hov-guard/1/hooks/run.sh" --session-start </dev/null | turnoff)"
 check 'in omp' 'omp plugin uninstall hov-guard@hov' "$(HOV_GUARD_AGENT=omp run none empty --session-start '{}' | turnoff)"
 check 'and what a refusal says too' 'codex plugin remove hov-guard@hov' "$(PLUGIN_DATA="$tmp/none" run none empty --hook "$(typed 'rm -rf x')" | turnoff)"
 

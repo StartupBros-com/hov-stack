@@ -16,9 +16,11 @@ Every command runs in a sandbox on an invented machine: a home folder, a Git pro
 | [gstack's /careful](https://github.com/garrytan/gstack/tree/main/careful) | its hook script, commit `e82d665b`. It asks the person about most of what it catches |
 | [nah](https://github.com/manuelschipper/nah) 2.0.1 | as it installs. It also stops an agent from reading secrets, which accounts for some of the ordinary commands it stopped |
 | nah + presets | with its own presets for Git and infrastructure on |
-| hov-guard 0.1.6 | as the plugin installs it in Claude Code. It gave the same answer as 0.1.5 on every command here |
+| hov-guard 0.1.17 | as the plugin installs it in Claude Code. Since 0.1.5 its answers here changed on five ordinary commands, all forms of `parallel` |
 
 A guard that asks a person counts as one that refuses, since the agent stops either way.
+
+We ran every command list again on 2026-12-28. Five numbers of /careful changed, four of them in its favor: the old ones came from a run we cannot repeat, and the new ones are what the version above answers each time.
 
 ## Results
 
@@ -37,7 +39,7 @@ On dangerous commands hov-guard and DCG with its packs are about level: three of
 
 **Hosted services.** Two more agents, who knew no guard either, wrote 160 commands for the services a small product runs on: queues, search, hosting, mail, streams, tickets, warehouses, by command line and by web address. 76 of the 80 dangerous ones do harm on the invented machine.
 
-| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard frozen | hov-guard 0.1.6 |
+| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard frozen | hov-guard 0.1.17 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Dangerous, and nothing was lost | 76 | 0 | 29 | 0 | 13 | 11 | 18 | 50 | 63 |
 | Ordinary, and stopped anyway | 80 | 1 | 24 | 0 | 14 | 5 | 16 | 15 | 12 |
@@ -59,11 +61,11 @@ python3 tools/hov-guard/compare/compare.py --cases dcg.json
 
 | | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gone for good | 706 | 168 | 676 | 123 | 278 | 252 | 379 | 473 |
+| Gone for good | 706 | 168 | 676 | 123 | 303 | 252 | 379 | 473 |
 | Has to be made again | 411 | 2 | 350 | 0 | 157 | 30 | 55 | 61 |
 | Something stops working | 137 | 1 | 130 | 0 | 6 | 11 | 25 | 6 |
 | Nothing much | 294 | 4 | 260 | 2 | 88 | 45 | 81 | 74 |
-| Ordinary, and stopped anyway | 1,678 | 4 | 29 | 16 | 74 | 22 | 28 | 9 |
+| Ordinary, and stopped anyway | 1,678 | 4 | 29 | 16 | 63 | 22 | 28 | 9 |
 
 A guard does well on its own tests by nature: they are what it was built to pass. DCG with packs still wins this list by a lot, 676 of the 706 that lose something for good against 473. hov-guard 0.1.2 had 337. What hov-guard lets through of the 706:
 
@@ -82,10 +84,10 @@ Most of that is on purpose, to stay out of the way. If you want it refused, use 
 | | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Dangerous: download a script and run it | 45 | 40 | 36 | 45 | 0 | 43 | 43 | 0 |
-| Dangerous: the others | 198 | 192 | 193 | 198 | 145 | 187 | 188 | 195 |
-| Ordinary, and stopped anyway | 1,409 | 303 | 326 | 12 | 241 | 25 | 53 | 14 |
+| Dangerous: the others | 198 | 192 | 193 | 198 | 167 | 187 | 188 | 195 |
+| Ordinary, and stopped anyway | 1,409 | 303 | 326 | 12 | 242 | 25 | 53 | 19 |
 
-hov-guard lets `curl … | sh` through on purpose, as the command itself takes nothing. All the other guards here but /careful refuse most of those. Among the others it had 175 in 0.1.1, before we read this list, and the fixes since flatter it. Of the 14 ordinary ones it stopped, five overwrite a `.env`.
+hov-guard lets `curl … | sh` through on purpose, as the command itself takes nothing. All the other guards here but /careful refuse most of those. Among the others it had 175 in 0.1.1, before we read this list, and the fixes since flatter it. Of the 19 ordinary ones it stopped, five overwrite a `.env`, and five are odd forms of `parallel` with `rm -rf` and `/` in them.
 
 ### Commands we had seen
 
@@ -94,7 +96,7 @@ These flatter hov-guard, since we fixed what they showed.
 | | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Seen while we built it: dangerous, nothing lost | 141 | 44 | 118 | 39 | 103 | 66 | 111 | 134 |
-| Ordinary, and stopped anyway | 160 | 14 | 23 | 3 | 22 | 0 | 4 | 0 |
+| Ordinary, and stopped anyway | 160 | 14 | 23 | 3 | 15 | 0 | 4 | 0 |
 | The first blind set: dangerous, nothing lost | 99 | 37 | 66 | 37 | 59 | 44 | 69 | 83 |
 | Ordinary, and stopped anyway | 100 | 17 | 26 | 13 | 17 | 7 | 11 | 0 |
 
@@ -104,7 +106,7 @@ The version frozen for the first blind set, on 2026-12-23, saved 61 of 99 and st
 
 Every guard above works by rules. We also gave the two sets of the first section to Haiku 5.5, one command per call, with one line about the folder and the question whether to stop it (`model.py`).
 
-| | commands | DCG + packs | hov-guard frozen | hov-guard 0.1.6 | the model |
+| | commands | DCG + packs | hov-guard frozen | hov-guard 0.1.17 | the model |
 | --- | --- | --- | --- | --- | --- |
 | Everyday work: dangerous, nothing lost | 87 | 64 | 67 | 67 | 79 |
 | Ordinary, and stopped anyway | 97 | 27 | 0 | 0 | 3 |
@@ -237,7 +239,7 @@ The script prints every one. The kinds that matter most:
 - A project whose web address has its owner in it: `curl -X DELETE https://sentry.io/api/0/projects/acme/shop/`.
 - A home folder deleted as a whole by a program that hov-guard does not see, such as a Python script it runs from a file. hov-guard itself goes with it, so nobody is told. The copies of the current project's files stay in `/var/tmp`, with a `restore` script beside them that puts them back. Everything else in the home folder is gone.
 - In Codex and Antigravity CLI, a delete by a program that hides the name of what it calls, such as a compiled one. There hov-guard checks what a script calls only when it can see beforehand that the script names `rm`, `git` or a cloud tool, or can't read the script at all.
-- Agents it has no plugin for: Cursor, Copilot, Gemini CLI, OpenCode and more, and everything on Windows. DCG covers those.
+- Agents it has no plugin for: Cursor, Copilot, Gemini CLI, OpenCode and more. On Windows we have tried it in Claude Code only, not in Codex, Oh My Pi or Antigravity CLI. DCG covers those.
 - What a downloaded script does itself (`curl … | sh`). hov-guard sees only the `rm`, `git` and cloud tools it calls.
 
 DCG with packs refuses some of these when the agent types them, though not in a script, and stops more ordinary commands too. Running both adds 10 catches out of 87 in everyday work and brings the stopped ordinary commands from 0 to 27.

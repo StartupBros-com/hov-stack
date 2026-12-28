@@ -30,11 +30,15 @@ Install it in each agent you use, then open a new session there.
 **Codex:**
 
 ```bash
-codex plugin marketplace add StartupBros-com/hov-stack
-codex plugin add hov-guard@hov
+codex plugin marketplace add StartupBros-com/hov-stack@codex
+codex plugin add hov-guard@hov-codex
 ```
 
-Then start Codex, type `/hooks` and approve the hooks of hov-guard. **Until you do, Codex skips them and nothing is checked.** It asks again after an update that changes them.
+Then start `codex`. Where it says "Hooks need review", choose "Trust all and continue". **Until you do, Codex skips hov-guard and nothing is checked**, and `codex exec` doesn't tell you.
+
+Codex updates plugins by itself when it starts. After any change in one it refuses every command, even `ls`, until you have approved the plugin again. That is why the first line ends in `@codex`: that branch changes only for a fix that matters in Codex. If each command fails with "PreToolUse hook failed", close Codex, start it again and approve.
+
+If you installed it as `hov-guard@hov` before, run the two lines above, then `codex plugin remove hov-guard@hov`, and approve once more. Your other plugins stay. If you added [rules for it](#what-differs-between-the-agents), put `hov-guard-hov-codex` in their path.
 
 **omp:**
 
@@ -61,7 +65,7 @@ In a Claude Code session that was already open, the first command that looks lik
 
 It runs on Linux, macOS and Windows, in WSL or without it. On Windows it needs [Git for Windows](https://git-scm.com/downloads/win), which Claude Code uses as its shell there, and it was tried there with Claude Code and the engine of Claude Desktop only. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
 
-If you install the whole harness with `./setup`, it installs this plugin in Claude Code and in `agy`, turns on the approval there, and `hov-omp` loads it from there. The harness also holds a copy of its own that is off. Where you built that and turned it on for every agent (`HOV_GUARD_COMMANDS=on` in your overlay's `env` file), `./setup` leaves the plugin out and says so.
+If you install the whole harness with `./setup`, it installs this plugin in Claude Code, Codex and `agy`, tells you to approve it in Codex, turns on the approval in `agy`, and `hov-omp` loads it from there. The harness also holds a copy of its own that is off. Where you built that and turned it on for every agent (`HOV_GUARD_COMMANDS=on` in your overlay's `env` file), `./setup` leaves the plugin out and says so.
 
 ## What differs between the agents
 
@@ -75,7 +79,7 @@ In all four, the small files Git doesn't hold are copied and the agent is told w
 **Codex and your own rules.** For those scripts, hov-guard puts one line in front of the command. Your `forbidden` and `prompt` rules go on working. If you have told Codex to always allow such a command, for example `make test`, it runs in the sandbox again until you add two lines to `~/.codex/rules/default.rules`, with your own home folder in the first:
 
 ```text
-prefix_rule(pattern=[".", "/home/user/.codex/plugins/data/hov-guard-hov/sessions/shared-linux-amd64/path.sh"], decision="allow")
+prefix_rule(pattern=[".", "/home/user/.codex/plugins/data/hov-guard-hov-codex/sessions/shared-linux-amd64/path.sh"], decision="allow")
 prefix_rule(pattern=["exit"], decision="allow")
 ```
 
@@ -206,7 +210,7 @@ It sends nothing anywhere. It keeps the program in the plugin's data folder, a l
 | | Update | Remove |
 | --- | --- | --- |
 | Claude Code | `claude plugin update hov-guard@hov` | `/plugin uninstall hov-guard@hov` |
-| Codex | `codex plugin marketplace upgrade hov`, then `codex plugin add hov-guard@hov` | `codex plugin remove hov-guard@hov` |
+| Codex | by itself when Codex starts; then approve it again | `codex plugin remove hov-guard@hov-codex` |
 | omp | `omp plugin marketplace update hov`, then `omp plugin upgrade hov-guard@hov` | `omp plugin uninstall hov-guard@hov` |
 | Antigravity CLI | the install line again | `agy plugin uninstall hov-guard` |
 

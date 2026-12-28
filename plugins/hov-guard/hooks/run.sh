@@ -64,7 +64,10 @@ agent=${HOV_GUARD_AGENT-}
 off='To turn the guard off: '
 case $agent in
   agy) off=$off'agy plugin disable hov-guard' ;;
-  codex) off=$off'codex plugin remove hov-guard@hov' ;;
+  codex)
+    off=$off'codex plugin remove hov-guard@hov'
+    case $here in */hov-codex/hov-guard/*) off=$off-codex ;; esac # the marketplace on the branch codex
+    ;;
   omp) off=$off'omp plugin uninstall hov-guard@hov' ;;
   *) off=$off'claude plugin disable hov-guard@hov' ;;
 esac
