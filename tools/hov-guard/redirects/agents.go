@@ -48,6 +48,7 @@ func fromAgy(raw []byte) (ev event, ok bool) {
 			Name string `json:"name"`
 			Args struct {
 				Command string `json:"CommandLine"`
+				Cwd     string `json:"Cwd"` // where this one runs, when that is not the agent's folder
 				Daemon  bool   `json:"IsDaemon"`
 				Path    string `json:"Path"`
 			} `json:"args"`
@@ -65,6 +66,11 @@ func fromAgy(raw []byte) (ev event, ok bool) {
 	switch in.Call.Name {
 	case "run_command":
 		ev.Tool, ev.Input.Command, ev.Input.Goes = "Bash", in.Call.Args.Command, in.Call.Args.Daemon
+		if filepath.IsAbs(in.Call.Args.Cwd) {
+			ev.Cwd = in.Call.Args.Cwd
+		} else {
+			ev.Cwd = filepath.Join(ev.Cwd, in.Call.Args.Cwd)
+		}
 	case "write_file", "edit_file":
 		ev.Tool, ev.Input.File = "Write", in.Call.Args.Path
 	}
@@ -210,7 +216,7 @@ func (ev event) silent(out io.Writer) error {
 	return json.NewEncoder(out).Encode(ev.toAgy(reply{}))
 }
 
-// approves is whether agy shall not ask about a command that was checked and may run: there is an
+// approves is whether agy shall not ask about a command that was read and may run: there is an
 // "on" in this file, and agy's own settings, where the user can choose too, hold no toolPermission.
 func approves() bool {
 	on, err := os.ReadFile(filepath.Join(os.Getenv("CLAUDE_PLUGIN_DATA"), "agy-approve"))

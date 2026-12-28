@@ -356,6 +356,7 @@ func written(sh *shell, w *syntax.Word) string {
 // it. A script the parser cannot read is kept for decide to look at as text.
 func (d *decider) script(text string, sh *shell) {
 	if sh.depth > maxDepth || strings.IndexByte(text, 0) >= 0 {
+		d.lose(text, sh.skipReason())
 		return
 	}
 	outer, launched := sh.src, d.launched

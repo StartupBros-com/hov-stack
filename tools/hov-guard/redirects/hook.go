@@ -242,7 +242,7 @@ func hook(in io.Reader, out io.Writer) error {
 		}
 		return ev.answer(out, reply{Decision: "deny", Reason: a.Message})
 	}
-	ev.approved = ev.Host == agy && approves()
+	ev.approved = ev.Host == agy && a.Rule == "" && !d.missing.Load() && approves() // it was read, all of it
 	if in := ev.withStandIns(calls, saves); in != nil {
 		ev.copies(io.Discard)
 		r := reply{Input: in} // and no word on whether it may run
