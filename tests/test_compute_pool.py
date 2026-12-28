@@ -624,6 +624,7 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertIn("running  IDLE NOW", p.stdout)
         self.assertIn("owner camp-a, session 0a1b2c3d", p.stdout)
         self.assertIn("Idle now: 1 running vast rental(s) billing $0.40/h", p.stdout)
+        self.assertIn("look again in a minute before you end one", p.stdout)
 
     def test_label_refuses_a_venue_that_is_not_wired(self):
         p = self.run_cli("label", "azure", "vm-1", "--owner", "x", "--ttl", "1h")

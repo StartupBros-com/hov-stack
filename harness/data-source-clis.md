@@ -1371,6 +1371,9 @@ Two of our own programs, timed the same day on whole machines, put Azure at 5 to
 The same goes for cards: time your own program before you rent many. By speed on paper a 3080 Ti gave a quarter more for a dollar than a 5090;
 on the No Three in Line search it gave about half as much (one machine of each, 2026-12-27).
 Azure had no capacity for the newer als_v7 sizes that day; the keeper goes on to the next size or region by itself.
+A machine can be busy and still be the wrong size. A packing search whose steps run on timers took 455 s a piece with all 384 threads of a $1.34
+machine ($0.17 a piece). Two pieces side by side on 192 threads each took 545 s, so $0.10 a piece (14 pieces, 2026-12-28; not the same pieces, and
+each got about 40% less searching). `compute-pool ls` cannot show this; the program's own log can.
 
 The idle limits come from a replay of one day of real demand, 32 busy machine-hours out of 90 paid. Stopping after 5 minutes would have cost
 61% of what was paid, after 15 minutes 73%, and after an hour 89%, with the last result at the same minute each time.
