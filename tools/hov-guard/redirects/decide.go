@@ -2575,7 +2575,7 @@ func (d *decider) hcloud(run running) {
 	resource, action := args[0].text, args[1].text
 	does := destroysCloud[resource+"s "+action]
 	if action == "disable-protection" {
-		does = unlocks
+		does = unlocksServer
 	}
 	if does == "" {
 		return
