@@ -1,6 +1,6 @@
 {
   "name": "git-guard",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Stop a push to main, a force push or a hard reset before it runs. The hook suggests a safer Git command. Requires Node.js 18 or later.",
   "author": {
     "name": "StartupBros / House of Vibe",
