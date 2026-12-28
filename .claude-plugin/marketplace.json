@@ -294,13 +294,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "639bb3f0d56b6f5f4c97bb2def1c62e90345e89a"
+        "sha": "3dc5bcd734655c7186720faa88a32b933ec6719a"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.21.0",
-        "releaseId": 500374845,
-        "releaseTag": "hov-stack--v0.21.0"
+        "version": "0.21.1",
+        "releaseId": 500496565,
+        "releaseTag": "hov-stack--v0.21.1"
       },
       "card": {
         "rows": [
@@ -341,13 +341,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-guard",
-        "sha": "528f065bd7b14384e66185b911031ec886fa5eae"
+        "sha": "7dbd44e579509759255fb38d52d366683f053fae"
       },
       "description": "Stops an agent from destroying what you can't get back: your home folder, a server, and a database when the agent types the command. Small files git doesn't hold, such as .env, are copied as you work in a project; if one is deleted or mostly wiped, the agent is told how to restore it. Everyday deletes go straight through. A terraform apply needs a saved plan first. No model call, works with bypassPermissions on. It prevents accidents; it is not a sandbox.",
       "metadata": {
-        "version": "0.1.15",
-        "releaseId": 500365440,
-        "releaseTag": "hov-guard--v0.1.15"
+        "version": "0.1.16",
+        "releaseId": 500502946,
+        "releaseTag": "hov-guard--v0.1.16"
       },
       "card": {
         "tagline": "Claude Code, Codex, omp, agy \u00b7 Linux, macOS, WSL \u00b7 Claude Code on Windows",
