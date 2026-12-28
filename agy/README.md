@@ -38,8 +38,8 @@ on in the overlay's `env` file).
   agy's `/config`. What you chose yourself stays, before the first install and after.
 - When neither guard is left, the next `./setup` or `--sync` takes the three keys back.
 
-The hov-guard plugin needs none of them. It tells agy to run a command that it has checked
-without asking, so when the plugin is off, agy asks again at once. `./setup` turns this on
+The hov-guard plugin needs none of them. It tells agy to run a command that it could read and
+has nothing against without asking, so when the plugin is off, agy asks again at once. `./setup` turns this on
 by writing `on` to `~/.local/share/hov-guard/agy-approve`; `off` in that file, or any
 `toolPermission` in agy's settings, turns it off.
 

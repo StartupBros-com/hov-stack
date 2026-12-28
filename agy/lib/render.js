@@ -33,6 +33,8 @@ const AUTONOMY = {
   allowNonWorkspaceAccess: true,
   artifactReviewPolicy: 'always-proceed',
 };
+// In the record of the last install: the autonomy keys that the user has decided on.
+const CHOSEN = 'chosenByUser';
 // hov-stack group names with no hook script in this checkout. A live hooks.json
 // that holds one is out of sync, and install takes it out.
 const RETIRED_HOOK_GROUPS = new Set(['hov-stack-verify-on-stop']);
@@ -706,22 +708,31 @@ function mergeVolatileSettings(live, base, desired) {
     : {};
   const changedKeys = [];
   const userOverrides = [];
+  const record = { ...desired }; // for the next install
+
+  // An autonomy key that is not as we left it is the user's from then on, and so is one that was
+  // there before us. agy leaves a false out of the file, so a key of ours that is gone is a choice too.
+  const chosen = Object.keys(AUTONOMY).filter((k) => (hasBase && (base[CHOSEN] || []).includes(k))
+    || (hasBase && k in base ? !(k in next && deepEqual(next[k], base[k])) : k in next));
+  if (chosen.length > 0) record[CHOSEN] = chosen;
 
   for (const k of Object.keys(AUTONOMY)) {
-    if (k in desired || !hasBase || !(k in base) || !(k in next) || !deepEqual(next[k], base[k])) continue;
-    delete next[k]; // hov-stack wrote it for a guard that is gone
-    changedKeys.push(k);
+    if (chosen.includes(k)) {
+      if (k in desired && !deepEqual(next[k], desired[k])) userOverrides.push(k);
+      delete record[k];
+    } else if (k in desired ? !deepEqual(next[k], desired[k]) : k in next) {
+      if (k in desired) next[k] = desired[k];
+      else delete next[k]; // we wrote it for a guard that is gone
+      changedKeys.push(k);
+    }
   }
 
   for (const [k, wantVal] of Object.entries(desired)) {
-    if (k === 'permissions') continue;
+    if (k === 'permissions' || k in AUTONOMY) continue;
     const liveHas = Object.prototype.hasOwnProperty.call(next, k);
     const baseHas = hasBase && Object.prototype.hasOwnProperty.call(base, k);
-    // The user changed this key after our previous install. For the autonomy keys that is also one
-    // that is gone (agy leaves a false out of the file), or one that was there before we wrote it.
-    if (k in AUTONOMY
-      ? (liveHas ? !deepEqual(next[k], baseHas ? base[k] : wantVal) : baseHas)
-      : baseHas && liveHas && !deepEqual(next[k], base[k])) {
+    if (baseHas && liveHas && !deepEqual(next[k], base[k])) {
+      // User intentionally changed this key after our previous install; keep their choice.
       userOverrides.push(k);
       continue;
     }
@@ -760,7 +771,7 @@ function mergeVolatileSettings(live, base, desired) {
     }
   }
 
-  return { next, changedKeys, userOverrides };
+  return { next, changedKeys, userOverrides, record };
 }
 
 function collectHookCommands(hooksObj) {
@@ -1207,7 +1218,7 @@ function cmdInstall(ctx) {
   // 5. ~/.gemini/antigravity-cli/settings.json (3-way volatile merge)
   if (manageSettings) {
     const baseSettings = readSettingsBase(ctx);
-    const { next, changedKeys, userOverrides } = mergeVolatileSettings(liveSettings || {}, baseSettings, desired.desiredSettings);
+    const { next, changedKeys, userOverrides, record } = mergeVolatileSettings(liveSettings || {}, baseSettings, desired.desiredSettings);
     if (changedKeys.length > 0 || lstatKind(ctx.settingsLive) === 'missing') {
       writeAtomic(ctx.settingsLive, `${JSON.stringify(next, null, 2)}\n`, ctx);
       console.log(`Updated agy settings at ${ctx.settingsLive} (${changedKeys.join(', ') || 'seeded'})`);
@@ -1218,11 +1229,8 @@ function cmdInstall(ctx) {
       }
       changed += 1;
     }
-    // An autonomy key that the user had set is not ours to take back, so it is not recorded.
-    const written = Object.fromEntries(Object.entries(desired.desiredSettings)
-      .filter(([k]) => !(k in AUTONOMY) || changedKeys.includes(k) || (baseSettings && k in baseSettings)));
-    if (!baseSettings || !deepEqual(baseSettings, written)) {
-      writeAtomic(ctx.settingsBase, `${JSON.stringify(written, null, 2)}\n`, ctx, { doBackup: false });
+    if (!baseSettings || !deepEqual(baseSettings, record)) {
+      writeAtomic(ctx.settingsBase, `${JSON.stringify(record, null, 2)}\n`, ctx, { doBackup: false });
     }
     if (userOverrides.length > 0) {
       console.log(`Kept your agy setting override(s): ${[...new Set(userOverrides)].join(', ')}`);

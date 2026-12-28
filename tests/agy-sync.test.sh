@@ -268,6 +268,18 @@ delete s.allowNonWorkspaceAccess; fs.writeFileSync(process.argv[1], JSON.stringi
 assert_eq "$(run_sync "$H" check 2>&1)" "in sync" "a key turned off is no drift"
 run_sync "$H" install >/dev/null 2>&1
 assert_omits "$(cat "$H/home/.gemini/antigravity-cli/settings.json")" "allowNonWorkspaceAccess" "a key turned off stays off"
+AGY_NO_DCG=1 run_sync "$H" install >/dev/null 2>&1
+run_sync "$H" install >/dev/null 2>&1
+got=$(cat "$H/home/.gemini/antigravity-cli/settings.json")
+assert_omits "$got" "allowNonWorkspaceAccess" "also when the guard was gone for a while"
+assert_contains "$got" '"artifactReviewPolicy": "always-proceed"' "while one the user never touched comes back"
+H=$(make_env false-first)
+mkdir -p "$H/home/.gemini/antigravity-cli"
+echo '{"allowNonWorkspaceAccess":false}' >"$H/home/.gemini/antigravity-cli/settings.json"
+run_sync "$H" install >/dev/null 2>&1
+echo '{"toolPermission":"always-proceed","artifactReviewPolicy":"always-proceed"}' >"$H/home/.gemini/antigravity-cli/settings.json"
+run_sync "$H" install >/dev/null 2>&1
+assert_omits "$(cat "$H/home/.gemini/antigravity-cli/settings.json")" "allowNonWorkspaceAccess" "a false from before the first install stays when agy drops it"
 # And what the user had set to the same value stays when the guard goes.
 H=$(make_env same)
 mkdir -p "$H/home/.gemini/antigravity-cli"
@@ -429,7 +441,7 @@ esac
 SH
 guard_version=$(cat "$REPO/plugins/hov-guard/VERSION")
 agy_setup() {
-  HOME="$H/guard-home" PATH="$H/stub-with-agy:$NODE_DIR:/usr/bin:/bin" HOV_STACK_OVERLAY="$H/guard-home/overlay" HOV_GUARD_COMMANDS='' HOV_GUARD_DECIDE='' bash "$REPO/setup" "$@" 2>&1
+  HOME="$H/guard-home" XDG_DATA_HOME='' XDG_STATE_HOME='' XDG_CONFIG_HOME='' PATH="$H/stub-with-agy:$NODE_DIR:/usr/bin:/bin" HOV_STACK_OVERLAY="$H/guard-home/overlay" HOV_GUARD_COMMANDS='' HOV_GUARD_DECIDE='' bash "$REPO/setup" "$@" 2>&1
 }
 installs() { grep -c . "$H/guard-home/agy-calls" 2>/dev/null || true; }
 # Whether agy's settings have it ask. Only a guard that setup itself puts in agy lets them say no.
@@ -452,7 +464,7 @@ assert_eq "$([ -e "$approve" ] && echo there)" "" "the checkout's own copy needs
 out=$(agy_setup)
 assert_contains "$out" "agy-guard    ok       hov-guard $guard_version" "setup installs hov-guard in agy"
 assert_eq "$(asks)" "yes" "with that copy off, the settings that go with it are taken back"
-assert_contains "$out" "agy no longer asks before a command that hov-guard has checked" "setup says that the plugin approves"
+assert_contains "$out" "agy no longer asks before a command that hov-guard could read and has nothing against" "setup says that the plugin approves"
 assert_eq "$(cat "$approve")" "on" "and turns that on"
 assert_eq "$(cat "$H/guard-home/agy-calls")" "plugin install $REPO/plugins/hov-guard" "agy is given the checkout's plugin"
 echo off >"$approve"

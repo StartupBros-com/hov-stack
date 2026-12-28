@@ -1651,7 +1651,7 @@ agy_guard_row() {  # agy_guard_row run|check
 agy_approve() {  # the first time only: what the plugin has checked needs no question from agy
   local file="${XDG_DATA_HOME:-$HOME/.local/share}/hov-guard/agy-approve"
   if [ ! -e "$file" ] && mkdir -p "${file%/*}" && echo on > "$file"; then
-    echo "hov-stack: agy no longer asks before a command that hov-guard has checked, unless you set toolPermission there. To be asked again: echo off > $file"
+    echo "hov-stack: agy no longer asks before a command that hov-guard could read and has nothing against, tests and other programs included, unless you set toolPermission in agy. To be asked again: echo off > $file"
   fi
 }
 agy_guard_version() {  # what agy has: a version, off, unreadable, or nothing
