@@ -12,6 +12,8 @@ rm: If a variable was empty or a path came out wrong, print the path and name th
 
 A check that reads only the command an agent types sees `make clean`. This one also stands in for `rm`, `git`, `terraform`, `kubectl`, `aws` and most of the big cloud tools, so it sees what a script really calls, with the paths filled in. Smaller tools, such as `supabase` and `wrangler`, are checked only when the agent types them. A script may still delete a single server or disk at AWS, Google, Azure or DigitalOcean.
 
+We made it after two losses of our own. A test script with an empty variable ran `rm -rf /home` on our main machine. Months before that, a push took a production server's block out of our Terraform files, and the pipeline deleted the server. Nobody had typed a destructive command either time. Run again in sealed containers with hov-guard, the home folder is still there and the push is refused. [How we ran them, and the scores](https://houseofvibe.ai/blog/hov-guard-vs-dcg?utm_source=github&utm_medium=repo&utm_campaign=hov-stack).
+
 It works in Claude Code, Codex, omp and Antigravity CLI, in every permission mode, `bypassPermissions` included.
 
 ## Install
