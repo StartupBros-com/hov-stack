@@ -12,7 +12,7 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-guard",
-        "sha": "64af688ad0f7f33fba7fe944d6e4b46a0a9366a7"
+        "sha": "c6a7f679b7c21f9474ef0413320a3ad0d9625f8e"
       }
     }
   ]
