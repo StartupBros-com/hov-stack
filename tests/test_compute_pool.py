@@ -1858,6 +1858,176 @@ class ModalAdapter(unittest.TestCase):
             self.assertEqual(pool.parse_modal_name(other), (None, None, None))
 
 
+FAKE_AWS = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    d = Path(os.environ["FAKE_DIR"])
+    a = sys.argv[1:]
+    with open(d / "calls.log", "a") as f:
+        f.write(json.dumps(["aws"] + a) + "\\n")
+    region, verb = a[a.index("--region") + 1], a[3]  # after --profile agent SERVICE
+    if verb in os.environ.get("FAKE_AWS_FAIL", "").split(","):
+        print("An error occurred (AccessDenied) when calling the operation", file=sys.stderr); sys.exit(254)
+    empty = {"describe-instances": "Reservations", "describe-volumes": "Volumes", "describe-snapshots": "Snapshots",
+             "get-metric-statistics": "Datapoints", "get-products": "PriceList", "describe-spot-price-history": "SpotPriceHistory"}
+    answers = json.loads((d / "aws.json").read_text())
+    answer = answers.get(f"{region} {verb}", {empty[verb]: []} if verb in empty else None)
+    if answer is None:
+        print("unexpected " + " ".join(a), file=sys.stderr); sys.exit(9)
+    print(json.dumps(answer))
+''')
+
+
+class AwsListing(unittest.TestCase):
+    write = ComputePoolCLI.write
+    run_cli = ComputePoolCLI.run_cli
+    calls = ComputePoolCLI.calls
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-aws-")
+        self.addCleanup(self.temp.cleanup)
+        self.d = Path(self.temp.name)
+        (self.d / "aws").write_text(FAKE_AWS)
+        (self.d / "aws").chmod(0o755)
+        self.venue()
+
+        def tags(**kv):
+            return [{"Key": k.replace("_", "-"), "Value": v} for k, v in kv.items()]
+
+        def machine(rid, state, **more):
+            return {"InstanceId": rid, "InstanceType": "r7a.4xlarge", "State": {"Name": state}, "LaunchTime": "2027-01-15T07:00:00+00:00",
+                    "UsageOperation": "RunInstances", "PlatformDetails": "Linux/UNIX", "Placement": {"AvailabilityZone": "us-east-1d"}, **more}
+
+        def price(usd):
+            return json.dumps({"terms": {"OnDemand": {"t": {"priceDimensions": {"d": {"pricePerUnit": {"USD": usd}}}}}}})
+        self.answers = {
+            "us-east-1 describe-regions": {"Regions": [{"RegionName": "us-east-1"}, {"RegionName": "eu-west-1"}]},
+            "us-east-1 describe-instances": {"Reservations": [
+                {"Instances": [machine("i-old", "running", Tags=tags(pool_owner="camp-a", pool_expires=str(NOW - 600), pool_session="abcdef12"))]},
+                {"Instances": [machine("i-off", "stopped", Tags=tags(owner="camp-b", expires="2027-01-15"))]}]},
+            "eu-west-1 describe-instances": {"Reservations": [{"Instances": [machine("i-spot", "running", InstanceLifecycle="spot")]}]},
+            "us-east-1 describe-volumes": {"Volumes": [
+                {"VolumeId": "vol-loose", "Size": 850, "VolumeType": "gp3", "State": "available", "Attachments": []}]},
+            "us-east-1 describe-snapshots": {"Snapshots": [{"SnapshotId": "snap-1", "VolumeSize": 600, "State": "completed"}]},
+            "us-east-1 get-products": {"PriceList": [price("1.2172000000")]},
+            "eu-west-1 describe-spot-price-history": {"SpotPriceHistory": [
+                {"Timestamp": "2027-01-15T06:00:00Z", "SpotPrice": "0.9"}, {"Timestamp": "2027-01-15T07:30:00Z", "SpotPrice": "0.5"}]},
+            "us-east-1 get-metric-statistics": {"Datapoints": [{"Timestamp": "2027-01-15T07:00:00Z", "Average": 23.6}]},
+        }
+        self.write("aws.json", self.answers)
+
+    def venue(self, **more):
+        self.write("pool.json", {"venues": [{"name": "aws", "state": "paid", "adapter": None, "list_adapter": "aws",
+                                             "tool": f"{self.d / 'aws'} --profile agent", "credit": [], **more}]})
+
+    def rows(self, *args, code=0, **env):
+        p = self.run_cli("ls", "--json", *args, env=env)
+        self.assertEqual(p.returncode, code, p.stderr)
+        doc = json.loads(p.stdout)
+        return {r["id"]: r for r in doc["resources"]}, doc
+
+    def test_ls_reads_every_region_with_price_load_and_tags(self):
+        rows, _ = self.rows()
+        self.assertEqual(set(rows), {"i-old", "i-off", "i-spot", "vol-loose", "snap-1"})
+        old = rows["i-old"]
+        self.assertEqual((old["usd_per_hour"], old["owner"], old["session"], old["flag"]), (1.2172, "camp-a", "abcdef12", "EXPIRED"))
+        self.assertEqual(old["what"], "vm r7a.4xlarge, CPU 24% over the last hour")
+        self.assertEqual((rows["i-spot"]["usd_per_hour"], rows["i-spot"]["flag"], rows["i-spot"]["where"]), (0.5, "UNLABELLED", "eu-west-1"))
+        # switched off: no rate, and a plain `expires` date holds to the end of that day
+        self.assertEqual((rows["i-off"]["usd_per_hour"], rows["i-off"]["owner"], rows["i-off"]["flag"]), (None, "camp-b", ""))
+        self.assertEqual(rows["vol-loose"]["what"], "disk 850 GiB gp3, attached to nothing")
+        self.assertIn("Known burn: $1.72/h", self.run_cli("ls").stdout)
+        self.venue(regions=["us-east-1"])
+        self.assertNotIn("i-spot", self.rows()[0])
+
+    def test_nothing_but_reads_ever_reaches_aws(self):
+        for args in (("sweep", "--apply"), ("sweep",), ("sweep", "--apply", "--venue", "aws"), ("label", "aws", "i-old", "--owner", "x", "--ttl", "1h")):
+            self.run_cli(*args)
+        self.assertEqual(self.calls(), [])
+        self.rows()
+        verbs = {c[c.index("agent") + 2] for c in self.calls()}
+        self.assertTrue(verbs and all(v.startswith(("describe-", "get-")) for v in verbs), verbs)
+
+    def test_a_failed_read_is_reported_and_the_rest_still_listed(self):
+        rows, doc = self.rows(code=1, FAKE_AWS_FAIL="describe-volumes,get-products")
+        self.assertIn("i-old", rows)
+        self.assertIsNone(rows["i-old"]["usd_per_hour"])
+        self.assertTrue(any("us-east-1 describe-volumes" in e and "AccessDenied" in e for e in doc["errors"]), doc["errors"])
+        self.assertTrue(any("get-products" in e for e in doc["errors"]), doc["errors"])
+
+    def test_a_machine_without_one_price_is_said_to_be_uncounted(self):
+        one = self.answers["us-east-1 get-products"]["PriceList"][0]
+        for prices, said in (([], "no price for r7a.4xlarge"), ([one, one.replace("1.2172", "2")], "2 prices for r7a.4xlarge")):
+            self.write("aws.json", {**self.answers, "us-east-1 get-products": {"PriceList": prices}})
+            rows, doc = self.rows(code=1)
+            self.assertIsNone(rows["i-old"]["usd_per_hour"])
+            self.assertTrue(any("i-old" in e and said in e for e in doc["errors"]), doc["errors"])
+
+    def test_each_machine_is_priced_as_what_it_is(self):
+        def asked(verb, **more):
+            (self.d / "calls.log").unlink(missing_ok=True)
+            answers = json.loads(json.dumps(self.answers))
+            answers["us-east-1 describe-instances"]["Reservations"][0]["Instances"][0].update(more)
+            self.write("aws.json", answers)
+            self.run_cli("ls")
+            return [" ".join(c) for c in self.calls() if verb in c]
+        plain = asked("get-products")
+        self.assertEqual(len(plain), 1)
+        for part in ("Field=instanceType,Value=r7a.4xlarge", "Field=regionCode,Value=us-east-1", "Field=operation,Value=RunInstances ",
+                     "Field=tenancy,Value=Shared", "Field=capacitystatus,Value=Used"):
+            self.assertIn(part, plain[0])
+        windows = asked("get-products", UsageOperation="RunInstances:0002", Placement={"Tenancy": "dedicated"})
+        self.assertIn("Field=operation,Value=RunInstances:0002", windows[0])
+        self.assertIn("Field=tenancy,Value=Dedicated", windows[0])
+        self.assertEqual(asked("get-products", Placement={"Tenancy": "host"}), [])
+        self.assertIn("which bills whole and is not listed here", self.run_cli("ls").stderr)
+        spot = asked("describe-spot-price-history", InstanceLifecycle="spot", PlatformDetails="Windows", Placement={"AvailabilityZone": "us-east-1b"})
+        mine = next(c for c in spot if "--region us-east-1" in c)
+        self.assertIn("--availability-zone us-east-1b --product-descriptions Windows --start-time 2027-01-15T08:00:00Z", mine)
+
+    def test_stopped_machines_and_only_our_snapshots_are_asked_for(self):
+        self.rows()
+        asked = [" ".join(c) for c in self.calls()]
+        self.assertEqual(sum("Name=instance-state-name,Values=pending,running,stopping,stopped " in c for c in asked), 2)
+        self.assertEqual([c for c in asked if "describe-snapshots" in c and "--owner-ids self" not in c], [])
+
+    def test_an_odd_answer_is_reported_and_hides_nothing_else(self):
+        for odd in ({"us-east-1 describe-volumes": {"Volumes": [{"Size": 1}]}}, {"us-east-1 describe-volumes": ["x"]},
+                    {"eu-west-1 describe-instances": {"Reservations": [{}]}}, {"us-east-1 describe-snapshots": {"Snapshots": ["x"]}}):
+            self.write("aws.json", {**self.answers, **odd})
+            rows, doc = self.rows(code=1)
+            self.assertIn("i-old", rows)
+            self.assertTrue(doc["errors"])
+        self.write("aws.json", {**self.answers, "us-east-1 describe-regions": {}})
+        self.assertIn("no list of regions", self.rows(code=1)[1]["errors"][0])
+
+    def test_the_bill_is_the_whole_account_by_service(self):
+        def group(service, usd, unit="USD"):
+            return {"Keys": [service], "Metrics": {"UnblendedCost": {"Amount": usd, "Unit": unit}}}
+        periods = [{"Groups": [group("EC2 - Other", "2.5"), group("Tax", "0")]}, {"Groups": [group("EC2 - Other", "1.5"), group("Bedrock", "3")]}]
+        self.answers["us-east-1 get-cost-and-usage"] = {"ResultsByTime": periods}
+        self.write("aws.json", self.answers)
+        bill = self.rows("--days", "2")[1]["usage"]
+        self.assertEqual((bill["unsupported"], bill["venues"]["aws"]["usd"]), ([], 7))
+        self.assertEqual(bill["venues"]["aws"]["owners"][0]["services"], {"EC2 - Other": 4, "Bedrock": 3})
+        asked = next(c for c in self.calls() if "get-cost-and-usage" in c)
+        self.assertIn("Start=2027-01-14,End=2027-01-16", asked)  # AWS leaves the end day out
+        self.assertEqual(json.loads(asked[asked.index("--filter") + 1]), {"Not": {"Dimensions": {"Key": "RECORD_TYPE", "Values": ["Credit", "Refund"]}}})
+        for broken in ({"ResultsByTime": periods, "NextPageToken": "x"}, {"ResultsByTime": [{"Groups": [group("Tax", "1", "EUR")]}]}):
+            self.write("aws.json", {**self.answers, "us-east-1 get-cost-and-usage": broken})
+            self.assertNotIn("aws", self.rows("--days", "2", code=1)[1]["usage"]["venues"])
+
+    def test_a_bad_entry_is_a_usage_error_and_off_is_not_read(self):
+        for bad in ({"list_adapter": "gcp"}, {"adapter": "vast"}, {"tool": None}):
+            self.venue(**bad)
+            p = self.run_cli("ls")
+            self.assertEqual((p.returncode, "list_adapter must be aws" in p.stderr), (2, True), p.stderr)
+        self.venue(state="off")
+        self.run_cli("ls")
+        self.assertEqual(self.calls(), [])
+
+
 class Helpers(unittest.TestCase):
     def test_gpu_family(self):
         self.assertEqual(pool.gpu_family("H100")[1:], (["H100_SXM", "H100_PCIE", "H100_NVL"], "h100"))

@@ -86,6 +86,19 @@
       "notes": "the tool runs modal as the agents' token and takes --exec CMD to run CMD with modal signed in; set the workspace spend limit to $0 to stop at the credit"
     },
     {
+      "name": "aws",
+      "state": "paid",
+      "adapter": null,
+      "list_adapter": "aws",
+      "tool": "aws --profile your-agent-profile",
+      "regions": ["us-east-1", "us-west-2"],
+      "rents": "EC2 machines, by hand",
+      "allowed": "see the venue's terms",
+      "credit": [],
+      "missing": [],
+      "notes": "list_adapter: ls shows machines, disks, snapshots and the bill, and nothing here starts or ends them; leave regions out to read every region"
+    },
+    {
       "name": "example-cloud",
       "state": "granted",
       "adapter": null,
