@@ -1,6 +1,6 @@
 {
   "name": "skill-tuner",
-  "version": "0.10.2",
+  "version": "0.10.3",
   "description": "Test an edit to SKILL.md, AGENTS.md or CLAUDE.md on the same cases before and after. See a confidence interval and when the evidence is too thin to call a winner.",
   "author": {
     "name": "StartupBros / House of Vibe",
