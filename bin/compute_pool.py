@@ -11,7 +11,8 @@
                    as-of date), allowed use, and the human steps still missing
   ls               every billable machine, disk or job on the wired venues, with the
                    owner and expiry written on it at create time; UNLABELLED and
-                   EXPIRED rows are flagged
+                   EXPIRED rows are flagged. A venue with "list_adapter": "aws" is listed too:
+                   its machines, disks and snapshots, read only, so `label` and `sweep` leave it alone
   prices           the cheapest live single-GPU offers on the wired venues (vast.ai
                    on-demand and interruptible floor, Nebius preemptible spot, Azure
                    Spot and pay-as-you-go list prices per GPU, with the vCPUs each size
@@ -76,7 +77,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 UTC = timezone.utc  # datetime.UTC needs Python 3.11; a host's python3 may be 3.9
@@ -127,6 +128,7 @@ NEBIUS_SESSION = "pool-session"
 MODAL_NAME = re.compile(r"pool-(.+)-(\d{10})(?:-s([0-9a-f]{8}))?")  # 10 digits: a date in a hand-made name is no expiry
 MODAL_MAX_CORES = 64  # physical cores one CPU container may ask for (docs, guide/resources, 2026-12-24)
 ADAPTERS = ("vast", "nebius", "azure", "colab", "modal", "kaggle")
+LIST_ADAPTERS = ("aws",)  # `ls` reads these; nothing here starts, labels or destroys anything there
 STATES = ("wired", "granted", "applied", "paid", "off")
 SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([kmgt]?)(i?b)?$", re.IGNORECASE)
 SIZE_UNITS = {"": 1, "k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40}
@@ -182,6 +184,11 @@ def load_pool():
             if v.get("adapter") is not None or v["job_adapter"] != "kaggle":
                 raise UsageError(f"{where}: job_adapter must be kaggle, without a rental adapter")
             v["adapter"] = v["job_adapter"]
+        # A key of its own for the same reason, and so that `sweep` cannot pick the venue up
+        if v.get("list_adapter") is not None:
+            if v["list_adapter"] not in LIST_ADAPTERS or v.get("adapter") is not None or not isinstance(v.get("tool"), str):
+                raise UsageError(f"{where}: list_adapter must be {' or '.join(LIST_ADAPTERS)}, with a \"tool\" and without a rental adapter")
+            v["adapter"] = None
         adapter = v.get("adapter")
         if adapter is not None and adapter not in ADAPTERS:
             raise UsageError(f"{where}: adapter must be one of {', '.join(ADAPTERS)} or null")
@@ -988,6 +995,114 @@ def vast_balance_credits(venue, t):
 # Modal: serverless, so nothing is rented; what bills is a running app's containers. The venue's
 # tool runs `modal` signed in as the agents' token and takes `--exec CMD...`. An app has no labels
 # a listing shows, so owner, expiry and session are its name, given at `modal run --name`.
+AWS_LIVE = "pending,running,stopping,stopped"
+AWS_READS = {
+    "Reservations": ["ec2", "describe-instances", "--filters", f"Name=instance-state-name,Values={AWS_LIVE}"],
+    "Volumes": ["ec2", "describe-volumes"],
+    "Snapshots": ["ec2", "describe-snapshots", "--owner-ids", "self"],
+}
+
+
+def aws_read(venue, region, *args):
+    rc, out, err = run(tool_argv(venue) + [*args, "--region", region, "--output", "json"], timeout=60)
+    if rc != 0:
+        raise RuntimeError(f"{region} {args[1]}: {last_line(err) or f'exit {rc}'}")
+    try:
+        return parse_json(out)
+    except ValueError as exc:
+        raise RuntimeError(f"{region} {args[1]}: unexpected output ({exc})")
+
+
+def aws_time(ts):
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def aws_tags(item):
+    """(owner, expires, session, name) from the tags: ours, else a plain `owner` and an `expires` date."""
+    tags = {t.get("Key"): t.get("Value") for t in item.get("Tags") or []}
+    owner, expires = parse_nebius_labels(tags)
+    if expires is None and _is_date(tags.get("expires")):
+        expires = int(datetime.strptime(tags["expires"], "%Y-%m-%d").replace(tzinfo=UTC).timestamp()) + 86400  # that day included
+    return owner or tags.get("owner"), expires, parse_nebius_session(tags), tags.get("Name")
+
+
+def aws_rate(venue, region, machine):
+    """USD an hour for a running machine: its zone's Spot price now, else the list price. None when AWS gives no single one."""
+    size = machine.get("InstanceType")
+    if machine.get("InstanceLifecycle") == "spot":
+        zone = (machine.get("Placement") or {}).get("AvailabilityZone")
+        rows = aws_read(venue, region, "ec2", "describe-spot-price-history", "--instance-types", size, "--availability-zone", zone,
+                        "--product-descriptions", machine.get("PlatformDetails") or "Linux/UNIX", "--start-time", aws_time(now()))["SpotPriceHistory"]
+        prices = {float(max(rows, key=lambda x: x["Timestamp"])["SpotPrice"])} if rows else set()
+    else:
+        want = {"instanceType": size, "regionCode": region, "operation": machine.get("UsageOperation") or "RunInstances",
+                "tenancy": "Shared", "capacitystatus": "Used"}
+        found = aws_read(venue, "us-east-1", "pricing", "get-products", "--service-code", "AmazonEC2", "--filters",
+                         *(f"Type=TERM_MATCH,Field={k},Value={x}" for k, x in want.items()))["PriceList"]
+        prices = {float(d["pricePerUnit"]["USD"]) for text in found for term in json.loads(text)["terms"].get("OnDemand", {}).values()
+                  for d in term["priceDimensions"].values()}
+    return prices.pop() if len(prices) == 1 else None
+
+
+def aws_cpu(venue, region, machine):
+    """The machine's CPU % over the last hour, as CloudWatch has it; None without a reading."""
+    points = aws_read(venue, region, "cloudwatch", "get-metric-statistics", "--namespace", "AWS/EC2", "--metric-name", "CPUUtilization",
+                      "--dimensions", f"Name=InstanceId,Value={machine['InstanceId']}", "--start-time", aws_time(now() - 3600),
+                      "--end-time", aws_time(now()), "--period", "3600", "--statistics", "Average")["Datapoints"]
+    return max(points, key=lambda x: x["Timestamp"])["Average"] if points else None
+
+
+def aws_resources(venue):
+    """Machines, disks and snapshots in the venue's `regions`, or in every region the account has on."""
+    regions = venue.get("regions") or [r["RegionName"] for r in aws_read(venue, "us-east-1", "ec2", "describe-regions")["Regions"]]
+    found, errors, running = [], [], []
+
+    def ask(fn, *args):
+        try:
+            return fn(venue, *args), None
+        except (RuntimeError, LookupError, ValueError, TypeError, AttributeError) as exc:
+            return None, str(exc) if isinstance(exc, RuntimeError) else f"{args[0]}: unexpected answer ({type(exc).__name__}: {exc})"
+
+    def row(kind, region, item, rid, what, state, started):
+        owner, expires, session, name = aws_tags(item)
+        found.append({
+            "venue": venue["name"], "kind": kind, "id": rid, "where": region, "what": what, "state": state or "?", "usd_per_hour": None,
+            "started": _iso_to_ts(started), "owner": owner, "expires": expires, "label": name, "session": session,
+            "idle_now": None, "gpu_util": None, "cpu_util": None, "cpu_cores_effective": None,
+        })
+        return found[-1]
+
+    with ThreadPoolExecutor(8) as ex:
+        reads = [(region, key, ex.submit(ask, aws_read, region, *args)) for region in regions for key, args in AWS_READS.items()]
+        for region, key, answer in reads:
+            page, failed = answer.result()
+            if failed or not isinstance(page.get(key), list):
+                errors.append(failed or f"{region}: no {key} in the answer")
+                continue
+            for item in page[key]:
+                if key == "Volumes":
+                    held = ", ".join(a.get("InstanceId") or "?" for a in item.get("Attachments") or [])
+                    row("disk", region, item, item["VolumeId"], f"disk {item.get('Size')} GiB {item.get('VolumeType')}"
+                        + (f" of {held}" if held else ", attached to nothing"), item.get("State"), item.get("CreateTime"))
+                elif key == "Snapshots":
+                    row("snapshot", region, item, item["SnapshotId"], f"snapshot of a {item.get('VolumeSize')} GiB disk", item.get("State"),
+                        item.get("StartTime"))
+                else:
+                    for m in item["Instances"]:
+                        spot = " Spot" if m.get("InstanceLifecycle") == "spot" else ""
+                        state = (m.get("State") or {}).get("Name")
+                        made = row("vm", region, m, m["InstanceId"], f"vm {m.get('InstanceType')}{spot}", state, m.get("LaunchTime"))
+                        if state == "running":
+                            running.append((made, ex.submit(ask, aws_rate, region, m), ex.submit(ask, aws_cpu, region, m)))
+        for made, rate, cpu in running:
+            made["usd_per_hour"], no_rate = rate.result()
+            made["cpu_util"], no_cpu = cpu.result()
+            errors += [e for e in (no_rate, no_cpu) if e]
+            if made["cpu_util"] is not None:
+                made["what"] += f", CPU {made['cpu_util']:.0f}% over the last hour"
+    return found, errors
+
+
 def modal_name(owner, expires, session=None):
     name = f"pool-{owner}-{expires}"
     full = f"{name}-s{session}" if session else name
@@ -2229,8 +2344,10 @@ def label_lock():
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-def adapter_venues(venues, only=None):
-    picked = [v for v in venues if v.get("adapter") and v.get("state", "wired") == "wired"]
+def adapter_venues(venues, only=None, listing=False):
+    """The wired venues; `listing` adds those `ls` can only read, whatever step their rentals still miss."""
+    picked = [v for v in venues if (v.get("adapter") and v.get("state", "wired") == "wired")
+              or (listing and v.get("list_adapter") and v.get("state") != "off")]
     if only:
         names = {v["name"] for v in picked}
         if only not in names:
@@ -2250,6 +2367,7 @@ RESOURCE_ADAPTERS = {
     "colab": colab_resources,
     "modal": modal_resources,
     "kaggle": lambda v: ([], []),  # no billable lease; runs live under jobs, never sweep
+    "aws": aws_resources,
 }
 
 BALANCE_ADAPTERS = {
@@ -2260,11 +2378,11 @@ BALANCE_ADAPTERS = {
 }
 
 
-def gather(venues, only=None):
+def gather(venues, only=None, listing=False):
     """Every resource on the wired venues, plus per-venue read errors."""
     rows, errors = [], []
-    for v in adapter_venues(venues, only):
-        fn = _dispatch(RESOURCE_ADAPTERS, v["adapter"], "ls/sweep")
+    for v in adapter_venues(venues, only, listing):
+        fn = _dispatch(RESOURCE_ADAPTERS, v["adapter"] or v["list_adapter"], "ls/sweep")
         try:
             found, errs = fn(v)
             rows += found
@@ -2362,6 +2480,12 @@ def posted_charges(venue, dates):
             return _vast_inventory(venue, "invoices-v1", "--charges", "--start-date", day, "--end-date", day,
                                    "--limit", "100", *more)
         return cost.rollup(cost.vast_charges(fetch, dates, parse_vast_label))
+    if venue.get("list_adapter") == "aws":  # the whole account, every region; AWS asks one cent for the answer
+        day_after = (datetime.strptime(dates[-1], "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        return cost.rollup(cost.aws_charges(aws_read(
+            venue, "us-east-1", "ce", "get-cost-and-usage", "--time-period", f"Start={dates[0]},End={day_after}", "--granularity", "MONTHLY",
+            "--metrics", "UnblendedCost", "--group-by", "Type=DIMENSION,Key=SERVICE",
+            "--filter", json.dumps({"Not": {"Dimensions": {"Key": "RECORD_TYPE", "Values": ["Credit", "Refund"]}}}))))
     body = {"type": "ActualCost", "timeframe": "Custom",
             "timePeriod": {"from": dates[0] + "T00:00:00Z", "to": dates[-1] + "T23:59:59Z"},
             "dataset": {"granularity": "None", "aggregation": {"total": {"name": "Cost", "function": "Sum"}},
@@ -2380,7 +2504,7 @@ def recent_usage(chosen, dates, errors):
     usage = {"from": dates[0], "through": dates[-1], "venues": {}, "unsupported": []}
     for v in chosen:
         name = v["name"]
-        if v["adapter"] not in ("vast", "azure"):
+        if (v["adapter"] or v.get("list_adapter")) not in ("vast", "azure", "aws"):
             usage["unsupported"].append(name)
             continue
         try:
@@ -2392,7 +2516,7 @@ def recent_usage(chosen, dates, errors):
 
 
 def show_usage(usage):
-    print(f"Posted usage {usage['from']} to {usage['through']} UTC (partial; before credits, not payments; Azure can lag):")
+    print(f"Posted usage {usage['from']} to {usage['through']} UTC (partial; before credits, not payments; Azure and AWS can lag a day):")
     for name, details in usage["venues"].items():
         print(f"  {name} ${details['usd']:,.2f}")
         for row in details["owners"]:
@@ -2404,10 +2528,10 @@ def show_usage(usage):
 
 def cmd_ls(args):
     _, venues = load_pool()
-    chosen = adapter_venues(venues, args.venue)
+    chosen = adapter_venues(venues, args.venue, listing=True)
     vast_names = {v["name"] for v in chosen if v["adapter"] == "vast"}
     t = now()
-    rows, errors = gather(venues, args.venue)
+    rows, errors = gather(venues, args.venue, listing=True)
     count_threads(rows, chosen)
     groups = cost.exposure(rows, vast_names, t)
     scale = cost.scale_checks(rows, vast_names)
@@ -2486,7 +2610,7 @@ def cmd_ls(args):
     if args.days:
         show_usage(payload["usage"])
     elif rows:
-        print("Before scaling: `compute-pool ls --days 3` adds posted Vast and Azure charges, including model calls.")
+        print("Before scaling: `compute-pool ls --days 3` adds posted Vast, Azure and AWS charges, including model calls.")
     if idle:
         print(f"Idle now: {idle} running vast rental(s) billing ${idle_burn:.2f}/h read GPU 0% and CPU under half "
               "of one core.")

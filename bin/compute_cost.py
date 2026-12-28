@@ -180,6 +180,19 @@ def azure_charges(props):
         yield match[1] if match else None, service, amount(cost)
 
 
+def aws_charges(report):
+    """A bill by service. AWS names no campaign there, so none is guessed."""
+    if report.get("NextPageToken"):
+        raise ValueError("incomplete AWS cost report; request fewer days")
+    for period in report["ResultsByTime"]:
+        for group in period["Groups"]:
+            cost = group["Metrics"]["UnblendedCost"]
+            if cost["Unit"] != "USD":
+                raise ValueError("AWS usage is not in USD")
+            if amount(cost["Amount"]):
+                yield None, group["Keys"][0], amount(cost["Amount"])
+
+
 def rollup(charges):
     by_owner = defaultdict(lambda: defaultdict(float))
     for owner, service, usd in charges:
