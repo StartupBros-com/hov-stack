@@ -877,7 +877,7 @@ func (d *decider) kubectl(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *
 		return
 	}
 	for i, arg := range args {
-		if rest, ok := strings.CutPrefix(arg, "-R"); ok && rest != "" { // -Rf k8s
+		if rest, ok := strings.CutPrefix(arg, "-R"); ok && rest != "" && rest[0] != '=' { // -Rf k8s
 			args = slices.Insert(slices.Clone(args), i, "-R")
 			args[i+1] = "-" + rest
 			break

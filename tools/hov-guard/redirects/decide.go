@@ -1401,7 +1401,7 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 				run.name, run.args, run.raw = name, run.args[cut:], run.raw[cut:]
 				d.inline(st, run, sh)
 			} else if cut := len(run.raw) - len(args) - 1; cut >= 0 && name != "" && judged(name) && !runners[name] {
-				d.program(st, c, run.args[cut:], run.raw[cut:], running{cwd: run.cwd, skip: run.skip, away: run.away, boxed: run.boxed, inside: true}, sh)
+				d.program(st, c, run.args[cut:], run.raw[cut:], running{cwd: started.cwd, skip: run.skip, away: run.away, boxed: run.boxed, inside: true}, sh)
 			} else {
 				d.unlisted(run)
 			}

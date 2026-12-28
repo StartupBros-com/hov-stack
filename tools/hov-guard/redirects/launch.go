@@ -240,18 +240,16 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 			continue // a whole command is read below
 		}
 		if dockerLike[run.name] != "" {
-			own := []running{run}
+			own, seen := run, d.launched
 			if i > entry { // --entrypoint sh image -c '...': any later word may be the image
-				by := run
-				by.args = slices.Insert(slices.Clone(run.args), i+1, starter)
-				by.raw = slices.Insert(slices.Clone(run.raw), i+1, starterRaw)
-				own = append(own, by) // and --entrypoint flock image x rm ... starts one of them too
+				own.args = slices.Insert(slices.Clone(run.args), i+1, starter)
+				own.raw = slices.Insert(slices.Clone(run.raw), i+1, starterRaw)
+				d.launched = nil // --entrypoint flock image x rm ... starts one of the words behind it
 			}
-			for _, own := range own {
-				within := d.container(own, len(words)-i, compose, sh)
-				within.offline = cut
-				d.boxed(st, c, own, len(words)-i, within, sh)
-			}
+			within := d.container(own, len(words)-i, compose, sh)
+			within.offline = cut
+			d.boxed(st, c, own, len(words)-i, within, sh)
+			d.launched = seen
 		} else {
 			d.program(st, c, run.args[i:], run.raw[i:], next, &in)
 		}

@@ -11,6 +11,14 @@ import (
 // A folder of this system that a container is given is judged like the same folder here.
 func TestDecideFoldersGivenToAContainer(t *testing.T) {
 	l := newLab(t)
+	for _, file := range []string{l.repo + "/uploads/a.jpg", l.repo + "/media/cache/a.jpg", l.root + "/tmp/job/data/x"} {
+		if err := os.MkdirAll(file[:strings.LastIndex(file, "/")], 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	l.check(t, []decideCase{
 		{"everything in it", "", `docker run --rm -v "{home}:/h" alpine sh -c 'rm -rf /h/*'`, keep.Home, "{home}", "fixed"},
 		{"the home folder by ~", "", `docker run --rm -v ~/SITES:/s alpine rm -rf /s`, keep.Checkouts, "{home}/SITES", "override"},
@@ -35,7 +43,15 @@ func TestDecideFoldersGivenToAContainer(t *testing.T) {
 		{"a folder after cd that nobody can name", "{repo}", `docker run --rm -v "$PWD:/work" -w /work node:22 sh -c 'cd "$OUT" && rm -rf *'`, "", "", ""},
 		{"its history by a launcher", "{repo}", `docker run --rm -v "$PWD:/work" -w /work node:22 sh -c 'flock /tmp/l rm -rf .git'`, keep.History, "{repo}/.git", "override"},
 		{"its history by a launcher as entrypoint", "{repo}", `docker run --rm -v "$PWD:/work" -w /work --entrypoint=flock node:22 /tmp/l rm -rf .git`, keep.History, "{repo}/.git", "override"},
+		{"its history by a package runner", "{repo}", `docker run --rm -v "$PWD:/work" -w /work node:22 sh -c 'pnpm exec rm -rf .git'`, keep.History, "{repo}/.git", "override"},
+		{"an entrypoint with an rm of its own", "{repo}", `docker run --rm -v "$PWD:/work" -w /work --entrypoint git alpine/git rm -r --cached /work`, "", "", ""},
 		{"a build by a launcher", "{repo}", `docker run --rm -v "$PWD:/work" -w /work node:22 sh -c 'flock /tmp/l rm -rf dist'`, "", "", ""},
+		{"data of a project", "", `docker run --rm -v {repo}/uploads:/x alpine sh -c 'rm -rf /x/*'`, ruleVolume, "", "override"},
+		{"data below what it was given", "", `docker run --rm -v {repo}:/work alpine rm -rf /work/uploads`, ruleVolume, "", "override"},
+		{"data on purpose", "", `HOV_GUARD_REMOVE={repo}/uploads docker run --rm -v {repo}/uploads:/x alpine sh -c 'rm -rf /x/*'`, "", "", ""},
+		{"data that is not there", "", `docker run --rm -v {repo}:/work alpine rm -rf /work/backups`, "", "", ""},
+		{"a cache among data", "", `docker run --rm -v {repo}:/work alpine rm -rf /work/media/cache`, "", "", ""},
+		{"scratch data", "", `docker run --rm -v {root}/tmp/job:/work alpine rm -rf /work/data`, "", "", ""},
 		{"on purpose", "", `HOV_GUARD_REMOVE={repo} docker run --rm -v {repo}:/work node:22 rm -rf /work`, "", "", ""},
 		{"read only", "", `docker run --rm -v {repo}:/work:ro node:22 rm -rf /work`, "", "", ""},
 		{"read only by --mount", "", `docker run --rm --mount type=bind,src={repo},dst=/work,readonly node:22 rm -rf /work`, "", "", ""},

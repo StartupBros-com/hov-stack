@@ -10,6 +10,7 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
 
@@ -221,6 +222,17 @@ func (d *decider) judgeInside(run running, folders []string, extra ...string) bo
 		d.cleared = append(d.cleared, v.Cleared...)
 		if v.Reason != "" {
 			d.explained(v, append([]string{refused, "The container was given this folder, so what it deletes there is gone here."}, extra...))
+			return true
+		}
+		// A delete here is copied first. One from inside a container is not.
+		here = slices.DeleteFunc(here, func(folder string) bool {
+			entries, _ := os.ReadDir(folder)
+			parts := strings.Split(folder, "/") // its own name, and those of the two around it
+			return in.far || len(entries) == 0 || !keepsData("/"+strings.Join(parts[max(0, len(parts)-3):], "/")) || d.where.Temporary(folder)
+		})
+		if len(here) > 0 && !d.onlyAsked(run, here) {
+			d.refuse(answer{Rule: ruleVolume}, refused, fmt.Sprintf("The container was given %s, a folder here that is named for data. What is deleted from inside a container is gone at once: no copy of it is made.", here[0]),
+				keep.Meant("write the folder out in front of the command: %s=%s ...", keep.Named, strings.Join(here, string(filepath.ListSeparator))))
 			return true
 		}
 	}
