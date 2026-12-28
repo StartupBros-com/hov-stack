@@ -15,6 +15,7 @@ type launch struct {
 	far  bool   // words of its own come first, so any of its words may be the program
 	text bool   // one of its words can be a whole command
 	box  bool   // the program does not have the files that are here
+	keys bool   // its words are typed one after the other: `tmux send-keys ls Enter 'rm x' Enter`
 	skip string // why the stand-in is not the rm that is found there
 }
 
@@ -43,8 +44,8 @@ var (
 		"runuser":     {far: true, text: true, skip: ownPath},
 		"sg":          {far: true, text: true},
 		"systemd-run": {far: true, skip: ownPath},
-		"tmux":        {far: true, text: true, skip: ownPath},
-		"screen":      {far: true, text: true, skip: ownPath},
+		"tmux":        {far: true, text: true, keys: true, skip: ownPath},
+		"screen":      {far: true, text: true, keys: true, skip: ownPath},
 		"bwrap":       {far: true, box: true},
 		"firejail":    {far: true, box: true},
 
@@ -107,7 +108,7 @@ func (l launch) programs(words []string) (at []int) {
 		case i > 0 && words[i-1] == "--":
 			return append(at, i)
 		case w == "" || strings.HasPrefix(w, "-") || strings.ContainsAny(w, " \t\n="):
-		case onlyShown(words, i):
+		case !l.keys && onlyShown(words, i):
 			return append(at, i)
 		default:
 			at = append(at, i)
@@ -117,7 +118,7 @@ func (l launch) programs(words []string) (at []int) {
 }
 
 // prints are programs that show the words they are given, or look for them.
-var prints = set("echo printf grep egrep fgrep rg ag cat ls which whereis man")
+var prints = set("echo printf grep egrep fgrep rg cat ls which whereis man")
 
 // onlyShown reports that the words behind this one are text to it: `flock x echo rm -rf /`. No other
 // name says so, because a service, a session or a lock can be called `test` or `rails` too.
@@ -229,9 +230,8 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 	if !how.text {
 		return
 	}
-	defer func(purpose []string) { d.purpose = purpose }(d.purpose)
 	for i, text := range words[from:] {
-		if onlyShown(words[from:], i) {
+		if !how.keys && onlyShown(words[from:], i) {
 			return
 		}
 		if strings.ContainsAny(text, " \t\n") && first(from+i) && isScript(text) {

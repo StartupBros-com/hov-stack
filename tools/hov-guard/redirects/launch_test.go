@@ -110,7 +110,8 @@ func TestDecideLaunchersOwnNames(t *testing.T) {
 		"aws-vault exec test -- terraform destroy", "screen -S test rm -rf /etc", "tmux new -s test -d terraform destroy", "tmux new -s git -d 'rm -rf /etc'",
 		"systemd-run --unit test rm -rf /etc", "runuser -u test -- rm -rf /etc", "runuser -u git -- rm -rf /etc", "flock test rm -rf /etc", "flock python terraform destroy",
 		"tmux new-sess -d 'rm -rf /etc'", "tmux attach \\; send-keys 'rm -rf /etc' Enter", "tmux rename-window build \\; send-keys 'rm -rf /etc' Enter",
-		"tmux -L rename-window new -d 'rm -rf /etc'", "tmux pipe-pane 'rm -rf /etc'", "watch ls ';' 'terraform destroy'", "watch 'HOV_GUARD_REMOVE=shop true'; dropdb -h db.example.com shop",
+		"tmux -L rename-window new -d 'rm -rf /etc'", "tmux pipe-pane 'rm -rf /etc'", "watch ls ';' 'terraform destroy'",
+		"tmux send-keys -t x ls Enter 'terraform destroy' Enter", "tmux new -d -s cat 'rm -rf /etc'", "screen -dmS ag bash -c 'terraform destroy'",
 	} {
 		if a := ask("claude", command); a.Decision != "deny" {
 			t.Errorf("let through: %s", command)
@@ -123,7 +124,8 @@ func TestDecideLaunchersOwnNames(t *testing.T) {
 	}
 	for _, command := range []string{
 		"flock /tmp/l git commit -m 'rm -rf /etc is refused'", "flock /tmp/l git log --grep dropdb shop", "watch -n 5 'git log --oneline'", "tmux -L x display 'rm -rf / was refused'",
-		"tmux setb 'rm -rf /etc'", "tmux new -d -s x \\; rename-window 'rm -rf /etc is refused'", "flock test pnpm test", "docker compose run --rm test pytest -k drop",
+		"tmux setb 'rm -rf /etc'", "flock /tmp/l -c 'HOV_GUARD_REMOVE=shop dropdb -h db.example.com shop'", "tmux new -d 'HOV_GUARD_REMOVE=/data/shop rm -rf /data/shop'",
+		"tmux new -d -s x \\; rename-window 'rm -rf /etc is refused'", "flock test pnpm test", "docker compose run --rm test pytest -k drop",
 	} {
 		if a := ask("claude", command); a.Decision == "deny" {
 			t.Errorf("refused as %s: %s", a.Rule, command)
