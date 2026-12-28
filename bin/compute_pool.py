@@ -1027,21 +1027,25 @@ def aws_tags(item):
 
 
 def aws_rate(venue, region, machine):
-    """USD an hour for a running machine: its zone's Spot price now, else the list price. None when AWS gives no single one."""
-    size = machine.get("InstanceType")
+    """USD an hour for a running machine: its zone's Spot price now, else the list price."""
+    size, place = machine.get("InstanceType"), machine.get("Placement") or {}
+    tenancy = {"default": "Shared", "dedicated": "Dedicated"}.get(place.get("Tenancy") or "default")
     if machine.get("InstanceLifecycle") == "spot":
-        zone = (machine.get("Placement") or {}).get("AvailabilityZone")
-        rows = aws_read(venue, region, "ec2", "describe-spot-price-history", "--instance-types", size, "--availability-zone", zone,
-                        "--product-descriptions", machine.get("PlatformDetails") or "Linux/UNIX", "--start-time", aws_time(now()))["SpotPriceHistory"]
+        rows = aws_read(venue, region, "ec2", "describe-spot-price-history", "--instance-types", size,
+                        "--availability-zone", place["AvailabilityZone"], "--product-descriptions", machine.get("PlatformDetails") or "Linux/UNIX", "--start-time", aws_time(now()))["SpotPriceHistory"]
         prices = {float(max(rows, key=lambda x: x["Timestamp"])["SpotPrice"])} if rows else set()
+    elif not tenancy:
+        raise RuntimeError(f"{region} {machine['InstanceId']}: on a {place['Tenancy']}, which bills whole and is not listed here")
     else:
         want = {"instanceType": size, "regionCode": region, "operation": machine.get("UsageOperation") or "RunInstances",
-                "tenancy": "Shared", "capacitystatus": "Used"}
+                "tenancy": tenancy, "capacitystatus": "Used"}
         found = aws_read(venue, "us-east-1", "pricing", "get-products", "--service-code", "AmazonEC2", "--filters",
                          *(f"Type=TERM_MATCH,Field={k},Value={x}" for k, x in want.items()))["PriceList"]
         prices = {float(d["pricePerUnit"]["USD"]) for text in found for term in json.loads(text)["terms"].get("OnDemand", {}).values()
                   for d in term["priceDimensions"].values()}
-    return prices.pop() if len(prices) == 1 else None
+    if len(prices) != 1:
+        raise RuntimeError(f"{region} {machine['InstanceId']}: {'no price' if not prices else f'{len(prices)} prices'} for {size}, so its cost is not counted")
+    return prices.pop()
 
 
 def aws_cpu(venue, region, machine):
@@ -1076,24 +1080,27 @@ def aws_resources(venue):
         reads = [(region, key, ex.submit(ask, aws_read, region, *args)) for region in regions for key, args in AWS_READS.items()]
         for region, key, answer in reads:
             page, failed = answer.result()
-            if failed or not isinstance(page.get(key), list):
+            if failed or not isinstance(page, dict) or not isinstance(page.get(key), list):
                 errors.append(failed or f"{region}: no {key} in the answer")
                 continue
             for item in page[key]:
-                if key == "Volumes":
-                    held = ", ".join(a.get("InstanceId") or "?" for a in item.get("Attachments") or [])
-                    row("disk", region, item, item["VolumeId"], f"disk {item.get('Size')} GiB {item.get('VolumeType')}"
-                        + (f" of {held}" if held else ", attached to nothing"), item.get("State"), item.get("CreateTime"))
-                elif key == "Snapshots":
-                    row("snapshot", region, item, item["SnapshotId"], f"snapshot of a {item.get('VolumeSize')} GiB disk", item.get("State"),
-                        item.get("StartTime"))
-                else:
-                    for m in item["Instances"]:
-                        spot = " Spot" if m.get("InstanceLifecycle") == "spot" else ""
-                        state = (m.get("State") or {}).get("Name")
-                        made = row("vm", region, m, m["InstanceId"], f"vm {m.get('InstanceType')}{spot}", state, m.get("LaunchTime"))
-                        if state == "running":
-                            running.append((made, ex.submit(ask, aws_rate, region, m), ex.submit(ask, aws_cpu, region, m)))
+                try:
+                    if key == "Volumes":
+                        held = ", ".join(a.get("InstanceId") or "?" for a in item.get("Attachments") or [])
+                        row("disk", region, item, item["VolumeId"], f"disk {item.get('Size')} GiB {item.get('VolumeType')}"
+                            + (f" of {held}" if held else ", attached to nothing"), item.get("State"), item.get("CreateTime"))
+                    elif key == "Snapshots":
+                        row("snapshot", region, item, item["SnapshotId"], f"snapshot of a {item.get('VolumeSize')} GiB disk", item.get("State"),
+                            item.get("StartTime"))
+                    else:
+                        for m in item["Instances"]:
+                            spot = " Spot" if m.get("InstanceLifecycle") == "spot" else ""
+                            state = (m.get("State") or {}).get("Name")
+                            made = row("vm", region, m, m["InstanceId"], f"vm {m.get('InstanceType')}{spot}", state, m.get("LaunchTime"))
+                            if state == "running":
+                                running.append((made, ex.submit(ask, aws_rate, region, m), ex.submit(ask, aws_cpu, region, m)))
+                except (LookupError, TypeError, AttributeError) as exc:  # one odd row must not hide the other venues
+                    errors.append(f"{region}: a row of {key} not understood ({type(exc).__name__}: {exc})")
         for made, rate, cpu in running:
             made["usd_per_hour"], no_rate = rate.result()
             made["cpu_util"], no_cpu = cpu.result()

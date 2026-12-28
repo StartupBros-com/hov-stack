@@ -1955,9 +1955,50 @@ class AwsListing(unittest.TestCase):
         self.assertIsNone(rows["i-old"]["usd_per_hour"])
         self.assertTrue(any("us-east-1 describe-volumes" in e and "AccessDenied" in e for e in doc["errors"]), doc["errors"])
         self.assertTrue(any("get-products" in e for e in doc["errors"]), doc["errors"])
-        self.answers["us-east-1 get-products"]["PriceList"] *= 0
-        self.write("aws.json", self.answers)
-        self.assertIsNone(self.rows()[0]["i-old"]["usd_per_hour"])
+
+    def test_a_machine_without_one_price_is_said_to_be_uncounted(self):
+        one = self.answers["us-east-1 get-products"]["PriceList"][0]
+        for prices, said in (([], "no price for r7a.4xlarge"), ([one, one.replace("1.2172", "2")], "2 prices for r7a.4xlarge")):
+            self.write("aws.json", {**self.answers, "us-east-1 get-products": {"PriceList": prices}})
+            rows, doc = self.rows(code=1)
+            self.assertIsNone(rows["i-old"]["usd_per_hour"])
+            self.assertTrue(any("i-old" in e and said in e for e in doc["errors"]), doc["errors"])
+
+    def test_each_machine_is_priced_as_what_it_is(self):
+        def asked(verb, **more):
+            (self.d / "calls.log").unlink(missing_ok=True)
+            answers = json.loads(json.dumps(self.answers))
+            answers["us-east-1 describe-instances"]["Reservations"][0]["Instances"][0].update(more)
+            self.write("aws.json", answers)
+            self.run_cli("ls")
+            return [" ".join(c) for c in self.calls() if verb in c]
+        plain = asked("get-products")
+        self.assertEqual(len(plain), 1)
+        for part in ("Field=instanceType,Value=r7a.4xlarge", "Field=regionCode,Value=us-east-1", "Field=operation,Value=RunInstances ",
+                     "Field=tenancy,Value=Shared", "Field=capacitystatus,Value=Used"):
+            self.assertIn(part, plain[0])
+        windows = asked("get-products", UsageOperation="RunInstances:0002", Placement={"Tenancy": "dedicated"})
+        self.assertIn("Field=operation,Value=RunInstances:0002", windows[0])
+        self.assertIn("Field=tenancy,Value=Dedicated", windows[0])
+        self.assertEqual(asked("get-products", Placement={"Tenancy": "host"}), [])
+        self.assertIn("which bills whole and is not listed here", self.run_cli("ls").stderr)
+        spot = asked("describe-spot-price-history", InstanceLifecycle="spot", PlatformDetails="Windows", Placement={"AvailabilityZone": "us-east-1b"})
+        mine = next(c for c in spot if "--region us-east-1" in c)
+        self.assertIn("--availability-zone us-east-1b --product-descriptions Windows --start-time 2027-01-15T08:00:00Z", mine)
+
+    def test_stopped_machines_and_only_our_snapshots_are_asked_for(self):
+        self.rows()
+        asked = [" ".join(c) for c in self.calls()]
+        self.assertEqual(sum("Name=instance-state-name,Values=pending,running,stopping,stopped " in c for c in asked), 2)
+        self.assertEqual([c for c in asked if "describe-snapshots" in c and "--owner-ids self" not in c], [])
+
+    def test_an_odd_answer_is_reported_and_hides_nothing_else(self):
+        for odd in ({"us-east-1 describe-volumes": {"Volumes": [{"Size": 1}]}}, {"us-east-1 describe-volumes": ["x"]},
+                    {"eu-west-1 describe-instances": {"Reservations": [{}]}}, {"us-east-1 describe-snapshots": {"Snapshots": ["x"]}}):
+            self.write("aws.json", {**self.answers, **odd})
+            rows, doc = self.rows(code=1)
+            self.assertIn("i-old", rows)
+            self.assertTrue(doc["errors"])
 
     def test_the_bill_is_the_whole_account_by_service(self):
         def group(service, usd, unit="USD"):
@@ -1970,6 +2011,7 @@ class AwsListing(unittest.TestCase):
         self.assertEqual(bill["venues"]["aws"]["owners"][0]["services"], {"EC2 - Other": 4, "Bedrock": 3})
         asked = next(c for c in self.calls() if "get-cost-and-usage" in c)
         self.assertIn("Start=2027-01-14,End=2027-01-16", asked)  # AWS leaves the end day out
+        self.assertEqual(json.loads(asked[asked.index("--filter") + 1]), {"Not": {"Dimensions": {"Key": "RECORD_TYPE", "Values": ["Credit", "Refund"]}}})
         for broken in ({"ResultsByTime": periods, "NextPageToken": "x"}, {"ResultsByTime": [{"Groups": [group("Tax", "1", "EUR")]}]}):
             self.write("aws.json", {**self.answers, "us-east-1 get-cost-and-usage": broken})
             self.assertNotIn("aws", self.rows("--days", "2", code=1)[1]["usage"]["venues"])
