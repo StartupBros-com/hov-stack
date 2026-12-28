@@ -1,6 +1,6 @@
 {
   "name": "rent-check",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Find stale or duplicate rules in CLAUDE.md and AGENTS.md. See which rules a hook or CI actually enforces, then review suggested edits without changing your files.",
   "author": {
     "name": "StartupBros / House of Vibe",
