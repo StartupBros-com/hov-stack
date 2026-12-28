@@ -1289,7 +1289,7 @@ Rules that bite:
 ## Compute venues, prices and leftovers: `compute-pool`
 
 `compute-pool` rents machines, runs work on them and ends them: a set of machines on vast.ai or the
-Azure credit (`up`, `each`), or one bounded job on Colab, Azure or vast (`run`). It also shows prices, credit
+Azure credit (`up`, `each`), or one bounded job on Kaggle, Colab, Azure or vast (`run`). It also shows prices, credit
 and what is billing. Anything else is rented with `vastai`, the host's Nebius helper, `az` run as the agents' Azure identity and
 `modal` run as the agents' Modal token (each a host helper that takes `--exec CMD` like
 the Nebius one). It reads the host's venue file (the
@@ -1319,6 +1319,12 @@ Every read verb takes `--json`. Exit status: 0 ok; 1 a venue read failed (the
 rows that did read still print); 2 a usage error or a malformed venue file. A
 job adds 4 refused, 5 every GPU is taken, 6 its command failed, 7 cut off,
 cancelled, unknown, or not finished when `job-result` asked.
+
+### A small offline job after checking home capacity
+
+`compute-pool run --venue included --accelerator T4 --key trial --timeout 20m --input train.py --output score -- python3 train.py` checks Kaggle's weekly quota first. Add `--plan` before `--` to see the choice without uploading or starting work. If the job does not fit Kaggle or its quota cannot be confirmed, the other option is the Colab subscription. No cash, Azure credit or VM fallback. Only use this route when either provider may keep the files. A quota reading is not a reservation. Once an attempt is bound to a venue on this host, the same key goes back there, even if a reply was lost. Keep the original venue for work that needs it; omitting `--venue` still means Colab.
+
+For Kaggle only, set `job_adapter` to `kaggle` (older CLIs then skip it for rental operations), `account` to the authenticated user's slug and `tool` to the Kaggle CLI (or its credential wrapper) in the host venue file. The CLI needs `quota --csv` and versioned kernel output. `status` and `prices --gpu T4 --duration 2h` show weekly hours (`weekly_options` separately from dollars and subscription units). `run --venue kaggle --accelerator T4` requires two T4s, not one card with combined memory. `TPUV5E8` requests a TPU slice. Use at most 12h GPU or 9h TPU. The session timeout includes setup. Kaggle keeps a private, internet-disabled script containing argv and up to 512 KiB of named files. Never send secrets. Output files must be ordinary files with distinct plain names. `jobs` lists runs submitted here, not other notebooks. `job-logs` has the last 64 KiB after exit, `job-result` checks hashes from the pinned version before handing over files. Stop a session in the Kaggle UI (`job-cancel` gives the link). Nothing is deleted by `sweep`.
 
 ### Compute sets: `up`, `each`, `wait`, `down`
 
