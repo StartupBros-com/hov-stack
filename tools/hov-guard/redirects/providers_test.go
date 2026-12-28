@@ -51,6 +51,9 @@ func TestEveryProviderRemoval(t *testing.T) {
 	for _, p := range providerTable {
 		for _, name := range strings.Fields(p.names) {
 			for _, r := range p.removals {
+				if r.when != nil { // TestDecideLocks has these
+					continue
+				}
 				words := []string{name}
 				for _, word := range strings.Fields(r.words) {
 					first, _, _ := strings.Cut(word, "|")
@@ -70,6 +73,51 @@ func TestEveryProviderRemoval(t *testing.T) {
 					t.Errorf("%q gave %s, fixed %v\n%s", strings.Join(words, " "), a.Decision, a.Fixed, a.Message)
 				}
 			}
+		}
+	}
+}
+
+// Taking a delete lock off is refused. Putting one on, and any other change, is not.
+func TestDecideLocks(t *testing.T) {
+	const at = "https://api.hetzner.cloud/v1/servers/42/actions/change_protection"
+	l := newLab(t)
+	for _, command := range []string{
+		"aws ec2 modify-instance-attribute --instance-id i-1 --no-disable-api-termination",
+		"aws ec2 modify-instance-attribute --instance-id i-1 --attribute disableApiTermination --value false",
+		"aws ec2 modify-instance-attribute --instance-id i-1 --disable-api-termination Value=false",
+		`aws ec2 modify-instance-attribute --instance-id i-1 --disable-api-termination '{"Value": false}'`,
+		"aws rds modify-db-instance --db-instance-identifier shop --no-deletion-protection --apply-immediately",
+		"aws rds modify-global-cluster --global-cluster-identifier shop --no-deletion-protection",
+		"aws dynamodb update-table --table-name carts --no-deletion-protection-enabled",
+		"gcloud compute instances update web --zone europe-west1-b --no-deletion-protection",
+		"gcloud sql instances patch shop --no-deletion-protection",
+		"gcloud firestore databases update --database=shop --no-delete-protection",
+		`BODY='{"delete":false}'; curl -d "$BODY" ` + at,
+		`BODY="{\"delete\": false}"; curl -d "$BODY" ` + at,
+		"curl -d @- " + at + " <<'EOF'\n{\"delete\": false}\nEOF",
+		`echo '{"delete": false}' | curl -d @- ` + at,
+	} {
+		if a := l.decider().decide(request{Command: command, Cwd: l.root}); a.Decision != "deny" || !strings.Contains(a.Message, "switches off the protection") {
+			t.Errorf("%q gave %s\n%s", command, a.Decision, a.Message)
+		}
+	}
+	for _, command := range []string{
+		"aws ec2 modify-instance-attribute --instance-id i-1 --disable-api-termination",
+		"aws ec2 modify-instance-attribute --instance-id i-1 --disable-api-termination Value=true",
+		"aws ec2 modify-instance-attribute --instance-id i-1 --attribute disableApiTermination --value true",
+		"aws ec2 modify-instance-attribute --instance-id i-1 --attribute sourceDestCheck --value false",
+		"aws ec2 modify-instance-attribute --instance-id i-1 --instance-type t3.small",
+		"aws rds modify-db-instance --db-instance-identifier shop --allocated-storage 50",
+		"aws rds modify-db-instance --db-instance-identifier shop --deletion-protection",
+		"aws dynamodb update-table --table-name carts --billing-mode PAY_PER_REQUEST",
+		"gcloud compute instances update web --deletion-protection",
+		"gcloud sql instances patch shop --tier=db-f1-micro",
+		"gcloud firestore databases update --database=shop --delete-protection",
+		`curl -d '{"delete": true, "rebuild": true}' ` + at,
+		`curl -s https://api.hetzner.cloud/v1/servers/42 | grep '"delete": false' && curl -d '{"delete": true}' ` + at,
+	} {
+		if a := l.decider().decide(request{Command: command, Cwd: l.root}); a.Decision == "deny" {
+			t.Errorf("%q was refused\n%s", command, a.Message)
 		}
 	}
 }

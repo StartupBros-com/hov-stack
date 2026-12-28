@@ -92,6 +92,7 @@ In that order there is always a guard on. While both are, either can refuse a co
 | Your home folder, a system folder, a disk | `rm -rf "$DIR"/*` with `DIR` empty, `find ~ -delete`, `mkfs`, `dd of=/dev/sda` |
 | A Git checkout or its history, a worktree with uncommitted work, a folder of projects, `~/.ssh`, `~/Documents` | `rm -rf ~/code/app`, `rsync --delete` onto it |
 | A server, a cluster, a hosted project, a bucket with files in it | `hcloud server delete`, `terraform destroy`, `aws ec2 terminate-instances`, `kubectl delete namespace` |
+| The lock that keeps a server, a disk or a database from being deleted | `hcloud server disable-protection`, `aws rds modify-db-instance --no-deletion-protection`, the same at Hetzner by `curl` |
 | A database, a table, a volume, a backup | `dropdb`, `DROP TABLE`, `DELETE` with no `WHERE`, `FLUSHALL`, `docker compose down -v`, `aws rds delete-db-snapshot` |
 | A project, queue, stream, vault or the like at a service it has no rule for | `nats stream rm ORDERS`, `curl -X DELETE https://api.example.com/v1/projects/shop`, a GraphQL `volumeDelete(...)` |
 | A server, a database or a bucket that a pipeline would destroy after a push | `git push` of a commit that comments its block out of the Terraform files, or turns `prevent_destroy` off |
@@ -170,6 +171,7 @@ A GitHub repository can go when you ask for it. The refusal gives your agent one
 - It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a script calls them.
 - In a login shell (`bash -lc`), `systemd-run`, `tmux` and `screen` the check inside `rm` may be missing, because they set their own `PATH`. A recursive `rm` of a folder that is only in a variable is refused there. Write the folder out instead.
 - It does not look into `chroot`, `nsenter` or `at`, nor at a folder of yours that a container has mounted.
+- On another machine it keeps no copies. `ssh box 'cd app && git reset --hard'` runs, and the uncommitted work there is gone. DCG refuses that one.
 - Before a `git push` it reads Terraform files only, and does not see an entry taken out of a `for_each` map, a folder deleted whole, or a change that makes Terraform replace the thing, such as another region. Turn on the provider's own lock too (`delete_protection`, `deletion_protection`): with it on, the provider refuses the delete whoever asks.
 - It lets a framework's reset through when nothing in the command says where it runs. `prisma migrate reset` on your own machine is ordinary work, and the check cannot see that your `.env` points at production. A database address in the command that names another machine is refused.
 - It does not guard files that an agent writes with its own file tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read. A patch in Codex that deletes a file is checked.

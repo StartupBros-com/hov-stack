@@ -35,6 +35,7 @@ type removal struct {
 	rented bool                      // so does this, and a script may delete one: agents rent these for a job
 	target string                    // the options that hold the name, where they usually say something else
 	counts func(operand string) bool // it is about these operands only, nil when about any
+	when   func(l line) bool         // it does so only when the options say this
 }
 
 // provider is one command line tool.
@@ -52,16 +53,19 @@ type provider struct {
 }
 
 const (
-	aServer    = "deletes a server and the disk in it"
-	aDisk      = "deletes a disk and the data on it"
-	aSnapshot  = "deletes a backup"
-	aDatabase  = "deletes a hosted database with everything in it"
-	aCluster   = "deletes a whole cluster and what runs on it"
-	aProject   = "deletes a whole project and everything in it"
-	aKey       = "ends a key: nothing encrypted with it can be read again"
-	aFolder    = "deletes every file below a folder of a hosted bucket"
-	aBucket    = "deletes a hosted bucket with every file in it"
-	everything = "deletes every resource this configuration manages: servers, databases, their disks and the data on them"
+	aServer   = "deletes a server and the disk in it"
+	aDisk     = "deletes a disk and the data on it"
+	aSnapshot = "deletes a backup"
+	aDatabase = "deletes a hosted database with everything in it"
+	aCluster  = "deletes a whole cluster and what runs on it"
+	aProject  = "deletes a whole project and everything in it"
+	aKey      = "ends a key: nothing encrypted with it can be read again"
+	aFolder   = "deletes every file below a folder of a hosted bucket"
+	aBucket   = "deletes a hosted bucket with every file in it"
+	unlocks   = "switches off the protection that stops a delete"
+
+	unlocksServer = unlocks + " or a rebuild"
+	everything    = "deletes every resource this configuration manages: servers, databases, their disks and the data on them"
 )
 
 var providerTable = []provider{
@@ -69,19 +73,23 @@ var providerTable = []provider{
 		names:    "aws",
 		sql:      "athena|redshift-data|rds-data start-query-execution|execute-statement|batch-execute-statement",
 		spared:   "bucket secret ecr/repository route53/zone sns/topic sns/application",
-		valued:   "--endpoint-url --output --query --profile --region --color --ca-bundle --cli-read-timeout --cli-connect-timeout --cli-binary-format --cli-error-format --exclude --include --page-size --request-payer",
+		valued:   "--endpoint-url --output --query --profile --region --color --ca-bundle --cli-read-timeout --cli-connect-timeout --cli-binary-format --cli-error-format --exclude --include --page-size --request-payer --attribute --value --disable-api-termination --disable-api-termination?",
 		rehearse: "--dryrun --generate-cli-skeleton",
 		removals: []removal{
 			{words: "s3 rb", does: aBucket, with: "--force"},
 			{words: "s3 rm", does: aFolder, with: "--recursive", named: true},
 			{words: "s3api delete-objects", does: "deletes a list of files from a hosted bucket"},
 			{words: "ec2 terminate-instances", does: aServer, rented: true},
+			{words: "ec2 modify-instance-attribute", does: unlocks, with: "--no-disable-api-termination"},
+			{words: "ec2 modify-instance-attribute", does: unlocks, when: unlocksInstance},
 			{words: "ec2 delete-volume", does: aDisk, rented: true},
 			{words: "ec2 delete-snapshot", does: aSnapshot},
 			{words: "rds delete-db-instance|delete-db-cluster", does: aDatabase},
 			{words: "docdb|neptune delete-db-cluster|delete-db-instance", does: aDatabase},
+			{words: "rds|docdb|neptune modify-db-instance|modify-db-cluster|modify-global-cluster", does: unlocks, with: "--no-deletion-protection"},
 			{words: "rds delete-db-snapshot|delete-db-cluster-snapshot|delete-db-instance-automated-backup", does: aSnapshot},
 			{words: "dynamodb delete-table", does: aDatabase},
+			{words: "dynamodb update-table", does: unlocks, with: "--no-deletion-protection-enabled"},
 			{words: "dynamodb delete-backup", does: aSnapshot},
 			{words: "elasticache delete-replication-group|delete-cache-cluster|delete-serverless-cache", does: aDatabase},
 			{words: "redshift delete-cluster", does: aDatabase},
@@ -114,13 +122,16 @@ var providerTable = []provider{
 			{words: "secrets versions destroy", does: "destroys a version of a secret for good", named: true},
 			{words: "projects delete", does: aProject, named: true}, // it can be restored for 30 days
 			{words: "compute instances delete", does: aServer, rented: true},
+			{words: "compute instances update", does: unlocks, with: "--no-deletion-protection"},
 			{words: "compute disks delete", does: aDisk, rented: true},
 			{words: "compute snapshots delete", does: aSnapshot},
 			{words: "sql instances|databases delete", does: aDatabase},
+			{words: "sql instances patch", does: unlocks, with: "--no-deletion-protection"},
 			{words: "sql backups delete", does: aSnapshot},
 			{words: "spanner instances|databases delete", does: aDatabase},
 			{words: "bigtable instances delete", does: aDatabase},
 			{words: "firestore databases delete", does: aDatabase},
+			{words: "firestore databases update", does: unlocks, with: "--no-delete-protection"},
 			{words: "firestore bulk-delete", does: "deletes every document of a hosted database or of the collections named"},
 			{words: "alloydb clusters|instances delete", does: aDatabase},
 			{words: "redis instances delete", does: aDatabase},
@@ -633,6 +644,12 @@ func (l line) follows(command string) int {
 	return len(spellings)
 }
 
+// unlocksInstance knows the two longer ways to say --no-disable-api-termination.
+func unlocksInstance(l line) bool {
+	return strings.Contains(strings.ToLower(l.value("--disable-api-termination")), "false") ||
+		strings.EqualFold(l.value("--attribute"), "disableApiTermination") && strings.EqualFold(l.value("--value"), "false")
+}
+
 // provider refuses what a cloud, hosting or storage tool would delete for good.
 func (d *decider) provider(run running, input shellInputData) {
 	name, args := run.name, d.spelled(run)
@@ -666,7 +683,7 @@ func (d *decider) provider(run running, input shellInputData) {
 	for _, r := range p.removals {
 		n := l.follows(r.words)
 		listed = listed || n > 0
-		if n == 0 || r.with != "" && !l.has(r.with) || r.unless != "" && l.has(r.unless) {
+		if n == 0 || r.with != "" && !l.has(r.with) || r.unless != "" && l.has(r.unless) || r.when != nil && !r.when(l) {
 			continue
 		}
 		operands := l.words[n:]
