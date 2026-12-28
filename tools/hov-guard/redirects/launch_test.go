@@ -7,8 +7,17 @@ import (
 	"time"
 )
 
+// inOneLab asks about many commands from one empty folder.
+func inOneLab(t *testing.T) func(agent, command string) answer {
+	l, cwd := newLab(t), t.TempDir()
+	return func(agent, command string) answer {
+		return l.decider().decide(request{Command: command, Cwd: cwd, Rules: exampleRules, Agent: agent})
+	}
+}
+
 // What a launcher runs is judged like the same command without it.
 func TestDecideBehindLaunchers(t *testing.T) {
+	ask := inOneLab(t)
 	lost := []string{"aws s3 rb s3://shop --force", "hcloud server delete web", "terraform destroy -auto-approve", "dropdb -h db.example.com shop",
 		"psql -h db.example.com -c 'DROP TABLE users'", "kubectl delete namespace prod"}
 	fine := []string{"aws s3 ls", "hcloud server list", "terraform plan", "psql -h db.example.com -c 'SELECT 1'", "kubectl get pods", "pytest -k 'find or git'"}
@@ -30,12 +39,12 @@ func TestDecideBehindLaunchers(t *testing.T) {
 			}
 		}
 		for _, command := range lost {
-			if a := underRules(t, "claude", fill(command)); a.Decision != "deny" && !(launcher == "cmd.exe /c %s" && strings.HasPrefix(command, "psql")) { // its quotes are gone
+			if a := ask("claude", fill(command)); a.Decision != "deny" && !(launcher == "cmd.exe /c %s" && strings.HasPrefix(command, "psql")) { // its quotes are gone
 				t.Errorf("let through: %s", fill(command))
 			}
 		}
 		for _, command := range fine {
-			if a := underRules(t, "claude", fill(command)); a.Decision == "deny" {
+			if a := ask("claude", fill(command)); a.Decision == "deny" {
 				t.Errorf("refused: %s\n%s", fill(command), a.Message)
 			}
 		}
@@ -43,6 +52,7 @@ func TestDecideBehindLaunchers(t *testing.T) {
 }
 
 func TestDecideLaunchersLeaveAlone(t *testing.T) {
+	ask := inOneLab(t)
 	for _, command := range []string{
 		// The launcher's own work, and words that only look like a program.
 		"uv pip uninstall database", "uv tool uninstall terraform", "uv sync", "poetry remove database", "mise install terraform", "mise uninstall terraform@1",
@@ -57,17 +67,18 @@ func TestDecideLaunchersLeaveAlone(t *testing.T) {
 		// One with no network reaches nothing.
 		"docker run --rm --network none img sh -c 'terraform destroy -auto-approve'", "bwrap --unshare-net --dev-bind / / terraform destroy -auto-approve",
 	} {
-		if a := underRules(t, "claude", command); a.Decision == "deny" {
+		if a := ask("claude", command); a.Decision == "deny" {
 			t.Errorf("refused: %s\n%s", command, a.Message)
 		}
 	}
-	if a := underRules(t, "claude", "bwrap --unshare-all --share-net --dev-bind / / terraform destroy -auto-approve"); a.Decision != "deny" {
+	if a := ask("claude", "bwrap --unshare-all --share-net --dev-bind / / terraform destroy -auto-approve"); a.Decision != "deny" {
 		t.Error("a sandbox that shares the network reaches everything")
 	}
 }
 
 // A delete whose folder is not written out is left to the stand-in, which is not on PATH everywhere.
 func TestDecideWhereTheStandInIsNot(t *testing.T) {
+	ask := inOneLab(t)
 	for command, rule := range map[string]string{
 		`bash -c 'rm -rf "$D"'`: "", `flock /tmp/l rm -rf "$D"`: "", `uv run bash -c 'rm -rf "$D"'`: "",
 		`bash -lc 'rm -rf "$D"'`: ruleUnchecked, `bash --login -c 'rm -rf "$D"'`: ruleUnchecked, `bash -ic 'rm -rf "$D"'`: ruleUnchecked,
@@ -75,21 +86,53 @@ func TestDecideWhereTheStandInIsNot(t *testing.T) {
 		`bash -lc 'rm -rf node_modules dist'`: "", `systemd-run --user bash -lc 'cd /tmp && rm -rf dist && pnpm build'`: "",
 		`ssh box "bash -lc 'rm -rf \"$D\"'"`: "", `docker exec web bash -lc 'rm -rf "$D"'`: "", `wsl -e bash -lc 'rm -rf "$D"'`: "",
 	} {
-		if a := underRules(t, "claude", command); a.Rule != rule {
+		if a := ask("claude", command); a.Rule != rule {
 			t.Errorf("%s: %q instead of %q", command, a.Rule, rule)
 		}
 	}
 }
 
 func TestDecideLaunchersKeepTheRule(t *testing.T) {
+	ask := inOneLab(t)
 	for _, launcher := range []string{"docker run --rm img ", "flock /tmp/l ", "systemd-run --user --unit x ", "uv run --with a ", "docker exec web "} {
-		if a := underRules(t, "claude", launcher+"gh repo delete a/b --yes"); a.Rule != ruleRepo {
+		if a := ask("claude", launcher+"gh repo delete a/b --yes"); a.Rule != ruleRepo {
 			t.Errorf("%s: %q", launcher, a.Rule)
 		}
 	}
 }
 
+// A service, a session, a profile or a lock can have the name of a program.
+func TestDecideLaunchersOwnNames(t *testing.T) {
+	ask := inOneLab(t)
+	for _, command := range []string{
+		"docker compose run --rm test dropdb -h db.example.com shop", "docker compose run --rm test sh -c 'gh repo delete a/b --yes'",
+		"docker compose run --rm rails sh -c \"psql -h db.example.com -c 'drop database shop'\"", "docker run --rm --name test img sh -c 'terraform destroy'",
+		"aws-vault exec test -- terraform destroy", "screen -S test rm -rf /etc", "tmux new -s test -d terraform destroy", "tmux new -s git -d 'rm -rf /etc'",
+		"systemd-run --unit test rm -rf /etc", "runuser -u test -- rm -rf /etc", "runuser -u git -- rm -rf /etc", "flock test rm -rf /etc", "flock python terraform destroy",
+		"tmux new-sess -d 'rm -rf /etc'", "tmux attach \\; send-keys 'rm -rf /etc' Enter", "tmux rename-window build \\; send-keys 'rm -rf /etc' Enter",
+		"tmux -L rename-window new -d 'rm -rf /etc'", "tmux pipe-pane 'rm -rf /etc'", "watch ls ';' 'terraform destroy'", "watch 'HOV_GUARD_REMOVE=shop true'; dropdb -h db.example.com shop",
+	} {
+		if a := ask("claude", command); a.Decision != "deny" {
+			t.Errorf("let through: %s", command)
+		}
+	}
+	for _, launcher := range []string{"flock test ", "direnv exec test ", "systemd-run --unit test ", "runuser -u test -- ", "strace -o sort ", "mise exec node -- "} {
+		if a := ask("codex", launcher+"acme deploy --prod"); a.Rule != ruleHouse {
+			t.Errorf("no house rule behind %q: %+v", launcher, a)
+		}
+	}
+	for _, command := range []string{
+		"flock /tmp/l git commit -m 'rm -rf /etc is refused'", "flock /tmp/l git log --grep dropdb shop", "watch -n 5 'git log --oneline'", "tmux -L x display 'rm -rf / was refused'",
+		"tmux setb 'rm -rf /etc'", "tmux new -d -s x \\; rename-window 'rm -rf /etc is refused'", "flock test pnpm test", "docker compose run --rm test pytest -k drop",
+	} {
+		if a := ask("claude", command); a.Decision == "deny" {
+			t.Errorf("refused as %s: %s", a.Rule, command)
+		}
+	}
+}
+
 func TestDecideLaunchersKeepApart(t *testing.T) {
+	ask := inOneLab(t)
 	for _, command := range []string{
 		// What a container's script names on purpose is not named for the rest.
 		"docker run --rm img sh -c 'HOV_GUARD_REMOVE=shop true'; dropdb -h db.example.com shop",
@@ -99,13 +142,13 @@ func TestDecideLaunchersKeepApart(t *testing.T) {
 		// A loop is read once more from the folder its first pass ends in.
 		"cd /tmp; for i in 1 2; do flock l sudo rm -rf ./*; cd /; done",
 	} {
-		if a := underRules(t, "claude", command); a.Decision != "deny" {
+		if a := ask("claude", command); a.Decision != "deny" {
 			t.Errorf("let through: %s", command)
 		}
 	}
 	chain := strings.Repeat("watch a -- ", 200) + strings.Repeat("doppler run -x ", 200) + strings.Repeat("flock l ", 200)
 	start := time.Now()
-	if a := underRules(t, "claude", chain+"ls"); a.Decision == "deny" || time.Since(start) > time.Second {
+	if a := ask("claude", chain+"ls"); a.Decision == "deny" || time.Since(start) > time.Second {
 		t.Errorf("a long chain: %q after %s", a.Rule, time.Since(start))
 	}
 }

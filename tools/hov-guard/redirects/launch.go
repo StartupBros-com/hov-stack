@@ -43,7 +43,7 @@ var (
 		"runuser":     {far: true, text: true, skip: ownPath},
 		"sg":          {far: true, text: true},
 		"systemd-run": {far: true, skip: ownPath},
-		"tmux":        {verb: "new new-session neww new-window splitw split-window send send-keys respawn-pane respawn-window run run-shell popup display-popup", far: true, text: true, skip: ownPath},
+		"tmux":        {far: true, text: true, skip: ownPath},
 		"screen":      {far: true, text: true, skip: ownPath},
 		"bwrap":       {far: true, box: true},
 		"firejail":    {far: true, box: true},
@@ -107,18 +107,43 @@ func (l launch) programs(words []string) (at []int) {
 		case i > 0 && words[i-1] == "--":
 			return append(at, i)
 		case w == "" || strings.HasPrefix(w, "-") || strings.ContainsAny(w, " \t\n="):
+		case onlyShown(words, i):
+			return append(at, i)
 		default:
-			// What follows a program that is known is its own: `flock x echo rm`.
-			if at = append(at, i); judged(w) || ofThisMachine[w] || prints[w] {
-				return at
-			}
+			at = append(at, i)
 		}
 	}
 	return at
 }
 
-// prints are common programs that do nothing with a command they are given but show or look for it.
-var prints = set("printf egrep fgrep ag awk ls test true false sleep head tail wc sort less more tr cut date stat")
+// prints are programs that show the words they are given, or look for them.
+var prints = set("echo printf grep egrep fgrep rg ag cat ls which whereis man")
+
+// onlyShown reports that the words behind this one are text to it: `flock x echo rm -rf /`. No other
+// name says so, because a service, a session or a lock can be called `test` or `rails` too.
+func onlyShown(words []string, i int) bool {
+	return (prints[words[i]] || words[i] == "git" && i > 0 && !strings.HasPrefix(words[i-1], "-")) &&
+		!slices.ContainsFunc(words[i:], func(w string) bool { return w != "" && strings.Trim(w, ";&|") == "" })
+}
+
+// shown blanks the words of tmux that are a title or a message and never run, up to the next `;`.
+func shown(words []string) {
+	starts, shows := true, false
+	for i, w := range words {
+		last := strings.HasSuffix(w, ";")
+		if starts && !strings.HasPrefix(w, "-") && (i == 0 || !slices.Contains([]string{"-L", "-S", "-f"}, words[i-1])) {
+			starts = false
+			shows = w == "renamew" || w == "setb" || len(w) > 4 && slices.ContainsFunc([]string{"rename-window", "rename-session", "display-message", "set-buffer"},
+				func(verb string) bool { return strings.HasPrefix(verb, w) })
+		}
+		if shows {
+			words[i] = ""
+		}
+		if last {
+			starts, shows = true, false
+		}
+	}
+}
 
 var (
 	// onFiles are programs that lose nothing but files and disks of the system they run on.
@@ -157,6 +182,9 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 		return
 	}
 	words := plain(run.args)
+	if run.name == "tmux" {
+		shown(words)
+	}
 	from := how.from(words)
 	if !ok {
 		// Behind -- of a tool that nothing here knows, a program with a rule is most likely run.
@@ -201,7 +229,11 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 	if !how.text {
 		return
 	}
+	defer func(purpose []string) { d.purpose = purpose }(d.purpose)
 	for i, text := range words[from:] {
+		if onlyShown(words[from:], i) {
+			return
+		}
 		if strings.ContainsAny(text, " \t\n") && first(from+i) && isScript(text) {
 			d.inside(&in, func(in *shell) {
 				in.prefix = next.skip
