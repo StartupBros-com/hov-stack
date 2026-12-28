@@ -409,20 +409,20 @@ echo "1.5.27"
 SH
 chmod +x "$H/stub-with-agy/agy"
 # Without agy: ./setup --no-dcg creates no ~/.gemini and prints no agy row.
-out=$(HOME="$H/home" CLAUDE_CONFIG_DIR="$H/home/.claude-noagy" PATH="$H/stub-no-agy:$NODE_DIR:/usr/bin:/bin" \
+out=$(HOME="$H/home" XDG_DATA_HOME='' XDG_STATE_HOME='' XDG_CONFIG_HOME='' CLAUDE_CONFIG_DIR="$H/home/.claude-noagy" PATH="$H/stub-no-agy:$NODE_DIR:/usr/bin:/bin" \
   bash "$REPO/setup" --no-dcg 2>&1); rc=$?
 assert_eq "$rc" "0" "setup without agy exit"
 assert_omits "$out" "agy:" "setup without agy omits agy output"
 [ ! -d "$H/home/.gemini" ] && ok || bad "setup without agy created ~/.gemini"
 
 # With agy + dcg already in ~/.local/bin: ./setup installs agy config and seeds guarded autonomy settings.
-out=$(HOME="$H/home" CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-with-agy:$H/home/.local/bin:$NODE_DIR:/usr/bin:/bin" \
+out=$(HOME="$H/home" XDG_DATA_HOME='' XDG_STATE_HOME='' XDG_CONFIG_HOME='' CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-with-agy:$H/home/.local/bin:$NODE_DIR:/usr/bin:/bin" \
   bash "$REPO/setup" 2>&1); rc=$?
 assert_eq "$rc" "0" "setup with agy exit"
 assert_contains "$out" "agy" "setup with agy prints agy row"
 [ -f "$H/home/.gemini/config/hooks.json" ] && ok || bad "setup with agy created hooks.json"
 [ -f "$H/home/.gemini/antigravity-cli/settings.json" ] && ok || bad "setup with agy seeded settings.json"
-out=$(HOME="$H/home" CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-with-agy:$H/home/.local/bin:$NODE_DIR:/usr/bin:/bin" \
+out=$(HOME="$H/home" XDG_DATA_HOME='' XDG_STATE_HOME='' XDG_CONFIG_HOME='' CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-with-agy:$H/home/.local/bin:$NODE_DIR:/usr/bin:/bin" \
   bash "$REPO/setup" --check 2>&1)
 assert_contains "$out" "agy" "setup --check with agy shows agy row"
 assert_omits "$out" "agy            missing" "setup --check with agy is not missing"

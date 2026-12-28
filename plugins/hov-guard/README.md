@@ -49,7 +49,7 @@ omp plugin install hov-guard@hov
 agy plugin install https://github.com/StartupBros-com/hov-stack/tree/main/plugins/hov-guard
 ```
 
-If `agy` asks before each command, you can have hov-guard answer for you. It then approves each command that it could read and has nothing against. That includes your tests and other programs, and it can't see everything those do: a test script can still overwrite a file. `agy` still follows your own permission rules, and it asks again when you turn the plugin off:
+If `agy` asks before each command, you can have hov-guard answer for you. It then approves each command that it could read and has nothing against. That includes your tests and other programs, and it can't see everything those do: a test script can still overwrite a file. A download piped into a shell, and other code that isn't written in the command, `agy` still asks about. `agy` still follows your own permission rules, and it asks again when you turn the plugin off:
 
 ```bash
 mkdir -p ~/.local/share/hov-guard && echo on > ~/.local/share/hov-guard/agy-approve
