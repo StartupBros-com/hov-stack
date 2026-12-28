@@ -214,7 +214,9 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 	next := running{cwd: run.cwd, skip: cmp.Or(run.skip, how.skip), piped: run.piped, inside: true, other: run.other, away: run.away, boxed: run.boxed || how.box}
 	if next.boxed {
 		defer func(box bool, in *container, purpose []string) { d.box, d.within, d.purpose = box, in, purpose }(d.box, d.within, d.purpose)
-		d.box, d.within = true, nil
+		if d.box = true; how.box {
+			d.within = nil
+		}
 	}
 	if d.launched == nil {
 		d.launched = map[*syntax.Word]bool{}
@@ -238,14 +240,18 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 			continue // a whole command is read below
 		}
 		if dockerLike[run.name] != "" {
-			own, count := run, len(words)-i
+			own := []running{run}
 			if i > entry { // --entrypoint sh image -c '...': any later word may be the image
-				own.args = slices.Insert(slices.Clone(run.args), i+1, starter)
-				own.raw = slices.Insert(slices.Clone(run.raw), i+1, starterRaw)
+				by := run
+				by.args = slices.Insert(slices.Clone(run.args), i+1, starter)
+				by.raw = slices.Insert(slices.Clone(run.raw), i+1, starterRaw)
+				own = append(own, by) // and --entrypoint flock image x rm ... starts one of them too
 			}
-			within := d.container(own, count, compose, sh)
-			within.offline = cut
-			d.boxed(st, c, own, count, within, sh)
+			for _, own := range own {
+				within := d.container(own, len(words)-i, compose, sh)
+				within.offline = cut
+				d.boxed(st, c, own, len(words)-i, within, sh)
+			}
 		} else {
 			d.program(st, c, run.args[i:], run.raw[i:], next, &in)
 		}

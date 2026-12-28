@@ -1247,6 +1247,10 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 		}
 		run.cwd = "" // a folder of the container, where nothing here can read a plan or a manifest
 	}
+	started := run
+	if d.within != nil && dockerLike[run.name] == "" {
+		started.cwd = sh.cwd // flock x rm -rf dist
+	}
 	d.house(run, sh)
 	written := sh.written(st)
 	run.set = sh.env + " " + written
@@ -1261,7 +1265,8 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 		d.filesInside(run, sh)
 		return
 	}
-	d.starts(st, c, run, sh)
+	started.set, started.named = run.set, run.named
+	d.starts(st, c, started, sh)
 	switch {
 	case run.name == "cd" || run.name == "pushd" || run.name == "popd":
 		if !run.inside {

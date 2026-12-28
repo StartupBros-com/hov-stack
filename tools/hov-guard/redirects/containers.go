@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	"mvdan.cc/sh/v3/syntax"
+
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
 )
@@ -47,11 +49,11 @@ var (
 
 // placed is spelled with this folder and the home folder written out, where they are only the
 // start or a part of a word: -v "$PWD:/work", -v ~/x:/x, -f "$(pwd)/k8s".
-func (d *decider) placed(run running, sh *shell) []string {
-	args := d.spelled(run)
+func (d *decider) placed(raw []*syntax.Word, cwd string, sh *shell) []string {
+	args := d.spelled(running{raw: raw})
 	for i, text := range args {
-		if n := strings.Count(text, string(elsewhere)); n > 0 && run.cwd != "" && len(thisFolder.FindAllString(written(sh, run.raw[i]), -1)) == n {
-			args[i] = strings.ReplaceAll(text, string(elsewhere), run.cwd)
+		if n := strings.Count(text, string(elsewhere)); n > 0 && cwd != "" && len(thisFolder.FindAllString(written(sh, raw[i]), -1)) == n {
+			args[i] = strings.ReplaceAll(text, string(elsewhere), cwd)
 		}
 		if rest, ok := strings.CutPrefix(args[i], "~"); ok && (rest == "" || strings.ContainsRune("/:", rune(rest[0]))) && d.homeVar != "" && !d.homeless {
 			args[i] = d.homeVar + rest
@@ -63,7 +65,7 @@ func (d *decider) placed(run running, sh *shell) []string {
 // container reads the words in front of the program that a docker command runs, which is the
 // last words of it.
 func (d *decider) container(run running, words int, holds bool, sh *shell) *container {
-	args := d.placed(run, sh)
+	args := d.placed(run.raw, run.cwd, sh)
 	own := args[:max(0, len(args)-words)]
 	in := &container{host: run.cwd, holds: holds}
 	for _, said := range elsewhereDocker.FindAllStringSubmatch(run.set, -1) {

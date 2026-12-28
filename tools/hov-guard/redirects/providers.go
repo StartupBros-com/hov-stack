@@ -851,7 +851,7 @@ var remade = []string{"pod", "pods", "po", "job", "jobs", "event", "events", "ev
 // kubectl refuses deleting the objects of a cluster that hold data or other objects.
 func (d *decider) kubectl(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *shell) {
 	input := d.input(st, sh)
-	args := d.placed(run, sh)
+	args := d.placed(run.raw, run.cwd, sh)
 	if run.name == "k3s" || run.name == "microk8s" {
 		if len(args) == 0 || args[0] != "kubectl" {
 			return
@@ -875,6 +875,13 @@ func (d *decider) kubectl(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *
 			}
 		}
 		return
+	}
+	for i, arg := range args {
+		if rest, ok := strings.CutPrefix(arg, "-R"); ok && rest != "" { // -Rf k8s
+			args = slices.Insert(slices.Clone(args), i, "-R")
+			args[i+1] = "-" + rest
+			break
+		}
 	}
 	l := readLine(args, valued)
 	if len(l.words) == 0 || l.words[0] != "delete" || l.rehearsed(&provider{}) {

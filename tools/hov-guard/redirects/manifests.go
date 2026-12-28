@@ -78,9 +78,7 @@ func (d *decider) manifests(run running, l line, input shellInputData, sh *shell
 	files := func(redirs []*syntax.Redirect) { // < k8s/all.yaml
 		for _, r := range redirs {
 			if r.Op == syntax.RdrIn && (r.N == nil || r.N.Value == "0") {
-				if from := d.read(r.Word); from.known {
-					read(from.text, false, 0)
-				}
+				read(d.placed([]*syntax.Word{r.Word}, run.cwd, sh)[0], false, 0)
 			}
 		}
 	}
@@ -94,13 +92,13 @@ func (d *decider) manifests(run running, l line, input shellInputData, sh *shell
 		if !ok || len(call.Args) == 0 {
 			return false
 		}
-		words, built := d.filledAll(call.Args, sh), false
-		switch d.read(words[0]).text {
+		words, built := d.placed(d.filledAll(call.Args, sh), run.cwd, sh), false
+		switch words[0] {
 		case "cat", "sed", "envsubst", "tee":
 		case "kustomize":
 			built = true
 		case "kubectl":
-			if built = len(words) > 1 && d.read(words[1]).text == "kustomize"; !built {
+			if built = len(words) > 1 && words[1] == "kustomize"; !built {
 				return false
 			}
 		default: // yq, grep and helm choose what they print
@@ -113,8 +111,8 @@ func (d *decider) manifests(run running, l line, input shellInputData, sh *shell
 			}
 		}
 		for _, word := range words[1:] {
-			if said := d.read(word); said.known && !strings.HasPrefix(said.text, "-") {
-				read(said.text, built, 0)
+			if !strings.HasPrefix(word, "-") {
+				read(word, built, 0)
 			}
 		}
 		return true
@@ -198,7 +196,7 @@ func itemsOf(text string) (items []string) {
 		bare := strings.TrimLeft(line, " ")
 		at := len(line) - len(bare)
 		switch dash := strings.HasPrefix(bare, "- "); {
-		case bare == "":
+		case bare == "" || bare[0] == '#':
 		case dash && start < 0, dash && at == start:
 			start = at
 			items = append(items, bare[2:]+"\n")
