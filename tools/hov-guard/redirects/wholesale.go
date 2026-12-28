@@ -163,23 +163,45 @@ var senders = set("ssh tailscale vast-ssh wsl")
 // written out is left alone. It reports false for a command that sends none.
 func (d *decider) sends(st *syntax.Stmt, run running, sh *shell) bool {
 	args, over, cwd, script, ok := d.spelled(run), "ssh", farHome, "", false
+	// behind gives what ssh makes of the words after --, where options of its own can stand first.
+	behind := func(args []string) string {
+		script, _ := remoteScript(append([]string{"host"}, args...))
+		return script
+	}
 	switch run.name {
 	case "ssh":
 		if script, ok = remoteScript(args); !ok {
 			return true
 		}
 	case "tailscale":
+		for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+			if _, rest, valued := valueOption(args, "--socket"); valued {
+				args = rest
+			} else {
+				args = args[1:]
+			}
+		}
 		if ok = len(args) > 0 && args[0] == "ssh"; ok {
 			script, ok = remoteScript(args[1:])
 		}
 	case "vast-ssh": // the number of a machine, and the command behind --
 		if ok = len(args) > 0; ok {
-			script = strings.TrimPrefix(strings.Join(args[1:], " "), "-- ")
+			script = behind(args[min(len(args), 1+max(0, slices.Index(args, "--"))):])
 		}
 	case "gcloud":
-		l := readLine(args, []string{"--command", "--zone", "--project"})
-		if words := strings.Join(l.words, " ") + " "; gcloudSSH.MatchString(words) { // what is behind -- goes to ssh
-			script, ok = cmp.Or(l.value("--command"), gcloudSSH.ReplaceAllString(words, "")), true
+		end := slices.Index(args, "--")
+		if end < 0 {
+			end = len(args)
+		}
+		if at := slices.Index(args[:end], "compute"); at >= 0 && at+1 < end && args[at+1] == "ssh" {
+			script, ok = readLine(args[at+2:end], []string{"--command"}).value("--command"), true
+			if script == "" && end < len(args) {
+				script = behind(args[end+1:])
+			}
+		}
+	case "fly", "flyctl":
+		if l := readLine(args, []string{"-C", "--command", "-a", "--app", "-s", "--select", "-r", "--region", "-u", "--user", "--machine", "-c", "--config"}); len(l.words) > 1 && l.words[0] == "ssh" && l.words[1] == "console" {
+			script, ok = l.value("-C", "--command"), true
 		}
 	case "wsl":
 		over = run.name
@@ -190,8 +212,6 @@ func (d *decider) sends(st *syntax.Stmt, run running, sh *shell) bool {
 	}
 	return ok
 }
-
-var gcloudSSH = regexp.MustCompile(`^(?:(?:alpha|beta) )?compute ssh \S+ `)
 
 // insideWSL gives what wsl hands the shell of a distribution, and the folder that starts in: the
 // one wsl is called from, where Windows' C: is /mnt/c. It is false for a command that only
@@ -218,7 +238,12 @@ func insideWSL(args []string, cwd string) (script, in string, ok bool) {
 		case "-d", "--distribution", "--distribution-id", "-u", "--user", "--shell-type":
 			args = args[min(1, len(args)):]
 		case "--system":
-		case "-e", "--exec", "--":
+		case "-e", "--exec": // no shell reads these words
+			for i, word := range args {
+				args[i] = "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
+			}
+			return strings.Join(args, " "), in, true
+		case "--":
 			return typedAgain(args), in, true
 		default:
 			return "", "", false
@@ -250,10 +275,14 @@ func (d *decider) removalInWSL(cwd string, operands []string, onPurpose string) 
 		m := onDrive.FindStringSubmatch(path)
 		if m == nil {
 			there = append(there, path)
-		} else if path = strings.TrimSuffix(path, "/*"); !strings.ContainsAny(path, "*?[") {
-			if host.Windows {
-				path = strings.TrimPrefix(path, "/mnt")
-			}
+			continue
+		}
+		if path = strings.TrimSuffix(path, "/*"); host.Windows {
+			path = strings.TrimPrefix(path, "/mnt")
+		}
+		if found, err := filepath.Glob(path); err == nil && strings.ContainsAny(path, "*?[") {
+			here = append(here, found...)
+		} else {
 			here = append(here, path)
 		}
 	}

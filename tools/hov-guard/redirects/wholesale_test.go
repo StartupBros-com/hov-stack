@@ -270,6 +270,17 @@ func TestDecideSentElsewhere(t *testing.T) {
 		{"the state of Tailscale", "", `tailscale status`, "", "", ""},
 		{"Google Cloud", "", `gcloud beta compute ssh me@vm --zone us-a --command="sudo rm -rf /"`, "system", "/", "fixed"},
 		{"Google Cloud, handed to ssh", "", `gcloud compute ssh vm -- rm -rf /etc`, "system", "/etc", "fixed"},
+		{"Google Cloud, after an option with a value", "", `gcloud compute ssh --account me@x vm -- rm -rf /etc`, "system", "/etc", "fixed"},
+		{"Google Cloud, options in front", "", `gcloud --account x compute ssh vm --command 'rm -rf /etc'`, "system", "/etc", "fixed"},
+		{"Google Cloud, options of ssh", "", `gcloud compute ssh vm -- -t 'sudo rm -rf /etc'`, "system", "/etc", "fixed"},
+		{"a rented machine, options of ssh", "", `vast-ssh 123 -- -o ServerAliveInterval=30 'rm -rf /etc'`, "system", "/etc", "fixed"},
+		{"Tailscale, options in front", "", `tailscale --socket=/x ssh box rm -rf /etc`, "system", "/etc", "fixed"},
+		{"a machine of Fly", "", `fly ssh console -a shop -C "rm -rf /data"`, "outside", "/data", "override"},
+		{"the state of Fly", "", `fly ssh console -a shop -C "ls /data"; fly ssh issue; fly status`, "", "", ""},
+		{"Windows' own ssh, from WSL", "", `ssh.exe box rm -rf /etc`, "system", "/etc", "fixed"},
+		{"words no shell in WSL reads", "", "wsl -e git commit -m 'explain `rm -rf /etc` refusal'; wsl -e grep -E 'TODO|dropdb' notes.md; wsl -e grep '>/dev/sda' x", "", "", ""},
+		{"a script behind -e", "", `wsl -e bash -c 'x=/etc; rm -rf "$x"'`, "system", "/etc", "fixed"},
+		{"WSL from a Windows shell", "", `powershell.exe -c "wsl rm -rf ~"`, "system", "~", "fixed"},
 		{"work on Google Cloud", "", `gcloud compute ssh vm --command "systemctl restart app"`, "", "", ""},
 	})
 }
@@ -281,7 +292,7 @@ func TestRemovalInWSL(t *testing.T) {
 		here = append(here, operands...)
 		return keep.Verdict{Reason: "looked"}
 	}}
-	if v := d.removalInWSL("", []string{"/home/me/app/build", drive + "app/*", drive + "app/*.log"}, ""); v.Reason != "looked" || len(here) != 1 {
+	if v := d.removalInWSL("", []string{"/home/me/app/build", drive + "app/*", drive + "none/*.log"}, ""); v.Reason != "looked" || len(here) != 1 {
 		t.Errorf("a folder on a Windows drive: %q, %q", v.Reason, here)
 	}
 	if want := strings.TrimSuffix(drive, "/") + "/app"; !host.Windows && here[0] != want || host.Windows && here[0] != "/q/Users/me/app" {

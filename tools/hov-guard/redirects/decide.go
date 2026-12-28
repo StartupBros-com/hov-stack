@@ -117,6 +117,7 @@ type decider struct {
 	jobs     []job              // judgements that search the disk, put off until the command is read
 	cleared  []keep.Verdict     // refusals an override in the command let through
 	refusal  atomic.Pointer[answer]
+	box      bool         // the commands read now run in a container: none of its files are here
 	cells    bool         // Python and JavaScript code comes from cells of omp, which have a shell of their own
 	native   bool         // the command was typed in PowerShell itself, with no shell in between
 	brings   bool         // the stand-ins are on PATH only for a command that brings them
@@ -383,7 +384,7 @@ func (d *decider) script(text string, sh *shell) {
 		case *syntax.Stmt:
 			// Visit each pipeline once, before the control-flow walk copies
 			// statements or revisits a loop with a different working folder.
-			if inputs != nil && !d.settled() && inputs.overlaps(x) {
+			if inputs != nil && !d.box && !d.settled() && inputs.overlaps(x) {
 				d.refuse(answer{Rule: "input_truncated", Fixed: true}, unwritten,
 					"A redirect can empty a file before this command or pipeline reads it.",
 					"Write to a separate file and verify the result before replacing the input.")
@@ -502,13 +503,15 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 	// Redirects open in the shell's current directory, before even a cd takes effect.
 	redirs := d.filledRedirs(st.Redirs, sh)
 	for _, r := range redirs {
-		if !d.away && d.sensitiveTruncation(r, sh) {
+		if !d.away && !d.box && d.sensitiveTruncation(r, sh) {
 			d.refuse(answer{Rule: "protected_write", Fixed: true}, unwritten,
 				"This redirect can erase Git metadata or a credential file. Write to a separate file instead.", askFirst)
 			return
 		}
 	}
-	d.redirected(redirs, sh.cwd)
+	if !d.box {
+		d.redirected(redirs, sh.cwd)
+	}
 	// Commands inside this statement's own words run too: $(...), `...`, <(...).
 	syntax.Walk(st, func(node syntax.Node) bool {
 		switch x := node.(type) {
@@ -1191,16 +1194,24 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		return
 	}
 	args := d.filledAll(c.Args, sh)
-	run := running{cwd: sh.cwd, skip: sh.skipReason(), away: d.away}
+	run := running{cwd: sh.cwd, skip: sh.skipReason(), away: d.away, boxed: d.box}
 	for _, a := range c.Assigns {
 		if why := unhooked(a); why != "" && run.skip == "" {
 			run.skip = why
+		}
+		if a.Name != nil && a.Name.Value == keep.Named && a.Value != nil {
+			run.named = append(run.named, a.Value)
 		}
 	}
 	words := make([]word, len(args))
 	for i, w := range args {
 		words[i] = d.read(w)
 	}
+	d.program(st, c, words, args, run, sh)
+}
+
+// program judges the program that these words of a statement run.
+func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, args []*syntax.Word, run running, sh *shell) {
 	if !unwrap(words, args, &run) {
 		d.busy = true
 		if d.brings && slices.ContainsFunc(words, func(w word) bool { return !w.known }) {
@@ -1211,8 +1222,8 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	defer func() { d.busy = d.busy || writesPlan(run) }()
 	if name := strings.ToLower(run.name); winShells[name] || winTools[name] {
 		run.name = name // Windows finds a program in any case
-	} else if name == "wsl.exe" {
-		run.name = "wsl"
+	} else if name, windows := strings.CutSuffix(name, ".exe"); windows && reaches(name) {
+		run.name = name // wsl.exe, or docker.exe started from WSL
 	}
 	if d.hears != nil {
 		d.callsTools(st, run, sh)
@@ -1226,17 +1237,13 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	written := sh.written(st)
 	run.set = sh.env + " " + written
 	d.framework(run, written, sh.env)
-	for _, a := range c.Assigns {
-		if a.Name != nil && a.Name.Value == keep.Named && a.Value != nil {
-			run.named = append(run.named, a.Value)
-		}
-	}
 	for _, w := range run.named {
 		d.meant(d.filled(w, sh))
 	}
-	if d.sends(st, run, sh) {
+	if d.sends(st, run, sh) || d.box && filesOnly(run.name) {
 		return
 	}
+	d.starts(st, c, run, sh)
 	switch {
 	case run.name == "cd" || run.name == "pushd" || run.name == "popd":
 		if !run.inside {
@@ -1290,7 +1297,9 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		inside := d.database(run, input)
 		d.migration(run, c.Assigns, input, sh.over)
 		if !isSQLClient(run.name) {
-			d.boxed(run, inside, written)
+			if inside > 0 && !served(run.args[len(run.args)-inside].text) {
+				d.boxed(st, c, run, inside, sh)
+			}
 			d.volumes(run)
 		}
 	case run.name == "rm":
@@ -1324,11 +1333,6 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.storage(run)
 	case interpreter.MatchString(run.name):
 		d.inline(st, run, sh)
-	case run.name == "uv":
-		if i := slices.IndexFunc(run.args, func(a word) bool { return a.known && interpreter.MatchString(a.text) }); i >= 0 {
-			run.name, run.args, run.raw = run.args[i].text, run.args[i+1:], run.raw[i+1:]
-			d.inline(st, run, sh)
-		}
 	case run.name == "wsl" || winShells[run.name]:
 		// A Windows shell is handed the command as text: `powershell.exe -c "wsl ..."`.
 		unregisters := hasWord(run.args, "--unregister")
@@ -1346,6 +1350,14 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 				"`wsl --unregister` deletes a whole WSL distribution and every file in it.", askFirst)
 		} else if winShells[run.name] {
 			d.windows(run)
+			if text := handedToWindows(d.spelled(run)); !d.native && sh.depth < maxDepth && isScript(text) {
+				d.inside(sh, func(in *shell) {
+					defer func(was bool) { d.box = was }(d.box)
+					d.box = true // windows has read what it does to files
+					in.depth++
+					d.script(text, in)
+				})
+			}
 		}
 	case winTools[run.name]:
 		d.windows(run)
@@ -1365,6 +1377,8 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 				cut := len(run.raw) - len(args)
 				run.name, run.args, run.raw = name, run.args[cut:], run.raw[cut:]
 				d.inline(st, run, sh)
+			} else if cut := len(run.raw) - len(args) - 1; cut >= 0 && name != "" && judged(name) && !runners[name] {
+				d.program(st, c, run.args[cut:], run.raw[cut:], running{cwd: run.cwd, skip: run.skip, away: run.away, boxed: run.boxed, inside: true}, sh)
 			} else {
 				d.unlisted(run)
 			}
@@ -1374,7 +1388,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 	case providers[run.name] != nil:
 		d.provider(run, d.input(st, sh))
 	case run.name == "kubectl" || run.name == "oc" || run.name == "k3s" || run.name == "microk8s":
-		d.kubectl(run, d.input(st, sh))
+		d.kubectl(st, c, run, sh)
 	case redisClients[run.name]:
 		d.redis(d.spelled(run), d.input(st, sh), d.away)
 	case run.name == "mongosh" || run.name == "mongo" || run.name == "mongorestore":
@@ -1710,6 +1724,8 @@ func stdinDocument(redirs []*syntax.Redirect) *syntax.Redirect {
 	return inputs["0"]
 }
 
+const ownProfile = "it runs in a login or interactive shell, whose start-up files set PATH"
+
 // nested reads the script a shell is handed: after -c, or on a here-document or a
 // here-string when the shell reads its script from standard input.
 func (d *decider) nested(st *syntax.Stmt, run running, sh *shell, fillsNames bool) {
@@ -1732,6 +1748,8 @@ func (d *decider) nested(st *syntax.Stmt, run running, sh *shell, fillsNames boo
 		switch {
 		case a.text == "--rcfile" || a.text == "--init-file":
 			i++
+		case a.text == "--login":
+			run.skip = cmp.Or(run.skip, ownProfile)
 		case strings.HasPrefix(a.text, "--"):
 		default:
 			if strings.Contains(a.text, "c") && a.text[0] == '-' {
@@ -1742,6 +1760,9 @@ func (d *decider) nested(st *syntax.Stmt, run running, sh *shell, fillsNames boo
 			}
 			if strings.Contains(a.text, "s") {
 				stdin = true
+			}
+			if strings.ContainsAny(a.text, "li") && a.text[0] == '-' {
+				run.skip = cmp.Or(run.skip, ownProfile)
 			}
 			if strings.ContainsAny(a.text, "oO") {
 				i++
