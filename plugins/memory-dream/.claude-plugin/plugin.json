@@ -1,7 +1,7 @@
 {
   "name": "memory-dream",
   "version": "0.4.7",
-  "description": "The sleep cycle for Claude Code auto-memory. /memory-dream:dream runs an operator-gated consolidation pass — deterministic triage, a drafting subagent with an explicit minimal tool list, item-by-item diff approval, and an apply step that refuses rather than guesses. /memory-dream:eval measures whether recall actually improved, instead of assuming it.",
+  "description": "Find stale or conflicting notes in Claude Code auto-memory. Review each proposed edit before it’s applied, then test whether Claude finds the right answer more often.",
   "author": {
     "name": "StartupBros / House of Vibe",
     "url": "https://houseofvibe.ai"

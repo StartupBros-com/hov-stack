@@ -1,7 +1,7 @@
 {
   "name": "rent-check",
   "version": "0.3.3",
-  "description": "Every always-loaded line pays rent or gets cut. /rent-check audits CLAUDE.md, AGENTS.md, rules dirs and the always-loaded surface around them: load-class costing, enforcement-backing analysis (which rules are just words), reality drift against the live repo, and evidence-tiered KEEP/FIX/PROMOTE/DEMOTE/MERGE/CUT/MEASURE verdicts with folklore labeled as folklore — report-first, verified draft diffs, never auto-applied.",
+  "description": "Find stale or duplicate rules in CLAUDE.md and AGENTS.md. See which rules a hook or CI actually enforces, then review suggested edits without changing your files.",
   "author": {
     "name": "StartupBros / House of Vibe",
     "url": "https://houseofvibe.ai"

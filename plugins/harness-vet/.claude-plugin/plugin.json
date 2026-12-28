@@ -1,7 +1,7 @@
 {
   "name": "harness-vet",
   "version": "0.3.5",
-  "description": "Adoption gate for external agent tooling: shared safety checks, per-project utility and overlap, verified placement and activation, evidence-backed verdicts and re-evaluation triggers.",
+  "description": "Check a skill, plugin or MCP server against a real task before installing it. See what it would run, what you already have and whether the new tool helps on this project.",
   "author": {
     "name": "StartupBros / House of Vibe",
     "url": "https://houseofvibe.ai"

@@ -1,7 +1,7 @@
 {
   "name": "papercut",
   "version": "0.1.30",
-  "description": "Capture the small frictions agents route around silently, then mine them into ranked, tracked fixes. A PostToolUseFailure hook records hard tool failures automatically; a stdlib-only CLI ranks them by how many distinct sessions hit each one, folds related signatures into causal families, and carries one family at a time through an evidence dossier into a filed work item -- with a verification stage that refuses to call a fix verified on silence alone.",
+  "description": "Find the tool errors that keep interrupting work. A hook records failures locally and groups repeats so you can see how many Claude Code sessions each one affected.",
   "author": {
     "name": "StartupBros / House of Vibe",
     "url": "https://houseofvibe.ai"
