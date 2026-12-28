@@ -21,7 +21,7 @@
   stamp            the labels to add when creating a machine, for each venue:
                    compute-pool stamp --owner <campaign> --ttl 3h
   label            write owner and expiry onto a machine that was created without them
-  run, job-*       a bounded job on Colab, on a vast machine of its own or, as a container on one A100 or T4, on Azure:
+  run, job-*       a bounded job on Kaggle, Colab, on a vast machine of its own or, as a container on one A100 or T4, on Azure:
                    inputs up, outputs down and checked, the machine released
   sweep            list the labelled resources whose own expiry has passed (by more
                    than --grace, default 0); with --apply, destroy them through the
@@ -59,6 +59,7 @@ import contextlib
 import decimal
 import difflib
 import fcntl
+import fnmatch
 import importlib.util
 import json
 import math
@@ -92,6 +93,7 @@ def _load_sibling(name):
 cost = _load_sibling("compute_cost")
 colab_runner = _load_sibling("colab_runner")
 azure_jobs = _load_sibling("azure_jobs")
+kaggle = _load_sibling("kaggle_jobs")
 sets = _load_sibling("compute_sets")
 
 
@@ -124,7 +126,7 @@ NEBIUS_EXPIRES = "pool-expires"
 NEBIUS_SESSION = "pool-session"
 MODAL_NAME = re.compile(r"pool-(.+)-(\d{10})(?:-s([0-9a-f]{8}))?")  # 10 digits: a date in a hand-made name is no expiry
 MODAL_MAX_CORES = 64  # physical cores one CPU container may ask for (docs, guide/resources, 2026-12-24)
-ADAPTERS = ("vast", "nebius", "azure", "colab", "modal")
+ADAPTERS = ("vast", "nebius", "azure", "colab", "modal", "kaggle")
 STATES = ("wired", "granted", "applied", "paid", "off")
 SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([kmgt]?)(i?b)?$", re.IGNORECASE)
 SIZE_UNITS = {"": 1, "k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40}
@@ -179,6 +181,11 @@ def load_pool():
             raise UsageError(f"{where}: adapter must be one of {', '.join(ADAPTERS)} or null")
         if adapter and not isinstance(v.get("tool"), str):
             raise UsageError(f"{where}: an adapter venue needs \"tool\" (the command that rents there)")
+        if adapter == "kaggle" and any(w.get("adapter") == "kaggle" and w.get("account") == v.get("account") for w in venues[:i]):
+            raise UsageError(f"{where}: duplicate Kaggle account")
+        if adapter == "kaggle" and (not isinstance(v.get("account"), str) or
+                                    not re.fullmatch(r"[a-zA-Z0-9_-]+", v["account"])):
+            raise UsageError(f'{where}: Kaggle needs "account" (the account slug, not a token)')
         adc_path = v.get("adc_path")
         if adc_path is not None and not (isinstance(adc_path, str) and adc_path.strip()):
             raise UsageError(f"{where}: \"adc_path\" must be a non-empty path string or null")
@@ -1767,6 +1774,7 @@ PRICE_ADAPTERS = {
     "azure": _azure_prices_dispatch,
     "colab": _colab_prices_dispatch,
     "modal": _modal_prices_dispatch,
+    "kaggle": kaggle.prices,
 }
 
 
@@ -2035,6 +2043,8 @@ def cmd_prices(args):
                 comparisons[v["name"]] = comparison
     od, bid = floors.get(("vast", "on-demand")), floors.get(("vast", "interruptible"))
     under = round((1 - bid / od) * 100) if od and bid is not None and bid < od else None
+    weekly = [o for o in sub_opts if o.get("billing_surface") == "weekly_hours"]
+    sub_opts = [o for o in sub_opts if o.get("billing_surface") != "weekly_hours"]
     if args.json:
         payload = {"gpu": key, "vast_names": names, "rows": rows, "credit_on_file": credit,
                    "credit_not_wired": idle, "vast_interruptible_pct_under_on_demand": under,
@@ -2042,6 +2052,8 @@ def cmd_prices(args):
         payload.update(_estimate_inputs(args), bid_comparisons=comparisons)
         if like:
             payload["vast_names_like_it"] = like
+        if weekly:
+            payload["weekly_options"] = weekly
         if sub_opts:
             payload["subscription_options"] = sub_opts
         _print_costs(payload)
@@ -2055,6 +2067,14 @@ def cmd_prices(args):
         offer = f"  offer {r['offer']}" if r["offer"] else ""
         print(f"  ${r['usd_per_gpu_hour']:7.3f}/h  {r['venue']:<8} {r['tier']:<13} {r['gpu']}  {r['where']}{offer}{rel}{_down_cost(r)}{_offer_ends(r, args)}{_run_text(r)}{more}")
 
+    for offer in weekly:
+        if offer["reason"]:
+            print(f"{offer['venue']}: {offer['reason']}")
+        else:
+            hours = offer["hours"]
+            print(f"{offer['venue']}: {offer['devices']} × {offer['shape']}, {hours['remaining']:g} free hours left; "
+                  f"resets {hours['refresh']}. Private offline script, 512 KiB input; quota does not guarantee a slot.")
+            print(f"  start it with compute-pool run --venue {offer['venue']} {offer['run_flags']} --timeout {args.duration or 600} -- COMMAND")
     # 2026-12-15 and -16: this credit was printed under the prices, and two H200 jobs it covered went on the card
     paid = [r for r in rows if credit.get(r["venue"]) and r.get('credit_covers_estimate', True)]
     tools = {v["name"]: v.get("tool") for v in venues}
@@ -2081,7 +2101,7 @@ def cmd_prices(args):
     print(f"{args.gpu}, {heading}, cheapest per venue and tier, read {iso(now())}:")
     cash = [r for r in rows if r not in paid]
     if not cash and not errors:
-        print("  no offers matched")
+        print("  no cash offers matched" if weekly else "  no offers matched")
     for r in cash:
         if r["tier"] == "job" and args.duration:
             show(r, "  insufficient or unverified credit; check status before starting")
@@ -2219,12 +2239,14 @@ RESOURCE_ADAPTERS = {
     "azure": azure_resources,
     "colab": colab_resources,
     "modal": modal_resources,
+    "kaggle": lambda v: ([], []),  # no billable lease; runs live under jobs, never sweep
 }
 
 BALANCE_ADAPTERS = {
     "vast": vast_balance_credits,
     "colab": colab_balance_credits,
     "modal": modal_balance_credits,
+    "kaggle": kaggle.credits,
 }
 
 
@@ -2596,6 +2618,8 @@ def cmd_label(args):
     expires = now() + parse_ttl(args.ttl)
     _, venues = load_pool()
     venue = adapter_venues(venues, args.venue)[0]
+    if venue["adapter"] == "kaggle":
+        raise UsageError("Kaggle runs end at --timeout; there is no rental to label")
     fn = _dispatch(LABEL_ADAPTERS, venue["adapter"], "label")
     with label_lock():
         rc, session, err_msg = fn(venue, args, owner, expires)
@@ -2703,7 +2727,7 @@ def _job_venues(only=None):
     """The wired venues `run` works on, Colab first (its records are on this disk), or the one named."""
     _, venues = load_pool()
     takes = [v for v in venues if v.get("state", "wired") == "wired"
-             and (v.get("adapter") == "colab" or v.get("adapter") == "azure" and v.get("gpu_jobs"))]
+             and (v.get("adapter") in ("colab", "kaggle") or v.get("adapter") == "azure" and v.get("gpu_jobs"))]
     if only is None:
         if not takes:
             raise UsageError(f"no wired venue in {pool_file()} runs jobs")
@@ -2738,6 +2762,8 @@ def _job_home(args):
     here = next((v for v in venues if v["adapter"] == "colab" and colab_runner.has_job(args.key)), None)
     found, unread, read = [], [], {}
     for v in venues:
+        if v["adapter"] == "kaggle" and kaggle.has_job(colab_runner, v, args.key):
+            found.append((v, "notebook"))
         if v["adapter"] == "azure":
             try:
                 doc = read[v["name"]] = azure_jobs.status(tool_argv(v), args.key, LOOKUP)
@@ -2837,6 +2863,8 @@ def _emit_job(doc, as_json, verb="run"):
         else:
             print("  ".join(filter(None, [doc.get("id"), doc.get("venue", "colab"), doc.get("state"),
                                           f"cleanup={doc['cleanup_status']}" if doc.get("cleanup_status") else None, doc.get("reason")])))
+            if doc.get("placement"):
+                print("  placement: " + doc["placement"])
             used = doc.get("usd_used")
             if used:
                 print(f"  cost ${used['least']:.2f} to ${used['most']:.2f}: the command ran {used['command_seconds']} s, the whole job "
@@ -2944,6 +2972,60 @@ def _read_gpu(args):
         args.gpu = None
 
 
+def included(spec, args):
+    """Select only before launch. Reuse one quota read and the exact bytes checked for fit."""
+    venues = [v for v in _job_venues() if v["adapter"] in ("kaggle", "colab")]
+    key = spec["key"]
+    route = colab_runner.state_root().parent / "included" / (key + ".json")
+
+    def identity(v):
+        return {"venue": v["name"], "adapter": v["adapter"], "account": v.get("account")}
+
+    def bound():
+        binding = json.loads(route.read_text())
+        for v in venues:
+            if identity(v) == binding:
+                return v, "already assigned to " + v["name"], None
+        raise ValueError("the assigned venue or account changed; no new job started")
+
+    if route.exists():
+        return bound()
+    previous = [v for v in venues if (kaggle.has_job(colab_runner, v, key) if v["adapter"] == "kaggle"
+                                      else colab_runner.has_job(key))]
+    if len(previous) > 1:
+        raise ValueError("ambiguous job key; name the venue")
+    if previous:
+        return previous[0], "already submitted", None
+    reason = "Kaggle not configured"
+    prepared = None
+    for v in sorted(venues, key=lambda v: v["adapter"] != "kaggle"):
+        if v["adapter"] == "kaggle":
+            try:
+                if args.transfer:
+                    raise ValueError("--transfer is Colab only")
+                payload = kaggle.prepare(spec)
+                hours = kaggle.quota(v)
+                reason = kaggle.fit(payload["card"], spec["timeout"], hours)
+                if reason:
+                    continue
+                prepared = payload, hours
+                reason = "fits the weekly quota; private offline script, retained on Kaggle"
+            except (kaggle.Unavailable, ValueError) as exc:
+                reason = str(exc)
+                continue
+        else:
+            colab_runner.resolve_shape(spec)
+            colab_runner.stage_inputs_tar(spec["inputs"], spec["transfer"])
+            reason = f"Kaggle: {reason}; using Colab subscription"
+        if not args.plan:
+            try:
+                colab_runner._publish_exclusive_json(route, identity(v))
+            except FileExistsError:
+                return bound()
+        return v, reason, prepared
+    raise ValueError(reason + "; no other included venue")
+
+
 def cmd_run(args):
     cmd = list(args.command or [])
     if cmd[:1] == ["--"]:
@@ -2956,12 +3038,14 @@ def cmd_run(args):
         raise UsageError(f"{', '.join(late)} came after the command, so it would go to {cmd[0]} and not to compute-pool. "
                          f"Put compute-pool's flags first, then --, then the command:\n  {EXAMPLES['run'][0]}\n"
                          f"or, if {cmd[0]} is meant to get it:\n  compute-pool {shlex.join([*typed[:len(typed) - len(cmd)], '--', *cmd])}")
-    if sets.runs_on(args.venue):
+    if args.plan and args.venue != "included":
+        raise UsageError("--plan is for --venue included; it never starts a job")
+    if args.venue != "included" and sets.runs_on(args.venue):
         _read_gpu(args)
         return sets.run_one(args, cmd)
-    venue = _job_venues(args.venue)[0]
+    venue = None if args.venue == "included" else _job_venues(args.venue)[0]
     _read_gpu(args)
-    if venue["adapter"] == "azure":
+    if venue and venue["adapter"] == "azure":
         return _emit_job(azure_run(venue, args, cmd), args.json, "run")
     if args.image or args.save_every:
         raise UsageError("--image and --save-every work on azure only (--venue azure)")
@@ -2988,11 +3072,41 @@ def cmd_run(args):
         "session": session_token(),
         "detach": args.detach,
     }
+    placement = None
+    if venue is None or venue["adapter"] == "kaggle":
+        spec["key"] = args.key or secrets.token_hex(12)
+        try:
+            if not colab_runner.JOB_ID_RE.fullmatch(spec["key"]) or not 1 <= spec["timeout"] <= 86400:
+                raise ValueError("use a short alphanumeric job id (also . _ -) and timeout of 1s to 1d")
+            if args.cores is not None and args.cores < 1:
+                raise ValueError("--cores must be positive")
+            for filename in spec["inputs"]:
+                if any(fnmatch.fnmatchcase(part.lower(), pattern) for part in Path(filename).parts for pattern in sets.LEFT_HOME):
+                    raise ValueError("this input must stay home; use a non-sensitive file")
+            prepared = None
+            if args.transfer and venue:
+                raise ValueError("--transfer is Colab only")
+            if venue is None:
+                venue, placement, prepared = included(spec, args)
+                if args.plan:
+                    return _emit_job({"id": spec["key"], "venue": venue["name"], "state": "planned",
+                                      "reason": placement}, args.json)
+            if venue["adapter"] == "kaggle":
+                if prepared is None:
+                    payload = kaggle.prepare(spec)
+                    hours = {} if kaggle.has_job(colab_runner, venue, spec["key"]) else kaggle.quota(venue)
+                    prepared = payload, hours
+                doc = kaggle.submit(colab_runner, venue, spec, *prepared)
+                return _emit_job({**doc, "placement": placement}, args.json)
+        except (ValueError, OSError, kaggle.Unavailable) as exc:
+            return _emit_job({"id": spec["key"], "venue": args.venue, "state": "refused", "reason": str(exc)}, args.json)
     storage = load_storage_config(required=False)
     try:
         doc = colab_runner.submit_job(venue, spec, storage=storage)
     except colab_runner.ColabRefused as exc:
         doc = {"id": args.key or "", "venue": venue["name"], "state": "refused", "reason": str(exc)}
+    if placement:
+        doc = {**doc, "placement": placement}
     return _emit_job(doc, args.json, "run")
 
 
@@ -3002,6 +3116,13 @@ def cmd_jobs(args):
         rows = [{**d, "reason": d["reason"] or d["summary"]} for d in map(sets.document, sets.known()) if args.venue in (None, d["venue"])]
     venues = [] if sets.runs_on(args.venue) else _job_venues(args.venue)
     for v in venues:
+        if v["adapter"] == "kaggle":
+            for r in kaggle.records(colab_runner, v):
+                doc = kaggle.status(colab_runner, v, r["id"]) if r["state"] == "starting" else r
+                rows.append({k: doc.get(k) for k in ("id", "venue", "state", "created", "reason")})
+                if doc["state"] == "unknown":
+                    failed.append(doc["reason"])
+            continue
         if v["adapter"] == "colab":
             for r in colab_runner.list_jobs():
                 now_ = colab_runner.job_status(v, r["id"])
@@ -3029,6 +3150,10 @@ def _also_a_job(key):
     except UsageError:  # none here runs jobs
         return None
     for v in venues:
+        if v["adapter"] == "kaggle":
+            if kaggle.has_job(colab_runner, v, key):
+                return f"a job on {v['name']}"
+            continue
         if v["adapter"] == "colab":
             if colab_runner.has_job(key):
                 return f"a job on {v['name']}"
@@ -3056,6 +3181,11 @@ def cmd_job(args):
     venue, doc = _job_home(args)
     if doc:
         pass
+    elif venue["adapter"] == "kaggle":
+        try:
+            doc = kaggle.job(colab_runner, venue, args)
+        except (ValueError, OSError, kaggle.Unavailable) as exc:
+            doc = {"id": args.key, "venue": venue["name"], "state": "unknown", "reason": str(exc)}
     elif venue["adapter"] == "azure":
         doc = _azure_job(venue, lambda: on_azure(tool_argv(venue), args), args.key)
     else:
@@ -3209,6 +3339,7 @@ EXAMPLES = {
     "stamp": ["compute-pool stamp --owner my-job --ttl 3h --venue vast"],
     "label": ["compute-pool label vast 12345678 --owner my-job --ttl 3h"],
     "run": ["compute-pool run --venue azure --key train-1 --accelerator A100 --timeout 2h --input train.py --output results -- python3 train.py",
+            "compute-pool run --venue included --accelerator T4 --timeout 20m --input train.py --output score -- python3 train.py",
             "compute-pool run --venue colab --key train-1 --accelerator T4 --timeout 30m --input train.py --output model.pt -- python3 train.py"],
     "job-status": ["compute-pool job-status train-1"],
     "job-logs": ["compute-pool job-logs train-1"],
@@ -3326,7 +3457,7 @@ def _positive_seconds(text):
 def _job_parser(sub, verb, help_, **more):
     s = sub.add_parser(verb, help=help_, description=help_[0].upper() + help_[1:] + ".", **more)
     s.add_argument("key", help="the job's name: the --key it was started with (`compute-pool jobs` lists them)")
-    s.add_argument("--venue", help="colab or azure; without it, whichever has the job")
+    s.add_argument("--venue", help="colab, kaggle, azure or vast; without it, whichever has the job")
     s.add_argument("--json", action="store_true", help="the whole record, as JSON")
     s.set_defaults(fn=cmd_job)
     return s
@@ -3446,18 +3577,19 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_sweep)
     _set_parsers(sub)
-    s = sub.add_parser("run", help="run a command on a GPU for a limited time: Colab, the Azure credit, or a rented machine",
+    s = sub.add_parser("run", help="run a command on a GPU for a limited time: Kaggle, Colab, the Azure credit, or a rented machine",
                        formatter_class=argparse.RawDescriptionHelpFormatter,
                        description="Run a command on a rented GPU for a limited time, bring back its files, and release the machine. "
                                    "Nothing outside can call the job: a model server and the script that calls it go in one job.",
                        epilog="for example:\n  " + "\n  ".join(EXAMPLES["run"]))
-    s.add_argument("--venue", default="colab", help="colab (default), azure, or vast (rented for the job and ended after it)")
+    s.add_argument("--venue", default="colab", help="colab (default), kaggle, azure or vast. included: private offline Kaggle first, then Colab subscription before launch only. Kaggle retains code, inputs and results")
+    s.add_argument("--plan", action="store_true", help="show how --venue included would route this command without uploading or starting it")
     s.add_argument("--key", metavar="NAME", help="names the job for job-status, job-logs and job-result; the same name never starts it twice")
-    s.add_argument("--accelerator", metavar="CARD", help="colab: H100, G4, A100, L4, T4, V5E1, V6E1 (TPUs), CPU. azure: A100 (80 GB), T4 (16 GB). vast: any card `prices` knows")
+    s.add_argument("--accelerator", metavar="CARD", help="kaggle: T4 (two), TPUV5E8. colab: H100, G4, A100, L4, T4, V5E1, V6E1 (TPUs), CPU. azure: A100 (80 GB), T4 (16 GB). vast: any card `prices` knows")
     s.add_argument("--timeout", type=_seconds, default=600, metavar="TIME",
                    help="the most the command may run: 45m, 2h, 1d, or seconds (default 10m; colab up to 1d, azure up to 6d)")
     s.add_argument("--input", action="append", default=[], metavar="PATH",
-                   help="a file the command finds in its working folder; repeatable. azure also takes folders; colab at most 64 MiB in all")
+                   help="a file the command finds in its working folder; repeatable. azure also takes folders; colab at most 64 MiB, kaggle 512 KiB in all")
     s.add_argument("--output", action="append", default=[], metavar="PATH", help="a file the command writes, to bring back; repeatable. azure also takes folders")
     s.add_argument("--detach", action="store_true", help="return once it is started; it goes on without this shell either way")
     s.add_argument("--cores", type=int, metavar="N", help=f"CPU threads (azure: {azure_jobs.CORES} unless you say)")
@@ -3485,14 +3617,14 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("command", nargs=argparse.REMAINDER, help="after --: the command and its arguments")
     s.set_defaults(fn=cmd_run, own_flags=tuple(f for f in s._option_string_actions if f.startswith("--") and f != "--help"))
     s = sub.add_parser("jobs", help="every job of `run`, on every venue, newest first")
-    s.add_argument("--venue", help="colab or azure; without it, both")
+    s.add_argument("--venue", help="one venue; without it, all")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_jobs)
     _job_parser(sub, "job-status", "where one job stands, and the command to type next")
     _job_parser(sub, "job-logs", "what one job has printed so far")
     _job_parser(sub, "job-result", "bring one job's --output files home, checked by SHA-256").add_argument(
         "--into", metavar="FOLDER", help="a new folder for them; without it nothing is collected")
-    _job_parser(sub, "job-cancel", "stop one job and release its machine; azure saves its outputs first")
+    _job_parser(sub, "job-cancel", "stop a job (Kaggle: manual stop link); azure saves its outputs first")
     s = sub.add_parser("dataset-put", help="package and upload an immutable content-addressed dataset to staging storage")
     s.add_argument("name")
     s.add_argument("path")

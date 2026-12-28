@@ -2072,6 +2072,129 @@ FAKE_COLAB_SDK = textwrap.dedent('''\
 ''')
 
 
+class NotebookPlacement(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        self.config = self.d / 'venues.json'
+        self.venues = [{'name': 'kaggle', 'adapter': 'kaggle', 'account': 'example', 'tool': 'unused'},
+                       {'name': 'colab', 'adapter': 'colab', 'tool': 'unused'}]
+        self.config.write_text(json.dumps({'venues': self.venues}))
+        env = mock.patch.dict(os.environ, COMPUTE_POOL_FILE=str(self.config), COMPUTE_POOL_STATE_DIR=str(self.d))
+        env.start()
+        self.addCleanup(env.stop)
+        self.hours = 'resource,used,remaining,total,refreshAt\nGPU,0h,30h,30h,2027-01-01\nTPU,0h,20h,20h,2027-01-01'
+        self.remote = 'QUEUED'
+        self.data = b'computed result'
+        self.pushes = []
+        self.corrupt = False
+        fake = mock.patch.object(pool.kaggle, 'call', side_effect=self.vendor)
+        self.calls = fake.start()
+        self.addCleanup(fake.stop)
+        self.base = ['run', '--venue', 'included', '--accelerator', 'T4', '--key', 'case1', '--output', 'answer']
+
+    def vendor(self, venue, *args, **kwargs):
+        if args[0] == 'quota':
+            return self.hours
+        if args[1] == 'push':
+            folder = Path(args[args.index('-p') + 1])
+            meta = json.loads((folder / 'kernel-metadata.json').read_text())
+            self.assertIs(meta['is_private'], True)
+            self.assertIs(meta['enable_internet'], False)
+            self.assertEqual(meta['machine_shape'], 'NvidiaTeslaT4')
+            self.pushes.append(meta['id'])
+            self.run_script = (folder / 'main.py').read_text()
+            if self.remote == 'lost':
+                raise pool.kaggle.Unavailable('response lost')
+            return 'Kernel version 1 successfully pushed.'
+        self.assertEqual(args[2], self.pushes[-1] + '/1')
+        if args[1] == 'status':
+            return f'{args[2]} has status "KernelWorkerStatus.{self.remote}"'
+        self.assertEqual(args[1], 'output')
+        folder = Path(args[args.index('-p') + 1])
+        record = json.loads((self.d / 'kaggle/example/case1.json').read_text())
+        (folder / 'receipt.json').write_text(json.dumps({
+            'nonce': 'wrong' if self.remote == 'complete' else record['nonce'], 'state': 'succeeded',
+            'exit_code': 0, 'hashes': [hashlib.sha256(self.data).hexdigest()], 'log': 'actual log'}))
+        (folder / 'result-0.bin').write_bytes(b'changed' if self.corrupt else self.data)
+        return ''
+
+    def cli(self, *argv, rc=0):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            actual = pool.main([*argv, '--json'] if argv[0] != 'run' else [*argv, '--json', '--', 'python3', 'model.py'])
+        self.assertEqual(actual, rc, out.getvalue())
+        return json.loads(out.getvalue())
+
+    def test_quota_price_fit_and_no_calls_offline(self):
+        self.cli('status', '--offline')
+        self.calls.assert_not_called()
+        self.assertEqual(self.cli('status')['venues'][0]['credit'][1]['hours']['remaining'], 20)
+        prices = self.cli('prices', '--gpu', 'T4', '--duration', '13h')['weekly_options']
+        self.assertIn('12h', prices[0]['reason'])
+        self.assertEqual(self.cli(*self.base, '--plan')['venue'], 'kaggle')
+        self.assertFalse((self.d / 'included/case1.json').exists())
+        self.hours = self.hours.replace('0h,30h,30h', '30h,0h,30h')
+        self.assertEqual(self.cli(*self.base, '--plan')['venue'], 'colab')
+        self.assertFalse(self.pushes)
+        self.hours = 'invalid response'
+        self.assertEqual(self.cli(*self.base, '--plan')['venue'], 'colab')
+        self.assertEqual(self.cli('run', '--venue', 'kaggle', '--accelerator', 'T4', rc=4)['state'], 'refused')
+
+    def test_lost_reply_does_not_reroute_or_duplicate_and_results_are_pinned(self):
+        self.remote = 'lost'
+        self.assertEqual(self.cli(*self.base, '--detach', rc=7)['state'], 'unknown')
+        self.hours = 'unreadable'
+        self.remote = 'RUNNING'
+        self.assertEqual(self.cli(*self.base, '--detach')['state'], 'running')
+        self.assertEqual(self.cli('jobs')['jobs'][0]['state'], 'running')
+        self.assertEqual(self.cli('job-cancel', 'case1', rc=4)['state'], 'refused')
+        self.assertEqual(self.cli(*self.base, '--timeout', '1h', rc=4)['state'], 'refused')
+        self.assertEqual(len(self.pushes), 1)
+        self.remote = 'complete'  # mismatched nonce despite a successful provider exit
+        self.assertEqual(self.cli('job-status', 'case1', rc=7)['state'], 'unknown')
+        self.remote = 'COMPLETE'
+        self.assertEqual(self.cli('job-logs', 'case1')['stdout'], 'actual log')
+        dest = self.d / 'results'
+        self.corrupt = True
+        self.cli('job-result', 'case1', '--into', str(dest), rc=7)
+        self.assertFalse(dest.exists())
+        self.corrupt = False
+        self.cli('job-result', 'case1', '--into', str(dest))
+        self.assertEqual((dest / 'answer').read_bytes(), self.data)
+        self.cli('job-result', 'case1', '--into', str(dest), rc=7)
+        self.assertEqual((dest / 'answer').read_bytes(), self.data)
+
+    def test_real_script_wrapper_and_unsafe_input(self):
+        bad = self.d / '.env'
+        bad.write_text('do not upload')
+        self.cli('run', '--venue', 'kaggle', '--accelerator', 'T4', '--input', str(bad), rc=4)
+        self.assertFalse(self.pushes)
+        model = self.d / 'model.py'
+        model.write_text('from pathlib import Path\nPath("answer").write_bytes(b"computed result")\n')
+        self.cli(*self.base, '--input', str(model), '--detach')
+        (self.d / 'main.py').write_text(self.run_script)
+        fake = self.d / 'nvidia-smi'
+        fake.write_text('#!/bin/sh\nprintf "Tesla T4\\nTesla T4\\n"\n')
+        fake.chmod(0o700)
+        env = {**os.environ, 'PATH': str(self.d) + os.pathsep + os.environ['PATH']}
+        subprocess.run([sys.executable, '-I', 'main.py'], cwd=self.d, check=True, env=env)
+        self.assertEqual((self.d / 'result-0.bin').read_bytes(), self.data)
+        fake.write_text('#!/bin/sh\nprintf "Tesla T4\\n"\n')
+        subprocess.run([sys.executable, '-I', 'main.py'], cwd=self.d, check=True, env=env)
+        self.assertEqual(json.loads((self.d / 'receipt.json').read_text())['state'], 'failed')
+
+    def test_two_launchers_one_push(self):
+        args = pool.build_parser().parse_args([*self.base, '--detach', '--', 'python3', 'model.py'])
+        def launch(_):
+            return pool.cmd_run(args)
+        with concurrent.futures.ThreadPoolExecutor(2) as workers, mock.patch.object(pool, '_emit_job', side_effect=lambda d, *_: d):
+            docs = list(workers.map(launch, range(2)))
+        self.assertEqual(len(self.pushes), 1)
+        self.assertEqual(docs[0]['kernel'], docs[1]['kernel'])
+
+
 class ComputePoolColab(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-colab-")
