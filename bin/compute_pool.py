@@ -3353,7 +3353,7 @@ def _set_parsers(sub):
         g.add_argument("--disk", type=_positive_int, metavar="GB", help="disk on each machine (default 40)")
         g.add_argument("--image", help="vast: the container image (default PyTorch with CUDA for cards, else Ubuntu 24.04)")
         g.add_argument("--venue", help="vast (default), or azure for CPU machines on the credit")
-        g.add_argument("--max-price", dest="max_price", type=_positive_float, metavar="USD", help="most to pay an hour for one card or thread (default: 1.5 times the first)")
+        g.add_argument("--max-price", dest="max_price", type=_positive_float, metavar="USD", help="most to pay an hour for one card or thread (default: 1.5 times the first, 2 on azure)")
         g.add_argument("--datacenter", action="store_true", help="vast: only hosts in a certified datacenter, for data that is not ours to show")
         g.add_argument("--unverified", action="store_true", help="vast: also hosts vast has not checked")
         g = s.add_argument_group("what is on them, and for how long")
