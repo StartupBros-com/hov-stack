@@ -49,11 +49,19 @@ omp plugin install hov-guard@hov
 agy plugin install https://github.com/StartupBros-com/hov-stack/tree/main/plugins/hov-guard
 ```
 
+If `agy` asks before each command, you can have hov-guard answer for you. It then approves each command that it could read and has nothing against. That includes your tests and other programs, and it can't see everything those do: a test script can still overwrite a file. A download piped into a shell, and other code that isn't written in the command, `agy` still asks about. `agy` still follows your own permission rules, and it asks again when you turn the plugin off:
+
+```bash
+mkdir -p ~/.local/share/hov-guard && echo on > ~/.local/share/hov-guard/agy-approve
+```
+
+`off` in that file turns it off. So does a `toolPermission` in `agy`'s own settings, which decides there.
+
 In a Claude Code session that was already open, the first command that looks like a delete downloads the program. From then on hov-guard checks what the agent types there, but not what a script calls.
 
 It runs on Linux, macOS and Windows, in WSL or without it. On Windows it needs [Git for Windows](https://git-scm.com/downloads/win), which Claude Code uses as its shell there, and it was tried there with Claude Code and the engine of Claude Desktop only. There is nothing else to install. The first session downloads one program of about 2 MB from this repository's releases and checks it against a hash that came with the plugin.
 
-If you install the whole harness with `./setup`, it installs this plugin in Claude Code and in `agy`, and `hov-omp` loads it from there. The harness also holds a copy of its own that is off. Where you built that and turned it on for every agent (`HOV_GUARD_COMMANDS=on` in your overlay's `env` file), `./setup` leaves the plugin out and says so.
+If you install the whole harness with `./setup`, it installs this plugin in Claude Code and in `agy`, turns on the approval there, and `hov-omp` loads it from there. The harness also holds a copy of its own that is off. Where you built that and turned it on for every agent (`HOV_GUARD_COMMANDS=on` in your overlay's `env` file), `./setup` leaves the plugin out and says so.
 
 ## What differs between the agents
 
@@ -82,8 +90,8 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
 - **`curl … | sh`** runs with hov-guard. DCG refuses it most of the time.
 
 1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI. Keep it for those, and for Codex, omp and Antigravity CLI on Windows, where we have not tried hov-guard.
-2. Take DCG out of the same agents: `dcg uninstall` for Claude Code and `dcg uninstall --agy` for Antigravity CLI. In Codex, delete its entry in `~/.codex/hooks.json`. In omp, delete `~/.omp/agent/extensions/dcg-guard.ts`.
-3. If hov-stack's `./setup` installed DCG, delete `~/.local/bin/dcg` and `~/.local/lib/dcg`, or its next run keeps DCG up to date and asks for its hook back.
+2. Take DCG out of the same agents: `dcg uninstall` for Claude Code and `dcg uninstall --agy` for Antigravity CLI. In Codex, empty the `hooks` list of its entry in `~/.codex/hooks.json` and leave the entry: Codex remembers your approvals by an entry's place, and skips a hook you haven't approved. In omp, delete `~/.omp/agent/extensions/dcg-guard.ts`.
+3. If hov-stack's `./setup` installed DCG, also turn off its nightly update with `systemctl --user disable --now dcg-auto-update.timer`, then delete `~/.local/bin/dcg` and `~/.local/lib/dcg`. Otherwise its next run keeps DCG up to date and asks for its hook back.
 4. Open a new session.
 
 In that order there is always a guard on. While both are, either can refuse a command, so DCG's refusals stay until step 2. To go back, run `dcg install` and [remove hov-guard](#update-or-remove-it).

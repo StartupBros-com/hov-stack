@@ -113,8 +113,13 @@ run_sync reconcile-runtime-env
 [ "$(live_env ANTHROPIC_BASE_URL)" = "$LOOPBACK_URL" ] && ok \
   || bad "workstation seeded ANTHROPIC_BASE_URL='$(live_env ANTHROPIC_BASE_URL)', want $LOOPBACK_URL"
 
-# live-only ccflare secret survives the merge branch
 WS_SETTINGS=$FIX_CLAUDE_HOME/settings.json
+# This home has no dcg, so its new file gets no hook for one; every other hook is there.
+hooks_of() { jq -c '[.hooks.PreToolUse[].hooks[].command | select(endswith("/dcg") | not)]' "$1"; }
+grep -q '/dcg"' "$WS_SETTINGS" && bad "a home without dcg was seeded with a dcg hook" || ok
+[ "$(hooks_of "$WS_SETTINGS")" = "$(hooks_of "$FIX_REPO/settings.json")" ] && ok || bad "the seed lost a hook"
+
+# live-only ccflare secret survives the merge branch
 jq '.env.ANTHROPIC_CUSTOM_HEADERS = "x-api-key: btr-test-live-only"' "$WS_SETTINGS" > "$WS_SETTINGS.tmp" \
   && mv "$WS_SETTINGS.tmp" "$WS_SETTINGS"
 run_sync reconcile-runtime-env

@@ -27,14 +27,23 @@ Every replacement backs up pre-existing modified files into
 
 ## Guarded autonomy seed
 
-Autonomy keys in `~/.gemini/antigravity-cli/settings.json`
-(`toolPermission: "always-proceed"`, `allowNonWorkspaceAccess: true`,
-`artifactReviewPolicy: "always-proceed"`) are seeded **only** when both `dcg`
-and `hooks/agy/agy-guard.sh` resolve cleanly. Under `--no-dcg` (or without
-`dcg` installed), those keys are not written, also when the hov-guard plugin is
-there: agy goes on asking before it runs a command.
+Three keys in `~/.gemini/antigravity-cli/settings.json` let agy work without
+asking first: `toolPermission: "always-proceed"`, `allowNonWorkspaceAccess: true`
+and `artifactReviewPolicy: "always-proceed"`. They are written **only** where
+`hooks/agy/agy-guard.sh` is in place and the guard that judges each command is one
+this install puts in agy: `dcg`, or this checkout's own hov-guard (built, and switched
+on in the overlay's `env` file).
 
-`./setup` installs that plugin in agy from this checkout (`agy plugin list` shows
+- To keep agy asking, set `toolPermission` to `request-review`, in that file or in
+  agy's `/config`. What you chose yourself stays, before the first install and after.
+- When neither guard is left, the next `./setup` or `--sync` takes the three keys back.
+
+The hov-guard plugin needs none of them. It tells agy to run a command that it could read and
+has nothing against without asking, so when the plugin is off, agy asks again at once. `./setup` turns this on
+by writing `on` to `~/.local/share/hov-guard/agy-approve`; `off` in that file, or any
+`toolPermission` in agy's settings, turns it off.
+
+`./setup` installs the hov-guard plugin in agy from this checkout (`agy plugin list` shows
 it), and again when the checkout has a newer version. It does not where
 `HOV_GUARD_COMMANDS=on` runs the in-tree copy through `agy-guard.sh`, and one you
 turned off stays off.

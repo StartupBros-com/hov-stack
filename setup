@@ -735,16 +735,11 @@ done
 # "off" there counts, since it beats the overlay's "on".
 hov_guard_here() {
   guard_hooked "$CFG/settings.json" hov-guard && node -e '
-    const fs = require("fs");
-    const [hook, overlay, file] = process.argv.slice(1);
-    const { switchedOn, decideProgram } = require(hook);
-    const own = (JSON.parse(fs.readFileSync(file, "utf8")).env || {}).HOV_GUARD_COMMANDS;
-    const env = { ...process.env, HOV_STACK_OVERLAY: overlay };
-    const off = [own, env.HOV_GUARD_COMMANDS].some((value) => value && value !== "on");
-    delete env.HOV_GUARD_COMMANDS;
-    fs.accessSync(decideProgram(env), fs.constants.X_OK);
-    process.exit(!off && switchedOn(env) ? 0 : 1);
-  ' "$HOV_STACK/hooks/PreToolUse/hov-guard.js" "$OVERLAY" "$CFG/settings.json" 2>/dev/null
+    const [lib, overlay, file] = process.argv.slice(1);
+    const own = (JSON.parse(require("fs").readFileSync(file, "utf8")).env || {}).HOV_GUARD_COMMANDS;
+    const runs = require(lib).ownCopyRuns({ ...process.env, HOV_STACK_OVERLAY: overlay });
+    process.exit((!own || own === "on") && runs ? 0 : 1);
+  ' "$HOV_STACK/lib/hov-guard-own.js" "$OVERLAY" "$CFG/settings.json" 2>/dev/null
 }
 defaults=()
 hov_guard_plugin=1
@@ -1644,11 +1639,20 @@ agy_guard_row() {  # agy_guard_row run|check
     have=$(agy_guard_version)
   fi
   case $have in
-    "$version") row agy-guard ok "hov-guard $version" ;;
+    "$version")
+      row agy-guard ok "hov-guard $version"
+      [ "$1" != run ] || agy_approve
+      ;;
     off) row agy-guard disabled "hov-guard is turned off in agy (your choice; to turn it on again: agy plugin enable hov-guard)" ;;
     unreadable) row agy-guard skipped "could not read 'agy plugin list --json': update agy, then re-run ./setup" ;;
     *) row agy-guard missing "hov-guard $version is not in agy, which has ${have:-none}: run ./setup, or agy plugin install $HOV_STACK/plugins/hov-guard" ;;
   esac
+}
+agy_approve() {  # the first time only: what the plugin has checked needs no question from agy
+  local file="${XDG_DATA_HOME:-$HOME/.local/share}/hov-guard/agy-approve"
+  if [ ! -e "$file" ] && mkdir -p "${file%/*}" && echo on > "$file"; then
+    echo "hov-stack: agy no longer asks before a command that hov-guard could read and has nothing against, tests and other programs included, unless you set toolPermission in agy. To be asked again: echo off > $file"
+  fi
 }
 agy_guard_version() {  # what agy has: a version, off, unreadable, or nothing
   agy plugin list --json < /dev/null 2>/dev/null | node -e '

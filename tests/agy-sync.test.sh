@@ -251,6 +251,55 @@ assert_omits "$hooks_after" "verify-on-stop" "retired hook group removed"
 assert_contains "$hooks_after" "my-stop-hook" "user Stop group kept"
 out=$(run_sync "$H" check 2>&1)
 assert_eq "$out" "in sync" "check after retiring the hook group"
+# dcg's own group goes once its program is gone, and only then: not found on PATH is not gone.
+AGY_NO_DCG=1 run_sync "$H" install >/dev/null 2>&1
+assert_contains "$(cat "$H/home/.gemini/config/hooks.json")" '"dcg"' "a dcg that is there keeps its hook"
+mv "$H/home/.local/lib/dcg" "$H/home/.local/lib/dcg-gone"
+rm "$H/home/.local/bin/dcg"
+out=$(AGY_NO_DCG=1 run_sync "$H" check 2>&1)
+assert_contains "$out" "differs from managed agy hooks" "a hook whose dcg is gone is reported"
+AGY_NO_DCG=1 run_sync "$H" install >/dev/null 2>&1
+hooks_after=$(cat "$H/home/.gemini/config/hooks.json")
+assert_omits "$hooks_after" '"dcg"' "and taken out"
+assert_contains "$hooks_after" "my-stop-hook" "and the user's own hook still kept"
+
+# A choice about asking that was there before the first install is the user's too.
+H=$(make_env chosen)
+mkdir -p "$H/home/.gemini/antigravity-cli"
+echo '{"toolPermission":"request-review"}' >"$H/home/.gemini/antigravity-cli/settings.json"
+out=$(run_sync "$H" install 2>&1)
+assert_contains "$out" "Kept your agy setting override(s): toolPermission" "an earlier choice is noted"
+assert_contains "$(cat "$H/home/.gemini/antigravity-cli/settings.json")" '"toolPermission": "request-review"' "an earlier choice is kept"
+assert_eq "$(run_sync "$H" check 2>&1)" "in sync" "an earlier choice is no drift"
+# agy leaves a false out of the file, so a key that is gone was turned off.
+"$NODE_BIN" -e '
+const fs = require("fs"); const s = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+delete s.allowNonWorkspaceAccess; fs.writeFileSync(process.argv[1], JSON.stringify(s));
+' "$H/home/.gemini/antigravity-cli/settings.json"
+assert_eq "$(run_sync "$H" check 2>&1)" "in sync" "a key turned off is no drift"
+run_sync "$H" install >/dev/null 2>&1
+assert_omits "$(cat "$H/home/.gemini/antigravity-cli/settings.json")" "allowNonWorkspaceAccess" "a key turned off stays off"
+AGY_NO_DCG=1 run_sync "$H" install >/dev/null 2>&1
+run_sync "$H" install >/dev/null 2>&1
+got=$(cat "$H/home/.gemini/antigravity-cli/settings.json")
+assert_omits "$got" "allowNonWorkspaceAccess" "also when the guard was gone for a while"
+assert_contains "$got" '"artifactReviewPolicy": "always-proceed"' "while one the user never touched comes back"
+H=$(make_env false-first)
+mkdir -p "$H/home/.gemini/antigravity-cli"
+echo '{"allowNonWorkspaceAccess":false}' >"$H/home/.gemini/antigravity-cli/settings.json"
+run_sync "$H" install >/dev/null 2>&1
+echo '{"toolPermission":"always-proceed","artifactReviewPolicy":"always-proceed"}' >"$H/home/.gemini/antigravity-cli/settings.json"
+run_sync "$H" install >/dev/null 2>&1
+assert_omits "$(cat "$H/home/.gemini/antigravity-cli/settings.json")" "allowNonWorkspaceAccess" "a false from before the first install stays when agy drops it"
+# And what the user had set to the same value stays when the guard goes.
+H=$(make_env same)
+mkdir -p "$H/home/.gemini/antigravity-cli"
+echo '{"toolPermission":"always-proceed"}' >"$H/home/.gemini/antigravity-cli/settings.json"
+run_sync "$H" install >/dev/null 2>&1
+AGY_NO_DCG=1 run_sync "$H" install >/dev/null 2>&1
+got=$(cat "$H/home/.gemini/antigravity-cli/settings.json")
+assert_contains "$got" '"toolPermission": "always-proceed"' "the user's own value stays without a guard"
+assert_omits "$got" "artifactReviewPolicy" "the values setup wrote go with the guard"
 
 # 3. Unguarded (--no-dcg) omits dcg and MUST NOT seed autonomy keys.
 H=$(make_env nodcg)
@@ -371,20 +420,20 @@ echo "1.5.27"
 SH
 chmod +x "$H/stub-with-agy/agy"
 # Without agy: ./setup --no-dcg creates no ~/.gemini and prints no agy row.
-out=$(HOME="$H/home" CLAUDE_CONFIG_DIR="$H/home/.claude-noagy" PATH="$H/stub-no-agy:$NODE_DIR:/usr/bin:/bin" \
+out=$(HOME="$H/home" XDG_DATA_HOME='' XDG_STATE_HOME='' XDG_CONFIG_HOME='' CLAUDE_CONFIG_DIR="$H/home/.claude-noagy" PATH="$H/stub-no-agy:$NODE_DIR:/usr/bin:/bin" \
   bash "$REPO/setup" --no-dcg 2>&1); rc=$?
 assert_eq "$rc" "0" "setup without agy exit"
 assert_omits "$out" "agy:" "setup without agy omits agy output"
 [ ! -d "$H/home/.gemini" ] && ok || bad "setup without agy created ~/.gemini"
 
 # With agy + dcg already in ~/.local/bin: ./setup installs agy config and seeds guarded autonomy settings.
-out=$(HOME="$H/home" CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-with-agy:$H/home/.local/bin:$NODE_DIR:/usr/bin:/bin" \
+out=$(HOME="$H/home" XDG_DATA_HOME='' XDG_STATE_HOME='' XDG_CONFIG_HOME='' CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-with-agy:$H/home/.local/bin:$NODE_DIR:/usr/bin:/bin" \
   bash "$REPO/setup" 2>&1); rc=$?
 assert_eq "$rc" "0" "setup with agy exit"
 assert_contains "$out" "agy" "setup with agy prints agy row"
 [ -f "$H/home/.gemini/config/hooks.json" ] && ok || bad "setup with agy created hooks.json"
 [ -f "$H/home/.gemini/antigravity-cli/settings.json" ] && ok || bad "setup with agy seeded settings.json"
-out=$(HOME="$H/home" CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-with-agy:$H/home/.local/bin:$NODE_DIR:/usr/bin:/bin" \
+out=$(HOME="$H/home" XDG_DATA_HOME='' XDG_STATE_HOME='' XDG_CONFIG_HOME='' CLAUDE_CONFIG_DIR="$H/home/.claude-withagy" PATH="$H/stub-with-agy:$H/home/.local/bin:$NODE_DIR:/usr/bin:/bin" \
   bash "$REPO/setup" --check 2>&1)
 assert_contains "$out" "agy" "setup --check with agy shows agy row"
 assert_omits "$out" "agy            missing" "setup --check with agy is not missing"
@@ -403,18 +452,35 @@ esac
 SH
 guard_version=$(cat "$REPO/plugins/hov-guard/VERSION")
 agy_setup() {
-  HOME="$H/guard-home" PATH="$H/stub-with-agy:$NODE_DIR:/usr/bin:/bin" HOV_STACK_OVERLAY="$H/guard-home/overlay" HOV_GUARD_COMMANDS='' HOV_GUARD_DECIDE='' bash "$REPO/setup" "$@" 2>&1
+  HOME="$H/guard-home" XDG_DATA_HOME='' XDG_STATE_HOME='' XDG_CONFIG_HOME='' PATH="$H/stub-with-agy:$NODE_DIR:/usr/bin:/bin" HOV_STACK_OVERLAY="$H/guard-home/overlay" HOV_GUARD_COMMANDS='' HOV_GUARD_DECIDE='' bash "$REPO/setup" "$@" 2>&1
 }
 installs() { grep -c . "$H/guard-home/agy-calls" 2>/dev/null || true; }
+# Whether agy's settings have it ask. Only a guard that setup itself puts in agy lets them say no.
+asks() {
+  "$NODE_BIN" -e '
+    const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+    const free = [s.toolPermission === "always-proceed", s.allowNonWorkspaceAccess === true, s.artifactReviewPolicy === "always-proceed"];
+    console.log(free.every(Boolean) ? "no" : free.some(Boolean) ? "partly" : "yes");
+  ' "$H/guard-home/.gemini/antigravity-cli/settings.json"
+}
 mkdir -p "$H/guard-home/overlay" "$H/guard-home/.local/lib/hov-guard"
 install -m 755 /dev/null "$H/guard-home/.local/lib/hov-guard/decide"
 echo 'export HOV_GUARD_COMMANDS=on' >"$H/guard-home/overlay/env"
 assert_omits "$(agy_setup)" "agy-guard" "setup leaves agy's hov-guard out where the checkout's own copy is on"
+assert_eq "$(asks)" "no" "the checkout's own hov-guard lets agy work without asking"
 echo >"$H/guard-home/overlay/env"
 assert_contains "$(agy_setup --check)" "agy-guard    missing" "setup --check misses hov-guard in agy"
-assert_contains "$(agy_setup)" "agy-guard    ok       hov-guard $guard_version" "setup installs hov-guard in agy"
+approve="$H/guard-home/.local/share/hov-guard/agy-approve"
+assert_eq "$([ -e "$approve" ] && echo there)" "" "the checkout's own copy needs no approval file"
+out=$(agy_setup)
+assert_contains "$out" "agy-guard    ok       hov-guard $guard_version" "setup installs hov-guard in agy"
+assert_eq "$(asks)" "yes" "with that copy off, the settings that go with it are taken back"
+assert_contains "$out" "agy no longer asks before a command that hov-guard could read and has nothing against" "setup says that the plugin approves"
+assert_eq "$(cat "$approve")" "on" "and turns that on"
 assert_eq "$(cat "$H/guard-home/agy-calls")" "plugin install $REPO/plugins/hov-guard" "agy is given the checkout's plugin"
-agy_setup >/dev/null
+echo off >"$approve"
+assert_omits "$(agy_setup)" "agy no longer asks" "a rerun says nothing about asking"
+assert_eq "$(cat "$approve")" "off" "and leaves the user's off alone"
 assert_eq "$(installs)" "1" "a rerun installs nothing in agy"
 printf '{"name":"hov-guard","enabled":true,"version":"0.0.1"}' >"$H/guard-home/agy-has"
 agy_setup >/dev/null

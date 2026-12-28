@@ -90,6 +90,33 @@ out=$(apply "$home" 2>&1); status=$?
 case $out in *"target missing at $home/.claude/hooks/bin/node-hook"*) ok ;; *) bad "no launcher: the apply should name the missing launcher: $out" ;; esac
 [ "$(launched "$home/.claude/settings.json")" = 0 ] && ok || bad "no launcher: the apply registered a launcher command with no launcher"
 
+# dcg's hook follows dcg: a broken link keeps it, and with dcg uninstalled the next apply takes it
+# out and leaves the other guards where they were.
+home=$(make_home "no-dcg" home)
+live=$home/.claude/settings.json
+has_dcg() { jq -e '[.hooks.PreToolUse[].hooks[].command | select(endswith("/dcg"))] | length > 0' "$live" >/dev/null; }
+others() { jq -c '[.hooks.PreToolUse[].hooks[].command | select(endswith("/dcg") | not)]' "$live"; }
+apply "$home" >/dev/null 2>&1
+before=$(others)
+has_dcg && ok || bad "dcg installed: its hook should be there"
+rm "$home/.local/bin/dcg" && ln -s "$home/.local/lib/dcg/v0.1.0/dcg" "$home/.local/bin/dcg"
+apply "$home" >/dev/null 2>&1
+has_dcg && ok || bad "a dcg link that leads nowhere: the hook should stay"
+rm "$home/.local/bin/dcg"
+apply "$home" >/dev/null 2>&1
+has_dcg && bad "dcg uninstalled: its hook should be gone" || ok
+[ "$(others)" = "$before" ] && ok || bad "dcg uninstalled: the other hooks changed: $before -> $(others)"
+# A push from there leaves the template's dcg hook in its place, for the hosts that have dcg.
+where_dcg() { jq -c '[.hooks.PreToolUse[].hooks[].command] | [length, index("$HOME/.local/bin/dcg")]' "$1"; }
+cp "$SRC/settings.json" "$TMP/template.json"
+out=$(env -u XDG_CONFIG_HOME -u DOTFILES_ROLE HOME="$home" CLAUDE_HOME="$home/.claude" HOV_STACK_OVERLAY="$TMP/overlay" \
+  DOTFILES_ROLE_FILE="$SRC/hosts.tsv" CLAUDE_SYNC_MANAGED_LOCK="$SRC/managed-settings.json" CLAUDE_WINDOWS_HOME="$TMP/windows-absent" \
+  SYNC_ALLOW_PERMISSION_DROP=1 "$SYNC" push 2>&1) || true
+jq -e '.liveOnly.keep' "$SRC/settings.json" >/dev/null && ok || bad "the push did not reach the template: $out"
+want=$(where_dcg "$TMP/template.json") got=$(where_dcg "$SRC/settings.json")
+[ "${got#*,}" = "${want#*,}" ] && ok || bad "a push without dcg: [hooks, place of dcg's] was $want, is $got"
+cp "$TMP/template.json" "$SRC/settings.json"
+
 if [ "$FAILN" -eq 0 ]; then
   echo "ok - settings launcher apply: $PASS assertions passed"
 else
