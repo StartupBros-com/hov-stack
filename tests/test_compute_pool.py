@@ -2130,7 +2130,10 @@ class NotebookPlacement(unittest.TestCase):
     def test_quota_price_fit_and_no_calls_offline(self):
         self.cli('status', '--offline')
         self.calls.assert_not_called()
+        # No live subscription query: only Kaggle is under test for this read.
+        self.config.write_text(json.dumps({'venues': self.venues[:1]}))
         self.assertEqual(self.cli('status')['venues'][0]['credit'][1]['hours']['remaining'], 20)
+        self.config.write_text(json.dumps({'venues': self.venues}))
         prices = self.cli('prices', '--gpu', 'T4', '--duration', '13h')['weekly_options']
         self.assertIn('12h', prices[0]['reason'])
         self.assertEqual(self.cli(*self.base, '--plan')['venue'], 'kaggle')
