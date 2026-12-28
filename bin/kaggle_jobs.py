@@ -118,8 +118,8 @@ def execute(j, m):
         probe = "import jax,json; print(json.dumps([d.device_kind for d in jax.devices('tpu')]))"
         devices = json.loads(subprocess.check_output(['python3', '-c', probe], text=True).splitlines()[-1])
         m['hardware'] = devices
-        if len(devices) < 8 or not all('v5' in d.lower() for d in devices):
-            raise RuntimeError('Kaggle did not supply a v5 TPU slice')
+        if len(devices) != 8 or not all(d.lower() in ('tpu v5 lite', 'tpu v5e', 'tpu v5 lite podslice') for d in devices):
+            raise RuntimeError('Kaggle did not supply a v5e-8 TPU slice')
     with tempfile.TemporaryDirectory() as tmp:
         for name, data in j['files'].items():
             (Path(tmp) / name).write_bytes(base64.b64decode(data))

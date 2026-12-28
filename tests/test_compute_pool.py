@@ -2234,6 +2234,25 @@ class NotebookPlacement(unittest.TestCase):
         self.cli('job-status', 'case1', rc=7)
         self.assertEqual(json.loads((self.d / 'kaggle/example/case1.json').read_text())['state'], 'starting')
 
+    def test_included_rejects_incompatible_requests_before_binding(self):
+        for extra in (['--dataset', 'example'], ['--gpu', 'cuda', '--accelerator', 'CPU'],
+                      ['--gpu', 'cuda', '--accelerator', 'V5E1'], ['--gpu', 'tpu', '--accelerator', 'T4']):
+            self.cli('run', '--venue', 'included', '--key', 'conflict', '--plan', *extra, rc=4)
+        self.cli('run', '--venue', 'included', '--key', 'conflict', '--dataset', 'example', rc=4)
+        self.assertFalse((self.d / 'included/conflict.json').exists())
+
+    def test_tpu_worker_rejects_different_family(self):
+        for kind, count, expected in [('TPU v5p', 8, 'failed'), ('TPU v5 lite', 8, 'succeeded'),
+                                      ('TPU v5e', 7, 'failed'), ('TPU v5e', 8, 'succeeded')]:
+            probe = self.d / 'python3'
+            probe.write_text("#!/bin/sh\nprintf '%s' '" + json.dumps([kind] * count) + "'\n")
+            probe.chmod(0o700)
+            job = {'nonce': 'fixture', 'card': 'TPUV5E8', 'files': {}, 'timeout': 10, 'argv': ['true'], 'outputs': []}
+            script = 'JOB = ' + repr(job) + '\n' + pool.kaggle.WORKER
+            env = {**os.environ, 'PATH': str(self.d) + os.pathsep + os.environ['PATH']}
+            subprocess.run([sys.executable, '-I', '-c', script], cwd=self.d, check=True, env=env)
+            self.assertEqual(json.loads((self.d / 'receipt.json').read_text())['state'], expected, kind)
+
     def test_two_launchers_one_push(self):
         args = pool.build_parser().parse_args([*self.base, '--detach', '--', 'python3', 'model.py'])
         def launch(_):

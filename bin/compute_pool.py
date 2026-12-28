@@ -3023,8 +3023,9 @@ def included(spec, args):
             shape = colab_runner.resolve_shape(spec)
             if spec["gpu_mem_bytes"] > shape["vram_gb"] * 2**30 or spec["mem_bytes"] > shape["ram_gb"] * 2**30:
                 raise ValueError(f"Colab {shape['shape_name']} has {shape['vram_gb']} GiB per GPU and {shape['ram_gb']} GiB RAM; no included shape fits")
-            if (spec["gpu"] or "").lower() == "tpu" and shape["variant"] != "TPU":
-                raise ValueError("--gpu tpu conflicts with the requested accelerator")
+            required = {"cuda": "GPU", "gpu": "GPU", "tpu": "TPU"}.get((spec["gpu"] or "").lower())
+            if required and shape["variant"] != required:
+                raise ValueError(f"--gpu {spec['gpu']} conflicts with the requested accelerator")
             colab_runner.stage_inputs_tar(spec["inputs"], spec["transfer"])
             reason = f"Kaggle: {reason}; using Colab subscription"
         if not args.plan:
@@ -3104,8 +3105,8 @@ def cmd_run(args):
                 raise ValueError("input and output names must be distinct, including case")
             if not 1024 <= spec["transfer"] <= colab_runner.MAX_CONTENTS_TRANSFER_BYTES:
                 raise ValueError("--transfer must be between 1K and 64M")
-            if args.checkpoint_gen and not args.checkpoint_id:
-                raise ValueError("--checkpoint-gen requires --checkpoint-id")
+            if args.dataset or args.checkpoint_id or args.checkpoint_gen:
+                raise ValueError("staged datasets and checkpoints are Colab only: use --venue colab")
             prepared = None
             if args.transfer and venue:
                 raise ValueError("--transfer is Colab only")
