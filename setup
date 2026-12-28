@@ -10,7 +10,8 @@
 #   ./setup --check    change nothing: print each step's state, exit 1 if any is not in place
 #                      (add --no-dcg to leave dcg out of the check). A git guard that is not
 #                      running, or a default plugin turned off, is not in place, also when
-#                      that was your choice.
+#                      that was your choice. Codex, where it is asked, writes its own
+#                      logs and cache.
 #   ./setup --enable-units  install user units, remove the overlay units its units file no
 #                      longer lists (systemd/README.md, "Deleting a row"), and reconcile this
 #                      host role's timers
@@ -187,7 +188,9 @@
 #      marketplace and installs the plugins lib/default-plugins.txt names. hov-guard is left
 #      out where this checkout's own copy of it runs: built, hooked in settings.json and turned on
 #      with HOV_GUARD_COMMANDS=on in the overlay's env file. When agy is on PATH, hov-guard is
-#      installed there too, from this checkout.
+#      installed there too, from this checkout. When codex is on PATH, hov-guard is
+#      installed there from the marketplace on this repository's branch codex, and the
+#      codex-guard row asks you to approve its hooks until Codex says that you have.
 #      Then it turns on auto-update for the hov marketplace when settings.json is setup's
 #      own unedited seed (step 3's exception) or one setup has a record of creating (with a
 #      copy of the old file kept), so those plugins get new versions by themselves; for
@@ -201,11 +204,12 @@
 #   6. Never reads or writes memory, projects/, credentials, or anything outside the config
 #      dir, ~/.hov-stack-backups, ~/.local (dcg and the data commands' links in ~/.local/bin;
 #      with --update or agy also records under ~/.local/state/hov-stack and gh, uv,
-#      and jsm in ~/.local/bin), ~/.gemini (only when agy is on PATH), links in
+#      and jsm in ~/.local/bin), ~/.gemini (only when agy is on PATH), ~/.codex (only
+#      through Codex's own plugin commands, when codex is on PATH), links in
 #      ~/.omp/agent and ~/.local/bin/hov-omp (only when omp 19.4.10 or later is on PATH) and this
 #      checkout (its git state, with --update, and with --adopt in a shallow checkout),
 #      apart from reading the overlay. No sudo.
-#      Only the claude plugin commands and dcg's download use the network; with --update
+#      Only the claude and codex plugin commands and dcg's download use the network; with --update
 #      also git fetch, the program downloads of install-release.sh and uv; with --adopt in
 #      a shallow checkout, git fetch --unshallow.
 #
@@ -1664,6 +1668,73 @@ agy_guard_version() {  # what agy has: a version, off, unreadable, or nothing
   ' || :
 }
 
+# Codex skips a plugin's hooks until a person approves them there, and once the plugin has changed
+# it refuses every command until they approve again. It also updates plugins by itself. So hov-guard
+# comes from a marketplace of its own on the branch codex, which moves only for a fix that matters
+# in Codex.
+codex_guard_row() {  # codex_guard_row run|check
+  local have approve="start codex and choose 'Trust all' where it says 'Hooks need review'"
+  [ "$hov_guard_plugin" = 1 ] && command -v codex >/dev/null 2>&1 || return 0
+  have=$(codex_guard_state)
+  if [ "$1" = run ] && [ "$have" = none ]; then
+    echo "hov-stack: installing hov-guard in Codex"
+    { codex plugin marketplace add "$MARKETPLACE_SOURCE@codex" && codex plugin add hov-guard@hov-codex; } < /dev/null 2>&1 | sed 's/^/  codex: /' || :
+    have=$(codex_guard_state)
+  fi
+  case $have in
+    trusted*) row codex-guard ok "hov-guard ${have#* }" ;;
+    modified*) row codex-guard missing "hov-guard changed since you approved it, so Codex refuses every command: $approve" ;;
+    untrusted*) row codex-guard missing "hov-guard ${have#* } is in Codex, which skips it until you approve it: $approve" ;;
+    main) row codex-guard old "hov-guard@hov is in Codex, which refuses every command after each new version until you approve it: run codex plugin remove hov-guard@hov, then ./setup, which installs one that rarely changes" ;;
+    off) row codex-guard disabled "hov-guard or its hooks are turned off in Codex (your choice; to turn them on again: type /plugins or /hooks there)" ;;
+    unreadable) row codex-guard skipped "Codex did not say which hooks it runs: start codex once or update it, then re-run ./setup" ;;
+    *) row codex-guard missing "hov-guard is not in Codex, so nothing checks its commands: run ./setup, or codex plugin marketplace add $MARKETPLACE_SOURCE@codex and then codex plugin add hov-guard@hov-codex" ;;
+  esac
+}
+codex_guard_state() {  # what Codex says: trusted, modified or untrusted and a version; main, off, unreadable or none
+  node -e '
+    const { spawn, spawnSync } = require("child_process");
+    const say = (state) => { console.log(state); process.exit(0); };
+    const own = "hov-guard@hov-codex", old = "hov-guard@hov";
+    let plugins;
+    try { plugins = JSON.parse(spawnSync("codex", ["plugin", "list", "--json"], { encoding: "utf8", timeout: 20000, killSignal: "SIGKILL" }).stdout).installed; } catch {}
+    if (!Array.isArray(plugins)) say("unreadable");
+    const find = (id) => plugins.find((p) => p && p.pluginId === id && p.installed !== false);
+    if (find(own) ? find(own).enabled === false : find(old) && find(old).enabled === false) say("off");
+    if (find(old) && find(old).enabled !== false) say("main");
+    if (!find(own)) say("none");
+    // No protocol for git: a Codex server updates plugins when it starts, and this one only answers.
+    const env = { ...process.env, GIT_ALLOW_PROTOCOL: "none" };
+    const server = spawn("codex", ["app-server"], { stdio: ["pipe", "pipe", "ignore"], env });
+    const end = (state) => { server.kill("SIGKILL"); say(state); };
+    const send = (message) => server.stdin.write(JSON.stringify(message) + "\n");
+    server.on("error", () => say("unreadable"));
+    server.on("exit", () => say("unreadable"));
+    server.stdin.on("error", () => {});
+    setTimeout(() => end("unreadable"), 20000);
+    let text = "";
+    server.stdout.on("data", (chunk) => {
+      const lines = (text += chunk).split("\n");
+      text = lines.pop();
+      for (const line of lines) {
+        let reply;
+        try { reply = JSON.parse(line); } catch { continue; }
+        if (reply.id === 1) {
+          send({ method: "initialized" });
+          send({ id: 2, method: "hooks/list", params: { cwds: [process.cwd()] } });
+        }
+        if (reply.id !== 2) continue;
+        if (!reply.result || !Array.isArray(reply.result.data)) end("unreadable");
+        const hooks = reply.result.data.flatMap((d) => d.hooks || []).filter((h) => h.pluginId === own && h.eventName === "preToolUse");
+        const worst = ["modified", "untrusted", "trusted"].find((t) => hooks.some((h) => h.trustStatus === t));
+        if (!hooks.length || hooks.some((h) => h.enabled === false)) end("off");
+        end(worst ? `${worst} ${find(own).version || "of no version"}` : "unreadable");
+      }
+    });
+    send({ id: 1, method: "initialize", params: { clientInfo: { name: "hov-stack-setup", version: "1" } } });
+  ' < /dev/null || :
+}
+
 # omp (Oh My Pi) setup: silent unless there is an omp (on PATH, or hov-stack's own release binary,
 # omp/lib/binary.sh); when omp does not start (on the newest bun
 # found, omp/lib/bun.sh) or is below omp/OMP_VERSION's minimum, it prints why and what to do and
@@ -2569,6 +2640,7 @@ if [ "$check" = 1 ]; then
   instructions_row --check
   agy_row check
   agy_guard_row check
+  codex_guard_row check
   omp_row check
   printf '%s\n' "${rows[@]}"
   if [ "$not_ok" -eq 0 ]; then
@@ -2956,6 +3028,7 @@ hov_guard_row "$have"
 instructions_row
 agy_row run
 agy_guard_row run
+codex_guard_row run
 omp_row run
 role_row refresh
 echo "hov-stack: status"
