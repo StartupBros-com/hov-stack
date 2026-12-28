@@ -12,6 +12,7 @@ import (
 
 	"mvdan.cc/sh/v3/syntax"
 
+	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/hcl"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/keep"
@@ -27,10 +28,7 @@ const maxPlan = 64 << 20
 var (
 	// Resources that exist only inside Terraform: destroying one loses nothing.
 	nothingBehind = regexp.MustCompile(`^(null_resource$|terraform_data$|random_|time_)`)
-	// Resources with data in them, told by how the type's name ends: hcloud_server,
-	// aws_db_instance, google_storage_bucket. hcloud_server_network is not one.
-	holdsData = regexp.MustCompile(`(^|_)(server|instance|droplet|machine|vm|qemu|lxc|volume|disk|drive|database|db|cluster|bucket|container|table|dataset|file_?system|share|snapshot|ami|backup|vault|project|repository|zone|namespace|resource_group|replication_group|user_pool|[a-z]*search_domain|(kms|crypto)_key|(storage|cosmosdb|organizations|cloudflare)_account)(_v[0-9]+)?$`)
-	planIndex = regexp.MustCompile(`\[(?:"(?:[^"\\]|\\.)*"|[0-9]+)\]`)
+	planIndex     = regexp.MustCompile(`\[(?:"(?:[^"\\]|\\.)*"|[0-9]+)\]`)
 )
 
 // protoFields calls visit with each field of a protobuf message: its number, and its value
@@ -218,7 +216,7 @@ func (d *decider) apply(run running, args []word) {
 	for _, address := range gone {
 		switch kind := kindOf(address); {
 		case nothingBehind.MatchString(kind):
-		case holdsData.MatchString(kind):
+		case hcl.HoldsData.MatchString(kind):
 			data = append(data, address)
 		default:
 			rest = append(rest, address)

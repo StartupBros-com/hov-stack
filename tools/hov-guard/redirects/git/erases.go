@@ -82,10 +82,23 @@ func (c call) erases() (lost *loss, files bool) {
 			return c.unlogged(), false
 		}
 	case "push":
-		return c.pushed(), false
+		o := options(c.rest, pushTaking, pushValued...)
+		if o.dry {
+			return nil, false
+		}
+		refs, mirror := c.refspecs(o)
+		if lost := c.pushed(o, refs, mirror); lost != nil {
+			return lost, false
+		}
+		return c.removes(o, refs, mirror), false
 	}
 	return nil, false
 }
+
+// The options of a push whose value is the next word.
+const pushTaking = "o"
+
+var pushValued = []string{"--push-option", "--receive-pack", "--exec", "--repo", "--recurse-submodules"}
 
 // Forces reports a push that can take commits or branches from a remote, by its words alone:
 // what it would take, only the git in front of the real one asks.
@@ -94,7 +107,7 @@ func Forces(args []string) bool {
 	if c.command != "push" {
 		return false
 	}
-	o := options(c.rest, "o", "--push-option", "--receive-pack", "--exec", "--repo", "--recurse-submodules")
+	o := options(c.rest, pushTaking, pushValued...)
 	return !o.dry && (o.short['f'] || o.short['d'] || o.has("--force") || o.has("--delete") || o.has("--mirror") || o.has("--prune") ||
 		slices.ContainsFunc(o.operands[min(1, len(o.operands)):], func(ref string) bool { return strings.HasPrefix(ref, "+") || len(ref) > 1 && ref[0] == ':' }))
 }
@@ -318,35 +331,7 @@ func (c call) unlogged() *loss {
 }
 
 // pushed is what a push that makes the remote match this clone takes from it.
-func (c call) pushed() *loss {
-	o := options(c.rest, "o", "--push-option", "--receive-pack", "--exec", "--repo", "--recurse-submodules")
-	if o.dry {
-		return nil
-	}
-	mirror := o.has("--mirror")
-	refs := o.operands[min(1, len(o.operands)):]
-	if !mirror { // a clone made with --mirror pushes as one without being told to
-		mirrors, usual := map[string]string{}, map[string][]string{} // of mirror, the last value counts
-		out, _ := c.git("", "config", "--get-regexp", `^remote\..*\.(mirror|push)$`)
-		for _, line := range strings.Split(out, "\n") {
-			key, set, ok := strings.Cut(line, " ")
-			name := strings.TrimPrefix(key, "remote.")
-			if remote, is := strings.CutSuffix(name, ".push"); is {
-				usual[remote] = append(usual[remote], set)
-			} else if remote, is := strings.CutSuffix(name, ".mirror"); is {
-				if mirrors[remote] = strings.ToLower(set); !ok {
-					mirrors[remote] = "true"
-				}
-			}
-		}
-		if len(mirrors)+len(usual) > 0 {
-			remote := c.remote(o)
-			mirror = !slices.Contains([]string{"", "false", "no", "off", "0"}, mirrors[remote])
-			if len(refs) == 0 {
-				refs = usual[remote]
-			}
-		}
-	}
+func (c call) pushed(o parsed, refs []string, mirror bool) *loss {
 	forced := o.short['f'] || o.has("--force") || o.short['d'] || o.has("--delete") ||
 		slices.ContainsFunc(refs, func(ref string) bool { return strings.HasPrefix(ref, "+") || len(ref) > 1 && ref[0] == ':' })
 	whole := mirror || o.has("--prune")
@@ -401,6 +386,41 @@ func (c call) pushed() *loss {
 	return &loss{reason: "push",
 		what: "It would make the remote match this clone: " + strings.Join(parts, ", and ") + ". Other people's and other agents' work can be among them.",
 		safe: "Use `git push <remote> <branch>` for the branch you mean."}
+}
+
+// refspecs are what a push was told to send, or else what the settings say, and whether it
+// makes the remote a mirror: a clone made with --mirror does so without being told to.
+func (c call) refspecs(o parsed) (refs []string, mirror bool) {
+	refs = o.operands[min(1, len(o.operands)):]
+	if o.has("--mirror") {
+		return refs, true
+	}
+	mirrors, usual, matching := map[string]string{}, map[string][]string{}, false // of mirror, the last value counts
+	out, _ := c.git("", "config", "--get-regexp", `^(push\.default|remote\..*\.(mirror|push))$`)
+	for _, line := range strings.Split(out, "\n") {
+		key, set, ok := strings.Cut(line, " ")
+		name := strings.TrimPrefix(key, "remote.")
+		if key == "push.default" {
+			matching = set == "matching"
+		} else if remote, is := strings.CutSuffix(name, ".push"); is {
+			usual[remote] = append(usual[remote], set)
+		} else if remote, is := strings.CutSuffix(name, ".mirror"); is {
+			if mirrors[remote] = strings.ToLower(set); !ok {
+				mirrors[remote] = "true"
+			}
+		}
+	}
+	if len(mirrors)+len(usual) > 0 {
+		remote := c.remote(o)
+		mirror = !slices.Contains([]string{"", "false", "no", "off", "0"}, mirrors[remote])
+		if len(refs) == 0 && !o.has("--tags") {
+			refs = usual[remote]
+		}
+	}
+	if len(refs) == 0 && matching && !o.has("--tags") {
+		refs = []string{":"}
+	}
+	return refs, mirror
 }
 
 // password is the part of an address that git leaves out when it prints one.
@@ -652,7 +672,11 @@ func (c call) git(input, command string, args ...string) (string, error) {
 	if program == "" {
 		return "", errors.New("no git to ask")
 	}
-	ctx, stop := context.WithTimeout(context.Background(), checking)
+	limit := checking
+	if c.limit > 0 {
+		limit = c.limit
+	}
+	ctx, stop := context.WithTimeout(context.Background(), limit)
 	defer stop()
 	run := exec.CommandContext(ctx, os.Native(program), os.Handed(append(append(append([]string{}, c.global...), command), args...))...)
 	run.Env = append(append(os.Environ(), "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0"), os.Handed(c.env)...)
@@ -660,7 +684,7 @@ func (c call) git(input, command string, args ...string) (string, error) {
 	run.WaitDelay = time.Second
 	out, err := run.Output()
 	if ctx.Err() != nil {
-		err = fmt.Errorf("no answer after %v", checking)
+		err = fmt.Errorf("no answer after %v", limit)
 	}
 	return strings.TrimSuffix(string(out), "\n"), err
 }

@@ -2,6 +2,7 @@ package git
 
 import (
 	"strings"
+	"time"
 
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/filepath"
 	"github.com/StartupBros-com/hov-stack/tools/hov-guard/redirects/host/os"
@@ -12,7 +13,8 @@ type call struct {
 	global  []string
 	command string
 	rest    []string
-	env     []string // set for the questions put to git, not for the call itself
+	env     []string      // set for the questions put to git, not for the call itself
+	limit   time.Duration // for one of those questions, when it is not checking
 }
 
 // Options before the command whose value is the next word.
