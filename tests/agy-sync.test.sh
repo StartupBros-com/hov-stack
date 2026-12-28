@@ -251,6 +251,17 @@ assert_omits "$hooks_after" "verify-on-stop" "retired hook group removed"
 assert_contains "$hooks_after" "my-stop-hook" "user Stop group kept"
 out=$(run_sync "$H" check 2>&1)
 assert_eq "$out" "in sync" "check after retiring the hook group"
+# dcg's own group goes once its program is gone, and only then: not found on PATH is not gone.
+AGY_NO_DCG=1 run_sync "$H" install >/dev/null 2>&1
+assert_contains "$(cat "$H/home/.gemini/config/hooks.json")" '"dcg"' "a dcg that is there keeps its hook"
+mv "$H/home/.local/lib/dcg" "$H/home/.local/lib/dcg-gone"
+rm "$H/home/.local/bin/dcg"
+out=$(AGY_NO_DCG=1 run_sync "$H" check 2>&1)
+assert_contains "$out" "differs from managed agy hooks" "a hook whose dcg is gone is reported"
+AGY_NO_DCG=1 run_sync "$H" install >/dev/null 2>&1
+hooks_after=$(cat "$H/home/.gemini/config/hooks.json")
+assert_omits "$hooks_after" '"dcg"' "and taken out"
+assert_contains "$hooks_after" "my-stop-hook" "and the user's own hook still kept"
 
 # A choice about asking that was there before the first install is the user's too.
 H=$(make_env chosen)

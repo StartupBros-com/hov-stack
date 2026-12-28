@@ -652,15 +652,22 @@ function buildDesired(ctx) {
   };
 }
 
+// A live group that install takes out: a retired one, or dcg's once its program is gone.
+function goneHookGroup(name, group) {
+  if (name !== DCG_GROUP) return RETIRED_HOOK_GROUPS.has(name);
+  const command = group?.PreToolUse?.[0]?.hooks?.[0]?.command;
+  return typeof command === 'string' && path.isAbsolute(command) && !fs.existsSync(command);
+}
+
 function mergeHooks(liveHooks, managedHooks) {
   // Managed groups go FIRST in exact order (dcg, hov-stack-guard, hov-mail, overlay),
   // followed by any unrelated user-authored hook groups preserved verbatim.
-  // Retired hov-stack groups are left out.
+  // Groups that are gone are left out.
   const out = {};
   for (const [k, v] of Object.entries(managedHooks)) out[k] = v;
   if (liveHooks && typeof liveHooks === 'object' && !Array.isArray(liveHooks)) {
     for (const [k, v] of Object.entries(liveHooks)) {
-      if (!RETIRED_HOOK_GROUPS.has(k) && !Object.prototype.hasOwnProperty.call(out, k)) out[k] = v;
+      if (!goneHookGroup(k, v) && !Object.prototype.hasOwnProperty.call(out, k)) out[k] = v;
     }
   }
   return out;
@@ -671,7 +678,7 @@ function hooksOrderMatches(liveHooks, managedHooks) {
   const liveKeys = Object.keys(liveHooks);
   const wantKeys = Object.keys(managedHooks);
   if (liveKeys.length < wantKeys.length) return false;
-  if (liveKeys.some((k) => RETIRED_HOOK_GROUPS.has(k) && !wantKeys.includes(k))) return false;
+  if (liveKeys.some((k) => goneHookGroup(k, liveHooks[k]) && !wantKeys.includes(k))) return false;
   for (let i = 0; i < wantKeys.length; i += 1) {
     if (liveKeys[i] !== wantKeys[i]) return false;
     if (!deepEqual(liveHooks[wantKeys[i]], managedHooks[wantKeys[i]])) return false;

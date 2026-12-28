@@ -2905,11 +2905,14 @@ guard_permission_drop_for_push() {
 }
 
 build_settings_desired() (
-  local src=$1 out=$2 tmp ov='' dir env_file plugin_dirs proxy_url=''
+  local src=$1 out=$2 tmp ov='' dir env_file plugin_dirs proxy_url='' dcg=$DCG_COMMAND
   tmp=$(mktemp -d) || return 1
   trap 'rm -rf "$tmp"' EXIT
   if dir=$(overlay_dir) && [ -f "$dir/settings.json" ]; then ov=$dir/settings.json; fi
-  SETTINGS_SEED_ALL_KEYS=1 node "$HERE/lib/settings-seed.js" "$src" "$tmp/seed.json" "$H" "$HOME" "$DCG_COMMAND" "$ov" >/dev/null || return 1
+  # A host without dcg wants no hook for it: Claude Code runs the command when a hook's program is
+  # missing. A link that leads nowhere is a broken install, which keeps the hook.
+  [ -e "$HOME/.local/bin/dcg" ] || [ -L "$HOME/.local/bin/dcg" ] || dcg=''
+  SETTINGS_SEED_ALL_KEYS=1 node "$HERE/lib/settings-seed.js" "$src" "$tmp/seed.json" "$H" "$HOME" "$dcg" "$ov" >/dev/null || return 1
   env_file=$(target_in_harness_home "$(jq -r '.env.CLAUDE_ENV_FILE // empty' "$src")")
   plugin_dirs=$(plugin_dirs_with_overlay "$(mapped_plugin_dirs_of "$(jq -r '.env.CLAUDE_CODE_PLUGIN_DIRS // empty' "$src")")")
   case "$(profile_role 2>/dev/null)" in
@@ -3164,7 +3167,7 @@ check() {
       # the code setup seeds a machine with: lib/settings-seed.js renders every
       # `$HOME/`, merges the private overlay (README, "The private overlay") and
       # resolves the dcg hook to $DCG_COMMAND, the path reconcile_dcg_hook
-      # writes. SETTINGS_SEED_ALL_KEYS keeps the keys a seed leaves out.
+      # writes, or leaves it out without a dcg. SETTINGS_SEED_ALL_KEYS keeps the keys a seed leaves out.
       # Compared raw instead, every overlay rule and every rendered path read
       # as drift that no remedy could clear.
       settings_overlay=""

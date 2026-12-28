@@ -90,6 +90,23 @@ out=$(apply "$home" 2>&1); status=$?
 case $out in *"target missing at $home/.claude/hooks/bin/node-hook"*) ok ;; *) bad "no launcher: the apply should name the missing launcher: $out" ;; esac
 [ "$(launched "$home/.claude/settings.json")" = 0 ] && ok || bad "no launcher: the apply registered a launcher command with no launcher"
 
+# dcg's hook follows dcg: a broken link keeps it, and with dcg uninstalled the next apply takes it
+# out and leaves the other guards where they were.
+home=$(make_home "no-dcg" home)
+live=$home/.claude/settings.json
+has_dcg() { jq -e '[.hooks.PreToolUse[].hooks[].command | select(endswith("/dcg"))] | length > 0' "$live" >/dev/null; }
+others() { jq -c '[.hooks.PreToolUse[].hooks[].command | select(endswith("/dcg") | not)]' "$live"; }
+apply "$home" >/dev/null 2>&1
+before=$(others)
+has_dcg && ok || bad "dcg installed: its hook should be there"
+rm "$home/.local/bin/dcg" && ln -s "$home/.local/lib/dcg/v0.1.0/dcg" "$home/.local/bin/dcg"
+apply "$home" >/dev/null 2>&1
+has_dcg && ok || bad "a dcg link that leads nowhere: the hook should stay"
+rm "$home/.local/bin/dcg"
+apply "$home" >/dev/null 2>&1
+has_dcg && bad "dcg uninstalled: its hook should be gone" || ok
+[ "$(others)" = "$before" ] && ok || bad "dcg uninstalled: the other hooks changed: $before -> $(others)"
+
 if [ "$FAILN" -eq 0 ]; then
   echo "ok - settings launcher apply: $PASS assertions passed"
 else

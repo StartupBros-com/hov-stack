@@ -90,8 +90,8 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
 - **`curl … | sh`** runs with hov-guard. DCG refuses it most of the time.
 
 1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI. Keep it for those, and for Codex, omp and Antigravity CLI on Windows, where we have not tried hov-guard.
-2. Take DCG out of the same agents: `dcg uninstall` for Claude Code and `dcg uninstall --agy` for Antigravity CLI. In Codex, delete its entry in `~/.codex/hooks.json`. In omp, delete `~/.omp/agent/extensions/dcg-guard.ts`.
-3. If hov-stack's `./setup` installed DCG, delete `~/.local/bin/dcg` and `~/.local/lib/dcg`, or its next run keeps DCG up to date and asks for its hook back.
+2. Take DCG out of the same agents: `dcg uninstall` for Claude Code and `dcg uninstall --agy` for Antigravity CLI. In Codex, empty the `hooks` list of its entry in `~/.codex/hooks.json` and leave the entry: Codex remembers your approvals by an entry's place, and skips a hook you haven't approved. In omp, delete `~/.omp/agent/extensions/dcg-guard.ts`.
+3. If hov-stack's `./setup` installed DCG, also turn off its nightly update with `systemctl --user disable --now dcg-auto-update.timer`, then delete `~/.local/bin/dcg` and `~/.local/lib/dcg`. Otherwise its next run keeps DCG up to date and asks for its hook back.
 4. Open a new session.
 
 In that order there is always a guard on. While both are, either can refuse a command, so DCG's refusals stay until step 2. To go back, run `dcg install` and [remove hov-guard](#update-or-remove-it).
