@@ -420,6 +420,9 @@ agy_setup >/dev/null
 assert_eq "$(installs)" "2" "an older copy in agy is replaced"
 printf '{"name":"hov-guard","enabled":false,"version":"%s"}' "$guard_version" >"$H/guard-home/agy-has"
 assert_contains "$(agy_setup --check)" "agy-guard    disabled" "setup --check names a hov-guard turned off in agy"
+printf '{"name":"hov-guard","enabled":false,"version":"0.0.1"}' >"$H/guard-home/agy-has"
+assert_contains "$(agy_setup)" "agy-guard    disabled" "setup leaves a hov-guard turned off in agy alone"
+assert_eq "$(installs)" "2" "and installs no newer copy over it"
 touch "$H/guard-home/agy-old"
 assert_contains "$(agy_setup)" "agy-guard    skipped" "an agy without plugins is a skip"
 

@@ -2313,7 +2313,7 @@ install_dcg_gate() {
   if [ -e "$HOME/.local/bin/dcg" ] || [ -L "$HOME/.local/bin/dcg" ]; then
     _enable="dcg-auto-update.timer"
   else
-    echo "  dcg-auto-update.timer: dcg is not installed here, so it stays off; after ./setup --dcg, re-run ./setup --enable-units"
+    echo "  dcg-auto-update.timer: there is no ~/.local/bin/dcg for it to update, so it stays off; after ./setup --dcg, re-run ./setup --enable-units"
   fi
 }
 

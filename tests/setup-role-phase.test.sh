@@ -268,7 +268,7 @@ ok 'refresh failure makes sync warning, not failed'
 select_home "$WORK/no-dcg-role" workstation
 rm -- "$HOME/.local/bin/dcg"
 run 0 setup --enable-units
-contains 'dcg-auto-update.timer: dcg is not installed here, so it stays off'
+contains 'dcg-auto-update.timer: there is no ~/.local/bin/dcg for it to update, so it stays off'
 [ ! -e "$HOME/enabled/dcg-auto-update.timer" ] && [ -f "$HOME/enabled/tools-auto-update.timer" ] || fail 'the dcg update timer was enabled on a host without dcg'
 ok 'a role host without dcg gets every role timer but the dcg update'
 

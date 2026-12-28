@@ -923,21 +923,49 @@ while read -r p; do
   [ "$(calls_of "$FK" "plugin install $p@hov --scope user")" = 1 ] || { cat "$FK/calls"; fail "$p@hov was not installed exactly once at user scope"; }
 done < <(default_names)
 [ "$(grep -c '^plugin install ' "$FK/calls")" = "$(default_names | wc -l | tr -d ' ')" ] || { cat "$FK/calls"; fail "setup installed a plugin lib/default-plugins.txt does not list"; }
-for where in environment settings overlay; do
+# This checkout's own copy of hov-guard counts only where it runs: its hook is in settings.json, and
+# the switch is one that agy and omp see too. Each case: <name> <plugin asked for: yes or no>.
+for own in environment:no overlay:no settings:yes unhooked:yes off:yes; do
+  where=${own%:*} wants=${own#*:}
   FS=$WORK/fake-own-$where HS=$WORK/home-own-$where on=
   new_fake "$FS" 2.1.310
+  mkdir -p "$HS/.claude" "$HS/.config/hov-stack"
   case $where in
     environment) on=on ;;
-    settings) mkdir -p "$HS/.claude"; printf '{"env":{"HOV_GUARD_COMMANDS":"on"}}\n' > "$HS/.claude/settings.json" ;;
-    overlay) mkdir -p "$HS/.config/hov-stack"; printf 'export HOV_GUARD_COMMANDS=on\n' > "$HS/.config/hov-stack/env" ;;
+    overlay|unhooked|off) printf 'export HOV_GUARD_COMMANDS=on\n' > "$HS/.config/hov-stack/env" ;;
   esac
-  HOV_GUARD_COMMANDS=$on fake_setup "$FS" "$HS" "$WORK/run-own.log" || { cat "$WORK/run-own.log"; fail "setup with hov-guard's own copy on in the $where exited non-zero"; }
-  ! grep -q -F 'hov-guard@hov' "$FS/calls" || fail "the hov-guard plugin was installed beside the checkout's own copy (on in the $where)"
-  [ "$(calls_of "$FS" 'plugin install papercut@hov --scope user')" = 1 ] || fail "the other default plugins were not installed (on in the $where)"
+  case $where in
+    settings) printf '{"env":{"HOV_GUARD_COMMANDS":"on"}}\n' > "$HS/.config/hov-stack/settings.json" ;;
+    off) printf '{"env":{"HOV_GUARD_COMMANDS":"off"}}\n' > "$HS/.config/hov-stack/settings.json" ;;
+    unhooked) printf '{"env":{"MINE":"1"}}\n' > "$HS/.claude/settings.json" ;;
+  esac
+  HOV_GUARD_COMMANDS=$on fake_setup "$FS" "$HS" "$WORK/run-own.log" || { cat "$WORK/run-own.log"; fail "setup with hov-guard's own copy ($where) exited non-zero"; }
+  [ "$(calls_of "$FS" 'plugin install papercut@hov --scope user')" = 1 ] || fail "the other default plugins were not installed ($where)"
+  grep -q -x -F '  - hov-guard, which stops a command that would delete what nothing can bring back.' "$WORK/run-own.log" \
+    || { cat "$WORK/run-own.log"; fail "the ending does not name hov-guard ($where)"; }
+  if [ "$wants" = yes ]; then
+    [ "$(calls_of "$FS" 'plugin install hov-guard@hov --scope user')" = 1 ] \
+      || { cat "$WORK/run-own.log"; fail "the checkout's own copy does not run everywhere ($where), and the plugin was left out"; }
+    continue
+  fi
+  ! grep -q -F 'hov-guard@hov' "$FS/calls" || fail "the hov-guard plugin was installed beside the checkout's own copy ($where)"
   HOV_GUARD_COMMANDS=$on fake_setup "$FS" "$HS" "$WORK/run-own.log" --check || true
-  grep -q -E '^  plugins +ok ' "$WORK/run-own.log" || { cat "$WORK/run-own.log"; fail "--check wants the hov-guard plugin beside the checkout's own copy (on in the $where)"; }
+  grep -q -E '^  plugins +ok ' "$WORK/run-own.log" || { cat "$WORK/run-own.log"; fail "--check wants the hov-guard plugin beside the checkout's own copy ($where)"; }
+  grep -q -E "^  hov-guard +ok +this checkout's own copy runs .*not needed$" "$WORK/run-own.log" \
+    || { cat "$WORK/run-own.log"; fail "--check does not say why the plugin is left out ($where)"; }
 done
-ok "where HOV_GUARD_COMMANDS=on (environment, settings.json, overlay env) the hov-guard plugin is neither installed nor missed"
+ok "the hov-guard plugin is left out, and said to be, only where this checkout's own copy runs for every agent"
+# With no guard running, the ending says so.
+new_fake "$WORK/fake-floor" 2.1.294
+fake_setup "$WORK/fake-floor" "$WORK/home-floor" "$WORK/run-floor.log" || true
+grep -q -x -F '  - Not yet: hov-guard, which stops a command that would delete what nothing can bring back.' "$WORK/run-floor.log" \
+  || { cat "$WORK/run-floor.log"; fail "on an old Claude Code the ending does not say that hov-guard is not there"; }
+mkdir -p "$WORK/home-nohooks/.claude"
+printf '{"disableAllHooks":true}\n' > "$WORK/home-nohooks/.claude/settings.json"
+new_fake "$WORK/fake-nohooks" 2.1.310
+fake_setup "$WORK/fake-nohooks" "$WORK/home-nohooks" "$WORK/run-nohooks.log" || true
+grep -q -F '  - Not yet: hov-guard' "$WORK/run-nohooks.log" || { cat "$WORK/run-nohooks.log"; fail "with disableAllHooks the ending says hov-guard is there"; }
+ok "the ending says when hov-guard is not there yet: an old Claude Code, or a settings.json that stops every hook"
 ok "a fake claude was asked to add hov once and to install each of the $(default_names | wc -l | tr -d ' ') default plugins once, at user scope"
 grep -q -E '^  marketplace +ok +added from StartupBros-com/hov-stack$' "$WORK/run-fake.log" || fail "no 'marketplace ok' row"
 grep -q -x -E "  plugins +ok +installed: $(default_names | tr '\n' ' ' | sed 's/ $//')" "$WORK/run-fake.log" || fail "the plugins row does not name each default plugin installed"
