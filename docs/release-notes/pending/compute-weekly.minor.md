@@ -1,6 +1,6 @@
 ## Highlights
 
-- Run small offline jobs on Kaggle before using Colab units. Preview with `compute-pool run --venue included --plan --accelerator T4 -- COMMAND`.
+- Preview where a small offline job will run, then use Kaggle’s weekly allowance before spending Colab units.
 
 ## Details
 
