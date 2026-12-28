@@ -1,1 +1,0 @@
-ok subtype=success turns=10 cost=0.0617172 (exit 0)

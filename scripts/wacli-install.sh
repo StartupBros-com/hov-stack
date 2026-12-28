@@ -1,1 +1,0 @@
-../plugins/hov-stack/skills/hov-setup/scripts/wacli-install.sh
