@@ -33,35 +33,57 @@ type container struct {
 }
 
 var (
-	elsewhereDocker = regexp.MustCompile(`\b(?:DOCKER_HOST|DOCKER_CONTEXT|CONTAINER_HOST|CONTAINER_CONNECTION)=`)
-	thisFolder      = regexp.MustCompile("\\$PWD\\b|\\$\\{PWD\\}|\\$\\(pwd\\)|`pwd`")
+	elsewhereDocker = regexp.MustCompile(`\b(?:DOCKER_HOST|DOCKER_CONTEXT|CONTAINER_HOST|CONTAINER_CONNECTION)=["']?([^\s"']*)`)
+	// The contexts that Docker's own installs make, and the addresses of a server that is here.
+	dockerHere = regexp.MustCompile(`^(?:|default|desktop-linux|desktop-windows|rancher-desktop|orbstack|colima(?:-.*)?|(?:unix|npipe|fd)://.*|tcp://(?:localhost|127\.0\.0\.1)(?::\d+)?)$`)
+	// -itv ~/x:/x is -i -t -v ~/x:/x.
+	bundled = regexp.MustCompile(`^-[itdPTq]+([vwue].*)$`)
+	// The last word of the name of a volume whose files are made again.
+	cacheVolume = regexp.MustCompile(`(?i)(?:^|[-_.])(?:caches?|node[-_]modules|pnpm[-_]store|venv|target|tmp|temp)$`)
+	thisFolder  = regexp.MustCompile("\\$PWD\\b|\\$\\{PWD\\}|\\$\\(pwd\\)|`pwd`")
 	// folder[:options] behind the first colon that is not the one of C:\Users.
 	mounted = regexp.MustCompile(`^((?:[A-Za-z]:[\\/])?[^:]+):(/[^:]*)(?::(.*))?$`)
 )
 
+// placed is spelled with this folder and the home folder written out, where they are only the
+// start or a part of a word: -v "$PWD:/work", -v ~/x:/x, -f "$(pwd)/k8s".
+func (d *decider) placed(run running, sh *shell) []string {
+	args := d.spelled(run)
+	for i, text := range args {
+		if n := strings.Count(text, string(elsewhere)); n > 0 && run.cwd != "" && len(thisFolder.FindAllString(written(sh, run.raw[i]), -1)) == n {
+			args[i] = strings.ReplaceAll(text, string(elsewhere), run.cwd)
+		}
+		if rest, ok := strings.CutPrefix(args[i], "~"); ok && (rest == "" || strings.ContainsRune("/:", rune(rest[0]))) && d.homeVar != "" && !d.homeless {
+			args[i] = d.homeVar + rest
+		}
+	}
+	return args
+}
+
 // container reads the words in front of the program that a docker command runs, which is the
 // last words of it.
 func (d *decider) container(run running, words int, holds bool, sh *shell) *container {
-	args := d.spelled(run)
+	args := d.placed(run, sh)
 	own := args[:max(0, len(args)-words)]
-	for i, text := range own { // -v "$PWD:/work"
-		if n := strings.Count(text, string(elsewhere)); n > 0 && run.cwd != "" && len(thisFolder.FindAllString(written(sh, run.raw[i]), -1)) == n {
-			own[i] = strings.ReplaceAll(text, string(elsewhere), run.cwd)
-		}
-		if rest, ok := strings.CutPrefix(own[i], "~/"); ok && d.homeVar != "" && !d.homeless {
-			own[i] = d.homeVar + "/" + rest
-		}
+	in := &container{host: run.cwd, holds: holds}
+	for _, said := range elsewhereDocker.FindAllStringSubmatch(run.set, -1) {
+		in.far = in.far || !dockerHere.MatchString(said[1])
 	}
-	in := &container{host: run.cwd, holds: holds, far: elsewhereDocker.MatchString(run.set)}
 	if dockerLike[run.name] == "docker" {
 		global := own[:max(0, len(own)-len(dockerCommand(own)))]
-		in.far = in.far || slices.ContainsFunc(global, func(arg string) bool {
-			name, _, _ := strings.Cut(arg, "=")
-			return slices.Contains([]string{"-H", "--host", "-c", "--context", "--connection", "--url"}, name)
-		})
 		own = own[len(global):]
+		for len(global) > 0 {
+			value, rest, ok := valueOption(global, "-H", "--host", "-c", "--context", "--connection", "--url")
+			if in.far = in.far || ok && !dockerHere.MatchString(value); !ok {
+				rest = global[1:]
+			}
+			global = rest
+		}
 	}
 	for len(own) > 0 {
+		if m := bundled.FindStringSubmatch(own[0]); m != nil {
+			own = append([]string{"-" + m[1]}, own[1:]...)
+		}
 		if value, rest, ok := valueOption(own, "-v", "--volume"); ok {
 			if m := mounted.FindStringSubmatch(value); m != nil && !slices.Contains(strings.Split(m[3], ","), "ro") {
 				in.gets(run.cwd, m[1], m[2])
@@ -86,6 +108,8 @@ func (d *decider) container(run running, words int, holds bool, sh *shell) *cont
 				in.cwd = path.Clean(value)
 			}
 			own = rest
+		} else if _, rest, ok := valueOption(own, "--volumes-from"); ok {
+			in.holds, own = true, rest
 		} else {
 			own = own[1:]
 		}
@@ -124,12 +148,6 @@ func (d *decider) filesInside(run running, sh *shell) {
 	if in == nil {
 		return
 	}
-	// The text of a script is read as if it ran where the container was started.
-	if rest, ok := under(run.cwd, in.host); run.cwd == "" || ok && in.host != "" {
-		if run.cwd = in.cwd; in.cwd != "" {
-			run.cwd = path.Clean(in.cwd + rest)
-		}
-	}
 	run.within, run.away, run.skip, run.piped = in, true, "", false
 	switch run.name {
 	case "rm":
@@ -158,7 +176,9 @@ func (d *decider) judgeInside(run running, folders []string, extra ...string) bo
 		for i, m := range in.mounts {
 			if _, below := under(m.at, folder); below { // the whole of it, or a folder around it
 				if m.volume {
-					volumes = append(volumes, m.from)
+					if !cacheVolume.MatchString(m.from) && path.Base(m.at) != "node_modules" {
+						volumes = append(volumes, m.from)
+					}
 				} else {
 					here = append(here, m.from)
 				}
@@ -174,7 +194,13 @@ func (d *decider) judgeInside(run running, folders []string, extra ...string) bo
 			continue
 		}
 		rest, inside := under(folder, around.at)
-		if !inside || rest == "" || around.volume {
+		if !inside || rest == "" {
+			continue
+		}
+		if around.volume {
+			if !cacheVolume.MatchString(around.from) && keepsData(folder) {
+				data = append(data, folder)
+			}
 			continue
 		}
 		full := strings.TrimSuffix(around.from, "/") + rest
@@ -203,7 +229,7 @@ func (d *decider) judgeInside(run running, folders []string, extra ...string) bo
 		return true
 	}
 	if len(data) > 0 && !d.onlyAsked(run, data) {
-		d.refuse(answer{Rule: ruleVolume}, refused, fmt.Sprintf("In a container that is running, %s is where a service keeps its data, mostly on a volume: no copy of it is made.", data[0]),
+		d.refuse(answer{Rule: ruleVolume}, refused, fmt.Sprintf("In this container, %s is where a service keeps its data, mostly on a volume: no copy of it is made.", data[0]),
 			keep.Meant("write the folder out in front of the command: %s=%s ...", keep.Named, strings.Join(data, ":")))
 		return true
 	}

@@ -771,8 +771,8 @@ func (d *decider) reads(w *syntax.Word) word {
 }
 
 // aGlob is a pattern for the last part of a path that the shell and Go's filepath.Match
-// read the same way. The shell leaves out names that start with a dot.
-var aGlob = regexp.MustCompile(`^(?:[A-Za-z0-9_,:@%+=*?-]|\[[0-9A-Za-z_]+\]|\[0-9\])(?:[A-Za-z0-9_.,:@%+=*?-]|\[[0-9A-Za-z_]+\]|\[0-9\])*$`)
+// read the same way, but for the ! of [!.], which matching sees to.
+var aGlob = regexp.MustCompile(`^(?:[A-Za-z0-9_,:@%+=*?-]|\[[0-9A-Za-z_]+\]|\[0-9\]|\.(?:\[!\.\]|[A-Za-z0-9_*?-]))(?:[A-Za-z0-9_.,:@%+=*?-]|\[[0-9A-Za-z_]+\]|\[0-9\])*$`)
 
 // path reads a word that is written out, or that starts at the home folder: ~, ~/x,
 // $HOME/x, ${HOME}/x, "$HOME/x" or "$HOME"/x. Any other expansion leaves it unknown,
@@ -1241,8 +1241,11 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 	if d.away {
 		run.skip = "" // the stand-in is on this machine
 	}
-	if d.within != nil && d.within.offline && !shells[run.name] && !filesOnly(run.name) && run.name != "cd" {
-		return
+	if d.within != nil && !shells[run.name] && !filesOnly(run.name) && run.name != "cd" && run.name != "pushd" && run.name != "popd" {
+		if d.within.offline {
+			return
+		}
+		run.cwd = "" // a folder of the container, where nothing here can read a plan or a manifest
 	}
 	d.house(run, sh)
 	written := sh.written(st)
@@ -1947,13 +1950,13 @@ func (d *decider) explained(v keep.Verdict, lines []string) {
 
 // place sorts operands into the ones written out in full and a count of the rest. A
 // trailing * is filled in as the shell would: the entries of the folder that do not
-// start with a dot. dots says whether a path that ends in "." or ".." counts; rm
+// start with a dot, unless the pattern does. dots says whether a path that ends in "." or ".." counts; rm
 // refuses those itself.
 func place(run running, operands []word, dots bool) (placed []string, unknown int) {
 	for _, o := range operands {
 		full, ok := "", false
 		if run.away {
-			if o.glob != "" { // judged as it is written: nobody can look there
+			if o.glob != "" && (run.within != nil || o.glob[0] != '.') { // judged as it is written: nobody can look there
 				o.known, o.text = true, o.in+o.glob
 			}
 			// Everything in a folder counts as the folder.
@@ -2000,8 +2003,10 @@ func matching(folder, pattern string) (names []string) {
 		return nil
 	}
 	entries, _ := os.ReadDir(real)
+	hidden := strings.HasPrefix(pattern, ".") // only .* and the like stand for a name with a dot in front
+	pattern = strings.ReplaceAll(pattern, "[!", "[^")
 	for _, entry := range entries {
-		if ok, _ := filepath.Match(pattern, entry.Name()); ok && !strings.HasPrefix(entry.Name(), ".") {
+		if ok, _ := filepath.Match(pattern, entry.Name()); ok && (hidden || !strings.HasPrefix(entry.Name(), ".")) {
 			names = append(names, filepath.Join(real, entry.Name()))
 		}
 	}

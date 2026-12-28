@@ -121,7 +121,9 @@ func TestDecidePatterns(t *testing.T) {
 		{`rm -rf ~/SITES/[!x]*`, ruleUnchecked},
 		{`rm -rf ~/SITES/{repo-a,b}`, ruleUnchecked},
 		{`rm -rf "$X"/repo-*`, ruleUnchecked},
-		{`rm -rf ~/SITES/.r*`, ruleUnchecked},
+		{`rm -rf ~/SITES/.r*`, ""},
+		{`rm -rf ~/SITES/repo-a/.g*`, keep.History},
+		{`rm -rf ~/SITES/repo-a/.[!.]*`, keep.History},
 	} {
 		a := l.decider().decide(request{Command: l.fill(c.command), Cwd: l.root, NoStandIn: true})
 		if a.Rule != c.rule || (a.Decision == "deny") != (c.rule != "") {

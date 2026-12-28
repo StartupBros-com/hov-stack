@@ -24,6 +24,15 @@ func TestDecideFoldersGivenToAContainer(t *testing.T) {
 		{"by --mount", "", `podman run --rm --mount type=bind,source={repo},target=/work node:22 find /work -delete`, keep.Checkout, "{repo}", "override"},
 		{"by --entrypoint", "", `docker run --rm --entrypoint sh -v {repo}:/work node:22 -c 'rm -rf /work'`, keep.Checkout, "{repo}", "override"},
 		{"of two, the one inside the other", "", `docker run --rm -v {root}/tmp/job:/a -v {repo}:/a/b node:22 rm -rf /a/b`, keep.Checkout, "{repo}", "override"},
+		{"by --entrypoint=", "", `docker run --rm -v {repo}:/work --entrypoint=rm alpine -rf /work`, keep.Checkout, "{repo}", "override"},
+		{"options run together", "", `docker run -itv {repo}:/work alpine rm -rf /work`, keep.Checkout, "{repo}", "override"},
+		{"the whole home folder", "", `docker run --rm -v ~:/h alpine rm -rf /h/SITES`, keep.Checkouts, "{home}/SITES", "override"},
+		{"a context that is here", "", `docker --context desktop-linux run --rm -v {repo}:/work node:22 rm -rf /work`, keep.Checkout, "{repo}", "override"},
+		{"a socket", "", `DOCKER_HOST=unix:///var/run/docker.sock docker run --rm -v {repo}:/work node:22 rm -rf /work`, keep.Checkout, "{repo}", "override"},
+		{"only its history", "", `docker run --rm -v {repo}:{repo} alpine sh -c 'cd {repo} && rm -rf .git'`, keep.History, "{repo}/.git", "override"},
+		{"its history by a pattern", "", `docker run --rm -v {repo}:/work alpine sh -c 'rm -rf /work/.[!.]*'`, keep.History, "{repo}/.git", "override"},
+		{"a build after cd", "{repo}", `docker run --rm -v "$PWD:/work" -w /work node:22 sh -c 'mkdir -p dist && cd dist && rm -rf ./* && cmake ..'`, "", "", ""},
+		{"a folder after cd that nobody can name", "{repo}", `docker run --rm -v "$PWD:/work" -w /work node:22 sh -c 'cd "$OUT" && rm -rf *'`, "", "", ""},
 		{"on purpose", "", `HOV_GUARD_REMOVE={repo} docker run --rm -v {repo}:/work node:22 rm -rf /work`, "", "", ""},
 		{"read only", "", `docker run --rm -v {repo}:/work:ro node:22 rm -rf /work`, "", "", ""},
 		{"read only by --mount", "", `docker run --rm --mount type=bind,src={repo},dst=/work,readonly node:22 rm -rf /work`, "", "", ""},
@@ -46,6 +55,8 @@ func TestDecideManifests(t *testing.T) {
 		"base/ns.yaml":             "kind: Namespace\nmetadata:\n  name: shop\n",
 		"over/kustomization.yaml":  "resources:\n- ../base\n",
 		"round/kustomization.yaml": "resources:\n- ../round\n",
+		"list.yaml":                "apiVersion: v1\nitems:\n- apiVersion: v1\n  kind: ConfigMap\n  metadata:\n    name: x\n- apiVersion: v1\n  kind: Namespace\n  metadata:\n    name: shop\nkind: List\n",
+		"deep/er/ns.yaml":          "kind: Namespace\nmetadata:\n  name: shop\n",
 	} {
 		file := l.root + "/k8s/" + name
 		if err := os.MkdirAll(file[:strings.LastIndex(file, "/")], 0o755); err != nil {
@@ -56,24 +67,35 @@ func TestDecideManifests(t *testing.T) {
 		}
 	}
 	for command, refused := range map[string]bool{
-		"kubectl delete -f all.yaml":                                       true,
-		"kubectl delete --ignore-not-found -f web.yaml -f all.yaml":        true,
-		"kubectl delete -f claim.json":                                     true,
-		"kubectl delete -f .":                                              true,
-		"kubectl delete -k over":                                           true,
-		"kubectl kustomize over | kubectl delete -f -":                     true,
-		"kustomize build base | kubectl --context prod delete -f -":        true,
-		"cat web.yaml all.yaml | kubectl delete -f -":                      true,
-		"kubectl delete -f - <<'E'\nkind: Namespace\nmetadata: {}\nE":      true,
-		"HOV_GUARD_REMOVE=shop kubectl delete -f all.yaml":                 false,
-		"kubectl delete -f web.yaml":                                       false,
-		"kubectl delete -k round":                                          false,
-		"kubectl delete -f missing.yaml":                                   false,
-		"kubectl delete -f https://example.com/all.yaml":                   false,
-		"kubectl delete --dry-run=client -f all.yaml":                      false,
-		"kubectl --context kind-dev delete -f all.yaml":                    false,
-		"kubectl apply -f all.yaml":                                        false,
-		"kubectl get -f all.yaml; kubectl delete pod web --grace-period=0": false,
+		"kubectl delete -f all.yaml":                                         true,
+		"kubectl delete --ignore-not-found -f web.yaml -f all.yaml":          true,
+		"kubectl delete -f claim.json":                                       true,
+		"kubectl delete -f .":                                                true,
+		"kubectl delete -k over":                                             true,
+		"kubectl kustomize over | kubectl delete -f -":                       true,
+		"kustomize build base | kubectl --context prod delete -f -":          true,
+		"cat web.yaml all.yaml | kubectl delete -f -":                        true,
+		"kubectl delete -f - <<'E'\nkind: Namespace\nmetadata: {}\nE":        true,
+		"kubectl delete -f - < all.yaml":                                     true,
+		"envsubst < all.yaml | kubectl delete -f -":                          true,
+		"cat all.yaml | envsubst | kubectl delete -f -":                      true,
+		"cat <<'E' | kubectl delete -f -\nkind: Namespace\nE":                true,
+		"kubectl delete -f \"$PWD/all.yaml\"":                                true,
+		"kubectl delete -f list.yaml":                                        true,
+		"kubectl delete -R -f deep":                                          true,
+		"kubectl delete -f deep":                                             false,
+		"kubectl delete -f /dev/zero":                                        false,
+		"helm template . | kubectl delete -f -":                              false,
+		"yq 'select(.kind != \"Namespace\")' all.yaml | kubectl delete -f -": false,
+		"HOV_GUARD_REMOVE=shop kubectl delete -f all.yaml":                   false,
+		"kubectl delete -f web.yaml":                                         false,
+		"kubectl delete -k round":                                            false,
+		"kubectl delete -f missing.yaml":                                     false,
+		"kubectl delete -f https://example.com/all.yaml":                     false,
+		"kubectl delete --dry-run=client -f all.yaml":                        false,
+		"kubectl --context kind-dev delete -f all.yaml":                      false,
+		"kubectl apply -f all.yaml":                                          false,
+		"kubectl get -f all.yaml; kubectl delete pod web --grace-period=0":   false,
 	} {
 		a := l.decider().decide(request{Command: command, Cwd: l.root + "/k8s"})
 		if (a.Decision == "deny") != refused {
@@ -85,7 +107,7 @@ func TestDecideManifests(t *testing.T) {
 // A local Supabase stack is shared by every checkout with its project id.
 func TestDecideSupabaseStack(t *testing.T) {
 	l := newLab(t)
-	for _, folder := range []string{l.repo, l.root + "/tmp/job"} {
+	for _, folder := range []string{l.repo, l.root + "/tmp/job", l.root + "/tmp/clone"} {
 		if err := os.MkdirAll(folder+"/supabase", 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -93,11 +115,19 @@ func TestDecideSupabaseStack(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, folder := range []string{l.repo + "/apps/web", l.root + "/tmp/clone/.git", l.root + "/tmp/bare"} {
+		if err := os.MkdirAll(folder, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for command, refused := range map[string]bool{
-		"supabase stop --no-backup":                          true,
-		"pnpm exec supabase stop --no-backup 2>&1 | tail -5": true,
-		"supabase stop --no-backup --workdir " + l.repo:      true,
-		"HOV_GUARD_REMOVE=shop supabase stop --no-backup":    false,
+		"cd apps/web && supabase stop --no-backup":                                  true,
+		"cd " + l.root + "/tmp/clone && supabase stop --no-backup":                  true,
+		"cd " + l.root + "/tmp/bare && supabase stop --project-id shop --no-backup": true,
+		"supabase stop --no-backup":                                                 true,
+		"pnpm exec supabase stop --no-backup 2>&1 | tail -5":                        true,
+		"supabase stop --no-backup --workdir " + l.repo:                             true,
+		"HOV_GUARD_REMOVE=shop supabase stop --no-backup":                           false,
 		"supabase stop":                    false,
 		"supabase stop --no-backup --help": false,
 		"supabase stop --no-backup --workdir=" + l.root + "/tmp/job":               false,

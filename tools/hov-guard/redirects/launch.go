@@ -213,8 +213,8 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 	in.cwd = run.cwd
 	next := running{cwd: run.cwd, skip: cmp.Or(run.skip, how.skip), piped: run.piped, inside: true, other: run.other, away: run.away, boxed: run.boxed || how.box}
 	if next.boxed {
-		defer func(box bool, purpose []string) { d.box, d.purpose = box, purpose }(d.box, d.purpose)
-		d.box = true
+		defer func(box bool, in *container, purpose []string) { d.box, d.within, d.purpose = box, in, purpose }(d.box, d.within, d.purpose)
+		d.box, d.within = true, nil
 	}
 	if d.launched == nil {
 		d.launched = map[*syntax.Word]bool{}
@@ -225,9 +225,12 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 		d.launched[run.raw[i]] = true
 		return !was
 	}
-	entry := 0
-	if dockerLike[run.name] != "" {
-		entry = slices.Index(words, "--entrypoint") + 1
+	entry, starter, starterRaw := len(words), word{}, &syntax.Word{}
+	if i := slices.IndexFunc(words, func(w string) bool { return strings.HasPrefix(w, "--entrypoint=") }); i >= 0 {
+		entry, starter = i, word{text: strings.TrimPrefix(words[i], "--entrypoint="), known: true}
+	}
+	if i := slices.Index(words, "--entrypoint") + 1; i > 0 && i < len(words) {
+		entry, starter, starterRaw = i, run.args[i], run.raw[i]
 	}
 	compose := slices.Contains(words[:from], "compose") || strings.HasSuffix(run.name, "-compose")
 	for _, i := range slices.Backward(how.programs(words[from:])) { // the likeliest is the last
@@ -236,9 +239,9 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 		}
 		if dockerLike[run.name] != "" {
 			own, count := run, len(words)-i
-			if entry > 0 && i > entry { // --entrypoint sh image -c '...': any later word may be the image
-				own.args = slices.Insert(slices.Clone(run.args), i+1, run.args[entry])
-				own.raw = slices.Insert(slices.Clone(run.raw), i+1, run.raw[entry])
+			if i > entry { // --entrypoint sh image -c '...': any later word may be the image
+				own.args = slices.Insert(slices.Clone(run.args), i+1, starter)
+				own.raw = slices.Insert(slices.Clone(run.raw), i+1, starterRaw)
 			}
 			within := d.container(own, count, compose, sh)
 			within.offline = cut

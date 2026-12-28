@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -32,6 +33,7 @@ const (
 func (d *decider) manifests(run running, l line, input shellInputData, sh *shell) string {
 	var text strings.Builder
 	left := mostManifests
+	deep := slices.ContainsFunc(l.options, func(o option) bool { return (o.name == "-R" || o.name == "--recursive") && o.value != "false" })
 	var read func(path string, built bool, depth int)
 	read = func(path string, built bool, depth int) {
 		if strings.ContainsRune(path, elsewhere) || strings.Contains(path, "://") || left <= 0 || depth > 5 {
@@ -46,7 +48,7 @@ func (d *decider) manifests(run running, l line, input shellInputData, sh *shell
 			return
 		}
 		if !info.IsDir() {
-			if left--; info.Size() <= mostManifest {
+			if left--; info.Mode().IsRegular() && info.Size() <= mostManifest {
 				if content, err := os.ReadFile(full); err == nil {
 					text.WriteString("---\n" + string(content) + "\n")
 				}
@@ -68,10 +70,54 @@ func (d *decider) manifests(run running, l line, input shellInputData, sh *shell
 		}
 		entries, _ := os.ReadDir(full)
 		for _, entry := range entries {
-			if ending := filepath.Ext(entry.Name()); ending == ".yaml" || ending == ".yml" || ending == ".json" {
+			if ending := filepath.Ext(entry.Name()); ending == ".yaml" || ending == ".yml" || ending == ".json" || deep && entry.IsDir() {
 				read(filepath.Join(full, entry.Name()), false, depth+1)
 			}
 		}
+	}
+	files := func(redirs []*syntax.Redirect) { // < k8s/all.yaml
+		for _, r := range redirs {
+			if r.Op == syntax.RdrIn && (r.N == nil || r.N.Value == "0") {
+				if from := d.read(r.Word); from.known {
+					read(from.text, false, 0)
+				}
+			}
+		}
+	}
+	// passed reads what comes out of the left side of a pipe, when that is what went in.
+	var passed func(st *syntax.Stmt) bool
+	passed = func(st *syntax.Stmt) bool {
+		if pipe, ok := st.Cmd.(*syntax.BinaryCmd); ok {
+			return pipe.Op == syntax.Pipe && passed(pipe.X) && passed(pipe.Y)
+		}
+		call, ok := st.Cmd.(*syntax.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return false
+		}
+		words, built := d.filledAll(call.Args, sh), false
+		switch d.read(words[0]).text {
+		case "cat", "sed", "envsubst", "tee":
+		case "kustomize":
+			built = true
+		case "kubectl":
+			if built = len(words) > 1 && d.read(words[1]).text == "kustomize"; !built {
+				return false
+			}
+		default: // yq, grep and helm choose what they print
+			return false
+		}
+		files(d.filledRedirs(st.Redirs, sh))
+		for _, r := range st.Redirs {
+			if r.Hdoc != nil {
+				text.WriteString("---\n" + r.Hdoc.Lit() + "\n")
+			}
+		}
+		for _, word := range words[1:] {
+			if said := d.read(word); said.known && !strings.HasPrefix(said.text, "-") {
+				read(said.text, built, 0)
+			}
+		}
+		return true
 	}
 	for _, o := range l.options {
 		switch o.name {
@@ -85,19 +131,11 @@ func (d *decider) manifests(run running, l line, input shellInputData, sh *shell
 				continue
 			}
 			text.WriteString("---\n" + input.text() + "\n")
-			if input.pipe == nil {
-				continue
-			}
-			if call, ok := input.pipe.Cmd.(*syntax.CallExpr); ok { // cat k8s/*.yaml |, kustomize build k8s |
-				built := false
-				for _, word := range d.filledAll(call.Args, sh) {
-					switch said := d.read(word); {
-					case !said.known || strings.HasPrefix(said.text, "-"):
-					case said.text == "build" || said.text == "kustomize":
-						built = true
-					default:
-						read(said.text, built, 0)
-					}
+			files(input.redirs)
+			if input.pipe != nil {
+				before := text.Len()
+				if !passed(input.pipe) {
+					return text.String()[:before]
 				}
 			}
 		}
@@ -125,8 +163,10 @@ func held(manifests string) (kind string, names []string) {
 		}
 		names = append(names, cmp.Or(one.Metadata.Name, "<name>"))
 	}
-	for _, text := range document.Split(strings.ReplaceAll(manifests, "\r\n", "\n"), -1) {
+	texts := document.Split(strings.ReplaceAll(manifests, "\r\n", "\n"), -1)
+	for i := 0; i < len(texts); i++ {
 		var one object
+		text := texts[i]
 		if strings.HasPrefix(strings.TrimSpace(text), "{") {
 			if json.Unmarshal([]byte(text), &one) == nil {
 				for _, item := range append(one.Items, one) {
@@ -138,10 +178,35 @@ func held(manifests string) (kind string, names []string) {
 		if said := kindLine.FindStringSubmatch(text); said != nil {
 			one.Kind = said[1]
 		}
+		if strings.HasSuffix(one.Kind, "List") {
+			texts = append(texts, itemsOf(text)...)
+			continue
+		}
 		if said := nameLine.FindStringSubmatch(text); said != nil {
 			one.Metadata.Name = said[1]
 		}
 		add(one)
 	}
 	return kind, names
+}
+
+// itemsOf gives the objects of a list as documents of their own.
+func itemsOf(text string) (items []string) {
+	_, text, _ = strings.Cut("\n"+text, "\nitems:")
+	start := -1 // where the dash of an item stands
+	for _, line := range strings.Split(text, "\n")[1:] {
+		bare := strings.TrimLeft(line, " ")
+		at := len(line) - len(bare)
+		switch dash := strings.HasPrefix(bare, "- "); {
+		case bare == "":
+		case dash && start < 0, dash && at == start:
+			start = at
+			items = append(items, bare[2:]+"\n")
+		case start < 0 || at <= start:
+			return items
+		default:
+			items[len(items)-1] += line[min(at, start+2):] + "\n"
+		}
+	}
+	return items
 }

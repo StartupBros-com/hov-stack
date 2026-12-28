@@ -166,7 +166,11 @@ func (d *decider) boxed(st *syntax.Stmt, c *syntax.CallExpr, run running, words 
 	if shells[name] {
 		in.env = " " + run.set // docker exec -e RAILS_ENV=production web sh -c '...'
 	}
-	d.program(st, c, run.args[at:], run.raw[at:], running{away: run.away, boxed: true, inside: true}, &in)
+	in.lost()
+	if within != nil {
+		in.cwd, in.named = within.cwd, within.cwd
+	}
+	d.program(st, c, run.args[at:], run.raw[at:], running{cwd: in.cwd, away: run.away, boxed: true, inside: true}, &in)
 }
 
 // lost refuses what the reading of a database client found.
