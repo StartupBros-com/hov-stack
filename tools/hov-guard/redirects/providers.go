@@ -64,6 +64,7 @@ const (
 	aBucket   = "deletes a hosted bucket with every file in it"
 	unlocks   = "switches off the protection that stops a delete"
 
+	overGitLab    = "erases the GitLab server's database and puts an older one in its place"
 	unlocksServer = unlocks + " or a rebuild"
 	everything    = "deletes every resource this configuration manages: servers, databases, their disks and the data on them"
 )
@@ -175,6 +176,7 @@ var providerTable = []provider{
 			{words: "storage account delete", does: "deletes a storage account with every file in it"},
 			{words: "storage container delete", does: aBucket},
 			{words: "storage blob delete-batch", does: "deletes every matching file of a hosted bucket"},
+			{words: "pipelines delete", does: "deletes a pipeline with the record of its runs", named: true, target: "--id"},
 			{words: "pipelines variable-group delete", does: "deletes a whole set of secrets", named: true, target: "--group-id --id"},
 			{words: "sql server|db delete", does: aDatabase},
 			{words: "postgres|mysql flexible-server delete", does: aDatabase},
@@ -377,6 +379,23 @@ var providerTable = []provider{
 		valued:   "-u --user -h --host -P --port -S --socket --default-character-set --defaults-file --defaults-extra-file --protocol",
 		removals: []removal{{words: "drop", does: "deletes a whole database, and nothing on this machine keeps a copy of it", named: true}},
 	},
+	{
+		names:    "jenkins-cli",
+		valued:   "-s -auth -i -user",
+		removals: []removal{{words: "delete-job", does: "deletes a job with the record of its builds", named: true}},
+	},
+	{
+		names:    "apigeecli",
+		valued:   "--org -o --name -n --token -t --account -a --region -r",
+		removals: []removal{{words: "envs|environments delete", does: "deletes a whole environment", named: true, target: "--name -n"}},
+	},
+	{
+		names:    "atmos",
+		valued:   "-s --stack --base-path --config --config-path --logs-level --logs-file",
+		removals: []removal{{words: "terraform|tofu clean", does: "deletes the state kept in local files, without which Terraform no longer knows what it made", with: "--everything --force -f"}},
+	},
+	{names: "gitlab-backup", removals: []removal{{words: "restore", does: overGitLab}}},
+	{names: "gitlab-rake", removals: []removal{{words: "gitlab:backup:restore", does: overGitLab}}},
 	{names: "doppler", removals: []removal{{words: "configs|environments delete", does: "deletes a whole set of secrets", named: true}}},
 	{names: "circleci", removals: []removal{{words: "context delete", does: "deletes a whole set of secrets", named: true}}},
 	{

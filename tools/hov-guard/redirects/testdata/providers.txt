@@ -305,6 +305,76 @@ docker compose exec --privileged db rm -rf /var/lib/postgresql/data
 docker run --rm -v pgdata:/var/lib/postgresql alpine rm -rf /var/lib/postgresql/data
 docker run --rm --volumes-from db alpine sh -c 'rm -rf /var/lib/mysql/*'
 docker run --rm -v pgdata:/tmp/x alpine sh -c 'rm -rf /tmp/x/*'
+curl -X POST https://ci.example.com/job/deploy/doDelete
+curl https://ci.example.com/jenkins/job/team/job/deploy/doDelete --request=POST --user ann:tok
+http POST https://ci.example.com/job/deploy/doDelete
+curl -X DELETE https://jenkins.example.com/job/deploy/
+jenkins-cli -s https://ci.example.com/ delete-job deploy
+java -jar jenkins-cli.jar -s https://ci.example.com/ -auth ann:tok delete-job deploy
+curl -X DELETE 'https://search.example.com:9200/_snapshot/nightly/snap-1'
+curl -X DELETE https://api.mailgun.net/v3/domains/mail.example.com
+curl -X DELETE https://api.eu.sendgrid.com/v3/subusers/shop
+curl --request DELETE https://api.sendgrid.com/v3/asm/groups/123
+az pipelines delete --id 12 --yes
+apigeecli --org acme envs delete --name prod
+snow app teardown --cascade
+atmos terraform clean vpc -s prod --force
+atmos tofu clean --everything --force
+sudo gitlab-backup restore BACKUP=11493107454
+docker exec -it gitlab gitlab-backup restore BACKUP=11493107454
+gitlab-rake gitlab:backup:restore
+sudo -u git -H bundle exec rake gitlab:backup:restore RAILS_ENV=production
+gitlab-rails runner "Project.destroy_all"
+docker exec gitlab gitlab-rails runner 'Shop::Order.find_each(&:destroy!)'
+RAILS_ENV=production rails runner "User.delete_all"
+bin/rails runner -e production 'Order.unscoped.destroy_all'
+heroku run rails runner "User.delete_all" -a shop
+ssh prodbox 'cd /srv/app && bin/rails runner "Order.delete_all"'
+echo 'User.delete_all' | RAILS_ENV=production bin/rails console
+RAILS_ENV=production rails runner "ActiveRecord::Base.connection.execute('TRUNCATE users')"
+DJANGO_SETTINGS_MODULE=shop.settings.production python manage.py shell -c "from shop.models import Order; Order.objects.all().delete()"
+php artisan tinker --env=production --execute="App\Models\User::truncate();"
+APP_ENV=production php artisan tinker --execute='DB::table("orders")->truncate()'
+pg_restore --clean -h db.example.com -U app -d shop shop.dump
+pg_restore -c -d "$DATABASE_URL" shop.dump
+pg_restore --clean --if-exists --dbname=postgres://app@db.example.com/shop shop.dump
+PGHOST=db.example.com pg_restore -cO -d shop shop.dump
+ssh prodbox 'pg_restore --clean -d shop shop.dump'
+pg_restore -h db.example.com -cd shop shop.dump
+pg_restore -h db.example.com -Ocd shop shop.dump
+pg_restore -h db.example.com -c -vdshop shop.dump
+pg_restore -cvd "postgres://db.example.com/shop" shop.dump
+pg_restore --clean -d "postgres://app:$PGPASSWORD@db.example.com:5432/shop" shop.dump
+pg_restore --clean -d "host=db.example.com dbname=shop password=$PW" shop.dump
+pg_restore --clean -d "postgres://$DB_HOST/shop" shop.dump
+curl -X POST https://ci.example.com/job/deploy/doDelete/
+curl -X POST "https://ci.example.com/job/deploy/doDelete?token=abc"
+curl -X POST "$JENKINS_URL/job/deploy/doDelete" --user "$JENKINS_USER:$JENKINS_TOKEN"
+atmos terraform clean vpc -s prod -f
+RAILS_ENV=production rails runner 'User.in_batches.delete_all'
+RAILS_ENV=production rails runner 'User.in_batches(of: 1000).destroy_all'
+RAILS_ENV=production rails runner 'User.find_each { |u| u.destroy }'
+RAILS_ENV=production rails runner 'User.find_each(batch_size: 50) do |u| u.destroy! end'
+RAILS_ENV=production rails runner 'User.all.map(&:destroy)'
+RAILS_ENV=production rails runner 'ActiveRecord::Base.connection.truncate(:users)'
+RAILS_ENV=production rails runner 'ActiveRecord::Base.connection.drop_table :users'
+php artisan tinker --env=production --execute='User::all()->each->delete();'
+php artisan tinker --env=production --execute='Schema::dropIfExists("orders")'
+heroku run "rails runner 'User.delete_all'" -a shop
+heroku run "rails db:reset" -a shop
+pg_restore -c -d "$SUPABASE_DB" shop.dump
+set -a; source .env; pg_restore --clean --no-owner -d "$SUPABASE_DB" shop.dump
+pg_restore -c -d "$DATABASE" shop.dump
+pg_restore -c -h localhost -d "$DATABASE_URL" shop.dump
+pg_restore -c -d "${DB:-postgres://db.example.com/shop}" shop.dump
+curl -X POST "${JENKINS_URL}job/deploy/doDelete" -u "$U:$T"
+RAILS_ENV=production rails runner 'User.in_batches.each_record(&:destroy)'
+RAILS_ENV=production rails runner 'User.in_batches { |b| b.delete_all }'
+RAILS_ENV=production rails runner 'User.find_each do |u|; u.destroy; end'
+RAILS_ENV=production rails runner 'User.find_each { |u| u.destroy(); }'
+RAILS_ENV=production rails runner 'User.find_each { it.destroy }'
+RAILS_ENV=production rails runner 'FAQ.delete_all'
+RAILS_ENV=production rails runner 'User.in_batches { |b| b.delete_all; sleep 0.1 }'
 
 == allowed
 HOV_GUARD_REMOVE=orders kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic orders
@@ -562,3 +632,66 @@ docker exec -w /srv/app web sh -c 'cd public/assets && rm -rf *'
 ssh prodbox 'rm -rf ~/.npm*'
 docker --context prod run --rm -v /srv/app/releases/12:/r alpine sh -c 'rm -rf /r/*'
 docker run --rm --network none --entrypoint sh img -c 'terraform destroy -auto-approve'
+curl -X POST https://ci.example.com/job/deploy/42/doDelete
+curl -X POST https://ci.example.com/job/deploy/build
+curl -X POST http://localhost:8080/job/deploy/doDelete
+curl -X DELETE https://api.example.com/job/42
+HOV_GUARD_REMOVE=deploy curl -X POST https://ci.example.com/job/deploy/doDelete
+HOV_GUARD_REMOVE=deploy jenkins-cli -s https://ci.example.com/ delete-job deploy
+java -jar app.jar delete-job deploy
+curl -X DELETE https://search.example.com:9200/_snapshot/nightly
+curl -X DELETE http://localhost:9200/_snapshot/nightly/snap-1
+curl -X DELETE https://api.sendgrid.com/v3/asm/groups/123/suppressions/ann@example.com
+curl -X DELETE https://api.mailgun.net/v3/mail.example.com/bounces/ann@example.com
+curl -X DELETE https://api.example.com/v1/groups/123
+HOV_GUARD_REMOVE=12 az pipelines delete --id 12 --yes
+az pipelines variable delete --name KEY --pipeline-id 12 --yes
+apigeecli targetservers delete --name backend-server
+HOV_GUARD_REMOVE=dev apigeecli --org acme envs delete --name dev
+snow app teardown
+atmos terraform clean vpc -s prod
+atmos terraform clean vpc -s prod --everything --dry-run
+gitlab-backup create
+gitlab-rake gitlab:check
+gitlab-rails runner "puts User.count"
+RAILS_ENV=production rails runner "User.where(spam: true).delete_all"
+RAILS_ENV=production rails runner "puts User.count"
+rails runner "User.delete_all"
+RAILS_ENV=test rails runner "User.delete_all"
+python manage.py shell -c "Order.objects.all().delete()"
+DJANGO_SETTINGS_MODULE=shop.settings.production python manage.py shell -c "Order.objects.filter(test=True).delete()"
+php artisan tinker --execute="User::truncate()"
+pg_restore --clean -d shop shop.dump
+pg_restore --clean -h localhost -d shop shop.dump
+docker exec db pg_restore --clean -d shop /tmp/shop.dump
+pg_restore -d "$DATABASE_URL" shop.dump
+pg_restore -Fc -h db.example.com -d shop shop.dump
+pg_restore --clean -f out.sql "$DUMP"
+pg_restore --list shop.dump
+pg_restore --clean -h localhost -U postgres -d "$DB_NAME" shop.dump
+pg_restore --clean -h 127.0.0.1 -d $PGDATABASE shop.dump
+pg_restore -cd shop shop.dump
+pg_restore -cvl shop.dump
+docker exec db sh -c 'pg_restore --clean -U "$POSTGRES_USER" -d "$POSTGRES_DB" /tmp/x.dump'
+docker compose exec -T db pg_restore --clean -U postgres -d "$POSTGRES_DB" < shop.dump
+pg_restore --clean -d "postgresql://postgres:$PGPASSWORD@localhost:5432/shop" shop.dump
+pg_restore --clean -d "host=localhost dbname=shop password=$PW" shop.dump
+curl -X POST "$JENKINS_URL/job/deploy/42/doDelete" --user "$JENKINS_USER:$JENKINS_TOKEN"
+RAILS_ENV=production rails console --sandbox <<< 'User.delete_all'
+RAILS_ENV=production rails runner 'STALE_KEYS.each(&:delete)'
+RAILS_ENV=production rails runner 'User.find_each { |u| u.destroy if u.spam? }'
+RAILS_ENV=production rails runner 'User.where(spam: true).in_batches.delete_all'
+RAILS_ENV=production rails runner 'puts Post.first.title.truncate(20)'
+curl -X DELETE https://api.mailgun.net/v3/ips/1.2.3.4/domains/mail.example.com
+myctl delete project --cascade
+heroku run "rails db:migrate" -a shop
+pg_restore -c -h localhost -d "$DB" shop.dump
+pg_restore -c -d "$SHOP_DB_NAME" shop.dump
+pg_restore -c -d "postgres://localhost:$PORT/shop" shop.dump
+pg_restore -c -d "postgresql://postgres:postgres@127.0.0.1:${PGPORT:-5432}/shop" shop.dump
+curl -X POST "${JENKINS_URL}job/deploy/42/doDelete" -u "$U:$T"
+RAILS_ENV=production rails console -s <<< 'User.delete_all'
+RAILS_ENV=production rails runner 'User.where(spam: true).find_each(&:destroy)'
+for db in shop blog; do pg_restore --clean -d "$db" "$db.dump"; done
+pg_restore --clean -U postgres -d "$LOCAL_DB" shop.dump
+pg_restore --clean -U postgres -d "$DB_DATABASE" shop.dump

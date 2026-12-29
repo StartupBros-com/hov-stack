@@ -255,6 +255,12 @@ var contained = sync.OnceValue(func() bool {
 	})
 })
 
+// besideServer are the settings in one that say nothing about which server it is.
+var besideServer = regexp.MustCompile(`(?i)(?:^|\s)(?:password|user|dbname|port)\s*=\s*\S*`)
+
+// itsPort is the port behind the name of a server, which may be in a variable.
+var itsPort = regexp.MustCompile(`:[\d` + string(elsewhere) + `]*$`)
+
 // addressPart is a setting in the address of a PostgreSQL database, `host=db dbname=shop` or
 // `postgresql:///shop?host=db`, that says which server it is on.
 var addressPart = regexp.MustCompile(`(?i)(?:^|[\s?&])(host|hostaddr|service)\s*=\s*'?([^\s'&]*)`)
@@ -262,14 +268,20 @@ var addressPart = regexp.MustCompile(`(?i)(?:^|[\s?&])(host|hostaddr|service)\s*
 // server reads the address of a database: whether it names a server, and whether that is on
 // another machine or in a variable. A name alone is no address.
 func server(address string) (named, far bool) {
-	if address == dynamic || strings.ContainsRune(address, elsewhere) {
+	told := besideServer.ReplaceAllString(address, " ")
+	if before, rest, ok := strings.Cut(told, "://"); ok {
+		rest, asked, _ := strings.Cut(rest, "?")
+		rest, _, _ = strings.Cut(rest, "/")
+		told = before + itsPort.ReplaceAllString(rest[strings.LastIndex(rest, "@")+1:], "") + asked
+	}
+	if address == dynamic || strings.ContainsRune(told, elsewhere) {
 		return true, true
 	}
 	if _, rest, ok := strings.Cut(address, "://"); ok {
 		if end := strings.IndexAny(rest, "/?#"); end >= 0 {
 			rest = rest[:end]
 		}
-		if rest = rest[strings.LastIndex(rest, "@")+1:]; rest != "" {
+		if rest = itsPort.ReplaceAllString(rest[strings.LastIndex(rest, "@")+1:], ""); rest != "" {
 			named, far = true, !nearby(rest)
 		}
 	}
@@ -284,6 +296,52 @@ var (
 	serverNames    = []string{"PGHOST", "PGHOSTADDR", "PGSERVICE", "MYSQL_HOST"}
 	serverSettings = regexp.MustCompile(`\b(` + strings.Join(serverNames, "|") + `)=["']?([^\s"';&|)]*)`)
 )
+
+const pgRestoreValued = "-d --dbname -h --host -p --port -U --username -f --file -F --format -j --jobs -L --use-list -n --schema -N --exclude-schema -P --function -S --superuser -t --table -T --trigger -I --index --section --role --filter --restrict-key"
+
+// inName finds the variable that pg_restore is given for -d. justName tells one that holds the
+// name of a database, such as POSTGRES_DB, and anAddress one that holds where it is, such as
+// DATABASE_URL. SUPABASE_DB may be either, and db in small letters is a loop's own.
+var (
+	inName    = regexp.MustCompile(`\s(?:-\w*d|--dbname)[\s=]*["']?\$\{?(\w+)`)
+	justName  = regexp.MustCompile(`(?i)db_?name$|database_?name$|^(?:POSTGRES_DB|POSTGRESQL_DATABASE|DB_DATABASE|PGDATABASE)$|local|^(?-i:[a-z]*db)$`)
+	anAddress = regexp.MustCompile(`(?i)^\d|ur[il]|dsn|conn|addr|prod`)
+)
+
+// pgRestore refuses pg_restore --clean on a hosted database. With no -d it only prints SQL.
+func (d *decider) pgRestore(run running) {
+	var args []string
+	for _, arg := range d.spelled(run) { // -cvd shop
+		for len(arg) > 2 && arg[0] == '-' && strings.IndexByte("acCelORsvwWx1", arg[1]) >= 0 {
+			args, arg = append(args, arg[:2]), "-"+arg[2:]
+		}
+		args = append(args, arg)
+	}
+	l := readLine(args, strings.Fields(pgRestoreValued))
+	address := l.value("-d", "--dbname")
+	if address == "" || !l.has("-c --clean") || l.has("-l --list --help --version") {
+		return
+	}
+	named, far := server(address)
+	host := l.value("-h", "--host")
+	if found := inName.FindAllStringSubmatch(run.set, -1); far && len(found) > 0 && !strings.ContainsAny(address, "=:") {
+		far = slices.ContainsFunc(found, func(m []string) bool {
+			return anAddress.MatchString(m[1]) || host == "" && !justName.MatchString(m[1])
+		})
+		named = far
+	}
+	if host != "" {
+		named, far = true, far || !nearby(host)
+	}
+	if !far && !d.goesAway(run, named) {
+		return
+	}
+	lines := []string{refused, "`pg_restore --clean` drops each table of a hosted database before it puts the older one in its place."}
+	if !d.remotely() && strings.ContainsRune(address, elsewhere) {
+		lines = append(lines, "If the database is on this machine, add `-h localhost`, or write its address out instead of the variable.")
+	}
+	d.refuse(answer{Rule: ruleDatabase, Fixed: true}, append(lines, askFirst)...)
+}
 
 // goesAway reports that a database client goes to a server on another machine because it runs
 // there or by what is set around it, or that nobody can say. named: it is told a server.

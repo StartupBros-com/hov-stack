@@ -17,7 +17,7 @@ var resets = [][]string{
 	{"prisma", "migrate", "reset"},
 	{"prisma", "db", "push", "--force-reset|--accept-data-loss"},
 	{"manage.py|django-admin", "flush|reset_db"},
-	{"rails|rake", "db:drop|db:drop:all|db:reset|db:purge|db:setup|db:schema:load|db:structure:load|db:migrate:reset|db:truncate_all|db:seed:replant"},
+	{"rails|rake", "db:drop|db:drop:all|db:reset|db:purge|db:setup|db:schema:load|db:structure:load|db:migrate:reset|db:truncate_all|db:seed:replant|gitlab:backup:restore"},
 	{"artisan", "migrate:fresh|migrate:reset|migrate:refresh|db:wipe"},
 	{"console", "doctrine:database:drop|doctrine:schema:drop", "--force"},
 	{"alembic", "downgrade", "base"},
@@ -28,6 +28,42 @@ var resets = [][]string{
 	{"mix", "ecto.drop|ecto.reset"},
 	{"flyway", "clean"},
 	{"liquibase", "drop-all|dropAll"},
+}
+
+// consoles run a line of code with the project's database open: the program, and the words
+// that start its console.
+var consoles = map[string]string{
+	"rails": "runner|r|console|c", "gitlab-rails": "runner|r|console|c",
+	"manage.py": "shell|shell_plus", "django-admin": "shell|shell_plus", "artisan": "tinker",
+}
+
+const everyRow = `(?:\.(?:unscoped|all|in_batches(?:\([^()]*\))?))` // Rails
+
+// emptiesTable knows the calls that take every row of a table: User.delete_all, and not
+// User.where(...).delete_all or User.find_each { |u| u.destroy if u.spam? }.
+var emptiesTable = regexp.MustCompile(strings.Join([]string{
+	`\b[A-Z]\w*` + everyRow + `*\.(?:delete|destroy)_all\b`,
+	// A class has a small letter in its name, and a constant that holds a list has none.
+	`\b[A-Z][A-Z0-9]*[a-z]\w*` + everyRow + `*(?:\.(?:find_each|each|each_record|map)|\.in_batches)` +
+		`(?:\s*\(\s*&:(?:delete|destroy)\b|\s*(?:\([^()]*\))?\s*(?:\{|do\b)\s*(?:\|\w+\|[;\s]*)?\w+\.(?:delete|destroy)(?:_all)?!?(?:\(\))?\s*(?:[;\n][^{}]*)?(?:\}|end\b))`,
+	`\bconnection\.(?:truncate|truncate_tables|drop_table)\b`,
+	// Django
+	`\.objects\.all\(\)\.(?:_raw_)?delete\(`,
+	// Laravel
+	`::truncate\(|::(?:query|all)\(\)->(?:each->)?(?:delete|truncate)\(|\btable\(\s*["'][\w.]+["']\s*\)->(?:delete|truncate)\(|\bSchema::drop\w*\(`,
+}, "|"))
+
+// emptied gives the call in a console's code that empties a table, or the SQL that does.
+func emptied(code string) string {
+	if call := emptiesTable.FindString(code); call != "" {
+		return strings.TrimRight(call, "( ")
+	}
+	for _, text := range inList.FindAllStringSubmatch(code, -1) {
+		if sqlLoss(text[1], "psql", true) == sqlRemoval {
+			return text[1]
+		}
+	}
+	return ""
 }
 
 var (
@@ -77,9 +113,9 @@ func hostedURL(text string) bool {
 	})
 }
 
-// framework refuses such a reset. written is the command as it is written, and env what the
-// script has exported before it.
-func (d *decider) framework(run running, written, env string) {
+// framework refuses such a reset, and a console told to empty a table. written is the command
+// as it is written, and env what the script has exported before it.
+func (d *decider) framework(run running, written, env string, input shellInputData) {
 	program, args := path.Base(run.name), d.spelled(run)
 	if runners[program] {
 		program, args = startedIn(program, args)
@@ -98,19 +134,40 @@ func (d *decider) framework(run running, written, env string) {
 		if len(args) == 0 {
 			return
 		}
+		if dyno { // heroku run "rails db:reset"
+			args = append(strings.Fields(args[0]), args[1:]...)
+		}
+		if len(args) == 0 {
+			return
+		}
 		program, args = path.Base(args[0]), args[1:]
 	}
 	// What the command says itself goes before what was exported earlier. An environment for
 	// tests has a database of its own, unless the address of another one is set, as it always
 	// is on Heroku.
 	hosted := hostedURL(written) || hostedURL(env) && !databaseURL.MatchString(written)
-	live := atProduction(written)
+	live := atProduction(written) || program == "gitlab-rails" // which comes with a GitLab server only
 	tests := (atTests.MatchString(written) || atTests.MatchString(env)) && !hosted && !dyno && (!away || byEnvironment.MatchString(program))
 	if !live && (tests || !away && !hosted && !atProduction(env)) {
 		return
 	}
 	if slices.ContainsFunc(args, func(arg string) bool { return slices.Contains(printsOnly, arg) }) {
 		return
+	}
+	where := "this command points it at production"
+	switch {
+	case program == "gitlab-rails":
+		where = "that is the GitLab server's own database"
+	case away:
+		where = "it would run on another machine"
+	case hosted && !live:
+		where = "the address it is given is on another machine"
+	}
+	if start := consoles[program]; start != "" && slices.ContainsFunc(args, func(arg string) bool { return slices.Contains(strings.Split(start, "|"), arg) }) {
+		if call := emptied(strings.Join(args, " ") + "\n" + input.text()); call != "" && !(slices.Contains(args, "--sandbox") || slices.Contains(args, "-s") && !slices.ContainsFunc(args, func(arg string) bool { return arg == "runner" || arg == "r" })) {
+			d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused, "`"+call+"` deletes every row of a table, and "+where+".", askFirst)
+			return
+		}
 	}
 	for _, reset := range resets {
 		if !slices.Contains(strings.Split(reset[0], "|"), program) {
@@ -124,13 +181,6 @@ func (d *decider) framework(run running, written, env string) {
 		}
 		if len(said) != len(reset)-1 {
 			continue
-		}
-		where := "this command points it at production"
-		switch {
-		case away:
-			where = "it would run on another machine"
-		case hosted && !live:
-			where = "the address it is given is on another machine"
 		}
 		d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused,
 			"`"+program+" "+strings.Join(said, " ")+"` empties a whole database, and "+where+".", askFirst)
