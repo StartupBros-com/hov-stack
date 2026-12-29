@@ -1,6 +1,6 @@
 {
   "name": "harness-vet",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Check a skill, plugin or MCP server against a real task before installing it. See what it would run, what you already have and whether the new tool helps on this project.",
   "author": {
     "name": "StartupBros / House of Vibe",
