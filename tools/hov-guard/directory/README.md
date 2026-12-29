@@ -43,7 +43,7 @@ Before each command that can write, hov-guard copies the small files in the proj
 
 It prevents accidents. It is not a sandbox, and a command built to get around it will. Inside a script it sees only programs found through `PATH`: a script that calls `/bin/rm`, or Python code that deletes files itself, is not seen. It does not guard files that Claude writes with its own file tools.
 
-In PowerShell on Windows it reads only the text that is typed. It refuses `Remove-Item -Recurse` on a folder that is not written out there. It does not see what a script deletes, nor a delete that the text hides: in `Invoke-Expression`, `Invoke-Command` or `bash -c`, behind an alias or `& $name`, or after a `cd` into a folder that is only in a variable.
+In PowerShell on Windows it reads only the text that is typed, and it does not check what a `git` command would take, a push included. It refuses `Remove-Item -Recurse` on a folder that is not written out there. It does not see what a script deletes, nor a delete that the text hides: in a string that is run as a command, in `Invoke-Command` or `bash -c`, behind an alias or `& $name`, or after a `cd` into a folder that is only in a variable.
 
 [The full list of what it checks and misses](https://github.com/StartupBros-com/hov-stack/blob/main/plugins/hov-guard/README.md), and [how it compares with other guards](https://github.com/StartupBros-com/hov-stack/blob/main/tools/hov-guard/compare/README.md).
 

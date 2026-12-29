@@ -55,6 +55,11 @@ if [ ! -w "$tmp/locked" ]; then # root can write there all the same
   check 'where it cannot unpack, commands are refused' 'exit 2' "$(run PreToolUse locked/data "$(typed 'ls')" | tail -n 1)"
   check 'and the person is told' true "$(run SessionStart locked/data "$start" | sed '$d' | jq '.systemMessage | test("refuses every command")')"
 fi
+for packed in "$tmp/plugin/programs"/*.gz; do
+  head -c 100000 "$packed" >"$tmp/part" && cp "$tmp/part" "$packed"
+done
+check 'with a damaged program, commands are refused' 'exit 2' "$(run PreToolUse damaged "$(typed 'ls')" | tail -n 1)"
+check 'and it is not installed' '' "$(find "$tmp/damaged" -type f)"
 rm "$tmp/plugin/programs"/*.gz
 check 'on a system without a program, commands run' 'exit 0' "$(run PreToolUse none "$(typed 'ls')")"
 check 'and the person is told that too' true "$(run SessionStart none "$start" | sed '$d' | jq '.systemMessage | test("not checking commands")')"
