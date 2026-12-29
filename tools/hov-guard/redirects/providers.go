@@ -392,7 +392,7 @@ var providerTable = []provider{
 	{
 		names:    "atmos",
 		valued:   "-s --stack --base-path --config --config-path --logs-level --logs-file",
-		removals: []removal{{words: "terraform|tofu clean", does: "deletes the state kept in local files, without which Terraform no longer knows what it made", with: "--everything --force"}},
+		removals: []removal{{words: "terraform|tofu clean", does: "deletes the state kept in local files, without which Terraform no longer knows what it made", with: "--everything --force -f"}},
 	},
 	{names: "gitlab-backup", removals: []removal{{words: "restore", does: overGitLab}}},
 	{names: "gitlab-rake", removals: []removal{{words: "gitlab:backup:restore", does: overGitLab}}},

@@ -230,7 +230,7 @@ func (d *decider) service(run running, name string, l line, spared []string) {
 		return
 	}
 	given = l.names(what, used)
-	if len(given) == 0 && what != all && !run.piped && !l.has("--cascade") { // snow app teardown --cascade
+	if len(given) == 0 && what != all && !run.piped && !(name == "snow" && l.has("--cascade")) { // snow app teardown --cascade
 		return // `jest delete project` runs a test; a tool that is told no name deletes nothing
 	}
 	command := name
@@ -374,7 +374,7 @@ func (d *decider) byAnyName(run running, command, does string, given []string) {
 var commandName = regexp.MustCompile(`^[\w.@/-]+$`)
 
 var (
-	apiVersion = regexp.MustCompile(`^(?:api|rest|v\d[\w.]*|\d+)$`)
+	apiVersion = regexp.MustCompile(`^(?:api|rest|v\d[\w.]*|\d+(?:\.\d+)?)$`)
 	bareHost   = regexp.MustCompile(`^[\w-]+(?:\.[\w-]+)+(?::\d+)?/`)
 	// Services that keep an index right below their address.
 	searches = regexp.MustCompile(`(?i):(?:9200|9243)$|elastic|opensearch|\.es\.`)
@@ -390,7 +390,7 @@ var (
 )
 
 // Jenkins deletes a job by a POST to an address of its own: /job/deploy/doDelete.
-const jenkinsDelete = "doDelete"
+var jenkinsDelete = regexp.MustCompile(`/doDelete/*(?:[?#]|$)`)
 
 // goesWhole are things whose name says little by itself, with the services where everything in
 // one goes with it: the members of a list, the messages of a channel.
@@ -414,6 +414,14 @@ func addressed(address string, away bool) (what, name string) {
 		rest = rest[:end]
 	}
 	host, below, _ := strings.Cut(rest, "/")
+	parts := slices.DeleteFunc(strings.Split(below, "/"), func(part string) bool { return part == "" })
+	n := len(parts)
+	if jenkinsDelete.MatchString(rest) { // on a server in a variable too: nothing else has such an address
+		if n > 2 && parts[n-3] == "job" && (away || !nearby(host)) {
+			return "job", parts[n-2]
+		}
+		return "", "" // one build of it, or a view
+	}
 	// A host that is not written out may be this machine's; $APP.algolia.net is not.
 	if i := strings.LastIndexByte(host, elsewhere); i >= 0 && strings.Count(host[i+1:], ".") < 2 {
 		return "", ""
@@ -421,8 +429,6 @@ func addressed(address string, away bool) (what, name string) {
 	if host == "" || !away && nearby(host) || strings.HasSuffix(host, "api.github.com") || strings.HasSuffix(host, "api.hetzner.cloud") {
 		return "", ""
 	}
-	parts := slices.DeleteFunc(strings.Split(below, "/"), func(part string) bool { return part == "" })
-	n := len(parts)
 	if n == 0 {
 		return "", ""
 	}
@@ -435,12 +441,6 @@ func addressed(address string, away bool) (what, name string) {
 	}
 	if n == 3 && parts[0] == "_snapshot" && searches.MatchString(host) {
 		return "snapshot", name // without one, only the entry of the place they are kept in
-	}
-	if name == jenkinsDelete {
-		if n > 2 && parts[n-3] == "job" {
-			return "job", parts[n-2]
-		}
-		return "", "" // one build of it, or a view
 	}
 	if n > 1 && parts[n-2] == "job" && strings.Contains(rest, "jenkins") {
 		return "job", name
@@ -455,7 +455,8 @@ func addressed(address string, away bool) (what, name string) {
 	if n > 1 && what == "" && parts[n-2] == "branches" && branches.MatchString(host) {
 		what = "database branch"
 	}
-	if n > 1 && what == "" && goesWhole[parts[n-2]] != nil && goesWhole[parts[n-2]].MatchString(host) {
+	if n > 1 && what == "" && goesWhole[parts[n-2]] != nil && goesWhole[parts[n-2]].MatchString(host) &&
+		(n == 2 || apiVersion.MatchString(parts[n-3]) || parts[n-3] == "asm") { // not /ips/1.2.3.4/domains/x
 		what = strings.TrimSuffix(parts[n-2], "s")
 	}
 	if n > 2 && what == "" && parts[n-3] == "projects" && strings.Contains(host, "sentry") {
@@ -544,7 +545,7 @@ func mutated(text string) (call, what string) {
 // that ends it. addresses are where the request goes and texts what it may send.
 func (d *decider) asksToEnd(run running, deletes bool, addresses, texts []string) {
 	for _, address := range addresses {
-		if deletes || strings.HasSuffix(address, "/"+jenkinsDelete) {
+		if deletes || jenkinsDelete.MatchString(address) {
 			if what, name := addressed(address, d.remotely()); what != "" {
 				given := []string{name}
 				if strings.ContainsRune(name, elsewhere) {

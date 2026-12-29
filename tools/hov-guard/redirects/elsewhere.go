@@ -255,6 +255,9 @@ var contained = sync.OnceValue(func() bool {
 	})
 })
 
+// besideServer are the settings in one that say nothing about which server it is.
+var besideServer = regexp.MustCompile(`(?i)(?:^|\s)(?:password|user|dbname|port)\s*=\s*\S*`)
+
 // addressPart is a setting in the address of a PostgreSQL database, `host=db dbname=shop` or
 // `postgresql:///shop?host=db`, that says which server it is on.
 var addressPart = regexp.MustCompile(`(?i)(?:^|[\s?&])(host|hostaddr|service)\s*=\s*'?([^\s'&]*)`)
@@ -262,7 +265,13 @@ var addressPart = regexp.MustCompile(`(?i)(?:^|[\s?&])(host|hostaddr|service)\s*
 // server reads the address of a database: whether it names a server, and whether that is on
 // another machine or in a variable. A name alone is no address.
 func server(address string) (named, far bool) {
-	if address == dynamic || strings.ContainsRune(address, elsewhere) {
+	told := besideServer.ReplaceAllString(address, " ")
+	if before, rest, ok := strings.Cut(told, "://"); ok {
+		rest, asked, _ := strings.Cut(rest, "?")
+		rest, _, _ = strings.Cut(rest, "/")
+		told = before + rest[strings.LastIndex(rest, "@")+1:] + asked
+	}
+	if address == dynamic || strings.ContainsRune(told, elsewhere) {
 		return true, true
 	}
 	if _, rest, ok := strings.Cut(address, "://"); ok {
@@ -287,14 +296,32 @@ var (
 
 const pgRestoreValued = "-d --dbname -h --host -p --port -U --username -f --file -F --format -j --jobs -L --use-list -n --schema -N --exclude-schema -P --function -S --superuser -t --table -T --trigger -I --index --section --role --filter --restrict-key"
 
+// inName finds the variable that pg_restore is given for -d, and hosts tells one that holds an
+// address, such as DATABASE_URL, from one that holds a name, such as POSTGRES_DB.
+var (
+	inName = regexp.MustCompile(`\s(?:-\w*d|--dbname)[\s=]*["']?\$\{?(\w+)`)
+	hosts  = regexp.MustCompile(`(?i)^\d|ur[il]|dsn|conn|addr|prod`)
+)
+
 // pgRestore refuses pg_restore --clean on a hosted database. With no -d it only prints SQL.
 func (d *decider) pgRestore(run running) {
-	l := readLine(d.spelled(run), strings.Fields(pgRestoreValued))
+	var args []string
+	for _, arg := range d.spelled(run) { // -cvd shop
+		for len(arg) > 2 && arg[0] == '-' && strings.IndexByte("acCelORsvwWx1", arg[1]) >= 0 {
+			args, arg = append(args, arg[:2]), "-"+arg[2:]
+		}
+		args = append(args, arg)
+	}
+	l := readLine(args, strings.Fields(pgRestoreValued))
 	address := l.value("-d", "--dbname")
 	if address == "" || !l.has("-c --clean") || l.has("-l --list --help --version") {
 		return
 	}
 	named, far := server(address)
+	if found := inName.FindAllStringSubmatch(run.set, -1); far && len(found) > 0 && !strings.ContainsAny(address, "=:") {
+		far = slices.ContainsFunc(found, func(m []string) bool { return hosts.MatchString(m[1]) })
+		named = far
+	}
 	if host := l.value("-h", "--host"); host != "" {
 		named, far = true, far || !nearby(host)
 	}
