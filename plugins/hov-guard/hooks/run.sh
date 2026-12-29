@@ -93,9 +93,12 @@ fetch() { # seconds it may take
     timeout "$1" wget -q -O - "$from"
   fi 2>/dev/null | gzip -dc >"$new" 2>/dev/null
   got=$( (sha256sum "$new" || shasum -a 256 "$new") 2>/dev/null)
-  if [ "${got%% *}" = "$want" ] && chmod 755 "$new" && mv -f "$new" "$program"; then return 0; fi
+  # Another session can be first, and Windows lets nobody write over a program that runs.
+  if [ "${got%% *}" = "$want" ] && chmod 755 "$new"; then
+    ln "$new" "$program" 2>/dev/null || [ -x "$program" ] || mv -f "$new" "$program"
+  fi
   rm -f "$new"
-  return 1
+  [ -x "$program" ]
 }
 deletes() { # what the agent typed looks like a delete; its description of the command is not read
   typed=${input#*'"tool_input"'}

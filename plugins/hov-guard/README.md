@@ -94,11 +94,39 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
 - **`curl … | sh`** runs with hov-guard. DCG refuses it most of the time.
 
 1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI. Keep it for those, and for Codex, omp and Antigravity CLI on Windows, where we have not tried hov-guard.
-2. Take DCG out of the same agents: `dcg uninstall` for Claude Code and `dcg uninstall --agy` for Antigravity CLI. In Codex, empty the `hooks` list of its entry in `~/.codex/hooks.json` and leave the entry: Codex remembers your approvals by an entry's place, and skips a hook you haven't approved. In omp, delete `~/.omp/agent/extensions/dcg-guard.ts`.
-3. If hov-stack's `./setup` installed DCG, also turn off its nightly update with `systemctl --user disable --now dcg-auto-update.timer`, then delete `~/.local/bin/dcg` and `~/.local/lib/dcg`. Otherwise its next run keeps DCG up to date and asks for its hook back.
-4. Open a new session.
+2. Close your agents' open sessions, then take DCG out.
 
-In that order there is always a guard on. While both are, either can refuse a command, so DCG's refusals stay until step 2. To go back, run `dcg install` and [remove hov-guard](#update-or-remove-it).
+   **If you are done with DCG**, use its own uninstaller. It asks first, takes DCG out of every agent its installer set up, the ones hov-guard doesn't work in included, and deletes the program with its settings and history (`--keep-config` keeps the settings):
+
+   ```bash
+   cd ~
+   git clone --depth 1 --branch v0.18.1 https://github.com/Dicklesworthstone/destructive_command_guard dcg-source
+   bash dcg-source/uninstall.sh
+   ```
+
+   Some setups need one thing more:
+
+   - **A project with DCG in its own `.claude/settings.json`:** delete that hook by hand.
+   - **Homebrew:** run `brew uninstall dcg` afterwards.
+   - **[ACFS](https://github.com/Dicklesworthstone/agentic_coding_flywheel_setup):** run `acfs hold dcg --reason "using hov-guard"`, or its next update installs DCG again.
+   - **hov-stack's `./setup`:** run `systemctl --user disable --now dcg-auto-update.timer` and delete `~/.local/lib/dcg`, or its nightly update can bring DCG back.
+
+   **If you keep DCG for another agent**, such as Cursor, switch it off in Claude Code, in its `settings.json` (`~/.claude/settings.json`, unless you set `CLAUDE_CONFIG_DIR`). If the file already has an `env`, add the line there:
+
+   ```json
+   {
+     "env": {
+       "DCG_BYPASS": "1"
+     }
+   }
+   ```
+
+   Its hook stays there and does nothing. An agent that Claude Code starts, such as `cursor-agent`, gets the line too, so DCG is off in that one as well. `dcg uninstall` is not enough: DCG puts its hook back into Claude Code the next time any agent calls it.
+
+   In the other agents where you installed hov-guard, and only there, take DCG out: for Antigravity CLI run `dcg uninstall --agy`, in omp delete `~/.omp/agent/extensions/dcg-guard.ts`, and in Codex take its entry out of `~/.codex/hooks.json`.
+3. Open a new session. In Codex, start `codex` and approve: it remembers your approvals by a hook's place in the file, so it can ask about your other hooks once more.
+
+In that order each agent that has hov-guard always has a guard on. While both are, either can refuse a command. To go back, put DCG back in each agent first (`dcg install`, `--agy` and `--omp`, its entry in Codex, and delete the `DCG_BYPASS` line), then [remove hov-guard](#update-or-remove-it).
 
 ## What it refuses
 
@@ -203,7 +231,7 @@ The person is told at the start of the session, and so is the agent. Commands th
 
 On a busy machine, measured in 18 projects: about 5 ms on a command that only reads, and about 35 ms on one that can change something, most of it for the copies. The first command in a project copies what is there, which takes 0.1 s in most and 2 s in the largest. Each `rm` or `git` that a script runs takes 3 to 4 ms more. A `git` command that throws changes away takes 0.1 to 0.3 s longer on a very busy machine with 4,000 files, less on a quiet one.
 
-It sends nothing about you, your files or your commands anywhere. The one thing it fetches is its own program, from this repository's releases on GitHub, once for each version. All checking happens on your machine. It keeps the program in the plugin's data folder, a list of what it refused or saved in `~/.local/state/hov-guard/rm-refusals.jsonl`, and the files it saved in `/var/tmp/hov-guard-<your user id>` (`C:\ProgramData\hov-guard-<id>` on Windows) and in each repository's `.git/hov-guard` for two weeks.
+It sends nothing about you, your files or your commands anywhere. It uses the network for two things. It fetches its own program from this repository's releases on GitHub, once for each version. And before a `git push` that would delete or write over a branch or a tag, it asks that Git remote what is there, and fetches what would be deleted so that it can be put back. All checking happens on your machine. It keeps the program in the plugin's data folder, a list of what it refused or saved in `~/.local/state/hov-guard/rm-refusals.jsonl`, and the files it saved in `/var/tmp/hov-guard-<your user id>` (`C:\ProgramData\hov-guard-<id>` on Windows) and in each repository's `.git/hov-guard` for two weeks.
 
 ## Update or remove it
 
