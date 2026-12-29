@@ -1021,6 +1021,21 @@ class Keeper:
             self.pending.remove(uid)
             self.st["on"][uid] = k
             room -= 1
+        for uid in self.waiting(k)[:max(0, slots - len(self.on(k)))]:
+            self.st["on"][uid] = k  # the machine it waits on is told to drop it at its next visit
+
+    def waiting(self, k):
+        """Units in line on other machines, for a machine that has run out. A list whose median is short and whose longest
+        units are not leaves one machine with a long line (2026-12-29: 117 units behind 92, beside 180 free threads)."""
+        if self.pending or self.st.get("not_kept") or self.st.get("finishing") or self.st.get("dry"):
+            return []
+        lines = []
+        for i, o in self.having("ready"):
+            line = [u for u in o.get("queued", []) if self.st["on"].get(u) == i]
+            starts = max(0, (o.get("slots") or 0) - len(o.get("running", [])))  # these had only just arrived and start by themselves
+            if i != k and not o.get("silent"):
+                lines.append([u for u in line[starts:][::-1] if u != self.machines[k].get("last_bad")])
+        return [u for line in sorted(lines, key=len, reverse=True) for u in line]
 
     def watch(self):
         """Machines that never came up, went silent, were cut off, or have nothing to do."""
@@ -1103,7 +1118,8 @@ class Keeper:
                     self.end(k, "no answer for 24 h" if m.get("hushed") else "stopped for 24 h")
             elif unkept and m["phase"] == "ready" and t - unkept["since"] > HOME_LIMIT / RUSH and not m.get("running") and not m.get("queued"):
                 m["holds"] = self.put_down(k, f"results cannot be written here ({unkept['why']}), and are still on it")
-            elif m["phase"] == "ready" and not m.get("silent") and not self.on(k) and (not self.pending or dry and not (m.get("holds") or unkept)):
+            elif (m["phase"] == "ready" and not m.get("silent") and not self.on(k) and (not self.pending or dry and not (m.get("holds") or unkept))
+                  and not self.waiting(k)):
                 rested = min(m.get("idle", 0), (t - self.spec["wake"]) * RUSH)
                 if self.spec.get("once") and self.units:
                     self.end(k, "nothing left for it to do")

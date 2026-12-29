@@ -344,6 +344,18 @@ class Sets(unittest.TestCase):
         self.assertEqual(self.calls("create", "instance")[0][3], "2")
         self.assertEqual({(d / "a").read_text()[:3] for _, d in self.results().values()}, {"1 0", "1 1"})
 
+    def test_a_machine_that_has_run_out_takes_what_waits_on_another(self):
+        # 2026-12-29: a short median put 117 units in line behind 92 long ones, and the machine bought to help had 180 threads free
+        self.world(offers=[cpu(1, 2, 0.10), cpu(2, 2, 0.12)])
+        self.cli("up", "s", "--cores", "4", "--at-least", "2", "--idle", "off")
+        self.until(lambda: len(self.having("ready")) == 2, "two machines")
+        self.cli("each", "s", self.units(24), "--", 'echo $HOSTDIR > $OUT/a; echo {} >> $HOSTDIR/../../ran; cd $HOSTDIR/../..; '
+                 'mkdir slow 2>/dev/null && echo $HOSTDIR > slow/host; sleep 0.2; [ "$(cat slow/host)" != $HOSTDIR ] || sleep 4')
+        hosts = [(d / "a").read_text() for _, d in self.results().values()]
+        self.assertEqual(len(hosts), 24, self.log())
+        self.assertLess(hosts.count((self.dir / "slow/host").read_text()), 9, "the slow one keeps what it runs, not half the list")
+        self.assertLess(len((self.dir / "ran").read_text().split()), 28, "taking a unit back rarely stops one that has begun")
+
     def test_a_machine_that_gives_few_of_its_threads_is_replaced(self):
         self.world(offers=[cpu(1, 8, .08) | {"really": 2.56}, cpu(2, 8, .11) | {"really": 7.5}])
         self.cli("each", "s", self.units(6), "--cores", "8", "--at-least", "8", "--per", "1cores", "--setup", "echo > ~/was-set-up", "--", "true")
