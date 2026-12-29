@@ -2896,12 +2896,14 @@ def tell_chat(session, subject, text):
     if reach:
         waits = [why for action, why in reach if action != "restarted"]
         return True, f"the message waits until the chat's next turn ({waits[0]})" if waits else None
-    rc, out, err = run([hov, "ls", "--json", "--all"], timeout=60)  # without --all it leaves out the chats that have ended
+    # nothing to say means a running chat reads it, or an id hov does not know, or that it could not list the chats
+    rc, out, err = run([hov, "ls", "--json"], timeout=60)
     try:
-        known = rc == 0 and any(r.get("kind") in ("session", "finished") and str(r.get("session_id")).startswith(session) for r in json.loads(out))
+        runs = rc == 0 and any(r.get("kind") == "session" and r.get("status") and str(r.get("session_id")).startswith(session)
+                               for r in json.loads(out))
     except (ValueError, AttributeError, TypeError):
-        known = False
-    return True, None if known else "hov lists no such chat on this host"
+        runs = False
+    return True, None if runs else "hov lists no running chat with that id and started none"
 
 
 def tell_idle(rows, venues, send=False):

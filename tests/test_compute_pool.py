@@ -1121,8 +1121,8 @@ class ComputePoolCLI(unittest.TestCase):
         hov.write_text(textwrap.dedent(f"""\
             #!/bin/sh
             if [ "$1" = ls ]; then
-              [ "$3" != --all ] || ended=', {{"kind": "finished", "session_id": "e0e0e0e0-f2da"}}'
-              echo '[{{"kind": "mailbox", "session_id": null}}, {{"kind": "session", "session_id": "d37d5842-f2da"}}'"$ended"']'; exit
+              echo '[{{"kind": "mailbox", "session_id": null}}, {{"kind": "session", "session_id": "d37d5842-f2da", "status": "busy"}},
+                     {{"kind": "session", "session_id": "e0e0e0e0-f2da", "status": null}}]'; exit
             fi
             [ -z "$FAKE_HOV_FAILS" ] || {{ echo "mailbox locked" >&2; exit 1; }}
             printf "%s|" "$@" >> {self.sent}; echo >> {self.sent}
@@ -1192,8 +1192,9 @@ class ComputePoolCLI(unittest.TestCase):
         # hov exits 0 for all of these: the mail is stored, and only `reach` and the list of chats say who reads it
         ended = self.CHAT.replace("d37d5842", "e0e0e0e0")
         for label, reach, why in ((self.CHAT, '{"action": "none", "why": "waiting"}', "waits until the chat's next turn (waiting)"),
-                                  (self.CHAT.replace("d37d5842", "deadbeef"), "", "hov lists no such chat on this host"),
-                                  (ended, '{"action": "restarted", "why": "restart"}', None), (ended, "", None)):
+                                  (self.CHAT.replace("d37d5842", "deadbeef"), "", "hov lists no running chat with that id"),
+                                  (ended, '{"action": "restarted", "why": "restart"}', None),
+                                  (ended, "", "hov lists no running chat with that id")):  # hov could not list the chats when it sent
             with self.subTest(label=label, reach=reach):
                 sweep = self.idle_sweeps()
                 (self.d / "state/compute-pool/idle.json").unlink(missing_ok=True)
