@@ -930,8 +930,10 @@ class Keeper:
 
     def hear(self, k, m, reply):
         t = time.time()
+        since = m.get("since", {}) if m["phase"] == "ready" else {}
         m.update(called=t, digest=reply["digest"], slots=reply["slots"], cores=reply["cores"], gpus=reply["gpus"], free_gb=reply["free_gb"],
                  idle=reply["idle"] * RUSH, heard=t, as_of=reply["as_of"], queued=reply["queued"], running=[u for u, _ in reply["running"]])
+        m["since"] = {u: since.get(u, m["as_of"]) for u in m["queued"]}  # when each was first seen in line
         m["longest"] = max([s for _, s in reply["running"]], default=0)
         m["forget"] = []
         if m["phase"] == "ready" and not (self.units and self.left) and t - m.get("ready_at", t) > WORTH / RUSH:
@@ -1023,13 +1025,16 @@ class Keeper:
             self.pending.remove(uid)
             self.st["on"][uid] = k
             room -= 1
-        for uid in self.waiting(k, 60 / RUSH)[:max(0, slots - len(self.on(k)))]:
+        moved = self.waiting(k, to_move=True)[:max(0, slots - len(self.on(k)))]
+        for uid in moved:
             self.st["on"][uid] = k  # the machine it waits on is told to drop it at its next visit
+        if moved:
+            self.log(f"{self.alias(k)} takes {len(moved)} unit{'s' * (len(moved) > 1)} that waited on another machine")
 
-    def waiting(self, k, within=math.inf):
+    def waiting(self, k, to_move=False):
         """Units in line on other machines, for a machine that has run out. A list whose median is short and whose longest
         units are not leaves one machine with a long line (2026-12-29: 117 units behind 92, beside 180 free threads).
-        `within`: only by answers that many seconds old at most, since what was in line on an older one may be half done."""
+        `to_move`: only those that will not have begun by now, for one that has is stopped there and starts anew here."""
         me = self.machines[k]
         if self.pending or me.get("silent") or not me.get("slots") or self.st.get("not_kept") or self.st.get("finishing") or self.st.get("dry"):
             return []
@@ -1037,8 +1042,12 @@ class Keeper:
         for i, o in self.having("ready"):
             line = [u for u in o.get("queued", []) if self.st["on"].get(u) == i]
             starts = max(0, (o.get("slots") or 0) - len(o.get("running", [])))  # these had only just arrived and start by themselves
-            if i != k and not o.get("silent") and time.time() - o.get("as_of", 0) <= within:
-                lines.append([u for u in line[starts:][::-1] if u != me.get("last_bad")])
+            line = [u for u in line[starts:][::-1] if u != me.get("last_bad")]
+            if to_move:
+                seen, since = o.get("as_of", 0), o.get("since", {})  # 5 s: the machine starts units at its own pace, in tests too
+                line = [u for u in line if seen - since.get(u, seen) >= 5] if time.time() - seen <= 60 / RUSH else []
+            if i != k and not o.get("silent"):
+                lines.append(line)
         return [u for line in sorted(lines, key=len, reverse=True) for u in line]
 
     def watch(self):

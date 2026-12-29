@@ -1333,8 +1333,10 @@ class Room(unittest.TestCase):
         def keeper(giver, taker):
             k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
             k.halted, k.pending, k.good, k.bad, k.tries, k.out, k.log = False, [], set(), set(), 1, None, lambda text: None
+            k.alias = str
             k.units = {f"u{i}": (f"f{i}",) for i in range(12)}
-            line = {"phase": "ready", "slots": 4, "as_of": t, "heard": t, "running": ["u0", "u1", "u2", "u3"], "queued": [f"u{i}" for i in range(4, 12)], "model": "m"}
+            line = {"phase": "ready", "slots": 4, "as_of": t, "heard": t, "running": ["u0", "u1", "u2", "u3"], "queued": [f"u{i}" for i in range(4, 12)],
+                    "since": {f"u{i}": t - 20 for i in range(4, 12)}, "model": "m"}
             k.st = {"on": dict.fromkeys(k.units, "a"), "seconds": {}, "tries": {},
                     "machines": {"a": line | giver, "b": line | {"running": [], "queued": []} | taker}}
             return k
@@ -1348,6 +1350,8 @@ class Room(unittest.TestCase):
         self.assertEqual(moved(giver={"silent": t - 30}), [])
         self.assertEqual(moved(giver={"as_of": t - 600}), [], "what was in line ten minutes ago may be half done, though its results came home just now")
         self.assertEqual(moved(giver={"running": [], "queued": ["u0", "u1", "u2", "u3"]}), [], "these start by themselves")
+        self.assertEqual(moved(giver={"since": {f"u{i}": t - 20 * (i == 9) for i in range(4, 12)}}), ["u9"], "the others came a moment ago")
+        self.assertTrue(keeper({"since": {}}, {}).waiting("b"))
         self.assertEqual(moved(taker={"last_bad": "u11"}), ["u10", "u7", "u8", "u9"])
         self.assertTrue(keeper({"as_of": t - 600}, {}).waiting("b"), "and until it answers again, the free machine is kept")
         self.assertFalse(keeper({}, {"slots": 0}).waiting("b"))
