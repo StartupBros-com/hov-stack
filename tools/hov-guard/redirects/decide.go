@@ -113,6 +113,7 @@ type decider struct {
 	unseen   bool               // one of them runs where the stand-in is not on PATH
 	busy     bool               // the command has run something that could write a Terraform plan
 	unsteady map[string]bool    // the variables whose value cannot be followed, see vars.go
+	disks    map[string]bool    // the variables that hold the name of a disk, see disks.go
 	defined  map[string]bool    // the functions the command defines
 	adrift   bool               // no variable's can
 	jobs     []job              // judgements that search the disk, put off until the command is read
@@ -440,6 +441,7 @@ func (d *decider) script(text string, sh *shell) {
 		d.meant(w)
 	}
 	d.settle(file)
+	d.holdDisks(file)
 	d.stmts(file.Stmts, sh)
 }
 
@@ -652,6 +654,7 @@ type word struct {
 	all   bool // the word was <text>/*: everything in the folder, not the folder itself
 	// A word that is not known may still be a pattern for names in a folder that is.
 	in, glob string
+	disk     bool // it is not known either, but it names a disk, see namesDisk
 }
 
 func (d *decider) read(w *syntax.Word) word {
@@ -1332,7 +1335,7 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 	case run.name == "find":
 		d.find(run, sh)
 	case run.name == "dd" || run.name == "cp" || run.name == "ddrescue" || diskTools[run.name] || diskEditors[run.name] != nil || strings.HasPrefix(run.name, "mkfs."):
-		d.disk(run)
+		d.disk(st, run, sh)
 	case run.name == "rsync":
 		if !d.away {
 			d.rsync(run)

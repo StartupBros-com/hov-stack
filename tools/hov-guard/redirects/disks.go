@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -31,7 +32,11 @@ var diskEditors = map[string]func(args []word) bool{
 
 // disk refuses a command that would write over a disk or a partition that is on this
 // machine now. An image file, and a device that is not there, are left alone.
-func (d *decider) disk(run running) {
+func (d *decider) disk(st *syntax.Stmt, run running, sh *shell) {
+	run.args = slices.Clone(run.args)
+	for i, a := range run.args {
+		run.args[i].disk = !a.known && i < len(run.raw) && d.namesDisk(run.raw[i])
+	}
 	written := run.args
 	switch editor := diskEditors[run.name]; {
 	case editor != nil:
@@ -44,7 +49,7 @@ func (d *decider) disk(run running) {
 	case run.name == "dd":
 		written = nil
 		for _, a := range run.args {
-			if out, isOut := strings.CutPrefix(a.text, "of="); isOut {
+			if out, isOut := strings.CutPrefix(a.text, "of="); isOut || a.disk {
 				a.text = out
 				written = append(written, a)
 			}
@@ -52,12 +57,28 @@ func (d *decider) disk(run running) {
 	case run.name == "cp":
 		written = copiedTo(run.args)
 	}
+	// lsblk -dnpo NAME | xargs wipefs -a
+	if run.piped && sh.pipe != nil && sh.pipe.Y == st && d.listsDisks(sh.pipe.X) {
+		written = slices.Clone(written)
+		for i, a := range written {
+			written[i].disk = a.disk || strings.Contains(a.text, "{}")
+		}
+		if run.name != "dd" && run.name != "cp" && run.name != "ddrescue" {
+			written = append(written, word{disk: true})
+		}
+	}
 	d.overwrites(run.cwd, run.name, written)
 }
 
 // overwrites refuses when one of the files that by writes to is a disk.
 func (d *decider) overwrites(cwd, by string, written []word) {
 	for _, a := range written {
+		if a.disk {
+			d.refuse(answer{Rule: ruleDisk}, unwritten,
+				by+" would write over a disk that the command itself only picks while it runs, so nothing can say beforehand which one that is.",
+				"Look the name up on its own first, with findmnt or lsblk. Then write it out in the command, as in /dev/sdb: hov-guard checks whether that disk is in use.")
+			continue
+		}
 		if !a.known || a.all || a.text == "" {
 			continue
 		}
@@ -98,9 +119,161 @@ func (d *decider) overwrites(cwd, by string, written []word) {
 func (d *decider) redirected(redirs []*syntax.Redirect, cwd string) {
 	for _, r := range redirs {
 		if out, ok := fileOutput(r); ok && (out.Mode == "truncate" || out.Mode == "clobber" || out.Mode == "append") {
-			d.overwrites(cwd, "this redirect", []word{d.read(r.Word)})
+			to := d.read(r.Word)
+			to.disk = !to.known && d.namesDisk(r.Word)
+			d.overwrites(cwd, "this redirect", []word{to})
 		}
 	}
+}
+
+// listers are the programs that print the names of disks.
+var listers = set("findmnt lsblk df blkid mount swapon pvs diskutil rootdev grub-probe bootctl")
+
+var (
+	// diskName is the name of a disk, or the start of one, or a file or folder that lists them.
+	diskName = regexp.MustCompile(`^/(?:dev/(?:(?:[svh]d|xvd|nvme|mmcblk|md|dm-|r?disk)[^/]*|(?:mapper|disk|zvol)/.*)?|dev|proc/(?:self/)?mounts|proc/(?:partitions|swaps)|etc/(?:fstab|mtab)|sys/(?:class/)?block(?:/.*)?)$`)
+	// aPartition is what can follow the name of a disk.
+	aPartition = regexp.MustCompile(`^p?\d*$`)
+)
+
+// namesDisk reports a word that stands for a disk, but for one that only shows when the
+// command runs: a variable that holds it, what a lister prints, /dev/$name or /dev/sd*.
+// With more of a name behind it, it is a file: "$disk.txt", "$(findmnt -no TARGET /x)/log".
+func (d *decider) namesDisk(w *syntax.Word) bool {
+	var parts []syntax.WordPart
+	for _, part := range w.Parts {
+		if q, ok := part.(*syntax.DblQuoted); ok {
+			parts = append(parts, q.Parts...)
+		} else {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) > 0 {
+		if lit, ok := parts[0].(*syntax.Lit); ok && strings.HasPrefix(lit.Value, "of=") {
+			held := *lit
+			if held.Value = lit.Value[len("of="):]; held.Value != "" {
+				parts = append([]syntax.WordPart{&held}, parts[1:]...)
+			} else {
+				parts = parts[1:]
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return false
+	}
+	switch first := parts[0].(type) {
+	case *syntax.Lit:
+		return diskName.MatchString(first.Value)
+	case *syntax.SglQuoted:
+		return diskName.MatchString(first.Value)
+	case *syntax.ParamExp:
+		if first.Param == nil || !d.disks[first.Param.Value] && (first.Exp == nil || first.Exp.Word == nil || !d.namesDisk(first.Exp.Word)) {
+			return false
+		}
+	case *syntax.CmdSubst:
+		if !d.listsDisks(first) {
+			return false
+		}
+	default:
+		return false
+	}
+	return !slices.ContainsFunc(parts[1:], func(part syntax.WordPart) bool {
+		lit, ok := part.(*syntax.Lit)
+		return ok && !aPartition.MatchString(lit.Value)
+	})
+}
+
+// listsDisks reports a part of a script in which a lister runs, or a command that is given
+// the name of a disk.
+func (d *decider) listsDisks(part syntax.Node) (found bool) {
+	syntax.Walk(part, func(node syntax.Node) bool {
+		call, ok := node.(*syntax.CallExpr)
+		if !ok || found {
+			return !found
+		}
+		program := true
+		for _, w := range call.Args {
+			text, _ := literal(unslashed(w.Parts), false)
+			name := text[strings.LastIndexByte(text, '/')+1:]
+			found = found || program && listers[name] || diskName.MatchString(text)
+			if param, ok := leadingParam(w); ok {
+				found = found || d.disks[param]
+			}
+			program = program && (setters[name] || name == "command" || strings.HasPrefix(text, "-"))
+		}
+		return !found
+	})
+	return found
+}
+
+// leadingParam gives the variable a word starts with.
+func leadingParam(w *syntax.Word) (string, bool) {
+	parts := w.Parts
+	if len(parts) > 0 {
+		if q, ok := parts[0].(*syntax.DblQuoted); ok {
+			parts = q.Parts
+		}
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	p, ok := parts[0].(*syntax.ParamExp)
+	if !ok || p.Param == nil {
+		return "", false
+	}
+	return p.Param.Value, true
+}
+
+// holdDisks notes, before a script is judged, the variables it gives the name of a disk.
+func (d *decider) holdDisks(file *syntax.File) {
+	if d.disks == nil {
+		d.disks = map[string]bool{}
+	}
+	// reads notes what read and mapfile fill in a part of the script that is fed such names.
+	reads := func(part syntax.Node) {
+		syntax.Walk(part, func(node syntax.Node) bool {
+			if call, ok := node.(*syntax.CallExpr); ok && len(call.Args) > 0 {
+				if name, _ := literal(unslashed(call.Args[0].Parts), false); name == "read" || name == "mapfile" || name == "readarray" {
+					for _, w := range call.Args[1:] {
+						if text, ok := literal(w.Parts, false); ok && syntax.ValidName(text) {
+							d.disks[text] = true
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	syntax.Walk(file, func(node syntax.Node) bool {
+		switch x := node.(type) {
+		case *syntax.Assign:
+			if x.Name == nil {
+				break
+			}
+			if x.Value != nil && d.namesDisk(x.Value) || x.Array != nil && slices.ContainsFunc(x.Array.Elems, func(e *syntax.ArrayElem) bool { return e.Value != nil && d.namesDisk(e.Value) }) {
+				d.disks[x.Name.Value] = true
+			}
+		case *syntax.WordIter:
+			if x.Name != nil && slices.ContainsFunc(x.Items, d.namesDisk) {
+				d.disks[x.Name.Value] = true
+			}
+		case *syntax.BinaryCmd:
+			if (x.Op == syntax.Pipe || x.Op == syntax.PipeAll) && d.listsDisks(x.X) {
+				reads(x.Y)
+			}
+		case *syntax.Stmt:
+			if x.Cmd != nil && slices.ContainsFunc(x.Redirs, func(r *syntax.Redirect) bool {
+				text := ""
+				if r.Word != nil {
+					text, _ = literal(r.Word.Parts, false)
+				}
+				return r.Word != nil && (r.Op == syntax.RdrIn && diskName.MatchString(text) || r.Op != syntax.Hdoc && r.Op != syntax.DashHdoc && d.listsDisks(r.Word))
+			}) {
+				reads(x.Cmd)
+			}
+		}
+		return true
+	})
 }
 
 // copiedTo gives the file cp writes: its last operand, unless an option names a folder

@@ -59,3 +59,70 @@ func TestDecideDiskWrites(t *testing.T) {
 		{"cryptsetup that prints", "", "sudo cryptsetup luksDump /dev/fake0", "", "", ""},
 	})
 }
+
+// A disk whose name only shows once the command runs is not judged by a guess: the
+// command is refused until the name is written out. An image and a loop device are left
+// alone, and so is a command that only reads a disk.
+func TestDecideDisksPickedWhileItRuns(t *testing.T) {
+	l := newLab(t)
+	for _, command := range []string{
+		`sudo dd if=/dev/zero of="$(findmnt -no SOURCE /)" bs=1M count=200`,
+		`sudo dd if=image.iso "of=$(findmnt -no SOURCE /)"`,
+		`sudo mkfs.ext4 "$(findmnt -no SOURCE /)"`,
+		`sudo wipefs -a "$(lsblk -no PATH | head -n1)"`,
+		`sudo blkdiscard $(df / --output=source | tail -1)`,
+		`D=$(findmnt -no SOURCE /); sudo dd if=/dev/zero of=$D bs=1M`,
+		`D=$(sudo blkid -L data) && sudo mkfs.ext4 "$D"`,
+		`D=$(mount | awk '$3=="/"{print $1}'); sudo mkfs.ext4 "${D}"`,
+		`D=$(awk '$2=="/"{print $1}' /proc/mounts); sudo mkfs.ext4 "$D"`,
+		`D=$(readlink -f /dev/disk/by-id/ata-x); sudo sgdisk -Z "$D"`,
+		`D=$(findmnt -no SOURCE /); P=$(echo "$D" | sed 's/[0-9]*$//'); sudo wipefs -a "$P"`,
+		`for d in sdb sdc; do sudo wipefs -a /dev/$d; done`,
+		`for d in /dev/sdb /dev/sdc; do sudo wipefs -a "$d"; done`,
+		`for d in $(lsblk -dnpo NAME); do sudo wipefs -a "$d"; done`,
+		`lsblk -dno NAME | while read -r d; do sudo wipefs -a "/dev/$d"; done`,
+		`while read -r d _; do sudo mkfs.ext4 "$d"; done < <(lsblk -dnpo NAME,SIZE)`,
+		`while read -r d _; do sudo mkfs.ext4 "$d"; done < /proc/mounts`,
+		`mapfile -t DS < <(lsblk -dnpo NAME); sudo wipefs -a "${DS[0]}"`,
+		`mapfile -t DS < <(lsblk -dnpo NAME); for d in "${DS[@]}"; do sudo wipefs -a "$d"; done`,
+		`DS=(/dev/sdb /dev/sdc); sudo mdadm --create /dev/md0 "${DS[@]}"`,
+		`lsblk -dnpo NAME | xargs -n1 sudo wipefs -a`,
+		`lsblk -dno NAME | xargs -I{} sudo dd if=/dev/zero of=/dev/{} bs=1M count=1`,
+		`sudo wipefs -a /dev/sd*`,
+		`sudo mkfs.ext4 "${DISK:-/dev/sdb}"`,
+		`cat /dev/zero > "$(findmnt -no SOURCE /)"`,
+		`sudo tee "$(findmnt -no SOURCE /)" < /dev/zero`,
+		`sudo cp image.raw "$(findmnt -no SOURCE /)"`,
+		`sudo shred -n1 "$(findmnt -no SOURCE /)"`,
+		`ssh web-1 'sudo mkfs.ext4 $(findmnt -no SOURCE /data)'`,
+		`bash -c 'sudo mkfs.ext4 "$(findmnt -no SOURCE /)"'`,
+		`f() { sudo mkfs.ext4 "$D"; }; D=$(findmnt -no SOURCE /); f`,
+	} {
+		l.check(t, []decideCase{{"a disk picked while it runs", "", command, ruleDisk, "", "override"}})
+	}
+	for _, command := range []string{
+		`LOOP=$(sudo losetup -f --show disk.img); sudo mkfs.ext4 "$LOOP"`,
+		`sudo mkfs.ext4 "$(sudo losetup -f --show disk.img)"`,
+		`IMG=$(mktemp); truncate -s 1G "$IMG"; mkfs.ext4 "$IMG"`,
+		`dd if=/dev/zero of="$(mktemp)" bs=1M count=10`,
+		`dd if=/dev/zero of="$TMPDIR/blob" bs=1M count=10`,
+		`dd if="$(findmnt -no SOURCE /)" of=backup.img bs=1M`,
+		`D=$(findmnt -no SOURCE /); sudo dd if=$D of="$HOME/backup.img"`,
+		`D=$(findmnt -no SOURCE /); sudo smartctl -a "$D" > "$D.txt"`,
+		`D=$(findmnt -no SOURCE /); echo "$D" | tee disk.txt`,
+		`for d in $(lsblk -dno NAME); do sudo smartctl -a "/dev/$d" > "smart-$d.txt"; done`,
+		`for d in $(lsblk -dno NAME); do sudo smartctl -a "/dev/$d" | tee "$d.log"; done`,
+		`M=$(findmnt -no TARGET /data); echo ok > "$M/flag"`,
+		`df -h / | tail -1 | tee -a "$LOG"`,
+		`df -h > "$OUT"`,
+		`echo hi > "/dev/shm/$X"`,
+		`for n in 0 1; do sudo mkfs.ext4 "/dev/loop$n"; done`,
+		`sudo wipefs "$(findmnt -no SOURCE /)"`,
+		`sudo parted "$(findmnt -no SOURCE /)" print`,
+		`lsblk -dnpo NAME | xargs -n1 sudo smartctl -H`,
+		`sudo sfdisk -d "$(findmnt -no SOURCE /)" > table.txt`,
+		`FREE=$(df --output=avail / | tail -1); echo "$FREE" > free.txt`,
+	} {
+		l.check(t, []decideCase{{"no disk is written to", "", command, "", "", ""}})
+	}
+}
