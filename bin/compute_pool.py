@@ -2878,6 +2878,33 @@ def note_use(rows, t):
                                     "gpu": r["gpu_util"], "idle": r["idle_now"]}) + "\n" for r in rows))
 
 
+def tell_chat(session, subject, text):
+    """(the message is stored, why nobody will read it or None). `hov send` exits 0 for mail that only waits, and says nothing at all
+    about an id it does not know."""
+    hov = os.environ.get("COMPUTE_POOL_HOV") or "hov"
+    rc, out, err = run([hov, "ls", "--json"], timeout=60)
+    try:
+        known = rc == 0 and any(r.get("kind") == "session" and str(r.get("session_id")).startswith(session) for r in json.loads(out))
+    except (ValueError, AttributeError, TypeError):
+        rc, known = rc or 1, False
+    if rc != 0:
+        return False, f"hov did not list the chats: {last_line(err) or f'exit {rc}'}"
+    if not known:
+        return True, "no such chat on this host"
+    argv = [hov, "send", "--to", session, "--as", "compute-pool", "--json", "--subject", subject, "--", text]
+    if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        # hov may start the chat again, and a timer's unit takes everything it started with it when it ends
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *argv]
+    rc, out, err = run(argv, timeout=120)
+    if rc != 0:
+        return False, last_line(err) or f"exit {rc}"
+    try:
+        waits = [str(e.get("why")) for e in json.loads(out)["reach"] if e.get("action") != "restarted"]
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return True, "hov did not say who reads it"
+    return True, f"the chat does not run, and the message waits for it ({waits[0]})" if waits else None
+
+
 def tell_idle(rows, venues, send=False):
     """(running vast rentals that do nothing at this look, errors). With `send`, the load of each one is written down, and the chat
     that rented an idle one gets a message, which also starts a chat that has ended. Nothing is ended here: only the chat knows
@@ -2886,53 +2913,63 @@ def tell_idle(rows, venues, send=False):
     on_vast = {v["name"]: v for v in venues if v["adapter"] == "vast"}
     rows = [r for r in rows if r["venue"] in on_vast and r["state"] == "running"]
     count_threads(rows, venues)
+    for r in rows:
+        if r["idle_now"] and r["load_from"] != "machine":  # vast has read 0% for machines whose every thread was busy
+            r["idle_now"] = None
     idle, errors = [r for r in rows if r["idle_now"]], []
     if not send:
         return idle, errors
     t, kept = int(now()), sets.root().parent / "idle.json"
     try:
-        before = json.loads(kept.read_text(encoding="utf-8"))
-        before = before if isinstance(before, dict) else {}
-    except (OSError, ValueError):
-        before = {}
-    spells = {}
+        before = json.loads(kept.read_text(encoding="utf-8")).items()
+    except (OSError, ValueError, AttributeError):
+        before = ()
+    # what no sweep has seen idle for an hour starts over; what this one could not read stays as it was
+    spells = {k: s for k, s in before if isinstance(s, dict) and _reading(s.get("since")) and _reading(s.get("seen")) and t - s["seen"] <= 3600}
     for r in rows:
-        key = f"{r['venue']} {r['id']}"
-        old = before.get(key)
-        old = old if isinstance(old, dict) and _reading(old.get("since")) else None
+        key = r["spell"] = f"{r['venue']} {r['id']}"
         if r["idle_now"]:
-            spells[key] = old or {"since": t}
-        elif r["idle_now"] is None and old:  # the machine did not say, so the spell neither ends nor grows
-            spells[key] = old
-    due = [(r, spells[f"{r['venue']} {r['id']}"]) for r in idle if not r.get("set")]  # a set stops its idle machines itself
-    due = [(r, spell) for r, spell in due if t - spell["since"] >= IDLE_SPELL and t - (spell.get("told") or 0) >= IDLE_AGAIN]
-    for _ in range(2 if due else 0):
-        time.sleep(LOOK_GAP)
-        with ThreadPoolExecutor(max_workers=16) as workers:
-            said = list(workers.map(lambda d: ask_threads(on_vast[d[0]["venue"]], d[0]["id"], d[0].get("ssh_urls") or ()), due))
-        due = [d for d, a in zip(due, said) if a and a[0] < 0.5 and a[1] == 0]
-    for r, spell in due:
-        what = (f"{r['venue']} {r['id']} ({r['what']}, {r['cpu_cores_effective'] or 0:g} threads, ${r['usd_per_hour'] or 0:.2f}/h, "
-                f"owner {r['owner'] or 'not labelled'})")
-        if not r["session"]:
-            spell["told"] = t
-            errors.append(f"{what} is idle since {iso(spell['since'])}, and its label names no chat to tell")
-            continue
-        text = (f"Your rental {what} has done nothing since about {iso(spell['since'])}: no thread at work and GPU 0% at each clean-up "
-                f"run that could read it, and in two more looks {LOOK_GAP:g} seconds apart just now. If its next work starts within minutes, leave it. "
-                f"If not, bring home what is only there and end it: vastai destroy instance {r['id']} -y. This message is automatic and "
-                "needs no answer.")
-        rc, _, err = run([os.environ.get("COMPUTE_POOL_HOV") or "hov", "send", "--to", r["session"], "--as", "compute-pool",
-                          "--subject", f"Your rental {r['id']} is idle", "--", text], timeout=60)
-        if rc == 0:
-            spell["told"] = r["told"] = t
-        else:
-            errors.append(f"could not tell chat {r['session']} that {what} is idle: {last_line(err) or f'exit {rc}'}")
+            spells[key] = {"since": t, **spells.get(key, {}), "seen": t}
+        elif r["idle_now"] is False:
+            spells.pop(key, None)
+
+    def keep():
+        try:
+            sets.write_json(kept, spells)
+        except OSError as exc:
+            errors.append(f"{kept} cannot be written, so nobody is told of an idle machine: {exc}")
+            return False
+        return True
     try:
-        sets.write_json(kept, spells)
         note_use(rows, t)
     except OSError as exc:
         errors.append(f"what the rentals use could not be written down: {exc}")
+    if not keep():
+        return idle, errors
+    due = [r for r in idle if not r.get("set")  # a set stops its idle machines itself
+           and t - spells[r["spell"]]["since"] >= IDLE_SPELL and t - (spells[r["spell"]].get("told") or 0) >= IDLE_AGAIN]
+    for _ in range(2 if due else 0):
+        time.sleep(LOOK_GAP)
+        with ThreadPoolExecutor(max_workers=16) as workers:
+            said = list(workers.map(lambda r: ask_threads(on_vast[r["venue"]], r["id"], r.get("ssh_urls") or ()), due))
+        due = [r for r, a in zip(due, said) if a and a[0] < 0.5 and a[1] == 0]
+    for r in due:
+        since = iso(spells[r["spell"]]["since"])
+        what = (f"{r['venue']} {r['id']} ({r['what']}, {r['cpu_cores_effective'] or 0:g} threads, ${r['usd_per_hour'] or 0:.2f}/h, "
+                f"owner {r['owner'] or 'not labelled'})")
+        stored, unread = True, "its label names no chat"
+        if r["session"]:
+            stored, unread = tell_chat(r["session"], f"Your rental {r['id']} is idle", (
+                f"Your rental {what} has done nothing since about {since}: no thread at work and GPU 0% at each clean-up run that could "
+                f"read it, and in two more looks {LOOK_GAP:g} seconds apart just now. If its next work starts within minutes, leave it. "
+                f"If not, bring home what is only there and end it: vastai destroy instance {r['id']} -y. This message is automatic "
+                "and needs no answer."))
+        if stored:  # else the next sweep tries again
+            spells[r["spell"]]["told"] = t
+            keep()
+        r["told"] = unread is None
+        if unread:
+            errors.append(f"{what} is idle since {since}, and nobody was told: {unread}")
     return idle, errors
 
 
