@@ -257,6 +257,7 @@ docker --context prod exec a docker exec b curl -X DELETE localhost:9200/orders
 ssh prodbox wsl dropdb shop_test
 docker --context prod exec db psql -c 'DROP DATABASE shop_test'
 docker --context prod exec a docker run --rm b dropdb shop_test
+doppler run -- env DOCKER_HOST=ssh://prodbox docker exec db dropdb shop_test
 DOCKER_HOST=ssh://prodbox docker exec db sh -c 'export DOCKER_HOST=; redis-cli FLUSHDB'
 curl -sXDELETE https://api.example.com/v1/databases/d1
 glab api -XDELETE projects/123

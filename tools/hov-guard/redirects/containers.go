@@ -38,7 +38,7 @@ type container struct {
 var (
 	elsewhereDocker = regexp.MustCompile(`\b(DOCKER_HOST|DOCKER_CONTEXT|CONTAINER_HOST|CONTAINER_CONNECTION)=["']?([^\s"';&|)]*)`)
 	// What stands behind docker exec, -e DOCKER_HOST=... too, is for the program in the container.
-	startsInside = regexp.MustCompile(`\s(?:exec|run|create)\s`)
+	startsInside = regexp.MustCompile(`(?s)\b(?:docker|podman|nerdctl)(?:-compose)?\s(?:.*?\s)??(?:exec|run|create)\s`)
 	// The contexts that Docker's own installs make, and the addresses of a server that is here.
 	dockerHere = regexp.MustCompile(`^(?:|default|desktop-linux|desktop-windows|rancher-desktop|orbstack|colima(?:-.*)?|rootless|podman-machine-default(?:-root)?|(?:unix|npipe|fd)://.*|tcp://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?)$`)
 	// -itv ~/x:/x is -i -t -v ~/x:/x.
@@ -74,7 +74,7 @@ func (d *decider) container(run running, words int, holds bool, sh *shell) *cont
 	set := map[string]string{}
 	before := run.set
 	if at := startsInside.FindStringIndex(strings.TrimPrefix(before, sh.env)); at != nil {
-		before = before[:len(before)-len(strings.TrimPrefix(before, sh.env))+at[0]]
+		before = before[:len(before)-len(strings.TrimPrefix(before, sh.env))+at[1]]
 	}
 	for _, said := range elsewhereDocker.FindAllStringSubmatch(before, -1) { // the last one counts
 		set[said[1]] = said[2]
