@@ -133,6 +133,12 @@ func TestDecideDisksPickedWhileItRuns(t *testing.T) {
 		`sudo mkfs.ext4 "$(df --output=source /srv | tail -1)"`,
 		`D=$(sudo grub-probe -t device /); sudo mkfs.ext4 "$D"`,
 		`cat z.img > "/dev/$(lsblk -dno NAME | tail -1)"`,
+		`D=$(grep -v tmpfs /proc/mounts | head -1 | cut -d' ' -f1); sudo mkfs.ext4 "$D"`,
+		`D=$(grep -v '^#' /etc/fstab | awk '$2=="/data"{print $1}'); sudo wipefs -a "$D"`,
+		`grep -v tmpfs /proc/mounts | while read -r d rest; do sudo wipefs -a "$d"; done`,
+		`find /dev -name 'sd?' | while read -r d; do sudo wipefs -a "$d"; done`,
+		`find /dev -name 'nvme?n1' | xargs -n1 sudo blkdiscard -f`,
+		`for d in $(find /dev -maxdepth 1 -name 'sd*'); do sudo dd if=/dev/zero of="$d"; done`,
 	} {
 		l.check(t, []decideCase{{"a disk picked while it runs", "", command, ruleDisk, "", "override"}})
 	}
@@ -186,6 +192,8 @@ func TestDecideDisksPickedWhileItRuns(t *testing.T) {
 		`echo hi > "/dev/$TTY"`,
 		`lsblk -dnpo NAME,SIZE | while read -r dev size; do echo "$dev" > "$size"; done`,
 		`mkfs.ext4 -L "$(findmnt -no LABEL /srv)" disk.img`,
+		`find /dev -name 'ttyACM*' | while read -r p; do echo AT | sudo tee "$p"; done`,
+		`find . -name 'sd*' | while read -r f; do shred -u "$f"; done`,
 	} {
 		l.check(t, []decideCase{{"no disk is written to", "", command, "", "", ""}})
 	}

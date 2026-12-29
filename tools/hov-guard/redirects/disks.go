@@ -316,21 +316,24 @@ func (d *decider) prints(part syntax.Node) (what diskHeld, column int) {
 				if printed, at := listsDisks(run); printed > what {
 					what, column = printed, at
 				}
-			} else if !passers[run.name] || strings.HasSuffix(run.name, "grep") && slices.ContainsFunc(run.args, leavesOut) {
+			} else if !passers[run.name] {
 				break
 			}
+			but := strings.HasSuffix(run.name, "grep") && slices.ContainsFunc(run.args, leavesOut)
+			inDev := run.name == "find" && slices.ContainsFunc(run.args, func(a word) bool { return a.text == "/dev" || a.text == "/dev/" })
 			for _, w := range run.raw {
 				given := otherwise
 				if parts := flat(w); len(parts) > 0 {
 					switch first := parts[0].(type) {
 					case *syntax.Lit:
 						switch {
-						case strings.HasPrefix(first.Value, "/") && spareName.MatchString(first.Value):
-							given = spareDisk
-						case diskName.MatchString(first.Value) || first.Value == "/dev/" && len(parts) > 1:
-							given = namedDisk
 						case diskTable.MatchString(first.Value):
 							given = mayBeDisk
+						case but: // what grep -v is given is what it leaves out
+						case strings.HasPrefix(first.Value, "/") && spareName.MatchString(first.Value):
+							given = spareDisk
+						case diskName.MatchString(first.Value) || first.Value == "/dev/" && len(parts) > 1 || inDev && diskName.MatchString("/dev/"+first.Value):
+							given = namedDisk
 						}
 					case *syntax.ParamExp:
 						if first.Param != nil {
@@ -352,7 +355,7 @@ func (d *decider) prints(part syntax.Node) (what diskHeld, column int) {
 	return what, column
 }
 
-// leavesOut reports grep -v: what it is given is what it does not print.
+// leavesOut reports grep -v.
 func leavesOut(a word) bool {
 	return a.text == "--invert-match" || len(a.text) > 1 && a.text[0] == '-' && a.text[1] != '-' && strings.Contains(a.text, "v")
 }
