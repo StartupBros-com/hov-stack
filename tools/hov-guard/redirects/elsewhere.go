@@ -122,7 +122,7 @@ func (d *decider) supabase(run running, input shellInputData) {
 			continue
 		}
 		if address, rest, ok := valueOption(args, "--db-url"); ok {
-			if onThisMachine(address) {
+			if onThisMachine(address) && !d.remotely() {
 				t.here = true
 			} else {
 				t.remote = true
@@ -288,7 +288,7 @@ var (
 // goesAway reports that a database client goes to a server on another machine because it runs
 // there or by what is set around it, or that nobody can say. named: it is told a server.
 func (d *decider) goesAway(run running, named bool) bool {
-	if run.away {
+	if d.remotely() {
 		return true
 	}
 	set := map[string]string{}

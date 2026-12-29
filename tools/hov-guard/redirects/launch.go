@@ -213,9 +213,11 @@ func (d *decider) starts(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *s
 	in.cwd = run.cwd
 	next := running{cwd: run.cwd, skip: cmp.Or(run.skip, how.skip), piped: run.piped, inside: true, other: run.other, away: run.away, boxed: run.boxed || how.box}
 	if next.boxed {
-		defer func(box bool, in *container, purpose []string) { d.box, d.within, d.purpose = box, in, purpose }(d.box, d.within, d.purpose)
+		defer func(box, apart bool, in *container, purpose []string) {
+			d.box, d.apart, d.within, d.purpose = box, apart, in, purpose
+		}(d.box, d.apart, d.within, d.purpose)
 		if d.box = true; how.box {
-			d.within = nil
+			d.apart, d.within = d.remotely(), nil
 		}
 	}
 	if d.launched == nil {

@@ -671,7 +671,7 @@ func (d *decider) provider(run running, input shellInputData) {
 	if p.sql != "" && (p.sql == "-" || l.follows(p.sql) > 0) && (p.sqlWith == "" || l.has(p.sqlWith)) {
 		d.carries(l, input)
 	}
-	if l.rehearsed(p) || onThisMachine(l.value("--endpoint-url")) || local(name, run.set) {
+	if l.rehearsed(p) || !d.remotely() && (onThisMachine(l.value("--endpoint-url")) || local(name, run.set)) {
 		return
 	}
 	if at := l.follows("s3 sync"); name == "aws" && at > 0 && l.has("--delete") && len(l.words) == at+2 {
@@ -863,8 +863,8 @@ func (d *decider) kubectl(st *syntax.Stmt, c *syntax.CallExpr, run running, sh *
 		if k := slices.Index(args, "--"); k > i {
 			away := !d.kubectlHere(run, readLine(args[:k], valued))
 			d.served(run, args[k+1:], input, away)
-			defer func(was bool) { d.away = was }(d.away)
-			d.away = d.away || away
+			defer func(was, apart bool) { d.away, d.apart = was, apart }(d.away, d.apart)
+			d.away, d.apart = d.away || away, d.apart || away
 			run.away = d.away
 			if k+1 < len(args) && !served(args[k+1]) {
 				var in *container
@@ -941,13 +941,15 @@ func (d *decider) served(run running, args []string, input shellInputData, away 
 	if len(args) == 0 {
 		return
 	}
+	defer func(was bool) { d.apart = was }(d.apart)
+	d.apart = d.apart || away
 	switch tool := filepath.Base(args[0]); {
 	case isSQLClient(tool):
 		a := assessment{strictSQL: true, sent: func(named bool) bool { return away || d.goesAway(run, named) }}
 		a.sql(tool, args[1:], input)
 		d.lost(a)
 	case redisClients[tool]:
-		d.redis(args[1:], input, away)
+		d.redis(args[1:], input, d.remotely())
 	case tool == "mongosh" || tool == "mongo":
 		d.mongo(run, tool, args[1:], input)
 	case providers[tool] != nil && providers[tool].sql == "-":
@@ -1018,7 +1020,7 @@ var (
 // redisKeys refuses deleting every key that xargs hands over, which is FLUSHDB one key at a time.
 func (d *decider) redisKeys(run running) {
 	l := readLine(d.spelled(run), strings.Fields(redisValued))
-	if len(l.words) == 0 || !strings.EqualFold(l.words[0], "del") && !strings.EqualFold(l.words[0], "unlink") || !d.away && redisHere(l) {
+	if len(l.words) == 0 || !strings.EqualFold(l.words[0], "del") && !strings.EqualFold(l.words[0], "unlink") || !d.remotely() && redisHere(l) {
 		return
 	}
 	d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused, "This deletes every key in a database of a Redis server on another machine.", askFirst)
@@ -1046,7 +1048,7 @@ func (d *decider) mongo(run running, tool string, args []string, input shellInpu
 				address = word
 			}
 		}
-		if (address != "" || d.away) && l.has("--drop") && !l.has("--help --dryRun") && !onThisMachine(address) {
+		if (d.remotely() || address != "" && !onThisMachine(address)) && l.has("--drop") && !l.has("--help --dryRun") {
 			d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused, "`mongorestore --drop` deletes each collection of a hosted database before it puts the older one in its place.", askFirst)
 		}
 		return
@@ -1073,7 +1075,7 @@ func (d *decider) mongo(run running, tool string, args []string, input shellInpu
 	if len(l.words) > 0 {
 		name = l.words[0]
 		if _, address, ok := strings.Cut(name, "://"); ok {
-			here = onThisMachine(name) && !d.away
+			here = onThisMachine(name) && !d.remotely()
 			_, name, _ = strings.Cut(address, "/")
 			name, _, _ = strings.Cut(name, "?")
 		}

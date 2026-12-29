@@ -139,6 +139,10 @@ func (a *assessment) compose(args []string, input shellInputData) bool {
 			args = rest
 			continue
 		}
+		if _, rest, ok := valueOption(args, "-c", "--context", "-H", "--host"); ok && verb == "" { // docker-compose has Docker's own
+			args = rest
+			continue
+		}
 		arg := args[0]
 		switch {
 		case arg == "--dry-run=false", arg == "--compatibility", arg == "--all-resources":

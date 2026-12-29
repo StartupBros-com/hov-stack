@@ -116,7 +116,7 @@ const removesData = "The database client was given a DROP, TRUNCATE or unfiltere
 // Ask only the SQL consumer about this invocation. In particular, neither
 // an unknown input nor an unrelated Docker loss is grounds for refusal.
 // It gives how many of the last words are a command that runs inside a container.
-func (d *decider) database(run running, input shellInputData) (inside int) {
+func (d *decider) database(run running, input shellInputData, sh *shell) (inside int) {
 	if run.piped { // xargs consumes the input itself and builds a new argv.
 		return 0
 	}
@@ -134,12 +134,16 @@ func (d *decider) database(run running, input shellInputData) (inside int) {
 		return ok && !run.away && !ofTheRun(run.cwd, file) && d.where.Temporary(filepath.Clean(full))
 	}, sent: func(named bool) bool { return d.goesAway(run, named) }}
 	if tool := dockerLike[run.name]; tool != "" {
+		defer func(was bool) { d.apart = was }(d.apart)
+		d.apart = d.apart || d.container(run, 0, true, sh).far
 		a.docker(tool, args, input)
 	} else {
 		a.sql(run.name, args, input)
 	}
 	d.lost(a)
-	d.served(run, a.inside, a.fed, d.away)
+	if len(a.inside) > 0 {
+		d.served(run, a.inside, a.fed, d.remotely())
+	}
 	return len(a.inside)
 }
 
@@ -156,9 +160,10 @@ func (d *decider) boxed(st *syntax.Stmt, c *syntax.CallExpr, run running, words 
 	}
 	at := len(run.args) - words
 	name := path.Base(run.args[at].text)
-	defer func(was func() bool, box bool, in *container, purpose []string) {
-		contained, d.box, d.within, d.purpose = was, box, in, purpose
-	}(contained, d.box, d.within, d.purpose)
+	defer func(was func() bool, box, apart bool, in *container, purpose []string) {
+		contained, d.box, d.apart, d.within, d.purpose = was, box, apart, in, purpose
+	}(contained, d.box, d.apart, d.within, d.purpose)
+	d.apart = d.remotely() // docker --context prod exec a docker exec b ...
 	contained, d.box, d.within = func() bool { return true }, true, within
 	in := *sh
 	in.depth++

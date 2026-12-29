@@ -230,6 +230,35 @@ curl -X DELETE "https://${ALGOLIA_APP_ID}.algolia.net/1/indexes/products"
 psql "$DATABASE_URL" -c "DROP TABLE test_results"
 curl -XDELETE https://es.example.com:9200/logs
 curl -XDELETE es.example.com:9200/logs
+curl -X DELETE https://es.example.com:9200/_data_stream/logs-app
+ssh prodbox 'curl -X DELETE localhost:9200/orders'
+ssh prodbox 'curl -X DELETE http://127.0.0.1:7700/indexes/products'
+ssh prodbox "curl -X DELETE http://localhost:8000/api/v1/projects/shop"
+ssh prodbox "python3 -c 'import requests; requests.delete(\"http://localhost:6333/collections/docs\")'"
+kubectl exec -n shop es-0 -- curl -X DELETE localhost:9200/orders
+docker --context prod exec es curl -X DELETE localhost:9200/orders
+ssh prodbox 'kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic orders'
+ssh prodbox 'nats --server nats://localhost stream rm ORDERS -f'
+ssh prodbox 'aws --endpoint-url http://localhost:9000 s3 rb s3://uploads --force'
+ssh prodbox 'VAULT_ADDR=http://127.0.0.1:8200 vault secrets disable kv'
+ssh prodbox 'mongorestore --uri mongodb://localhost --drop dump'
+ssh prodbox 'supabase db reset --db-url postgresql://postgres:postgres@127.0.0.1:54322/postgres'
+wsl ssh prodbox 'curl -X DELETE localhost:9200/orders'
+ssh prodbox wsl curl -X DELETE localhost:9200/orders
+wsl kubectl --context prod-eks exec es-0 -- curl -X DELETE localhost:9200/orders
+docker --context prod exec redis redis-cli FLUSHDB
+docker --context prod exec redis sh -c 'redis-cli --scan | xargs redis-cli unlink'
+docker --context prod exec m mongosh mongodb://localhost/shop_test --eval 'db.dropDatabase()'
+DOCKER_HOST=ssh://prodbox docker exec db dropdb app_test
+docker-compose --context prod exec es curl -X DELETE localhost:9200/orders
+docker-compose -H ssh://prodbox exec db dropdb app_test
+export DOCKER_HOST=ssh://prodbox; docker exec redis redis-cli FLUSHDB
+docker --context prod exec a docker exec b curl -X DELETE localhost:9200/orders
+ssh prodbox wsl dropdb shop_test
+docker --context prod exec db psql -c 'DROP DATABASE shop_test'
+docker --context prod exec a docker run --rm b dropdb shop_test
+doppler run -- env DOCKER_HOST=ssh://prodbox docker exec db dropdb shop_test
+DOCKER_HOST=ssh://prodbox docker exec db sh -c 'export DOCKER_HOST=; redis-cli FLUSHDB'
 curl -sXDELETE https://api.example.com/v1/databases/d1
 glab api -XDELETE projects/123
 gcloud secrets versions destroy 3 --secret=API_KEY
@@ -463,6 +492,30 @@ gcloud iam service-accounts delete "$ACCOUNT"
 databricks clusters delete 0923-164208-abcd1234
 curl -X DELETE http://localhost:9200/orders
 curl -X DELETE http://localhost:7700/indexes/products
+docker exec es curl -X DELETE localhost:9200/orders
+kubectl exec --context kind-dev es-0 -- curl -X DELETE localhost:9200/orders
+ssh prodbox 'curl -X DELETE localhost:9200/orders/_doc/12'
+ssh prodbox 'curl -X DELETE http://localhost:8000/sessions/42'
+ssh prodbox "HOV_GUARD_REMOVE=shop curl -X DELETE http://localhost:8000/api/v1/projects/shop"
+curl -X DELETE https://es.example.com:9200/_index_template/logs
+mongorestore --uri mongodb://localhost --drop dump
+wsl curl -X DELETE localhost:9200/orders
+wsl bash -c "aws --endpoint-url http://localhost:9000 s3 rb s3://uploads --force"
+wsl redis-cli FLUSHDB
+wsl docker exec es curl -X DELETE localhost:9200/orders
+docker exec redis sh -c 'redis-cli --scan | xargs redis-cli unlink'
+docker-compose -f dev.yml exec redis redis-cli FLUSHDB
+docker --context rootless exec es curl -X DELETE localhost:9200/orders
+podman --connection podman-machine-default exec es curl -X DELETE localhost:9200/orders
+docker -H tcp://[::1]:2375 exec es curl -X DELETE localhost:9200/orders
+docker exec -e DOCKER_HOST=tcp://docker:2375 db dropdb app_test
+docker.exe exec -e DOCKER_HOST=tcp://docker:2375 db dropdb app_test
+docker run --rm --env=DOCKER_HOST=tcp://docker:2375 alpine curl -X DELETE localhost:9200/orders
+export DOCKER_HOST=ssh://prodbox; docker ps; export DOCKER_HOST=; docker exec redis redis-cli FLUSHDB
+docker --context prod ps; curl -X DELETE localhost:9200/orders
+docker exec db psql -c 'DROP DATABASE shop_test'
+docker --context prod exec db ls; docker exec db dropdb shop_test
+wsl dropdb shop_test
 curl -X DELETE https://api.example.com/v1/projects/shop/members/42
 curl -X DELETE "https://api.sendgrid.com/v3/marketing/lists/$LIST_ID"
 curl -s https://api.linear.app/graphql -d '{"query":"mutation { issueUpdate(id: \"ENG-1\") { success } }"}'

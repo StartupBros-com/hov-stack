@@ -81,6 +81,8 @@ Most of that is on purpose, to stay out of the way. If you want it refused, use 
 
 That lead comes from about fifty packs for single services: search engines, backup tools, clouds, GitLab, queues. They cost little on the everyday work above: DCG stops 18 of those 97 ordinary commands without any packs, and 27 with all of them. They cost more once an agent works with hosted services, where it goes from 1 of 80 to 24.
 
+Could we take only the best of those packs? We asked DCG about every command again with one pack on at a time. 65 packs stop none of the 97 everyday commands. Added to hov-guard they would bring this list from 486 to 659. On our other test sets they would catch 5 of the 95 losses hov-guard misses, and stop 34 more ordinary commands. Those 65 would also have stopped 2,667 of 97,250 commands our own agents have run. Picking single rules is cheaper: 69 of DCG's rules win something here and never fired on an ordinary command or on our own history. They would bring this list to 619, and catch 2 of the 95. So most of DCG's lead is on the list it was written with. We read what those rules and packs would add and fixed the two real holes we found there: a data stream deleted on a search server elsewhere, and a delete that says `localhost` but runs on another machine.
+
 **cc-safety-net's.** 2,384 commands, without those it refuses for another reason than loss. 243 of the ones it calls dangerous take something here. Many are spellings of the same few commands. Its own 243 of 243 is what you would expect on its own tests, and what counts as ordinary here is its verdict too.
 
 | | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard |

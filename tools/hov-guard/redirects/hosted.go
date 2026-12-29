@@ -136,7 +136,7 @@ func (d *decider) migration(run running, set []*syntax.Assign, input shellInputD
 			args = append(args, "host="+host)
 		}
 	}
-	if slices.ContainsFunc(args, func(arg string) bool {
+	if !d.remotely() && slices.ContainsFunc(args, func(arg string) bool {
 		return localHost.MatchString(arg) || strings.Contains(arg, "://") && onThisMachine(arg)
 	}) {
 		return

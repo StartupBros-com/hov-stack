@@ -161,7 +161,7 @@ func (d *decider) folders(l line) string {
 		return ""
 	}
 	i := slices.IndexFunc(l.words, func(word string) bool {
-		return strings.Contains(word, "://") && !strings.HasPrefix(word, "file:") && !onThisMachine(word)
+		return strings.Contains(word, "://") && !strings.HasPrefix(word, "file:") && (d.remotely() || !onThisMachine(word))
 	})
 	if i < 0 {
 		return ""
@@ -218,14 +218,15 @@ func (d *decider) service(run running, name string, l line, spared []string) {
 	}) {
 		return
 	}
-	if local(name, run.set) {
+	home := !d.remotely()
+	if home && local(name, run.set) {
 		return
 	}
 	given := slices.Clone(l.words[min(used, len(l.words)):])
 	for _, o := range l.options {
 		given = append(given, o.value)
 	}
-	if slices.Contains(given, "help") || slices.ContainsFunc(given, here) || slices.ContainsFunc(l.words, here) {
+	if slices.Contains(given, "help") || home && (slices.ContainsFunc(given, here) || slices.ContainsFunc(l.words, here)) {
 		return
 	}
 	given = l.names(what, used)
@@ -262,7 +263,7 @@ func (d *decider) unlisted(run running) {
 	}
 	l := readLine(d.spelled(run), nil)
 	d.service(run, name, l, nil)
-	if !local(name, run.set) && !slices.ContainsFunc(l.words, here) && len(l.words) > 0 && !speaks[l.words[0]] {
+	if (d.remotely() || !local(name, run.set) && !slices.ContainsFunc(l.words, here)) && len(l.words) > 0 && !speaks[l.words[0]] {
 		d.handsSQL(l)
 	}
 }
@@ -326,6 +327,12 @@ func (l line) names(what string, used int) []string {
 }
 
 var idOption = set("id ids name names n identifier arn url key")
+
+// remotely reports that the command runs on another machine, over ssh or in a container
+// there: localhost is that machine then, and what it serves is no less than behind its name.
+func (d *decider) remotely() bool {
+	return d.apart || d.within != nil && d.within.far
+}
 
 // here reports an address on this machine.
 func here(address string) bool {
@@ -391,8 +398,8 @@ var goesWhole = map[string]*regexp.Regexp{
 }
 
 // addressed gives what a DELETE at this address ends and its name there, "" when it is one
-// record, or a service on this machine.
-func addressed(address string) (what, name string) {
+// record, or a service on this machine. away says that the request is sent from another one.
+func addressed(address string, away bool) (what, name string) {
 	_, rest, schemed := strings.Cut(address, "://")
 	if !schemed {
 		rest = address
@@ -405,7 +412,7 @@ func addressed(address string) (what, name string) {
 	if i := strings.LastIndexByte(host, elsewhere); i >= 0 && strings.Count(host[i+1:], ".") < 2 {
 		return "", ""
 	}
-	if host == "" || nearby(host) || strings.HasSuffix(host, "api.github.com") || strings.HasSuffix(host, "api.hetzner.cloud") {
+	if host == "" || !away && nearby(host) || strings.HasSuffix(host, "api.github.com") || strings.HasSuffix(host, "api.hetzner.cloud") {
 		return "", ""
 	}
 	parts := slices.DeleteFunc(strings.Split(below, "/"), func(part string) bool { return part == "" })
@@ -416,6 +423,9 @@ func addressed(address string) (what, name string) {
 	name = parts[n-1]
 	if n == 1 && searches.MatchString(host) && (name[0] != '_' || name == "_all") {
 		return "index", name
+	}
+	if n == 2 && parts[0] == "_data_stream" && searches.MatchString(host) {
+		return "data stream", name // with every index behind it
 	}
 	if what = thing(between.Split(strings.ToLower(name), -1)); what != "" && !strings.HasSuffix(name, "s") && (n == 1 || apiVersion.MatchString(parts[n-2])) {
 		return what, name // /v1/project
@@ -517,7 +527,7 @@ func mutated(text string) (call, what string) {
 func (d *decider) asksToEnd(run running, deletes bool, addresses, texts []string) {
 	if deletes {
 		for _, address := range addresses {
-			if what, name := addressed(address); what != "" {
+			if what, name := addressed(address, d.remotely()); what != "" {
 				given := []string{name}
 				if strings.ContainsRune(name, elsewhere) {
 					given = nil
@@ -527,7 +537,7 @@ func (d *decider) asksToEnd(run running, deletes bool, addresses, texts []string
 			}
 		}
 	}
-	if len(addresses) == 0 || slices.ContainsFunc(addresses, here) {
+	if len(addresses) == 0 || !d.remotely() && slices.ContainsFunc(addresses, here) {
 		return
 	}
 	for _, text := range texts {

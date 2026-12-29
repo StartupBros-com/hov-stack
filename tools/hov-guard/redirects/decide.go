@@ -97,7 +97,8 @@ type decider struct {
 	removal func(cwd string, operands []string, onPurpose string) keep.Verdict
 	timeout <-chan time.Time // when to stop waiting; nil is patience from now
 
-	away     bool               // the script runs on another machine: judge its paths as text
+	away     bool               // the script runs on another machine or inside WSL: judge its paths as text
+	apart    bool               // on another machine, where localhost is not this one; WSL shares it
 	sent     []*syntax.Redirect // over ssh, the redirections ssh itself was given
 	typed    string             // the whole command, as the agent wrote it
 	moves    *bool              // whether it may change the Kubernetes cluster in use, once asked
@@ -1317,7 +1318,7 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 		d.unlisted(run)
 	case isSQLClient(run.name) || dockerLike[run.name] != "":
 		input := d.input(st, sh)
-		inside := d.database(run, input)
+		inside := d.database(run, input, sh)
 		d.migration(run, c.Assigns, input, sh.over)
 		if !isSQLClient(run.name) {
 			if inside > 0 && !served(run.args[len(run.args)-inside].text) {
@@ -1418,7 +1419,7 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 		d.kubectl(st, c, run, sh)
 	case redisClients[run.name]:
 		input := d.input(st, sh)
-		d.redis(d.spelled(run), input, d.away)
+		d.redis(d.spelled(run), input, d.remotely())
 		if run.piped && input.pipe != nil && everyKey(sh.written(input.pipe)) {
 			d.redisKeys(run)
 		}
