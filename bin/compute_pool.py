@@ -2879,18 +2879,9 @@ def note_use(rows, t):
 
 
 def tell_chat(session, subject, text):
-    """(the message is stored, why nobody will read it or None). `hov send` exits 0 for mail that only waits, and says nothing at all
-    about an id it does not know."""
+    """(the message is stored, why nobody will read it or None). `hov send` exits 0 for mail that only waits, names in `reach` a chat
+    that will not read it now, and says nothing at all about an id it does not know."""
     hov = os.environ.get("COMPUTE_POOL_HOV") or "hov"
-    rc, out, err = run([hov, "ls", "--json"], timeout=60)
-    try:
-        known = rc == 0 and any(r.get("kind") == "session" and str(r.get("session_id")).startswith(session) for r in json.loads(out))
-    except (ValueError, AttributeError, TypeError):
-        rc, known = rc or 1, False
-    if rc != 0:
-        return False, f"hov did not list the chats: {last_line(err) or f'exit {rc}'}"
-    if not known:
-        return True, "no such chat on this host"
     argv = [hov, "send", "--to", session, "--as", "compute-pool", "--json", "--subject", subject, "--", text]
     if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
         # hov may start the chat again, and a timer's unit takes everything it started with it when it ends
@@ -2899,10 +2890,18 @@ def tell_chat(session, subject, text):
     if rc != 0:
         return False, last_line(err) or f"exit {rc}"
     try:
-        waits = [str(e.get("why")) for e in json.loads(out)["reach"] if e.get("action") != "restarted"]
+        reach = [(e.get("action"), str(e.get("why"))) for e in json.loads(out)["reach"]]
     except (ValueError, KeyError, AttributeError, TypeError):
         return True, "hov did not say who reads it"
-    return True, f"the chat does not run, and the message waits for it ({waits[0]})" if waits else None
+    if reach:
+        waits = [why for action, why in reach if action != "restarted"]
+        return True, f"the message waits until the chat's next turn ({waits[0]})" if waits else None
+    rc, out, err = run([hov, "ls", "--json", "--all"], timeout=60)  # without --all it leaves out the chats that have ended
+    try:
+        known = rc == 0 and any(r.get("kind") in ("session", "finished") and str(r.get("session_id")).startswith(session) for r in json.loads(out))
+    except (ValueError, AttributeError, TypeError):
+        known = False
+    return True, None if known else "hov lists no such chat on this host"
 
 
 def tell_idle(rows, venues, send=False):

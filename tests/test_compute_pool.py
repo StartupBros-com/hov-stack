@@ -1121,7 +1121,8 @@ class ComputePoolCLI(unittest.TestCase):
         hov.write_text(textwrap.dedent(f"""\
             #!/bin/sh
             if [ "$1" = ls ]; then
-              echo '[{{"kind": "mailbox", "session_id": null}}, {{"kind": "session", "session_id": "d37d5842-f2da"}}]'; exit
+              [ "$3" != --all ] || ended=', {{"kind": "finished", "session_id": "e0e0e0e0-f2da"}}'
+              echo '[{{"kind": "mailbox", "session_id": null}}, {{"kind": "session", "session_id": "d37d5842-f2da"}}'"$ended"']'; exit
             fi
             [ -z "$FAKE_HOV_FAILS" ] || {{ echo "mailbox locked" >&2; exit 1; }}
             printf "%s|" "$@" >> {self.sent}; echo >> {self.sent}
@@ -1188,25 +1189,28 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(looks, [None, True])
 
     def test_sweep_says_when_the_chat_of_an_idle_machine_cannot_hear(self):
-        # hov exits 0 for all of these: the mail is stored, and nobody reads it
-        for label, reach, why in ((self.CHAT, '{"action": "none", "why": "waiting"}', "the message waits for it (waiting)"),
-                                  (self.CHAT.replace("d37d5842", "deadbeef"), "", "no such chat on this host")):
-            with self.subTest(why):
+        # hov exits 0 for all of these: the mail is stored, and only `reach` and the list of chats say who reads it
+        ended = self.CHAT.replace("d37d5842", "e0e0e0e0")
+        for label, reach, why in ((self.CHAT, '{"action": "none", "why": "waiting"}', "waits until the chat's next turn (waiting)"),
+                                  (self.CHAT.replace("d37d5842", "deadbeef"), "", "hov lists no such chat on this host"),
+                                  (ended, '{"action": "restarted", "why": "restart"}', None), (ended, "", None)):
+            with self.subTest(label=label, reach=reach):
                 sweep = self.idle_sweeps()
                 (self.d / "state/compute-pool/idle.json").unlink(missing_ok=True)
                 self.write("vast_instances.json", [{**vast_row(1, label), **AT_REST}])
                 sweep(0, self.IDLE, "--apply")
-                rc, _, text = sweep(15, self.IDLE, "--apply", FAKE_HOV_REACH=reach)
-                self.assertEqual(rc, 1)
-                self.assertIn(why, text)
-                self.assertNotIn("told chat", text)
+                rc, sent, text = sweep(15, self.IDLE, "--apply", FAKE_HOV_REACH=reach)
+                self.assertEqual((rc, sent), (1 if why else 0, 1), text)
+                self.assertIn(f"nobody was told: the message {why}" if reach and why else f"nobody was told: {why}" if why else "told chat e0e0e0e0", text)
+                self.assertEqual("told chat" in text, not why)
                 self.assertEqual(sweep(30, self.IDLE, "--apply", FAKE_HOV_REACH=reach)[:2], (0, 0), "said once an hour, not at every sweep")
-        sweep = self.idle_sweeps()
-        (self.d / "state/compute-pool/idle.json").unlink()
-        self.write("vast_instances.json", [{**vast_row(1, self.CHAT), **AT_REST}])
-        sweep(0, self.IDLE, "--apply")
-        rc, told, text = sweep(15, self.IDLE, "--apply", FAKE_HOV_REACH='{"action": "restarted", "why": "restart"}')
-        self.assertEqual((rc, told), (0, 1), text)
+
+    def test_a_message_from_a_timer_starts_the_chat_outside_the_timers_unit(self):
+        # what a oneshot unit started ends with it (checked with systemd 2026-12-29)
+        with mock.patch.dict(os.environ, {"INVOCATION_ID": "x"}), mock.patch.object(pool.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                mock.patch.object(pool, "run", return_value=(0, '{"reach": [{"action": "restarted", "why": "restart"}]}', "")) as run:
+            self.assertEqual(pool.tell_chat("d37d5842", "s", "t"), (True, None))
+        self.assertEqual(run.call_args.args[0][:7], ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "hov"])
 
     def test_sweep_leaves_the_idle_machines_of_a_set_to_the_set(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"XDG_STATE_HOME": home}), \
