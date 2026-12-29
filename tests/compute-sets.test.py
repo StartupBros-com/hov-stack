@@ -1353,7 +1353,6 @@ class Room(unittest.TestCase):
         self.assertFalse(keeper({}, {"slots": 0}).waiting("b"))
 
     def test_an_answer_is_as_old_as_the_question(self):
-        from unittest import mock
         sys.path.insert(0, str(ROOT / "bin"))
         import compute_pool
         k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
