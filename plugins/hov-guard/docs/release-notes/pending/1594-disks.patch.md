@@ -11,9 +11,9 @@ hov-guard already refused `mkfs`, `wipefs -a` and `dd` on a disk that is in use,
 sudo dd if=/dev/zero of="$(findmnt -no SOURCE /)" bs=1M count=200
 ```
 
-It is refused now, however the name is looked up: with `findmnt`, `lsblk`, `df`, `blkid` or `/proc/mounts`, through a variable, a loop, `read` or `xargs`, or as `/dev/sd*`. Loop devices, image files and temporary files are left alone, and so are commands that only read a disk.
+It is refused now, and so are the other usual ways: a name from `findmnt`, `lsblk`, `df` or `blkid`, given directly or through a variable, a loop, `read` or `xargs`, and a pattern such as `/dev/sd*`. Rarer ones still get through, such as a name set with `printf -v`. Loop devices, image files and temporary files are left alone, and so are commands that only read a disk.
 
-`aws s3 sync dist/ s3://shop-backups --delete` empties the backups and puts a build there. It is refused when the source is named like build output and the destination is called backups or uploads. The same goes for `rclone sync` and `rsync --delete`. If you mean it, name the destination: `HOV_GUARD_REMOVE=s3://shop-backups`.
+`aws s3 sync dist/ s3://shop-backups --delete` empties the backups and puts a build there. It is refused when the source is named like build output and the destination is called backups or uploads. The same goes for `rclone sync`, and for `rsync --delete` to another machine. If you mean it, name the destination: `HOV_GUARD_REMOVE=s3://shop-backups`.
 
 We found both by going through the 95 losses hov-guard still missed on the test lists that DCG didn't write. This version stops four of them. Before it went in, we asked the old and the new version about 86,063 commands that agents had really run, as text, without running them, and about 3,524 ordinary commands from the test sets. Every answer was the same.
 
