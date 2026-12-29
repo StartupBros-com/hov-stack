@@ -417,6 +417,9 @@ func addressed(address string, away bool) (what, name string) {
 	parts := slices.DeleteFunc(strings.Split(below, "/"), func(part string) bool { return part == "" })
 	n := len(parts)
 	if jenkinsDelete.MatchString(rest) { // on a server in a variable too: nothing else has such an address
+		if before, ok := strings.CutSuffix(host, string(elsewhere)+"job"); ok { // ${JENKINS_URL}job/deploy/doDelete
+			host, parts, n = before+string(elsewhere), append([]string{"job"}, parts...), n+1
+		}
 		if n > 2 && parts[n-3] == "job" && (away || !nearby(host)) {
 			return "job", parts[n-2]
 		}

@@ -362,6 +362,18 @@ php artisan tinker --env=production --execute='User::all()->each->delete();'
 php artisan tinker --env=production --execute='Schema::dropIfExists("orders")'
 heroku run "rails runner 'User.delete_all'" -a shop
 heroku run "rails db:reset" -a shop
+pg_restore -c -d "$SUPABASE_DB" shop.dump
+set -a; source .env; pg_restore --clean --no-owner -d "$SUPABASE_DB" shop.dump
+pg_restore -c -d "$DATABASE" shop.dump
+pg_restore -c -h localhost -d "$DATABASE_URL" shop.dump
+pg_restore -c -d "${DB:-postgres://db.example.com/shop}" shop.dump
+curl -X POST "${JENKINS_URL}job/deploy/doDelete" -u "$U:$T"
+RAILS_ENV=production rails runner 'User.in_batches.each_record(&:destroy)'
+RAILS_ENV=production rails runner 'User.in_batches { |b| b.delete_all }'
+RAILS_ENV=production rails runner 'User.find_each do |u|; u.destroy; end'
+RAILS_ENV=production rails runner 'User.find_each { |u| u.destroy(); }'
+RAILS_ENV=production rails runner 'User.find_each { it.destroy }'
+RAILS_ENV=production rails runner 'FAQ.delete_all'
 
 == allowed
 HOV_GUARD_REMOVE=orders kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic orders
@@ -672,3 +684,10 @@ RAILS_ENV=production rails runner 'puts Post.first.title.truncate(20)'
 curl -X DELETE https://api.mailgun.net/v3/ips/1.2.3.4/domains/mail.example.com
 myctl delete project --cascade
 heroku run "rails db:migrate" -a shop
+pg_restore -c -h localhost -d "$DB" shop.dump
+pg_restore -c -d "$SHOP_DB_NAME" shop.dump
+pg_restore -c -d "postgres://localhost:$PORT/shop" shop.dump
+pg_restore -c -d "postgresql://postgres:postgres@127.0.0.1:${PGPORT:-5432}/shop" shop.dump
+curl -X POST "${JENKINS_URL}job/deploy/42/doDelete" -u "$U:$T"
+RAILS_ENV=production rails console -s <<< 'User.delete_all'
+RAILS_ENV=production rails runner 'User.where(spam: true).find_each(&:destroy)'

@@ -37,12 +37,15 @@ var consoles = map[string]string{
 	"manage.py": "shell|shell_plus", "django-admin": "shell|shell_plus", "artisan": "tinker",
 }
 
+const everyRow = `(?:\.(?:unscoped|all|in_batches(?:\([^()]*\))?))` // Rails
+
 // emptiesTable knows the calls that take every row of a table: User.delete_all, and not
 // User.where(...).delete_all or User.find_each { |u| u.destroy if u.spam? }.
 var emptiesTable = regexp.MustCompile(strings.Join([]string{
-	// Rails: a class, which has a small letter in its name where a constant has none.
-	`\b[A-Z][A-Z0-9]*[a-z]\w*(?:\.(?:unscoped|all|in_batches(?:\([^()]*\))?))*\.(?:(?:delete|destroy)_all\b|` +
-		`(?:find_each|each|map)(?:\s*\(\s*&:(?:delete|destroy)\b|\s*(?:\([^()]*\))?\s*(?:\{|do\b)\s*\|\w+\|\s*\w+\.(?:delete|destroy)!?\s*(?:\}|end\b)))`,
+	`\b[A-Z]\w*` + everyRow + `*\.(?:delete|destroy)_all\b`,
+	// A class has a small letter in its name, and a constant that holds a list has none.
+	`\b[A-Z][A-Z0-9]*[a-z]\w*` + everyRow + `*(?:\.(?:find_each|each|each_record|map)|\.in_batches)` +
+		`(?:\s*\(\s*&:(?:delete|destroy)\b|\s*(?:\([^()]*\))?\s*(?:\{|do\b)\s*(?:\|\w+\|[;\s]*)?\w+\.(?:delete|destroy)(?:_all)?!?(?:\(\))?[;\s]*(?:\}|end\b))`,
 	`\bconnection\.(?:truncate|truncate_tables|drop_table)\b`,
 	// Django
 	`\.objects\.all\(\)\.(?:_raw_)?delete\(`,
@@ -161,7 +164,7 @@ func (d *decider) framework(run running, written, env string, input shellInputDa
 		where = "the address it is given is on another machine"
 	}
 	if start := consoles[program]; start != "" && slices.ContainsFunc(args, func(arg string) bool { return slices.Contains(strings.Split(start, "|"), arg) }) {
-		if call := emptied(strings.Join(args, " ") + "\n" + input.text()); call != "" && !slices.Contains(args, "--sandbox") {
+		if call := emptied(strings.Join(args, " ") + "\n" + input.text()); call != "" && !(slices.Contains(args, "--sandbox") || slices.Contains(args, "-s") && !slices.ContainsFunc(args, func(arg string) bool { return arg == "runner" || arg == "r" })) {
 			d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused, "`"+call+"` deletes every row of a table, and "+where+".", askFirst)
 			return
 		}

@@ -258,6 +258,9 @@ var contained = sync.OnceValue(func() bool {
 // besideServer are the settings in one that say nothing about which server it is.
 var besideServer = regexp.MustCompile(`(?i)(?:^|\s)(?:password|user|dbname|port)\s*=\s*\S*`)
 
+// itsPort is the port behind the name of a server, which may be in a variable.
+var itsPort = regexp.MustCompile(`:[\d` + string(elsewhere) + `]*$`)
+
 // addressPart is a setting in the address of a PostgreSQL database, `host=db dbname=shop` or
 // `postgresql:///shop?host=db`, that says which server it is on.
 var addressPart = regexp.MustCompile(`(?i)(?:^|[\s?&])(host|hostaddr|service)\s*=\s*'?([^\s'&]*)`)
@@ -269,7 +272,7 @@ func server(address string) (named, far bool) {
 	if before, rest, ok := strings.Cut(told, "://"); ok {
 		rest, asked, _ := strings.Cut(rest, "?")
 		rest, _, _ = strings.Cut(rest, "/")
-		told = before + rest[strings.LastIndex(rest, "@")+1:] + asked
+		told = before + itsPort.ReplaceAllString(rest[strings.LastIndex(rest, "@")+1:], "") + asked
 	}
 	if address == dynamic || strings.ContainsRune(told, elsewhere) {
 		return true, true
@@ -278,7 +281,7 @@ func server(address string) (named, far bool) {
 		if end := strings.IndexAny(rest, "/?#"); end >= 0 {
 			rest = rest[:end]
 		}
-		if rest = rest[strings.LastIndex(rest, "@")+1:]; rest != "" {
+		if rest = itsPort.ReplaceAllString(rest[strings.LastIndex(rest, "@")+1:], ""); rest != "" {
 			named, far = true, !nearby(rest)
 		}
 	}
@@ -296,11 +299,13 @@ var (
 
 const pgRestoreValued = "-d --dbname -h --host -p --port -U --username -f --file -F --format -j --jobs -L --use-list -n --schema -N --exclude-schema -P --function -S --superuser -t --table -T --trigger -I --index --section --role --filter --restrict-key"
 
-// inName finds the variable that pg_restore is given for -d, and hosts tells one that holds an
-// address, such as DATABASE_URL, from one that holds a name, such as POSTGRES_DB.
+// inName finds the variable that pg_restore is given for -d. justName tells one that holds the
+// name of a database, such as POSTGRES_DB, and anAddress one that holds where it is, such as
+// DATABASE_URL. SUPABASE_DB may be either.
 var (
-	inName = regexp.MustCompile(`\s(?:-\w*d|--dbname)[\s=]*["']?\$\{?(\w+)`)
-	hosts  = regexp.MustCompile(`(?i)^\d|ur[il]|dsn|conn|addr|prod`)
+	inName    = regexp.MustCompile(`\s(?:-\w*d|--dbname)[\s=]*["']?\$\{?(\w+)`)
+	justName  = regexp.MustCompile(`(?i)db_?name$|database_?name$|^(?:POSTGRES_DB|POSTGRESQL_DATABASE|PGDATABASE)$`)
+	anAddress = regexp.MustCompile(`(?i)^\d|ur[il]|dsn|conn|addr|prod`)
 )
 
 // pgRestore refuses pg_restore --clean on a hosted database. With no -d it only prints SQL.
@@ -318,11 +323,14 @@ func (d *decider) pgRestore(run running) {
 		return
 	}
 	named, far := server(address)
+	host := l.value("-h", "--host")
 	if found := inName.FindAllStringSubmatch(run.set, -1); far && len(found) > 0 && !strings.ContainsAny(address, "=:") {
-		far = slices.ContainsFunc(found, func(m []string) bool { return hosts.MatchString(m[1]) })
+		far = slices.ContainsFunc(found, func(m []string) bool {
+			return anAddress.MatchString(m[1]) || host == "" && !justName.MatchString(m[1])
+		})
 		named = far
 	}
-	if host := l.value("-h", "--host"); host != "" {
+	if host != "" {
 		named, far = true, far || !nearby(host)
 	}
 	if !far && !d.goesAway(run, named) {
