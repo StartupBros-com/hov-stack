@@ -2514,7 +2514,7 @@ def posted_charges(venue, dates):
 
 
 def recent_usage(chosen, dates, errors):
-    usage = {"from": dates[0], "through": dates[-1], "venues": {}, "unsupported": []}
+    usage = {"from": dates[0], "through": dates[-1], "venues": {}, "unsupported": [], "recorded_use": recorded_use(dates)}
     for v in chosen:
         name = v["name"]
         if (v["adapter"] or v.get("list_adapter")) not in ("vast", "azure", "aws"):
@@ -2537,6 +2537,10 @@ def show_usage(usage):
             print(f"    ${row['usd']:,.2f}  {row['owner'] or 'unattributed'}  ({parts})")
     if usage["unsupported"]:
         print("  No usage adapter: " + ", ".join(usage["unsupported"]))
+    if usage["recorded_use"]:
+        print("What the money for vast machines did, by the clean-up's looks at them:")
+        for o in usage["recorded_use"]:
+            print(f"  {o['owner'] or 'unattributed'}: {o['worked_share']:.0%} went to work ({o['looks']} looks, idle at {o['idle_looks']})")
 
 
 def cmd_ls(args):
@@ -2855,6 +2859,149 @@ def credit_pages(venues, only=None, send=False):
     return low, errors
 
 
+IDLE_SPELL = 600     # seconds a rental must have been idle before its chat hears of it: one sweep's look may fall between two batches
+IDLE_AGAIN = 3600    # and how long until it hears again
+LOOK_GAP = float(os.environ.get("COMPUTE_POOL_LOOK_GAP") or 20)  # seconds between the last looks before a message
+
+
+def use_file(day):
+    return sets.root().parent / "use" / f"{day[:7]}.jsonl"
+
+
+def note_use(rows, t):
+    """One line per running rental and sweep, for `ls --days`: once a machine is gone, nothing else says what it did."""
+    log = use_file(iso(t))
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "a", encoding="utf-8") as f:
+        f.write("".join(json.dumps({"t": t, "venue": r["venue"], "id": r["id"], "owner": r["owner"], "session": r["session"],
+                                    "usd_h": r["usd_per_hour"], "threads": r["cpu_cores_effective"], "used": r["threads_in_use"],
+                                    "gpu": r["gpu_util"], "idle": r["idle_now"]}) + "\n" for r in rows))
+
+
+def tell_chat(session, subject, text):
+    """(the message is stored, why nobody will read it or None). `hov send` exits 0 for mail that only waits, names in `reach` a chat
+    that will not read it now, and says nothing at all about an id it does not know."""
+    hov = os.environ.get("COMPUTE_POOL_HOV") or "hov"
+    argv = [hov, "send", "--to", session, "--as", "compute-pool", "--json", "--subject", subject, "--", text]
+    if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        # hov may start the chat again, and a timer's unit takes everything it started with it when it ends
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *argv]
+    rc, out, err = run(argv, timeout=120)
+    if rc != 0:
+        return False, last_line(err) or f"exit {rc}"
+    try:
+        reach = [(e.get("action"), str(e.get("why"))) for e in json.loads(out)["reach"]]
+    except (ValueError, KeyError, AttributeError, TypeError):
+        return True, "hov did not say who reads it"
+    if reach:
+        waits = [why for action, why in reach if action != "restarted"]
+        return True, f"the message waits until the chat's next turn ({waits[0]})" if waits else None
+    # nothing to say means a running chat reads it, or an id hov does not know, or that it could not list the chats
+    rc, out, err = run([hov, "ls", "--json"], timeout=60)
+    try:
+        runs = rc == 0 and any(r.get("kind") == "session" and r.get("status") and str(r.get("session_id")).startswith(session)
+                               for r in json.loads(out))
+    except (ValueError, AttributeError, TypeError):
+        runs = False
+    return True, None if runs else "hov lists no running chat with that id and started none"
+
+
+def tell_idle(rows, venues, send=False):
+    """(running vast rentals that do nothing at this look, errors). With `send`, the load of each one is written down, and the chat
+    that rented an idle one gets a message, which also starts a chat that has ended. Nothing is ended here: only the chat knows
+    whether work is about to start. On 2026-12-28 and 29, 63 of 64 new rentals were made by hand, where no set stops an idle
+    machine, and one waited 48 minutes for a chat that was busy writing code."""
+    on_vast = {v["name"]: v for v in venues if v["adapter"] == "vast"}
+    rows = [r for r in rows if r["venue"] in on_vast and r["state"] == "running"]
+    count_threads(rows, venues)
+    for r in rows:
+        if r["idle_now"] and r["load_from"] != "machine":  # vast has read 0% for machines whose every thread was busy
+            r["idle_now"] = None
+    idle, errors = [r for r in rows if r["idle_now"]], []
+    if not send:
+        return idle, errors
+    t, kept = int(now()), sets.root().parent / "idle.json"
+    try:
+        before = json.loads(kept.read_text(encoding="utf-8")).items()
+    except (OSError, ValueError, AttributeError):
+        before = ()
+    # what no sweep has seen idle for an hour starts over; what this one could not read stays as it was
+    spells = {k: s for k, s in before if isinstance(s, dict) and _reading(s.get("since")) and _reading(s.get("seen")) and t - s["seen"] <= 3600}
+    for r in rows:
+        key = r["spell"] = f"{r['venue']} {r['id']}"
+        if r["idle_now"]:
+            spells[key] = {"since": t, **spells.get(key, {}), "seen": t}
+        elif r["idle_now"] is False:
+            spells.pop(key, None)
+
+    def keep():
+        try:
+            sets.write_json(kept, spells)
+        except OSError as exc:
+            errors.append(f"{kept} cannot be written, so nobody is told of an idle machine: {exc}")
+            return False
+        return True
+    try:
+        note_use(rows, t)
+    except OSError as exc:
+        errors.append(f"what the rentals use could not be written down: {exc}")
+    if not keep():
+        return idle, errors
+    due = [r for r in idle if not r.get("set")  # a set stops its idle machines itself
+           and t - spells[r["spell"]]["since"] >= IDLE_SPELL and t - (spells[r["spell"]].get("told") or 0) >= IDLE_AGAIN]
+    for _ in range(2 if due else 0):
+        time.sleep(LOOK_GAP)
+        with ThreadPoolExecutor(max_workers=16) as workers:
+            said = list(workers.map(lambda r: ask_threads(on_vast[r["venue"]], r["id"], r.get("ssh_urls") or ()), due))
+        due = [r for r, a in zip(due, said) if a and a[0] < 0.5 and a[1] == 0]
+    for r in due:
+        since = iso(spells[r["spell"]]["since"])
+        what = (f"{r['venue']} {r['id']} ({r['what']}, {r['cpu_cores_effective'] or 0:g} threads, ${r['usd_per_hour'] or 0:.2f}/h, "
+                f"owner {r['owner'] or 'not labelled'})")
+        stored, unread = True, "its label names no chat"
+        if r["session"]:
+            stored, unread = tell_chat(r["session"], f"Your rental {r['id']} is idle", (
+                f"Your rental {what} has done nothing since about {since}: no thread at work and GPU 0% at each clean-up run that could "
+                f"read it, and in two more looks {LOOK_GAP:g} seconds apart just now. If its next work starts within minutes, leave it. "
+                f"If not, bring home what is only there and end it: vastai destroy instance {r['id']} -y. This message is automatic "
+                "and needs no answer."))
+        if stored:  # else the next sweep tries again
+            spells[r["spell"]]["told"] = t
+            keep()
+        r["told"] = unread is None
+        if unread:
+            errors.append(f"{what} is idle since {since}, and nobody was told: {unread}")
+    return idle, errors
+
+
+def recorded_use(dates):
+    """Per owner, from the sweep's looks: how many, how many found the machine idle, and the share of the money that went to work.
+    A machine of many threads whose GPU rests counts by its threads, any other one as at work or idle."""
+    owners = {}
+    for month in sorted({d[:7] for d in dates}):
+        try:
+            lines = use_file(month).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                r = json.loads(line)
+                if not dates[0] <= iso(r["t"])[:10] <= dates[-1] or r["idle"] is None or not r["usd_h"]:
+                    continue
+                by_threads = not r["idle"] and r["gpu"] == 0 and (r["threads"] or 0) >= MANY_CORES and r["used"] is not None
+                share = 0.0 if r["idle"] else min(1.0, r["used"] / r["threads"]) if by_threads else 1.0
+                owner, paid = r["owner"], float(r["usd_h"])
+            except (ValueError, KeyError, TypeError):  # a line cut short by a full disk
+                continue
+            o = owners.setdefault(owner, {"looks": 0, "idle_looks": 0, "paid": 0.0, "worked": 0.0})
+            o["looks"] += 1
+            o["idle_looks"] += bool(r["idle"])
+            o["paid"] += paid
+            o["worked"] += paid * share
+    return [{"owner": owner, "looks": o["looks"], "idle_looks": o["idle_looks"], "worked_share": round(o["worked"] / o["paid"], 4)}
+            for owner, o in sorted(owners.items(), key=lambda i: -i[1]["paid"])]
+
+
 def cmd_sweep(args):
     grace = parse_grace(args.grace)
     _, venues = load_pool()
@@ -2908,6 +3055,15 @@ def cmd_sweep(args):
         errors += failed
     except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError) as exc:  # what was destroyed must still be reported
         errors.append(f"the credit left could not be checked: {type(exc).__name__}: {exc}")
+    report["idle"] = []
+    if args.tell_idle:
+        gone = {(r["venue"], r["id"]) for r in report["destroyed"]}
+        try:
+            report["idle"], failed = tell_idle([r for r in rows if (r["venue"], r["id"]) not in gone],
+                                               adapter_venues(venues, args.venue), send=args.apply)
+            errors += failed
+        except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError) as exc:
+            errors.append(f"idle rentals could not be looked for: {type(exc).__name__}: {exc}")
     if args.json:
         print(json.dumps(report, indent=1))
     else:
@@ -2933,6 +3089,9 @@ def cmd_sweep(args):
                   f"label it with `compute-pool label` or destroy it by hand")
         for r in report["credit_low"]:
             print(f"{'paged: ' if r['paged'] else ''}{r['text']}")
+        for r in report["idle"]:
+            print(f"idle at this look: {r['venue']} {r['id']} ({r['what']}, owner {r['owner']}, ${r['usd_per_hour'] or 0:.2f}/h)"
+                  + (f", told chat {r['session']}" if r.get("told") else ""))
         if expired and not args.apply:
             print("Dry run. Re-run with --apply to destroy the rows above.")
         for e in errors:
@@ -3809,6 +3968,8 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--apply", action="store_true")
     s.add_argument("--grace", default="0", help="leave a resource alone until this long past its expiry "
                    "(30m, 1h; default 0), so an overrunning job can finish or be renewed with `label`")
+    s.add_argument("--tell-idle", action="store_true", help="with --apply: tell the chat that rented a vast machine when the machine does "
+                   "nothing at two sweeps in a row, and keep a record of use for `ls --days`; ends nothing")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_sweep)
     _set_parsers(sub)
