@@ -368,12 +368,17 @@ def idle_now(status, gpu_util, cpu_util, cores):
 
 # Threads working over three seconds, and the GPU's load, asked of the machine itself. The container's own CPU counter
 # (cgroup v2, or v1 in nanoseconds) keeps the time of processes that ended in between, which a sum over /proc loses.
-# `wait` is the share of the last minute in which something in the container had no processor to run on.
+# `wait` is the share of the last minute in which something in the container had no processor to run on; `net` is MB a second, both ways.
 THREADS_CMD = ("awk '/^some/{sub(\"avg60=\",\"\",$3); printf \"wait %.2f \",$3}' /sys/fs/cgroup/cpu.pressure 2>/dev/null; "
                "c() { awk '/^usage_usec/{print $2}' /sys/fs/cgroup/cpu.stat 2>/dev/null | grep . || "
                "awk '{printf \"%.0f\\n\",$1/1000}' /sys/fs/cgroup/cpuacct/cpuacct.usage 2>/dev/null; }; "
-               "a=$(c); sleep 3; b=$(c); echo \"$a $b\" | awk 'NF==2{printf \"threads %.1f gpu \",($2-$1)/3e6}'; "
+               "n() { awk 'NR>2&&$1!~/^lo/{sub(\":\",\" \");s+=$2+$10}END{printf \"%.0f\",s}' /proc/net/dev 2>/dev/null; }; "
+               "p=$(n); a=$(c); sleep 3; b=$(c); q=$(n); echo \"$p $q\" | awk 'NF==2{printf \"net %.2f \",($2-$1)/3e6}'; "
+               "echo \"$a $b\" | awk 'NF==2{printf \"threads %.1f gpu \",($2-$1)/3e6}'; "
                "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1")
+# A machine that is sent its data, or fetches a model, does its job with hardly a thread: 128 MB/s on one, and at most 0.02 on
+# seven others (2026-12-29).
+MOVING = 0.2
 FEW_THREADS = 0.25   # under this share of a many-core rental, most of what it costs buys nothing
 MANY_CORES = 64      # below it, a GPU job between two steps looks the same
 # Under three quarters of the threads paid for, while work waits: the host's other tenants have the rest. On 2026-12-27 that
@@ -382,7 +387,7 @@ MOST_THREADS, LONG_WAIT = 0.75, 25
 
 
 def ask_threads(venue, rid, urls=()):
-    """(threads working, GPU % or None, % of time work waited or None) from the machine itself; None when it did not say.
+    """(threads working, GPU % or None, % of time work waited or None, MB/s or None) from the machine itself; None when it did not say.
 
     `urls` are its ssh addresses from the list just read, its own port first, then vast's relay: vast answers 429 when it is
     asked for each one, and then names the direct port even where that never answers (68299934, 2026-12-27)."""
@@ -397,8 +402,15 @@ def ask_threads(venue, rid, urls=()):
         if rc == 0:
             break
     # nvidia-smi prints its errors where the number belongs: a GPU that cannot be read is not an idle one
-    m = re.search(r"(?:wait ([0-9]{1,3}\.[0-9]{2}) )?threads ([0-9]{1,5}\.[0-9]) gpu(?: ([0-9]{1,3})\s*$)?", out)
-    return (float(m[2]), float(m[3]) if m[3] else None, float(m[1]) if m[1] else None) if rc == 0 and m else None
+    m = re.search(r"(?:wait ([0-9]{1,3}\.[0-9]{2}) )?(?:net ([0-9]{1,6}\.[0-9]{2}) )?threads ([0-9]{1,5}\.[0-9]) gpu(?: ([0-9]{1,3})\s*$)?", out)
+    wait, net, threads, gpu = (float(x) if x else None for x in m.groups()) if rc == 0 and m else (None,) * 4
+    return None if threads is None else (threads, gpu, wait, net)
+
+
+def nothing_done(said):
+    """True when ask_threads found a machine at rest, None when it could not tell. Work shows without the GPU's reading; rest does not."""
+    threads, gpu, _, net = said
+    return False if threads >= 0.5 or gpu or (net or 0) >= MOVING else True if gpu == 0 else None
 
 
 def _look_inside(r):
@@ -419,9 +431,8 @@ def count_threads(rows, venues):
         with ThreadPoolExecutor(max_workers=16) as workers:
             for r, said in zip(asked, workers.map(lambda r: ask_threads(by_name[r["venue"]], r["id"], r.get("ssh_urls") or ()), asked)):
                 if said:
-                    r["threads_in_use"], r["gpu_util"], r["cpu_wait"] = said
-                    # threads at work are enough to say busy; idle takes a GPU that was read
-                    r["idle_now"] = False if said[0] >= 0.5 or said[1] else True if said[1] == 0 else None
+                    r["threads_in_use"], r["gpu_util"], r["cpu_wait"], r["net_mb_s"] = said
+                    r["idle_now"] = nothing_done(said)
                     r["load_from"] = "machine"
     for r in rows:
         if r["venue"] in by_name:
@@ -431,7 +442,7 @@ def count_threads(rows, venues):
             known = r["venue"] in by_name and r["state"] == "running" and cores and cpu is not None and cpu >= 0
             r["threads_in_use"] = round(cpu * cores / 100, 1) if known else None
         used = r["threads_in_use"]
-        r["underused"] = bool(used is not None and r["idle_now"] is False and r["gpu_util"] == 0
+        r["underused"] = bool(used is not None and r["idle_now"] is False and r["gpu_util"] == 0 and (r.get("net_mb_s") or 0) < MOVING
                               and cores and cores >= MANY_CORES and used < FEW_THREADS * cores)
         r["crowded"] = bool(not r["underused"] and r["idle_now"] is False and r["gpu_util"] == 0 and cores and cores >= MANY_CORES
                             and used is not None and used < MOST_THREADS * cores and (r.get("cpu_wait") or 0) > LONG_WAIT)
@@ -2953,7 +2964,7 @@ def tell_idle(rows, venues, send=False):
         time.sleep(LOOK_GAP)
         with ThreadPoolExecutor(max_workers=16) as workers:
             said = list(workers.map(lambda r: ask_threads(on_vast[r["venue"]], r["id"], r.get("ssh_urls") or ()), due))
-        due = [r for r, a in zip(due, said) if a and a[0] < 0.5 and a[1] == 0]
+        due = [r for r, a in zip(due, said) if a and nothing_done(a)]
     for r in due:
         since = iso(spells[r["spell"]]["since"])
         what = (f"{r['venue']} {r['id']} ({r['what']}, {r['cpu_cores_effective'] or 0:g} threads, ${r['usd_per_hour'] or 0:.2f}/h, "
