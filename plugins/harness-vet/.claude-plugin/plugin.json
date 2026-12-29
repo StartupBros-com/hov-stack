@@ -8,6 +8,9 @@
   },
   "homepage": "https://houseofvibe.ai",
   "repository": "https://github.com/StartupBros-com/hov-stack",
+  "documentationUrl": "https://github.com/StartupBros-com/hov-stack/tree/main/plugins/harness-vet#readme",
+  "supportUrl": "https://github.com/StartupBros-com/hov-stack/issues",
+  "privacyPolicyUrl": "https://github.com/StartupBros-com/hov-stack/tree/main/plugins/harness-vet#privacy",
   "license": "MIT",
   "keywords": [
     "house-of-vibe",

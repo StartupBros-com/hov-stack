@@ -119,8 +119,10 @@ Then two lookups, both written down before reading further:
   which content is authoritative and why (upstream pin, latest verified edit,
   operator statement), and carry the diff summary and that rationale into the
   eval note.
-- **Prior verdict.** Search discovered shared and target-project note/index
-  locations by source identity and aliases, not just this session's memory.
+- **Prior verdict.** For each candidate and contender, search by source identity
+  and aliases only in project evaluation notes and approved evaluation indexes.
+  Keep Claude's private memory, chats, summaries and uploads out of the entire
+  vet, including note lookup, test inputs, saved reports and pointers.
   Record paths searched and inaccessible locations; absent evidence is not
   "never vetted". Reuse applicable artifact findings across targets. Reassess
   need, overlap and cost when the target/task changes; do not reset a security
@@ -493,12 +495,9 @@ report and explicit unshipped state, not forced commits or external issues.
 For approved changes, use the target's own conventions from the digest:
 now-tier changes as reviewable commits or PRs, deferred ambitions as tracked
 issues rather than mid-vet side-builds, and one durable eval note (template:
-VERDICTS.md) where a future vet of that target will search: a note system
-discoverable from the target itself, or, where the digest found none, a plain
-committed file in a stated location the operator will find (e.g.
-`docs/vets/<candidate>.md`). The agent's private per-project memory holds a
-pointer to that note, not the note, unless the digest verified it is where
-that target's vets are searched. Two hard edges:
+VERDICTS.md) in the project or an approved evaluation index. Follow the
+Eval note section there for the fallback path and when to return a report
+without writing a file. Two hard edges:
 
 - Security-posture changes — guards, permissions, hooks, enabling a plugin or
   MCP server — are proposed with evidence and left for the operator to apply.

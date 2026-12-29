@@ -73,6 +73,17 @@ chmod -x plugins/a/tests/ci.sh
 reject 'plugins/a/tests/ci.sh exists but is not executable' bash "$SCRIPT" plugins/a
 pass 'a non-executable suite is a failure, not a skip'
 chmod +x plugins/a/tests/ci.sh
+mkdir -p tests/plugins/a
+printf '#!/usr/bin/env bash\nexit 42\n' >tests/plugins/a/ci.sh
+chmod +x tests/plugins/a/ci.sh
+reject 'tests/plugins/a/ci.sh failed' bash "$SCRIPT" plugins/a
+pass 'a passing bundled suite cannot hide a failing external suite'
+mv plugins/a/tests/ci.sh tests/plugins/a/ci.sh
+bash "$SCRIPT" plugins/a >"$TMP/out" || die 'external suite in plugin directory'
+chmod -x tests/plugins/a/ci.sh
+reject 'tests/plugins/a/ci.sh exists but is not executable' bash "$SCRIPT" plugins/a
+chmod +x tests/plugins/a/ci.sh
+pass 'an external-only suite runs at the plugin root and must be executable'
 plugin a 2.0.0-rc1
 reject 'is not release semver' bash "$SCRIPT" plugins/a
 pass 'prerelease VERSION is refused'

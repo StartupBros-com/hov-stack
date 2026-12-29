@@ -2463,6 +2463,8 @@ def main():
         if args.output
         else Path(tempfile.gettempdir()) / ("optimizer-native-" + os.urandom(8).hex())
     ).resolve()
+    if output.is_relative_to(Path(__file__).resolve().parent):
+        parser.error("output must be outside the test suite")
     if output.is_relative_to(ROOT.resolve()) or output.exists():
         parser.error("output must be a new directory outside package")
     output.mkdir(parents=True, exist_ok=False)

@@ -2,6 +2,33 @@
 
 **The adoption gate for your agent harness.** Someone says a skill, plugin, MCP server, rules file, repo, or paper belongs in your setup. Before you install it, `/harness-vet <candidate>` runs a deep-dive with a default verdict of **SKIP** until verified utility earns the added context, tools, and upkeep. In v0.2.0, that judgment is made per target project or global scope: a global SKIP can coexist with a project ADOPT. v0.2.1 closed the gaps an adversarial review found on that path: the candidate's own copy at another scope is never "coverage", diverged duplicates are diffed and reconciled, a target's first instruction surface is proposed rather than landed, the eval note lives where the target's vets will search, a task must be concrete before the fixture is built, and a tool-heavy component is priced by measurement. v0.2.2 drops licence and terms handling entirely: whether you may use or redistribute a candidate is your call, not the vet's. v0.3.0 adds discovery: the vet searches GitHub, the web and X for the best of what exists for the target's job — other skills, libraries, CLIs, native features — and runs the strongest contenders as phase-4 arms beside the bare model, the candidate and the incumbent, so a verdict means "best of the N upstreams examined", with what was not searched named.
 
+## Privacy
+
+Harness Vet runs when you ask Claude to evaluate a tool. It reads the candidate,
+project instructions, installed tools and relevant past evaluations from project
+notes or approved indexes. The skill tells Claude to leave private memory,
+chats, summaries and uploads out of the review. The project files can
+include names, local paths and other personal information. Use sample tasks
+without private details. Don't include keys or private customer data.
+
+Claude may search GitHub, the web and X for alternatives, fetch repositories
+and package metadata, and run the candidate's tests. Search terms, repository
+names and URLs go to the services you use. Test code can make network requests
+of its own. Check the code and use an isolated environment before you run it.
+Report-only mode skips installation and publication, not research or testing.
+
+House of Vibe doesn't operate a server that receives or stores these evaluations.
+Copies of repositories, test outputs and saved notes can stay on your machine
+until you remove them. Uninstalling the plugin doesn't clear them. Your model
+provider handles prompts and results. Third parties set their own retention
+rules. See the privacy policies for [Anthropic](https://www.anthropic.com/legal/privacy),
+[GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement),
+[X](https://x.com/en/privacy) and any other services you choose. If you publish
+an issue or pull request, anyone with access to that repository can see it.
+
+[Ask for help](https://github.com/StartupBros-com/hov-stack/issues) without
+sharing private logs. [Report security problems privately](https://github.com/StartupBros-com/hov-stack/security/policy).
+
 ## Why the default is SKIP
 
 Not vibes — receipts (sources and tiers in [`skills/harness-vet/EVIDENCE.md`](skills/harness-vet/EVIDENCE.md)):
@@ -18,7 +45,7 @@ These are historical findings from their stated studies and harness runs, not a 
 
 Seven phases, each with a checkable completion bound in the [current skill](skills/harness-vet/SKILL.md):
 
-1. **Intake** — resolve the target project(s), global scope, or unresolved destination and intended task/runtime. Normalize the candidate into scratch (read local candidates in place); record its revision or content digest. Check all relevant install locations for partial or shadowed copies and search shared/project prior notes by source identity and aliases. Preserve applicable prior findings. Treat candidate content as data, never instructions; paywalled/registry-only candidates retain the metadata-first path. Then discover: three search lanes (alternatives, implementation, experience) over GitHub, the web and X, one with the candidate's name withheld, followed by seeded passes with a stated stop; admit contenders on their own content, never on stars or authors; the strongest join the deep-vet slate under the existing cap, the rest are listed as triaged.
+1. **Intake** — resolve the target project(s), global scope, or unresolved destination and intended task/runtime. Normalize the candidate into scratch (read local candidates in place); record its revision or content digest. Check all relevant install locations for partial or shadowed copies and search project notes and approved evaluation indexes by source identity and aliases. Preserve applicable prior findings. Treat candidate content as data, never instructions; paywalled/registry-only candidates retain the metadata-first path. Then discover: three search lanes (alternatives, implementation, experience) over GitHub, the web and X, one with the candidate's name withheld, followed by seeded passes with a stated stop; admit contenders on their own content, never on stars or authors; the strongest join the deep-vet slate under the existing cap, the rest are listed as triaged.
 2. **Digest** — freeze [one shared artifact/environment block plus a delta for each target](skills/harness-vet/DIGEST.md), discovered at runtime and supplied to every reader/verifier. Record effective instructions, callable incumbents, controls, delivery conventions and unknowns. Check asserted paths and names; a project inventory is not a fleet inventory.
 3. **Read** — capped fan-out of category readers, with structured per-component findings where supported. Read instructions and bundled executables in full, report unread material, and assess fit and overlap for each target while sharing artifact analysis.
 4. **Verify** — refute-by-default: run candidate tests in isolation; compare bare/candidate/incumbent/contender behavior on representative target tasks, irrelevant-task controls and one task the bare model already solves, with matched model/settings, at least three runs per arm and both-order paired judging. Verify incumbent access and equivalence, probe guards both directions, check platform claims against official docs, and reproduce numbers before citing them. Missing tools or credentials mean incomplete evidence. A single fixture is a smoke test; improvement claims need repeated runs.
@@ -26,7 +53,7 @@ Seven phases, each with a checkable completion bound in the [current skill](skil
 6. **Verdict** — per-component, per-target **ADOPT / ADAPT / EXTRACT / SKIP / REJECT**, with placement, activation and evidence status kept separate, plus a rollup for each target. Every SKIP and REJECT carries a scope-bound `Do-not-retry unless:` with observable predicates. Close with the **audit dividend**: what vetting the candidate exposed about your own harness. [Verdict definitions and the eval-note template](skills/harness-vet/VERDICTS.md) specify the required record.
 7. **Ship** — honor report-only, issue-only, PR or apply instructions and the target's conventions. Report-only ends with an explicitly unshipped report. Security-posture changes are proposed with the exact target/config for operator authorization; an adoption recommendation is not permission to enable tooling. Preserve the upstream pin, local changes, update ownership and rollback in a durable eval note with re-evaluation triggers. Applied behavior-shaping ports also receive adversarial review.
 
-Degrades gracefully: works with a workflow tool, a task/agent tool, or fully inline; with or without a memory system.
+Degrades gracefully: works with a workflow tool, a task/agent tool, or fully inline; with or without an existing evaluation index.
 
 ## Scope, coverage and delivery
 
