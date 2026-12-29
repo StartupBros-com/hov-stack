@@ -114,6 +114,25 @@ func TestDecideDisksPickedWhileItRuns(t *testing.T) {
 		`D=$(findmnt -n -o SOURCE --target /srv); sudo mkfs.ext4 "$D"`,
 		`D=$(df /srv | tail -1 | awk '{print $1}'); sudo mkfs.ext4 "$D"`,
 		`sudo mkfs.ext4 "$(lsblk -no PATH,SIZE | sort -k2 | tail -1 | cut -d' ' -f1)"`,
+		`lsblk -dnbo SIZE,PATH | while read -r size dev; do sudo wipefs -a "$dev"; done`,
+		`while read -r size dev; do sudo mkfs.ext4 "$dev"; done < <(lsblk -bdnpo SIZE,NAME)`,
+		`lsblk -dnpo SIZE,NAME | while read -r size rest; do sudo wipefs -a "$rest"; done`,
+		`findmnt -rn | while read -r dir dev _; do sudo mkfs.ext4 "$dev"; done`,
+		`read -r D _ <<< "$(lsblk -dnpo NAME,SIZE | tail -1)"; sudo mkfs.ext4 "$D"`,
+		`sudo mkfs.ext4 "$(blkid --label data)"`,
+		`D=$(sudo blkid --uuid 1234-abcd); sudo wipefs -a "$D"`,
+		`sudo mkfs.ext4 "$(blkid -L data)"`,
+		`sudo mkfs.ext4 "$(blkid -t LABEL=data | cut -d: -f1)"`,
+		`sudo mkfs.ext4 "$(blkid -t LABEL=data -o device)"`,
+		`sudo mkfs.ext4 "$(findmnt -n LABEL=data | awk '{print $2}')"`,
+		`lsblk -dnpo NAME | grep -v /dev/zram0 | xargs -n1 sudo wipefs -a`,
+		`for d in $(lsblk -dnpo NAME | grep -vx -e /dev/loop0); do sudo wipefs -a "$d"; done`,
+		`D=none; D=$(findmnt -no SOURCE /); sudo mkfs.ext4 "$D"`,
+		`sudo mkfs.ext4 "$(findmnt --noheadings --output SOURCE --target /srv)"`,
+		`sudo mkfs.ext4 "$(findmnt --output=SOURCE -n /srv)"`,
+		`sudo mkfs.ext4 "$(df --output=source /srv | tail -1)"`,
+		`D=$(sudo grub-probe -t device /); sudo mkfs.ext4 "$D"`,
+		`cat z.img > "/dev/$(lsblk -dno NAME | tail -1)"`,
 	} {
 		l.check(t, []decideCase{{"a disk picked while it runs", "", command, ruleDisk, "", "override"}})
 	}
@@ -160,6 +179,13 @@ func TestDecideDisksPickedWhileItRuns(t *testing.T) {
 		`sudo mkfs.ext4 "$(lsblk -lnpo NAME /dev/loop0 | tail -1)"`,
 		`LOOP=$(sudo losetup -f --show -P d.img); lsblk -lnpo NAME "$LOOP" | tail -n+2 | while read -r p; do sudo mkfs.ext4 "$p"; done`,
 		`findmnt -rno TARGET | xargs -I{} cp marker {}`,
+		`cp x "$(findmnt --source LABEL=data -no TARGET)"`,
+		`cp x "$(findmnt -no TARGET /mnt/device)"`,
+		`cp x "$(df --output=target /srv/name | tail -1)"`,
+		`find /dev -name 'ttyUSB*' | while read -r p; do echo AT > "$p"; done`,
+		`echo hi > "/dev/$TTY"`,
+		`lsblk -dnpo NAME,SIZE | while read -r dev size; do echo "$dev" > "$size"; done`,
+		`mkfs.ext4 -L "$(findmnt -no LABEL /srv)" disk.img`,
 	} {
 		l.check(t, []decideCase{{"no disk is written to", "", command, "", "", ""}})
 	}

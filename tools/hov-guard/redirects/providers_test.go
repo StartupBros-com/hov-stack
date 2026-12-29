@@ -207,6 +207,7 @@ func TestDecideBuildOverBackups(t *testing.T) {
 		`rsync -a --delete dist/ web@web-1.example.com:/srv/www/site/`,
 		`rsync -a --delete dist web@web-1.example.com:/srv/www/uploads/`,
 		`rclone sync backup:shop-backups/build ./backups`,
+		`aws s3 sync s3://ci-cache s3://ci-backups --delete`,
 	} {
 		l.check(t, []decideCase{{"nothing stored is replaced", "", command, "", "", ""}})
 	}

@@ -61,7 +61,8 @@ func (d *decider) disk(st *syntax.Stmt, run running, sh *shell) {
 	}
 	// lsblk -dnpo NAME | xargs wipefs -a
 	if run.piped && sh.pipe != nil && sh.pipe.Y == st {
-		what, placed := d.prints(sh.pipe.X), slices.ContainsFunc(run.args, func(a word) bool { return handed.MatchString(strings.TrimPrefix(a.text, "of=")) })
+		what, _ := d.prints(sh.pipe.X)
+		placed := slices.ContainsFunc(run.args, func(a word) bool { return handed.MatchString(strings.TrimPrefix(a.text, "of=")) })
 		written = slices.Clone(written)
 		for i, a := range written {
 			if handed.MatchString(a.text) {
@@ -78,8 +79,9 @@ func (d *decider) disk(st *syntax.Stmt, run running, sh *shell) {
 // overwrites refuses when one of the files that by writes to is a disk.
 func (d *decider) overwrites(cwd, by string, written []word) {
 	for _, a := range written {
-		// cp also copies into a folder, and a table of mounts names those too.
-		if a.disk == namedDisk || a.disk == mayBeDisk && by != "cp" {
+		// What a table of mounts names is also a folder to copy into, and /dev/$name a
+		// terminal to write to: only the tools made for disks are refused on a guess.
+		if a.disk == namedDisk || a.disk == mayBeDisk && by != "cp" && by != "tee" && by != "this redirect" {
 			d.refuse(answer{Rule: ruleDisk}, unwritten,
 				by+" would write over a disk that the command itself only picks while it runs, so nothing can say beforehand which one that is.",
 				"Look the name up on its own first, with findmnt or lsblk. Then write it out in the command, as in /dev/sdb: hov-guard checks whether that disk is in use.")
@@ -140,7 +142,7 @@ type diskHeld int
 const (
 	otherwise diskHeld = iota // a file, a folder, a size, or nobody can say
 	spareDisk                 // a loop device and its like, made to be written to
-	mayBeDisk                 // out of a table that names disks and the folders they are mounted at
+	mayBeDisk                 // out of a table that names other things too, or /dev/$name for any device
 	namedDisk
 )
 
@@ -152,11 +154,10 @@ var passers = set("readlink realpath ls find echo printf basename cat awk gawk m
 
 var (
 	diskName  = regexp.MustCompile(`^/dev/(?:(?:[svh]d|xvd|nvme|mmcblk|md|dm-|r?disk|root$)[^/]*|(?:mapper|disk|zvol)/.*|[*?\[{].*)$`)
-	diskTable = regexp.MustCompile(`^/(?:dev/?|proc/(?:self/)?mounts|proc/(?:partitions|swaps)|etc/(?:fstab|mtab)|sys/(?:class/)?block(?:/.*)?)$`)
+	diskTable = regexp.MustCompile(`^/(?:proc/(?:self/)?mounts|proc/(?:partitions|swaps)|etc/(?:fstab|mtab)|sys/(?:class/)?block(?:/.*)?)$`)
 	spareName = regexp.MustCompile(`^(?:/dev/)?(?:loop|nbd|z?ram)\d*`)
-	// What a lister is asked to print: the disk, or something else about it.
-	asksDisk = regexp.MustCompile(`(?i)\b(?:source|k?name|path|device|print-root-device)\b`)
-	asksElse = regexp.MustCompile(`(?i)\b(?:target|mountpoints?|avail|size|i?used|pcent|uuid|partuuid|label|partlabel|fstype|options|model|serial|print-(?:esp|boot)-path)\b`)
+	// aColumn is one with the name of a disk, in what a lister is asked to print.
+	aColumn = regexp.MustCompile(`(?i)^(?:source|k?name|path|pv_name|device|disk)$`)
 	// aPartition is what can follow the name of a disk, and handed is where xargs puts it.
 	aPartition = regexp.MustCompile(`^p?\d*$`)
 	handed     = regexp.MustCompile(`^(?:/dev/)?(?:\{\}|[%@])p?\d*$`)
@@ -164,25 +165,23 @@ var (
 
 // flat gives the parts of a word without its quotes, neighbouring text in one piece.
 func flat(w *syntax.Word) (parts []syntax.WordPart) {
+	var text strings.Builder
+	end := func() {
+		if text.Len() > 0 {
+			parts = append(parts, &syntax.Lit{Value: text.String()})
+			text.Reset()
+		}
+	}
 	add := func(part syntax.WordPart) {
-		text, ok := "", false
 		switch p := part.(type) {
 		case *syntax.Lit:
-			text, ok = p.Value, true
+			text.WriteString(p.Value)
 		case *syntax.SglQuoted:
-			text, ok = p.Value, true
-		}
-		if !ok {
+			text.WriteString(p.Value)
+		default:
+			end()
 			parts = append(parts, part)
-			return
 		}
-		if len(parts) > 0 {
-			if last, isText := parts[len(parts)-1].(*syntax.Lit); isText {
-				last.Value += text
-				return
-			}
-		}
-		parts = append(parts, &syntax.Lit{Value: text})
 	}
 	for _, part := range w.Parts {
 		if q, ok := part.(*syntax.DblQuoted); ok {
@@ -193,6 +192,7 @@ func flat(w *syntax.Word) (parts []syntax.WordPart) {
 			add(part)
 		}
 	}
+	end()
 	return parts
 }
 
@@ -220,8 +220,10 @@ func (d *decider) holds(w *syntax.Word) diskHeld {
 		case diskName.MatchString(first.Value):
 			return namedDisk
 		case first.Value == "/dev/" && len(parts) > 1:
-			if from, ok := parts[1].(*syntax.ParamExp); ok && from.Param != nil && d.disks[from.Param.Value] == spareDisk {
-				return spareDisk
+			if from, ok := parts[1].(*syntax.ParamExp); ok && from.Param != nil && d.disks[from.Param.Value] != otherwise {
+				return d.disks[from.Param.Value]
+			} else if ok {
+				return mayBeDisk
 			}
 			return namedDisk
 		}
@@ -233,7 +235,7 @@ func (d *decider) holds(w *syntax.Word) diskHeld {
 			what = d.holds(first.Exp.Word) // ${DISK:-/dev/sdb}
 		}
 	case *syntax.CmdSubst:
-		what = d.prints(first)
+		what, _ = d.prints(first)
 	}
 	if slices.ContainsFunc(parts[1:], func(part syntax.WordPart) bool {
 		lit, ok := part.(*syntax.Lit)
@@ -244,9 +246,54 @@ func (d *decider) holds(w *syntax.Word) diskHeld {
 	return what
 }
 
-// prints says what a part of a script prints, by the listers in it and by what it is given.
-func (d *decider) prints(part syntax.Node) diskHeld {
-	what, spare := otherwise, false
+// listsDisks says whether a lister prints the names of disks, and in which column.
+func listsDisks(run running) (what diskHeld, column int) {
+	var printed string // the value of -o, or of --show and --target
+	for i, a := range run.args {
+		option, value, joined := strings.Cut(a.text, "=")
+		switch {
+		case option == "--output" || option == "--show" && joined || option == "--target" && run.name == "grub-probe":
+		case strings.HasPrefix(option, "--") || !strings.HasPrefix(option, "-"):
+			continue
+		default:
+			letters, rest, isOutput := strings.Cut(a.text, "o")
+			if run.name == "grub-probe" {
+				letters, rest, isOutput = strings.Cut(a.text, "t")
+			}
+			if !isOutput || strings.ContainsAny(letters, "sLUtTSMN") { // the letters of a value
+				continue
+			}
+			value, joined = strings.TrimPrefix(rest, "="), rest != ""
+		}
+		if !joined && i+1 < len(run.args) {
+			value = run.args[i+1].text
+		}
+		printed = value
+	}
+	says := func(options ...string) bool {
+		return slices.ContainsFunc(run.args, func(a word) bool { return slices.Contains(options, a.text) })
+	}
+	switch {
+	case run.name == "bootctl" && !says("-R", "--print-root-device"), run.name == "blkid" && printed == "value":
+		return otherwise, 0
+	case run.name == "bootctl" || run.name == "rootdev" || run.name == "blkid" && (printed == "device" || says("-L", "-U", "--label", "--uuid")):
+		return namedDisk, 0
+	case printed != "" && run.name != "blkid":
+		at := slices.IndexFunc(strings.Split(printed, ","), aColumn.MatchString)
+		if at < 0 {
+			return otherwise, 0
+		}
+		return namedDisk, at
+	case run.name == "findmnt":
+		return mayBeDisk, 1
+	}
+	return mayBeDisk, 0
+}
+
+// prints says what a part of a script prints, by the listers in it and by what its other
+// programs are given, and in which column a disk stands.
+func (d *decider) prints(part syntax.Node) (what diskHeld, column int) {
+	spare := false
 	syntax.Walk(part, func(node syntax.Node) bool {
 		switch x := node.(type) {
 		case *syntax.Redirect:
@@ -265,17 +312,20 @@ func (d *decider) prints(part syntax.Node) diskHeld {
 				break
 			}
 			spare = spare || run.name == "losetup"
-			lists, asked := listers[run.name], ""
-			for i, w := range run.raw {
-				if i < len(run.args) {
-					asked += " " + run.args[i].text
+			if listers[run.name] {
+				if printed, at := listsDisks(run); printed > what {
+					what, column = printed, at
 				}
+			} else if !passers[run.name] || strings.HasSuffix(run.name, "grep") && slices.ContainsFunc(run.args, leavesOut) {
+				break
+			}
+			for _, w := range run.raw {
 				given := otherwise
 				if parts := flat(w); len(parts) > 0 {
 					switch first := parts[0].(type) {
 					case *syntax.Lit:
 						switch {
-						case spareName.MatchString(first.Value) && first.Value[0] == '/':
+						case strings.HasPrefix(first.Value, "/") && spareName.MatchString(first.Value):
 							given = spareDisk
 						case diskName.MatchString(first.Value) || first.Value == "/dev/" && len(parts) > 1:
 							given = namedDisk
@@ -293,20 +343,18 @@ func (d *decider) prints(part syntax.Node) diskHeld {
 					what = max(what, given)
 				}
 			}
-			switch {
-			case !lists:
-			case asksDisk.MatchString(asked):
-				what = namedDisk
-			case !asksElse.MatchString(asked) && run.name != "bootctl":
-				what = max(what, mayBeDisk)
-			}
 		}
 		return true
 	})
 	if spare {
-		return spareDisk
+		return spareDisk, 0
 	}
-	return what
+	return what, column
+}
+
+// leavesOut reports grep -v: what it is given is what it does not print.
+func leavesOut(a word) bool {
+	return a.text == "--invert-match" || len(a.text) > 1 && a.text[0] == '-' && a.text[1] != '-' && strings.Contains(a.text, "v")
 }
 
 // noteDisks notes, before a script is judged, which variables hold the name of a disk. One
@@ -327,16 +375,23 @@ func (d *decider) noteDisks(file *syntax.File) {
 		}
 		return what
 	}
-	fed := map[*syntax.CallExpr]diskHeld{} // read and mapfile, by what they are fed
-	feed := func(part syntax.Node, from func() diskHeld) {
-		var what diskHeld
+	type input struct {
+		what   diskHeld
+		column int
+	}
+	fed := map[*syntax.CallExpr]input{} // what read and mapfile are fed
+	feed := func(part syntax.Node, from func() (diskHeld, int)) {
+		var in input
 		asked := false
 		syntax.Walk(part, func(node syntax.Node) bool {
 			if call, ok := node.(*syntax.CallExpr); ok && len(filledBy(call)) > 0 {
 				if !asked {
-					what, asked = from(), true
+					in.what, in.column = from()
+					asked = true
 				}
-				fed[call] = max(fed[call], what)
+				if in.what > fed[call].what {
+					fed[call] = in
+				}
 			}
 			return true
 		})
@@ -354,7 +409,10 @@ func (d *decider) noteDisks(file *syntax.File) {
 					}
 				}
 				note(x.Name.Value, most(words))
-			case x.Value != nil && len(flat(x.Value)) > 0:
+			case x.Value != nil:
+				if text, ok := literal(x.Value.Parts, false); ok && !strings.ContainsAny(text, "/.") {
+					break // D= or D=none, until it gets its value
+				}
 				note(x.Name.Value, d.holds(x.Value))
 			}
 		case *syntax.WordIter:
@@ -363,27 +421,33 @@ func (d *decider) noteDisks(file *syntax.File) {
 			}
 		case *syntax.BinaryCmd:
 			if x.Op == syntax.Pipe || x.Op == syntax.PipeAll {
-				feed(x.Y, func() diskHeld { return d.prints(x.X) })
+				feed(x.Y, func() (diskHeld, int) { return d.prints(x.X) })
 			}
 		case *syntax.Stmt:
 			for _, r := range x.Redirs {
 				if x.Cmd == nil || r.Word == nil || r.Op != syntax.RdrIn && r.Op != syntax.WordHdoc {
 					continue
 				}
-				feed(x.Cmd, func() diskHeld {
+				feed(x.Cmd, func() (diskHeld, int) {
 					if text, _ := literal(r.Word.Parts, false); r.Op == syntax.RdrIn && diskTable.MatchString(text) {
-						return mayBeDisk
+						return mayBeDisk, 0
 					}
 					if r.Op == syntax.RdrIn {
 						return d.prints(r.Word) // < <(lsblk -no PATH)
 					}
-					return d.holds(r.Word)
+					if parts := flat(r.Word); len(parts) == 1 {
+						if from, ok := parts[0].(*syntax.CmdSubst); ok {
+							return d.prints(from)
+						}
+					}
+					return d.holds(r.Word), 0
 				})
 			}
 		case *syntax.CallExpr:
-			for i, name := range filledBy(x) {
-				if i == 0 { // the first column
-					note(name, fed[x])
+			names := filledBy(x)
+			for i, name := range names {
+				if i == min(fed[x].column, len(names)-1) { // the last one takes the rest of the line
+					note(name, fed[x].what)
 				} else {
 					note(name, otherwise)
 				}
