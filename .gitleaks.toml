@@ -43,8 +43,9 @@ paths = [
 regexes = [
   '''^acme-[a-z]+-[0-9]+$''',
   # hov-guard's example commands: a variable, a search server's development key and
-  # RabbitMQ's default login, both for a server on this machine.
+  # RabbitMQ's default login, both for a server on this machine, and an invented login.
   '''^"\$KEY:"$''',
   '''^devMasterKey$''',
   '''^guest:guest$''',
+  '''^ann:tok$''',
 ]
