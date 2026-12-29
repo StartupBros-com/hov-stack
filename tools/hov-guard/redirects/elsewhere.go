@@ -285,6 +285,29 @@ var (
 	serverSettings = regexp.MustCompile(`\b(` + strings.Join(serverNames, "|") + `)=["']?([^\s"';&|)]*)`)
 )
 
+const pgRestoreValued = "-d --dbname -h --host -p --port -U --username -f --file -F --format -j --jobs -L --use-list -n --schema -N --exclude-schema -P --function -S --superuser -t --table -T --trigger -I --index --section --role --filter --restrict-key"
+
+// pgRestore refuses pg_restore --clean on a hosted database. With no -d it only prints SQL.
+func (d *decider) pgRestore(run running) {
+	l := readLine(d.spelled(run), strings.Fields(pgRestoreValued))
+	address := l.value("-d", "--dbname")
+	if address == "" || !l.has("-c --clean") || l.has("-l --list --help --version") {
+		return
+	}
+	named, far := server(address)
+	if host := l.value("-h", "--host"); host != "" {
+		named, far = true, far || !nearby(host)
+	}
+	if !far && !d.goesAway(run, named) {
+		return
+	}
+	lines := []string{refused, "`pg_restore --clean` drops each table of a hosted database before it puts the older one in its place."}
+	if !d.remotely() && strings.ContainsRune(address, elsewhere) {
+		lines = append(lines, "If the database is on this machine, write its address out instead of the variable.")
+	}
+	d.refuse(answer{Rule: ruleDatabase, Fixed: true}, append(lines, askFirst)...)
+}
+
 // goesAway reports that a database client goes to a server on another machine because it runs
 // there or by what is set around it, or that nobody can say. named: it is told a server.
 func (d *decider) goesAway(run running, named bool) bool {

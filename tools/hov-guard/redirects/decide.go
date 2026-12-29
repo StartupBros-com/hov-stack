@@ -192,7 +192,7 @@ func (sh *shell) lost() { sh.cwd, sh.named, sh.fresh, sh.maybe = "", "", "", "" 
 
 // Spellings that only this check covers. A command the parser cannot read is refused
 // when it holds one of them, since the stand-in will not see what it does.
-var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|pg_dropcluster|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
+var uncovered = regexp.MustCompile(`\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|pg_restore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|pg_dropcluster|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|/dev/|command\s+-\w*p|env\s+-|exec\s+-|/rm\b|PATH=|HOV_GUARD_RM=`)
 
 // Match the hook's fallback for words joined across quotes or escapes.
 var joinParts = strings.NewReplacer("\\\n", "", `\`, "", `'`, "", `"`, "")
@@ -1258,7 +1258,7 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 	d.house(run, sh)
 	written := sh.written(st)
 	run.set = sh.env + " " + written
-	d.framework(run, written, sh.env)
+	d.framework(run, written, sh.env, d.input(st, sh))
 	for _, w := range run.named {
 		d.meant(d.filled(w, sh))
 	}
@@ -1410,8 +1410,15 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 				d.unlisted(run)
 			}
 		}
+	case run.name == "java": // -jar jenkins-cli.jar
+		if i := slices.IndexFunc(d.spelled(run), func(arg string) bool { return filepath.Base(arg) == "jenkins-cli.jar" }); i >= 0 {
+			run.name, run.args, run.raw = "jenkins-cli", run.args[i+1:], run.raw[i+1:]
+			d.provider(run, d.input(st, sh))
+		}
 	case run.name == "dropdb":
 		d.dropdb(run)
+	case run.name == "pg_restore":
+		d.pgRestore(run)
 	case run.name == "pg_dropcluster":
 		if l := readLine(d.spelled(run), nil); len(l.words) == 2 { // 16 main
 			d.byName(run, "pg_dropcluster", "deletes a PostgreSQL server's whole data folder, with every database in it", "the cluster", l.words[1:])

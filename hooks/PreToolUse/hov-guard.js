@@ -43,7 +43,7 @@ const KEEP_TIMEOUT_MS = 9000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
 // step with `uncovered` in tools/hov-guard/redirects/decide.go.
-const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|pg_dropcluster|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
+const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|pg_restore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|pg_dropcluster|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
 // A tool or a web API that no line below names: a word that ends something, and a thing
 // that holds data (services.go has the same lists). DROPS covers names run together, as in
@@ -82,7 +82,10 @@ function shapes(command, cwd) {
     || (/\bgh\b/.test(command) && /\bapi\b/.test(command) && /delete/i.test(command))
     || (/\b(docker|podman|nerdctl)\b/.test(command) && volumesToo(command))
     || (/\bsupabase\b/.test(command) && /\b(reset|delete|push|down|query|unset|rm|no-backup)\b/.test(command))
-    || (/\b(doppler|circleci|mailchimp|mailgun|discord(?:app)?)\b/.test(command) && /delete/i.test(command))
+    || (/\b(doppler|circleci|mailchimp|mailgun|sendgrid|jenkins|apigeecli|discord(?:app)?)\b|doDelete/.test(command) && /delete/i.test(command))
+    || (/\bpg_restore\b/.test(command) && /\s-[a-zA-Z]*c|--clean/.test(command))
+    || (/\batmos\b/.test(command) && /\bclean\b/.test(command))
+    || (/\bgitlab-backup\b/.test(command) && /\brestore\b/.test(command))
     || (/\bgh\b/.test(command) && /\b(issue|gist|release)\b/.test(command) && /\bdelete\b/.test(command))
     || (/\bgh\b/.test(command) && /visibility|\bprivate=/i.test(command))
     || (/\bgh\b/.test(command) && /\.env\b|\.netrc|\.pgpass|\.git-credentials|credentials\.json|\.npmrc|\.pypirc|\.ssh\/|\.aws\/|\/shadow\b/.test(command))
@@ -90,7 +93,7 @@ function shapes(command, cwd) {
     || (/\bcurl\b/.test(command) && /DELETE|rebuild/i.test(command) && /\bhetzner\b/i.test(command))
     || /\b(dropdb|pg_dropcluster)\b/.test(command)
     || (/\b(prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|sequelize-cli|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b/.test(command)
-      && /reset|push|flush|drop|purge|setup|:load|truncate|replant|fresh|refresh|wipe|downgrade|undo|rollback|clean/.test(command))
+      && /reset|push|flush|drop|purge|setup|:load|truncate|replant|fresh|refresh|wipe|downgrade|undo|rollback|clean|restore|delete|destroy/i.test(command))
     || /\b(lvremove|vgremove|pvremove|lvreduce|lvresize)\b/.test(command)
     || /\b(btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil)\b/.test(command)
     || (/\b(scrub|wipe)\b/.test(command) && nearDevice(command, cwd))
