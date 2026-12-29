@@ -187,7 +187,11 @@ func (a answer) known() bool {
 
 // hook answers a PreToolUse event: nothing for a command that may run, a denial for one
 // that may not. After a command it says what the command destroyed.
-func hook(in io.Reader, out io.Writer) error {
+func hook(in io.Reader, out io.Writer) error { return hookFor(in, out, false) }
+
+// hookFor with refuses set only ever refuses a command or says something about one. It neither
+// changes nor approves one, which is what Anthropic's plugin directory asks of a hook.
+func hookFor(in io.Reader, out io.Writer, refuses bool) error {
 	ev, err := readEvent(in)
 	if err != nil {
 		return err
@@ -227,7 +231,7 @@ func hook(in io.Reader, out io.Writer) error {
 	}
 	with := "" // the command with the stand-in put in front, where the shells do not have it
 	if a.Decision == "deny" && (a.Rule == ruleUnchecked || a.Rule == ruleUnread) {
-		if ev.foreign() {
+		if ev.foreign() && !refuses {
 			with = ev.bring()
 		}
 		if with != "" || !ev.foreign() && standInComing(ev.Session, req.Command) {
@@ -241,6 +245,14 @@ func hook(in io.Reader, out io.Writer) error {
 			a = a.inPowerShell()
 		}
 		return ev.answer(out, reply{Decision: "deny", Reason: a.Message})
+	}
+	if refuses {
+		if ev.inWindowsShell() && d.unsure.Load() { // without our line in front, nothing looks at the folder when it runs
+			a = answer{Decision: "deny", Rule: ruleUnchecked, Message: refused + "\nIt deletes a folder that is not written out in the command, so nothing can say what that folder is.\nWrite the path out in full."}
+			d.note(a, req.Cwd, "hook")
+			return ev.answer(out, reply{Decision: "deny", Reason: a.Message})
+		}
+		return ev.copies(out)
 	}
 	ev.approved = ev.Host == agy && a.Rule == "" && !d.missing.Load() && !d.blind.Load() && approves() // it was read, all of it
 	if in := ev.withStandIns(calls, saves); in != nil {
