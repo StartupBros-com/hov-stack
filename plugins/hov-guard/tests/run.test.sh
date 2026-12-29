@@ -40,6 +40,10 @@ check 'later calls need no download' $'--hook: {"a":2}\nexit 0' "$(run data empt
 check 'after a command too' $'--hook: {"a":3}\nexit 0' "$(run data empty --after '{"a":3}')"
 check 'which never downloads, and never complains' 'exit 0' "$(run none release --after "$(typed 'rm -rf x')")"
 check 'a hook can be the first to download it' "--hook: $(typed 'rm -rf x')"$'\nexit 0' "$(run late release --hook "$(typed 'rm -rf x')")"
+for session in 1 2 3 4 5 6 7 8 9 10 11 12; do run crowd release --hook "$(typed 'rm -rf x')" >"$tmp/started-$session" & done
+wait
+check 'many sessions can be first at once' 12 "$(cat "$tmp"/started-* | grep -c '^exit 0$')"
+check 'and leave one program' "$version-$os-$arch/hov-guard$exe" "$(cd "$tmp/crowd" && find . -type f | sed 's|^\./||')"
 
 # What this home folder holds from other machines and from other versions
 other=darwin; [ "$os" = linux ] || other=linux
