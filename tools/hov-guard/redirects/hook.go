@@ -216,12 +216,13 @@ func hookFor(in io.Reader, out io.Writer, refuses bool) error {
 	}
 	var d *decider
 	var a answer
-	calls, saves := false, false
+	calls, saves, unsure := false, false, false
 	if ev.Tool == powerShell { // as such, and then the tools that are the same in every shell
 		req.Command = "powershell -Command " + quoted(ev.Input.Command)
 		if d, a = judge(); a.Decision != "deny" {
 			req.Command = forEveryShell(ev.Input.Command)
 			other, b := judge()
+			unsure = d.unsure.Load() || other.unsure.Load()
 			if calls, saves = other.calls.Load(), other.saves.Load(); b.Decision == "deny" && b.known() {
 				d, a = other, b
 			}
@@ -247,7 +248,7 @@ func hookFor(in io.Reader, out io.Writer, refuses bool) error {
 		return ev.answer(out, reply{Decision: "deny", Reason: a.Message})
 	}
 	if refuses {
-		if ev.inWindowsShell() && d.unsure.Load() { // without our line in front, nothing looks at the folder when it runs
+		if ev.inWindowsShell() && unsure { // without our line in front, nothing looks at the folder when it runs
 			a = answer{Decision: "deny", Rule: ruleUnchecked, Message: refused + "\nIt deletes a folder that is not written out in the command, so nothing can say what that folder is.\nWrite the path out in full."}
 			d.note(a, req.Cwd, "hook")
 			return ev.answer(out, reply{Decision: "deny", Reason: a.Message})

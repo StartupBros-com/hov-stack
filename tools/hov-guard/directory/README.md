@@ -28,13 +28,13 @@ Most refusals name what to put in front of the command to let that one thing thr
 
 ## What it saves
 
-Before each command that can write, hov-guard copies the small files in the project that Git does not hold, such as `.env`, a local database or an edit you have not committed. When a command deletes or overwrites one, the agent is told, with the line that brings it back. `git reset --hard`, `git clean` and the like are not refused: the files they take are kept first.
+Before each command that can write, hov-guard copies the small files in the project that Git does not hold, such as `.env`, a local database or an edit you have not committed. When a command deletes or overwrites one, the agent is told, with the line that brings it back. `git reset --hard`, `git clean` and the like are not refused: the files they take are kept first. In temporary folders and caches nothing is kept.
 
 ## What it runs, writes and sends
 
 - **It runs one program**, before and after each command and when a session starts. The program is written in Go. Its source is in [tools/hov-guard/redirects](https://github.com/StartupBros-com/hov-stack/tree/main/tools/hov-guard/redirects).
 - **The plugin carries that program**, packed, once for each system, in `programs`. The first session unpacks the one for your system into the plugin's data folder. `programs/SHA256SUMS` names the commit and the hash of each, and [build.sh](https://github.com/StartupBros-com/hov-stack/blob/main/plugins/hov-guard/release/build.sh) makes the same bytes from that commit.
-- **It sends nothing and downloads nothing.** There is no account and no telemetry.
+- **It reports to nobody and downloads no program.** There is no account and no telemetry. It uses the network for one thing only: before a `git push` that would delete or write over a branch or a tag, it asks that Git remote what is there, and fetches what would be deleted so that it can be put back.
 - **It puts a folder of its own first on the `PATH`** of the session's shells. That is how `rm` or `terraform` in a script reaches the check.
 - **It never approves or changes a command.** It refuses one or says nothing. Your permission rules and Claude Code's questions work as before.
 - **It writes** copies of the files above to `/var/tmp/hov-guard-<your user id>` (on Windows `C:\ProgramData\hov-guard-<id>`) and to `.git/hov-guard` in a repository, readable by you alone and for two weeks, and a list of what it refused to `~/.local/state/hov-guard`. A copy of `.env` is a copy of your secrets. `HOV_GUARD_KEEP=off` in the environment Claude Code starts in turns the copies off.
@@ -43,7 +43,7 @@ Before each command that can write, hov-guard copies the small files in the proj
 
 It prevents accidents. It is not a sandbox, and a command built to get around it will. Inside a script it sees only programs found through `PATH`: a script that calls `/bin/rm`, or Python code that deletes files itself, is not seen. It does not guard files that Claude writes with its own file tools.
 
-In PowerShell on Windows it checks only what is typed, not what a script deletes, and it refuses a delete whose folder is not written out in the command.
+In PowerShell on Windows it reads only the text that is typed. It refuses `Remove-Item -Recurse` on a folder that is not written out there. It does not see what a script deletes, nor a delete that the text hides: in `Invoke-Expression` or `Invoke-Command`, behind an alias or `& $name`, or after a `cd` into a folder that is only in a variable.
 
 [The full list of what it checks and misses](https://github.com/StartupBros-com/hov-stack/blob/main/plugins/hov-guard/README.md), and [how it compares with other guards](https://github.com/StartupBros-com/hov-stack/blob/main/tools/hov-guard/compare/README.md).
 

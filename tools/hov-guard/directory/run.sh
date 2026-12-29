@@ -31,11 +31,13 @@ folder=$data/$version-$system-$machine
 program=$folder/hov-guard$exe
 packed=$here/../programs/hov-guard-$system-$machine.gz
 
-unpack() { # gzip checks what it unpacked, and mv puts it in place whole or not at all
+unpack() { # gzip checks what it unpacked, and the program is there whole or not at all
   mkdir -p "$folder" && new=$(mktemp "$folder/new.XXXXXX") || return 1
-  if gzip -dc "$packed" >"$new" && chmod 755 "$new" && mv -f "$new" "$program"; then return 0; fi
+  # Another session can be first, and Windows lets nobody write over a program that runs.
+  gzip -dc "$packed" >"$new" && chmod 755 "$new" &&
+    { ln "$new" "$program" || [ -x "$program" ] || mv -f "$new" "$program"; }
   rm -f "$new"
-  return 1
+  [ -x "$program" ]
 }
 
 if [ ! -x "$program" ]; then
