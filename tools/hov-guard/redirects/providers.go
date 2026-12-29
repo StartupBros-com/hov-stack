@@ -671,7 +671,7 @@ func (d *decider) provider(run running, input shellInputData) {
 	if p.sql != "" && (p.sql == "-" || l.follows(p.sql) > 0) && (p.sqlWith == "" || l.has(p.sqlWith)) {
 		d.carries(l, input)
 	}
-	if l.rehearsed(p) || onThisMachine(l.value("--endpoint-url")) || local(name, run.set) {
+	if l.rehearsed(p) || !d.remotely() && (onThisMachine(l.value("--endpoint-url")) || local(name, run.set)) {
 		return
 	}
 	if at := l.follows("s3 sync"); name == "aws" && at > 0 && l.has("--delete") && len(l.words) == at+2 {
@@ -1046,7 +1046,7 @@ func (d *decider) mongo(run running, tool string, args []string, input shellInpu
 				address = word
 			}
 		}
-		if (address != "" || d.away) && l.has("--drop") && !l.has("--help --dryRun") && !onThisMachine(address) {
+		if (d.remotely() || address != "" && !onThisMachine(address)) && l.has("--drop") && !l.has("--help --dryRun") {
 			d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused, "`mongorestore --drop` deletes each collection of a hosted database before it puts the older one in its place.", askFirst)
 		}
 		return
