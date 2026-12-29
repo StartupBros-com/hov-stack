@@ -94,11 +94,27 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
 - **`curl … | sh`** runs with hov-guard. DCG refuses it most of the time.
 
 1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI. Keep it for those, and for Codex, omp and Antigravity CLI on Windows, where we have not tried hov-guard.
-2. Take DCG out of the same agents: `dcg uninstall` for Claude Code and `dcg uninstall --agy` for Antigravity CLI. In Codex, empty the `hooks` list of its entry in `~/.codex/hooks.json` and leave the entry: Codex remembers your approvals by an entry's place, and skips a hook you haven't approved. In omp, delete `~/.omp/agent/extensions/dcg-guard.ts`.
-3. If hov-stack's `./setup` installed DCG, also turn off its nightly update with `systemctl --user disable --now dcg-auto-update.timer`, then delete `~/.local/bin/dcg` and `~/.local/lib/dcg`. Otherwise its next run keeps DCG up to date and asks for its hook back.
-4. Open a new session.
+2. Take DCG out. **If you are done with it**, its own uninstaller takes it out of every agent its installer set up, Codex and Cursor too, and deletes the program with its settings and history. It lists what goes and asks first:
 
-In that order there is always a guard on. While both are, either can refuse a command, so DCG's refusals stay until step 2. To go back, run `dcg install` and [remove hov-guard](#update-or-remove-it).
+   ```bash
+   git clone --depth 1 --branch v0.18.1 https://github.com/Dicklesworthstone/destructive_command_guard dcg-source
+   bash dcg-source/uninstall.sh
+   ```
+
+   `--keep-config` keeps your DCG settings. If you got DCG from Homebrew, run `brew uninstall dcg` afterwards.
+
+   **If you keep DCG for another agent**, `dcg uninstall` alone does not last. DCG puts its hook back into Claude Code the next time any agent calls it, a session that is still open included. Turn that off first, in `~/.config/dcg/config.toml`:
+
+   ```toml
+   [general]
+   self_heal_hook = false
+   ```
+
+   Then run `dcg uninstall` for Claude Code and `dcg uninstall --agy` for Antigravity CLI. In omp, delete `~/.omp/agent/extensions/dcg-guard.ts`. In Codex, take its entry out of `~/.codex/hooks.json`. New terminals may now say `[dcg] Hook missing` and tell you to run `dcg install`, which would undo the switch. To stop that, delete the block that starts with `# dcg: warn if hook was silently removed` from `~/.bashrc` or `~/.zshrc`.
+3. If hov-stack's `./setup` installed DCG, also turn off its nightly update with `systemctl --user disable --now dcg-auto-update.timer`, then delete `~/.local/bin/dcg` and `~/.local/lib/dcg`. Otherwise its next run keeps DCG up to date and asks for its hook back.
+4. Open a new session. In Codex, start `codex` and approve: it remembers your approvals by a hook's place in the file, so it can ask about your other hooks once more.
+
+In that order there is always a guard on. While both are, either can refuse a command, so DCG's refusals stay until step 2. To go back, install DCG again, or run `dcg install` if you kept it, and [remove hov-guard](#update-or-remove-it).
 
 ## What it refuses
 
