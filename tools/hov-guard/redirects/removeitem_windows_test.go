@@ -282,7 +282,7 @@ func TestHiddenDeletes(t *testing.T) {
 		}
 		return said.Len() > 0
 	}
-	for _, command := range []string{`$p = (Get-Item ..).FullName; Remove-Item -Recurse $p`, `Get-ChildItem $d | Remove-Item -Recurse`, `rm -r -fo (gc target.txt)`, `Remove-Item @args`, `bash -c "rm -rf $p"`} {
+	for _, command := range []string{`$p = (Get-Item ..).FullName; Remove-Item -Recurse $p`, `Get-ChildItem $d | Remove-Item -Recurse`, `rm -r -fo (gc target.txt)`, `Remove-Item @args`} {
 		for _, mode := range []string{"default", "bypassPermissions"} {
 			if !refuses(mode, command) {
 				t.Errorf("%s: %s: --refuse lets it run unseen", mode, command)

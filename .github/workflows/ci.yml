@@ -234,6 +234,8 @@ jobs:
           bash tests/git-bash.sh "$RUNNER_TEMP/hov-guard.exe"
       - name: The plugin's launcher
         run: bash ../../../plugins/hov-guard/tests/run.test.sh
+      - name: The edition for Anthropic's plugin directory
+        run: bash ../directory/test.sh
 
   suites-1:
     name: suites (1/3) and secrets scan

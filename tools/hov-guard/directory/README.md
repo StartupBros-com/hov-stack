@@ -37,13 +37,13 @@ Before each command that can write, hov-guard copies the small files in the proj
 - **It reports to nobody and downloads no program.** There is no account and no telemetry. It uses the network for one thing only: before a `git push` that would delete or write over a branch or a tag, it asks that Git remote what is there, and fetches what would be deleted so that it can be put back.
 - **It puts a folder of its own first on the `PATH`** of the session's shells. That is how `rm` or `terraform` in a script reaches the check.
 - **It never approves or changes a command.** It refuses one or says nothing. Your permission rules and Claude Code's questions work as before.
-- **It writes** copies of the files above to `/var/tmp/hov-guard-<your user id>` (on Windows `C:\ProgramData\hov-guard-<id>`) and to `.git/hov-guard` in a repository, readable by you alone and for two weeks, and a list of what it refused to `~/.local/state/hov-guard`. A copy of `.env` is a copy of your secrets. `HOV_GUARD_KEEP=off` in the environment Claude Code starts in turns the copies off.
+- **It writes** copies of the files above to `/var/tmp/hov-guard-<your user id>` (on Windows `C:\ProgramData\hov-guard-<id>`) and to `.git/hov-guard` in a repository, readable by you alone (on Windows by its administrators too) and for two weeks, and a list of what it refused to `~/.local/state/hov-guard`. A copy of `.env` is a copy of your secrets. `HOV_GUARD_KEEP=off` in the environment Claude Code starts in turns the copies off.
 
 ## What it does not do
 
 It prevents accidents. It is not a sandbox, and a command built to get around it will. Inside a script it sees only programs found through `PATH`: a script that calls `/bin/rm`, or Python code that deletes files itself, is not seen. It does not guard files that Claude writes with its own file tools.
 
-In PowerShell on Windows it reads only the text that is typed. It refuses `Remove-Item -Recurse` on a folder that is not written out there. It does not see what a script deletes, nor a delete that the text hides: in `Invoke-Expression` or `Invoke-Command`, behind an alias or `& $name`, or after a `cd` into a folder that is only in a variable.
+In PowerShell on Windows it reads only the text that is typed. It refuses `Remove-Item -Recurse` on a folder that is not written out there. It does not see what a script deletes, nor a delete that the text hides: in `Invoke-Expression`, `Invoke-Command` or `bash -c`, behind an alias or `& $name`, or after a `cd` into a folder that is only in a variable.
 
 [The full list of what it checks and misses](https://github.com/StartupBros-com/hov-stack/blob/main/plugins/hov-guard/README.md), and [how it compares with other guards](https://github.com/StartupBros-com/hov-stack/blob/main/tools/hov-guard/compare/README.md).
 
