@@ -351,6 +351,18 @@ class Sets(unittest.TestCase):
         self.assertIn("it gives 2.56 of the 8 threads it is sold with", self.log())
         self.assertEqual(self.state()["machines"], {})
 
+    def test_a_machine_taken_back_with_fewer_threads_than_guessed_keeps_its_work(self):
+        self.world(offers=[cpu(1, 8, .08)])
+        self.cli("each", "s", self.units(1), "--cores", "8", "--at-least", "8", "--detach", "--", "echo x >> $HOSTDIR/../../ran; sleep 6")
+        self.until(lambda: (self.dir / "ran").exists(), "the unit runs")
+        self.kill_keeper()
+        (self.dir / "state/compute-pool/sets/s/state.json").unlink()
+        for cap in (self.dir / "hosts").glob("*/cg/cpu.max"):
+            cap.write_text("256000 100000")
+        self.cli("wait", "s")
+        self.assertIn("taken back from the vendor's list", self.log())
+        self.assertEqual(((self.dir / "ran").read_text(), len(self.calls("create", "instance"))), ("x\n", 1), self.log())
+
     def test_a_dear_download_counts_against_a_cheap_card(self):
         self.world(offers=[gpu(1, 0.40, inet_down_cost=0.05), gpu(2, 0.45)])
         self.cli("each", "s", self.units(1), "--gpu", "RTX_5090", "--", "true")
