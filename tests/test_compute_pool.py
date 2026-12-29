@@ -1175,7 +1175,7 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(sweep(90, self.IDLE, "--apply", FAKE_VAST_FAIL="instances")[:2], (1, 0))
         self.assertEqual(sweep(100, self.IDLE, "--apply")[1], 0, "a list that could not be read forgets nothing")
         self.assertEqual(sweep(110, self.IDLE, "--apply")[1], 1)
-        self.assertEqual(sweep(120, self.BUSY, "--apply")[:2], (0, 0))
+        self.assertEqual(sweep(120, 'echo "net 4.20 threads 0.0 gpu 0"', "--apply")[:2], (0, 0), "data on its way is work")
         self.assertEqual(sweep(135, self.IDLE, "--apply")[1], 0, "work in between starts the count again")
         self.assertEqual(sweep(135 + 3 * 1440, self.IDLE, "--apply")[1], 0, "and so do days without a sweep")
         self.assertEqual(self.destroy_calls(), [])
@@ -1215,7 +1215,7 @@ class ComputePoolCLI(unittest.TestCase):
 
     def test_sweep_leaves_the_idle_machines_of_a_set_to_the_set(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"XDG_STATE_HOME": home}), \
-                mock.patch.object(pool, "LOOK_GAP", 0), mock.patch.object(pool, "ask_threads", return_value=(0.0, 0.0, None)), \
+                mock.patch.object(pool, "LOOK_GAP", 0), mock.patch.object(pool, "ask_threads", return_value=(0.0, 0.0, None, None)), \
                 mock.patch.object(pool, "tell_chat", return_value=(True, None)) as tell:
             for minute in (0, 15):
                 with mock.patch.dict(os.environ, {"COMPUTE_POOL_NOW": str(NOW + minute * 60)}):
@@ -1258,6 +1258,16 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual([(r["threads_in_use"], r["idle_now"], r["underused"], r["gpu_util"]) for r in rows],
                          [(0.1, None, False, None)] + [(26.0, False, False, None)] * 3 + [(None, None, False, None)] * 3)
 
+    def test_a_machine_that_is_sent_its_data_is_at_work(self):
+        # 2026-12-29: two machines in ten minutes looked idle, one while a chat uploaded to it and one while it fetched a model
+        zeros = {"gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 128.0, "mem_limit": 63.0}
+        self.write("vast_instances.json", [{**vast_row(n, f"owner=a;expires={NOW + 3600}"), **zeros} for n in (1, 2, 3, 4)])
+        self.fake_vast_ssh('case $1 in 1) echo "wait 0.00 net 128.69 threads 0.1 gpu 0";; 4) echo "wait 40.00 net 5.00 threads 2.0 gpu 0";; 2) echo "net 0.02 threads 0.1 gpu 0";; '
+                           '3) echo "net 3.10 threads 0.1 gpu N/A";; esac\n')
+        rows = json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]
+        self.assertEqual([(r["idle_now"], r["underused"] or r["crowded"], r["net_mb_s"]) for r in rows],
+                         [(False, False, 128.69), (True, False, 0.02), (False, False, 3.1), (False, False, 5.0)])  # the last one sends results home
+
     def test_thread_count_keeps_the_time_of_processes_that_ended(self):
         # the first version summed /proc: 8 threads of short jobs read as 0 threads, which ls would call idle
         for name, first, second in (("cpu.stat", "usage_usec 1000000\\nuser_usec 5\\n", "usage_usec 7000000\\nuser_usec 5\\n"),
@@ -1265,13 +1275,18 @@ class ComputePoolCLI(unittest.TestCase):
             with self.subTest(name):
                 root = Path(tempfile.mkdtemp(dir=self.d))
                 (root / "cpuacct").mkdir()
-                cmd = pool.THREADS_CMD.replace("/sys/fs/cgroup", str(root)).replace("sleep 3", f"printf '{second}' > {root}/{name}")
+                card = "a\\nb\\n    lo: 9{0} 1 0 0 0 0 0 0 9{0} 1\\n  eth0:{0} 7 0 0 0 0 0 0 5000000 7\\n"  # what came in, and what went out
+                (root / "net").write_text(card.format("1000000").replace("\\n", "\n"))
+                cmd = pool.THREADS_CMD.replace("/sys/fs/cgroup", str(root)).replace("/proc/net/dev", f"{root}/net").replace(
+                    "sleep 3", f"printf '{second}' > {root}/{name}; printf '{card.format('31000000')}' > {root}/net")
                 out = subprocess.run(["sh", "-c", f"printf '{first}' > {root}/{name}; {cmd}"],
                                      capture_output=True, text=True, timeout=20).stdout
                 if name == "nothing":
                     self.assertNotIn("threads", out)
                 else:
-                    self.assertRegex(out, r"^threads 2\.0 gpu ")
+                    self.assertRegex(out, r"^net 10\.00 threads 2\.0 gpu ")
+                (root / "net").unlink()  # a kernel that does not say
+                cmd = cmd.replace(f"{root}/net", f"{root}/nowhere/net")
                 (root / "cpu.pressure").write_text("some avg10=9.00 avg60=45.01 avg300=1.00 total=5\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
                 out = subprocess.run(["sh", "-c", f"printf '{first}' > {root}/{name}; {cmd}"],
                                      capture_output=True, text=True, timeout=20).stdout
