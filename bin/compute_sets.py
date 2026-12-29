@@ -872,6 +872,7 @@ class Keeper:
                 self.rsync("--partial", f"{kit}/", f"{host}:kit/")
         for uid in ask.pop("saved"):
             self.rsync("--mkpath", f"{self.out}/.saves/{uid}/", f"{host}:.pool/held/{uid}/")
+        as_of = time.time()  # what is copied home below can take many minutes
         reply = plain(json.loads(self.ssh(k, "python3 .pool/runner.py sync", json.dumps(ask))))
         try:  # only names we gave out: the machine's own would be paths here
             done = [u for u, _, _ in reply["done"] if u in units]
@@ -889,7 +890,7 @@ class Keeper:
                     self.rsync("--force", f"{host}:.pool/work/{uid}/", f"{self.out}/.saves/{uid}/", only=["save/"])  # a folder, a link to one, or a file
         except (NotKept, OSError) as exc:
             reply["not_kept"] = str(exc)[:300]
-        return {**reply, "digest": digest}
+        return {**reply, "digest": digest, "as_of": as_of}
 
     def call(self):
         """Take in the visits that ended, and send out the next ones."""
@@ -930,7 +931,7 @@ class Keeper:
     def hear(self, k, m, reply):
         t = time.time()
         m.update(called=t, digest=reply["digest"], slots=reply["slots"], cores=reply["cores"], gpus=reply["gpus"], free_gb=reply["free_gb"],
-                 idle=reply["idle"] * RUSH, heard=t, queued=reply["queued"], running=[u for u, _ in reply["running"]])
+                 idle=reply["idle"] * RUSH, heard=t, as_of=reply["as_of"], queued=reply["queued"], running=[u for u, _ in reply["running"]])
         m["longest"] = max([s for _, s in reply["running"]], default=0)
         m["forget"] = []
         if m["phase"] == "ready" and not (self.units and self.left) and t - m.get("ready_at", t) > WORTH / RUSH:
@@ -1028,7 +1029,7 @@ class Keeper:
     def waiting(self, k, within=math.inf):
         """Units in line on other machines, for a machine that has run out. A list whose median is short and whose longest
         units are not leaves one machine with a long line (2026-12-29: 117 units behind 92, beside 180 free threads).
-        `within`: only of machines heard so many seconds ago, since what was in line on an older reading may be half done."""
+        `within`: only by answers that many seconds old at most, since what was in line on an older one may be half done."""
         me = self.machines[k]
         if self.pending or me.get("silent") or not me.get("slots") or self.st.get("not_kept") or self.st.get("finishing") or self.st.get("dry"):
             return []
@@ -1036,7 +1037,7 @@ class Keeper:
         for i, o in self.having("ready"):
             line = [u for u in o.get("queued", []) if self.st["on"].get(u) == i]
             starts = max(0, (o.get("slots") or 0) - len(o.get("running", [])))  # these had only just arrived and start by themselves
-            if i != k and not o.get("silent") and time.time() - o.get("heard", 0) <= within:
+            if i != k and not o.get("silent") and time.time() - o.get("as_of", 0) <= within:
                 lines.append([u for u in line[starts:][::-1] if u != me.get("last_bad")])
         return [u for line in sorted(lines, key=len, reverse=True) for u in line]
 

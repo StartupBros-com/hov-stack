@@ -1334,7 +1334,7 @@ class Room(unittest.TestCase):
             k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
             k.halted, k.pending, k.good, k.bad, k.tries, k.out, k.log = False, [], set(), set(), 1, None, lambda text: None
             k.units = {f"u{i}": (f"f{i}",) for i in range(12)}
-            line = {"phase": "ready", "slots": 4, "heard": t, "running": ["u0", "u1", "u2", "u3"], "queued": [f"u{i}" for i in range(4, 12)], "model": "m"}
+            line = {"phase": "ready", "slots": 4, "as_of": t, "heard": t, "running": ["u0", "u1", "u2", "u3"], "queued": [f"u{i}" for i in range(4, 12)], "model": "m"}
             k.st = {"on": dict.fromkeys(k.units, "a"), "seconds": {}, "tries": {},
                     "machines": {"a": line | giver, "b": line | {"running": [], "queued": []} | taker}}
             return k
@@ -1346,11 +1346,27 @@ class Room(unittest.TestCase):
         self.assertEqual(moved(), ["u10", "u11", "u8", "u9"], "as many as it can start, from the end of the line")
         self.assertEqual(moved(taker={"silent": t - 30}), [], "one that does not answer gets nobody's work")
         self.assertEqual(moved(giver={"silent": t - 30}), [])
-        self.assertEqual(moved(giver={"heard": t - 600}), [], "what was in line ten minutes ago may be half done")
+        self.assertEqual(moved(giver={"as_of": t - 600}), [], "what was in line ten minutes ago may be half done, though its results came home just now")
         self.assertEqual(moved(giver={"running": [], "queued": ["u0", "u1", "u2", "u3"]}), [], "these start by themselves")
         self.assertEqual(moved(taker={"last_bad": "u11"}), ["u10", "u7", "u8", "u9"])
-        self.assertTrue(keeper({"heard": t - 600}, {}).waiting("b"), "and until it is heard, the free machine is kept")
+        self.assertTrue(keeper({"as_of": t - 600}, {}).waiting("b"), "and until it answers again, the free machine is kept")
         self.assertFalse(keeper({}, {"slots": 0}).waiting("b"))
+
+    def test_an_answer_is_as_old_as_the_question(self):
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / "bin"))
+        import compute_pool
+        k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+        with tempfile.TemporaryDirectory(prefix="visit-") as d:
+            k.out, k.spec, k.st = Path(d), {"name": "s", "uid": "q"}, {"machines": {}}
+            (k.incoming / "a" / "u0").mkdir(parents=True)
+            k.alias = lambda name: name
+            k.ssh = lambda *a, **kw: json.dumps({"done": [["u0", 0, 1.0]], "saves": [], "queued": [], "running": [], "setup": None, "cores": 4, "gpus": 0,
+                                                    "slots": 4, "idle": 0, "free_gb": 9})
+            k.collect = lambda *a: time.sleep(0.5) or []  # its results take a while to come home
+            t = time.time()
+            reply = k.visit("a", {"deploy": False, "saved": []}, "d", {"u0": ("f0",)}, None)
+        self.assertLess(reply["as_of"] - t, 0.4)
 
     def test_a_unit_that_failed_on_one_machine_and_worked_on_another_counts_once(self):
         sys.path.insert(0, str(ROOT / "bin"))
