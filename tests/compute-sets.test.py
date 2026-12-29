@@ -344,6 +344,18 @@ class Sets(unittest.TestCase):
         self.assertEqual(self.calls("create", "instance")[0][3], "2")
         self.assertEqual({(d / "a").read_text()[:3] for _, d in self.results().values()}, {"1 0", "1 1"})
 
+    def test_a_machine_that_has_run_out_takes_what_waits_on_another(self):
+        # 2026-12-29: a short median put 117 units in line behind 92 long ones, and the machine bought to help had 180 threads free
+        self.world(offers=[cpu(1, 2, 0.10), cpu(2, 2, 0.12)])
+        self.cli("up", "s", "--cores", "4", "--at-least", "2", "--idle", "off")
+        self.until(lambda: len(self.having("ready")) == 2, "two machines")
+        self.cli("each", "s", self.units(24), "--", 'echo $HOSTDIR > $OUT/a; echo {} >> $HOSTDIR/../../ran; cd $HOSTDIR/../..; '
+                 'mkdir slow 2>/dev/null && echo $HOSTDIR > slow/host; sleep 0.2; [ "$(cat slow/host)" != $HOSTDIR ] || sleep 4')
+        hosts = [(d / "a").read_text() for _, d in self.results().values()]
+        self.assertEqual(len(hosts), 24, self.log())
+        self.assertLess(hosts.count((self.dir / "slow/host").read_text()), 9, "the slow one keeps what it runs, not half the list")
+        self.assertLess(len((self.dir / "ran").read_text().split()), 28, "taking a unit back rarely stops one that has begun")
+
     def test_a_machine_that_gives_few_of_its_threads_is_replaced(self):
         self.world(offers=[cpu(1, 8, .08) | {"really": 2.56}, cpu(2, 8, .11) | {"really": 7.5}])
         self.cli("each", "s", self.units(6), "--cores", "8", "--at-least", "8", "--per", "1cores", "--setup", "echo > ~/was-set-up", "--", "true")
@@ -1312,6 +1324,65 @@ class Room(unittest.TestCase):
             keeper.renew()
             self.assertEqual([c.args[1]["id"] for c in keeper.vendor.renew.call_args_list], ["1"], "the one nobody asks for goes after its day")
             self.assertGreater(keeper.machines["1"]["expires"], t + 23 * 3600)
+
+    def test_which_units_may_go_from_one_machine_to_another(self):
+        sys.path.insert(0, str(ROOT / "bin"))
+        import compute_pool
+        t = time.time()
+
+        def keeper(giver, taker):
+            k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+            k.halted, k.pending, k.good, k.bad, k.tries, k.out, k.log = False, [], set(), set(), 1, None, lambda text: None
+            k.alias = str
+            k.units = {f"u{i}": (f"f{i}",) for i in range(12)}
+            line = {"phase": "ready", "slots": 4, "as_of": t, "heard": t, "running": ["u0", "u1", "u2", "u3"], "queued": [f"u{i}" for i in range(4, 12)],
+                    "since": {f"u{i}": t - 20 for i in range(4, 12)}, "model": "m"}
+            k.st = {"on": dict.fromkeys(k.units, "a"), "seconds": {}, "tries": {},
+                    "machines": {"a": line | giver, "b": line | {"running": [], "queued": []} | taker}}
+            return k
+
+        def moved(giver={}, taker={}):
+            k = keeper(giver, taker)
+            k.feed("b", k.machines["b"])
+            return sorted(k.on("b"))
+        self.assertEqual(moved(), ["u10", "u11", "u8", "u9"], "as many as it can start, from the end of the line")
+        self.assertEqual(moved(taker={"silent": t - 30}), [], "one that does not answer gets nobody's work")
+        self.assertEqual(moved(giver={"silent": t - 30}), [])
+        self.assertEqual(moved(giver={"as_of": t - 600}), [], "what was in line ten minutes ago may be half done, though its results came home just now")
+        self.assertEqual(moved(giver={"running": [], "queued": ["u0", "u1", "u2", "u3"]}), [], "these start by themselves")
+        self.assertEqual(moved(giver={"since": {f"u{i}": t - 20 * (i == 9) for i in range(4, 12)}}), ["u9"], "the others came a moment ago")
+        self.assertTrue(keeper({"since": {}}, {}).waiting("b"))
+        self.assertEqual(moved(taker={"last_bad": "u11"}), ["u10", "u7", "u8", "u9"])
+        self.assertTrue(keeper({"as_of": t - 600}, {}).waiting("b"), "and until it answers again, the free machine is kept")
+        self.assertFalse(keeper({}, {"slots": 0}).waiting("b"))
+
+    def test_an_answer_is_as_old_as_the_question(self):
+        sys.path.insert(0, str(ROOT / "bin"))
+        import compute_pool
+        k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+        with tempfile.TemporaryDirectory(prefix="visit-") as d:
+            k.out, k.spec, k.st = Path(d), {"name": "s", "uid": "q"}, {"machines": {}}
+            (k.incoming / "a" / "u0").mkdir(parents=True)
+            k.alias = lambda name: name
+            k.ssh = lambda *a, **kw: json.dumps({"done": [["u0", 0, 1.0]], "saves": [], "queued": [], "running": [], "setup": None, "cores": 4, "gpus": 0,
+                                                    "slots": 4, "idle": 0, "free_gb": 9})
+            k.collect = lambda *a: time.sleep(0.5) or []  # its results take a while to come home
+            t = time.time()
+            reply = k.visit("a", {"deploy": False, "saved": []}, "d", {"u0": ("f0",)}, None)
+        self.assertLess(reply["as_of"] - t, 0.4)
+
+    def test_a_unit_that_failed_on_one_machine_and_worked_on_another_counts_once(self):
+        sys.path.insert(0, str(ROOT / "bin"))
+        import compute_pool
+        k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+        with tempfile.TemporaryDirectory(prefix="twice-") as d:
+            k.halted, k.pending, k.good, k.bad, k.tries, k.log, k.out = False, [], set(), set(), 1, lambda text: None, Path(d)
+            k.units, k.spec = {"u0": ("f0",), "u1": ("f1",)}, {"name": "s", "uid": "q"}
+            k.st = {"on": {"u0": "b", "u1": "a"}, "seconds": {}, "tries": {}, "machines": {n: {"phase": "ready", "model": "m"} for n in "ab"}}
+            for n, rc in (("b", 1), ("a", 0)):
+                (k.incoming / n / "u0").mkdir(parents=True)
+                k.bring(n, k.machines[n], "u0", rc, 1.0)
+            self.assertEqual((k.good, k.bad, k.left), ({"u0"}, set(), 1))
 
 
 def side_by_side():
