@@ -51,7 +51,7 @@ VASTAI = textwrap.dedent('''\
             "status_msg": "ok", "ssh_host": "proxy", "ssh_port": 1, "public_ipaddr": "h" + iid, "ports": {"22/tcp": [{"HostPort": "22"}]},
             "dph_total": offer["dph_total"], "offer": offer["id"], "num_gpus": offer.get("num_gpus"), "gpu_name": offer.get("gpu_name"), "start_date": time.time()}
         home = W / "hosts" / ("h" + iid); (home / "cg").mkdir(parents=True); (home / "bin").mkdir()
-        (home / "cg/cpu.max").write_text("%d 100000" % (offer.get("cpu_cores_effective", 2) * 100000))
+        (home / "cg/cpu.max").write_text("%d 100000" % (offer.get("really", offer.get("cpu_cores_effective", 2)) * 100000))
         (home / "cg/cpu.stat").write_text("usage_usec 0\\n")
         (home / "bin/nvidia-smi").write_text("#!/bin/sh\\n" + "echo 0\\n" * offer.get("num_gpus", 0) + ("" if offer.get("num_gpus") else "exit 9\\n"))
         (home / "bin/nvidia-smi").chmod(0o755)
@@ -343,6 +343,25 @@ class Sets(unittest.TestCase):
                  "echo $OMP_NUM_THREADS $SLOT {} > $OUT/a; cd $HOSTDIR/../..; touch at-$SLOT; for i in $(seq 200); do [ -e at-0 ] && [ -e at-1 ] && break; sleep 0.1; done")
         self.assertEqual(self.calls("create", "instance")[0][3], "2")
         self.assertEqual({(d / "a").read_text()[:3] for _, d in self.results().values()}, {"1 0", "1 1"})
+
+    def test_a_machine_that_gives_few_of_its_threads_is_replaced(self):
+        self.world(offers=[cpu(1, 8, .08) | {"really": 2.56}, cpu(2, 8, .11) | {"really": 7.5}])
+        self.cli("each", "s", self.units(6), "--cores", "8", "--at-least", "8", "--per", "1cores", "--setup", "echo > ~/was-set-up", "--", "true")
+        self.assertEqual([c[3] for c in self.calls("create", "instance")], ["1", "2"])
+        self.assertIn("it gives 2.56 of the 8 threads it is sold with", self.log())
+        self.assertEqual(self.state()["machines"], {})
+
+    def test_a_machine_taken_back_with_fewer_threads_than_guessed_keeps_its_work(self):
+        self.world(offers=[cpu(1, 8, .08)])
+        self.cli("each", "s", self.units(1), "--cores", "8", "--at-least", "8", "--detach", "--", "echo x >> $HOSTDIR/../../ran; sleep 6")
+        self.until(lambda: (self.dir / "ran").exists(), "the unit runs")
+        self.kill_keeper()
+        (self.dir / "state/compute-pool/sets/s/state.json").unlink()
+        for cap in (self.dir / "hosts").glob("*/cg/cpu.max"):
+            cap.write_text("256000 100000")
+        self.cli("wait", "s")
+        self.assertIn("taken back from the vendor's list", self.log())
+        self.assertEqual(((self.dir / "ran").read_text(), len(self.calls("create", "instance"))), ("x\n", 1), self.log())
 
     def test_a_dear_download_counts_against_a_cheap_card(self):
         self.world(offers=[gpu(1, 0.40, inet_down_cost=0.05), gpu(2, 0.45)])

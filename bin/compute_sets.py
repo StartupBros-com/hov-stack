@@ -956,6 +956,10 @@ class Keeper:
         setup = reply["setup"]
         if m["phase"] == "ready":
             return
+        # model "?" was taken back after a lost state file: its amount is a guess, and a unit may be running on it
+        if not self.spec.get("gpu") and not m.get("was_ready") and m["model"] != "?" and reply["cores"] < m["amount"] / 2:
+            # 2026-12-29: one sold as 128 threads was capped at 2.56, and a list went on with two units at a time for $1.03 an hour
+            return self.dud(k, f"it gives {reply['cores']:g} of the {m['amount']:g} threads it is sold with")
         if setup and setup["rc"] is None:
             m["setup_since"] = m.get("setup_since") or t
         elif setup and setup["rc"] != 0 and m.get("was_ready") and not self.spec.get("once"):
