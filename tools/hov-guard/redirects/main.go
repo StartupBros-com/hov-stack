@@ -248,9 +248,11 @@ func main() {
 		err = stream(os.Stdin, os.Stdout, true)
 	case len(os.Args) == 2 && os.Args[1] == "--decide":
 		err = decisions(os.Stdin, os.Stdout)
-	case len(os.Args) == 2 && (os.Args[1] == "--hook" || os.Args[1] == "--session-start" || os.Args[1] == "--keep"):
+	case len(os.Args) == 2 && (os.Args[1] == "--hook" || os.Args[1] == "--refuse" || os.Args[1] == "--session-start" || os.Args[1] == "--keep"):
 		answer := func() error { return hook(os.Stdin, os.Stdout) }
 		switch os.Args[1] {
+		case "--refuse":
+			answer = func() error { return hookFor(os.Stdin, os.Stdout, true) }
 		case "--session-start":
 			answer = func() error { return startSession(os.Stdin) }
 		case "--keep":
@@ -265,7 +267,7 @@ func main() {
 		spare.Sweep()
 		return
 	default:
-		fmt.Fprintln(os.Stderr, "usage: redirects [--assess | --decide | --hook | --keep | --session-start]")
+		fmt.Fprintln(os.Stderr, "usage: redirects [--assess | --decide | --hook | --refuse | --keep | --session-start]")
 		os.Exit(2)
 	}
 	if err != nil {

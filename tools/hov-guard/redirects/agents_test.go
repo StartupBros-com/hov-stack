@@ -246,6 +246,9 @@ func TestCodex(t *testing.T) {
 		if brings && got != "" {
 			p.reaches(said(t, got, "hookSpecificOutput", "updatedInput", "command"), command)
 		}
+		if got := p.in("--refuse", event("PreToolUse", "Bash", command), codex); got != "" && said(t, got, "hookSpecificOutput", "permissionDecision") != "deny" {
+			t.Errorf("--refuse: %s: %q", command, got)
+		}
 	}
 
 	patch := "*** Begin Patch\n  *** Delete File: .env\n*** Add File: made.txt\n+one\n*** End Patch"
