@@ -4,7 +4,7 @@ Nothing here grants permission or changes DCG. The child-scope and [batch](#tran
 
 [compare/](compare/README.md) runs 848 invented commands against hov-guard, DCG and three more guards in a sandbox and reports what is left afterwards.
 
-The [plugin](../../plugins/hov-guard/README.md) runs programs built from the commit that its `hooks/programs.sha256` names, so a change here does not reach it when it lands. To send it there, run `bash plugins/hov-guard/release/stage-assets.sh --pin origin/main`, and give the plugin a new version.
+The [plugin](../../plugins/hov-guard/README.md) runs programs built from the commit that its `hooks/programs.sha256` names, so a change here does not reach it when it lands. To send it there, land the change first, without a release note. Then run `bash plugins/hov-guard/release/stage-assets.sh --pin origin/main` and commit the pins together with the note. The plugin's CI stops a release while the pins and the sources differ.
 
 ## The rm stand-in (Linux, off by default)
 

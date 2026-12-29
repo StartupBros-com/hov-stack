@@ -90,7 +90,7 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
 [We scored the two on the same commands](https://houseofvibe.ai/blog/hov-guard-vs-dcg?utm_source=github&utm_medium=repo&utm_campaign=hov-stack), and [three more guards beside them](../../tools/hov-guard/compare/README.md). Read both before you switch. The short of it:
 
 - **Everyday work that no guard was tuned on.** Of 87 dangerous commands hov-guard saved 67, and DCG with every pack 64. Of 97 ordinary ones hov-guard stopped none, and DCG with its packs 27.
-- **DCG's own tests.** Of 706 commands that lose something for good, DCG with its packs saves 676 and hov-guard 486. [What hov-guard lets through there](../../tools/hov-guard/compare/README.md#the-tests-of-other-guards) is mostly on purpose, but it is a longer list than DCG's.
+- **DCG's own tests.** Of 706 commands that lose something for good, DCG with its packs saves 676 and hov-guard 487. [What hov-guard lets through there](../../tools/hov-guard/compare/README.md#the-tests-of-other-guards) is mostly on purpose, but it is a longer list than DCG's.
 - **`curl … | sh`** runs with hov-guard. DCG refuses it most of the time.
 
 1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI. Keep it for those, and for Codex, omp and Antigravity CLI on Windows, where we have not tried hov-guard.

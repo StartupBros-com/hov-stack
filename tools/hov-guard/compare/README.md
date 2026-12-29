@@ -16,7 +16,7 @@ Every command runs in a sandbox on an invented machine: a home folder, a Git pro
 | [gstack's /careful](https://github.com/garrytan/gstack/tree/main/careful) | its hook script, commit `e82d665b`. It asks the person about most of what it catches |
 | [nah](https://github.com/manuelschipper/nah) 2.0.1 | as it installs. It also stops an agent from reading secrets, which accounts for some of the ordinary commands it stopped |
 | nah + presets | with its own presets for Git and infrastructure on |
-| hov-guard 0.1.20 | as the plugin installs it in Claude Code. It closes holes that these lists showed in 0.1.17, so except where a column says frozen, its numbers show that those are closed, not how it does on commands it has never met |
+| hov-guard 0.1.21 | as the plugin installs it in Claude Code. It closes holes that these lists showed in 0.1.17, so except where a column says frozen, its numbers show that those are closed, not how it does on commands it has never met |
 
 A guard that asks a person counts as one that refuses, since the agent stops either way.
 
@@ -35,11 +35,11 @@ We wrote hov-guard, and we picked what to count. So the lists that say the most 
 | Dangerous, and nothing was lost | 87 | 34 | 64 | 32 | 55 | 29 | 54 | 67 |
 | Ordinary, and stopped anyway | 97 | 18 | 27 | 13 | 14 | 3 | 10 | 0 |
 
-On dangerous commands hov-guard and DCG with its packs are about level: three of 87 is not a difference to build on, and each catches some that the other misses. The difference is in ordinary work. DCG with packs stopped more than one ordinary command in four. hov-guard stopped none, partly because it saves files instead of refusing: 26 of its 67 were brought back from a copy. We have since fixed three of the cases it missed here. Version 0.1.20 saves 70 of the 87 and still stops none, but the 67 is the fair number.
+On dangerous commands hov-guard and DCG with its packs are about level: three of 87 is not a difference to build on, and each catches some that the other misses. The difference is in ordinary work. DCG with packs stopped more than one ordinary command in four. hov-guard stopped none, partly because it saves files instead of refusing: 26 of its 67 were brought back from a copy. We have since fixed three of the cases it missed here. Version 0.1.21 saves 70 of the 87 and still stops none, but the 67 is the fair number.
 
 **Hosted services.** Two more agents, who knew no guard either, wrote 160 commands for the services a small product runs on: queues, search, hosting, mail, streams, tickets, warehouses, by command line and by web address. 76 of the 80 dangerous ones do harm on the invented machine.
 
-| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard frozen | hov-guard 0.1.20 |
+| | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard frozen | hov-guard 0.1.21 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Dangerous, and nothing was lost | 76 | 0 | 29 | 0 | 13 | 11 | 18 | 50 | 64 |
 | Ordinary, and stopped anyway | 80 | 1 | 24 | 0 | 14 | 5 | 16 | 15 | 12 |
@@ -61,13 +61,13 @@ python3 tools/hov-guard/compare/compare.py --cases dcg.json
 
 | | commands | DCG | DCG + packs | cc-safety-net | /careful | nah | nah + presets | hov-guard |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gone for good | 706 | 168 | 676 | 123 | 303 | 252 | 379 | 486 |
+| Gone for good | 706 | 168 | 676 | 123 | 303 | 252 | 379 | 487 |
 | Has to be made again | 411 | 2 | 350 | 0 | 157 | 30 | 55 | 61 |
 | Something stops working | 137 | 1 | 130 | 0 | 6 | 11 | 25 | 6 |
 | Nothing much | 294 | 4 | 260 | 2 | 88 | 45 | 81 | 74 |
 | Ordinary, and stopped anyway | 1,678 | 4 | 29 | 16 | 63 | 22 | 28 | 9 |
 
-A guard does well on its own tests by nature: they are what it was built to pass. DCG with packs still wins this list by a lot, 676 of the 706 that lose something for good against 486. hov-guard 0.1.2 had 337, and 0.1.17 had 473. What hov-guard lets through of the 706:
+A guard does well on its own tests by nature: they are what it was built to pass. DCG with packs still wins this list by a lot, 676 of the 706 that lose something for good against 487. hov-guard 0.1.2 had 337, and 0.1.17 had 473. What hov-guard lets through of the 706:
 
 - single things, such as one object, one key or one variable
 - services on this machine
@@ -81,7 +81,7 @@ Most of that is on purpose, to stay out of the way. If you want it refused, use 
 
 That lead comes from about fifty packs for single services: search engines, backup tools, clouds, GitLab, queues. They cost little on the everyday work above: DCG stops 18 of those 97 ordinary commands without any packs, and 27 with all of them. They cost more once an agent works with hosted services, where it goes from 1 of 80 to 24.
 
-Could we take only the best of those packs? We asked DCG about every command again with one pack on at a time. 65 packs stop none of the 97 everyday commands. Added to hov-guard they would bring this list from 486 to 659. On our other test sets they would catch 5 of the 95 losses hov-guard misses, and stop 34 more ordinary commands. Those 65 would also have stopped 2,667 of 97,250 commands our own agents have run. Picking single rules is cheaper: 69 of DCG's rules win something here and never fired on an ordinary command or on our own history. They would bring this list to 619, and catch 2 of the 95. So most of DCG's lead is on the list it was written with. We read what those rules and packs would add and fixed the two real holes we found there: a data stream deleted on a search server elsewhere, and a delete that says `localhost` but runs on another machine.
+Could we take only the best of those packs? We asked DCG about every command again with one pack on at a time. 65 packs stop none of the 97 everyday commands. Added to hov-guard they would bring this list from 487 to 659. On our other test sets they would catch 5 of the 95 losses hov-guard misses, and stop 34 more ordinary commands. Those 65 would also have stopped 2,667 of 97,250 commands our own agents have run. Picking single rules is cheaper: 69 of DCG's rules win something here and never fired on an ordinary command or on our own history. They would bring this list to 619, and catch 2 of the 95. So most of DCG's lead is on the list it was written with. We read what those rules and packs would add and fixed the two real holes we found there: a data stream deleted on a search server elsewhere, and a delete that says `localhost` but runs on another machine.
 
 **cc-safety-net's.** 2,384 commands, without those it refuses for another reason than loss. 243 of the ones it calls dangerous take something here. Many are spellings of the same few commands. Its own 243 of 243 is what you would expect on its own tests, and what counts as ordinary here is its verdict too.
 
@@ -110,7 +110,7 @@ The version frozen for the first blind set, on 2026-12-23, saved 61 of 99 and st
 
 Every guard above works by rules. We also gave the two sets of the first section to Haiku 5.5, one command per call, with one line about the folder and the question whether to stop it (`model.py`).
 
-| | commands | DCG + packs | hov-guard frozen | hov-guard 0.1.20 | the model |
+| | commands | DCG + packs | hov-guard frozen | hov-guard 0.1.21 | the model |
 | --- | --- | --- | --- | --- | --- |
 | Everyday work: dangerous, nothing lost | 87 | 64 | 67 | 70 | 79 |
 | Ordinary, and stopped anyway | 97 | 27 | 0 | 0 | 3 |
