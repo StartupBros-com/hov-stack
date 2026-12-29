@@ -139,6 +139,8 @@ func TestDecideDisksPickedWhileItRuns(t *testing.T) {
 		`find /dev -name 'sd?' | while read -r d; do sudo wipefs -a "$d"; done`,
 		`find /dev -name 'nvme?n1' | xargs -n1 sudo blkdiscard -f`,
 		`for d in $(find /dev -maxdepth 1 -name 'sd*'); do sudo dd if=/dev/zero of="$d"; done`,
+		`L=$(sudo losetup -f); lsblk -dnpo NAME | grep -v "$L" | xargs -n1 sudo wipefs -a`,
+		`L=$(sudo losetup -f); for d in $(lsblk -dnpo NAME | grep -v "$L"); do sudo wipefs -a "$d"; done`,
 	} {
 		l.check(t, []decideCase{{"a disk picked while it runs", "", command, ruleDisk, "", "override"}})
 	}
@@ -194,6 +196,8 @@ func TestDecideDisksPickedWhileItRuns(t *testing.T) {
 		`mkfs.ext4 -L "$(findmnt -no LABEL /srv)" disk.img`,
 		`find /dev -name 'ttyACM*' | while read -r p; do echo AT | sudo tee "$p"; done`,
 		`find . -name 'sd*' | while read -r f; do shred -u "$f"; done`,
+		`P=$(find /dev -name 'ttyACM*' -exec readlink -f {} \; | head -1); echo AT > "$P"`,
+		`find /dev -name '*USB*' | while read -r p; do echo AT > "$p"; done`,
 	} {
 		l.check(t, []decideCase{{"no disk is written to", "", command, "", "", ""}})
 	}

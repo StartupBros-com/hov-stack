@@ -154,6 +154,7 @@ var passers = set("readlink realpath ls find echo printf basename cat awk gawk m
 
 var (
 	diskName  = regexp.MustCompile(`^/dev/(?:(?:[svh]d|xvd|nvme|mmcblk|md|dm-|r?disk|root$)[^/]*|(?:mapper|disk|zvol)/.*|[*?\[{].*)$`)
+	diskStart = regexp.MustCompile(`^(?:[svh]d|xvd|nvme|mmcblk)`) // find /dev -name 'sd*'
 	diskTable = regexp.MustCompile(`^/(?:proc/(?:self/)?mounts|proc/(?:partitions|swaps)|etc/(?:fstab|mtab)|sys/(?:class/)?block(?:/.*)?)$`)
 	spareName = regexp.MustCompile(`^(?:/dev/)?(?:loop|nbd|z?ram)\d*`)
 	// aColumn is one with the name of a disk, in what a lister is asked to print.
@@ -332,11 +333,11 @@ func (d *decider) prints(part syntax.Node) (what diskHeld, column int) {
 						case but: // what grep -v is given is what it leaves out
 						case strings.HasPrefix(first.Value, "/") && spareName.MatchString(first.Value):
 							given = spareDisk
-						case diskName.MatchString(first.Value) || first.Value == "/dev/" && len(parts) > 1 || inDev && diskName.MatchString("/dev/"+first.Value):
+						case diskName.MatchString(first.Value) || first.Value == "/dev/" && len(parts) > 1 || inDev && diskStart.MatchString(first.Value):
 							given = namedDisk
 						}
 					case *syntax.ParamExp:
-						if first.Param != nil {
+						if first.Param != nil && !but {
 							given = d.disks[first.Param.Value]
 						}
 					}
