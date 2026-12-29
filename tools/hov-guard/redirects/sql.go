@@ -161,6 +161,9 @@ func (d *decider) boxed(st *syntax.Stmt, c *syntax.CallExpr, run running, words 
 	defer func(was func() bool, box bool, in *container, purpose []string) {
 		contained, d.box, d.within, d.purpose = was, box, in, purpose
 	}(contained, d.box, d.within, d.purpose)
+	if within != nil && d.within != nil {
+		within.far = within.far || d.within.far // docker --context prod exec a docker exec b ...
+	}
 	contained, d.box, d.within = func() bool { return true }, true, within
 	in := *sh
 	in.depth++

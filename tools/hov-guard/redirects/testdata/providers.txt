@@ -252,6 +252,9 @@ docker --context prod exec m mongosh mongodb://localhost/shop_test --eval 'db.dr
 DOCKER_HOST=ssh://prodbox docker exec db dropdb app_test
 docker-compose --context prod exec es curl -X DELETE localhost:9200/orders
 docker-compose -H ssh://prodbox exec db dropdb app_test
+export DOCKER_HOST=ssh://prodbox; docker exec redis redis-cli FLUSHDB
+docker --context prod exec a docker exec b curl -X DELETE localhost:9200/orders
+ssh prodbox wsl dropdb shop_test
 curl -sXDELETE https://api.example.com/v1/databases/d1
 glab api -XDELETE projects/123
 gcloud secrets versions destroy 3 --secret=API_KEY
@@ -501,6 +504,11 @@ docker-compose -f dev.yml exec redis redis-cli FLUSHDB
 docker --context rootless exec es curl -X DELETE localhost:9200/orders
 podman --connection podman-machine-default exec es curl -X DELETE localhost:9200/orders
 docker -H tcp://[::1]:2375 exec es curl -X DELETE localhost:9200/orders
+docker exec -e DOCKER_HOST=tcp://docker:2375 db dropdb app_test
+docker run --rm --env=DOCKER_HOST=tcp://docker:2375 alpine curl -X DELETE localhost:9200/orders
+export DOCKER_HOST=ssh://prodbox; docker ps; export DOCKER_HOST=; docker exec redis redis-cli FLUSHDB
+docker --context prod ps; curl -X DELETE localhost:9200/orders
+wsl dropdb shop_test
 curl -X DELETE https://api.example.com/v1/projects/shop/members/42
 curl -X DELETE "https://api.sendgrid.com/v3/marketing/lists/$LIST_ID"
 curl -s https://api.linear.app/graphql -d '{"query":"mutation { issueUpdate(id: \"ENG-1\") { success } }"}'

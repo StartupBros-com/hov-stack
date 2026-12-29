@@ -288,7 +288,7 @@ var (
 // goesAway reports that a database client goes to a server on another machine because it runs
 // there or by what is set around it, or that nobody can say. named: it is told a server.
 func (d *decider) goesAway(run running, named bool) bool {
-	if run.away || d.remotely() {
+	if d.remotely() {
 		return true
 	}
 	set := map[string]string{}

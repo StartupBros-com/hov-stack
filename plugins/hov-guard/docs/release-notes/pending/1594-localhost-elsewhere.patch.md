@@ -9,6 +9,6 @@ hov-guard lets you delete what runs on your own machine: a local search index, a
 
 Most of these you let through by naming what goes, as with the same delete by the server's name: `HOV_GUARD_REMOVE=orders`. A few have no such way past, such as emptying a whole Redis database or `mongorestore --drop`.
 
-WSL counts as your own machine here, because it shares `localhost` with Windows. `wsl redis-cli FLUSHDB` is no longer refused.
+WSL counts as your own machine here, because it shares `localhost` with Windows. `wsl dropdb shop_test` and `wsl redis-cli FLUSHDB` are no longer refused.
 
 We asked the old and the new version about 19,080 commands that agents had really run, as text, without running them. None of the answers changed. Neither did any of 3,524 ordinary commands from the test sets.
