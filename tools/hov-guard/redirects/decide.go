@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -130,7 +131,8 @@ type decider struct {
 	unsure   atomic.Bool           // it deletes a folder that the text does not tell
 	missing  atomic.Bool           // a shell is given a script that cannot be read
 	blind    atomic.Bool           // code runs that is not written in the command, see unseen.go
-	wrote    map[string]string     // the files the command has written out itself, and what is in them
+	wrote    map[string][]string   // the files the command has written out itself, and what may be in them
+	codeRead atomic.Int64          // how much code and SQL has been read from files
 	hears    chan heard            // takes in the scripts the command runs, nil when nobody asks for them
 	scripts  atomic.Int64          // how much of its scripts has been read
 	// open is true until everything the stand-in will not check again has been judged.
@@ -462,8 +464,9 @@ func (d *decider) inside(sh *shell, run func(*shell)) {
 // branch runs part of a script that may or may not run. If it changes folder, nobody
 // can say afterwards where the script is.
 func (d *decider) branch(sh *shell, run func(*shell)) {
-	in := *sh
+	in, wrote := *sh, maps.Clone(d.wrote)
 	run(&in)
+	d.perhaps(wrote)
 	if in.moved != sh.moved {
 		sh.lost()
 		sh.moved = in.moved
@@ -512,7 +515,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 		return
 	}
 	// Redirects open in the shell's current directory, before even a cd takes effect.
-	redirs := d.filledRedirs(st.Redirs, sh)
+	redirs, at := d.filledRedirs(st.Redirs, sh), sh.cwd
 	for _, r := range redirs {
 		if !d.away && !d.box && d.sensitiveTruncation(r, sh) {
 			d.refuse(answer{Rule: "protected_write", Fixed: true}, unwritten,
@@ -645,6 +648,7 @@ func (d *decider) stmt(st *syntax.Stmt, sh *shell) {
 	case *syntax.CoprocClause:
 		d.inside(sh, func(in *shell) { d.stmt(c.Stmt, in) })
 	}
+	d.writes(st, at, sh)
 	d.busy = d.busy || slices.ContainsFunc(st.Redirs, fillsPlan)
 }
 
@@ -1337,9 +1341,6 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 		d.find(run, sh)
 	case run.name == "dd" || run.name == "cp" || run.name == "ddrescue" || diskTools[run.name] || diskEditors[run.name] != nil || strings.HasPrefix(run.name, "mkfs."):
 		d.disk(st, run, sh)
-		if run.name == "tee" {
-			d.writes(st, run, d.redirs(st, sh))
-		}
 	case run.name == "rsync":
 		if !d.away {
 			d.rsync(run)
@@ -1365,8 +1366,12 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 	case interpreter.MatchString(run.name):
 		d.inline(st, run, sh)
 		d.driver(st, run, sh)
-	case run.name == "cat" || run.name == "echo" || run.name == "printf":
-		d.writes(st, run, d.redirs(st, sh))
+	case runsAs[filepath.Ext(run.name)] != "": // ./reset.py, or uv run reset.py
+		if run.file == "" {
+			run.file = run.name
+		}
+		run.name = runsAs[filepath.Ext(run.name)]
+		d.driver(st, run, sh)
 	case run.name == "wsl" || winShells[run.name]:
 		// A Windows shell is handed the command as text: `powershell.exe -c "wsl ..."`.
 		unregisters := hasWord(run.args, "--unregister")

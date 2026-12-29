@@ -6,7 +6,8 @@ import (
 	"strings"
 )
 
-var makesTable = regexp.MustCompile(`(?i)\bcreate\s+(?:\w+\s+){0,2}table\s+(?:if\s+not\s+exists\s+)?\w+`)
+// ownLine is a line for psql itself that changes neither the server nor what is read next.
+var ownLine = regexp.MustCompile(`^\\(?:set|unset|echo|qecho|warn|timing|pset|x|t|a|encoding|if|elif|else|endif|d\w*)\b[^\\\n]*(?:\n|$)`)
 
 // What a statement does to the data that is there.
 type loss int
@@ -21,8 +22,9 @@ const (
 // than resynchronize inside unfamiliar client directives, escapes, dollar
 // strings or bulk input. Non-matches remain review, not a read-only verdict.
 //
-// made are temporary tables, which hold nothing but what the same script put there.
-func sqlLoss(text, tool string, strict bool, made ...string) (found loss) {
+// A temporary table holds nothing but what the same script put there.
+func sqlLoss(text, tool string, strict bool) (found loss) {
+	var made []string
 	mysql := tool == "mysql" || tool == "mariadb"
 	inDefinition := false
 	// What a transaction does is held back until it is clear whether it is undone.
@@ -43,9 +45,11 @@ func sqlLoss(text, tool string, strict bool, made ...string) (found loss) {
 				} else if strict && storedBody(stmt, tool) {
 					inDefinition = true
 				} else if name := temporary(stmt); strict && !mysql && name != "" {
-					made = append(slices.Clip(made), name)
+					made = append(made, name)
 				} else if strict && !mysql && onlyMade(stmt, made) {
-					// CREATE TEMP TABLE t ...; DROP TABLE t
+					if stmt[0] == "DROP" { // the next one of that name is another table
+						made = slices.DeleteFunc(made, func(name string) bool { return slices.Contains(stmt, name) })
+					}
 				} else if destructiveStatement(stmt, tool, strict) || strict && dropsColumn(stmt) {
 					// MySQL cannot take back a DROP or a TRUNCATE.
 					if !open || mysql && stmt[0] != "DELETE" {
@@ -59,6 +63,7 @@ func sqlLoss(text, tool string, strict bool, made ...string) (found loss) {
 					case !open && begins(stmt):
 						open, before = true, found
 					case open && undoes(stmt, tool):
+						made = nil
 						open, found = strings.HasSuffix(strings.Join(stmt, " "), "AND CHAIN"), before
 					case open && (slices.Contains([]string{"COMMIT", "END", "BEGIN", "START", "PREPARE"}, stmt[0]) || mysql && commits(stmt)):
 						open = false
@@ -110,6 +115,8 @@ func sqlLoss(text, tool string, strict bool, made ...string) (found loss) {
 				n = 1
 			}
 			stmt, text = append(stmt, text[:n]), text[n:]
+		case strict && tool == "psql" && len(stmt) == 0 && ownLine.MatchString(text): // \set ON_ERROR_STOP on
+			_, text, _ = strings.Cut(text, "\n")
 		case text[0] == '$' || text[0] == '\\' || text[0] == '[' || text[0] == ':':
 			return found
 		case sqlLetter(text[0]):
@@ -129,6 +136,9 @@ func sqlLoss(text, tool string, strict bool, made ...string) (found loss) {
 func temporary(s []string) string {
 	if len(s) < 4 || s[0] != "CREATE" || s[1] != "TEMP" && s[1] != "TEMPORARY" || s[2] != "TABLE" {
 		return ""
+	}
+	if at := slices.Index(s, "COMMIT"); at > 0 && at+1 < len(s) && s[at+1] == "DROP" {
+		return "" // it goes at the end of the transaction, wherever that is
 	}
 	name := s[3:]
 	if len(name) > 3 && name[0] == "IF" && name[2] == "EXISTS" {
@@ -163,16 +173,6 @@ func onlyMade(s []string, made []string) bool {
 		return false
 	}
 	return at < len(s) && slices.Contains(made, s[at]) && (at+1 == len(s) || s[at+1] != "," && s[at+1] != ".")
-}
-
-// creates gives the temporary tables that a text makes.
-func creates(text string) (made []string) {
-	for _, m := range makesTable.FindAllStringSubmatch(text, -1) {
-		if name := temporary(append(strings.Fields(strings.ToUpper(m[0])), "(")); name != "" {
-			made = append(made, name)
-		}
-	}
-	return made
 }
 
 // begins reports the start of a transaction, whatever kind it asks for.

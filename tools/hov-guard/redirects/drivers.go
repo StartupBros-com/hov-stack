@@ -15,78 +15,111 @@ import (
 // written to one on the way. Only a database on another machine counts, and only when the
 // code or the command says so.
 
-const inPlace = "hovx" // stands for what the code fills in
+const (
+	inPlace = "hovx"    // stands for what the code fills in
+	longest = 64 << 10  // of one call
+	most    = 256 << 10 // of one file
+)
 
 var (
+	// The calls that hand SQL over: cursor.execute(...), pool.query(...), $db->exec(...), and
+	// Ruby's conn.exec "..." and JavaScript's sql`...` without a bracket.
+	handsOver = regexp.MustCompile("(?:(?:\\.|->|::)\\$?(?:execute\\w*|exec|exec_\\w+|query\\w*|unsafe|raw|run|none|any|multi_query|real_query|prepare|statement|unprepared|delete|update|select_all|select_values)|\\b(?:mysqli_query|pg_query|pg_send_query|execute_batch|execute_values|sql|execute))\\s*[(\"'`<]|\\$(?:execute|query)Raw\\s*`")
 	// What each language fills into a text: ${x}, #{x}, {x}, %s, $x and the :x of a driver.
 	fillsIn = regexp.MustCompile(`[$#]?\{[^{}]*\}|%\(\w+\)s|%s|\$\w+`)
 	bound   = regexp.MustCompile(`([^:\w]):[A-Za-z_]\w*`)
-	// A condition that is put behind a statement later, or a value at the end that may be one.
-	condition = regexp.MustCompile(`(?i)^\s*(?:where|and|limit)\b`)
-	openEnd   = regexp.MustCompile(`[^\s=(,]\s+` + inPlace + `\s*;?\s*$`)
-	// What puts another piece behind a text, and a piece that is not written out.
-	joinedBy = regexp.MustCompile(`^\s*(?:\+|\\\n|\.(?:\s*["'$]))`)
-	pieceOf  = regexp.MustCompile(`^[\w$.>-]+(?:\([^()]*\)|\[[^\[\]]*\])?`)
-	quoteOf  = regexp.MustCompile("^[rRfFbBuU]{0,2}[\"'`]")
+	// A statement with something the code adds where a condition can stand.
+	mayNarrow = regexp.MustCompile(`(?i)(\bdelete\s+from\s+\S+|\bupdate\b[^;]*?[^\s=(,;])\s+` + inPlace + `\b`)
+	ownName   = regexp.MustCompile(`^\$?[A-Za-z_][\w.]*$`)
+	hereText  = regexp.MustCompile(`^<<[<~-]?\s*["']?([A-Za-z_]\w*)["']?[^\n]*\n`)
+	sqlFile   = regexp.MustCompile(`(?i)^[^\s'"]+\.sql$`)
 
-	// The server that code names: host="db.example.com", host: process.env.HOST || "...",
-	// ENV.fetch("PGHOST", "..."), and host=... in the text of an address.
-	hostGiven = regexp.MustCompile(`\bhost(?:name|addr)?["']?\s*(?:=>|[:=])\s*(?:[\w.$]*\(\s*["']\w+["']\s*,\s*|[\w.$\[\]"']+\s*(?:\|\||\?\?|\bor\b)\s*)?["']([\w.-]+)["']`)
+	// The server that code names, host="db.example.com", and the one it takes when the
+	// environment names none: process.env.HOST || "...", ENV.fetch("PGHOST", "...").
+	hostGiven = regexp.MustCompile(`\bhost(?:name|addr)?["']?\s*(?:=>|[:=])\s*["']([\w.-]+)["']`)
+	hostElse  = regexp.MustCompile(`\bhost(?:name|addr)?["']?\s*(?:=>|[:=])\s*(?:[\w.$]*\(\s*["']\w+["']\s*,\s*|[\w.$\[\]"']+\s*(?:\|\||\?\?|\?:|\bor\b)\s*)["']([\w.-]+)["']`)
 	hostInDSN = regexp.MustCompile(`(?:^|[\s:;])host(?:addr)?\s*=\s*([\w.-]+)`)
 	dataURL   = regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql2?|mariadb|cockroachdb|sqlserver|mssql|mongodb)(?:\+\w+)?://[^\s"'<>` + "`" + `]+`)
-	readsEnv  = regexp.MustCompile(`\bos\.environ|\bgetenv\(|\bprocess\.env\b|\bENV(?:\[|\.fetch)|\$_ENV\b|\bdjango\b|\bdotenv\b|\bimport\.meta\.env\b`)
-	// A driver or an ORM for a database server. An address and some SQL are test data without one.
+	urlElse   = regexp.MustCompile(`(?:environ\.get|getenv|ENV\.fetch)\(\s*["']\w+["']\s*,\s*$|(?:\|\||\?\?|\?:|\bor)\s*$`)
+	// A connection to something that is no database of this kind.
+	otherServer = regexp.MustCompile(`(?i)\b\w*(?:redis|memcache|smtp|amqp|rabbit|kafka)\w*\s*\([^()]*\)`)
+	// The same in what the command sets.
+	hostSet   = regexp.MustCompile(`(?i)\b\w*HOST=["']?([\w.-]+)`)
+	urlOfProd = regexp.MustCompile(`(?i)\b\w*(?:DATABASE|DB|POSTGRES|PG|MYSQL)\w*=["']?\$\{?\w*(?:PROD|LIVE)(?:_|\b|UCTION)`)
+
+	// A driver or an ORM for a database server. Without one, code that talks SQL talks to a
+	// file of its own, or to something the command says is production.
 	drives = regexp.MustCompile(`\b(?:import|from|require|require_once|use)\b[\s("']*(?:[\w., ]*[\s,.])?@?(?:psycopg\w*|asyncpg|aiopg|pg8000|sqlalchemy|sqlmodel|peewee|django|pymysql|MySQLdb|aiomysql|mysql2?|mariadb|pymongo|mongodb|mongoose|pg|pg-[\w-]+|postgres|neondatabase|vercel/postgres|prisma|knex|sequelize|typeorm|drizzle-orm|kysely|slonik|sequel|active_record|DBI)\b` +
 		`|\bnew\s+(?:PDO|mysqli)\b|\b(?:pg_connect|mysqli_connect)\(|\bPG(?:\.connect|::Connection)|\bActiveRecord::Base\b|\bSequel\.connect\b|\bBun\.(?:sql|SQL)\b`)
-	mysqlCode = regexp.MustCompile(`(?i)mysql|mariadb`)
-	undone    = regexp.MustCompile(`(?i)\brollback\b`)
-	committed = regexp.MustCompile(`(?i)commit`)
+	inFile    = regexp.MustCompile(`(?i)sqlite|duckdb`)
+	mysqlCode = regexp.MustCompile(`(?i)\b(?:pymysql|mysql\w*|mariadb)\b`)
+	takesBack = regexp.MustCompile(`(?i)(?:\.|->)rollback\b|ActiveRecord::Rollback`)
+	stays     = regexp.MustCompile(`(?i)commit|\b(?:except|catch|rescue|with)\b`)
 )
 
-// literalText is a text that code writes out. open: more may be put behind it.
-type literalText struct {
-	text string
-	open bool
-}
-
-// texts gives what code writes out in quotes, outside comments. Pieces that are put together
-// where they stand are one.
-func texts(code string, hash bool) (found []literalText) {
+// quiet gives code with its comments taken out, and what its texts say when words is false.
+// Everything stays where it was.
+func quiet(code string, hash, words bool) string {
+	out := []byte(code)
 	for i := 0; i < len(code); {
 		end := skipped(code, i, hash)
 		if end == i {
 			i++
 			continue
 		}
-		body, ok := bareText(code[i:end])
-		if i = end; !ok {
+		mark, by := code[i], byte(' ')
+		if text := strings.IndexByte("\"'`", mark) >= 0; text && words {
+			i = end
+			continue
+		} else if text {
+			by = 'x'
+		}
+		for j := i; j < end; j++ {
+			if by == ' ' && out[j] != '\n' || by == 'x' && (out[j] == '_' || out[j] >= '0' && out[j] <= '9' || out[j]|0x20 >= 'a' && out[j]|0x20 <= 'z') {
+				out[j] = by
+			}
+		}
+		i = end
+	}
+	return string(out)
+}
+
+// spoken is what an expression gives when it runs, as far as the code writes it out.
+func spoken(expression string, hash bool) (text string, any bool) {
+	var b strings.Builder
+	for i := 0; i < len(expression); {
+		if m := hereText.FindStringSubmatchIndex(expression[i:]); m != nil {
+			body, mark := expression[i+m[1]:], expression[i+m[2]:i+m[3]]
+			if end := regexp.MustCompile(`(?m)^\s*` + mark + `\b`).FindStringIndex(body); end != nil {
+				b.WriteString(body[:end[0]])
+				return b.String(), true
+			}
+		}
+		end := skipped(expression, i, hash)
+		if end > i {
+			if body, ok := bareText(expression[i:end]); ok {
+				b.WriteString(body)
+				any = true
+			}
+			i = end
 			continue
 		}
-		one := literalText{text: body}
-		for {
-			rest := strings.TrimLeft(code[i:], " \t\r\n")
-			if m := joinedBy.FindString(code[i:]); m != "" {
-				rest = strings.TrimLeft(code[i+strings.IndexAny(m, "+.\\")+1:], " \t\r\n")
-			} else if !hash || !quoteOf.MatchString(rest) { // Python and Ruby need nothing in between
-				break
-			}
-			from := len(code) - len(rest)
-			if start := quoteOf.FindString(rest); start != "" {
-				from += len(start) - 1
-				if i = skipped(code, from, hash); i == from { // a mark that opens no text here
-					break
-				}
-				more, _ := bareText(code[from:i])
-				one.text += more
-			} else if piece := pieceOf.FindString(rest); piece != "" {
-				one.text, one.open, i = one.text+" "+inPlace+" ", true, from+len(piece)
-			} else {
-				break
-			}
+		c := expression[i]
+		if c != '$' && c != '_' && (c|0x20 < 'a' || c|0x20 > 'z') {
+			i++
+			continue
 		}
-		found = append(found, one)
+		from := i
+		for i < len(expression) && (expression[i] == '$' || expression[i] == '_' || expression[i] == '.' || expression[i]|0x20 >= 'a' && expression[i]|0x20 <= 'z' || expression[i] >= '0' && expression[i] <= '9') {
+			i++
+		}
+		before, after := strings.TrimRight(expression[:from], " \t\n"), strings.TrimLeft(expression[i:], " \t\n")
+		joined := strings.HasSuffix(before, "+") || strings.HasPrefix(after, "+") || !hash && (strings.HasSuffix(before, ".") || strings.HasPrefix(after, "."))
+		if joined && !(i < len(expression) && strings.IndexByte("\"'`", expression[i]) >= 0) {
+			b.WriteString(" " + inPlace + " ")
+		}
 	}
-	return found
+	return b.String(), any
 }
 
 // bareText takes the quotes off a text.
@@ -99,50 +132,202 @@ func bareText(text string) (string, bool) {
 	return "", false
 }
 
-// sqlIn gives the SQL in code that removes a table, a column or its rows, or that overwrites a
-// value in every row, and which of the two.
-func sqlIn(code string, hash bool) (string, loss) {
+// statements gives the SQL that code hands to a database, in the order it stands there, and
+// the files it reads some from. What a name stands for is looked up where it is set.
+func statements(code string, hash bool) (all, files []string) {
+	bare := quiet(code, hash, true)
+	add := func(text string) {
+		if sqlFile.MatchString(text) {
+			files = append(files, text)
+		} else {
+			all = append(all, text)
+		}
+	}
+	known := map[string]bool{}
+	var set func(name string, deep int)
+	set = func(name string, deep int) {
+		if known[name] || len(known) > 20 || deep > 2 {
+			return
+		}
+		known[name] = true
+		at := regexp.QuoteMeta(strings.TrimPrefix(name, "$"))
+		var found []string
+		built := false
+		outside(bare, hash, regexp.MustCompile(`\$?\b`+at+`\s*(?::\s*\w+\s*)?(?:=|\+=|\.=|<<)\s*[^=\s]`), func(start, end int) {
+			built = built || strings.ContainsAny(bare[start:end-1], "+.<")
+			value := expression(bare[end-1:], hash)
+			if strings.HasPrefix(value, "[") || strings.HasPrefix(value, "(") || strings.HasPrefix(value, "{") {
+				for _, part := range arguments(value[1:], hash) {
+					if text, any := spoken(part, hash); any {
+						found = append(found, text)
+					}
+				}
+				return
+			}
+			if text, any := spoken(value, hash); any {
+				found = append(found, text)
+			} else if value = strings.TrimSpace(value); ownName.MatchString(value) {
+				set(value, deep+1)
+			}
+		})
+		for _, text := range found {
+			if built { // more is put behind it later
+				text += " " + inPlace
+			}
+			add(text)
+		}
+		// for sql in STATEMENTS, for (const sql of [...]), foreach ($all as $sql), ALL.each do |sql|
+		for _, pattern := range []string{`\bfor\s*\(?\s*(?:const|let|var)?\s*` + at + `\s+(?:in|of)\s+`, `\|\s*` + at + `\s*\|`, `\bas\s+\$` + at + `\b`} {
+			outside(bare, hash, regexp.MustCompile(pattern), func(start, end int) {
+				from := strings.TrimLeft(bare[end:], " ")
+				if strings.HasPrefix(bare[start:], "|") || strings.HasPrefix(bare[start:], "as") {
+					line := bare[strings.LastIndexByte(bare[:start], '\n')+1 : start]
+					from = strings.TrimLeft(line[strings.IndexByte(line, '(')+1:], " ")
+				}
+				if strings.HasPrefix(from, "[") || strings.HasPrefix(from, "(") {
+					for _, part := range arguments(from[1:], hash) {
+						if text, any := spoken(part, hash); any {
+							add(text)
+						}
+					}
+				} else if of := regexp.MustCompile(`^\$?\w+`).FindString(from); of != "" {
+					set(of, deep+1)
+				}
+			})
+		}
+	}
+	calls := 0
+	outside(bare, hash, handsOver, func(start, end int) {
+		if calls++; calls > 2000 {
+			return
+		}
+		var args []string
+		if bare[end-1] == '(' {
+			args = argumentsIn(bare[end:], hash, longest)
+		} else {
+			args = []string{expression(bare[end-1:], hash)}
+		}
+		for i, arg := range args[:min(len(args), 2)] {
+			text, any := spoken(arg, hash)
+			if name := strings.TrimSpace(arg); any {
+				add(text)
+			} else if ownName.MatchString(name) {
+				if set(name, 0); i == 0 && len(args) > 1 && !strings.HasPrefix(name, "$") && len(all) > 0 {
+					return
+				}
+				continue
+			}
+			return
+		}
+	})
+	return all, files
+}
+
+// expression is the text up to the end of the statement it stands in.
+func expression(code string, hash bool) string {
+	code = code[:min(len(code), longest)]
+	depth := 0
+	for i := 0; i < len(code); {
+		if m := hereText.FindStringSubmatchIndex(code[i:]); m != nil {
+			mark := code[i+m[2] : i+m[3]]
+			if end := regexp.MustCompile(`(?m)^\s*` + mark + `\b`).FindStringIndex(code[i+m[1]:]); end != nil {
+				return code[:i+m[1]+end[1]]
+			}
+		}
+		if end := skipped(code, i, hash); end > i {
+			i = end
+			continue
+		}
+		switch code[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth--; depth < 0 {
+				return code[:i]
+			}
+		case ';':
+			if depth == 0 {
+				return code[:i]
+			}
+		case '\n':
+			rest := strings.TrimLeft(code[i:], " \t\r\n")
+			before := strings.TrimRight(code[:i], " \t\r")
+			if depth == 0 && !strings.HasPrefix(rest, "+") && !strings.HasPrefix(rest, ".") && !strings.HasSuffix(before, "+") && !strings.HasSuffix(before, `\`) && !strings.HasSuffix(before, ".") {
+				return code[:i]
+			}
+		}
+		i++
+	}
+	return code
+}
+
+// sqlIn gives the SQL that code hands a database to remove a table, a column or its rows, or to
+// overwrite a value in every row, and which of the two. in gives the text of a file of SQL.
+func sqlIn(code string, hash bool, in func(file string) []string) (string, loss) {
 	tool := "psql"
 	if mysqlCode.MatchString(code) {
 		tool = "mysql"
 	}
-	if undone.MatchString(code) && !committed.MatchString(undone.ReplaceAllString(code, "")) {
-		return "", sqlNoLoss // tried out, and taken back
+	all, files := statements(code, hash)
+	for _, file := range files {
+		for _, text := range in(file) {
+			if does := sqlLoss(text, tool, true); does != sqlNoLoss {
+				return file, does
+			}
+		}
 	}
-	all := texts(code, hash)
-	narrowed := slices.ContainsFunc(all, func(one literalText) bool { return condition.MatchString(one.text) })
-	var made []string
-	for _, one := range all {
-		sql := bound.ReplaceAllString(fillsIn.ReplaceAllString(one.text, inPlace), "$1"+inPlace)
-		does := sqlLoss(sql, tool, true, made...)
-		made = append(made, creates(sql)...)
-		first := strings.ToUpper(strings.TrimSpace(sql))
-		if does == sqlNoLoss || narrowed && !strings.HasPrefix(first, "DROP") && !strings.HasPrefix(first, "TRUNCATE") {
-			continue
+	for i, text := range all {
+		text = bound.ReplaceAllString(fillsIn.ReplaceAllString(text, inPlace), "$1"+inPlace)
+		all[i] = mayNarrow.ReplaceAllString(text, "$1 WHERE "+inPlace)
+	}
+	// All of them one after the other: a temporary table, or BEGIN ... ROLLBACK, makes some of
+	// them harmless. The last one shows that they were read to the end.
+	together := strings.Join(all, "\n;\n") + "\n;\n"
+	if sqlLoss(together, tool, true) == sqlNoLoss && sqlLoss(together+"COMMIT;\nDROP TABLE last", tool, true) == sqlRemoval {
+		return "", sqlNoLoss
+	}
+	for _, text := range all {
+		if does := sqlLoss(text, tool, true); does != sqlNoLoss {
+			return strings.Join(strings.Fields(strings.ReplaceAll(text, inPlace, "...")), " "), does
 		}
-		if does == sqlEveryRow && (one.open || openEnd.MatchString(sql)) {
-			continue
-		}
-		return strings.Join(strings.Fields(strings.ReplaceAll(sql, inPlace, "...")), " "), does
 	}
 	return "", sqlNoLoss
 }
 
-// servers tells which database servers code names itself: one on this machine, one on another.
-func servers(code string, hash bool) (near, far bool) {
-	names := func(host string) {
-		if host != "" && !strings.Contains(host, inPlace) {
-			near, far = near || nearby(host), far || !nearby(host)
+// servers tells which database servers code names itself: one on this machine, one on another,
+// and the one it falls back on when the environment names none.
+func servers(code string, hash bool) (near, far, orNear, orFar bool) {
+	code = otherServer.ReplaceAllString(quiet(code, hash, true), "")
+	names := func(host string, otherwise bool) {
+		if host == "" || strings.Contains(host, inPlace) {
+			return
+		}
+		switch here := nearby(host); {
+		case otherwise:
+			here = here || !strings.Contains(host, ".") // the name of a container
+			orNear, orFar = orNear || here, orFar || !here
+		default:
+			near, far = near || here, far || !here
 		}
 	}
 	for _, m := range hostGiven.FindAllStringSubmatch(code, -1) {
-		names(m[1])
+		names(m[1], false)
 	}
-	for _, one := range texts(code, hash) {
-		text := fillsIn.ReplaceAllString(one.text, inPlace)
+	for _, m := range hostElse.FindAllStringSubmatch(code, -1) {
+		names(m[1], true)
+	}
+	for i := 0; i < len(code); {
+		end := skipped(code, i, hash)
+		if end == i {
+			i++
+			continue
+		}
+		body, _ := bareText(code[i:end])
+		text := fillsIn.ReplaceAllString(body, inPlace)
+		otherwise := urlElse.MatchString(code[max(0, i-80):i])
 		if strings.Contains(text, "dbname") || strings.Contains(text, "sql:") {
 			for _, m := range hostInDSN.FindAllStringSubmatch(text, -1) {
-				names(m[1])
+				names(m[1], otherwise)
 			}
 		}
 		for _, url := range dataURL.FindAllString(text, -1) {
@@ -150,62 +335,144 @@ func servers(code string, hash bool) (near, far bool) {
 			if end := strings.IndexAny(host, "/?#"); end >= 0 {
 				host = host[:end]
 			}
-			names(itsPort.ReplaceAllString(host[strings.LastIndex(host, "@")+1:], ""))
+			names(itsPort.ReplaceAllString(host[strings.LastIndex(host, "@")+1:], ""), otherwise)
 		}
+		i = end
 	}
-	return near, far
+	return near, far, orNear, orFar
 }
 
-// codeFile gives the code an interpreter is told to run from a file: python3 scripts/reset.py.
-func (d *decider) codeFile(run running) string {
-	for _, arg := range d.spelled(run) {
-		if strings.HasPrefix(arg, "-") {
+// reachesOut reports that code goes to a database on another machine. What the command sets counts
+// before what the code falls back on. Code with one here too may only read from the other.
+// named: the addresses in it are ones it goes to, and not what a test looks at.
+func (d *decider) reachesOut(run running, code string, hash, named bool) bool {
+	if d.remotely() {
+		return true
+	}
+	var near, far, orNear, orFar bool
+	if named {
+		near, far, orNear, orFar = servers(code, hash)
+	}
+	if near || far {
+		return !near
+	}
+	set := strings.Replace(run.set, code, "", 1)
+	hosts := hostSet.FindAllStringSubmatch(set, -1)
+	switch {
+	case atProduction(set) || hostedURL(set) || urlOfProd.MatchString(set) ||
+		slices.ContainsFunc(hosts, func(m []string) bool { return !nearby(m[1]) }):
+		return true
+	case len(hosts) > 0 || databaseURL.MatchString(set) || orNear:
+		return false
+	}
+	return orFar || d.goesAway(run, false)
+}
+
+// runsAs is what runs a file that a command starts by its own name.
+var runsAs = map[string]string{".py": "python3", ".js": "node", ".mjs": "node", ".cjs": "node", ".ts": "node", ".mts": "node", ".rb": "ruby", ".php": "php"}
+
+// program is the text of one, the folder it is in, and whether it is a test.
+type program struct {
+	text, in string
+	test     bool
+}
+
+var isTest = regexp.MustCompile(`(?i)(?:^|/)(?:tests?|specs?|__tests__)/|(?:^|/)test_|[._-](?:test|spec)\.\w+$`)
+
+// codeFiles gives the code an interpreter is told to run from a file: python3 scripts/reset.py,
+// python3 -m scripts.reset, node --env-file .env reset.js, cat reset.py | python3.
+func (d *decider) codeFiles(run running, input shellInputData) (all []program) {
+	if run.away || run.boxed || d.away {
+		return nil
+	}
+	read := func(file string) []program {
+		for _, text := range d.fileTexts(run.cwd, file) {
+			all = append(all, program{text, filepath.Dir(file), isTest.MatchString(file)})
+		}
+		return all
+	}
+	valued := []string{"-W", "-X", "-r", "--require", "--import", "--loader", "--env-file", "-C", "--conditions", "-I", "-d"}
+	args := d.spelled(run)
+	if run.file != "" && runsAs[filepath.Ext(run.file)] == run.name {
+		args = []string{run.file}
+	}
+	for len(args) > 0 {
+		if _, rest, ok := valueOption(args, valued...); ok {
+			args = rest
+			continue
+		}
+		arg := args[0]
+		if args = args[1:]; arg == "-m" && len(args) > 0 && strings.HasPrefix(run.name, "python") {
+			return read(strings.ReplaceAll(args[0], ".", "/") + ".py")
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" || arg == "run" || arg == "watch" {
 			continue
 		}
 		if !scriptFiles[filepath.Ext(arg)] {
-			return ""
+			return nil
 		}
-		if !filepath.IsAbs(arg) {
-			if run.cwd == "" {
-				return ""
-			}
-			arg = filepath.Join(run.cwd, arg)
-		}
-		text, _ := d.fileText(arg)
-		return text
+		return read(arg)
 	}
-	return ""
+	for _, file := range d.readFrom(input) {
+		if scriptFiles[filepath.Ext(file)] {
+			read(file)
+		}
+	}
+	return all
+}
+
+var (
+	ownModule = regexp.MustCompile(`\b(?:require\(|from|import\(?|require_relative)\s*["'](\.{0,2}/?[\w./-]+)["']`)
+	pyModule  = regexp.MustCompile(`(?:^|[\n;])\s*(?:from|import)\s+\.*([\w.]+)`)
+)
+
+// importsDriver reports that a file of the project's own that the code imports loads a driver:
+// const db = require("./web/db"), from app.db import connection.
+func (d *decider) importsDriver(cwd string, code program) bool {
+	var names []string
+	for _, m := range ownModule.FindAllStringSubmatch(code.text, 20) {
+		for _, end := range []string{"", ".js", ".ts", ".mjs", ".cjs", ".mts", ".rb", "/index.js", "/index.ts"} {
+			names = append(names, m[1]+end)
+		}
+	}
+	for _, m := range pyModule.FindAllStringSubmatch(code.text, 20) {
+		at := strings.ReplaceAll(m[1], ".", "/")
+		names = append(names, at+".py", at+"/__init__.py")
+	}
+	return slices.ContainsFunc(names, func(name string) bool {
+		texts := d.fileTexts(cwd, filepath.Join(code.in, name))
+		if len(texts) == 0 && code.in != "" {
+			texts = d.fileTexts(cwd, name)
+		}
+		return slices.ContainsFunc(texts, drives.MatchString)
+	})
 }
 
 // driver refuses code that empties a table of a database on another machine.
 func (d *decider) driver(st *syntax.Stmt, run running, sh *shell) {
-	code := d.code(st, run, sh, hashed(run.name))
-	if code == "" {
-		code = d.codeFile(run)
-	}
-	if !drives.MatchString(code) || slices.ContainsFunc(d.spelled(run), func(arg string) bool { return strings.HasPrefix(arg, "--dry") }) {
-		return
-	}
 	hash := hashed(run.name)
-	call, does := sqlIn(code, hash)
-	if does == sqlNoLoss {
-		if call, does = emptied(code, hash); does == sqlNoLoss {
-			return
-		}
+	all := []program{{d.code(st, run, sh, hash), "", false}}
+	if all[0].text == "" {
+		all = d.codeFiles(run, d.input(st, sh))
 	}
-	near, far := servers(code, hash)
-	switch {
-	case near: // and maybe another one, which it reads from
+	if slices.ContainsFunc(d.spelled(run), func(arg string) bool { return strings.HasPrefix(arg, "--dry") && !strings.HasSuffix(arg, "=false") }) {
 		return
-	case !far:
-		set := strings.Replace(run.set, code, "", 1)
-		if !(atProduction(set) || hostedURL(set)) || !readsEnv.MatchString(code) {
-			if !d.goesAway(run, false) || d.remotely() {
-				return
-			}
-		}
 	}
-	d.takesAll(call, does, "the database this code goes to is on another machine")
+	for _, one := range all {
+		code, drive := one.text, drives.MatchString(one.text)
+		if !drive && (one.test || inFile.MatchString(code) || !handsOver.MatchString(code) || !d.importsDriver(run.cwd, one)) {
+			continue
+		}
+		call, does := emptied(code, hash, func(file string) []string { return d.sqlTexts(run.cwd, file) })
+		if does == sqlNoLoss || !d.reachesOut(run, code, hash, drive && !one.test) {
+			continue
+		}
+		if bare := quiet(code, hash, false); takesBack.MatchString(bare) && !stays.MatchString(bare) {
+			continue // tried out, and taken back
+		}
+		d.takesAll(call, does, "the database this code goes to is on another machine")
+		return
+	}
 }
 
 // takesAll refuses a call or a statement for what it does to every row of a hosted database.
@@ -220,4 +487,15 @@ func (d *decider) takesAll(call string, does loss, where string) {
 		return
 	}
 	d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused, "`"+call+"` removes a table, a column or all its rows, and "+where+".", askFirst)
+}
+
+// migrates knows a file of a project's migrations, which are meant to change tables.
+var migrates = regexp.MustCompile(`(?i)(?:^|/)(?:[\w-]*[_-])?(?:migrate|migrations?)/|migrat[^/]*$`)
+
+// sqlTexts gives a file of SQL, unless it is a migration.
+func (d *decider) sqlTexts(cwd, file string) []string {
+	if migrates.MatchString(file) || !filepath.IsAbs(file) && migrates.MatchString(filepath.Base(cwd)+"/") {
+		return nil
+	}
+	return d.fileTexts(cwd, file)
 }

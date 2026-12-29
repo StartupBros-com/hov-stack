@@ -169,33 +169,10 @@ func (d *decider) handedSQL(run running, a assessment, input shellInputData, sh 
 				return
 			}
 		}
-		for _, r := range input.redirs {
-			if r.Op == syntax.RdrIn && (r.N == nil || r.N.Value == "0") {
-				text, _ := d.handed(unslashed(r.Word.Parts), "")
-				files = append(files, text)
-			}
-		}
-		if input.pipe != nil {
-			if from, ok := input.pipe.Cmd.(*syntax.CallExpr); ok && len(from.Args) > 1 && from.Args[0].Lit() == "cat" {
-				for _, w := range from.Args[1:] {
-					text, _ := d.handed(unslashed(w.Parts), "")
-					files = append(files, text)
-				}
-			}
-		}
+		files = append(files, d.readFrom(input)...)
 	}
 	for _, file := range files {
-		at := file
-		if !filepath.IsAbs(at) {
-			if run.cwd == "" {
-				continue
-			}
-			at = filepath.Join(run.cwd, file)
-		}
-		if strings.Contains(strings.ToLower(at), "migrat") {
-			continue
-		}
-		if text, ok := d.fileText(at); ok {
+		for _, text := range d.sqlTexts(run.cwd, file) {
 			d.statement(sqlLoss(text, run.name, true))
 		}
 	}

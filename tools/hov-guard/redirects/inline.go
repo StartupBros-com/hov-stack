@@ -355,8 +355,11 @@ func skipped(code string, i int, python bool) int {
 
 // arguments splits what follows an opening bracket, up to the one that closes it. It
 // gives nothing when that is not in the next few lines.
-func arguments(code string, python bool) (args []string) {
-	code = code[:min(len(code), 4096)]
+func arguments(code string, python bool) []string { return argumentsIn(code, python, 4096) }
+
+// argumentsIn looks for that bracket in the first so many characters.
+func argumentsIn(code string, python bool, most int) (args []string) {
+	code = code[:min(len(code), most)]
 	depth, from := 0, 0
 	for i := 0; i < len(code); {
 		if end := skipped(code, i, python); end > i {

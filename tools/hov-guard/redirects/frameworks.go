@@ -50,7 +50,7 @@ var emptiesTable = regexp.MustCompile(strings.Join([]string{
 	// Django and SQLAlchemy
 	`\.objects\.all\(\)\.(?:_raw_)?delete\(|\bdelete_model\(|\.drop_all\(|\.query\(\w+\)\.delete\(\s*\)`,
 	// Prisma, Mongoose, Sequelize, TypeORM and Knex
-	`\.deleteMany\(\s*(?:\{\s*\})?\s*\)|\.sync\(\s*\{[^{}]*\bforce:\s*true|\btruncate:\s*true|\.dropDatabase\(\s*\)|\bknex\(\s*["']\w+["']\s*\)\.(?:del|delete|truncate)\(\s*\)`,
+	`(?:[\w)]\.\w+|\b[A-Z]\w*|\))\.deleteMany\(\s*(?:\{\s*\})?\s*\)|\.sync\(\s*\{[^{}]*\bforce:\s*true|\btruncate:\s*true|\.dropDatabase\(\s*\)|\bknex\(\s*["']\w+["']\s*\)\.(?:del|delete|truncate)\(\s*\)`,
 	// Laravel
 	`::truncate\(|::(?:query|all)\(\)->(?:each->)?(?:delete|truncate)\(|\btable\(\s*["'][\w.]+["']\s*\)->(?:delete|truncate)\(|\bSchema::drop\w*\(`,
 }, "|"))
@@ -59,15 +59,16 @@ var emptiesTable = regexp.MustCompile(strings.Join([]string{
 var fillsTable = regexp.MustCompile(`\b[A-Z][A-Z0-9]*[a-z]\w*` + everyRow + `*\.update_all\b|\.objects(?:\.all\(\))?\.update\(`)
 
 // emptied gives the call in code that empties a table or overwrites a value in every row, or
-// the SQL that does.
-func emptied(code string, hash bool) (string, loss) {
-	if call := emptiesTable.FindString(code); call != "" {
+// the SQL that does. in gives the text of a file of SQL that the code reads.
+func emptied(code string, hash bool, in func(file string) []string) (string, loss) {
+	bare := quiet(code, hash, false)
+	if call := emptiesTable.FindString(bare); call != "" {
 		return strings.TrimRight(call, "( "), sqlRemoval
 	}
-	if call, does := sqlIn(code, hash); does != sqlNoLoss {
+	if call, does := sqlIn(code, hash, in); does != sqlNoLoss {
 		return call, does
 	}
-	if call := fillsTable.FindString(code); call != "" {
+	if call := fillsTable.FindString(bare); call != "" {
 		return strings.TrimRight(call, "( "), sqlEveryRow
 	}
 	return "", sqlNoLoss
@@ -142,7 +143,11 @@ func (d *decider) framework(run running, written, env string, input shellInputDa
 			return
 		}
 		if dyno { // heroku run "rails db:reset"
-			args = append(strings.Fields(args[0]), args[1:]...)
+			said, code := args[0], []string(nil)
+			if i := strings.IndexAny(said, `'"`); i >= 0 && strings.HasSuffix(said[i+1:], said[i:i+1]) { // "rails runner 'User.delete_all'"
+				said, code = said[:i], []string{said[i+1 : len(said)-1]}
+			}
+			args = slices.Concat(strings.Fields(said), code, args[1:])
 		}
 		if len(args) == 0 {
 			return
@@ -171,7 +176,7 @@ func (d *decider) framework(run running, written, env string, input shellInputDa
 		where = "the address it is given is on another machine"
 	}
 	if start := consoles[program]; start != "" && slices.ContainsFunc(args, func(arg string) bool { return slices.Contains(strings.Split(start, "|"), arg) }) {
-		if call, does := emptied(strings.Join(args, " ")+"\n"+input.text(), program != "artisan"); does != sqlNoLoss && !(slices.Contains(args, "--sandbox") || slices.Contains(args, "-s") && !slices.ContainsFunc(args, func(arg string) bool { return arg == "runner" || arg == "r" })) {
+		if call, does := emptied(strings.Join(args, " ")+"\n"+input.text(), program != "artisan", func(file string) []string { return d.sqlTexts(run.cwd, file) }); does != sqlNoLoss && !(slices.Contains(args, "--sandbox") || slices.Contains(args, "-s") && !slices.ContainsFunc(args, func(arg string) bool { return arg == "runner" || arg == "r" })) {
 			d.takesAll(call, does, where)
 			return
 		}

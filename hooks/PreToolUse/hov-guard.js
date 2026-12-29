@@ -105,7 +105,8 @@ function shapes(command, cwd) {
     || (/\bfind\b/.test(command) && /\bxargs\b/.test(command) && /\brm\b/.test(command))
     || (/\b(python[\d.]*|node|nodejs|bun|tsx|ts-node|ruby|perl|php)\b/.test(command) && /\b(rmtree|remove_tree|rm_rf?|rm(?:dir)?(?:Sync)?)\b/.test(command))
     // Code that hands SQL to a database itself, typed in or in a file.
-    || (/\b(python[\d.]*|node|nodejs|bun|tsx|ts-node|ruby|perl|php)\b/.test(command) && /(?<!\bmanage)\.(py|[cm]?js|[cm]?ts|rb|php|pl)\b|\b(truncate|drop|delete|update)\b|drop_all|delete_model|deleteMany/i.test(command))
+    || (/\b(python[\d.]*|node|nodejs|bun|tsx|ts-node|ruby|perl|php)\b/.test(command) && /(?<!\bmanage)\.(py|[cm]?js|[cm]?ts|rb|php|pl)\b|\s-m\s|\b(truncate|drop|delete|update)|drop_all|_all\b/i.test(command))
+    || /(?:^|[\n;&|(]\s*|\buv\s+run\s+(?:-\S+\s+)*|\bsudo\s+)(?:[\w.~-]*\/)*[\w-]+(?<!\bmanage)\.(py|[cm]?js|[cm]?ts|rb|php)(?=[\s;&|)]|$)/.test(command)
     || (ENDS.test(command.replaceAll('--delete-branch', '')) && HOLDS.test(command))
     || (/\bmutation\b/.test(command) && DROPS.test(command))
     || /\b(destroy|teardown)\b/.test(command)
