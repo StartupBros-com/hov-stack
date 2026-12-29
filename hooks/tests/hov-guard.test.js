@@ -584,13 +584,13 @@ esac
 `, { mode: 0o755 });
   const env = { ...ON, HOV_GUARD_DECIDE: program };
   const codex = (command) => ({ ...bash(command), session_id: 's1', turn_id: 't1' });
-  assertQuietPassThrough(await runHook(HOOK, bash('node build.js'), { env }));
+  assertQuietPassThrough(await runHook(HOOK, bash('npm run build'), { env }));
   assertPreToolUseDeny(await runHook(HOOK, codex('sudo rm -rf /home/user'), { env }));
-  assertQuietPassThrough(await runHook(HOOK, codex('node build.js'), { env: { ...env, HOV_GUARD_COMMANDS: 'off' } }));
+  assertQuietPassThrough(await runHook(HOOK, codex('npm run build'), { env: { ...env, HOV_GUARD_COMMANDS: 'off' } }));
   assert.ok(!fs.existsSync(seen), 'Claude Code has a hook of its own; a refused command and a switched-off guard need none');
-  assertQuietPassThrough(await runHook(HOOK, codex('node build.js'), { env }));
+  assertQuietPassThrough(await runHook(HOOK, codex('npm run build'), { env }));
   const event = JSON.parse(fs.readFileSync(seen, 'utf8'));
-  assert.deepStrictEqual([event.session_id, event.tool_input.command], ['s1', 'node build.js']);
+  assert.deepStrictEqual([event.session_id, event.tool_input.command], ['s1', 'npm run build']);
 });
 
 test('joining quoted word parts still reaches the checker and preserves fallback refusals', async (t) => {

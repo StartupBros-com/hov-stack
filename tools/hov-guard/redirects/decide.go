@@ -130,6 +130,7 @@ type decider struct {
 	unsure   atomic.Bool           // it deletes a folder that the text does not tell
 	missing  atomic.Bool           // a shell is given a script that cannot be read
 	blind    atomic.Bool           // code runs that is not written in the command, see unseen.go
+	wrote    map[string]string     // the files the command has written out itself, and what is in them
 	hears    chan heard            // takes in the scripts the command runs, nil when nobody asks for them
 	scripts  atomic.Int64          // how much of its scripts has been read
 	// open is true until everything the stand-in will not check again has been judged.
@@ -1205,7 +1206,7 @@ func (d *decider) call(st *syntax.Stmt, c *syntax.CallExpr, sh *shell) {
 		d.set(c.Assigns, sh)
 		return
 	}
-	args := d.filledAll(c.Args, sh)
+	args := d.filledAll(d.spread(c.Args, sh), sh)
 	run := running{cwd: sh.cwd, skip: sh.skipReason(), away: d.away, boxed: d.box}
 	for _, a := range c.Assigns {
 		if why := unhooked(a); why != "" && run.skip == "" {
@@ -1336,6 +1337,9 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 		d.find(run, sh)
 	case run.name == "dd" || run.name == "cp" || run.name == "ddrescue" || diskTools[run.name] || diskEditors[run.name] != nil || strings.HasPrefix(run.name, "mkfs."):
 		d.disk(st, run, sh)
+		if run.name == "tee" {
+			d.writes(st, run, d.redirs(st, sh))
+		}
 	case run.name == "rsync":
 		if !d.away {
 			d.rsync(run)
@@ -1360,6 +1364,9 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 		d.storage(run)
 	case interpreter.MatchString(run.name):
 		d.inline(st, run, sh)
+		d.driver(st, run, sh)
+	case run.name == "cat" || run.name == "echo" || run.name == "printf":
+		d.writes(st, run, d.redirs(st, sh))
 	case run.name == "wsl" || winShells[run.name]:
 		// A Windows shell is handed the command as text: `powershell.exe -c "wsl ..."`.
 		unregisters := hasWord(run.args, "--unregister")
@@ -1404,6 +1411,7 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 				cut := len(run.raw) - len(args)
 				run.name, run.args, run.raw = name, run.args[cut:], run.raw[cut:]
 				d.inline(st, run, sh)
+				d.driver(st, run, sh)
 			} else if cut := len(run.raw) - len(args) - 1; cut >= 0 && name != "" && judged(name) && !runners[name] {
 				d.program(st, c, run.args[cut:], run.raw[cut:], running{cwd: started.cwd, skip: run.skip, away: run.away, boxed: run.boxed, inside: true}, sh)
 			} else {

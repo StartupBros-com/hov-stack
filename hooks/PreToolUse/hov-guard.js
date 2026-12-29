@@ -93,7 +93,7 @@ function shapes(command, cwd) {
     || (/\bcurl\b/.test(command) && /DELETE|rebuild/i.test(command) && /\bhetzner\b/i.test(command))
     || /\b(dropdb|pg_dropcluster)\b/.test(command)
     || (/\b(prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|sequelize-cli|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b/.test(command)
-      && /reset|push|flush|drop|purge|setup|:load|truncate|replant|fresh|refresh|wipe|downgrade|undo|rollback|clean|restore|delete|destroy/i.test(command))
+      && /reset|push|flush|drop|purge|setup|:load|truncate|replant|fresh|refresh|wipe|downgrade|undo|rollback|clean|restore|delete|destroy|update/i.test(command))
     || /\b(lvremove|vgremove|pvremove|lvreduce|lvresize)\b/.test(command)
     || /\b(btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil)\b/.test(command)
     || (/\b(scrub|wipe)\b/.test(command) && nearDevice(command, cwd))
@@ -104,6 +104,8 @@ function shapes(command, cwd) {
     || (/\b(mv|chmod|chown|chgrp)\b/.test(command) && wholeFolder(command, cwd))
     || (/\bfind\b/.test(command) && /\bxargs\b/.test(command) && /\brm\b/.test(command))
     || (/\b(python[\d.]*|node|nodejs|bun|tsx|ts-node|ruby|perl|php)\b/.test(command) && /\b(rmtree|remove_tree|rm_rf?|rm(?:dir)?(?:Sync)?)\b/.test(command))
+    // Code that hands SQL to a database itself, typed in or in a file.
+    || (/\b(python[\d.]*|node|nodejs|bun|tsx|ts-node|ruby|perl|php)\b/.test(command) && /(?<!\bmanage)\.(py|[cm]?js|[cm]?ts|rb|php|pl)\b|\b(truncate|drop|delete|update)\b|drop_all|delete_model|deleteMany/i.test(command))
     || (ENDS.test(command.replaceAll('--delete-branch', '')) && HOLDS.test(command))
     || (/\bmutation\b/.test(command) && DROPS.test(command))
     || /\b(destroy|teardown)\b/.test(command)

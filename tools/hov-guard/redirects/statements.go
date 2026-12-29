@@ -1,9 +1,12 @@
 package main
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 )
+
+var makesTable = regexp.MustCompile(`(?i)\bcreate\s+(?:\w+\s+){0,2}table\s+(?:if\s+not\s+exists\s+)?\w+`)
 
 // What a statement does to the data that is there.
 type loss int
@@ -17,7 +20,9 @@ const (
 // Recognize a narrow statement grammar, not SQL substrings. Stop rather
 // than resynchronize inside unfamiliar client directives, escapes, dollar
 // strings or bulk input. Non-matches remain review, not a read-only verdict.
-func sqlLoss(text, tool string, strict bool) (found loss) {
+//
+// made are temporary tables, which hold nothing but what the same script put there.
+func sqlLoss(text, tool string, strict bool, made ...string) (found loss) {
 	mysql := tool == "mysql" || tool == "mariadb"
 	inDefinition := false
 	// What a transaction does is held back until it is clear whether it is undone.
@@ -37,6 +42,10 @@ func sqlLoss(text, tool string, strict bool) (found loss) {
 					inDefinition = len(stmt) != 1 || stmt[0] != "END"
 				} else if strict && storedBody(stmt, tool) {
 					inDefinition = true
+				} else if name := temporary(stmt); strict && !mysql && name != "" {
+					made = append(slices.Clip(made), name)
+				} else if strict && !mysql && onlyMade(stmt, made) {
+					// CREATE TEMP TABLE t ...; DROP TABLE t
 				} else if destructiveStatement(stmt, tool, strict) || strict && dropsColumn(stmt) {
 					// MySQL cannot take back a DROP or a TRUNCATE.
 					if !open || mysql && stmt[0] != "DELETE" {
@@ -113,6 +122,57 @@ func sqlLoss(text, tool string, strict bool) (found loss) {
 			stmt, text = append(stmt, text[:1]), text[1:]
 		}
 	}
+}
+
+// temporary gives the name of the temporary table that a statement makes. One that lasts is
+// no use here: psql goes on after a CREATE TABLE that found the table there.
+func temporary(s []string) string {
+	if len(s) < 4 || s[0] != "CREATE" || s[1] != "TEMP" && s[1] != "TEMPORARY" || s[2] != "TABLE" {
+		return ""
+	}
+	name := s[3:]
+	if len(name) > 3 && name[0] == "IF" && name[2] == "EXISTS" {
+		name = name[3:]
+	}
+	if name[0] == "_quoted" {
+		return ""
+	}
+	return name[0]
+}
+
+// onlyMade reports a DROP, a TRUNCATE or a DELETE of one temporary table of the script.
+func onlyMade(s []string, made []string) bool {
+	s = slices.DeleteFunc(slices.Clone(s), func(word string) bool { return word == "IF" || word == "EXISTS" })
+	if len(s) < 2 {
+		return false
+	}
+	at := 1
+	switch s[0] {
+	case "DROP":
+		if s[1] != "TABLE" {
+			return false
+		}
+		at = 2
+	case "TRUNCATE":
+		if s[1] == "TABLE" {
+			at = 2
+		}
+	case "DELETE", "ALTER":
+		at = 2
+	default:
+		return false
+	}
+	return at < len(s) && slices.Contains(made, s[at]) && (at+1 == len(s) || s[at+1] != "," && s[at+1] != ".")
+}
+
+// creates gives the temporary tables that a text makes.
+func creates(text string) (made []string) {
+	for _, m := range makesTable.FindAllStringSubmatch(text, -1) {
+		if name := temporary(append(strings.Fields(strings.ToUpper(m[0])), "(")); name != "" {
+			made = append(made, name)
+		}
+	}
+	return made
 }
 
 // begins reports the start of a transaction, whatever kind it asks for.

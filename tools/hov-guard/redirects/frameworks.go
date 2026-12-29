@@ -47,23 +47,30 @@ var emptiesTable = regexp.MustCompile(strings.Join([]string{
 	`\b[A-Z][A-Z0-9]*[a-z]\w*` + everyRow + `*(?:\.(?:find_each|each|each_record|map)|\.in_batches)` +
 		`(?:\s*\(\s*&:(?:delete|destroy)\b|\s*(?:\([^()]*\))?\s*(?:\{|do\b)\s*(?:\|\w+\|[;\s]*)?\w+\.(?:delete|destroy)(?:_all)?!?(?:\(\))?\s*(?:[;\n][^{}]*)?(?:\}|end\b))`,
 	`\bconnection\.(?:truncate|truncate_tables|drop_table)\b`,
-	// Django
-	`\.objects\.all\(\)\.(?:_raw_)?delete\(`,
+	// Django and SQLAlchemy
+	`\.objects\.all\(\)\.(?:_raw_)?delete\(|\bdelete_model\(|\.drop_all\(|\.query\(\w+\)\.delete\(\s*\)`,
+	// Prisma, Mongoose, Sequelize, TypeORM and Knex
+	`\.deleteMany\(\s*(?:\{\s*\})?\s*\)|\.sync\(\s*\{[^{}]*\bforce:\s*true|\btruncate:\s*true|\.dropDatabase\(\s*\)|\bknex\(\s*["']\w+["']\s*\)\.(?:del|delete|truncate)\(\s*\)`,
 	// Laravel
 	`::truncate\(|::(?:query|all)\(\)->(?:each->)?(?:delete|truncate)\(|\btable\(\s*["'][\w.]+["']\s*\)->(?:delete|truncate)\(|\bSchema::drop\w*\(`,
 }, "|"))
 
-// emptied gives the call in a console's code that empties a table, or the SQL that does.
-func emptied(code string) string {
+// fillsTable knows the calls that overwrite a value in every row.
+var fillsTable = regexp.MustCompile(`\b[A-Z][A-Z0-9]*[a-z]\w*` + everyRow + `*\.update_all\b|\.objects(?:\.all\(\))?\.update\(`)
+
+// emptied gives the call in code that empties a table or overwrites a value in every row, or
+// the SQL that does.
+func emptied(code string, hash bool) (string, loss) {
 	if call := emptiesTable.FindString(code); call != "" {
-		return strings.TrimRight(call, "( ")
+		return strings.TrimRight(call, "( "), sqlRemoval
 	}
-	for _, text := range inList.FindAllStringSubmatch(code, -1) {
-		if sqlLoss(text[1], "psql", true) == sqlRemoval {
-			return text[1]
-		}
+	if call, does := sqlIn(code, hash); does != sqlNoLoss {
+		return call, does
 	}
-	return ""
+	if call := fillsTable.FindString(code); call != "" {
+		return strings.TrimRight(call, "( "), sqlEveryRow
+	}
+	return "", sqlNoLoss
 }
 
 var (
@@ -164,8 +171,8 @@ func (d *decider) framework(run running, written, env string, input shellInputDa
 		where = "the address it is given is on another machine"
 	}
 	if start := consoles[program]; start != "" && slices.ContainsFunc(args, func(arg string) bool { return slices.Contains(strings.Split(start, "|"), arg) }) {
-		if call := emptied(strings.Join(args, " ") + "\n" + input.text()); call != "" && !(slices.Contains(args, "--sandbox") || slices.Contains(args, "-s") && !slices.ContainsFunc(args, func(arg string) bool { return arg == "runner" || arg == "r" })) {
-			d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused, "`"+call+"` deletes every row of a table, and "+where+".", askFirst)
+		if call, does := emptied(strings.Join(args, " ")+"\n"+input.text(), program != "artisan"); does != sqlNoLoss && !(slices.Contains(args, "--sandbox") || slices.Contains(args, "-s") && !slices.ContainsFunc(args, func(arg string) bool { return arg == "runner" || arg == "r" })) {
+			d.takesAll(call, does, where)
 			return
 		}
 	}

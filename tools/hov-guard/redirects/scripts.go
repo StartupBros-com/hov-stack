@@ -64,6 +64,9 @@ const scriptsAtMost = 512 << 10
 // scriptText is the text of a file, when it is one that something could run. A command with
 // more of them than can be read in time brings the stand-ins unread.
 func (d *decider) scriptText(path string) (text string, ok bool) {
+	if text, ok := d.wrote[filepath.Clean(path)]; ok {
+		return text, true
+	}
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || d.calls.Load() {
 		return "", false
@@ -91,6 +94,73 @@ func (d *decider) scriptText(path string) (text string, ok bool) {
 		_, text, _ = strings.Cut(text, "\n")
 	}
 	return text, err == nil
+}
+
+// fileText is the text of a file of SQL or of code, as it is when the command gets to it.
+func (d *decider) fileText(path string) (string, bool) {
+	if text, ok := d.wrote[filepath.Clean(path)]; ok {
+		return text, true
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > scriptsAtMost {
+		return "", false
+	}
+	text, err := os.ReadFile(path)
+	return string(text), err == nil && bytes.IndexByte(text[:min(len(text), 8<<10)], 0) < 0
+}
+
+// writes notes a file that the command writes out itself, for what runs it afterwards:
+// cat > reset.py <<'EOF', tee, or echo "..." > x.sql.
+func (d *decider) writes(st *syntax.Stmt, run running, redirs []*syntax.Redirect) {
+	if run.away || run.boxed {
+		return
+	}
+	var text string
+	if run.name == "echo" || run.name == "printf" {
+		if text = (shellInputData{pipe: &syntax.Stmt{Cmd: st.Cmd}}).text(); text == "" {
+			return
+		}
+	} else if doc := stdinDocument(redirs); doc == nil || doc.Hdoc == nil {
+		return
+	} else if text = doc.Hdoc.Lit(); bare(doc.Word) {
+		text, _ = d.handed(doc.Hdoc.Parts, "$`\\")
+	}
+	note := func(path string, adds bool) {
+		if !filepath.IsAbs(path) {
+			if run.cwd == "" {
+				return
+			}
+			path = filepath.Join(run.cwd, path)
+		}
+		path, whole := filepath.Clean(path), text
+		if adds {
+			before, _ := d.fileText(path)
+			whole = before + "\n" + text
+		}
+		if d.wrote == nil {
+			d.wrote = map[string]string{}
+		}
+		d.wrote[path] = whole
+	}
+	for _, r := range redirs {
+		if r.N == nil || r.N.Value == "1" {
+			switch r.Op {
+			case syntax.RdrOut, syntax.RdrClob, syntax.AppOut:
+				path, _ := d.handed(unslashed(r.Word.Parts), "")
+				note(path, r.Op == syntax.AppOut)
+			}
+		}
+	}
+	if run.name == "tee" {
+		adds := false
+		for _, arg := range d.spelled(run) {
+			if strings.HasPrefix(arg, "-") {
+				adds = adds || arg == "-a" || arg == "--append"
+			} else {
+				note(arg, adds)
+			}
+		}
+	}
 }
 
 // named reports a file that says itself what runs it.
