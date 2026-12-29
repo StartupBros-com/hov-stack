@@ -255,6 +255,9 @@ docker-compose -H ssh://prodbox exec db dropdb app_test
 export DOCKER_HOST=ssh://prodbox; docker exec redis redis-cli FLUSHDB
 docker --context prod exec a docker exec b curl -X DELETE localhost:9200/orders
 ssh prodbox wsl dropdb shop_test
+docker --context prod exec db psql -c 'DROP DATABASE shop_test'
+docker --context prod exec a docker run --rm b dropdb shop_test
+DOCKER_HOST=ssh://prodbox docker exec db sh -c 'export DOCKER_HOST=; redis-cli FLUSHDB'
 curl -sXDELETE https://api.example.com/v1/databases/d1
 glab api -XDELETE projects/123
 gcloud secrets versions destroy 3 --secret=API_KEY
@@ -508,6 +511,8 @@ docker exec -e DOCKER_HOST=tcp://docker:2375 db dropdb app_test
 docker run --rm --env=DOCKER_HOST=tcp://docker:2375 alpine curl -X DELETE localhost:9200/orders
 export DOCKER_HOST=ssh://prodbox; docker ps; export DOCKER_HOST=; docker exec redis redis-cli FLUSHDB
 docker --context prod ps; curl -X DELETE localhost:9200/orders
+docker exec db psql -c 'DROP DATABASE shop_test'
+docker --context prod exec db ls; docker exec db dropdb shop_test
 wsl dropdb shop_test
 curl -X DELETE https://api.example.com/v1/projects/shop/members/42
 curl -X DELETE "https://api.sendgrid.com/v3/marketing/lists/$LIST_ID"

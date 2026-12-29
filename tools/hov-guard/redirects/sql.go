@@ -134,13 +134,15 @@ func (d *decider) database(run running, input shellInputData, sh *shell) (inside
 		return ok && !run.away && !ofTheRun(run.cwd, file) && d.where.Temporary(filepath.Clean(full))
 	}, sent: func(named bool) bool { return d.goesAway(run, named) }}
 	if tool := dockerLike[run.name]; tool != "" {
+		defer func(was bool) { d.apart = was }(d.apart)
+		d.apart = d.apart || d.container(run, 0, true, sh).far
 		a.docker(tool, args, input)
 	} else {
 		a.sql(run.name, args, input)
 	}
 	d.lost(a)
 	if len(a.inside) > 0 {
-		d.served(run, a.inside, a.fed, d.container(run, len(a.inside), true, sh).far)
+		d.served(run, a.inside, a.fed, d.remotely())
 	}
 	return len(a.inside)
 }
@@ -158,12 +160,10 @@ func (d *decider) boxed(st *syntax.Stmt, c *syntax.CallExpr, run running, words 
 	}
 	at := len(run.args) - words
 	name := path.Base(run.args[at].text)
-	defer func(was func() bool, box bool, in *container, purpose []string) {
-		contained, d.box, d.within, d.purpose = was, box, in, purpose
-	}(contained, d.box, d.within, d.purpose)
-	if within != nil && d.within != nil {
-		within.far = within.far || d.within.far // docker --context prod exec a docker exec b ...
-	}
+	defer func(was func() bool, box, apart bool, in *container, purpose []string) {
+		contained, d.box, d.apart, d.within, d.purpose = was, box, apart, in, purpose
+	}(contained, d.box, d.apart, d.within, d.purpose)
+	d.apart = d.remotely() // docker --context prod exec a docker exec b ...
 	contained, d.box, d.within = func() bool { return true }, true, within
 	in := *sh
 	in.depth++

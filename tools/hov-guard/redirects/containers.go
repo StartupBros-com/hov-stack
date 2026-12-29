@@ -37,8 +37,8 @@ type container struct {
 
 var (
 	elsewhereDocker = regexp.MustCompile(`\b(DOCKER_HOST|DOCKER_CONTEXT|CONTAINER_HOST|CONTAINER_CONNECTION)=["']?([^\s"';&|)]*)`)
-	// docker exec -e DOCKER_HOST=... is set for the program in the container.
-	forContainer = regexp.MustCompile(`\s(?:-\w*e|--env)[\s=]*["']?$`)
+	// What stands behind docker exec, -e DOCKER_HOST=... too, is for the program in the container.
+	startsInside = regexp.MustCompile(`\s(?:exec|run|create)\s`)
 	// The contexts that Docker's own installs make, and the addresses of a server that is here.
 	dockerHere = regexp.MustCompile(`^(?:|default|desktop-linux|desktop-windows|rancher-desktop|orbstack|colima(?:-.*)?|rootless|podman-machine-default(?:-root)?|(?:unix|npipe|fd)://.*|tcp://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?)$`)
 	// -itv ~/x:/x is -i -t -v ~/x:/x.
@@ -72,10 +72,12 @@ func (d *decider) container(run running, words int, holds bool, sh *shell) *cont
 	own := args[:max(0, len(args)-words)]
 	in := &container{host: run.cwd, holds: holds}
 	set := map[string]string{}
-	for _, at := range elsewhereDocker.FindAllStringSubmatchIndex(run.set, -1) { // the last one counts
-		if !forContainer.MatchString(run.set[:at[0]]) {
-			set[run.set[at[2]:at[3]]] = run.set[at[4]:at[5]]
-		}
+	before := run.set
+	if at := startsInside.FindStringIndex(strings.TrimPrefix(before, sh.env)); at != nil {
+		before = before[:len(before)-len(strings.TrimPrefix(before, sh.env))+at[0]]
+	}
+	for _, said := range elsewhereDocker.FindAllStringSubmatch(before, -1) { // the last one counts
+		set[said[1]] = said[2]
 	}
 	for _, server := range set {
 		in.far = in.far || !dockerHere.MatchString(server)
