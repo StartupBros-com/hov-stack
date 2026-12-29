@@ -320,7 +320,7 @@ func (d *decider) far(st *syntax.Stmt, script, over, cwd string, sh *shell) {
 			purpose = append(purpose, strings.ReplaceAll(list, d.homeVar, farHome))
 		}
 	}
-	far := &decider{away: true, homeVar: farHome, device: farDevice, removal: farRemoval, purpose: purpose, sent: d.redirs(st, sh), typed: d.typed, rules: d.rules}
+	far := &decider{away: true, apart: over != "wsl" || d.remotely(), homeVar: farHome, device: farDevice, removal: farRemoval, purpose: purpose, sent: d.redirs(st, sh), typed: d.typed, rules: d.rules}
 	where := "It would run on another machine, over " + over + "."
 	if over == "wsl" {
 		where, far.removal = "It would run inside WSL.", d.removalInWSL

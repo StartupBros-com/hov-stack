@@ -331,7 +331,7 @@ var idOption = set("id ids name names n identifier arn url key")
 // remotely reports that the command runs on another machine, over ssh or in a container
 // there: localhost is that machine then, and what it serves is no less than behind its name.
 func (d *decider) remotely() bool {
-	return d.away || d.within != nil && d.within.far
+	return d.apart || d.within != nil && d.within.far
 }
 
 // here reports an address on this machine.

@@ -38,7 +38,7 @@ type container struct {
 var (
 	elsewhereDocker = regexp.MustCompile(`\b(?:DOCKER_HOST|DOCKER_CONTEXT|CONTAINER_HOST|CONTAINER_CONNECTION)=["']?([^\s"']*)`)
 	// The contexts that Docker's own installs make, and the addresses of a server that is here.
-	dockerHere = regexp.MustCompile(`^(?:|default|desktop-linux|desktop-windows|rancher-desktop|orbstack|colima(?:-.*)?|(?:unix|npipe|fd)://.*|tcp://(?:localhost|127\.0\.0\.1)(?::\d+)?)$`)
+	dockerHere = regexp.MustCompile(`^(?:|default|desktop-linux|desktop-windows|rancher-desktop|orbstack|colima(?:-.*)?|rootless|podman-machine-default(?:-root)?|(?:unix|npipe|fd)://.*|tcp://(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?)$`)
 	// -itv ~/x:/x is -i -t -v ~/x:/x.
 	bundled = regexp.MustCompile(`^-[itdPTq]+([vwue].*)$`)
 	// The last word of the name of a volume whose files are made again.
@@ -72,7 +72,7 @@ func (d *decider) container(run running, words int, holds bool, sh *shell) *cont
 	for _, said := range elsewhereDocker.FindAllStringSubmatch(run.set, -1) {
 		in.far = in.far || !dockerHere.MatchString(said[1])
 	}
-	if dockerLike[run.name] == "docker" {
+	if dockerLike[run.name] != "" {
 		global := own[:max(0, len(own)-len(dockerCommand(own)))]
 		own = own[len(global):]
 		for len(global) > 0 {

@@ -116,7 +116,7 @@ const removesData = "The database client was given a DROP, TRUNCATE or unfiltere
 // Ask only the SQL consumer about this invocation. In particular, neither
 // an unknown input nor an unrelated Docker loss is grounds for refusal.
 // It gives how many of the last words are a command that runs inside a container.
-func (d *decider) database(run running, input shellInputData) (inside int) {
+func (d *decider) database(run running, input shellInputData, sh *shell) (inside int) {
 	if run.piped { // xargs consumes the input itself and builds a new argv.
 		return 0
 	}
@@ -139,7 +139,9 @@ func (d *decider) database(run running, input shellInputData) (inside int) {
 		a.sql(run.name, args, input)
 	}
 	d.lost(a)
-	d.served(run, a.inside, a.fed, d.away)
+	if len(a.inside) > 0 {
+		d.served(run, a.inside, a.fed, d.container(run, len(a.inside), true, sh).far)
+	}
 	return len(a.inside)
 }
 
