@@ -203,6 +203,9 @@ jobs:
         run: |
           go vet ./...
           go test ./...
+      - name: The edition for Anthropic's plugin directory
+        if: ${{ !cancelled() }}
+        run: bash tools/hov-guard/directory/test.sh
 
   # The check on Windows itself, where agents work in Git Bash.
   hov-guard-windows:

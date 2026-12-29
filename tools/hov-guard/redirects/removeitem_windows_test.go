@@ -266,6 +266,29 @@ func TestHiddenDeletes(t *testing.T) {
 		}
 		return (event{Tool: powerShell, Mode: mode, Cwd: os.Native(l.repo), raw: raw}).with(command) != nil
 	}
+	// --refuse has only a refusal or silence for a command, also where --hook puts a line in front.
+	refuses := func(mode, command string) bool {
+		raw, err := json.Marshal(map[string]any{"hook_event_name": "PreToolUse", "session_id": "s", "tool_name": powerShell, "permission_mode": mode,
+			"cwd": os.Native(l.repo), "tool_input": map[string]any{"command": command}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var said bytes.Buffer
+		if err := hookFor(bytes.NewReader(raw), &said, true); err != nil {
+			t.Fatalf("%s: %v", command, err)
+		}
+		if said.Len() > 0 && !strings.Contains(said.String(), `"permissionDecision":"deny"`) {
+			t.Errorf("%s: %s: --refuse says %s", mode, command, said.String())
+		}
+		return said.Len() > 0
+	}
+	for _, command := range []string{`$p = (Get-Item ..).FullName; Remove-Item -Recurse $p`, `Get-ChildItem $d | Remove-Item -Recurse`, `rm -r -fo (gc target.txt)`, `Remove-Item @args`} {
+		for _, mode := range []string{"default", "bypassPermissions"} {
+			if !refuses(mode, command) {
+				t.Errorf("%s: %s: --refuse lets it run unseen", mode, command)
+			}
+		}
+	}
 	if found, saves := (event{Tool: powerShell, Cwd: os.Native(l.repo)}).asked(`.\both.ps1`); !found || !saves {
 		t.Errorf("the script behind the first one: %t %t", found, saves)
 	}
@@ -295,6 +318,7 @@ func TestHiddenDeletes(t *testing.T) {
 			if !given(mode, command) {
 				t.Errorf("%s: %s: runs unseen", mode, command)
 			}
+			refuses(mode, command)
 		}
 		for _, command := range []string{
 			`.\tools\build.ps1`, `.\dist.ps1`, `.\narrow.ps1`, `.\Add.Tests.ps1`, `.\round.ps1`, `.\saves.ps1`, `npm run build`, `git add clean.ps1`, `Get-Content .\clean.ps1`, `git status`, `node build.js`,
@@ -308,6 +332,9 @@ func TestHiddenDeletes(t *testing.T) {
 		} {
 			if given(mode, command) {
 				t.Errorf("%s: %s: asks about an ordinary command", mode, command)
+			}
+			if refuses(mode, command) {
+				t.Errorf("%s: %s: --refuse stops an ordinary command", mode, command)
 			}
 		}
 	}

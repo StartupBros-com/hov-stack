@@ -10,7 +10,7 @@ rm: /home/user is the home folder, or a folder that holds it.
 rm: If a variable was empty or a path came out wrong, print the path and name the folder you meant.
 ```
 
-A check that reads only the command an agent types sees `make clean`. This one also stands in for `rm`, `git`, `terraform`, `kubectl`, `aws` and most of the big cloud tools, so it sees what a script really calls, with the paths filled in.
+A check that reads only the command an agent types sees `make clean`. This one also stands in for `rm`, `git`, `terraform`, `kubectl`, `aws` and most of the big cloud tools, so in Bash it sees what a script really calls, with the paths filled in.
 
 It needs Claude Code 2.1.295 or later and runs on Linux, macOS and Windows. Windows also needs [Git for Windows](https://git-scm.com/downloads/win). Open a new session after you install it.
 
@@ -36,13 +36,14 @@ Before each command that can write, hov-guard copies the small files in the proj
 - **The plugin carries that program**, packed, once for each system, in `programs`. The first session unpacks the one for your system into the plugin's data folder. `programs/SHA256SUMS` names the commit and the hash of each, and [build.sh](https://github.com/StartupBros-com/hov-stack/blob/main/plugins/hov-guard/release/build.sh) makes the same bytes from that commit.
 - **It sends nothing and downloads nothing.** There is no account and no telemetry.
 - **It puts a folder of its own first on the `PATH`** of the session's shells. That is how `rm` or `terraform` in a script reaches the check.
-- **It never approves a command.** Your permission rules and Claude Code's questions work as before.
-- **In PowerShell on Windows it can put one line in front of a command**, when a folder to delete only shows while the command runs. The line has hov-guard look at the folder first. The rest of the command stays as it was typed.
+- **It never approves or changes a command.** It refuses one or says nothing. Your permission rules and Claude Code's questions work as before.
 - **It writes** copies of the files above to `/var/tmp/hov-guard-<your user id>` (on Windows `C:\ProgramData\hov-guard-<id>`) and to `.git/hov-guard` in a repository, readable by you alone and for two weeks, and a list of what it refused to `~/.local/state/hov-guard`. A copy of `.env` is a copy of your secrets. `HOV_GUARD_KEEP=off` in the environment Claude Code starts in turns the copies off.
 
 ## What it does not do
 
 It prevents accidents. It is not a sandbox, and a command built to get around it will. Inside a script it sees only programs found through `PATH`: a script that calls `/bin/rm`, or Python code that deletes files itself, is not seen. It does not guard files that Claude writes with its own file tools.
+
+In PowerShell on Windows it checks only what is typed, not what a script deletes, and it refuses a delete whose folder is not written out in the command.
 
 [The full list of what it checks and misses](https://github.com/StartupBros-com/hov-stack/blob/main/plugins/hov-guard/README.md), and [how it compares with other guards](https://github.com/StartupBros-com/hov-stack/blob/main/tools/hov-guard/compare/README.md).
 
