@@ -63,7 +63,7 @@ runtime-verified are different states, not synonyms for ADOPT.
 
 ## Prior verdicts and re-evaluation
 
-Search by candidate/source identity across discovered note locations FIRST,
+Search project evaluation notes and approved indexes by source identity FIRST,
 then check applicability by revision, component, task, scope and runtime.
 Reuse verified shared findings, not necessarily a previous fit conclusion.
 
@@ -77,7 +77,7 @@ applicable across targets until their cause is demonstrably removed.
 
 Legacy unscoped notes are evidence leads, not fleet-wide fit verdicts. Record
 search gaps and uncertain applicability; do not assert "never vetted" just
-because this project's memory has no note. Preserve prior notes and append
+because the approved sources have no note. Preserve prior notes and append
 corrections with dates rather than silently rewriting their history.
 
 ADOPT/ADAPT also record the inspected revision/content digest and a bounded
@@ -87,12 +87,11 @@ Review the changed assumptions, not the entire fleet at every model update.
 
 ## Eval note
 
-Land the note where a future vet of that target will search: the target's
-discoverable note system, or a stated committed report location when none
-exists. The agent's private per-project memory carries a pointer, not the
-note, unless the digest verified it is what that target's vets search.
-Index/cross-link it. Do not copy private project material into a public
-report or global memory.
+When authorized, save one note in the project's evaluation notes or an
+approved evaluation index. If the project has no convention, use
+`docs/vets/<candidate>.md` in the project. If no authorized destination
+exists, return the report without saving. Keep cross-links within those
+locations. Keep private project material out of public reports.
 
 1. Source identity/revision, evidence links, target(s), concrete use case, and
    run choices: scope chosen/inferred, sweep coverage, landing depth, and the

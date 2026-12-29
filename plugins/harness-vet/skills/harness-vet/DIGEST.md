@@ -37,10 +37,10 @@ folders but exclude dependencies and worktree copies unless explicitly targeted.
 - **Tooling and boundaries**: effective MCP/services, tool grants, hooks,
   permissions and sandboxing. Distinguish a requested permission from an
   observed effect. Scope/discovery restrictions are not execution containment.
-- **Prior notes**: shared indexes and target-project notes, source aliases,
-  search locations, freshness and gaps. Do not assume a canonical global
-  memory exists; use project notes with cross-links if none is available.
-- **Landing and upkeep**: target repo conventions, review tools, memory/report
+- **Prior notes**: check only the project's evaluation notes and approved
+  evaluation indexes. Record source aliases, search locations, freshness and
+  gaps. Treat a missing index as a gap, not permission to widen the search.
+- **Landing and upkeep**: target repo conventions, review tools, report
   location, source pin, update owner, rollback, and install destination. Note
   which validation instruments actually include project and nested directories.
 
@@ -51,7 +51,7 @@ Context (established facts, do not re-derive):
 - Candidate: <source identity, revision/content digest, component inventory>
 - Shared environment: <agent/platform versions, global capabilities, guards>
 - Prior artifact evidence: <security/maintenance findings; provenance>
-- Prior notes searched: <shared + project locations, aliases, gaps/freshness>
+- Prior notes searched: <project notes, approved indexes, aliases, gaps/freshness>
 - Target rows, one per requested/inferred target:
   - Target/task/runtime: <path or global or unresolved; chosen/inferred>
   - Effective context: <global + local + nested/plugin sources and sizes>
