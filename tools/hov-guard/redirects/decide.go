@@ -97,26 +97,27 @@ type decider struct {
 	removal func(cwd string, operands []string, onPurpose string) keep.Verdict
 	timeout <-chan time.Time // when to stop waiting; nil is patience from now
 
-	away     bool               // the script runs on another machine or inside WSL: judge its paths as text
-	apart    bool               // on another machine, where localhost is not this one; WSL shares it
-	sent     []*syntax.Redirect // over ssh, the redirections ssh itself was given
-	typed    string             // the whole command, as the agent wrote it
-	moves    *bool              // whether it may change the Kubernetes cluster in use, once asked
-	scripted bool               // the call comes from a script, not from what the agent typed
-	plugin   bool               // the plugin asks: rules that lead to this repository's own tools do not hold
-	rules    []houseRule        // the house rules that hold for the agent asking
-	purpose  []string           // HOV_GUARD_REMOVE values written in the command
-	homeless bool               // the script sets HOME itself, so ~ and $HOME are not known
-	cdpath   bool               // CDPATH is set, so a cd to a plain name may go somewhere else
-	unread   string             // the scripts nobody could read, "" when all were read
-	broken   string             // where the first of them stops being shell, and why
-	unseen   bool               // one of them runs where the stand-in is not on PATH
-	busy     bool               // the command has run something that could write a Terraform plan
-	unsteady map[string]bool    // the variables whose value cannot be followed, see vars.go
-	defined  map[string]bool    // the functions the command defines
-	adrift   bool               // no variable's can
-	jobs     []job              // judgements that search the disk, put off until the command is read
-	cleared  []keep.Verdict     // refusals an override in the command let through
+	away     bool                // the script runs on another machine or inside WSL: judge its paths as text
+	apart    bool                // on another machine, where localhost is not this one; WSL shares it
+	sent     []*syntax.Redirect  // over ssh, the redirections ssh itself was given
+	typed    string              // the whole command, as the agent wrote it
+	moves    *bool               // whether it may change the Kubernetes cluster in use, once asked
+	scripted bool                // the call comes from a script, not from what the agent typed
+	plugin   bool                // the plugin asks: rules that lead to this repository's own tools do not hold
+	rules    []houseRule         // the house rules that hold for the agent asking
+	purpose  []string            // HOV_GUARD_REMOVE values written in the command
+	homeless bool                // the script sets HOME itself, so ~ and $HOME are not known
+	cdpath   bool                // CDPATH is set, so a cd to a plain name may go somewhere else
+	unread   string              // the scripts nobody could read, "" when all were read
+	broken   string              // where the first of them stops being shell, and why
+	unseen   bool                // one of them runs where the stand-in is not on PATH
+	busy     bool                // the command has run something that could write a Terraform plan
+	unsteady map[string]bool     // the variables whose value cannot be followed, see vars.go
+	disks    map[string]diskHeld // what the script's variables hold, as far as it is a disk, see disks.go
+	defined  map[string]bool     // the functions the command defines
+	adrift   bool                // no variable's can
+	jobs     []job               // judgements that search the disk, put off until the command is read
+	cleared  []keep.Verdict      // refusals an override in the command let through
 	refusal  atomic.Pointer[answer]
 	launched map[*syntax.Word]bool // the words judged as the program of a launcher
 	box      bool                  // the commands read now run in a container: none of its files are here
@@ -440,6 +441,7 @@ func (d *decider) script(text string, sh *shell) {
 		d.meant(w)
 	}
 	d.settle(file)
+	d.noteDisks(file)
 	d.stmts(file.Stmts, sh)
 }
 
@@ -652,6 +654,7 @@ type word struct {
 	all   bool // the word was <text>/*: everything in the folder, not the folder itself
 	// A word that is not known may still be a pattern for names in a folder that is.
 	in, glob string
+	disk     diskHeld // nor is it known when it names a disk that is picked while the command runs
 }
 
 func (d *decider) read(w *syntax.Word) word {
@@ -1332,7 +1335,7 @@ func (d *decider) program(st *syntax.Stmt, c *syntax.CallExpr, words []word, arg
 	case run.name == "find":
 		d.find(run, sh)
 	case run.name == "dd" || run.name == "cp" || run.name == "ddrescue" || diskTools[run.name] || diskEditors[run.name] != nil || strings.HasPrefix(run.name, "mkfs."):
-		d.disk(run)
+		d.disk(st, run, sh)
 	case run.name == "rsync":
 		if !d.away {
 			d.rsync(run)

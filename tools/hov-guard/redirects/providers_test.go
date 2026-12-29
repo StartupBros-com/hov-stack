@@ -178,3 +178,37 @@ func TestDecideEmptySource(t *testing.T) {
 		{"rsync -an --delete ROOT/empty/ web@web-1.example.com:/srv/uploads/", "", strings.ReplaceAll("rsync -an --delete ROOT/empty/ web@web-1.example.com:/srv/uploads/", "ROOT", l.root), "", "", ""},
 	})
 }
+
+// A build copied over backups or uploads, with everything else there deleted.
+func TestDecideBuildOverBackups(t *testing.T) {
+	l := newLab(t)
+	for _, command := range []string{
+		`aws s3 sync dist/ s3://shop-uploads --delete`,
+		`aws s3 sync /tmp/build-cache/ s3://shop-backups/ --delete`,
+		`rclone sync dist/ backup:shop-backups`,
+		`rclone sync ./web/dist remote:site/uploads`,
+		`rclone sync build backup:`,
+		`rsync -a --delete dist/ web@web-1.example.com:/srv/www/uploads/`,
+		`cd web && npm run build && aws s3 sync out s3://shop-uploads --delete`,
+	} {
+		l.check(t, []decideCase{{"a build over what is stored", "", command, ruleCloud, "", "override"}})
+	}
+	for _, command := range []string{
+		`HOV_GUARD_REMOVE=//shop-uploads aws s3 sync dist/ s3://shop-uploads --delete`,
+		`aws s3 sync dist/ s3://shop-site --delete`,
+		`aws s3 sync dist/ s3://shop-uploads`,
+		`aws s3 sync dist/ s3://shop-uploads/site --delete`,
+		`aws s3 sync uploads/ s3://shop-uploads --delete`,
+		`aws s3 sync /tmp/backup/ s3://shop-backups --delete`,
+		`rclone sync dist/ backup:dist`,
+		`rclone copy dist/ backup:shop-backups`,
+		`rclone sync --dry-run dist/ backup:shop-backups`,
+		`rclone sync dist/ remote:build-uploads-cache`,
+		`rsync -a --delete dist/ web@web-1.example.com:/srv/www/site/`,
+		`rsync -a --delete dist web@web-1.example.com:/srv/www/uploads/`,
+		`rclone sync backup:shop-backups/build ./backups`,
+		`aws s3 sync s3://ci-cache s3://ci-backups --delete`,
+	} {
+		l.check(t, []decideCase{{"nothing stored is replaced", "", command, "", "", ""}})
+	}
+}

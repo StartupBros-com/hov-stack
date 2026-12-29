@@ -724,9 +724,22 @@ func (d *decider) provider(run running, input shellInputData) {
 	}
 }
 
-// mirrored refuses copying nothing over what is stored elsewhere, which empties it. A
-// folder that an earlier part of the command may still fill is not judged.
+// builtFolder is a folder whose name says that a build makes it again, and storesFiles a
+// bucket or folder whose name says that it holds what people or a backup put there.
+var (
+	builtFolder = regexp.MustCompile(`(?i)(?:^|[/:._-])(?:dist|build|out|coverage|cache|node_modules)(?:[._-][^/:]*)?/*$`)
+	storesFiles = regexp.MustCompile(`(?i)(?:^|[/:._-])(?:backups?|uploads?)(?:[._-][^/:]*)?:?/*$`)
+)
+
+// mirrored refuses copying nothing over what is stored elsewhere, which empties it, and
+// copying a build over backups or uploads. An empty folder that an earlier part of the
+// command may still fill is not judged.
 func (d *decider) mirrored(run running, command string, from []string, to string) {
+	if len(from) == 1 && !strings.Contains(from[0], ":") && builtFolder.MatchString(from[0]) && !storesFiles.MatchString(from[0]) &&
+		strings.Contains(to, ":") && storesFiles.MatchString(to) && !builtFolder.MatchString(to) {
+		d.byName(run, command, "makes the destination the same as its source. The source is a folder that a build makes, so this would delete the backups or uploads that are not in it", "the destination", []string{to})
+		return
+	}
 	if d.busy || run.cwd == "" || d.away {
 		return
 	}
