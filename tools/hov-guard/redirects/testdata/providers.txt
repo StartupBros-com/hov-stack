@@ -509,6 +509,7 @@ docker --context rootless exec es curl -X DELETE localhost:9200/orders
 podman --connection podman-machine-default exec es curl -X DELETE localhost:9200/orders
 docker -H tcp://[::1]:2375 exec es curl -X DELETE localhost:9200/orders
 docker exec -e DOCKER_HOST=tcp://docker:2375 db dropdb app_test
+docker.exe exec -e DOCKER_HOST=tcp://docker:2375 db dropdb app_test
 docker run --rm --env=DOCKER_HOST=tcp://docker:2375 alpine curl -X DELETE localhost:9200/orders
 export DOCKER_HOST=ssh://prodbox; docker ps; export DOCKER_HOST=; docker exec redis redis-cli FLUSHDB
 docker --context prod ps; curl -X DELETE localhost:9200/orders
