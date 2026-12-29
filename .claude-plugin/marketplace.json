@@ -131,13 +131,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/harness-vet",
-        "sha": "3c34743f7bf34ae2c955bd59d17995eb38013308"
+        "sha": "b61878f35a79315734a8c0b55761278a1646b5bd"
       },
       "description": "Adoption gate for external agent tooling. /harness-vet deep-dives a skill, plugin, MCP server, repo, or paper against YOUR harness: a candidate can be skip globally and adopt in one project, with artifact safety judged once and utility, reachable incumbents and context cost judged per target \u2014 claims verified by running them, placement and activation verified on the live host, and an audit dividend that often outvalues the verdict.",
       "metadata": {
-        "version": "0.3.6",
-        "releaseId": 501621419,
-        "releaseTag": "harness-vet--v0.3.6"
+        "version": "0.3.7",
+        "releaseId": 501911610,
+        "releaseTag": "harness-vet--v0.3.7"
       },
       "card": {
         "rows": [
@@ -246,13 +246,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/harness-optimizer",
-        "sha": "7c469f9c1117c7f1ea64561c2ef606253a220a96"
+        "sha": "c57fd018ff3e8e2b377365620f7f44ca937c486c"
       },
       "description": "Investigate recurring Claude Code setup problems across six evidence lanes, select up to three repair families, and independently challenge the diagnosis, changes and outcome. Explicitly invoked, with existing permissions and specialist consent preserved. Attempt limits are not spending caps.",
       "metadata": {
-        "version": "0.2.3",
-        "releaseId": 501538852,
-        "releaseTag": "harness-optimizer--v0.2.3"
+        "version": "0.2.4",
+        "releaseId": 501918697,
+        "releaseTag": "harness-optimizer--v0.2.4"
       },
       "card": {
         "tagline": "Claude Code plugin: investigate recurring setup problems before changing things",
