@@ -374,6 +374,7 @@ RAILS_ENV=production rails runner 'User.find_each do |u|; u.destroy; end'
 RAILS_ENV=production rails runner 'User.find_each { |u| u.destroy(); }'
 RAILS_ENV=production rails runner 'User.find_each { it.destroy }'
 RAILS_ENV=production rails runner 'FAQ.delete_all'
+RAILS_ENV=production rails runner 'User.in_batches { |b| b.delete_all; sleep 0.1 }'
 
 == allowed
 HOV_GUARD_REMOVE=orders kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic orders
@@ -691,3 +692,6 @@ pg_restore -c -d "postgresql://postgres:postgres@127.0.0.1:${PGPORT:-5432}/shop"
 curl -X POST "${JENKINS_URL}job/deploy/42/doDelete" -u "$U:$T"
 RAILS_ENV=production rails console -s <<< 'User.delete_all'
 RAILS_ENV=production rails runner 'User.where(spam: true).find_each(&:destroy)'
+for db in shop blog; do pg_restore --clean -d "$db" "$db.dump"; done
+pg_restore --clean -U postgres -d "$LOCAL_DB" shop.dump
+pg_restore --clean -U postgres -d "$DB_DATABASE" shop.dump

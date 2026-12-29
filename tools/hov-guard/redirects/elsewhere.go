@@ -301,10 +301,10 @@ const pgRestoreValued = "-d --dbname -h --host -p --port -U --username -f --file
 
 // inName finds the variable that pg_restore is given for -d. justName tells one that holds the
 // name of a database, such as POSTGRES_DB, and anAddress one that holds where it is, such as
-// DATABASE_URL. SUPABASE_DB may be either.
+// DATABASE_URL. SUPABASE_DB may be either, and db in small letters is a loop's own.
 var (
 	inName    = regexp.MustCompile(`\s(?:-\w*d|--dbname)[\s=]*["']?\$\{?(\w+)`)
-	justName  = regexp.MustCompile(`(?i)db_?name$|database_?name$|^(?:POSTGRES_DB|POSTGRESQL_DATABASE|PGDATABASE)$`)
+	justName  = regexp.MustCompile(`(?i)db_?name$|database_?name$|^(?:POSTGRES_DB|POSTGRESQL_DATABASE|DB_DATABASE|PGDATABASE)$|local|^(?-i:[a-z]*db)$`)
 	anAddress = regexp.MustCompile(`(?i)^\d|ur[il]|dsn|conn|addr|prod`)
 )
 
@@ -338,7 +338,7 @@ func (d *decider) pgRestore(run running) {
 	}
 	lines := []string{refused, "`pg_restore --clean` drops each table of a hosted database before it puts the older one in its place."}
 	if !d.remotely() && strings.ContainsRune(address, elsewhere) {
-		lines = append(lines, "If the database is on this machine, write its address out instead of the variable.")
+		lines = append(lines, "If the database is on this machine, add `-h localhost`, or write its address out instead of the variable.")
 	}
 	d.refuse(answer{Rule: ruleDatabase, Fixed: true}, append(lines, askFirst)...)
 }

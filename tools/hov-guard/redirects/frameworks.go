@@ -45,7 +45,7 @@ var emptiesTable = regexp.MustCompile(strings.Join([]string{
 	`\b[A-Z]\w*` + everyRow + `*\.(?:delete|destroy)_all\b`,
 	// A class has a small letter in its name, and a constant that holds a list has none.
 	`\b[A-Z][A-Z0-9]*[a-z]\w*` + everyRow + `*(?:\.(?:find_each|each|each_record|map)|\.in_batches)` +
-		`(?:\s*\(\s*&:(?:delete|destroy)\b|\s*(?:\([^()]*\))?\s*(?:\{|do\b)\s*(?:\|\w+\|[;\s]*)?\w+\.(?:delete|destroy)(?:_all)?!?(?:\(\))?[;\s]*(?:\}|end\b))`,
+		`(?:\s*\(\s*&:(?:delete|destroy)\b|\s*(?:\([^()]*\))?\s*(?:\{|do\b)\s*(?:\|\w+\|[;\s]*)?\w+\.(?:delete|destroy)(?:_all)?!?(?:\(\))?\s*(?:[;\n][^{}]*)?(?:\}|end\b))`,
 	`\bconnection\.(?:truncate|truncate_tables|drop_table)\b`,
 	// Django
 	`\.objects\.all\(\)\.(?:_raw_)?delete\(`,
