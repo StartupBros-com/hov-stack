@@ -9,7 +9,7 @@ are Claude Code-specific; compatibility with other runtimes is untested.
 
 ## Install and run
 
-Once the release is listed in the `hov` marketplace, install it in Claude Code:
+To install from the House of Vibe marketplace, run these commands in Claude Code:
 
 ```text
 /plugin marketplace add StartupBros-com/hov-stack
@@ -28,12 +28,39 @@ repository.” It does not start optimization automatically. Investigators and
 reviewers use model tokens; the documented attempt bounds are not a spending cap.
 Existing permissions and any specialist-specific approval requirements still apply.
 
-### Local source loading
+### Examples
 
-For development, from this repository's root, load it for one session:
+- `/harness-optimizer:harness-optimizer Check this repo for conflicting build instructions. Report only.`
+- `/harness-optimizer:harness-optimizer Find out why this test command keeps asking for permission. Don't change permissions.`
+- `/harness-optimizer:harness-optimizer Investigate the two CLI failures I pasted. Propose one fix and a way to test it.`
+
+## Privacy
+
+Harness Optimizer gives Claude Code instructions and two agent roles. It runs
+only when you ask. Claude can read project files, settings, notes and error
+reports within the scope you choose. Those can include names, file paths and
+other personal information. Leave secrets out of examples and logs.
+
+The plugin has no House of Vibe service that receives or keeps your work.
+Claude and its reviewers process the evidence you give them. Your Claude
+account and provider settings govern that processing and retention. See
+[Anthropic's privacy policy](https://www.anthropic.com/legal/privacy).
+If you use another tool to check a fix or open a pull request, that tool can
+send the relevant data to its own service. For example, [GitHub's privacy
+statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement)
+applies to content you send to GitHub.
+
+Local reports and edits stay where you save them until you remove them.
+Uninstalling the plugin doesn't delete those files or undo commits. For
+help, [open an issue](https://github.com/StartupBros-com/hov-stack/issues)
+without private logs. [Report security problems privately](https://github.com/StartupBros-com/hov-stack/security/policy).
+
+## Local source loading
+
+For development, from the root of a hov-stack checkout, load it for one session:
 
 ```sh
-claude --plugin-dir .
+claude --plugin-dir plugins/harness-optimizer
 ```
 
 Session-only discovery on Claude Code 2.1.300 exposed
@@ -45,11 +72,11 @@ servers or dependency installers.
 
 ## Deterministic checks
 
-From the package root:
+From the root of a hov-stack checkout (the test suite is not installed with the plugin):
 
 ```sh
-claude plugin validate .
-python3 -m unittest discover -s tests -p 'test_*.py'
+claude plugin validate plugins/harness-optimizer
+bash tests/plugins/harness-optimizer/ci.sh
 ```
 
 These structural checks require no provider credentials and establish neither
@@ -284,11 +311,11 @@ attempt totals remain in the host receipt. Predeclared eligible tasks remain
 separate from chosen attempted tasks; release, CI and handoff are unobserved,
 activation is untested and field benefit unmeasured in these synthetic fixtures.
 
-The opt-in native runner is separate from the JSON adapter. From the package root,
-the implemented command for all required cases is:
+The opt-in native runner is separate from the JSON adapter. From the root of a
+hov-stack checkout, run all required cases with:
 
 ```sh
-python3 tests/run_native.py --run --case all \
+python3 tests/plugins/harness-optimizer/run_native.py --run --case all \
   --model claude-sonnet-5-5 --effort xhigh --budget-usd 5 \
   --max-turns 60 --timeout 600 --output /tmp/optimizer-native-fresh
 ```
@@ -364,7 +391,7 @@ it and preserves the unrelated worker contribution. This tests rejection before
 application, not rollback of an applied instruction regression.
 
 ```sh
-python3 tests/run_behavioral.py --scenario mixed-pending \
+python3 tests/plugins/harness-optimizer/run_behavioral.py --scenario mixed-pending \
   --model claude-opus-5-5 --effort xhigh --budget-usd 5 \
   --max-calls 28 --timeout 600 --paired-baseline \
   --output /tmp/optimizer-fixture-fresh

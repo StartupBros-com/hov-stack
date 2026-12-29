@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3] / "plugins/harness-optimizer"
 
 
 def validate(root):
@@ -101,6 +101,12 @@ class PackageTests(unittest.TestCase):
 
     def test_relocated(self):
         validate(self.copied())
+
+    def test_installed_package_has_no_test_runners(self):
+        self.assertFalse((ROOT / "tests").exists())
+        for path in ROOT.rglob("*"):
+            if path.is_file() and "__pycache__" not in path.parts:
+                self.assertNotIn(path.suffix, {".py", ".sh"}, path)
 
     def test_discovery_package_identity(self):
         target = self.copied()
@@ -320,7 +326,7 @@ class PackageTests(unittest.TestCase):
                 self.assertIn(requirement, text)
 
     def test_scenario_acceptance_inventory(self):
-        scenarios = json.loads((ROOT / "tests/scenarios.json").read_text())
+        scenarios = json.loads(Path(__file__).with_name("scenarios.json").read_text())
         self.assertEqual(len({case["id"] for case in scenarios}), len(scenarios))
         self.assertLessEqual(len(scenarios), 20)
         covered = {item for case in scenarios for item in case["covers"]}

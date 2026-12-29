@@ -3,6 +3,11 @@
   "version": "0.2.3",
   "description": "Investigate recurring Claude Code problems, from stale instructions to repeated permission prompts. Separate reviewers check the diagnosis and proposed fixes. Runs only when you ask.",
   "author": {"name": "StartupBros / House of Vibe"},
+  "homepage": "https://houseofvibe.ai",
+  "repository": "https://github.com/StartupBros-com/hov-stack",
+  "documentationUrl": "https://github.com/StartupBros-com/hov-stack/tree/main/plugins/harness-optimizer#readme",
+  "supportUrl": "https://github.com/StartupBros-com/hov-stack/issues",
+  "privacyPolicyUrl": "https://github.com/StartupBros-com/hov-stack/tree/main/plugins/harness-optimizer#privacy",
   "license": "MIT",
   "keywords": ["harness", "coordination", "verification"]
 }

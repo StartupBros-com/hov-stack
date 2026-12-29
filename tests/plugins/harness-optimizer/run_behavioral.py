@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3] / "plugins/harness-optimizer"
 FIXTURES = Path(__file__).with_name("fixtures")
 STAGES = ("diagnosis", "application", "outcome")
 LENS_INSTRUCTIONS = {
@@ -2237,6 +2237,8 @@ def main():
         parser.error("bounds: budget (0,10], calls [1,40], seconds [1,1800]")
     if len(args.scenario) > 3 or len(set(args.scenario)) != len(args.scenario):
         parser.error("select 1-3 distinct scenarios per invocation")
+    if args.output.resolve().is_relative_to(Path(__file__).resolve().parent):
+        parser.error("output must be outside the test suite")
     if args.output.resolve().is_relative_to(ROOT) or args.output.exists():
         parser.error("output must be fresh and outside source package")
     cases = {

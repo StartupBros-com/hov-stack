@@ -24,10 +24,13 @@ if [ -d "$plugins_dir" ]; then
       printf '::error::head %s is not a commit here\n' "$head" >&2; exit 1;
     }
     while IFS= read -r -d '' path; do
-      path="${path#"$plugins_dir/"}"
+      case "$path" in
+        "$plugins_dir/"*) path="${path#"$plugins_dir/"}" ;;
+        tests/plugins/*) path="${path#tests/plugins/}" ;;
+      esac
       [[ "$path" == */* ]] || continue
       add_name "${path%%/*}"
-    done < <(git diff --name-only --no-renames -z "$base" "$head" -- "$plugins_dir/")
+    done < <(git diff --name-only --no-renames -z "$base" "$head" -- "$plugins_dir/" tests/plugins/)
   fi
 fi
 json="$(jq -cn --args '$ARGS.positional | unique' "${names[@]}")"

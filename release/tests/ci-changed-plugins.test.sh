@@ -51,7 +51,12 @@ base="$(git rev-parse HEAD)"
 touch release/only; commit
 bash "$SCRIPT" "$base" HEAD >"$TMP/out"
 grep -Fxq 'plugins=[]' "$TMP/out" || die 'outside-only diff'
-pass 'changes outside plugins add no jobs'
+pass 'unrelated changes add no jobs'
+base="$(git rev-parse HEAD)"
+mkdir -p tests/plugins/b; touch tests/plugins/b/test.py; commit
+bash "$SCRIPT" "$base" HEAD >"$TMP/out"
+grep -Fxq 'plugins=["b"]' "$TMP/out" || die 'external test edit skipped b'
+pass 'a test-only change selects the plugin even when tests are outside the bundle'
 plugin 'bad name'; commit
 reject 'invalid plugin directory name bad name' bash "$SCRIPT" "$base" HEAD
 pass 'unsafe directory names fail'

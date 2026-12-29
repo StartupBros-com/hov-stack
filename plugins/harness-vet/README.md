@@ -2,6 +2,31 @@
 
 **The adoption gate for your agent harness.** Someone says a skill, plugin, MCP server, rules file, repo, or paper belongs in your setup. Before you install it, `/harness-vet <candidate>` runs a deep-dive with a default verdict of **SKIP** until verified utility earns the added context, tools, and upkeep. In v0.2.0, that judgment is made per target project or global scope: a global SKIP can coexist with a project ADOPT. v0.2.1 closed the gaps an adversarial review found on that path: the candidate's own copy at another scope is never "coverage", diverged duplicates are diffed and reconciled, a target's first instruction surface is proposed rather than landed, the eval note lives where the target's vets will search, a task must be concrete before the fixture is built, and a tool-heavy component is priced by measurement. v0.2.2 drops licence and terms handling entirely: whether you may use or redistribute a candidate is your call, not the vet's. v0.3.0 adds discovery: the vet searches GitHub, the web and X for the best of what exists for the target's job — other skills, libraries, CLIs, native features — and runs the strongest contenders as phase-4 arms beside the bare model, the candidate and the incumbent, so a verdict means "best of the N upstreams examined", with what was not searched named.
 
+## Privacy
+
+Harness Vet runs when you ask Claude to evaluate a tool. It reads the candidate,
+project instructions, installed tools and relevant past evaluations. These can
+include names, local paths and other personal information. Use sample tasks
+without private details. Don't include keys or private customer data.
+
+Claude may search GitHub, the web and X for alternatives, fetch repositories
+and package metadata, and run the candidate's tests. Search terms, repository
+names and URLs go to the services you use. Test code can make network requests
+of its own. Check the code and use an isolated environment before you run it.
+Report-only mode skips installation and publication, not research or testing.
+
+House of Vibe doesn't operate a server that receives or stores these evaluations.
+Copies of repositories, test outputs and saved notes can stay on your machine
+until you remove them. Uninstalling the plugin doesn't clear them. Your model
+provider handles prompts and results. Third parties set their own retention
+rules. See the privacy policies for [Anthropic](https://www.anthropic.com/legal/privacy),
+[GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement),
+[X](https://x.com/en/privacy) and any other services you choose. If you publish
+an issue or pull request, anyone with access to that repository can see it.
+
+[Ask for help](https://github.com/StartupBros-com/hov-stack/issues) without
+sharing private logs. [Report security problems privately](https://github.com/StartupBros-com/hov-stack/security/policy).
+
 ## Why the default is SKIP
 
 Not vibes — receipts (sources and tiers in [`skills/harness-vet/EVIDENCE.md`](skills/harness-vet/EVIDENCE.md)):
