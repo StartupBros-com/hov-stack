@@ -990,6 +990,7 @@ class Keeper:
             self.pending.remove(uid)
         if rc == 0:
             self.good.add(uid)
+            self.bad.discard(uid)  # its other copy failed, on a machine it was moved to
             if seconds is not None:
                 self.st["seconds"][m["model"]] = [*self.st["seconds"].get(m["model"], []), seconds][-50:]
             shutil.rmtree(self.out / ".saves" / uid, ignore_errors=True)
@@ -1021,20 +1022,22 @@ class Keeper:
             self.pending.remove(uid)
             self.st["on"][uid] = k
             room -= 1
-        for uid in self.waiting(k)[:max(0, slots - len(self.on(k)))]:
+        for uid in self.waiting(k, 60 / RUSH)[:max(0, slots - len(self.on(k)))]:
             self.st["on"][uid] = k  # the machine it waits on is told to drop it at its next visit
 
-    def waiting(self, k):
+    def waiting(self, k, within=math.inf):
         """Units in line on other machines, for a machine that has run out. A list whose median is short and whose longest
-        units are not leaves one machine with a long line (2026-12-29: 117 units behind 92, beside 180 free threads)."""
-        if self.pending or self.st.get("not_kept") or self.st.get("finishing") or self.st.get("dry"):
+        units are not leaves one machine with a long line (2026-12-29: 117 units behind 92, beside 180 free threads).
+        `within`: only of machines heard so many seconds ago, since what was in line on an older reading may be half done."""
+        me = self.machines[k]
+        if self.pending or me.get("silent") or not me.get("slots") or self.st.get("not_kept") or self.st.get("finishing") or self.st.get("dry"):
             return []
         lines = []
         for i, o in self.having("ready"):
             line = [u for u in o.get("queued", []) if self.st["on"].get(u) == i]
             starts = max(0, (o.get("slots") or 0) - len(o.get("running", [])))  # these had only just arrived and start by themselves
-            if i != k and not o.get("silent"):
-                lines.append([u for u in line[starts:][::-1] if u != self.machines[k].get("last_bad")])
+            if i != k and not o.get("silent") and time.time() - o.get("heard", 0) <= within:
+                lines.append([u for u in line[starts:][::-1] if u != me.get("last_bad")])
         return [u for line in sorted(lines, key=len, reverse=True) for u in line]
 
     def watch(self):

@@ -1325,6 +1325,46 @@ class Room(unittest.TestCase):
             self.assertEqual([c.args[1]["id"] for c in keeper.vendor.renew.call_args_list], ["1"], "the one nobody asks for goes after its day")
             self.assertGreater(keeper.machines["1"]["expires"], t + 23 * 3600)
 
+    def test_which_units_may_go_from_one_machine_to_another(self):
+        sys.path.insert(0, str(ROOT / "bin"))
+        import compute_pool
+        t = time.time()
+
+        def keeper(giver, taker):
+            k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+            k.halted, k.pending, k.good, k.bad, k.tries, k.out, k.log = False, [], set(), set(), 1, None, lambda text: None
+            k.units = {f"u{i}": (f"f{i}",) for i in range(12)}
+            line = {"phase": "ready", "slots": 4, "heard": t, "running": ["u0", "u1", "u2", "u3"], "queued": [f"u{i}" for i in range(4, 12)], "model": "m"}
+            k.st = {"on": dict.fromkeys(k.units, "a"), "seconds": {}, "tries": {},
+                    "machines": {"a": line | giver, "b": line | {"running": [], "queued": []} | taker}}
+            return k
+
+        def moved(giver={}, taker={}):
+            k = keeper(giver, taker)
+            k.feed("b", k.machines["b"])
+            return sorted(k.on("b"))
+        self.assertEqual(moved(), ["u10", "u11", "u8", "u9"], "as many as it can start, from the end of the line")
+        self.assertEqual(moved(taker={"silent": t - 30}), [], "one that does not answer gets nobody's work")
+        self.assertEqual(moved(giver={"silent": t - 30}), [])
+        self.assertEqual(moved(giver={"heard": t - 600}), [], "what was in line ten minutes ago may be half done")
+        self.assertEqual(moved(giver={"running": [], "queued": ["u0", "u1", "u2", "u3"]}), [], "these start by themselves")
+        self.assertEqual(moved(taker={"last_bad": "u11"}), ["u10", "u7", "u8", "u9"])
+        self.assertTrue(keeper({"heard": t - 600}, {}).waiting("b"), "and until it is heard, the free machine is kept")
+        self.assertFalse(keeper({}, {"slots": 0}).waiting("b"))
+
+    def test_a_unit_that_failed_on_one_machine_and_worked_on_another_counts_once(self):
+        sys.path.insert(0, str(ROOT / "bin"))
+        import compute_pool
+        k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+        with tempfile.TemporaryDirectory(prefix="twice-") as d:
+            k.halted, k.pending, k.good, k.bad, k.tries, k.log, k.out = False, [], set(), set(), 1, lambda text: None, Path(d)
+            k.units, k.spec = {"u0": ("f0",), "u1": ("f1",)}, {"name": "s", "uid": "q"}
+            k.st = {"on": {"u0": "b", "u1": "a"}, "seconds": {}, "tries": {}, "machines": {n: {"phase": "ready", "model": "m"} for n in "ab"}}
+            for n, rc in (("b", 1), ("a", 0)):
+                (k.incoming / n / "u0").mkdir(parents=True)
+                k.bring(n, k.machines[n], "u0", rc, 1.0)
+            self.assertEqual((k.good, k.bad, k.left), ({"u0"}, set(), 1))
+
 
 def side_by_side():
     """Each case waits on processes of its own most of the time, so they run eight at a time."""
