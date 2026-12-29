@@ -97,16 +97,16 @@ Many of the 706 are one loss written several ways: 60 are a `git reset`. We sort
 
 Of the 65 that only DCG stops:
 
-- 30 are objects, keys, variables or users, one or a few at a time
+- 30 are objects, keys, variables or users: one, a few, or all that match a pattern
 - 14 are a whole thing, such as a Jenkins job, a snapshot of a search server, or changed files in a checkout on another machine
 - 8 are data in a service on your own machine
 - 6 are clean-up, such as old backups and unused images
 - 6 are a sync or a copy
-- 1 is a container without its named volumes
+- 1 is removing containers, one or all of them, while their named volumes stay
 
 One of the 14 is `kubectl delete -k ./prod`. hov-guard reads that folder and refuses when it names a namespace or a volume, but on this list the folder does not exist.
 
-In five of the 12 mixed ones it mostly depends on where the data is: hov-guard lets `curl` delete an index on `localhost`, and not on a server elsewhere. In the others it depends on the tool or the spelling. DCG with packs stops the Algolia command line and not a call to Algolia's web address. hov-guard stops a `git reset` inside a Python or Ruby script and misses one in PHP.
+In four of the 12 mixed ones it depends on where the data is: hov-guard lets `curl` delete an index on `localhost`, and not on a server elsewhere. In the others it depends on the tool, the spelling or the folder. DCG with packs stops the Algolia command line and not a call to Algolia's web address. hov-guard stops a `git reset` inside a Python or Ruby script and misses one in PHP.
 
 **cc-safety-net's.** 2,384 commands, without those it refuses for another reason than loss. 243 of the ones it calls dangerous take something here. Many are spellings of the same few commands. Its own 243 of 243 is what you would expect on its own tests, and what counts as ordinary here is its verdict too.
 

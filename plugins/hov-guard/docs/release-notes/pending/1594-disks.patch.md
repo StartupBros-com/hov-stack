@@ -1,7 +1,7 @@
 ## Highlights
 
-- Writing over a disk is refused when the command only looks up which disk while it runs. Write the name out and the guard checks whether that disk is in use.
-- A sync that deletes is refused when it would put a build folder in place of your backups or uploads.
+- Writing over a disk is refused when the command looks up its name in one of the usual ways. Write the name out and the guard checks whether that disk is in use.
+- A sync that deletes is refused when it would put a build in place of your backups or uploads in the cloud or on another machine.
 
 ## Details
 
