@@ -111,7 +111,7 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
    - **[ACFS](https://github.com/Dicklesworthstone/agentic_coding_flywheel_setup):** run `acfs hold dcg --reason "using hov-guard"`, or its next update installs DCG again.
    - **hov-stack's `./setup`:** run `systemctl --user disable --now dcg-auto-update.timer` and delete `~/.local/lib/dcg`, or its nightly update can bring DCG back.
 
-   **If you keep DCG for another agent**, such as Cursor, switch it off in Claude Code only, in `~/.claude/settings.json`. If the file already has an `env`, add the line there:
+   **If you keep DCG for another agent**, such as Cursor, switch it off in Claude Code, in its `settings.json` (`~/.claude/settings.json`, unless you set `CLAUDE_CONFIG_DIR`). If the file already has an `env`, add the line there:
 
    ```json
    {
@@ -121,10 +121,12 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
    }
    ```
 
-   Its hook stays there and does nothing. `dcg uninstall` is not enough: DCG puts its hook back into Claude Code the next time any agent calls it. For Antigravity CLI run `dcg uninstall --agy`, in omp delete `~/.omp/agent/extensions/dcg-guard.ts`, and in Codex take its entry out of `~/.codex/hooks.json`.
+   Its hook stays there and does nothing. An agent that Claude Code starts, such as `cursor-agent`, gets the line too, so DCG is off in that one as well. `dcg uninstall` is not enough: DCG puts its hook back into Claude Code the next time any agent calls it.
+
+   In the other agents where you installed hov-guard, and only there, take DCG out: for Antigravity CLI run `dcg uninstall --agy`, in omp delete `~/.omp/agent/extensions/dcg-guard.ts`, and in Codex take its entry out of `~/.codex/hooks.json`.
 3. Open a new session. In Codex, start `codex` and approve: it remembers your approvals by a hook's place in the file, so it can ask about your other hooks once more.
 
-In that order each agent that has hov-guard always has a guard on. While both are, either can refuse a command. To go back, delete the `DCG_BYPASS` line or install DCG again, and [remove hov-guard](#update-or-remove-it).
+In that order each agent that has hov-guard always has a guard on. While both are, either can refuse a command. To go back, put DCG back in each agent first (`dcg install`, `--agy` and `--omp`, its entry in Codex, and delete the `DCG_BYPASS` line), then [remove hov-guard](#update-or-remove-it).
 
 ## What it refuses
 
