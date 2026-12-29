@@ -161,6 +161,9 @@ def nebius_item(iid, labels, kind="instance"):
             "spec": spec, "status": {"state": "RUNNING" if kind == "instance" else "READY"}}
 
 
+AT_REST = {"gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 256.0, "mem_limit": 63.0}  # what vast says of an idle machine
+
+
 class ComputePoolCLI(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="compute-pool-test-")
@@ -1111,6 +1114,136 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual([rows[str(i)]["underused"] for i in range(1, 6)], [True, False, False, False, False])
         self.assertEqual(rows["1"]["threads_in_use"], 25.6)
         self.assertNotIn('["vast-ssh"', (self.d / "calls.log").read_text())
+
+    def idle_sweeps(self):
+        """A function that runs one sweep at a minute, and gives (exit status, messages sent, the output)."""
+        self.sent, hov, state = self.d / "sent.log", self.d / "hov", self.d / "state"
+        hov.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            if [ "$1" = ls ]; then
+              echo '[{{"kind": "mailbox", "session_id": null}}, {{"kind": "session", "session_id": "d37d5842-f2da", "status": "busy"}},
+                     {{"kind": "session", "session_id": "e0e0e0e0-f2da", "status": null}}]'; exit
+            fi
+            [ -z "$FAKE_HOV_FAILS" ] || {{ echo "mailbox locked" >&2; exit 1; }}
+            printf "%s|" "$@" >> {self.sent}; echo >> {self.sent}
+            echo '{{"ids": ["1"], "reach": ['"$FAKE_HOV_REACH"']}}'
+            """))
+        hov.chmod(0o755)
+
+        def sweep(minute, answer, *more, **env):
+            had = self.sent.read_text().count("\n") if self.sent.exists() else 0
+            self.fake_vast_ssh(f"""[ $1 != 3 ] || {{ echo "threads 0.0 gpu 0"; exit; }}\n{answer}\n""")
+            p = self.run_cli("sweep", "--tell-idle", *more, env={
+                "XDG_STATE_HOME": str(state), "COMPUTE_POOL_HOV": str(hov), "COMPUTE_POOL_LOOK_GAP": "0.01",
+                "COMPUTE_POOL_NOW": str(NOW + minute * 60), **env})
+            return p.returncode, (self.sent.read_text().count("\n") if self.sent.exists() else 0) - had, p.stdout + p.stderr
+        self.registry["venues"] = self.registry["venues"][:1]
+        self.write_registry()
+        return sweep
+
+    IDLE, BUSY, SILENT = 'echo "threads 0.1 gpu 0"', 'echo "threads 240.0 gpu 0"', "exit 255"
+    CHAT = f"owner=squares;expires={NOW + 900000};.s-d37d5842"
+
+    def test_sweep_tells_the_chat_whose_machine_stays_idle(self):
+        # 2026-12-29: a machine of 256 threads waited 48 minutes for a chat that was writing code
+        sweep, mine = self.idle_sweeps(), {**vast_row(1, self.CHAT, dph=0.81), **AT_REST}
+        self.write("vast_instances.json", [
+            mine, {**vast_row(2, self.CHAT), **AT_REST, "cpu_util": 95.0},
+            {**vast_row(3, f"owner=other;expires={NOW + 900000}"), **AT_REST},
+            {**vast_row(4, self.CHAT, status="exited"), **AT_REST}])
+        rc, told, text = sweep(0, self.IDLE)
+        self.assertEqual((rc, told, (self.d / "state").exists()), (0, 0, False), "a dry run tells nobody and writes nothing")
+        self.assertIn("idle at this look: vast 1 (1x RTX 4090, owner squares, $0.81/h)", text)
+        self.assertNotIn("vast 2 ", text)
+        self.assertEqual(sweep(0, self.IDLE, "--apply")[:2], (0, 0), "one look may fall between two batches")
+        flips = f'n=$(cat {self.d}/n 2>/dev/null || echo 0); echo $((n+1)) > {self.d}/n; [ $n = 0 ] && {self.IDLE} || {self.BUSY}'
+        rc, told, text = sweep(15, flips, "--apply")
+        self.assertEqual(told, 0, "work that starts while it looks is work")
+        self.assertEqual(rc, 1, "an idle machine whose label names no chat is said by the sweep's own alert")
+        self.assertIn("vast 3 (1x RTX 4090, 256 threads, $0.52/h, owner other) is idle since 2027-01-15 08:00Z, and nobody was told: its label names no chat", text)
+        rc, told, text = sweep(30, self.IDLE, "--apply", FAKE_HOV_FAILS="1")
+        self.assertEqual((rc, told), (1, 0))
+        self.assertIn("nobody was told: mailbox locked", text)
+        rc, told, text = sweep(45, self.IDLE, "--apply")
+        self.assertEqual((rc, told), (0, 1), "a message that could not be stored is sent by the next sweep")
+        self.assertIn("told chat d37d5842", text)
+        self.assertTrue(self.sent.read_text().startswith("send|--to|d37d5842|--as|compute-pool|--json|--subject|Your rental 1 is idle|--|Your rental vast 1 "))
+        self.assertIn("has done nothing since about 2027-01-15 08:00Z", self.sent.read_text())
+        self.assertEqual(sweep(60, self.SILENT, "--apply")[1], 0, "a machine that does not answer is not called idle to its chat")
+        self.assertEqual(sweep(75, self.IDLE, "--apply")[1], 0, "once an hour is enough")
+        self.write("vast_instances.json", [mine])
+        self.assertEqual(sweep(90, self.IDLE, "--apply", FAKE_VAST_FAIL="instances")[:2], (1, 0))
+        self.assertEqual(sweep(100, self.IDLE, "--apply")[1], 0, "a list that could not be read forgets nothing")
+        self.assertEqual(sweep(110, self.IDLE, "--apply")[1], 1)
+        self.assertEqual(sweep(120, self.BUSY, "--apply")[:2], (0, 0))
+        self.assertEqual(sweep(135, self.IDLE, "--apply")[1], 0, "work in between starts the count again")
+        self.assertEqual(sweep(135 + 3 * 1440, self.IDLE, "--apply")[1], 0, "and so do days without a sweep")
+        self.assertEqual(self.destroy_calls(), [])
+
+    def test_sweep_does_not_take_vasts_word_for_an_idle_machine(self):
+        sweep = self.idle_sweeps()
+        self.write("vast_instances.json", [{**vast_row(1, self.CHAT), **AT_REST}])
+        self.assertEqual(sweep(0, self.SILENT, "--apply")[:2], (0, 0))
+        self.assertEqual(sweep(15, self.IDLE, "--apply")[:2], (0, 0), "the first reading of its own is the first look")
+        looks = [json.loads(x)["idle"] for x in (self.d / "state/compute-pool/use/2027-01.jsonl").read_text().splitlines()]
+        self.assertEqual(looks, [None, True])
+
+    def test_sweep_says_when_the_chat_of_an_idle_machine_cannot_hear(self):
+        # hov exits 0 for all of these: the mail is stored, and only `reach` and the list of chats say who reads it
+        ended = self.CHAT.replace("d37d5842", "e0e0e0e0")
+        for label, reach, why in ((self.CHAT, '{"action": "none", "why": "waiting"}', "waits until the chat's next turn (waiting)"),
+                                  (self.CHAT.replace("d37d5842", "deadbeef"), "", "hov lists no running chat with that id"),
+                                  (ended, '{"action": "restarted", "why": "restart"}', None),
+                                  (ended, "", "hov lists no running chat with that id")):  # hov could not list the chats when it sent
+            with self.subTest(label=label, reach=reach):
+                sweep = self.idle_sweeps()
+                (self.d / "state/compute-pool/idle.json").unlink(missing_ok=True)
+                self.write("vast_instances.json", [{**vast_row(1, label), **AT_REST}])
+                sweep(0, self.IDLE, "--apply")
+                rc, sent, text = sweep(15, self.IDLE, "--apply", FAKE_HOV_REACH=reach)
+                self.assertEqual((rc, sent), (1 if why else 0, 1), text)
+                self.assertIn(f"nobody was told: the message {why}" if reach and why else f"nobody was told: {why}" if why else "told chat e0e0e0e0", text)
+                self.assertEqual("told chat" in text, not why)
+                self.assertEqual(sweep(30, self.IDLE, "--apply", FAKE_HOV_REACH=reach)[:2], (0, 0), "said once an hour, not at every sweep")
+
+    def test_a_message_from_a_timer_starts_the_chat_outside_the_timers_unit(self):
+        # what a oneshot unit started ends with it (checked with systemd 2026-12-29)
+        with mock.patch.dict(os.environ, {"INVOCATION_ID": "x"}), mock.patch.object(pool.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                mock.patch.object(pool, "run", return_value=(0, '{"reach": [{"action": "restarted", "why": "restart"}]}', "")) as run:
+            self.assertEqual(pool.tell_chat("d37d5842", "s", "t"), (True, None))
+        self.assertEqual(run.call_args.args[0][:7], ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "hov"])
+
+    def test_sweep_leaves_the_idle_machines_of_a_set_to_the_set(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"XDG_STATE_HOME": home}), \
+                mock.patch.object(pool, "LOOK_GAP", 0), mock.patch.object(pool, "ask_threads", return_value=(0.0, 0.0, None)), \
+                mock.patch.object(pool, "tell_chat", return_value=(True, None)) as tell:
+            for minute in (0, 15):
+                with mock.patch.dict(os.environ, {"COMPUTE_POOL_NOW": str(NOW + minute * 60)}):
+                    rows = [{"id": i, "venue": "vast", "what": "x", "state": "running", "owner": "a", "session": "d37d5842", "set": tag, "usd_per_hour": 1.0,
+                             "idle_now": True, "gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 256.0} for i, tag in (("1", "liver.abc.def"), ("2", None))]
+                    found, errors = pool.tell_idle(rows, [{"name": "vast", "adapter": "vast", "tool": "x"}], send=True)
+                    self.assertEqual((len(found), errors), (2, []))
+        self.assertEqual([c.args[1] for c in tell.call_args_list], ["Your rental 2 is idle"])
+
+    def test_ls_days_says_what_the_money_for_machines_did(self):
+        state = self.d / "state"
+        log = state / "compute-pool/use/2027-01.jsonl"
+        log.parent.mkdir(parents=True)
+
+        def look(owner, used, gpu, idle, threads=256.0, usd=1.0, t=NOW - 60):
+            return json.dumps({"t": t, "venue": "vast", "id": "1", "owner": owner, "session": None, "usd_h": usd, "threads": threads,
+                               "used": used, "gpu": gpu, "idle": idle}) + "\n"
+        log.write_text(look("squares", 256.0, 0.0, False) + look("squares", 128.0, 0.0, False) + look("squares", 0.0, 0.0, True) * 2
+                       + look("itu", 1.0, 100.0, False, usd=3.0) + look("itu", 2.0, 0.0, False, threads=16.0) + look("itu", 0.0, 0.0, True)
+                       + look("squares", None, None, None) + look("old", 0.0, 0.0, True, t=NOW - 40 * 86400) + '{"t": 17')
+        self.write("vast_instances.json", [])
+        env = {"XDG_STATE_HOME": str(state)}
+        p = self.run_cli("ls", "--venue", "vast", "--days", "2", env=env)
+        self.assertIn("  itu: 80% went to work (3 looks, idle at 1)\n  squares: 38% went to work (4 looks, idle at 2)\n", p.stdout, p.stderr)
+        self.assertNotIn("old", p.stdout)
+        doc = json.loads(self.run_cli("ls", "--venue", "vast", "--days", "2", "--json", env=env).stdout)
+        self.assertEqual([(o["owner"], o["worked_share"]) for o in doc["usage"]["recorded_use"]], [("itu", 0.8), ("squares", 0.375)])
+        self.assertNotIn("What the money", self.run_cli("ls", "--venue", "vast", "--days", "2").stdout, "nothing recorded, nothing said")
 
     def test_a_reading_that_is_not_one_stays_unreported(self):
         # nvidia-smi prints its errors on stdout; a host can also answer anything at all
