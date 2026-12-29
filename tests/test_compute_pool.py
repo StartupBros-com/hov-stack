@@ -1261,11 +1261,12 @@ class ComputePoolCLI(unittest.TestCase):
     def test_a_machine_that_is_sent_its_data_is_at_work(self):
         # 2026-12-29: two machines in ten minutes looked idle, one while a chat uploaded to it and one while it fetched a model
         zeros = {"gpu_util": 0.0, "cpu_util": 0.0, "cpu_cores_effective": 128.0, "mem_limit": 63.0}
-        self.write("vast_instances.json", [{**vast_row(n, f"owner=a;expires={NOW + 3600}"), **zeros} for n in (1, 2, 3)])
-        self.fake_vast_ssh('case $1 in 1) echo "wait 0.00 net 128.69 threads 0.1 gpu 0";; 2) echo "net 0.02 threads 0.1 gpu 0";; '
+        self.write("vast_instances.json", [{**vast_row(n, f"owner=a;expires={NOW + 3600}"), **zeros} for n in (1, 2, 3, 4)])
+        self.fake_vast_ssh('case $1 in 1) echo "wait 0.00 net 128.69 threads 0.1 gpu 0";; 4) echo "wait 40.00 net 5.00 threads 2.0 gpu 0";; 2) echo "net 0.02 threads 0.1 gpu 0";; '
                            '3) echo "net 3.10 threads 0.1 gpu N/A";; esac\n')
         rows = json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]
-        self.assertEqual([(r["idle_now"], r["underused"], r["net_mb_s"]) for r in rows], [(False, False, 128.69), (True, False, 0.02), (False, False, 3.1)])
+        self.assertEqual([(r["idle_now"], r["underused"] or r["crowded"], r["net_mb_s"]) for r in rows],
+                         [(False, False, 128.69), (True, False, 0.02), (False, False, 3.1), (False, False, 5.0)])  # the last one sends results home
 
     def test_thread_count_keeps_the_time_of_processes_that_ended(self):
         # the first version summed /proc: 8 threads of short jobs read as 0 threads, which ls would call idle

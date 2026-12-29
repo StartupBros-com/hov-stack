@@ -442,9 +442,10 @@ def count_threads(rows, venues):
             known = r["venue"] in by_name and r["state"] == "running" and cores and cpu is not None and cpu >= 0
             r["threads_in_use"] = round(cpu * cores / 100, 1) if known else None
         used = r["threads_in_use"]
-        r["underused"] = bool(used is not None and r["idle_now"] is False and r["gpu_util"] == 0 and (r.get("net_mb_s") or 0) < MOVING
+        computes = r["idle_now"] is False and r["gpu_util"] == 0 and (r.get("net_mb_s") or 0) < MOVING  # else few threads are no sign
+        r["underused"] = bool(used is not None and computes
                               and cores and cores >= MANY_CORES and used < FEW_THREADS * cores)
-        r["crowded"] = bool(not r["underused"] and r["idle_now"] is False and r["gpu_util"] == 0 and cores and cores >= MANY_CORES
+        r["crowded"] = bool(not r["underused"] and computes and cores and cores >= MANY_CORES
                             and used is not None and used < MOST_THREADS * cores and (r.get("cpu_wait") or 0) > LONG_WAIT)
 
 
