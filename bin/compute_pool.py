@@ -139,8 +139,8 @@ VAST_PASSES = max(1, int(os.environ.get("COMPUTE_POOL_VAST_PASSES", "6")))
 # On HTTP 429 the vendor backs off for ~0.4 s by default (3 tries), ~5 s with 8 tries.
 VAST_READ_ATTEMPTS = "8"
 # How long `sweep` keeps asking for its list after that. Every chat here shares one key, and each try to reach a machine
-# that is still starting reads the same list: on 2026-12-29 one chat tried seven of them for four minutes, and a sweep in
-# the middle of that gave up after its 5 s.
+# that is still starting reads the same list. On 2026-12-29 a sweep gave up after its 5 s while one chat was trying four
+# such machines, three of which took another minute or so to answer.
 VAST_LIST_WAIT = float(os.environ.get("COMPUTE_POOL_VAST_LIST_WAIT", "300"))
 VAST_RATE_LIMITED = re.compile(r'"status_code": 429\b')
 SOON_DAYS = 14
