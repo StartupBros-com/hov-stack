@@ -3149,6 +3149,73 @@ func TestALargeOldFile(t *testing.T) {
 	}
 }
 
+// What a command deletes and what it writes over do not take each other's room, and neither
+// does another part of the same command.
+func TestOldFilesTogether(t *testing.T) {
+	large := strings.Repeat("INSERT INTO orders VALUES (1, 'one of many');\n", 200_000)          // 9 MB
+	huge := strings.Repeat("INSERT INTO orders VALUES (2, 'one of a great many');\n", 1_100_000) // 58 MB
+	for command, back := range map[string]string{
+		"rm -f DIR/shop.sql; echo new >DIR/shop.sql":                                     "shop.sql",
+		"psql -c 'delete from t' >DIR/shop.sql; echo new >DIR/shop.sql":                  "shop.sql",
+		"rm DIR/a.txt DIR/b.txt; echo new >DIR/huge.sql":                                 "a.txt b.txt huge.sql",
+		"sed -i s/one/two/ DIR/a.txt; echo new >DIR/shop.sql":                            "shop.sql",
+		"sed -n 1p DIR/a.txt\ngrep -i x DIR/a.txt; echo new >DIR/shop.sql":               "shop.sql",
+		"tar -c -f DIR/a.txt -C DIR b.txt":                                               "a.txt",
+		"tar -c -z -f DIR/shop.sql -C DIR b.txt":                                         "shop.sql",
+		"tar --create --file=DIR/a.txt -C DIR b.txt":                                     "a.txt",
+		"tar --create --file DIR/a.txt -C DIR b.txt":                                     "a.txt",
+		"tar cfz DIR/a.txt -C DIR b.txt":                                                 "a.txt",
+		"rm -f DIR/shop.sql":                                                             "",
+		"rm -f DIR/shop.sql DIR/a.txt":                                                   "a.txt",
+		"mkdir -p DIR/old; mv DIR/shop.sql DIR/old/shop.sql; echo new >DIR/shop.sql":     "",
+		"mkdir -p DIR/old; mv DIR/a.txt DIR/old/; echo new >DIR/a.txt":                   "",
+		"mkdir -p DIR/old; cp DIR/shop.sql DIR/old/monday.sql; echo new >DIR/shop.sql":   "",
+		"mkdir -p DIR/old; mv DIR/a.txt DIR/old/; echo new >DIR/a.txt; rm DIR/old/a.txt": "a.txt",
+		"mkdir -p DIR/old; echo new >DIR/old/shop.sql; cp DIR/old/shop.sql DIR/shop.sql": "shop.sql",
+	} {
+		top := shop(t)
+		dir := filepath.Join(filepath.Dir(top), "backups")
+		all := map[string]string{"shop.sql": large, "a.txt": "one of its own\nand its second line\n", "b.txt": "another\nthat says something else\n"}
+		if strings.Contains(command, "huge") {
+			all["huge.sql"] = huge
+		}
+		for name, has := range all {
+			put(t, dir, name, has)
+			if when := time.Now().Add(-72 * time.Hour); os.Chtimes(filepath.Join(dir, name), when, when) != nil {
+				t.Fatal(name)
+			}
+		}
+		time.Sleep(tick)
+		said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir))
+		if (said != "") != (back != "") {
+			t.Errorf("%s: said %q", command, said)
+			continue
+		}
+		if back == "" {
+			continue
+		}
+		restore(t, said)
+		for _, name := range strings.Fields(back) {
+			if text(t, filepath.Join(dir, name)) != all[name] {
+				t.Errorf("%s: %s did not come back", command, name)
+			}
+		}
+	}
+}
+
+// A comparison that is cut off by the time keeps the copy and blames nobody.
+func TestNoTimeToCompare(t *testing.T) {
+	dir := t.TempDir()
+	c := &checkout{Top: dir, dir: filepath.Join(dir, "kept"), until: time.Now().Add(-time.Second)}
+	for name, size := range map[string]int{"small": 1000, "large": 3 * largest} {
+		put(t, dir, name, strings.Repeat("x", size))
+		put(t, filepath.Join(c.dir, "files"), name, strings.Repeat("x", size))
+		if is, sure := c.begins(filepath.Join(dir, name), name); is != (name == "small") || sure != (name == "small") {
+			t.Errorf("%s: %v %v", name, is, sure)
+		}
+	}
+}
+
 // Each day another session makes the report anew. It is told of once, and again when a person
 // has written in it.
 func TestAReportMadeEveryDay(t *testing.T) {

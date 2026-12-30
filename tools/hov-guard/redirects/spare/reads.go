@@ -188,6 +188,27 @@ func (ev Event) doomed() (paths []string) {
 	return ev.paths(func(one part) (string, bool) { return one.text, removing.MatchString(one.text) })
 }
 
+// changed are the files in which a command changes some lines.
+func (ev Event) changed() (paths []string) {
+	return ev.paths(func(one part) (string, bool) {
+		given := arguments(one.call)
+		for len(given) > 1 && (given[0] == "sudo" || given[0] == "env" || strings.HasPrefix(given[0], "-")) {
+			given = given[1:]
+		}
+		if len(given) < 2 || filepath.Base(given[0]) != "sed" || !slices.ContainsFunc(given[1:], func(arg string) bool { return strings.HasPrefix(arg, "-i") || strings.HasPrefix(arg, "--in-place") }) {
+			return "", false
+		}
+		return asWords(given[1:]), true
+	})
+}
+
+func asWords(names []string) string {
+	for i, name := range names {
+		names[i] = "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
+	}
+	return strings.Join(names, " ")
+}
+
 // written are the files a command writes over, and others that stand where such a name does.
 func (ev Event) written() (paths []string) {
 	return ev.paths(func(one part) (string, bool) {
@@ -205,39 +226,62 @@ func (ev Event) written() (paths []string) {
 				for _, from := range rest[:len(rest)-1] {
 					to = append(to, filepath.Join(last, filepath.Base(from)))
 				}
-			case name == "tee" && !slices.Contains(rest, "-a") && !slices.Contains(rest, "--append"),
-				name == "sed" && slices.ContainsFunc(rest, func(arg string) bool { return strings.HasPrefix(arg, "-i") || strings.HasPrefix(arg, "--in-place") }):
+			case name == "tee" && !slices.Contains(rest, "-a") && !slices.Contains(rest, "--append"):
 				to = append(to, rest...)
-			case name == "tar":
-				for i, arg := range rest[1:] {
-					if makesArchive.MatchString(rest[i]) && (i == 0 || rest[i][0] == '-') {
-						to = append(to, arg)
-					}
-				}
+			case name == "tar" || name == "gtar" || name == "bsdtar":
+				to = append(to, archive(rest))
 			default:
 				for i, arg := range rest {
 					option, value, ok := strings.Cut(arg, "=")
 					if !ok && i > 0 {
 						option, value = rest[i-1], arg
 					}
-					if (option == "of" && ok || writesTo[option]) && !(takesFile[name] && (option == "-f" || option == "--file")) {
+					if option == "of" && ok || writesTo[option] && !slices.Contains(others[option], name) {
 						to = append(to, value)
 					}
 				}
 			}
 		}
-		for i, name := range to {
-			to[i] = "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
-		}
-		return strings.Join(to, " "), len(to) > 0
+		return asWords(to), len(to) > 0
 	})
 }
 
-// makesArchive is what tar is told when the next word is the archive that it makes: czf, -cvzf
-var makesArchive = regexp.MustCompile(`^-?[a-zA-Z]*c[a-zA-Z]*f$`)
+// archive is the file that tar makes, or nothing: czf a.tgz, -c -f a.tar, --create --file=a.tar
+func archive(given []string) (file string) {
+	makes := false
+	for i, arg := range given {
+		next := ""
+		if i+1 < len(given) {
+			next = given[i+1]
+		}
+		switch name, long := strings.CutPrefix(arg, "--file="); {
+		case long:
+			file = name
+		case arg == "--file":
+			file = next
+		case arg == "--create":
+			makes = true
+		case i > 0 && !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--"):
+		default:
+			makes = makes || strings.Contains(arg, "c")
+			if strings.HasSuffix(arg, "f") || i == 0 && arg[0] != '-' && strings.Contains(arg, "f") {
+				file = next
+			}
+		}
+	}
+	if !makes || file == "-" {
+		return ""
+	}
+	return file
+}
 
-// takesFile are tools that read the file after -f.
-var takesFile = map[string]bool{"psql": true, "mysql": true, "docker": true, "docker-compose": true, "podman": true, "kubectl": true, "helm": true, "make": true, "awk": true, "gawk": true, "jq": true, "grep": true, "rg": true}
+// others are the tools for which an option is something else than the file they write.
+var others = map[string][]string{
+	"-f": {"rm", "ln", "[", "test", "pkill", "pgrep", "readlink", "realpath", "ssh", "ssh-keygen", "git", "gh", "touch", "chmod", "chown", "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "zip", "unzip", "curl",
+		"psql", "mysql", "docker", "docker-compose", "podman", "kubectl", "helm", "make", "awk", "gawk", "sed", "jq", "grep", "rg", "tail", "timeout", "until", "flock"},
+	"--file": {"psql", "docker", "docker-compose", "podman", "make", "awk", "gawk", "sed", "grep", "rg"},
+	"-o":     {"unzip", "grep", "rg", "[", "test", "ssh", "scp", "find", "mount"},
+}
 
 var writesTo = map[string]bool{"-f": true, "-o": true, "-O": true, "--file": true, "--output": true}
 
