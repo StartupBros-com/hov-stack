@@ -3322,11 +3322,14 @@ def cmd_sweep(args):
                 {**r, "result": "ok" if rc == 0 else (last_line(err) or last_line(out) or f"exit {rc}")})
     stops = report["stops"] = {k: [] for k in ("past", "in_grace", "stopped", "kept", "failed", "cannot", "unlabelled", "ends_late")}
     try:
-        errors += stop_expired(stops, venues, args.venue, grace, args.apply)
+        unread = stop_expired(stops, venues, args.venue, grace, args.apply)
+        errors += unread
+        inventory_complete = inventory_complete and not unread
         if args.apply:
             errors += tell_ends(stops, send=args.tell_idle)
     except ODD as exc:  # what was destroyed must still be reported
         errors.append(f"machines that are only stopped could not all be looked at: {type(exc).__name__}: {exc}")
+        inventory_complete = False
     # after the deletes: reading a bill can take minutes, and must not hold one up
     report["credit_low"] = []
     try:
@@ -3346,7 +3349,7 @@ def cmd_sweep(args):
     if args.json:
         print(json.dumps(report, indent=1))
     else:
-        if inventory_complete and not (expired or in_grace or with_keeper or errors or stops["past"] or stops["in_grace"]):
+        if inventory_complete and not (expired or in_grace or with_keeper or stops["past"] or stops["in_grace"]):
             print("No labelled resource is past its expiry.")
         for r in with_keeper:
             print(f"left to its set's keeper: {r['venue']} {r['kind']} {r['id']} ({r['what']}, set {r['set']}, expired {iso(r['expires'])})")
