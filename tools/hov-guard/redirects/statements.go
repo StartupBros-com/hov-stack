@@ -6,8 +6,9 @@ import (
 	"strings"
 )
 
-// ownLine is a line for psql itself that changes neither the server nor what is read next.
-var ownLine = regexp.MustCompile(`^\\(?:set|unset|echo|qecho|warn|timing|pset|x|t|a|encoding|if|elif|else|endif|d\w*)\b[^\\\n]*(?:\n|$)`)
+// ownLine is a line for psql itself that changes neither the server nor what is read next. Every
+// dump has \restrict near its top since August 2025.
+var ownLine = regexp.MustCompile(`^\\(?:restrict|unrestrict|set|unset|echo|qecho|warn|timing|pset|x|t|a|encoding|if|elif|else|endif|d\w*)\b[^\\\n]*(?:\n|$)`)
 
 // What a statement does to the data that is there.
 type loss int

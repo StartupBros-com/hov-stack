@@ -407,28 +407,34 @@ func servers(code string, hash bool) (near, far, orNear, orFar bool) {
 
 // reachesOut reports that code goes to a database on another machine. What the command sets counts
 // before what the code falls back on. Code with one here too may only read from the other.
-// named: the addresses in it are ones it goes to, and not what a test looks at.
-func (d *decider) reachesOut(run running, code string, hash, named bool) bool {
+// named: the addresses in it are ones it goes to, and not what a test looks at. one: the program,
+// which is a part of code. from: the setting in a file that says so, when it is one.
+func (d *decider) reachesOut(run running, one program, code string, hash, named bool) (out bool, from string) {
 	if d.remotely() {
-		return true
+		return true, ""
 	}
 	var near, far, orNear, orFar bool
 	if named {
 		near, far, orNear, orFar = servers(code, hash)
 	}
 	if near || far {
-		return !near
+		return !near, ""
 	}
-	set := strings.Replace(run.set, code, "", 1)
+	set := strings.Replace(run.set, one.text, "", 1)
 	hosts := hostSet.FindAllStringSubmatch(set, -1)
 	switch {
 	case atProduction(set) || hostedURL(set) || urlOfProd.MatchString(set) ||
 		slices.ContainsFunc(hosts, func(m []string) bool { return !nearby(m[1]) }):
-		return true
-	case len(hosts) > 0 || databaseURL.MatchString(set) || orNear:
-		return false
+		return true, ""
+	case len(hosts) > 0 || databaseURL.MatchString(set):
+		return false, ""
 	}
-	return orFar || d.goesAway(run, false)
+	if named {
+		if is := d.codeEnv(run.cwd, one.in, strings.Replace(d.typed, one.text, "", 1), code, hash, strings.HasPrefix(run.name, "python")); is.near || is.far {
+			return !is.near, is.from
+		}
+	}
+	return !orNear && (orFar || d.goesAway(run, false)), ""
 }
 
 // runsAs is what runs a file that a command starts by its own name.
@@ -513,9 +519,9 @@ func loads(code string, hash bool) (does bool) {
 	return does
 }
 
-// importsDriver reports that a file of the project's own that the code imports loads a driver:
+// importsDriver gives a file of the project's own that the code imports and that loads a driver:
 // const db = require("./web/db"), from app.db import connection.
-func (d *decider) importsDriver(cwd string, code program, hash bool) bool {
+func (d *decider) importsDriver(cwd string, code program, hash bool) (found string) {
 	var names []string
 	for _, m := range ownModule.FindAllStringSubmatch(code.text, 20) {
 		for _, end := range []string{"", ".js", ".ts", ".mjs", ".cjs", ".mts", ".rb", "/index.js", "/index.ts"} {
@@ -526,13 +532,16 @@ func (d *decider) importsDriver(cwd string, code program, hash bool) bool {
 		at := strings.ReplaceAll(m[1], ".", "/")
 		names = append(names, at+".py", at+"/__init__.py")
 	}
-	return slices.ContainsFunc(names, func(name string) bool {
+	for _, name := range names {
 		texts := d.fileTexts(cwd, filepath.Join(code.in, name))
 		if len(texts) == 0 && code.in != "" {
 			texts = d.fileTexts(cwd, name)
 		}
-		return slices.ContainsFunc(texts, func(text string) bool { return loads(text, hash) })
-	})
+		if i := slices.IndexFunc(texts, func(text string) bool { return loads(text, hash) }); i >= 0 {
+			return texts[i]
+		}
+	}
+	return ""
 }
 
 // driver refuses code that empties a table of a database on another machine.
@@ -546,18 +555,33 @@ func (d *decider) driver(st *syntax.Stmt, run running, sh *shell) {
 		return
 	}
 	for _, one := range all {
-		code, drive := one.text, loads(one.text, hash)
-		if !drive && (one.test || inFile.MatchString(code) || !handsOver.MatchString(code) || !d.importsDriver(run.cwd, one, hash)) {
-			continue
+		code := one.text
+		connects := code // what opens the connection, and says where to
+		if !loads(code, hash) {
+			if one.test || inFile.MatchString(code) || !handsOver.MatchString(code) {
+				continue
+			}
+			if connects = d.importsDriver(run.cwd, one, hash); connects == "" {
+				continue
+			}
+			connects = code + "\n" + connects
 		}
 		call, does := emptied(code, hash, func(file string) []string { return d.sqlTexts(run.cwd, file) })
-		if does == sqlNoLoss || !d.reachesOut(run, code, hash, drive && !one.test) {
+		if does == sqlNoLoss {
+			continue
+		}
+		out, from := d.reachesOut(run, one, connects, hash, !one.test)
+		if !out {
 			continue
 		}
 		if bare := quiet(code, hash, false); takesBack.MatchString(bare) && !stays.MatchString(bare) {
 			continue // tried out, and taken back
 		}
-		d.takesAll(call, does, "the database this code goes to is on another machine")
+		where := "the database this code goes to is on another machine"
+		if from != "" {
+			where += " (" + from + ")"
+		}
+		d.takesAll(call, does, where)
 		return
 	}
 }

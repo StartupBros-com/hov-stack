@@ -19,6 +19,7 @@ func TestDecideDrivers(t *testing.T) {
 	const pg = "import os, psycopg2\nc = psycopg2.connect(host='db.example.com', dbname='shop')\n"
 	for name, text := range map[string]string{
 		"wipe.py":  pg + "c.cursor().execute('TRUNCATE payments')\nc.commit()\n",
+		"dump.sql": "--\n-- PostgreSQL database dump\n--\n\n\\restrict mvW5JMDF83QVCq4\n\nSET lock_timeout = 0;\nDROP TABLE IF EXISTS public.users;\n",
 		"count.py": pg + "c.cursor().execute('SELECT count(*) FROM payments')\n",
 		"env.js":   "const { Client } = require('pg');\nnew Client({ connectionString: process.env.DATABASE_URL }).query('DELETE FROM sessions');\n",
 		"some.js":  "const { Client } = require('pg');\nnew Client({ connectionString: process.env.DATABASE_URL }).query('DELETE FROM sessions WHERE old');\n",
@@ -200,6 +201,7 @@ func TestDecideDrivers(t *testing.T) {
 		"cat wipe.sql > all.sql && " + psql + "-f all.sql":                                             "sql",
 		"F=n.sql; printf '%s\\n' 'TRUNCATE users;' > $F && " + psql + "-f $F":                          "sql",
 		psql + "-f early.sql":                                     "sql",
+		psql + "-f dump.sql":                                      "sql",
 		psql + "-f db-migration-fix/wipe.sql":                     "sql",
 		psql + `-c "DELETE FROM users RETURNING id"`:              "sql",
 		psql + `-c "DELETE FROM users WHERE id = 1 RETURNING id"`: "",
