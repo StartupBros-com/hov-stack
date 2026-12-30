@@ -858,9 +858,9 @@ fn stream_filter_sql(
         }
     }
     if let Some(ws) = workspace {
-        clauses.push("(cwd = ? OR cwd LIKE ?)".to_string());
+        // The same substring match `search` and `said` use, so a repo name works in every command.
+        clauses.push("instr(COALESCE(cwd, ''), ?) > 0".to_string());
         bind.push(ws.to_string().into());
-        bind.push(format!("{}/%", ws.trim_end_matches('/')).into());
     }
     if let Some(s) = since {
         clauses.push("last_ts >= ?".to_string());
@@ -1142,5 +1142,10 @@ mod tests {
         let (total_omp, omp_page) = db.list_sessions(Some("omp"), Some("/work/b"), None, None, 10, 0).unwrap();
         assert_eq!(total_omp, 2);
         assert_eq!(omp_page.iter().map(|m| m.file.as_str()).collect::<Vec<_>>(), vec!["f4", "f3"]);
+
+        // A folder's name finds what its full path finds, in `sessions` and in `timeline`.
+        assert_eq!(db.list_sessions(None, Some("sub"), None, None, 10, 0).unwrap().0, 1);
+        assert_eq!(db.list_sessions(None, Some("nowhere"), None, None, 10, 0).unwrap().0, 0);
+        assert_eq!(db.stream_activity(None, Some("sub"), 0).unwrap().len(), 1);
     }
 }

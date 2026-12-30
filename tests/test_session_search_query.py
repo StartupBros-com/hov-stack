@@ -1221,7 +1221,8 @@ class FileCardOrderTests(unittest.TestCase):
                             with self.subTest(
                                 usable=usable, grouping=grouping, query=query
                             ):
-                                args = ("--group-by", grouping, "--limit", "200")
+                                # No excerpts: reading them has a time limit, so two runs can differ in them.
+                                args = ("--group-by", grouping, "--limit", "200", "--fields", "summary")
                                 plain = self.query(*args, query=query)
                                 result = self.query(*args, "--robot-meta", query=query)
                                 meta = result.pop("_meta")

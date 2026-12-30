@@ -519,6 +519,31 @@ fn format_bytes(b: u64) -> String {
     }
 }
 
+/// What the last index run left behind, so a missing recent session reads as lag or as a real miss.
+fn last_run_line(run: Option<&serde_json::Value>, now: i64) -> String {
+    let n = |key: &str| run.and_then(|r| r[key].as_i64()).unwrap_or(0);
+    if n("at") <= 0 {
+        return "no index run recorded".to_string();
+    }
+    let behind = n("deferred").max(n("left_for_next_run")).max(n("waiting") - n("indexed"));
+    let mut line = format!(
+        "{} min ago, {} of {} waiting transcripts indexed",
+        (now - n("at")).max(0) / 60,
+        n("indexed"),
+        n("waiting")
+    );
+    if behind > 0 {
+        line.push_str(&format!("; {behind} left for a later run"));
+    }
+    if n("busy") > 0 {
+        line.push_str(" (this machine was busy)");
+    }
+    if n("low_disk") > 0 {
+        line.push_str(" (the disk is nearly full)");
+    }
+    line
+}
+
 fn print_show_human(resp: &ShowResponse) {
     println!(
         "{}  agent={}  session={}  lines={}-{} of {}  last={}",
@@ -1000,6 +1025,7 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 } else {
                     println!("  vectors: not built (optional; run `hov-search embed`)");
                 }
+                println!("  updated: {}", last_run_line(rep.last_run.as_ref(), now_unix()));
             }
             Ok(0)
         }
@@ -1087,5 +1113,23 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
             }
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_run_line;
+    use serde_json::json;
+
+    #[test]
+    fn status_says_how_far_behind_the_last_run_was() {
+        assert_eq!(last_run_line(None, 1000), "no index run recorded");
+        let done = json!({"at": 1000, "waiting": 61, "indexed": 61, "busy": 0});
+        assert_eq!(last_run_line(Some(&done), 1240), "4 min ago, 61 of 61 waiting transcripts indexed");
+        let put_off = json!({"at": 1000, "waiting": 176, "indexed": 0, "deferred": 176, "busy": 1});
+        assert_eq!(
+            last_run_line(Some(&put_off), 1000),
+            "0 min ago, 0 of 176 waiting transcripts indexed; 176 left for a later run (this machine was busy)"
+        );
     }
 }
