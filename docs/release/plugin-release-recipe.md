@@ -399,15 +399,17 @@ Codex updates a plugin by itself at startup, and after any changed file in it
 refuses every command until the person approves it again (seen with Codex
 0.180.0 on 2026-12-28). So Codex users don't get hov-guard from the catalog on
 `main`. The branch `codex` holds a marketplace of its own, `hov-codex`, with
-only hov-guard in it, and the README and `./setup` install from there. Never
-delete that branch.
+only hov-guard in it, and `./setup` installs from there. Never delete that
+branch. Whoever installs hov-guard without this harness gets the branch `codex` of
+hov-guard's own repository, which works the same way.
 
 A hov-guard release does not touch it. Change its pin only when the release
 fixes something that matters in Codex, after the release is public:
 
-1. `git fetch --tags origin && git switch -C codex-pin origin/codex`
-2. In `.claude-plugin/marketplace.json`, set `source.sha` to the commit of the
-   release tag: `git rev-parse 'hov-guard--v<version>^{commit}'`. Commit it.
+1. `git fetch origin && git switch -C codex-pin origin/codex`
+2. In `.claude-plugin/marketplace.json`, set the card's `source` to the one on
+   `main`: hov-guard has [a repository of its own](https://github.com/StartupBros-com/hov-guard)
+   now. Commit it.
 3. In an empty `CODEX_HOME`, add the marketplace from that checkout
    (`codex plugin marketplace add "$PWD"`), add `hov-guard@hov-codex`, and see
    that `codex plugin list --json` names the version you meant.

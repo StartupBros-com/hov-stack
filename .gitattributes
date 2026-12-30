@@ -3,4 +3,3 @@
 VERSION text eol=lf
 programs.sha256 text eol=lf
 # Tests read these line by line.
-tools/hov-guard/redirects/testdata/*.txt text eol=lf

@@ -194,6 +194,11 @@ ONLY_PLUGIN=gadget run_reconcile "$TMP/mixed.json" >"$TMP/out" || die 'targeted 
 [ "$(jq -c '.plugins[0]' "$TMP/mixed.json")" = "$before" ] || die 'targeted reconcile touched widget'
 jq -e '.plugins[1].metadata.version == "2.0.0"' "$TMP/mixed.json" >/dev/null || die 'targeted reconcile missed gadget'
 pass 'ONLY_PLUGIN=gadget touches only the gadget card'
+# A plugin with a repository of its own is in another folder there, and its tags are v<version>.
+jq --arg s "$OLD_SHA" '.plugins = [{name:"widget",source:{source:"git-subdir",url:"https://github.com/acme/widget.git",path:"plugin",sha:$s},metadata:{version:"1.0.0",releaseId:800,releaseTag:"v1.0.0"}}]' "$TMP/mixed.json" > "$TMP/own.json"
+run_reconcile "$TMP/own.json" >"$TMP/out" || die 'own-repository reconcile failed'
+jq -e --arg s "$NEW_SHA" '.plugins[0] | .metadata == {version:"2.0.0",releaseId:900,releaseTag:"v2.0.0"} and .source.path == "plugin" and .source.sha == $s' "$TMP/own.json" >/dev/null || die 'the card of a repository of its own is wrong'
+pass 'a card with a repository of its own follows its v<version> releases'
 
 # Two cards share the complete mono list, even with an independent repo in between.
 jq --arg s "$OLD_SHA" '

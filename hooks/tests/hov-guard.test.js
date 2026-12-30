@@ -2,7 +2,7 @@
 /**
  * hov-guard's command layer, hook side: the switch, which commands reach the checker,
  * and what happens when the checker cannot answer. The judgment itself is the Go
- * `decide` mode's (tools/hov-guard/redirects/decide_test.go), so every checker here is
+ * `decide` mode's (cmd/hov-guard/decide_test.go in its own repository), so every checker here is
  * a stand-in script that gives one fixed answer. No command in this file is ever run.
  */
 const { test } = require('node:test');
@@ -366,9 +366,31 @@ test('every family it refuses reaches the checker', () => {
   for (const command of reach) assert.strictEqual(hovGuard.shaped(command), true, command);
 });
 
-test('every cloud, hosting and database command the checker refuses is handed to it', () => {
-  const file = path.join(__dirname, '..', '..', 'tools', 'hov-guard', 'redirects', 'testdata', 'providers.txt');
-  const refused = fs.readFileSync(file, 'utf8').split('== refused\n')[1].split('\n== ')[0].split('\n').filter(Boolean);
+// A file of the hov-guard version that the marketplace card pins, which is the one the
+// installer builds. A machine without a network skips what needs it; CI never does.
+async function pinned(t, file) {
+  const { plugins } = JSON.parse(fs.readFileSync(path.join(HOOKS_DIR, '..', '.claude-plugin', 'marketplace.json'), 'utf8'));
+  const { sha } = plugins.find((plugin) => plugin.name === 'hov-guard').source;
+  const url = `https://raw.githubusercontent.com/StartupBros-com/hov-guard/${sha}/${file}`;
+  let why;
+  for (let tries = 0; tries < 3; tries += 1) {
+    try {
+      const answer = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      if (answer.ok) return await answer.text();
+      why = `${url} answered ${answer.status}`;
+    } catch (err) {
+      why = `${url}: ${(err.cause && err.cause.message) || err.message}`;
+    }
+  }
+  if (process.env.CI) throw new Error(why);
+  t.skip(why);
+  return null;
+}
+
+test('every cloud, hosting and database command the checker refuses is handed to it', async (t) => {
+  const text = await pinned(t, 'cmd/hov-guard/testdata/providers.txt');
+  if (text === null) return;
+  const refused = text.split('== refused\n')[1].split('\n== ')[0].split('\n').filter(Boolean);
   assert.ok(refused.length > 100, `${refused.length} commands`);
   for (const command of refused) assert.strictEqual(hovGuard.shaped(command), true, command);
 });
@@ -390,8 +412,9 @@ test('a long command is answered in a time that grows with its length, not its s
   assert.ok(ms < 250, `shaped() took ${ms.toFixed(0)} ms on ${command.length} characters`);
 });
 
-test('the spellings only this layer covers are the same list in the hook and in the checker', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', '..', 'tools', 'hov-guard', 'redirects', 'decide.go'), 'utf8');
+test('the spellings only this layer covers are the same list in the hook and in the checker', async (t) => {
+  const source = await pinned(t, 'cmd/hov-guard/decide.go');
+  if (source === null) return;
   const opens = 'var uncovered = regexp.MustCompile(`';
   const at = source.indexOf(opens);
   assert.ok(at >= 0, 'decide.go declares `uncovered` as one raw-string pattern');
@@ -681,7 +704,7 @@ function withRules(dir, text) {
   fs.writeFileSync(file, text);
   return { file, env: { ...ON, HOV_STACK_OVERLAY: overlay } };
 }
-const EXAMPLE_RULES = fs.readFileSync(path.join(HOOKS_DIR, '..', 'tools', 'hov-guard', 'guard-rules.example.json'), 'utf8');
+const EXAMPLE_RULES = fs.readFileSync(path.join(HOOKS_DIR, '..', 'config', 'guard-rules.example.json'), 'utf8');
 
 test('a command that could meet a rule of the overlay\'s goes to the checker with the rules and the agent', async (t) => {
   const w = world(t);

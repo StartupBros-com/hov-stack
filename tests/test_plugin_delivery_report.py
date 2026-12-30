@@ -284,15 +284,15 @@ class TestDeliveryReport(unittest.TestCase):
         self.assertIn("UNKNOWN for every card", warns(out)[0])
         self.assertIn("github.com/someone/stack", warns(out)[0])
 
-    def test_one_card_from_another_repository_among_matching_cards_is_its_own_line(self):
+    def test_a_card_that_another_repository_releases_is_counted_and_no_more(self):
         self.repo.manifest([card("alpha", self.pin),
                             card("beta", self.pin, url="https://github.com/acme/other.git")])
         self.repo.commit("chore: cards")
         rc, out = run(self.repo)
-        self.assertEqual(rc, 2, out)
-        self.assertEqual(len(warns(out)), 1, out)
-        self.assertIn("UNKNOWN for beta", warns(out)[0])
-        self.assertIn("1 current, 0 ahead of their pin, 1 could not be compared", out)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(warns(out), [], out)
+        self.assertIn("1 current, 0 ahead of their pin, 0 could not be compared, "
+                      "1 released from another repository", out)
 
     def cli(self, *args, rc=0):
         r = subprocess.run(["python3", str(REPO_ROOT / "scripts/plugin-delivery-report.py"),

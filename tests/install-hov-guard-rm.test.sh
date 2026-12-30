@@ -26,14 +26,30 @@ has() {
   esac
 }
 
+# The checkout has the card, and what go keeps of the version that it names has the sources.
 FAKE_REPO="$TMP/repo"
-SRC="$FAKE_REPO/tools/hov-guard/redirects/cmd/hov-rm"
-mkdir -p "$SRC"
+card() { # <version> [url]
+  mkdir -p "$FAKE_REPO/.claude-plugin"
+  printf '{"plugins":[{"name":"other"},{"name":"hov-guard","source":{"url":"%s"},"metadata":{"version":"%s"}}]}\n' \
+    "${2:-https://github.com/StartupBros-com/hov-guard.git}" "$1" >"$FAKE_REPO/.claude-plugin/marketplace.json"
+}
+card 1.2.3
+KEPT="$TMP/kept/hov-guard@v1.2.3"
+SRC="$KEPT/cmd/hov-rm"
+mkdir -p "$SRC" "$KEPT/cmd/hov-git" "$KEPT/cmd/hov-guard"
 echo 'v1' >"$SRC/main.go"
-mkdir -p "$FAKE_REPO/tools/hov-guard/redirects/cmd/hov-git"
-echo 'g1' >"$FAKE_REPO/tools/hov-guard/redirects/cmd/hov-git/main.go"
-# The command check is the package at the module root.
-echo 'd1' >"$FAKE_REPO/tools/hov-guard/redirects/main.go"
+echo 'g1' >"$KEPT/cmd/hov-git/main.go"
+echo 'd1' >"$KEPT/cmd/hov-guard/main.go"
+cat >"$KEPT/cmd/hov-guard/cloud.go" <<'EOF'
+var other = map[string]bool{"make": true}
+
+var cloudTools = map[string]bool{
+	"hcloud": true, "terraform": true, "tofu": true, "pulumi": true,
+	"aws": true, "gcloud": true, "gsutil": true, "az": true, "doctl": true,
+	"kubectl": true, "helm": true, "eksctl": true,
+	"fly": true, "flyctl": true, "heroku": true, "vercel": true,
+}
+EOF
 
 CALLS="$TMP/go.calls"
 : >"$CALLS"
@@ -41,6 +57,12 @@ FAKE_GO="$TMP/fake-go"
 cat >"$FAKE_GO" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
+if [ "\$1 \$2" = "mod download" ]; then
+  echo "\$*" >>"$CALLS.mod"
+  [ "\${GO_TEST:-ok}" != offline ] || { echo 'fake go: no network' >&2; exit 1; }
+  printf '{"Path": "github.com/StartupBros-com/hov-guard", "Dir": "%s"}\n' "$TMP/kept/hov-guard@\${4##*@}"
+  exit 0
+fi
 echo "cgo=\${CGO_ENABLED:-unset} cwd=\$PWD \$*" >>"$CALLS"
 echo "root=\${GOROOT-unset} flags=\${GOFLAGS-unset} goos=\${GOOS-unset} goarch=\${GOARCH-unset} exp=[\${GOEXPERIMENT-unset}] amd64=\${GOAMD64-unset}" >>"$CALLS.env"
 [ "\${GO_TEST:-ok}" != broken ] || { echo 'fake go: build failed' >&2; exit 1; }
@@ -51,7 +73,7 @@ while [ \$# -gt 0 ]; do
   shift
 done
 [ "\${GO_TEST:-ok}" != no-git ] || [ "\$pkg" != ./cmd/hov-git ] || { echo 'fake go: the git stand-in did not build' >&2; exit 1; }
-[ "\${GO_TEST:-ok}" != no-check ] || [ "\$pkg" != . ] || { echo 'fake go: the command check did not build' >&2; exit 1; }
+[ "\${GO_TEST:-ok}" != no-check ] || [ "\$pkg" != ./cmd/hov-guard ] || { echo 'fake go: the command check did not build' >&2; exit 1; }
 cat "\$pkg/main.go" >"\$out"
 EOF
 chmod +x "$FAKE_GO"
@@ -81,7 +103,8 @@ chk 'the git stand-in holds its own build' 'g1' "$(cat "$DEST/git")"
 [ -x "$DEST/rm" ] && ok || bad 'installed file is not executable'
 [ -x "$DECIDE" ] && ok || bad 'the command check is not executable'
 has 'built without the C library' "$(cat "$CALLS")" 'cgo=0'
-has 'built from the module folder' "$(cat "$CALLS")" "cwd=$FAKE_REPO/tools/hov-guard/redirects build"
+has 'built from the module folder' "$(cat "$CALLS")" "cwd=$KEPT build"
+has 'the version is the one on the card' "$(cat "$CALLS.mod")" 'mod download -json github.com/StartupBros-com/hov-guard@v1.2.3'
 # The folder is a PATH entry: the command check goes next to it, never in it.
 chk 'the folder holds the two stand-ins and nothing else' $'git\nrm' "$(listed "$DEST")"
 chk 'the folder next to it holds the command check and no staging file' 'bin decide' "$(ls -A "$TMP/lib" | tr '\n' ' ' | sed 's/ $//')"
@@ -158,7 +181,7 @@ has 'and is named' "$out" "left alone, $TMP/cloud-own/bin/terraform"
 chk 'and is kept' mine "$(cat "$TMP/cloud-own/bin/terraform")"
 
 # A change to the command check alone is stale on its own line, and installs alone.
-echo 'd2' >"$FAKE_REPO/tools/hov-guard/redirects/main.go"
+echo 'd2' >"$KEPT/cmd/hov-guard/main.go"
 rc=0; out=$(run --check --dir "$DEST") || rc=$?
 chk 'check after a command-check change exits 1' 1 "$rc"
 has 'the stand-in is still current' "$out" "hov-guard rm: up-to-date ($DEST/rm)"
@@ -284,7 +307,32 @@ chk 'nothing was built for an unusable folder' '' "$(cat "$CALLS")"
 rc=0; out=$(run --frobnicate) || rc=$?
 chk 'an unknown option exits 2' 2 "$rc"
 rc=0; out=$(bash "$SCRIPT" --repo "$TMP/not-a-checkout" --go "$FAKE_GO" --dir "$DEST" 2>&1) || rc=$?
-chk 'a checkout without the source exits 1' 1 "$rc"
+chk 'a checkout without a card exits 1' 1 "$rc"
+has 'and says what it lacks' "$out" "could not install: no hov-guard version in $TMP/not-a-checkout"
+
+# The card moves the programs. What cannot be had leaves the installed ones as they are.
+cp -r "$KEPT" "$TMP/kept/hov-guard@v1.2.4"
+echo 'v3' >"$TMP/kept/hov-guard@v1.2.4/cmd/hov-rm/main.go"
+card 1.2.4
+rc=0; out=$(GO_TEST=offline run --dir "$DEST") || rc=$?
+chk 'a version that is not to be had exits 1' 1 "$rc"
+has 'and is named' "$out" 'could not install: hov-guard 1.2.4 was not downloaded; what was there is unchanged'
+chk 'and leaves the stand-in' v2 "$(cat "$DEST/rm")"
+rc=0; out=$(run --dir "$DEST") || rc=$?
+chk 'a moved card installs its version' v3 "$(cat "$DEST/rm")"
+for wrong in "1.2.4;id https://github.com/StartupBros-com/hov-guard.git" "1.2.4 https://github.com/someone/hov-guard.git"; do
+  read -r version url <<<"$wrong"
+  card "$version" "$url"
+  rc=0; out=$(run --dir "$DEST") || rc=$?
+  chk "a card with '$wrong' exits 1" 1 "$rc"
+done
+card 1.2.3
+# --source builds a checkout of the sources, whatever the card says.
+rc=0; out=$(run --source "$TMP/kept/hov-guard@v1.2.4" --dir "$TMP/from-source/bin") || rc=$?
+chk '--source builds what it names' v3 "$(cat "$TMP/from-source/bin/rm")"
+rc=0; out=$(run --source "$TMP" --dir "$TMP/from-nothing/bin") || rc=$?
+chk '--source without sources exits 1' 1 "$rc"
+run --dir "$DEST" >/dev/null
 
 # The go binary may be a command name or a path relative to the caller's folder. The
 # build runs from the source folder, so both are settled before it, and only a file counts.
@@ -348,7 +396,7 @@ for line in 'export HOV_GUARD_RM=on' 'HOV_GUARD_COMMANDS="on"  # both agents' " 
   n=$((n + 1))
   printf 'export OTHER=1\n%s\n' "$line" >"$TMP/overlay/env"
   has "switched on by '$line': installs the stand-in" "$(wanted "wanted$n")" "hov-guard rm: installed ($TMP/wanted$n/bin/rm)"
-  chk "switched on by '$line': installs the check" "$(cat "$FAKE_REPO/tools/hov-guard/redirects/main.go")" "$(cat "$TMP/wanted$n/decide")"
+  chk "switched on by '$line': installs the check" "$(cat "$KEPT/cmd/hov-guard/main.go")" "$(cat "$TMP/wanted$n/decide")"
 done
 : >"$TMP/overlay/env"
 has 'switched on in the environment: installs' "$(wanted by-environment HOV_GUARD_COMMANDS=on)" "hov-guard rm: installed ($TMP/by-environment/bin/rm)"
