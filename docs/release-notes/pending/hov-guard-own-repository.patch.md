@@ -1,6 +1,6 @@
 ## Highlights
 
-- hov-guard has a repository of its own, https://github.com/StartupBros-com/hov-guard, with its sources, tests and releases. An installed `hov-guard@hov` goes on updating by itself.
+- hov-guard has a repository of its own, https://github.com/StartupBros-com/hov-guard. If you installed it from the hov marketplace, it goes on updating by itself.
 
 ## Details
 

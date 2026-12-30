@@ -311,7 +311,7 @@ chk 'a checkout without a card exits 1' 1 "$rc"
 has 'and says what it lacks' "$out" "could not install: no hov-guard version in $TMP/not-a-checkout"
 
 # The card moves the programs. What cannot be had leaves the installed ones as they are.
-cp -r "$KEPT" "$TMP/kept/hov-guard@v1.2.4"
+cp -R "$KEPT" "$TMP/kept/hov-guard@v1.2.4"
 echo 'v3' >"$TMP/kept/hov-guard@v1.2.4/cmd/hov-rm/main.go"
 card 1.2.4
 rc=0; out=$(GO_TEST=offline run --dir "$DEST") || rc=$?
