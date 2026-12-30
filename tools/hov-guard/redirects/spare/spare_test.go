@@ -3057,7 +3057,7 @@ func TestAnOldFileWrittenOver(t *testing.T) {
 		"echo new | tee DIR/backup.sql >/dev/null":                                    true,
 		"printf 'x\\n' >DIR/n.sql; cp DIR/n.sql DIR/backup.sql":                       true,
 		"cd DIR && sed -n -i 's/x/y/' backup.sql":                                     true,
-		"sort -o DIR/backup.sql /dev/null":                                            true,
+		"printf 'x\\n' >DIR/n.sql; sort -o DIR/backup.sql DIR/n.sql":                  true,
 		"echo more >>DIR/backup.sql":                                                  false,
 		"sed -i 's/third/last/' DIR/backup.sql":                                       false,
 		"cat DIR/backup.sql >DIR/copy.sql":                                            false,
