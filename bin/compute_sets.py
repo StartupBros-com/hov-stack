@@ -703,7 +703,8 @@ class Keeper:
         and the keeper bought eight new ones for $12.90 an hour. `up`, or units for it, ask for machines again."""
         if m["phase"] == "stopped" and not m.get("stuck"):
             self.st["rested"] = max(self.st.get("rested") or 0, m["stopped"])
-        elif m["phase"] == "ready" and self.spec.get("idle") and m.get("idle", 0) > min(IDLE_AFTER_LIST, self.spec["idle"]):
+        elif m["phase"] == "ready" and self.spec.get("idle") and min(m.get("idle", 0), (time.time() - self.spec["wake"]) * RUSH) > min(
+                IDLE_AFTER_LIST, self.spec["idle"]):
             self.st["rested"] = time.time()
 
     def put_down(self, k, why):
