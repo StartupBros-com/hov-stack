@@ -116,6 +116,7 @@ type part struct {
 	text  string
 	call  string   // the text without redirections
 	words []string // "" for one with an expansion in it
+	outs  []string // the files it is redirected to, over what they have
 	loose bool     // an assignment, a list to go through, or what is piped on
 }
 
@@ -157,6 +158,15 @@ func parts(command string) (all []part) {
 			for _, arg := range call.Args {
 				one.words = append(one.words, literal(arg))
 			}
+			for _, r := range x.Redirs {
+				if r.Op == syntax.RdrOut || r.Op == syntax.ClbOut || r.Op == syntax.RdrAll {
+					name := literal(r.Word)
+					if name == "" {
+						name = text(r.Word) // with an expansion in it
+					}
+					one.outs = append(one.outs, name)
+				}
+			}
 			one.loose = functions[one.words[0]]
 			all = append(all, one)
 		}
@@ -179,10 +189,7 @@ func (ev Event) doomed() (paths []string) {
 // written are the files a command writes over, and others that stand where such a name does.
 func (ev Event) written() (paths []string) {
 	return ev.paths(func(one part) (string, bool) {
-		var to []string
-		for _, m := range redirected.FindAllStringSubmatch(one.text, -1) {
-			to = append(to, m[1])
-		}
+		to := slices.Clone(one.outs)
 		given := arguments(one.call)
 		for len(given) > 1 && (given[0] == "sudo" || given[0] == "env" || strings.HasPrefix(given[0], "-")) {
 			given = given[1:]
@@ -210,16 +217,13 @@ func (ev Event) written() (paths []string) {
 			}
 		}
 		for i, name := range to {
-			to[i] = "'" + strings.Trim(name, `"'`) + "'"
+			to[i] = "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
 		}
 		return strings.Join(to, " "), len(to) > 0
 	})
 }
 
-var (
-	redirected = regexp.MustCompile(`(?:^|[^>&<=-])>\|?[ \t]*("[^"\n]+"|'[^'\n]+'|[^\s;&|<>()"']+)`)
-	writesTo   = map[string]bool{"-f": true, "-o": true, "-O": true, "--file": true, "--output": true}
-)
+var writesTo = map[string]bool{"-f": true, "-o": true, "-O": true, "--file": true, "--output": true}
 
 // paths are those named in the parts of a command that count, wherever it is by then.
 func (ev Event) paths(counts func(part) (text string, does bool)) (paths []string) {
@@ -272,7 +276,7 @@ func (ev Event) paths(counts func(part) (text string, does bool)) (paths []strin
 	})
 }
 
-var renames = regexp.MustCompile(`\b(?:os\.replace|shutil\.move|rename|renameSync)\(`)
+var renames = regexp.MustCompile(`\b(?:os\.replace|shutil\.move|rename|renameSync)\(|\.with_(?:name|stem|suffix)\(`)
 
 // moves are the parts of a command that take a file somewhere else. One whose names come from
 // somewhere else can be about any that the command has, but for what it deletes.

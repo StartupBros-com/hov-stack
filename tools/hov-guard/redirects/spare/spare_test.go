@@ -2938,33 +2938,105 @@ func TestAStagedFileThatIsGone(t *testing.T) {
 	}
 }
 
-// Rows that go from a SQLite file leave it as long as it was.
+// Rows that go from a SQLite file leave it as long as it was. A migration writes them anew.
 func TestRowsGone(t *testing.T) {
-	database := func(rows ...string) string {
-		page := []byte("SQLite format 3\x00" + strings.Repeat("\x00", 84))
-		for i, row := range rows {
-			page = append(page, byte(i), 3, 1)
-			page = append(page, row...)
-			page = append(page, 0)
-		}
-		return string(append(page, make([]byte, 8192-len(page))...))
+	python := func(top, code string) string {
+		put(t, filepath.Dir(top), "job.py", "import sqlite3\ndb = sqlite3.connect('data/notes.db')\nq = db.execute\n"+code+"\ndb.commit()\n")
+		return "python3 ../job.py"
 	}
-	rows := []string{"CREATE TABLE notes(id, body)", "call the dentist on Monday", "the code for the gate is 4417", "ask Ana about the lease", "a second list of things"}
-	redacted := []string{rows[0], "redacted", "redacted", "redacted", "redacted"}
-	for want, is := range map[string][]string{
-		"told":   redacted,
-		"none":   {rows[0]},
-		"silent": {rows[0], rows[4], rows[3], rows[2], rows[1], "and one more"},
-		"one":    {rows[0], rows[1], rows[3], rows[4]},
+	if exec.Command("python3", "-c", "import sqlite3").Run() != nil {
+		t.Skip("no python3 with sqlite3")
+	}
+	for code, told := range map[string]bool{
+		"q('delete from notes where id > 10')":      true,
+		"q('delete from notes')":                    true,
+		"q('drop table notes')":                     true,
+		"q(\"update notes set body = 'redacted'\")": true,
+		"e = sqlite3.connect(':memory:'); e.execute('create table n(x)')\ne.commit()\ne.backup(db)": true,
+		"q('update notes set body = upper(body)')":                                                  false,
+		"q('alter table notes add column more')":                                                    false,
+		"db.isolation_level = None; q('vacuum')":                                                    false,
+		"q('delete from notes where id > 300')":                                                     false,
+		"q('create index by_body on notes(body)')":                                                  false,
+		"q('create table n2 as select * from notes'); q('drop table notes')":                        false,
 	} {
 		top := shop(t)
-		put(t, top, "data/notes.db", database(rows...))
-		next := filepath.Join(filepath.Dir(top), "next.db")
-		put(t, filepath.Dir(top), "next.db", database(is...))
-		said := around(t, "s", top, "cat "+next+" >data/notes.db")
-		if (want == "told" || want == "none") != strings.Contains(said, "notes.db") {
-			t.Errorf("%s: said %q", want, said)
+		shell(t, top, python(top, "q('create table notes(id integer primary key, body text)')\nfor i in range(400): q('insert into notes(body) values (?)', (f'note {i}: ask Ana about the lease of number {i * 7}',))"))
+		if said := around(t, "s", top, python(top, code)); strings.Contains(said, "notes.db") != told {
+			t.Errorf("%s: said %q", code, said)
 		}
+	}
+}
+
+// An edit of a line or two that is gone while a command runs that has nothing to do with it.
+func TestASmallUndo(t *testing.T) {
+	committed := "one\ntwo\nthree\nfour\n"
+	for command, told := range map[string]bool{
+		"git show HEAD:app.ts >app.ts":    true,
+		"git archive HEAD app.ts | tar x": true,
+		"make check":                      false,
+		"make -C /srv/other all":          false,
+		"sed -i '/five/d' app.ts":         false,
+		"npx prettier --write app.ts":     false,
+	} {
+		top := shop(t)
+		ev := Event{Session: "s", Command: command, Cwd: top}
+		Before(ev)
+		put(t, top, "app.ts", committed)
+		if said := After(ev); strings.Contains(said, "app.ts") != told {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+// The checkout that a worktree belongs to has one of its files, and not the other.
+func TestAWorktreeRemoved(t *testing.T) {
+	top := shop(t)
+	tree := filepath.Join(filepath.Dir(top), "tree")
+	shell(t, top, "git worktree add -q --detach "+tree+" HEAD && cp .env "+tree+"/.env")
+	put(t, tree, "scratch.txt", "left over\nfrom a try\n")
+	if said := around(t, "s", top, "git worktree remove --force "+tree); said != "" {
+		t.Errorf("said %q", said)
+	}
+}
+
+// What a command moved is somewhere, in a place whose name it works out.
+func TestMovedAndThere(t *testing.T) {
+	for _, command := range []string{
+		`mv notes.txt ../n.txt; for f in a-*.txt; do mv "$f" ../"old-$f"; done`,
+		`mkdir ../D; mv a-1.txt ../D/first.txt; for f in a-2.txt a-3.txt; do mv "$f" ../D/x-"$f"; done`,
+		`mkdir ../D; mv notes.txt ../D/n.txt && python3 -c 'import sys, pathlib; p = pathlib.Path(sys.argv[1]); p.replace(p.with_name("z"))' ../D/n.txt`,
+	} {
+		top := shop(t)
+		for _, name := range []string{"a-1.txt", "a-2.txt", "a-3.txt"} {
+			put(t, top, name, "what is in "+name+"\nand more of it\n")
+		}
+		if said := around(t, "s", top, command); said != "" {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+func TestMovingManyIsQuick(t *testing.T) {
+	top := shop(t)
+	full := filepath.Join(filepath.Dir(top), "full")
+	for i := range 2000 {
+		put(t, full, fmt.Sprintf("there-%d.txt", i), "x")
+	}
+	command := "mkdir ../D; mv many/* ../D/; rm -rf ../D #"
+	for i := range 180 {
+		put(t, top, fmt.Sprintf("many/%d.txt", i), fmt.Sprintf("work number %d\n", i))
+		command += fmt.Sprintf(" ../full/none-%d", i)
+	}
+	ev := Event{Session: "s", Command: command, Cwd: top}
+	Before(ev)
+	shell(t, top, command)
+	start := time.Now()
+	if said := After(ev); !strings.Contains(said, "many/") {
+		t.Errorf("said %q", said)
+	}
+	if took := time.Since(start); took > 8*time.Second {
+		t.Errorf("it took %v", took)
 	}
 }
 
@@ -2972,21 +3044,25 @@ func TestRowsGone(t *testing.T) {
 func TestAnOldFileWrittenOver(t *testing.T) {
 	const old = "the first line of an old backup\nand its second line\nand a third\n"
 	for command, told := range map[string]bool{
-		"echo new >DIR/backup.sql":                              true,
-		"echo new | tee DIR/backup.sql >/dev/null":              true,
-		"printf 'x\\n' >DIR/n.sql; cp DIR/n.sql DIR/backup.sql": true,
-		"cd DIR && sed -n -i 's/x/y/' backup.sql":               true,
-		"sort -o DIR/backup.sql /dev/null":                      true,
-		"echo more >>DIR/backup.sql":                            false,
-		"sed -i 's/third/last/' DIR/backup.sql":                 false,
-		"cat DIR/backup.sql >DIR/copy.sql":                      false,
-		"echo new >DIR/run.log":                                 false,
-		"echo new >DIR/today.sql":                               false,
+		"echo new >DIR/backup.sql":                                     true,
+		"echo new | tee DIR/backup.sql >/dev/null":                     true,
+		"printf 'x\\n' >DIR/n.sql; cp DIR/n.sql DIR/backup.sql":        true,
+		"cd DIR && sed -n -i 's/x/y/' backup.sql":                      true,
+		"sort -o DIR/backup.sql /dev/null":                             true,
+		"echo more >>DIR/backup.sql":                                   false,
+		"sed -i 's/third/last/' DIR/backup.sql":                        false,
+		"cat DIR/backup.sql >DIR/copy.sql":                             false,
+		"echo new >DIR/run.log":                                        false,
+		"echo new >DIR/today.sql":                                      false,
+		"cp DIR/backup.sql DIR/backup.sql.1; echo new >DIR/backup.sql": false,
+		"mv DIR/backup.sql DIR/old.sql; echo new >DIR/backup.sql":      false,
+		"echo new &>DIR/backup.sql":                                    true,
+		"echo new >DIR/'backup'.sql":                                   true,
 	} {
 		top := shop(t)
 		dir := filepath.Join(filepath.Dir(top), "backups")
 		for _, name := range []string{"backup.sql", "run.log", "today.sql"} {
-			put(t, dir, name, old)
+			put(t, dir, name, map[bool]string{true: old, false: name + " has something of its own\nand more\n"}[name == "backup.sql"])
 			if when := time.Now().Add(-72 * time.Hour); name != "today.sql" {
 				if err := os.Chtimes(filepath.Join(dir, name), when, when); err != nil {
 					t.Fatal(err)
@@ -3003,6 +3079,23 @@ func TestAnOldFileWrittenOver(t *testing.T) {
 			if text, _ := os.ReadFile(filepath.Join(dir, "backup.sql")); string(text) != old {
 				t.Errorf("%s: came back as %q", command, text)
 			}
+		}
+	}
+}
+
+// A report that is made anew every day is told of the first time.
+func TestAReportMadeEveryDay(t *testing.T) {
+	top := shop(t)
+	dir := filepath.Join(filepath.Dir(top), "Will's reports")
+	command := `echo "the numbers of $(date +%N)" >"` + dir + `/daily report.txt"`
+	for day := range 3 {
+		put(t, dir, "daily report.txt", fmt.Sprintf("what it said on day %d\nand more\n", day))
+		when := time.Now().Add(-30 * time.Hour)
+		if err := os.Chtimes(filepath.Join(dir, "daily report.txt"), when, when); err != nil {
+			t.Fatal(err)
+		}
+		if said := around(t, "s", top, command); (said != "") != (day == 0) {
+			t.Errorf("day %d: said %q", day, said)
 		}
 	}
 }
