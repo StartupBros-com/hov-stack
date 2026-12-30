@@ -233,13 +233,14 @@ class ComputePoolCLI(unittest.TestCase):
     def write_registry(self):
         self.write("pool.json", self.registry)
 
-    def run_cli(self, *args, env=None):
+    def run_cli(self, *args, env=None, merged=False):
         e = {"PATH": os.environ["PATH"], "HOME": str(self.d), "FAKE_DIR": str(self.d),
              "COMPUTE_POOL_FILE": str(self.d / "pool.json"), "COMPUTE_POOL_NOW": str(NOW),
              "COMPUTE_POOL_LOCK": str(self.d / "label.lock"),
              "COMPUTE_POOL_NEBIUS_SPOT_URL": (self.d / "spot.json").as_uri()}
         e.update(env or {})
-        return subprocess.run([str(CLI), *args], check=False, capture_output=True, text=True, env=e, timeout=60)
+        return subprocess.run([str(CLI), *args], check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merged else subprocess.PIPE,
+                              text=True, env=e, timeout=60)
 
     def calls(self):
         log = self.d / "calls.log"
@@ -1368,6 +1369,40 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(pool.parse_vast_label(p.stdout.strip()), ("camp-a", NOW + 3600))
         p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h", "--venue", "nebius")
         self.assertEqual(p.stdout, f"pool-owner=camp-a,pool-expires={NOW + 3600}\n")
+
+    def looks(self, *rows, month="2027-01"):
+        """What the timer wrote down: (seconds ago, $/h, session, owner)."""
+        log = self.d / f"state/compute-pool/use/{month}.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("".join(json.dumps({"t": NOW - ago, "venue": "vast", "id": "1", "owner": owner, "session": session, "usd_h": usd, "threads": 8.0,
+                                           "used": 8.0, "gpu": 0.0, "idle": False}) + "\n" for ago, usd, session, owner in rows) + '{"t": 17')
+        return {"XDG_STATE_HOME": str(self.d / "state"), "CLAUDE_CODE_SESSION_ID": "d37d5842-1111"}
+
+    def test_stamp_tells_a_chat_what_its_rentals_cost_in_the_last_day(self):
+        stamp = ("stamp", "--owner", "camp-a", "--ttl", "1h", "--venue", "vast")
+        label = f"owner=camp-a;expires={NOW + 3600};.s-d37d5842\n"
+        day, new_year = range(900, 86400, 900), 1798761600  # a look every quarter of an hour, all day
+        p = self.run_cli(*stamp, env=self.looks(*[(ago, 1.0, "d37d5842", "squares") for ago in day], *[(ago, 9.0, "eeeeeeee", "camp-a") for ago in day]))
+        self.assertEqual(p.stdout, label)
+        self.assertIn("this chat has rented for about $24 on vast.ai in the last 24 hours. Before you rent more", p.stderr, "its own, whatever it called them")
+        for why, rows in (("under $20", [(ago, 0.8, "d37d5842", "camp-a") for ago in day]),
+                          ("older than a day", [(ago + 85500, 50.0, "d37d5842", "camp-a") for ago in day]),
+                          ("one look after a long gap stands for half an hour, not for the gap", [(80000, 25.0, "d37d5842", "camp-a"), (60, 25.0, "d37d5842", "camp-a")]),
+                          ("nothing written down", [])):
+            with self.subTest(why):
+                p = self.run_cli(*stamp, env=self.looks(*rows))
+                self.assertEqual((p.stdout, p.stderr), (label, ""))
+        env = self.looks(*[(NOW - new_year + ago, 1.0, "d37d5842", "camp-a") for ago in day], month="2026-12")
+        p = self.run_cli(*stamp, env={**env, "COMPUTE_POOL_NOW": str(new_year)})
+        self.assertIn("this chat has rented for about $24", p.stderr, "the day before the first of a month is in another file")
+        env = {**self.looks(*[(ago, 1.0, None, "camp-a") for ago in day]), "CLAUDE_CODE_SESSION_ID": ""}
+        self.assertIn("camp-a has rented for about $24", self.run_cli(*stamp, env=env).stderr, "without a chat it goes by the owner")
+
+    def test_the_line_about_money_stays_out_of_a_label(self):
+        # 33 of 282 stamps in three days had 2>&1 on the line, some of them inside --label "$(...)"
+        env = self.looks(*[(ago, 1.0, "d37d5842", "squares") for ago in range(900, 86400, 900)])
+        p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h", "--venue", "vast", env=env, merged=True)
+        self.assertEqual(p.stdout, f"owner=camp-a;expires={NOW + 3600};.s-d37d5842\n")
 
     def test_prices_merges_vast_searches_that_return_different_machines(self):
         # vast answers each search with a different subset of machines: here only the fourth

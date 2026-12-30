@@ -1797,7 +1797,7 @@ def cmd_up(args):
         spec.update(up=spec["asked"], once=False)  # start all of them, and keep them when a list is done
         if not fresh and spec.get("list") and spec["digest"] != old["digest"]:
             drop_rest(Home(name), old, spec)
-        for line in spare(name, spec) if fresh else []:
+        for line in [*spare(name, spec), *pool.spent(spec["owner"], spec.get("session"))] if fresh else []:
             print(line, file=sys.stderr)
         return spec, fresh, []
     spec = begin(name, change)
@@ -1853,7 +1853,7 @@ def cmd_each(args):
         spec.update(per=per, once=bool(fresh or spec.get("once")), at_least=max(spec["at_least"], need), count=max(spec["count"], need),
                     list={"out": out, "timeout": args.timeout or listing.get("timeout") or 6 * 3600, "added": secrets.token_hex(4),
                           "tries": args.tries or listing.get("tries")})
-        for line in spare(name, spec) if fresh else []:
+        for line in [*spare(name, spec), *pool.spent(spec["owner"], spec.get("session"))] if fresh else []:
             print(line, file=sys.stderr)
         home, new = Home(name), {}
         for line, cmd in commands:  # the same command with the same kit is the same unit, and is not run twice

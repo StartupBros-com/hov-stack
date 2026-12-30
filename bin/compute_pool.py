@@ -71,6 +71,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2798,6 +2799,9 @@ def cmd_stamp(args):
              "azure_tags": "--tags " + " ".join(azure_tags(owner, expires, session)),
              "modal_name": modal_name(owner, expires, session),
              "aws_tags": aws_tag_text(owner, expires, session)}
+    if not one_pipe():
+        for line in spent(owner, session):
+            print(line, file=sys.stderr)
     if args.venue:
         # the label and nothing else, for --label "$(...)": pasting the whole report as a label cost a second rental
         print({"vast": vast_label, "nebius": nebius_label_value, "modal": modal_name, "aws": aws_tag_text}[args.venue](owner, expires, session))
@@ -3131,6 +3135,42 @@ def tell_idle(rows, venues, send=False):
         keep()
         r["told"], r["untold"] = unread is None, unread and f"idle since {since}, and nobody was told: {unread}"
     return idle, errors
+
+
+SPENT = 20  # dollars of vast rentals in a day, from which a chat that rents more is asked about its program
+
+
+def spent(owner, session):
+    """[one line for a chat that rents more after a day of rentals]. On 2026-12-27 the machines of the three biggest campaigns were
+    busy, so nothing here would have saved a dollar, and about $60 went to a solver that was made 4.6 times faster hours later. In a
+    blind trial with this line, 2 of 2 agents profiled the program before they rented, against 0 of 2 without it, and all 4 that had
+    a tuned program and a deadline rented on. It reads only what the timer's `--tell-idle` wrote down; a look stands for the time
+    since the one before it, half an hour at most."""
+    t, looks = int(now()), {}
+    for month in sorted({iso(t - 86400)[:7], iso(t)[:7]}):
+        with contextlib.suppress(OSError):
+            for line in use_file(month).read_text(encoding="utf-8").splitlines():
+                with contextlib.suppress(ValueError, KeyError, TypeError):  # a line cut short by a full disk
+                    r = json.loads(line)
+                    if t - 86400 - 1800 < r["t"] <= t:
+                        mine = r["session"] == session if session else r["owner"] == owner
+                        looks[r["t"]] = looks.get(r["t"], 0.0) + (float(r["usd_h"] or 0) if mine else 0.0)
+    at = sorted(looks)
+    usd = sum(looks[b] * min(b - a, 1800) / 3600 for a, b in zip([at[0] - 900] + at, at) if b > t - 86400) if at else 0.0
+    if usd < SPENT:
+        return []
+    return [f"compute-pool: {'this chat' if session else owner} has rented for about ${usd:.0f} on vast.ai in the last 24 hours. Before you rent more "
+            "for the same program, find out what limits its speed: profile one piece. In December 2026 that made two programs here 1.5 and "
+            "4.6 times faster within four hours, and the second had already spent about $80 on its slow version."]
+
+
+def one_pipe():
+    """Whether stdout and stderr go into the same pipe, as in L="$(compute-pool stamp ... 2>&1)": a remark would end up in the label."""
+    try:
+        out, err = os.fstat(1), os.fstat(2)
+    except OSError:
+        return True
+    return stat.S_ISFIFO(out.st_mode) and (out.st_dev, out.st_ino) == (err.st_dev, err.st_ino)
 
 
 def recorded_use(dates):
