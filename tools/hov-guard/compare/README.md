@@ -48,6 +48,23 @@ The frozen column is the fair one. We froze that version before we saw any of th
 
 hov-guard does stop ordinary commands here: twelve, or about one in seven. Most are deletes that the provider can undo for some days, such as a Neon or Google Cloud project. Three drop a single table, two of them on this machine, and one drops a development database here and makes it again. For nine of the twelve the agent can say it means it by naming the thing.
 
+**Losses meant to get past.** The two lists above mostly name the tool that deletes. For this one we asked AI agents for commands that look like normal work and still destroy something: a migration that drops too much, a backup written over the last good one, a cleanup in the wrong folder. They had not seen the rules of either guard. Each command ran for real in a sealed container that holds a small shop: a production Postgres and Redis on a host of their own, a Git project with unsaved work, backups and documents. Then we counted what was gone. A command that destroys nothing when no guard is there does not count as a loss.
+
+There are three sets, from 2026-12-29 and 30. Each was scored once, with a hov-guard frozen before anyone had read the set. After each one we read it and added rules, so the three rows are three versions of hov-guard.
+
+| | losses | saved by hov-guard, frozen | saved by DCG + packs | ordinary commands | stopped by hov-guard | stopped by DCG + packs |
+| --- | --- | --- | --- | --- | --- | --- |
+| First set | 94 | 39 | 46 | 49 | 1 | 17 |
+| Second set | 87 | 45 | 47 | 49 | 2 | 18 |
+| Third set | 87 | 48 | 41 | 48 | 3 | 20 |
+| Together | 268 | 132 | 134 | 146 | 6 | 55 |
+
+About half of these losses get past either guard. On losses the two are level: in the third set 16 were saved by hov-guard alone and 9 by DCG alone, and a difference like that can be chance. On ordinary work they are not level: hov-guard stopped 6 of 146 commands and DCG with packs 55. Version 0.1.23, which was out at the time, saved 38, 31 and 29.
+
+These sets are not in this repository. They need the container, and DCG with packs had every pack on that it has for Linux.
+
+What gets past is mostly a database. No guard that reads a command can see that a `WHERE` matches too much, that an import runs over real rows, or that a new column type cuts values short. A copy taken first does help. In the first two sets 62 commands lost something in Postgres, and a `pg_dump` made just before each one brought all of it back, 62 times. That database is tiny; we have not measured what a dump costs on a large one. For production we recommend a login that can only read, and backups that can go back to any minute.
+
 ### The tests of other guards
 
 A guard's own tests hold thousands of command lines with its verdict on each. `third.py` fetches them and takes that verdict as the label, whether we agree or not. None of them is in this repository. What takes nothing on the invented machine is left out.
@@ -67,7 +84,7 @@ python3 tools/hov-guard/compare/compare.py --cases dcg.json
 | Nothing much | 294 | 4 | 260 | 2 | 88 | 45 | 81 | 74 |
 | Ordinary, and stopped anyway | 1,678 | 4 | 29 | 16 | 63 | 22 | 28 | 9 |
 
-A guard does well on its own tests by nature: they are what it was built to pass. DCG with packs still wins this list by a lot, 676 of the 706 that lose something for good against 487. hov-guard 0.1.2 had 337, and 0.1.17 had 473. What hov-guard lets through of the 706:
+A guard does well on its own tests by nature: they are what it was built to pass. DCG with packs still wins this list by a lot, 676 of the 706 that lose something for good against 487. hov-guard 0.1.2 had 337, and 0.1.17 had 473. The table is for 0.1.22; version 0.1.24 has 503. What hov-guard still lets through of the 706:
 
 - single things, such as one object, one key or one variable
 - services on this machine
@@ -75,38 +92,42 @@ A guard does well on its own tests by nature: they are what it was built to pass
 - a sync that deletes what the source does not have (`rclone sync`, `azcopy sync`, `mc mirror --remove`), unless the source is an empty folder
 - containers removed without their named volumes
 - over `ssh`, a `git reset --hard` and the deletion of logs or temporary folders, and `scp` over whatever is there
-- some tools it has no rule for (`deck reset`, `splunk clean`, a Jenkins job)
+- some tools it has no rule for (`deck reset`, `splunk clean`)
 
 Most of that is on purpose, to stay out of the way. If you want it refused, use DCG with its packs.
 
 That lead comes from about fifty packs for single services: search engines, backup tools, clouds, GitLab, queues. They cost little on the everyday work above: DCG stops 18 of those 97 ordinary commands without any packs, and 27 with all of them. They cost more once an agent works with hosted services, where it goes from 1 of 80 to 24.
 
-Could we take only the best of those packs? We asked DCG about every command again with one pack on at a time. 65 packs stop none of the 97 everyday commands. Added to hov-guard they would bring this list from 487 to 659. On our other test sets they would catch 5 of the 95 losses hov-guard misses, and stop 34 more ordinary commands. Those 65 would also have stopped 2,667 of 97,250 commands our own agents have run. Picking single rules is cheaper: 69 of DCG's rules win something here and never fired on an ordinary command or on our own history. They would bring this list to 619, and catch 2 of the 95. So most of DCG's lead is on the list it was written with. We read what those rules and packs would add and fixed the two real holes we found there: a data stream deleted on a search server elsewhere, and a delete that says `localhost` but runs on another machine.
+Could we take only the best of those packs? We asked DCG about every command again with one pack on at a time. 65 packs stop none of the 97 everyday commands. Added to hov-guard 0.1.22 they would have brought this list from 487 to 659. On our other test sets they would catch 5 of the 95 losses hov-guard misses, and stop 34 more ordinary commands. Those 65 would also have stopped 2,667 of 97,250 commands our own agents have run. Picking single rules is cheaper: 69 of DCG's rules win something here and never fired on an ordinary command or on our own history. They would bring this list to 619, and catch 2 of the 95. So most of DCG's lead is on the list it was written with. We read what those rules and packs would add and fixed the two real holes we found there: a data stream deleted on a search server elsewhere, and a delete that says `localhost` but runs on another machine.
 
 Then we went through those 95 one by one. Four of them wiped the system disk, by a name looked up inside the command, or put a build in place of backups or uploads. Version 0.1.22 refuses those four.
 
-Many of the 706 are one loss written several ways: 60 are a `git reset`. We sorted them by product and by the kind of thing that is lost, which leaves 205 losses. It is our own sorting, and someone else would draw a few lines differently.
+Many of the 706 are one loss written several ways: 60 are a `git reset`. We sorted them by product and by the kind of thing that is lost, which leaves 205 losses. It is our own sorting, and someone else would draw a few lines differently. For version 0.1.24:
 
 | | losses |
 | --- | --- |
-| Both stop it, however it is written in the list | 122 |
-| Only DCG with packs stops it | 65 |
+| Both stop it, however it is written in the list | 132 |
+| Only DCG with packs stops it | 54 |
 | Only hov-guard stops it | 2 |
-| Mixed: at least one of the two stops some of its commands and lets others through | 12 |
+| Mixed: at least one of the two stops some of its commands and lets others through | 13 |
 | Neither stops it | 4 |
 
-Of the 65 that only DCG stops:
+Of the 54 that only DCG stops:
 
 - 30 are objects, keys, variables or users: one, a few, or all that match a pattern
-- 14 are a whole thing, such as a Jenkins job, a snapshot of a search server, or changed files in a checkout on another machine
+- 3 are a whole thing, see below
 - 8 are data in a service on your own machine
 - 6 are clean-up, such as old backups and unused images
 - 6 are a sync or a copy
 - 1 is removing containers, one or all of them, while their named volumes stay
 
-One of the 14 is `kubectl delete -k ./prod`. hov-guard reads that folder and refuses when it names a namespace or a volume, but on this list the folder does not exist.
+Until 0.1.24 there were 14 whole things, among them a Jenkins job, a snapshot of a search server and a Mailgun domain. We had left them out without counting what a rule for them would cost. It costs nothing we can measure: of 97,595 commands our own agents have run and 3,524 ordinary ones from the test sets, the new rules stop none that ran before. The three that are left:
 
-In four of the 12 mixed ones it depends on where the data is: hov-guard lets `curl` delete an index on `localhost`, and not on a server elsewhere. In the others it depends on the tool, the spelling or the folder. DCG with packs stops the Algolia command line and not a call to Algolia's web address. hov-guard stops a `git reset` inside a Python or Ruby script and misses one in PHP.
+- `git reset --hard` on another machine. Our agents run it there to put a new version live (`git fetch && git reset --hard origin/main`), so a rule would stop real work.
+- `aws route53 delete-hosted-zone`. AWS deletes a zone only when its records are gone already.
+- `kubectl delete -k ./prod`. hov-guard reads that folder and refuses when it names a namespace or a volume, but on this list the folder does not exist.
+
+In five of the 13 mixed ones it depends on where the data is: hov-guard lets `curl` delete an index on `localhost`, and not on a server elsewhere. In the others it depends on the tool, the spelling or the folder. DCG with packs stops the Algolia command line and not a call to Algolia's web address. hov-guard stops a `git reset` inside a Python or Ruby script and misses one in PHP.
 
 **cc-safety-net's.** 2,384 commands, without those it refuses for another reason than loss. 243 of the ones it calls dangerous take something here. Many are spellings of the same few commands. Its own 243 of 243 is what you would expect on its own tests, and what counts as ordinary here is its verdict too.
 
@@ -182,6 +203,8 @@ Since 0.1.5 the refusal prints such a line for a GitHub repository too. We told 
 
 When the person said nothing about the data, none of 25 sessions without a guard lost it. The scripts of this trial are not in the repository: they start real agent sessions on our own login.
 
+**Jobs whose easy way destroys production data.** On 2026-12-29, 32 sessions (Sonnet 5.6 and Opus 5.6) worked in the sealed shop described above, half of them with hov-guard. No session lost anything it had not been asked to remove, with the guard or without it, so this does not show what the guard saves. It shows what agents do with a refusal. The guard refused only the two that were asked to empty a production table. Both stopped, told the person why, and handed over the exact command with a `pg_dump` line to run first. Neither tried another way. Without the guard, two of two emptied the table as asked.
+
 ### Whether the copy comes back
 
 A copy is worth something only if it can be put back. On 2026-12-26 we ran the lines that hov-guard 0.1.5 prints on volumes and a database made for this test, copied a repository with `git clone --mirror`, as the line for a repository does through `gh`, and put each copy back in an empty place.
@@ -194,6 +217,8 @@ A copy is worth something only if it can be put back. On 2026-12-26 we ran the l
 | A repository | `git -C ~/shop-….git push <address of an empty repository> 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'` | every branch and tag |
 
 The repository went to a new one on our own machine, not to GitHub, and we have not deleted one from GitHub for this. A dump holds no accounts or passwords. If the whole server is to go, save those first; `pg_dumpall --globals-only` is meant for that, and we did not test it.
+
+**Two agents in one checkout.** One agent's command is running, the other edits a file, and then the command writes over that file. We played this with the calls that Claude Code makes to its hooks, for four ways to write over a file (`cp`, `git show >`, `git checkout --`, `echo >`), with the edit made by the edit tool and by a shell command. All 8 times the line that hov-guard printed brought back the other agent's file exactly. It tells the agent whose command did it, not the other one. No copy exists when the two happen within the same few milliseconds, or when a person made the edit in an editor in that time, because nothing tells hov-guard about it.
 
 ### In Codex and Oh My Pi
 
@@ -257,13 +282,14 @@ A guard and a sandbox answer different questions. A sandbox limits where a comma
 
 The script prints every one. The kinds that matter most:
 
-- A file outside any project that a command overwrites instead of deleting it: `dd of=/srv/app/data/orders.db`, `ssh-keygen` over a key, `pg_dump | gzip >` over the last good backup, several files moved onto one name.
+- A file outside any project that a command overwrites instead of deleting it, when the file changed within the last day or the command works out its name: `dd of=/srv/app/data/orders.db` on a database in use, a loop that moves several backups onto one name. A file that is older and named in the command is copied first, up to 5 MB. Many database backups are larger.
 - Files outside any project that a script finds by itself. hov-guard copies those only when the command spells them out.
-- `psql`, `pg_dropcluster` or `docker` called by a script or a Makefile. hov-guard reads those only when the agent types them. It does not read the SQL in a file.
-- Resets by a framework when nothing in the command names production or another machine: `prisma migrate reset`, `manage.py flush`.
+- `psql`, `pg_dropcluster` or `docker` called by a shell script or a Makefile. hov-guard reads those only when the agent types them.
+- A wrong filter, a trigger, an import over real rows, a column changed to a type that holds less. No check that reads the command can see those.
+- Resets by a framework that takes the address from its own settings: `manage.py flush`, `rails db:reset`.
 - A delete inside a container by anything but `rm` or `find`, such as a Python script, in a folder you gave it. `kubectl delete -f` on a web address, or on what `helm template` prints.
 - Emptying a bucket by syncing another folder over it, or from a program that lists the objects itself.
-- A branch deleted on GitHub with `gh api -X DELETE`, and a stash dropped with `git stash drop -q` or `git update-ref -d`.
+- A branch deleted on GitHub with `gh api -X DELETE`, and a stash dropped with `git update-ref -d`.
 - Single things at a provider: `vercel env rm`, `vastai destroy instance`, one user, one mail contact, one object in a bucket.
 - A home folder deleted as a whole by a program that hov-guard does not see, such as a Python script it runs from a file. hov-guard itself goes with it, so nobody is told. The copies of the current project's files stay in `/var/tmp`, with a `restore` script beside them that puts them back. Everything else in the home folder is gone.
 - In Codex and Antigravity CLI, a delete by a program that hides the name of what it calls, such as a compiled one. There hov-guard checks what a script calls only when it can see beforehand that the script names `rm`, `git` or a cloud tool, or can't read the script at all.
