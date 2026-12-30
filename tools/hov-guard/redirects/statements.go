@@ -10,6 +10,16 @@ import (
 // dump has \restrict near its top since August 2025.
 var ownLine = regexp.MustCompile(`^\\(?:restrict|unrestrict|set|unset|echo|qecho|warn|timing|pset|x|t|a|encoding|if|elif|else|endif|d\w*)\b[^\\\n]*(?:\n|$)`)
 
+// copyLine copies rows between a table and a file of the client. It ends with its line, and
+// not at a semicolon. A query in it can do more than read, so that one is left alone.
+var (
+	copyLine = regexp.MustCompile(`(?i)^\\copy[ \t]+(?:\([ \t]*(?:select|table|values)\b|[\w."])`)
+	copyRows = regexp.MustCompile(`(?i)^\\copy[ \t]+[\w."]+[ \t]*(?:\([^)\n]*\))?[ \t]*from[ \t]+stdin(?:[\s;]|$)`)
+	lastRow  = regexp.MustCompile(`\n\\\.\r?(?:\n|$)`)
+	blank    = regexp.MustCompile(`^\s*(?:--|$)`)
+	copyMore = regexp.MustCompile(`^(?:[^;'"-]|-[^;'"-]|'[^']*'|"[^"]*")*;`) // psql sends the server what follows
+)
+
 // What a statement does to the data that is there.
 type loss int
 
@@ -118,6 +128,18 @@ func sqlLoss(text, tool string, strict bool) (found loss) {
 			stmt, text = append(stmt, text[:n]), text[n:]
 		case strict && tool == "psql" && len(stmt) == 0 && ownLine.MatchString(text): // \set ON_ERROR_STOP on
 			_, text, _ = strings.Cut(text, "\n")
+		case strict && tool == "psql" && len(stmt) == 0 && copyLine.MatchString(text):
+			line, rest, _ := strings.Cut(text, "\n")
+			if more := line[len(copyMore.FindString(line)):]; more != line && !blank.MatchString(more) {
+				return max(found, sqlLoss(more, tool, strict))
+			}
+			if copyRows.MatchString(line) { // they follow, up to a line with \.
+				rest = ""
+				if end := lastRow.FindStringIndex(text[len(line):]); end != nil {
+					rest = text[len(line)+end[1]:]
+				}
+			}
+			text = rest
 		case text[0] == '$' || text[0] == '\\' || text[0] == '[' || text[0] == ':':
 			return found
 		case sqlLetter(text[0]):
