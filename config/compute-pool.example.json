@@ -92,11 +92,12 @@
       "list_adapter": "aws",
       "tool": "aws --profile your-agent-profile",
       "regions": ["us-east-1", "us-west-2"],
+      "stop_expired": false,
       "rents": "EC2 machines, by hand",
       "allowed": "see the venue's terms",
       "credit": [],
       "missing": [],
-      "notes": "list_adapter: ls shows machines, disks, snapshots and the bill, and nothing here starts or ends them; leave regions out to read every region"
+      "notes": "list_adapter: ls shows machines, disks, snapshots and the bill; leave regions out to read every region. stop_expired: true lets label set an end on a machine and sweep --apply stop it past that end, never delete it"
     },
     {
       "name": "example-cloud",

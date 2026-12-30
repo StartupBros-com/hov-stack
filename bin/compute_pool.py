@@ -12,7 +12,8 @@
   ls               every billable machine, disk or job on the wired venues, with the
                    owner and expiry written on it at create time; UNLABELLED and
                    EXPIRED rows are flagged. A venue with "list_adapter": "aws" is listed too:
-                   its machines, disks and snapshots, read only, so `label` and `sweep` leave it alone
+                   its machines, disks and snapshots, read only. With "stop_expired": true, `label` works
+                   there and `sweep --apply` stops a machine past its end; its disks stay, and nothing is deleted
   prices           the cheapest live single-GPU offers on the wired venues (vast.ai
                    on-demand and interruptible floor, Nebius preemptible spot, Azure
                    Spot and pay-as-you-go list prices per GPU, with the vCPUs each size
@@ -42,7 +43,7 @@ instances, disks and jobs; compute-pool writes pool-owner=<owner>, pool-expires=
 seconds> and pool-session=<session>. Azure carries the same three as tags, on a
 resource group made for the rental ("pool-<owner>-<expires>", listed and swept as one
 row with everything in it) or on a VM, disk, snapshot or public IP outside such a
-group. A Modal app carries them in its name, pool-<owner>-<expires>-s<session>, which cannot
+group. AWS carries them as tags on the machine. A Modal app carries them in its name, pool-<owner>-<expires>-s<session>, which cannot
 change once it runs, so `label` refuses there. An owner is lowercase letters, digits and "-" (a
 campaign slug, or a session id). The session is the first 8 hex characters of the
 renting agent session's id (CLAUDE_CODE_SESSION_ID, else CODEX_COMPANION_SESSION_ID, else
@@ -129,7 +130,7 @@ NEBIUS_SESSION = "pool-session"
 MODAL_NAME = re.compile(r"pool-(.+)-(\d{10})(?:-s([0-9a-f]{8}))?")  # 10 digits: a date in a hand-made name is no expiry
 MODAL_MAX_CORES = 64  # physical cores one CPU container may ask for (docs, guide/resources, 2026-12-24)
 ADAPTERS = ("vast", "nebius", "azure", "colab", "modal", "kaggle")
-LIST_ADAPTERS = ("aws",)  # `ls` reads these; nothing here starts, labels or destroys anything there
+LIST_ADAPTERS = ("aws",)  # `ls` reads these. With "stop_expired": true, `label` works there too and `sweep` stops machines; it never deletes
 STATES = ("wired", "granted", "applied", "paid", "off")
 SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([kmgt]?)(i?b)?$", re.IGNORECASE)
 SIZE_UNITS = {"": 1, "k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40}
@@ -195,6 +196,8 @@ def load_pool():
             if v["list_adapter"] not in LIST_ADAPTERS or v.get("adapter") is not None or not isinstance(v.get("tool"), str):
                 raise UsageError(f"{where}: list_adapter must be {' or '.join(LIST_ADAPTERS)}, with a \"tool\" and without a rental adapter")
             v["adapter"] = None
+        if not isinstance(v.get("stop_expired", False), bool) or v.get("stop_expired") and not v.get("list_adapter"):
+            raise UsageError(f"{where}: \"stop_expired\" is true or false, on a venue with a list_adapter")
         adapter = v.get("adapter")
         if adapter is not None and adapter not in ADAPTERS:
             raise UsageError(f"{where}: adapter must be one of {', '.join(ADAPTERS)} or null")
@@ -1040,6 +1043,7 @@ def vast_balance_credits(venue, t):
 # tool runs `modal` signed in as the agents' token and takes `--exec CMD...`. An app has no labels
 # a listing shows, so owner, expiry and session are its name, given at `modal run --name`.
 AWS_LIVE = "pending,running,stopping,stopped"
+AWS_LATE = 86400  # an end further off than this lets a forgotten machine bill for days: `ls` says so, and `sweep --tell-idle` tells its chat
 AWS_READS = {
     "Reservations": ["ec2", "describe-instances", "--filters", f"Name=instance-state-name,Values={AWS_LIVE}"],
     "Volumes": ["ec2", "describe-volumes"],
@@ -1065,8 +1069,10 @@ def aws_tags(item):
     """(owner, expires, session, name) from the tags: ours, else a plain `owner` and an `expires` date."""
     tags = {t.get("Key"): t.get("Value") for t in item.get("Tags") or []}
     owner, expires = parse_nebius_labels(tags)
-    if expires is None and _is_date(tags.get("expires")):
+    if NEBIUS_EXPIRES not in tags and _is_date(tags.get("expires")):  # a pool-expires nobody can read is no reason to go by an older date
         expires = int(datetime.strptime(tags["expires"], "%Y-%m-%d").replace(tzinfo=UTC).timestamp()) + 86400  # that day included
+    if expires is not None and not 1_600_000_000 < expires < 253402300800:  # 0 for "never", 20270115, 24 hours, milliseconds: no end that is meant
+        expires = None
     return owner or tags.get("owner"), expires, parse_nebius_session(tags), tags.get("Name")
 
 
@@ -1100,15 +1106,80 @@ def aws_cpu(venue, region, machine):
     return max(points, key=lambda x: x["Timestamp"])["Average"] if points else None
 
 
+def aws_regions(venue):
+    if venue.get("regions"):
+        return venue["regions"]
+    answer = aws_read(venue, "us-east-1", "ec2", "describe-regions")
+    try:
+        return [r["RegionName"] for r in answer["Regions"]]
+    except (LookupError, TypeError) as exc:
+        raise RuntimeError(f"no list of regions in the answer ({type(exc).__name__}: {exc})") from exc
+
+
+def aws_ends_late(state, expires):
+    return bool(state == "running" and expires and expires - now() > AWS_LATE)
+
+
+def aws_machines(venue, states, rid=None, regions=None):
+    """(machines in one of `states`, errors), each as AWS has it now: what `label` and `sweep` need, without the price and the load."""
+    ask = ["ec2", "describe-instances", "--filters", f"Name=instance-state-name,Values={states}"] + ([f"Name=instance-id,Values={rid}"] if rid else [])
+
+    def read(region):
+        try:
+            found = []
+            for m in (m for group in aws_read(venue, region, *ask)["Reservations"] for m in group["Instances"]):
+                owner, expires, session, _ = aws_tags(m)
+                found.append({"venue": venue["name"], "kind": "vm", "id": m["InstanceId"], "where": region, "what": f"vm {m.get('InstanceType')}",
+                              "type": m["InstanceType"], "state": m["State"]["Name"], "owner": owner, "expires": expires, "session": session,
+                              "group": next((t.get("Value") for t in m.get("Tags") or [] if t.get("Key") == "aws:autoscaling:groupName"), None)})
+            return found, None
+        except RuntimeError as exc:
+            return [], str(exc)
+        except (LookupError, TypeError, AttributeError) as exc:
+            return [], f"{region}: unexpected answer ({type(exc).__name__}: {exc})"
+    with ThreadPoolExecutor(8) as ex:
+        answers = list(ex.map(read, regions or aws_regions(venue)))
+    return [m for found, _ in answers for m in found], [e for _, e in answers if e]
+
+
+class CannotStop(RuntimeError):
+    """No later sweep could stop this machine either."""
+
+
+def aws_order(venue, region, *args):
+    """aws_read, with CannotStop for an answer that stays the same: a one-time Spot machine, stop protection, a right that is missing."""
+    try:
+        return aws_read(venue, region, *args)
+    except RuntimeError as exc:
+        if re.search(r"\((UnsupportedOperation|OperationNotPermitted|UnauthorizedOperation|AccessDenied\w*)\)", str(exc)):
+            raise CannotStop(str(exc).rstrip(".")) from exc
+        raise
+
+
+def aws_stop(venue, r):
+    """Stop a machine: its disks stay and go on billing, and it can be started again. CannotStop when stopping would lose something
+    or AWS never does it for such a machine; RuntimeError for a failure the next sweep may not see."""
+    if r["group"]:
+        raise CannotStop(f"it is in the Auto Scaling group {r['group']}, which deletes a machine that stops")
+    answer = aws_order(venue, r["where"], "ec2", "describe-instance-types", "--instance-types", r["type"])
+    try:
+        wiped = answer["InstanceTypes"][0]["InstanceStorageSupported"]
+    except (LookupError, TypeError) as exc:
+        raise RuntimeError(f"AWS did not say whether a {r['type']} has disks of its own ({type(exc).__name__}: {exc})") from exc
+    if wiped is not False:
+        raise CannotStop(f"a {r['type']} has disks of its own, and AWS wipes them when the machine stops")
+    answer = aws_order(venue, r["where"], "ec2", "stop-instances", "--instance-ids", r["id"])
+    try:
+        state = next(x["CurrentState"]["Name"] for x in answer["StoppingInstances"] if x["InstanceId"] == r["id"])
+    except (LookupError, TypeError, StopIteration) as exc:
+        raise RuntimeError(f"AWS did not say whether it stops ({type(exc).__name__}: {exc})") from exc
+    if state not in ("stopping", "stopped"):
+        raise RuntimeError(f"AWS says it is {state}")
+
+
 def aws_resources(venue):
     """Machines, disks and snapshots in the venue's `regions`, or in every region the account has on."""
-    regions = venue.get("regions")
-    if not regions:
-        answer = aws_read(venue, "us-east-1", "ec2", "describe-regions")
-        try:
-            regions = [r["RegionName"] for r in answer["Regions"]]
-        except (LookupError, TypeError) as exc:
-            raise RuntimeError(f"no list of regions in the answer ({type(exc).__name__}: {exc})") from exc
+    regions = aws_regions(venue)
     found, errors, running = [], [], []
 
     def ask(fn, *args):
@@ -1147,6 +1218,7 @@ def aws_resources(venue):
                             spot = " Spot" if m.get("InstanceLifecycle") == "spot" else ""
                             state = (m.get("State") or {}).get("Name")
                             made = row("vm", region, m, m["InstanceId"], f"vm {m.get('InstanceType')}{spot}", state, m.get("LaunchTime"))
+                            made["ends_late"] = bool(venue.get("stop_expired")) and aws_ends_late(state, made["expires"])
                             if state == "running":
                                 running.append((made, ex.submit(ask, aws_rate, region, m), ex.submit(ask, aws_cpu, region, m)))
                 except (LookupError, TypeError, AttributeError) as exc:  # one odd row must not hide the other venues
@@ -2435,6 +2507,11 @@ BALANCE_ADAPTERS = {
 }
 
 
+def stop_venues(venues, only=None):
+    """The venues that are only read, but for the machines `sweep` may stop there."""
+    return [v for v in venues if v.get("stop_expired") and v.get("state") != "off" and only in (None, v["name"])]
+
+
 def gather(venues, only=None, listing=False):
     """Every resource on the wired venues, plus per-venue read errors."""
     rows, errors = [], []
@@ -2651,6 +2728,8 @@ def cmd_ls(args):
         if r.get("load_unreported") and r["threads_in_use"] is None:
             busy = "  load not reported"
             blind.append(r["id"])
+        if r.get("ends_late"):
+            when += ", so nothing stops it before then if it is forgotten"
         print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "
               f"owner {owner}{session}, {when}" + (f"  {early}" if (early := listing_ends_first(r.get("listing_ends"), r["expires"], r.get("switched_on"), bool(r.get("set")))) else ""))
     if burn:
@@ -2698,6 +2777,12 @@ def cmd_ls(args):
     return 1 if errors else 0
 
 
+def aws_tag_text(owner, expires, session=None):
+    """For `aws ec2 run-instances --tag-specifications`: the same tags on the machine and on its disks."""
+    tags = [{"Key": key, "Value": value} for key, _, value in (t.partition("=") for t in azure_tags(owner, expires, session))]
+    return json.dumps([{"ResourceType": kind, "Tags": tags} for kind in ("instance", "volume")], separators=(",", ":"))
+
+
 def cmd_stamp(args):
     owner = check_owner(args.owner)
     expires = now() + parse_ttl(args.ttl)
@@ -2711,10 +2796,11 @@ def cmd_stamp(args):
              # and Azure's group create is create-or-update; the tags, not the name, carry meaning
              "azure_group": f"pool-{owner}-{expires}-{secrets.token_hex(3)}",
              "azure_tags": "--tags " + " ".join(azure_tags(owner, expires, session)),
-             "modal_name": modal_name(owner, expires, session)}
+             "modal_name": modal_name(owner, expires, session),
+             "aws_tags": aws_tag_text(owner, expires, session)}
     if args.venue:
         # the label and nothing else, for --label "$(...)": pasting the whole report as a label cost a second rental
-        print({"vast": vast_label, "nebius": nebius_label_value, "modal": modal_name}[args.venue](owner, expires, session))
+        print({"vast": vast_label, "nebius": nebius_label_value, "modal": modal_name, "aws": aws_tag_text}[args.venue](owner, expires, session))
         return 0
     if args.json:
         print(json.dumps(lines, indent=1))
@@ -2733,6 +2819,7 @@ def cmd_stamp(args):
     print(f"  when the job ends: HOV_GUARD_REMOVE={group} az group delete --name {group} --yes --no-wait   (sweep deletes the group once expired)")
     print(f"modal run --detach --name {lines['modal_name']} job.py   (the name cannot change later: "
           "give --ttl more than the function's timeout=)")
+    print(f"aws ec2 run-instances ... --tag-specifications '{lines['aws_tags']}'")
     if not adapter_venues(venues):
         print("(no wired venues in the venue file; the flags above are still valid)")
     return 0
@@ -2800,7 +2887,31 @@ def _label_modal(venue, args, owner, expires):
                      f"It ends at its functions' own timeout; to end it now: {venue['tool']} app stop {args.id} --yes")
 
 
+def _label_aws(venue, args, owner, expires):
+    if not re.fullmatch(r"i-\w+", args.id):
+        return 1, None, f"label failed: {args.id!r} is no machine's id (i-0123abcd...)"
+    try:
+        found, errors = aws_machines(venue, AWS_LIVE, args.id)
+    except RuntimeError as exc:
+        found, errors = [], [str(exc)]
+    if not found:
+        return 1, None, f"label failed: {'; '.join(errors) or venue['name'] + ' has no machine ' + args.id + ' in the regions it lists'}"
+    m = found[0]
+    tags = azure_tags(owner, expires, m["session"] or session_token())  # one made by hand carries no session yet, and a message needs one
+    rc, out, err = run(tool_argv(venue) + ["ec2", "create-tags", "--resources", args.id, "--tags",
+                                           *("Key={},Value={}".format(*t.split("=", 1)) for t in tags), "--region", m["where"]])
+    if rc != 0:
+        return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
+    for _ in range(5):  # AWS can show the old tag for a moment, and a sweep that waits for this lock would go by it
+        seen, _ = aws_machines(venue, AWS_LIVE, args.id, [m["where"]])
+        if not seen or seen[0]["expires"] == expires:
+            break
+        time.sleep(LOOK_GAP / 20)
+    return 0, m["session"], None
+
+
 LABEL_ADAPTERS = {
+    "aws": _label_aws,
     "vast": _label_vast,
     "nebius": _label_nebius,
     "azure": _label_azure,
@@ -2813,10 +2924,12 @@ def cmd_label(args):
     owner = check_owner(args.owner)
     expires = now() + parse_ttl(args.ttl)
     _, venues = load_pool()
-    venue = adapter_venues(venues, args.venue)[0]
+    if any(v["name"] == args.venue and v.get("list_adapter") and not v.get("stop_expired") for v in venues):
+        raise UsageError(f'{args.venue} is only read here. "stop_expired": true on it in {pool_file()} lets `label` set an end there and `sweep` keep it')
+    venue = (stop_venues(venues, args.venue) or adapter_venues(venues, args.venue))[0]
     if venue["adapter"] == "kaggle":
         raise UsageError("Kaggle runs end at --timeout; there is no rental to label")
-    fn = _dispatch(LABEL_ADAPTERS, venue["adapter"], "label")
+    fn = _dispatch(LABEL_ADAPTERS, venue["adapter"] or venue["list_adapter"], "label")
     with label_lock():
         rc, session, err_msg = fn(venue, args, owner, expires)
     if rc != 0:
@@ -2952,7 +3065,8 @@ def tell_chat(session, subject, text):
 
 def tell_idle(rows, venues, send=False):
     """(running vast rentals that do nothing at this look, errors). With `send`, the load of each one is written down, and the chat
-    that rented an idle one gets a message, which also starts a chat that has ended. Nothing is ended here: only the chat knows
+    that rented an idle one gets a message, which also starts a chat that has ended. A message nobody will read is no error: the timer's
+    alert would page a person for it, without saying why. Nothing is ended here: only the chat knows
     whether work is about to start. On 2026-12-28 and 29, 63 of 64 new rentals were made by hand, where no set stops an idle
     machine, and one waited 48 minutes for a chat that was busy writing code."""
     on_vast = {v["name"]: v for v in venues if v["adapter"] == "vast"}
@@ -3009,12 +3123,13 @@ def tell_idle(rows, venues, send=False):
                 f"read it, and in two more looks {LOOK_GAP:g} seconds apart just now. If its next work starts within minutes, leave it. "
                 f"If not, bring home what is only there and end it: vastai destroy instance {r['id']} -y. This message is automatic "
                 "and needs no answer."))
-        if stored:  # else the next sweep tries again
-            spells[r["spell"]]["told"] = t
-            keep()
-        r["told"] = unread is None
-        if unread:
-            errors.append(f"{what} is idle since {since}, and nobody was told: {unread}")
+        spell = spells[r["spell"]]
+        if stored:
+            spell["told"] = t
+        spell["unsent"] = 0 if stored else (spell.get("unsent") or 0) + 1  # then the next sweep tries again
+        errors += unsendable(what, spell["unsent"], unread)
+        keep()
+        r["told"], r["untold"] = unread is None, unread and f"idle since {since}, and nobody was told: {unread}"
     return idle, errors
 
 
@@ -3046,13 +3161,122 @@ def recorded_use(dates):
             for owner, o in sorted(owners.items(), key=lambda i: -i[1]["paid"])]
 
 
+ODD = (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError, UsageError)  # UsageError: another run holds the lock
+
+
+def stop_expired(did, venues, only, grace, apply):
+    """Errors; `did` gets what was found and done, so that a fault halfway hides nothing. On the venues with "stop_expired", a running
+    machine `grace` past its own end is stopped, never deleted: its disks stay. Until 2026-12-30 such a machine ran until someone
+    looked, and one had an end eight days off."""
+    errors, orders = [], 0
+    for v in stop_venues(venues, only):
+        try:
+            rows, failed = aws_machines(v, "running")
+        except ODD as exc:
+            rows, failed = [], [str(exc) or type(exc).__name__]
+        errors += [f"{v['name']}: {e}" for e in failed]
+        for r in rows:
+            if r["owner"] is None or r["expires"] is None:
+                did["unlabelled"].append(r)
+                continue
+            if r["expires"] > now():
+                did["ends_late"] += [r] if aws_ends_late(r["state"], r["expires"]) else []
+                continue
+            if r["expires"] + grace > now():
+                did["in_grace"].append(r)
+                continue
+            did["past"].append(r)
+            if not apply:
+                continue
+            if orders:
+                time.sleep(0.5)  # as between two deletes: room for `label`
+            orders += 1
+            try:
+                with label_lock():  # as for a delete: only what is still past its end when it is read again
+                    current, failed = aws_machines(v, "running", r["id"], [r["where"]])
+                    if failed:
+                        raise RuntimeError(f"re-check failed, not stopped: {failed[0]}")
+                    if not current:
+                        did["kept"].append({**r, "result": "no longer running"})
+                    elif (current[0]["owner"], current[0]["expires"]) != (r["owner"], r["expires"]):
+                        did["kept"].append({**r, "result": "relabelled since the listing"})
+                    else:
+                        aws_stop(v, current[0])
+                        did["stopped"].append(r)
+            except CannotStop as exc:
+                did["cannot"].append({**r, "result": str(exc)})
+            except ODD as exc:
+                did["failed"].append({**r, "result": str(exc) or type(exc).__name__})
+    return errors
+
+
+def unsendable(what, times, why):
+    """An error at the second sweep in a row that could not send a message, and then once a day while it lasts."""
+    return [f"no message could be sent about {what} at {times} sweeps in a row: {why}"] if times % 96 == 2 else []
+
+
+def tell_ends(did, send):
+    """Errors. A machine past its end that cannot be stopped bills until a person ends it: that is an error, which raises the timer's
+    alert, once a day and not at every sweep. With `send`, its chat hears that often too, and the chat of a machine that ends more than
+    a day from now hears once for each end it set: until then nothing would stop a forgotten one."""
+    kept, t, errors = sets.root().parent / "aws-ends.json", int(now()), []
+    try:
+        before = json.loads(kept.read_text(encoding="utf-8")).items()
+    except (OSError, ValueError, AttributeError):
+        before = ()
+    said = {k: m for k, m in before if isinstance(m, dict) and _reading(m.get("at")) and (t - m["at"] < 7 * 86400 or (m.get("end") or 0) > t)}
+
+    def keep():
+        try:
+            sets.write_json(kept, said)
+        except OSError as exc:
+            errors.append(f"{kept} cannot be written, so no chat is told of an AWS machine's end: {exc}")
+            return False
+        return True
+    for kind, r in [("cannot", r) for r in did["cannot"]] + [("late", r) for r in did["ends_late"]]:
+        # a sweep by hand sends nothing, and must not use up the timer's alert and message
+        key, tell = f"{kind}{'' if send else ' by hand'} {r['venue']} {r['id']}", send and r["session"]
+        last = said.get(key) or {}
+        due = last.get("end") != r["expires"] or kind == "cannot" and t - last["at"] >= 86400
+        if kind == "late" and not tell or not due and not (tell and last.get("unsent")):
+            continue
+        said[key] = {"end": r["expires"], "at": t if due else last["at"]}
+        written = keep()  # first, or a full disk would send it at every sweep
+        name, owner = f"{r['venue']} {r['id']}", r["owner"] if OWNER.fullmatch(r["owner"]) else "NAME"
+        if kind == "cannot" and due:
+            errors.append(f"{name} ({r['what']}, owner {r['owner']}) is past its end and still bills, and nothing here can stop it: {r['result']}")
+        if not (tell and written):
+            continue
+        what = f"Your machine {name} ({r['what']}, {r['where']}, owner {r['owner']})"
+        move = f"compute-pool label {name} --owner {owner} --ttl 12h"
+        if kind == "cannot":
+            subject, text = f"Your machine {r['id']} is past its end and still bills", (
+                f"{what} was to end at {iso(r['expires'])}. It still runs and bills, and the clean-up cannot stop it: {r['result']}. Bring home "
+                f"what is only there and end it yourself, or set a new end: {move}. This message is automatic, comes once a day while it lasts, and needs no answer.")
+        else:
+            subject, text = f"Your machine {r['id']} ends only in {span(r['expires'] - t)}", (
+                f"{what} is labelled to end at {iso(r['expires'])}, {span(r['expires'] - t)} from now. The clean-up stops a machine soon after "
+                "its own end and not before, so if this one is forgotten it bills until then. It can never stop one-time Spot, a machine with stop "
+                "protection or in an Auto Scaling group, or one with disks of its own (i4i, g5): end such a machine yourself. If its work ends sooner, set the end you expect, "
+                f"and move it again when you need longer: {move}. If it needs all that time, leave it. This message is automatic, comes once "
+                "for each end you set, and needs no answer.")
+        stored, unread = tell_chat(r["session"], subject, text)
+        r["told"], r["untold"] = unread is None, unread and f"nobody was told: {unread}"
+        if not stored:  # the next sweep sends it again
+            said[key]["unsent"] = (last.get("unsent") or 0) + 1
+            errors += unsendable(name, said[key]["unsent"], unread)
+            keep()
+    return errors
+
+
 def cmd_sweep(args):
     grace = parse_grace(args.grace)
     _, venues = load_pool()
     if args.apply:
         sets.revive()
     may_wait(venues, VAST_LIST_WAIT)
-    rows, errors = gather(venues, args.venue)
+    rents = not (args.venue and stop_venues(venues, args.venue))  # that one has nothing to delete, no credit and no idle reading
+    rows, errors = gather(venues, args.venue) if rents else ([], [])
     may_wait(venues, LOCK_WAIT / 2)  # the re-checks hold the lock that `label` gives up on after LOCK_WAIT
     inventory_complete = not errors
     by_name = {v["name"]: v for v in venues}
@@ -3096,15 +3320,25 @@ def cmd_sweep(args):
                 rc, out, err = del_fn(v, r)
             (report["destroyed"] if rc == 0 else report["failed"]).append(
                 {**r, "result": "ok" if rc == 0 else (last_line(err) or last_line(out) or f"exit {rc}")})
+    stops = report["stops"] = {k: [] for k in ("past", "in_grace", "stopped", "kept", "failed", "cannot", "unlabelled", "ends_late")}
+    try:
+        unread = stop_expired(stops, venues, args.venue, grace, args.apply)
+        errors += unread
+        inventory_complete = inventory_complete and not unread
+        if args.apply:
+            errors += tell_ends(stops, send=args.tell_idle)
+    except ODD as exc:  # what was destroyed must still be reported
+        errors.append(f"machines that are only stopped could not all be looked at: {type(exc).__name__}: {exc}")
+        inventory_complete = False
     # after the deletes: reading a bill can take minutes, and must not hold one up
     report["credit_low"] = []
     try:
-        report["credit_low"], failed = credit_pages(venues, args.venue, send=args.apply)
+        report["credit_low"], failed = credit_pages(venues, args.venue, send=args.apply) if rents else ([], [])
         errors += failed
     except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError) as exc:  # what was destroyed must still be reported
         errors.append(f"the credit left could not be checked: {type(exc).__name__}: {exc}")
     report["idle"] = []
-    if args.tell_idle:
+    if args.tell_idle and rents:
         gone = {(r["venue"], r["id"]) for r in report["destroyed"]}
         try:
             report["idle"], failed = tell_idle([r for r in rows if (r["venue"], r["id"]) not in gone],
@@ -3115,7 +3349,7 @@ def cmd_sweep(args):
     if args.json:
         print(json.dumps(report, indent=1))
     else:
-        if inventory_complete and not expired and not in_grace and not with_keeper:
+        if inventory_complete and not (expired or in_grace or with_keeper or stops["past"] or stops["in_grace"]):
             print("No labelled resource is past its expiry.")
         for r in with_keeper:
             print(f"left to its set's keeper: {r['venue']} {r['kind']} {r['id']} ({r['what']}, set {r['set']}, expired {iso(r['expires'])})")
@@ -3135,16 +3369,37 @@ def cmd_sweep(args):
         for r in unlabelled:
             print(f"left alone, no owner/expiry label: {r['venue']} {r['kind']} {r['id']} ({r['what']}, {r['state']}); "
                   f"label it with `compute-pool label` or destroy it by hand")
+        for r in stops["past"] if not args.apply else ():
+            print(f"would stop, disks kept: {r['venue']} {r['kind']} {r['id']} ({r['what']}, {r['where']}, owner {r['owner']}, expired {iso(r['expires'])})")
+        for r in stops["in_grace"]:
+            print(f"inside the {args.grace} grace, left running for now: {r['venue']} {r['kind']} {r['id']} ({r['what']}, owner {r['owner']}, "
+                  f"expired {iso(r['expires'])}, stopped from {iso(r['expires'] + grace)})")
+        for r in stops["stopped"]:
+            print(f"stopped, disks kept and still billed: {r['venue']} {r['kind']} {r['id']} ({r['what']}, {r['where']}, owner {r['owner']}, "
+                  f"expired {iso(r['expires'])})")
+        for r in stops["kept"]:
+            print(f"left running: {r['venue']} {r['kind']} {r['id']}: {r['result']}")
+        for r in stops["failed"]:
+            print(f"FAILED to stop {r['venue']} {r['kind']} {r['id']}, which still bills: {r['result']}", file=sys.stderr)
+        for r in stops["cannot"]:
+            print(f"CANNOT be stopped from here, and still bills: {r['venue']} {r['kind']} {r['id']} ({r['what']}, {r['where']}, owner {r['owner']}, "
+                  f"expired {iso(r['expires'])}): {r['result']}. End it by hand" + (f", told chat {r['session']}" if r.get("told") else f", {r['untold']}" if r.get("untold") else ""))
+        for r in stops["unlabelled"]:
+            print(f"left alone, no owner/expiry label: {r['venue']} {r['kind']} {r['id']} ({r['what']}, {r['where']}, running); "
+                  "label it with `compute-pool label` or stop it by hand")
+        for r in stops["ends_late"]:
+            print(f"ends late: {r['venue']} {r['kind']} {r['id']} ({r['what']}, owner {r['owner']}) runs until {iso(r['expires'])}, "
+                  f"{span(r['expires'] - now())} from now" + (f", told chat {r['session']}" if r.get("told") else f", {r['untold']}" if r.get("untold") else "" if r["session"] else ", and its tags name no chat"))
         for r in report["credit_low"]:
             print(f"{'paged: ' if r['paged'] else ''}{r['text']}")
         for r in report["idle"]:
             print(f"idle at this look: {r['venue']} {r['id']} ({r['what']}, owner {r['owner']}, ${r['usd_per_hour'] or 0:.2f}/h)"
-                  + (f", told chat {r['session']}" if r.get("told") else ""))
-        if expired and not args.apply:
-            print("Dry run. Re-run with --apply to destroy the rows above.")
+                  + (f", told chat {r['session']}" if r.get("told") else f", {r['untold']}" if r.get("untold") else ""))
+        if (expired or stops["past"]) and not args.apply:
+            print("Dry run. Re-run with --apply to " + " and to ".join(["destroy the rows above"] * bool(expired) + ["stop the machines above"] * bool(stops["past"])) + ".")
         for e in errors:
             print(f"READ FAILED  {e}", file=sys.stderr)
-    return 1 if errors or report["failed"] else 0
+    return 1 if errors or report["failed"] or stops["failed"] else 0
 
 
 def _job_venues(only=None):
@@ -4000,7 +4255,7 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--owner", required=True)
     s.add_argument("--ttl", required=True, help="45m, 3h, 1h30m, 2d")
     form = s.add_mutually_exclusive_group()
-    form.add_argument("--venue", choices=("vast", "nebius", "modal"), help="print only that venue's label (Modal: the app name), for --label \"$(...)\"")
+    form.add_argument("--venue", choices=("vast", "nebius", "modal", "aws"), help="print only that venue's label (Modal: the app name; AWS: for --tag-specifications), for --label \"$(...)\"")
     form.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_stamp)
     s = sub.add_parser("label", help="write owner/expiry onto an existing machine")
@@ -4011,7 +4266,7 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--kind", choices=("instance", "disk"), default="instance",
                    help="Nebius only; an Azure id (group or resource) names its own kind")
     s.set_defaults(fn=cmd_label)
-    s = sub.add_parser("sweep", help="resources past their own expiry label; --apply destroys them")
+    s = sub.add_parser("sweep", help="resources past their own expiry label; --apply destroys them, or on AWS stops them")
     s.add_argument("--venue")
     s.add_argument("--apply", action="store_true")
     s.add_argument("--grace", default="0", help="leave a resource alone until this long past its expiry "
