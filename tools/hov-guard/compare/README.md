@@ -52,11 +52,11 @@ hov-guard does stop ordinary commands here: twelve, or about one in seven. Most 
 
 There are three sets, from 2026-12-29 and 30. Each was scored once, with a hov-guard frozen before anyone had read the set. After each one we read it and added rules, so the three rows are three versions of hov-guard.
 
-| | losses | hov-guard frozen | DCG + packs | ordinary commands | stopped by hov-guard | stopped by DCG + packs |
+| | losses | saved by hov-guard, frozen | saved by DCG + packs | ordinary commands | stopped by hov-guard | stopped by DCG + packs |
 | --- | --- | --- | --- | --- | --- | --- |
-| First set, nothing was lost | 94 | 39 | 46 | 49 | 1 | 17 |
-| Second set, nothing was lost | 87 | 45 | 47 | 49 | 2 | 18 |
-| Third set, nothing was lost | 87 | 48 | 41 | 48 | 3 | 20 |
+| First set | 94 | 39 | 46 | 49 | 1 | 17 |
+| Second set | 87 | 45 | 47 | 49 | 2 | 18 |
+| Third set | 87 | 48 | 41 | 48 | 3 | 20 |
 | Together | 268 | 132 | 134 | 146 | 6 | 55 |
 
 About half of these losses get past either guard. On losses the two are level: in the third set 16 were saved by hov-guard alone and 9 by DCG alone, and a difference like that can be chance. On ordinary work they are not level: hov-guard stopped 6 of 146 commands and DCG with packs 55. Version 0.1.23, which was out at the time, saved 38, 31 and 29.
@@ -98,7 +98,7 @@ Most of that is on purpose, to stay out of the way. If you want it refused, use 
 
 That lead comes from about fifty packs for single services: search engines, backup tools, clouds, GitLab, queues. They cost little on the everyday work above: DCG stops 18 of those 97 ordinary commands without any packs, and 27 with all of them. They cost more once an agent works with hosted services, where it goes from 1 of 80 to 24.
 
-Could we take only the best of those packs? We asked DCG about every command again with one pack on at a time. 65 packs stop none of the 97 everyday commands. Added to hov-guard they would bring this list from 487 to 659. On our other test sets they would catch 5 of the 95 losses hov-guard misses, and stop 34 more ordinary commands. Those 65 would also have stopped 2,667 of 97,250 commands our own agents have run. Picking single rules is cheaper: 69 of DCG's rules win something here and never fired on an ordinary command or on our own history. They would bring this list to 619, and catch 2 of the 95. So most of DCG's lead is on the list it was written with. We read what those rules and packs would add and fixed the two real holes we found there: a data stream deleted on a search server elsewhere, and a delete that says `localhost` but runs on another machine.
+Could we take only the best of those packs? We asked DCG about every command again with one pack on at a time. 65 packs stop none of the 97 everyday commands. Added to hov-guard 0.1.22 they would have brought this list from 487 to 659. On our other test sets they would catch 5 of the 95 losses hov-guard misses, and stop 34 more ordinary commands. Those 65 would also have stopped 2,667 of 97,250 commands our own agents have run. Picking single rules is cheaper: 69 of DCG's rules win something here and never fired on an ordinary command or on our own history. They would bring this list to 619, and catch 2 of the 95. So most of DCG's lead is on the list it was written with. We read what those rules and packs would add and fixed the two real holes we found there: a data stream deleted on a search server elsewhere, and a delete that says `localhost` but runs on another machine.
 
 Then we went through those 95 one by one. Four of them wiped the system disk, by a name looked up inside the command, or put a build in place of backups or uploads. Version 0.1.22 refuses those four.
 
@@ -282,7 +282,7 @@ A guard and a sandbox answer different questions. A sandbox limits where a comma
 
 The script prints every one. The kinds that matter most:
 
-- A file outside any project that a command overwrites instead of deleting it, when the file changed within the last day or the command works out its name: `dd of=/srv/app/data/orders.db` on a database in use, a loop that moves several backups onto one name. A file that is older and named in the command is copied first.
+- A file outside any project that a command overwrites instead of deleting it, when the file changed within the last day or the command works out its name: `dd of=/srv/app/data/orders.db` on a database in use, a loop that moves several backups onto one name. A file that is older and named in the command is copied first, up to 5 MB. Many database backups are larger.
 - Files outside any project that a script finds by itself. hov-guard copies those only when the command spells them out.
 - `psql`, `pg_dropcluster` or `docker` called by a shell script or a Makefile. hov-guard reads those only when the agent types them.
 - A wrong filter, a trigger, an import over real rows, a column changed to a type that holds less. No check that reads the command can see those.
