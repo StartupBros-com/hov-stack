@@ -2537,6 +2537,8 @@ class AwsListing(unittest.TestCase):
                 text = self.sweep("--apply", code=code, COMPUTE_POOL_NOW=str(NOW + int(hours * 3600)), **env)[1]
                 self.assertIn("CANNOT be deleted from here, and still bills: aws snapshot snap-1", text)
                 self.assertEqual("READ FAILED  aws snap-1 (snapshot of a 600 GiB disk, owner camp-a) is past its end" in text, code == 1, text)
+        for more, code in (((), 0), (("--tell-idle",), 1), (("--tell-idle",), 0)):
+            self.sweep("--apply", *more, code=code, COMPUTE_POOL_NOW=str(NOW + 25 * 3600), **env)  # by hand, then the timer
 
     def test_the_way_back_is_sent_again_until_it_arrives(self):
         self.copy()

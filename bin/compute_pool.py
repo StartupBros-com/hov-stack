@@ -3354,7 +3354,7 @@ def delete_copies(did, venues, only, grace, apply):
                 did[key].append({**r, "result": "a machine image of ours uses it" if key == "kept" else last_line(err) or f"exit {rc}"})
                 continue
             r["restore"] = (f"{v['tool']} ec2 restore-snapshot-from-recycle-bin --region {r['where']} --snapshot-id {r['id']} && "  # with a new end, or the next sweep deletes it again
-                            f"compute-pool label {r['venue']} {r['id']} --owner {r['owner'] if OWNER.fullmatch(r['owner']) else 'NAME'} --ttl 7d")
+                            f"compute-pool label {r['venue']} {r['id']} --owner {r['owner'] if OWNER.fullmatch(r['owner']) else 'restored'} --ttl 7d")
             did["deleted"].append(r)
     return errors
 
@@ -3370,17 +3370,27 @@ def tell_copies(did, send):
     except (OSError, ValueError, LookupError, TypeError, AttributeError):
         said, mail = {}, {}
     was = json.dumps([said, mail])
+
+    def keep():
+        nonlocal was
+        if json.dumps([said, mail]) != was:
+            was = json.dumps([said, mail])
+            try:
+                sets.write_json(kept, {"said": said, "mail": mail})
+            except OSError as exc:
+                errors.append(f"{kept} cannot be written, so what was said about AWS snapshots is not remembered: {exc}")
     for r in did["cannot"]:
-        key = f"{r['venue']} {r['id']}"
+        key = f"{r['venue']} {r['id']}{'' if send else ' by hand'}"  # a sweep by hand must not use up the timer's alert
         if key not in said:
             said[key] = t
-            errors.append(f"{key} ({r['what']}, owner {r['owner']}) is past its end and still bills: {r['result']}")
+            errors.append(f"{r['venue']} {r['id']} ({r['what']}, owner {r['owner']}) is past its end and still bills: {r['result']}")
     if send:
         rows = {f"{r['venue']} {r['id']}": r for r in did["deleted"] if r["session"]}
         for key, r in rows.items():
             mail[key] = {"to": r["session"], "until": t + r["bin_days"] * 86400, "times": 0, "subject": f"Your AWS snapshot {r['id']} was past its end and is deleted",
                          "text": f"The clean-up deleted {key} ({r['what']}, {r['where']}, owner {r['owner']}), which was to end at {iso(r['expires'])}. AWS keeps it until "
                                  f"{iso(t + r['bin_days'] * 86400)}. If you still need it, bring it back with a new end: {r['restore']}. This message is automatic and needs no answer."}
+        keep()  # before the first send, or a sweep that is cut off there loses the others
         for key, m in list(mail.items()):
             stored, unread = tell_chat(m["to"], m["subject"], m["text"])
             if key in rows:
@@ -3390,11 +3400,7 @@ def tell_copies(did, send):
             else:
                 m["times"] += 1
                 errors += unsendable(key, m["times"], unread)
-    if json.dumps([said, mail]) != was:
-        try:
-            sets.write_json(kept, {"said": said, "mail": mail})
-        except OSError as exc:
-            errors.append(f"{kept} cannot be written, so what was said about AWS snapshots is not remembered: {exc}")
+    keep()
     return errors
 
 
