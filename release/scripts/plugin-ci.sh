@@ -91,7 +91,12 @@ external="tests/plugins/$name/ci.sh"
 if [ -e "$external" ]; then
   if [ ! -x "$external" ]; then problem "$external exists but is not executable";
   elif (cd "$dir" && "$OLDPWD/$external"); then ok "$external passed"; else problem "$external failed"; fi
-elif [ "$name" = harness-optimizer ] || [ "$name" = papercut ]; then
+elif [ "$name" = harness-optimizer ]; then
   problem "missing $external"
+elif [ "$name" = papercut ]; then
+  # The release smoke test also builds a Papercut with just a bundled suite.
+  if [ -d "tests/plugins/$name" ] || [ ! -e "$dir/tests/ci.sh" ]; then
+    problem "missing $external"
+  fi
 fi
 exit "$failed"
