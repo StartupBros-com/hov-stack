@@ -61,6 +61,7 @@ MAX_CONTENTS_TRANSFER_BYTES = 64 * 1024 * 1024
 # 16 MiB until 2026-12-24, when it refused a 49 MB file that the limit above allows and named no way round
 DEFAULT_TRANSFER_BYTES = MAX_CONTENTS_TRANSFER_BYTES
 DEFAULT_POLL_INTERVAL_S = 5.0
+SIGN_ROOM_S = 900  # how long a signed URL outlives the job's own time limit
 CHECKPOINT_SAVE_EVERY_S = 900  # while a job runs, once it has put .complete beside its files
 NAMESPACE_COLAB = uuid.UUID("7f3b5f8e-52f8-4f58-92b1-9f31d21c7c41")
 
@@ -949,6 +950,9 @@ def submit_job(
     # Resolve streaming datasets & checkpoint metadata (no signed URLs persisted in bindings).
     dataset_specs = list(spec.get("datasets") or [])
     checkpoint_id = spec.get("checkpoint_id")
+    if checkpoint_id and timeout + SIGN_ROOM_S > colab_storage.MAX_SIGN_TTL_S:
+        raise ColabRefused(f"--checkpoint-id takes a --timeout of at most {(colab_storage.MAX_SIGN_TTL_S - SIGN_ROOM_S) // 60}m: "
+                           "the machine's permission to upload ends after 12 hours. Run it in parts: the next run goes on from the last save")
     checkpoint_gen = spec.get("checkpoint_gen")
     if checkpoint_gen and not checkpoint_id:
         raise ColabRefused("--checkpoint-gen requires --checkpoint-id")
@@ -1225,7 +1229,7 @@ def _mint_stream_plan(
     if not storage:
         raise ColabError("streaming storage configuration missing for job")
 
-    sign_ttl = min(max(int(binding["timeout"]) + 900, 1800), colab_storage.MAX_SIGN_TTL_S)
+    sign_ttl = min(max(int(binding["timeout"]) + SIGN_ROOM_S, 1800), colab_storage.MAX_SIGN_TTL_S)
     ds_urls: list[dict[str, Any]] = []
     for d in datasets:
         url = colab_storage.sign_object_url(storage, d["object_path"], method="GET", duration_s=sign_ttl)
@@ -1266,6 +1270,7 @@ def _mint_stream_plan(
             "checkpoint_id": ckpt_upload["checkpoint_id"],
             "generation": ckpt_upload["generation"],
             "object_path": ckpt_upload["object_path"],
+            "latest_at_start": ckpt_upload["latest_at_start"],
         }
         if ckpt_upload
         else None
@@ -1279,21 +1284,28 @@ def _keep_last_save(storage: dict[str, Any] | None, upload: dict[str, Any] | Non
         return None
     if not isinstance(receipt.get("checkpoint"), dict):
         receipt["checkpoint"] = {"checkpoint_id": upload["checkpoint_id"]}
+    again = f"; `compute-pool job-cancel {binding['id']}` tries again"
+    try:
+        if colab_storage.stat_object(storage, upload["object_path"]) is None:
+            return None
+    except (colab_storage.StorageError, colab_storage.StorageRefused, OSError, ValueError) as exc:
+        return scrub_text(f"whether it saved anything while it ran could not be looked up: {exc}") + again
     try:
         kept = colab_storage.commit_last_save(
             storage, upload["checkpoint_id"], generation=upload["generation"], object_path=upload["object_path"],
             job_id=binding["id"], attempt=binding["attempt"], runtime_id=receipt.get("runtime_id"),
+            latest_was=upload.get("latest_at_start"),
         )
     except (colab_storage.StorageError, colab_storage.StorageRefused, OSError, KeyError, ValueError) as exc:
         receipt["checkpoint"]["status"] = "commit_failed"
-        return scrub_text(f"its last save while it ran could not be kept: {exc}")
-    if kept is None:
-        return None
+        return scrub_text(f"its last save while it ran could not be kept: {exc}") + again
     receipt["checkpoint"].update(
         status="committed", from_a_save_while_running=True, committed_generation=kept["generation"], committed_sha256=kept["sha256"],
         committed_size_bytes=kept["size_bytes"], committed_file_count=kept["file_count"],
     )
-    return f"its last save while it ran is kept as {upload['checkpoint_id']} generation {kept['generation']}"
+    said = f"its last save while it ran is kept as {upload['checkpoint_id']} generation {kept['generation']}"
+    return said if kept["is_latest"] else (
+        f"{said}, but another job has committed since this one started, and the next run starts from that unless it is given --checkpoint-gen {kept['generation']}")
 
 
 def _mark_cancelled_unasked(receipt: dict[str, Any]) -> None:
@@ -1330,6 +1342,8 @@ def _execute_worker_payload(worker_payload: dict[str, Any]) -> dict[str, Any]:
         receipt["reason"] = f"failed to sign streaming URLs: {scrub_text(str(exc))}"
         _write_receipt(attempt, receipt)
         return receipt
+    if ckpt_upload_meta:  # for job-cancel, should this process be gone by then
+        _atomic_write_json(_attempt_dir(attempt) / "save.json", ckpt_upload_meta)
 
     # Pre-allocation durable lease entry BEFORE calling assign().
     upsert_lease(
@@ -1534,8 +1548,10 @@ def job_status(venue: dict[str, Any], key: str) -> dict[str, Any]:
         # Supervisor died unexpectedly; mark unknown and retain lease for reconcile/sweep.
         receipt["state"] = "unknown"
         receipt["reason"] = ("local colab supervisor process exited without writing terminal receipt; a machine it was "
-                             "granted shows in `compute-pool ls --venue colab`, and job-cancel releases it")
+                             "granted shows in `compute-pool ls --venue colab`, and job-cancel releases it and keeps its last save")
         _write_receipt(attempt, receipt)
+    if (receipt.get("checkpoint") or {}).get("status") == "pending" and receipt.get("state") not in ACTIVE_STATES and _worker_alive(receipt):
+        return {**receipt, "state": "stopping", "reason": "its checkpoint is being put away; a run started now would not find it"}
     return receipt
 
 
@@ -1588,7 +1604,7 @@ def job_result(venue: dict[str, Any], key: str, into: str | None = None) -> dict
     return res
 
 
-def job_cancel(venue: dict[str, Any], key: str) -> dict[str, Any]:
+def job_cancel(venue: dict[str, Any], key: str, *, storage: dict[str, Any] | None = None) -> dict[str, Any]:
     req_file = _request_path(key)
     if not req_file.is_file():
         return {"id": key, "owner": "colab", "state": "unknown", "reason": NO_JOB}
@@ -1660,6 +1676,12 @@ def job_cancel(venue: dict[str, Any], key: str) -> dict[str, Any]:
         if in_flight and attempt in get_leases():
             upsert_lease(attempt, {"status": "ambiguous", "expires": now_ts()})
 
+    if (receipt.get("checkpoint") or {}).get("status") != "committed":  # the worker died, or was stopped above, before it could
+        with contextlib.suppress(FileNotFoundError):
+            plan = json.loads((_attempt_dir(attempt) / "save.json").read_text(encoding="utf-8"))
+            kept = _keep_last_save(storage, plan, binding, receipt)
+            if kept:
+                receipt["reason"] = f"{receipt['reason']}; {kept}" if receipt.get("reason") else kept
     if receipt.get("state") in ACTIVE_STATES or receipt.get("state") == "unknown":
         receipt["state"] = "cancelled"
         receipt["finished_at"] = receipt.get("finished_at") or iso_utc()
@@ -1908,9 +1930,9 @@ def curl_get(url: str, dst: Path) -> None:
     if p.returncode != 0:
         raise RuntimeError(f"curl GET failed (exit {p.returncode}): {scrub(p.stderr or p.stdout)}")
 
-def curl_put(url: str, src: Path) -> None:
+def curl_put(url: str, src: Path, retries: int = 3, stall_s: int = 120) -> None:
     p = subprocess.run(
-        ["curl", "--fail", "--retry", "3", "--retry-delay", "2", "--silent", "--show-error", "-X", "PUT",
+        ["curl", "--fail", "--connect-timeout", "30", "--speed-limit", "1024", "--speed-time", str(stall_s), "--retry", str(retries), "--retry-delay", "2", "--silent", "--show-error", "-X", "PUT",
          "-H", "Content-Type: application/octet-stream", "--upload-file", str(src), url],
         capture_output=True,
         text=True,
@@ -1918,7 +1940,7 @@ def curl_put(url: str, src: Path) -> None:
     if p.returncode != 0:
         raise RuntimeError(f"curl PUT failed (exit {p.returncode}): {scrub(p.stderr or p.stdout)}")
 
-def package_dir_gz(src_dir: Path, dst_arc: Path) -> int:
+def package_dir_gz(src_dir: Path, dst_arc: Path, stop=None) -> int:
     def _reset(ti):
         ti.uid = 0
         ti.gid = 0
@@ -1927,13 +1949,15 @@ def package_dir_gz(src_dir: Path, dst_arc: Path) -> int:
         ti.mtime = 0
         return ti
     cnt = 0
-    with tarfile.open(dst_arc, "w:gz") as tf:
+    with tarfile.open(dst_arc, "w:gz", dereference=True) as tf:  # a hard link as a file: restoring refuses links
         for root, dirs, files in os.walk(src_dir):
             dirs.sort()
             files.sort()
             rp = Path(root)
             for fn in files:
                 fp = rp / fn
+                if stop and stop.is_set():
+                    raise RuntimeError("the job ended")
                 if fp.is_symlink() or not fp.is_file():
                     continue
                 rel = fp.relative_to(src_dir).as_posix()
@@ -2016,16 +2040,18 @@ def save_while_running(up):
             continue
         try:
             seen = ckpt_files()
-            if seen == sent or time.time() - max(m for _, _, m in seen) / 1e9 < quiet:
+            if len(seen) < 2 or seen == sent or time.time() - max(m for _, _, m in seen) / 1e9 < quiet:
                 continue
-            package_dir_gz(ckpt_out_dir, arc)
+            package_dir_gz(ckpt_out_dir, arc, stop=job_ended)
             if ckpt_files() != seen:  # it was written to meanwhile
                 continue
-            curl_put(up["put_url"], arc)
+            curl_put(up["put_url"], arc, retries=0, stall_s=int(min(60, max(3, every))))  # the job's end waits for it
             sent = seen
             saves["count"] += 1
             due = time.monotonic() + every
         except Exception as exc:  # the job goes on, and the next round tries again
+            if job_ended.is_set():
+                break
             saves["error"] = scrub(f"{type(exc).__name__}: {exc}")
             due = time.monotonic() + min(every, 60.0)
         finally:
@@ -2584,7 +2610,7 @@ def rpc_dispatch(
     if op == "result":
         return job_result(venue, str(payload["key"]), payload.get("into"))
     if op == "cancel":
-        return job_cancel(venue, str(payload["key"]))
+        return job_cancel(venue, str(payload["key"]), storage=storage)
     if op == "jobs":
         return {"jobs": list_jobs()}
     raise ColabRefused(f"unknown rpc op {op!r}")

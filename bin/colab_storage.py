@@ -756,6 +756,7 @@ def prepare_checkpoint_upload(
         "generation": generation,
         "object_path": object_path,
         "put_url": put_url,
+        "latest_at_start": (mf or {}).get("latest_generation"),
     }
 
 
@@ -772,10 +773,12 @@ def commit_checkpoint_generation(
     job_id: str,
     attempt: str,
     runtime_id: str | None,
+    latest_was: Any = ...,
 ) -> dict[str, Any]:
     """Independently verify uploaded checkpoint blob in GCS, then publish manifest.json.
 
-    Retains all previously committed generations in `generations[]`.
+    Retains all previously committed generations in `generations[]`. With `latest_was`, this one becomes the latest
+    only if that is still the latest: another job may have gone further meanwhile.
     """
     clean_id = validate_name(checkpoint_id, "checkpoint id")
     meta = stat_object(storage, object_path)
@@ -816,15 +819,18 @@ def commit_checkpoint_generation(
     # Replace only if exact same generation is idempotently re-committed; never drop prior generations.
     generations = [g for g in generations if g.get("generation") != generation]
     generations.append(entry)
+    latest = existing.get("latest_generation")
+    if latest_was is ... or latest in (latest_was, generation):
+        latest = generation
     manifest = {
         "schema_version": 1,
         "checkpoint_id": clean_id,
-        "latest_generation": generation,
+        "latest_generation": latest,
         "generations": generations,
         "updated_at": _iso_utc(),
     }
     write_json_object(storage, manifest_path, manifest)
-    return entry
+    return {**entry, "is_latest": latest == generation}
 
 
 def commit_last_save(
@@ -836,12 +842,11 @@ def commit_last_save(
     job_id: str,
     attempt: str,
     runtime_id: str | None,
-) -> dict[str, Any] | None:
-    """Commit what a machine uploaded while it ran and could not report. None when it uploaded nothing.
+    latest_was: str | None,
+) -> dict[str, Any]:
+    """Commit what a machine uploaded while it ran and could not report.
 
     It is copied first: a machine we lost touch with may be alive, and its URL still lets it write to object_path."""
-    if stat_object(storage, object_path) is None:
-        return None
     kept = f"{object_path.rsplit('/', 1)[0]}/kept.tar.gz"
     copy_object(storage, object_path, kept)
     with tempfile.TemporaryDirectory(prefix="hov-ckpt-kept-") as tdir:
@@ -856,6 +861,7 @@ def commit_last_save(
     return commit_checkpoint_generation(
         storage, checkpoint_id, generation=generation, object_path=kept, reported_sha256=sha, reported_md5_b64=md5_b64,
         reported_size_bytes=size, file_count=file_count, job_id=job_id, attempt=attempt, runtime_id=runtime_id,
+        latest_was=latest_was,
     )
 
 

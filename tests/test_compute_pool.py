@@ -3214,7 +3214,7 @@ class ComputePoolColabStreaming(unittest.TestCase):
         self.d = Path(self.temp.name)
         self.gcs_dir = self.d / "fake-gcs"
         self.gcs_dir.mkdir()
-        self.faults = {"tamper_get": False, "fail_put": False}
+        self.faults = {"tamper_get": False, "fail_put": False, "hang_puts": 0}
 
         gcs_base = os.path.normpath(str(self.gcs_dir.resolve()))
         faults = self.faults
@@ -3246,6 +3246,10 @@ class ComputePoolColabStreaming(unittest.TestCase):
             def do_PUT(self):
                 length = int(self.headers.get("Content-Length") or "0")
                 body = self.rfile.read(length) if length > 0 else b""
+                if faults["hang_puts"]:
+                    faults["hang_puts"] -= 1
+                    time.sleep(40)
+                    return
                 if faults["fail_put"]:
                     self.send_response(500)
                     self.end_headers()
@@ -3439,9 +3443,9 @@ class ComputePoolColabStreaming(unittest.TestCase):
         self.assertEqual((pull_old / "state.txt").read_text().strip(), "frozen-chart-payload:step1")
         self.assertFalse((pull_old / "extra.txt").exists())
 
-    def colab_job(self, key, script, vanish=None):
+    def colab_job(self, key, script, vanish=None, detach=False):
         p = self.run_cli(
-            "run", "--venue", "colab", "--key", key, "--mem", "2G", "--checkpoint-id", "long", "--json", "--", sys.executable, "-c",
+            "run", "--venue", "colab", "--key", key, "--mem", "2G", "--checkpoint-id", "long", "--json", *["--detach"] * detach, "--", sys.executable, "-c",
             "import os, time; from pathlib import Path; out = Path(os.environ['HOV_CHECKPOINT_OUT']); old = Path(os.environ['HOV_CHECKPOINT_IN'])\n" + script,
             extra_env={"COLAB_SAVE_EVERY_S": "1", **({"FAKE_COLAB_VANISH": str(vanish)} if vanish else {})},
         )
@@ -3461,16 +3465,70 @@ class ComputePoolColabStreaming(unittest.TestCase):
 
     def test_what_is_not_said_to_be_complete_or_is_being_written_is_not_saved(self):
         for key, script in (("no-word", "(out / 'step').write_text('7'); time.sleep(60)"),
+                            ("nothing-else", "(out / '.complete').touch(); time.sleep(60)"),
                             ("busy", "(out / '.complete').touch()\nwhile True: (out / 'step').write_text(str(time.time())); time.sleep(0.05)")):
             with self.subTest(key):
                 doc = self.colab_job(key, script, vanish=4)
                 self.assertEqual((doc["state"], doc["checkpoint"].get("committed_generation")), ("unknown", None), doc)
         self.assertNotIn("long", self.run_cli("checkpoint-ls").stdout)
 
+    def detached(self, key, script):
+        """A job that has made a save and still runs; returns its receipt's path."""
+        self.colab_job(key, "(out / 'step').write_text('1'); (out / 'same').hardlink_to(out / 'step'); (out / '.complete').touch()\n" + script, detach=True)
+        until = time.time() + 20
+        while not (found := list(self.gcs_dir.glob("checkpoints/long/gen-*/checkpoint.tar.gz"))) and time.time() < until:
+            time.sleep(0.05)
+        self.assertTrue(found, "no save arrived")
+        attempt = json.loads((self.state_dir / f"colab/requests/{key}.json").read_text())["attempt"]
+        return self.state_dir / f"colab/attempts/{attempt}/receipt.json"
+
+    def test_an_older_job_s_save_does_not_replace_what_a_newer_one_finished(self):
+        go = self.d / "go"
+        self.detached("older", f"while not Path({str(go)!r}).exists(): time.sleep(0.1)\n(out / '.complete').unlink(); raise SystemExit(3)")
+        newer = self.colab_job("newer", "(out / 'step').write_text('9')")["checkpoint"]["committed_generation"]
+        go.touch()
+        until = time.time() + 20
+        while (doc := json.loads(self.run_cli("job-status", "older", "--json").stdout))["state"] in ("starting", "running", "stopping") and time.time() < until:
+            time.sleep(0.2)
+        kept = doc["checkpoint"]["committed_generation"]
+        self.assertRegex(doc["reason"], f"another job has committed since.*--checkpoint-gen {kept}")
+        shown = json.loads(self.run_cli("checkpoint-show", "long", "--json").stdout)
+        self.assertEqual((shown["latest_generation"], {g["generation"] for g in shown["generations"]}), (newer, {newer, kept}))
+
+    def test_cancel_keeps_the_save_when_the_worker_is_gone(self):  # stopped by the cancel, or by a restart of this computer
+        receipt = self.detached("gone", "time.sleep(60)")
+        os.killpg(json.loads(receipt.read_text())["supervisor_pid"], signal.SIGKILL)
+        doc = json.loads(self.run_cli("job-cancel", "gone", "--json").stdout)
+        self.assertEqual((doc["state"], doc["checkpoint"]["status"]), ("cancelled", "committed"), doc)
+        self.assertIn("went on from 1 1", self.colab_job("gone-2", "print('went on from', (old / 'step').read_text(), (old / 'same').read_text())")["stdout"])
+
+    def test_an_upload_that_hangs_does_not_hold_up_the_end_for_long(self):
+        self.faults["hang_puts"] = 1
+        began = time.time()
+        doc = self.colab_job("hangs", "(out / 'step').write_text('1'); (out / '.complete').touch(); time.sleep(3); (out / 'step').write_text('2')")
+        self.assertLess(time.time() - began, 25)
+        self.assertEqual((doc["state"], doc["checkpoint"]["status"]), ("succeeded", "committed"), doc)
+
+    def test_a_job_is_not_over_until_its_checkpoint_is_put_away(self):
+        self.colab_job("over", "(out / 'step').write_text('1')")
+        path = next(self.state_dir.glob("colab/attempts/*/receipt.json"))
+        doc = json.loads(path.read_text())
+        sleeper = subprocess.Popen(["tail", "-f", "/dev/null", path])  # known by the attempt's id in its command line
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        doc["checkpoint"]["status"] = "pending"
+        path.write_text(json.dumps({**doc, "supervisor_pid": sleeper.pid}))
+        self.assertEqual(json.loads(self.run_cli("job-status", "over", "--json").stdout)["state"], "stopping")
+
+    def test_a_checkpoint_job_longer_than_its_links_is_refused(self):
+        p = self.run_cli("run", "--venue", "colab", "--key", "day", "--timeout", "20h", "--checkpoint-id", "long", "--json", "--", "true")
+        self.assertIn("at most 705m", p.stdout + p.stderr)
+
     def test_a_job_that_fails_after_a_good_save_keeps_it(self):
         doc = self.colab_job("fails", "(out / 'step').write_text('7'); (out / '.complete').touch(); time.sleep(4)\n"
                                       "(out / '.complete').unlink(); (out / 'step').write_text('half'); raise SystemExit(3)")
         self.assertEqual((doc["state"], doc["returncode"], doc["checkpoint"]["status"]), ("failed", 3, "committed"), doc)
+        self.assertNotIn("another job", doc["reason"])
         self.assertIn("went on from 7", self.colab_job("fails-2", "print('went on from', (old / 'step').read_text())")["stdout"])
 
     def test_dataset_sha256_mismatch_fails_closed_before_workload(self):
