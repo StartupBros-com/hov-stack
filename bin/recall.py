@@ -24,10 +24,10 @@ PLAIN_KEYS = {"text", "content", "command", "description", "prompt", "file_path"
 NOT_TYPED = ("This session is being continued", "Caveat:", "[Request interrupted", "hov restarted this finished session")
 WEIGHT = {"summary": 0.6, "note": 0.6, "user": 1.15}  # the record outranks a retelling of it
 ECHO_WEIGHT = 0.4  # an earlier lookup and what it printed: copies, never the source
-RUN = r"""(?:\w+=\S*\s+)*(?:timeout\s+\S+\s+)?(?:python3?\s+(?:-\w+\s+)*)?["']?(?:[\w.~${}/-]*/)?recall(?:\.py)?["']?\s"""
-RECALL_CALL = re.compile(r"(?:^|[;&|(\n])\s*" + RUN)
+RUN = r"""(?:\w+=\S*[ \t]+)*(?:timeout[ \t]+\S+[ \t]+)?(?:python3?[ \t]+(?:-\w+[ \t]+)*)?["']?(?:[\w.~${}/-]*/)?recall(?:\.py)?["']?\s"""
+RECALL_CALL = re.compile(r"(?:^|[;&|(\n])[ \t]*" + RUN)
 # The whole command is one lookup, so there is nothing else in it to find.
-ONLY_RECALL = re.compile(r"\s*(?:cd\s+\S+\s*&&\s*)?" + RUN + r"""(?:"[^"]*"|'[^']*'|[^"'`;&|<>()\n])*(?:2>(?:&1|/dev/null)\s*)?(?:\|\s*(?:head|tail)[\w\s-]*)?""")
+ONLY_RECALL = re.compile(r"(?:cd\s+\S+\s*&&\s*)?" + RUN + r"""(?:"[^"]*"|'[^']*'|[^"'`;&|<>()\n])*(?:2>(?:&1|/dev/null)\s*)?(?:\|\s*(?:head|tail)[\w\s-]*)?""")
 MAX_HITS_SCANNED = 400  # per block: one huge file dump must not make a lookup slow
 
 
@@ -44,17 +44,19 @@ def load_redact():
     return module.redact
 
 
-def leaves(x, key=None):
+def leaves(x, key="text"):
     if isinstance(x, str):
-        yield x if key is None or key in PLAIN_KEYS else f"{key}: {x}"
+        yield x if key in PLAIN_KEYS else f"{key}: {x}"
     elif isinstance(x, list):
         for y in x:
             yield from leaves(y, key)
     elif isinstance(x, dict):
-        named = x.get("name", x.get("key"))  # {"name": "API_TOKEN", "value": ...}
+        name = next((y for k, y in x.items() if k.lower() in ("name", "key") and isinstance(y, str)), key)
         for k, y in x.items():
-            if k not in SKIP_KEYS:
-                yield from leaves(y, named if k == "value" and isinstance(named, str) else k)
+            if k.lower() in ("value", "val"):  # {"name": "API_TOKEN", "value": ...} or {"password": {"value": ...}}
+                yield from leaves(y, name)
+            elif k not in SKIP_KEYS:
+                yield from leaves(y, key if k in PLAIN_KEYS else k)
 
 
 def find_transcript(env):
@@ -77,7 +79,8 @@ def typed(record, text):
         return False
     text = text.lstrip()
     if text.startswith("<"):  # the harness's own tags, a slash command the user typed, or markup they pasted
-        return bool(re.search(r"<command-args>\s*[^\s<]", text)) or isinstance(origin, dict)
+        command = text.startswith(("<command-name>", "<command-message>")) and re.search(r"<command-args>\s*[^\s<]", text)
+        return bool(command) or isinstance(origin, dict)
     return not text.startswith(NOT_TYPED)
 
 
@@ -134,7 +137,7 @@ def blocks(path, terms):
                 command = str(given.get("command", "")) if isinstance(given, dict) else ""
                 if RECALL_CALL.search(command):
                     lookups.add(str(b.get("id")))
-                    if ONLY_RECALL.fullmatch(command):
+                    if ONLY_RECALL.fullmatch(command.strip()):
                         continue  # the running command is in the transcript too, and would always find itself
                 text = "\n".join(leaves(given if is_call else b))
                 lowered = lower(text)

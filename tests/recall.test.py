@@ -58,7 +58,7 @@ class Recall(unittest.TestCase):
     def test_a_lookup_does_not_find_itself(self):
         self.write([user("our plan is alpha"), call("b", "cd /x && recall zzqq"), call("c", "python3 -B bin/recall.py -n 3 zzqq")])
         self.assertIn("nothing in this transcript", self.recall("zzqq").stdout)
-        for run in ("timeout 30 recall zzqq", "X=1 recall zzqq", '"$HOME/.local/bin/recall" zzqq', "recall 'zzqq (a|b)' 2>&1 | head -20"):
+        for run in ("timeout 30 recall zzqq", "X=1 recall zzqq", '"$HOME/.local/bin/recall" zzqq', "recall 'zzqq (a|b)' 2>&1 | head -20", "recall zzqq\n"):
             self.write([call("d", run)])
             self.assertIn("nothing in this transcript", self.recall("zzqq").stdout, run)
 
@@ -85,7 +85,8 @@ class Recall(unittest.TestCase):
     def test_a_typed_command_and_pasted_markup_are_the_users_words(self):
         tag = "<command-name>/goal</command-name><command-args>{}</command-args>"
         self.write([user(tag.format("never email")), user(tag.format("") + " never email"), user("<div>never email</div>"),
-                    user("<div>never email</div> pasted", origin={"kind": "human"}), user(tag.format("never email, a skill"), isMeta=True)])
+                    user("<div>never email</div> pasted", origin={"kind": "human"}), user(tag.format("never email, a skill"), isMeta=True),
+                    user("<local-command-stdout>" + tag.format("never email") + "</local-command-stdout>")])
         out = self.recall("-u", "-n", "20", "never email").stdout
         self.assertEqual(sorted(int(x.split("]")[0]) for x in out.split("line ")[1:]), [1, 4], out)
 
@@ -113,7 +114,8 @@ class Recall(unittest.TestCase):
     def test_a_credential_known_only_by_its_key_is_masked(self):
         value = "a1B2" * 8
         for fields in ({"api_key": value}, {"password": value}, {"headers": {"x-api-key": value}}, {"env": {"TOKEN": value, "AWS_SECRET_ACCESS_KEY": value}},
-                       {"password": [value]}, {"env": [{"name": "API_TOKEN", "value": value}]}):
+                       {"password": [value]}, {"env": [{"name": "API_TOKEN", "value": value}]}, {"env": [{"Name": "API_TOKEN", "Value": value}]},
+                       {"password": {"value": value}}, {"password": {"text": value}}, {"token": [{"content": [{"text": value}]}]}):
             made = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "X", "input": {"q": "zebra", **fields}}]}}
             for record in (made, result("a", [{"type": "text", "text": "zebra"}, fields])):
                 self.write([record])
@@ -166,6 +168,12 @@ class Recall(unittest.TestCase):
         t = time.monotonic()
         self.assertIn("/opt/needle.cfg", self.recall("needle").stdout)
         self.assertLess(time.monotonic() - t, 10)
+
+    def test_a_large_command_is_quick(self):
+        self.write([call("a", "a=1\n" * 40000 + "\n" * 40000 + "echo needle")])
+        t = time.monotonic()
+        self.assertIn("needle", self.recall("needle").stdout)
+        self.assertLess(time.monotonic() - t, 5)
 
 
 if __name__ == "__main__":
