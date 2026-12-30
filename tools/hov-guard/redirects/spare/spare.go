@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -720,7 +721,7 @@ func place(store string, ev Event, top string) string {
 // each with those names: "." for all of it. What is gone counts while there are copies.
 func places(store string, ev Event) map[string][]string {
 	found := map[string][]string{}
-	if !removing.MatchString(ev.Command) || !filepath.IsAbs(ev.Cwd) {
+	if !filepath.IsAbs(ev.Cwd) {
 		return found
 	}
 	home, _ := os.UserHomeDir()
@@ -728,7 +729,18 @@ func places(store string, ev Event) map[string][]string {
 		_, err := os.Lstat(filepath.Join(place(store, ev, top), "files"))
 		return err == nil
 	}
-	for _, path := range ev.doomed() {
+	var paths []string
+	if removing.MatchString(ev.Command) {
+		paths = ev.doomed()
+	}
+	doomed := len(paths)
+	for i, path := range append(paths, ev.written()...) {
+		if i >= doomed { // a file that nobody has touched for a day: an old backup, a letter
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() || printed[filepath.Ext(path)] || time.Since(info.ModTime()) < 24*time.Hour && !copied(filepath.Dir(path)) {
+				continue
+			}
+		}
 		if is, _ := scratch(path); is || path == "/" || path == home || strings.HasPrefix(home, path+"/") || rebuilt(filepath.Base(path)) || inside(path, home) {
 			continue
 		}
@@ -746,6 +758,9 @@ func places(store string, ev Event) map[string][]string {
 	}
 	return found
 }
+
+// printed are files that a program writes anew each time.
+var printed = map[string]bool{".log": true, ".out": true, ".err": true, ".tmp": true, ".lock": true}
 
 // isCheckout reports whether a folder is the top of one. An empty .git, which some sandboxes
 // leave behind, does not make it one.
@@ -1430,10 +1445,38 @@ func erased(was, is []byte, command string, after bool) (took, sure bool) {
 		if bytes.Equal(was, is) {
 			return false, false
 		}
-		return true, len(is) < len(was)/2 || after && destroys.MatchString(command)
+		return true, len(is) < len(was)/2 || after && (destroys.MatchString(command) || emptied(was, is))
 	}
 	lines := without(was, nil)
 	return len(without(was, is))*2 > len(lines), true
+}
+
+// emptied reports a SQLite file that no longer has most of the text that its rows had. The
+// file does not shrink when rows go, and the order of what is left can change.
+func emptied(was, is []byte) bool {
+	const wide, bits = 8, 24
+	if !bytes.HasPrefix(was, []byte("SQLite format 3\x00")) {
+		return false
+	}
+	slot := func(text []byte) uint64 { return binary.LittleEndian.Uint64(text) * 0x9E3779B97F4A7C15 >> (64 - bits) }
+	seen := make([]bool, 1<<bits)
+	for i := 0; i+wide <= len(is); i++ {
+		seen[slot(is[i:])] = true
+	}
+	all, gone, run := 0, 0, 0
+	for i, letter := range was {
+		if letter < ' ' || letter == 0x7f {
+			run = 0
+			continue
+		}
+		if run++; run%wide == 0 {
+			all++
+			if !seen[slot(was[i+1-wide:])] {
+				gone++
+			}
+		}
+	}
+	return gone*2 > all
 }
 
 // undone reports an edit that is not committed and that a file has lost: lines that it had added
@@ -1567,7 +1610,10 @@ func read(path string) ([]byte, error) {
 // held reports the versions that are still to be had: Git leads to the content, as after a
 // commit or a stash, or the checkout a worktree belongs to has the same file.
 func (c *checkout) held(lost []loss) map[string]bool {
-	have := map[string]bool{}
+	have, absent := map[string]bool{}, map[string]bool{}
+	for _, one := range lost {
+		absent[one.path] = one.gone
+	}
 	var ask []string
 	var plain [][]byte // the same with the line ends that Git keeps, when they differ
 	var paths strings.Builder
@@ -1631,7 +1677,13 @@ func (c *checkout) held(lost []loss) map[string]bool {
 	}
 	for _, line := range lines("", "ls-files", "-s") {
 		if part := strings.Fields(line); len(part) > 1 {
+			// A file that is gone and was only staged would be missing from what comes back.
+			gone := slices.DeleteFunc(slices.Clone(left[part[1]]), func(path string) bool { return !absent[path] })
 			take(part[1])
+			for _, path := range gone {
+				delete(have, path)
+				left[part[1]] = append(left[part[1]], path)
+			}
 		}
 	}
 	if len(left) == 0 {

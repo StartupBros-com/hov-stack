@@ -173,6 +173,56 @@ func (p part) expands() bool {
 // doomed are the paths that the deleting parts of a command spell out. When one has a name
 // from a variable or a pipe, the paths that could be in there count too.
 func (ev Event) doomed() (paths []string) {
+	return ev.paths(func(one part) (string, bool) { return one.text, removing.MatchString(one.text) })
+}
+
+// written are the files a command writes over, and others that stand where such a name does.
+func (ev Event) written() (paths []string) {
+	return ev.paths(func(one part) (string, bool) {
+		var to []string
+		for _, m := range redirected.FindAllStringSubmatch(one.text, -1) {
+			to = append(to, m[1])
+		}
+		given := arguments(one.call)
+		for len(given) > 1 && (given[0] == "sudo" || given[0] == "env" || strings.HasPrefix(given[0], "-")) {
+			given = given[1:]
+		}
+		if len(given) > 1 {
+			rest := given[1:]
+			switch name := filepath.Base(given[0]); {
+			case name == "cp" || name == "mv" || name == "install":
+				last := rest[len(rest)-1]
+				to = append(to, last)
+				for _, from := range rest[:len(rest)-1] {
+					to = append(to, filepath.Join(last, filepath.Base(from)))
+				}
+			case name == "tee" && !slices.Contains(rest, "-a") && !slices.Contains(rest, "--append"),
+				name == "sed" && slices.ContainsFunc(rest, func(arg string) bool { return strings.HasPrefix(arg, "-i") || strings.HasPrefix(arg, "--in-place") }):
+				to = append(to, rest...)
+			default:
+				for i, arg := range rest {
+					if name, value, ok := strings.Cut(arg, "="); ok && (name == "--file" || name == "--output" || name == "of") {
+						to = append(to, value)
+					} else if i > 0 && writesTo[rest[i-1]] {
+						to = append(to, arg)
+					}
+				}
+			}
+		}
+		for i, name := range to {
+			to[i] = "'" + strings.Trim(name, `"'`) + "'"
+		}
+		return strings.Join(to, " "), len(to) > 0
+	})
+}
+
+var (
+	redirected = regexp.MustCompile(`(?:^|[^>&<=-])>\|?[ \t]*("[^"\n]+"|'[^'\n]+'|[^\s;&|<>()"']+)`)
+	writesTo   = map[string]bool{"-f": true, "-o": true, "-O": true, "--file": true, "--output": true}
+)
+
+// paths are those named in the parts of a command that count, wherever it is by then.
+func (ev Event) paths(counts func(part) (text string, does bool)) (paths []string) {
 	in, unknown := []string{ev.Cwd}, false // the folders it goes through
 	named := func(text string) (paths []string) {
 		for _, word := range words(text) {
@@ -204,9 +254,11 @@ func (ev Event) doomed() (paths []string) {
 				}
 				in = append(in, dir)
 			}
-		case removing.MatchString(one.text):
-			paths = append(paths, named(one.text)...)
-			unknown = unknown || one.expands()
+		default:
+			if text, does := counts(one); does {
+				paths = append(paths, named(text)...)
+				unknown = unknown || one.expands()
+			}
 		}
 	}
 	if unknown {

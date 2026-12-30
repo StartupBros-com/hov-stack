@@ -2919,3 +2919,90 @@ func TestALongCommand(t *testing.T) {
 		}
 	})
 }
+
+// A file that was only staged comes back with the others: the index still has it, and nobody
+// looks there.
+func TestAStagedFileThatIsGone(t *testing.T) {
+	top := shop(t)
+	put(t, top, "new.ts", "export const fresh = 1\nexport const more = 2\n")
+	shell(t, top, "git add new.ts")
+	clean := filepath.Join(t.TempDir(), "clean")
+	shell(t, top, "git worktree add -q --detach "+clean+" HEAD")
+	said := around(t, "s", top, "cd "+top+" && for f in $(ls -A); do [ $f = .git ] || rm -rf $f; done; cp -r "+clean+"/[a-z]* .")
+	if !strings.Contains(said, "restore") {
+		t.Fatalf("said %q", said)
+	}
+	restore(t, said)
+	if text, _ := os.ReadFile(filepath.Join(top, "new.ts")); !strings.Contains(string(text), "fresh") {
+		t.Errorf("new.ts did not come back: %q", said)
+	}
+}
+
+// Rows that go from a SQLite file leave it as long as it was.
+func TestRowsGone(t *testing.T) {
+	database := func(rows ...string) string {
+		page := []byte("SQLite format 3\x00" + strings.Repeat("\x00", 84))
+		for i, row := range rows {
+			page = append(page, byte(i), 3, 1)
+			page = append(page, row...)
+			page = append(page, 0)
+		}
+		return string(append(page, make([]byte, 8192-len(page))...))
+	}
+	rows := []string{"CREATE TABLE notes(id, body)", "call the dentist on Monday", "the code for the gate is 4417", "ask Ana about the lease", "a second list of things"}
+	redacted := []string{rows[0], "redacted", "redacted", "redacted", "redacted"}
+	for want, is := range map[string][]string{
+		"told":   redacted,
+		"none":   {rows[0]},
+		"silent": {rows[0], rows[4], rows[3], rows[2], rows[1], "and one more"},
+		"one":    {rows[0], rows[1], rows[3], rows[4]},
+	} {
+		top := shop(t)
+		put(t, top, "data/notes.db", database(rows...))
+		next := filepath.Join(filepath.Dir(top), "next.db")
+		put(t, filepath.Dir(top), "next.db", database(is...))
+		said := around(t, "s", top, "cat "+next+" >data/notes.db")
+		if (want == "told" || want == "none") != strings.Contains(said, "notes.db") {
+			t.Errorf("%s: said %q", want, said)
+		}
+	}
+}
+
+// Outside any checkout: an old file that a command writes over.
+func TestAnOldFileWrittenOver(t *testing.T) {
+	const old = "the first line of an old backup\nand its second line\nand a third\n"
+	for command, told := range map[string]bool{
+		"echo new >DIR/backup.sql":                              true,
+		"echo new | tee DIR/backup.sql >/dev/null":              true,
+		"printf 'x\\n' >DIR/n.sql; cp DIR/n.sql DIR/backup.sql": true,
+		"cd DIR && sed -n -i 's/x/y/' backup.sql":               true,
+		"sort -o DIR/backup.sql /dev/null":                      true,
+		"echo more >>DIR/backup.sql":                            false,
+		"sed -i 's/third/last/' DIR/backup.sql":                 false,
+		"cat DIR/backup.sql >DIR/copy.sql":                      false,
+		"echo new >DIR/run.log":                                 false,
+		"echo new >DIR/today.sql":                               false,
+	} {
+		top := shop(t)
+		dir := filepath.Join(filepath.Dir(top), "backups")
+		for _, name := range []string{"backup.sql", "run.log", "today.sql"} {
+			put(t, dir, name, old)
+			if when := time.Now().Add(-72 * time.Hour); name != "today.sql" {
+				if err := os.Chtimes(filepath.Join(dir, name), when, when); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir))
+		if (said != "") != told {
+			t.Errorf("%s: said %q", command, said)
+			continue
+		}
+		if told {
+			restore(t, said)
+			if text, _ := os.ReadFile(filepath.Join(dir, "backup.sql")); string(text) != old {
+				t.Errorf("%s: came back as %q", command, text)
+			}
+		}
+	}
+}
