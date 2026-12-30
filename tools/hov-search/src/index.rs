@@ -1,4 +1,4 @@
-//! Tantivy lexical index engine (`tantivy-1`), exact `fmt3` word-order proximity reranker
+//! Tantivy lexical index engine (`tantivy-2`), exact `fmt3` word-order proximity reranker
 //! over native `WithFreqsAndPositions` postings, fast-field session/file grouping collectors,
 //! retained `IndexHandle` for sub-20ms resident search, and drop-in backend CLI compatibility.
 
@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,7 +19,7 @@ use tantivy::directory::{Directory, MmapDirectory};
 use tantivy::postings::Postings;
 use tantivy::query::{
     AllQuery, BooleanQuery, ConstScoreQuery, DisjunctionMaxQuery, EmptyQuery, Occur, PhraseQuery,
-    Query, TermQuery, TermSetQuery,
+    Query, RangeQuery, TermQuery, TermSetQuery,
 };
 use tantivy::schema::{
     Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value, FAST, STORED, STRING,
@@ -32,7 +33,9 @@ use tantivy::{
 
 use crate::query_parser::{lex_query, parse_query, CompiledGlob, Expr};
 
-pub const FORMAT_TAG: &str = "tantivy-1";
+/// Bumped when stored documents change shape: an index of another format is built again.
+/// `tantivy-2` added each message's own time (`ts`).
+pub const FORMAT_TAG: &str = "tantivy-2";
 pub const STALE_EXIT: i32 = 4;
 const PREV_CHARS: usize = 200;
 const MAX_TOKEN_BYTES: usize = 256;
@@ -123,6 +126,7 @@ pub struct Fields {
     pub prefix: Field,
     pub session: Field,
     pub preview: Field,
+    pub ts: Field,
 }
 
 fn build_schema() -> (Schema, Fields) {
@@ -138,6 +142,7 @@ fn build_schema() -> (Schema, Fields) {
     let prefix = sb.add_text_field("prefix", FAST);
     let session = sb.add_text_field("session", FAST | STORED);
     let preview = sb.add_text_field("preview", STORED);
+    let ts = sb.add_i64_field("ts", FAST);
     (
         sb.build(),
         Fields {
@@ -147,6 +152,7 @@ fn build_schema() -> (Schema, Fields) {
             prefix,
             session,
             preview,
+            ts,
         },
     )
 }
@@ -159,6 +165,7 @@ fn fields_from_schema(schema: &Schema) -> tantivy::Result<Fields> {
         prefix: schema.get_field("prefix")?,
         session: schema.get_field("session")?,
         preview: schema.get_field("preview")?,
+        ts: schema.get_field("ts")?,
     })
 }
 
@@ -219,7 +226,7 @@ pub fn inspect_format(dir: &Path) -> io::Result<FormatCheck> {
 }
 
 /// Drop-in compatibility check matching `session-index-tantivy`: exits with `STALE_EXIT` (4)
-/// when the directory contains a non-`tantivy-1` format.
+/// when the directory contains another format than `FORMAT_TAG`.
 pub fn check_format_or_exit(dir: &Path) -> io::Result<bool> {
     match inspect_format(dir)? {
         FormatCheck::Empty => Ok(false),
@@ -293,6 +300,15 @@ pub struct RawHit {
     pub line: usize,
     pub block: usize,
     pub preview: String,
+    /// When the message was written, in Unix seconds; 0 when its transcript does not say.
+    pub ts: i64,
+}
+
+/// Unix seconds, both ends included; `None` leaves that end open.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TimeWindow {
+    pub since: Option<i64>,
+    pub until: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -425,19 +441,21 @@ impl IndexHandle {
         limit: usize,
         group_by: &str,
     ) -> tantivy::Result<(Vec<RawHit>, bool)> {
-        self.search_raw_filtered(query, limit, group_by, None)
+        self.search_raw_filtered(query, limit, group_by, None, TimeWindow::default())
     }
 
     /// Execute a lexical (+ proximity-first) query with an optional fast-field `file`
     /// allow/deny filter pushed directly into Tantivy (via inverted-index `TermSetQuery`
     /// intersection for selective allow-lists `<= 512` files, or per-segment fast-field
-    /// ordinal bitsets for broad allow-lists and deny-lists).
+    /// ordinal bitsets for broad allow-lists and deny-lists). `window` keeps only messages
+    /// written inside it, so a group's best hit is its best one inside the window.
     pub fn search_raw_filtered(
         &self,
         query: &str,
         limit: usize,
         group_by: &str,
         file_filter: Option<&FileFilter>,
+        window: TimeWindow,
     ) -> tantivy::Result<(Vec<RawHit>, bool)> {
         const TERM_SET_FILTER_MAX: usize = 512;
         if limit == 0 {
@@ -485,6 +503,21 @@ impl IndexHandle {
                 )
             }
             other => (compiled, other),
+        };
+        let effective: Box<dyn Query> = if window.since.is_none() && window.until.is_none() {
+            effective
+        } else {
+            // From 1, not 0: a message without a time is in no window.
+            let from = Term::from_field_i64(self.fields.ts, window.since.unwrap_or(1).max(1));
+            let to = window.until.map(|t| Term::from_field_i64(self.fields.ts, t));
+            let in_window = RangeQuery::new(
+                Bound::Included(from),
+                to.map_or(Bound::Unbounded, Bound::Included),
+            );
+            Box::new(BooleanQuery::new(vec![
+                (Occur::Must, effective),
+                (Occur::Must, Box::new(ConstScoreQuery::new(Box::new(in_window), 0.0))),
+            ]))
         };
 
         let prox_cfg = ProxConfig::from_env();
@@ -620,11 +653,18 @@ fn materialize_hits(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let ts = searcher
+            .segment_reader(addr.segment_ord)
+            .fast_fields()
+            .i64("ts")?
+            .first(addr.doc_id)
+            .unwrap_or(0);
         out.push(RawHit {
             file,
             line,
             block,
             preview,
+            ts,
         });
     }
     Ok(out)
@@ -636,6 +676,8 @@ struct InputDoc {
     session: String,
     #[serde(default)]
     file: Option<String>,
+    #[serde(default)]
+    ts: i64,
     text: String,
 }
 
@@ -690,6 +732,7 @@ pub fn cmd_ingest(docs_path: &Path, index_dir: &Path) -> tantivy::Result<()> {
         doc.add_text(fields.prefix, prefix);
         doc.add_text(fields.session, &rec.session);
         doc.add_text(fields.preview, &preview);
+        doc.add_i64(fields.ts, rec.ts);
         writer.add_document(doc)?;
     }
     writer.commit()?;
@@ -2447,13 +2490,13 @@ mod tests {
         let allow_omp = FileFilter::Allow(["omp/s2.jsonl".to_string()].into_iter().collect());
         for gb in ["file", "session", "doc"] {
             let (hits, _) = handle
-                .search_raw_filtered("alpha", 10, gb, Some(&allow_omp))
+                .search_raw_filtered("alpha", 10, gb, Some(&allow_omp), TimeWindow::default())
                 .unwrap();
             assert_eq!(hits.len(), 1, "group_by={gb}");
             assert_eq!(hits[0].file, "omp/s2.jsonl");
 
             let (phits, _) = handle
-                .search_raw_filtered("alpha beta", 10, gb, Some(&allow_omp))
+                .search_raw_filtered("alpha beta", 10, gb, Some(&allow_omp), TimeWindow::default())
                 .unwrap();
             assert_eq!(phits.len(), 1, "prox group_by={gb}");
             assert_eq!(phits[0].file, "omp/s2.jsonl");
@@ -2462,26 +2505,26 @@ mod tests {
         // Empty allow set short-circuits cleanly
         let empty = FileFilter::Allow(HashSet::new());
         let (ehits, _) = handle
-            .search_raw_filtered("alpha", 10, "file", Some(&empty))
+            .search_raw_filtered("alpha", 10, "file", Some(&empty), TimeWindow::default())
             .unwrap();
         assert!(ehits.is_empty());
 
         // Deny filter (SegmentOrdFilter bitset path) across file/session/doc + proximity
         let deny_codex = FileFilter::Deny(["codex/s1.jsonl".to_string()].into_iter().collect());
         let (dhits, _) = handle
-            .search_raw_filtered("alpha", 10, "file", Some(&deny_codex))
+            .search_raw_filtered("alpha", 10, "file", Some(&deny_codex), TimeWindow::default())
             .unwrap();
         let dfiles: HashSet<&str> = dhits.iter().map(|h| h.file.as_str()).collect();
         assert_eq!(dfiles, ["omp/s2.jsonl", "grok/s3.jsonl"].into_iter().collect());
 
         let (doc_dhits, _) = handle
-            .search_raw_filtered("alpha", 10, "doc", Some(&deny_codex))
+            .search_raw_filtered("alpha", 10, "doc", Some(&deny_codex), TimeWindow::default())
             .unwrap();
         assert_eq!(doc_dhits.len(), 2);
         assert!(doc_dhits.iter().all(|h| h.file != "codex/s1.jsonl"));
 
         let (prox_dhits, _) = handle
-            .search_raw_filtered("alpha beta", 10, "session", Some(&deny_codex))
+            .search_raw_filtered("alpha beta", 10, "session", Some(&deny_codex), TimeWindow::default())
             .unwrap();
         assert_eq!(prox_dhits.len(), 1);
         assert_eq!(prox_dhits[0].file, "omp/s2.jsonl");
@@ -2503,6 +2546,63 @@ mod tests {
         let sub_files: HashSet<&str> = w_sub.iter().map(|h| h.file.as_str()).collect();
         assert_eq!(sub_files, ["codex/s1.jsonl", "omp/s2.jsonl"].into_iter().collect());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_time_window_keeps_only_the_messages_inside_it() {
+        const DAY: i64 = 86_400;
+        let dir = tmp_dir("window");
+        let idx_dir = dir.join("idx");
+        let docs = dir.join("docs.jsonl");
+        let row = |file: &str, line: usize, ts: i64, text: &str| {
+            serde_json::json!({
+                "id": format!("claude/{file}.jsonl:{line}:0"),
+                "session": file,
+                "file": format!("claude/{file}.jsonl"),
+                "ts": ts,
+                "text": text
+            })
+            .to_string()
+        };
+        let rows = [
+            // One long session: its old message is by far the better match for both queries.
+            row("long", 1, DAY, "alpha beta alpha beta alpha beta"),
+            row("long", 9, 10 * DAY, "alpha then a good many other words before the beta"),
+            row("old", 1, 2 * DAY, "alpha beta"),
+            row("undated", 1, 0, "alpha beta"),
+        ];
+        fs::write(&docs, rows.join("\n") + "\n").unwrap();
+        cmd_ingest(&docs, &idx_dir).unwrap();
+        let handle = IndexHandle::open(&idx_dir).unwrap().unwrap();
+        let ids = |query: &str, group: &str, since: Option<i64>, until: Option<i64>| {
+            let (hits, _) = handle
+                .search_raw_filtered(query, 10, group, None, TimeWindow { since, until })
+                .unwrap();
+            let mut out: Vec<(String, usize, i64)> = hits
+                .into_iter()
+                .map(|h| (h.file.replace("claude/", "").replace(".jsonl", ""), h.line, h.ts / DAY))
+                .collect();
+            out.sort();
+            out
+        };
+        let hit = |file: &str, line: usize, day: i64| (file.to_string(), line, day);
+        // One word is ranked by score alone, two words by how close together they are.
+        for query in ["alpha", "alpha beta"] {
+            for group in ["file", "session", "doc"] {
+                let what = format!("{query} by {group}");
+                assert_eq!(ids(query, group, Some(9 * DAY), None), [hit("long", 9, 10)], "{what}");
+                assert_eq!(
+                    ids(query, group, None, Some(5 * DAY)),
+                    [hit("long", 1, 1), hit("old", 1, 2)],
+                    "{what}"
+                );
+                assert_eq!(ids(query, group, Some(2 * DAY), Some(2 * DAY)), [hit("old", 1, 2)], "{what}");
+                assert!(ids(query, group, None, Some(DAY - 1)).is_empty(), "{what}");
+                assert!(ids(query, group, Some(5 * DAY), Some(4 * DAY)).is_empty(), "{what}");
+                assert!(ids(query, group, None, None).contains(&hit("undated", 1, 0)), "{what}");
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -213,7 +213,8 @@ def backend_for_index(folder: str) -> str | None:
         return "tantivy" if os.path.basename(os.path.normpath(folder)) == TANTIVY_FOLDER else None
     except (OSError, ValueError):
         return None
-    if isinstance(data, dict) and data.get("fmt") == "tantivy-1":
+    # Any version: the engine itself says when an older one has to be built again.
+    if isinstance(data, dict) and str(data.get("fmt")).startswith("tantivy-"):
         return "tantivy"
     return None
 
@@ -1372,9 +1373,10 @@ class Cursor:
     guard: bytes
     carry: bytes
     lines: int
-    first_ts: int
+    first_ts: int  # earliest and latest, not the first and last line's: lines can be out of time order
     last_ts: int
     docs: int
+    line_ts: int = 0  # the last dated line of this run, which an undated line after it takes; not stored
 
 
 def default_index(backend_spec: str | None = None) -> str:
@@ -2048,10 +2050,15 @@ class Indexer:
             self.index_record(cursor, base, record, cursor.docs - before)
 
     def index_record(self, cursor: Cursor, base: str, record: dict, offset: int) -> None:
-        ts = parse_ts(record.get("timestamp") or record.get("created_at")) or cursor.last_ts
-        cursor.last_ts = ts or cursor.last_ts
-        if ts and not cursor.first_ts:
-            cursor.first_ts = ts
+        ts = (
+            parse_ts(record.get("timestamp") or record.get("created_at"))
+            or cursor.line_ts
+            or cursor.last_ts
+        )
+        if ts:
+            cursor.line_ts = ts
+            cursor.first_ts = min(cursor.first_ts or ts, ts)
+            cursor.last_ts = max(cursor.last_ts, ts)
         if cursor.cwd is None:
             cursor.cwd = workdir_of(record)
         if cursor.cwd is None and base == "antigravity":

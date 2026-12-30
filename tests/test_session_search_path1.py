@@ -368,7 +368,7 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         t_dir = fake_xdg / "session-search-tantivy"
         (t_dir / "backend").mkdir(parents=True)
         (t_dir / "driver.sqlite3").write_bytes(b"")
-        (t_dir / "backend" / "manifest.json").write_text('{"fmt": "tantivy-1"}', encoding="utf-8")
+        (t_dir / "backend" / "manifest.json").write_text('{"fmt": "tantivy-2"}', encoding="utf-8")
 
         fake_bin = self.root / "fake-tantivy"
         fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -430,6 +430,43 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         hits_bm25 = json.loads(out)["hits"]
         self.assertEqual([h["session"] for h in hits_bm25], [U1, U2])
+
+    @unittest.skipUnless(HOV_SEARCH_BIN, "tools/hov-search is not built")
+    def test_date_filters_go_by_each_messages_own_time(self):
+        # One long session, its lines out of time order, and one short old session.
+        undated = json.dumps(
+            {"type": "user", "cwd": "/work/app", "message": {"role": "user", "content": "heron undated"}}
+        ).encode()
+        self.write_src(
+            f"proj/{U1}.jsonl",
+            claude_msg("heron heron heron first", ts="2026-12-05T10:00:00Z")
+            + claude_msg("heron late", ts="2026-12-20T10:00:00Z")
+            + undated + b"\n"
+            + claude_msg("heron early", ts="2026-12-01T10:00:00Z"),
+        )
+        self.write_src(f"proj/{U2}.jsonl", claude_msg("heron old", ts="2026-12-02T10:00:00Z"))
+        self.capture()
+        code, _, err = self.run_cli("--backend", "tantivy", "index")
+        self.assertEqual(code, 0, err)
+
+        def found(*flags: str) -> list:
+            run = subprocess.run(
+                [str(HOV_SEARCH_BIN), "--index-dir", str(self.index_dir), "--archive-dir", str(self.store_dir),
+                 "search", "heron", "--group-by", "doc", "--lexical", "--json", *flags],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return sorted((h["session"], h["line"], h["time"][:10]) for h in json.loads(run.stdout)["hits"])
+
+        # Line 3 has no time of its own and takes the time of the line before it.
+        late = [(U1, 2, "2026-12-20"), (U1, 3, "2026-12-20")]
+        self.assertEqual(found("--since", "2026-12-15"), sorted(late))
+        self.assertEqual(
+            found("--until", "2026-12-03"), sorted([(U1, 4, "2026-12-01"), (U2, 1, "2026-12-02")])
+        )
+        self.assertEqual(found("--since", "2026-12-04", "--until", "2026-12-06"), [(U1, 1, "2026-12-05")])
+        self.assertEqual(found("--since", "2026-12-10", "--until", "2026-12-12"), [])
+        self.assertEqual(len(found()), 5)
 
     @unittest.skipUnless(HOV_SEARCH_BIN, "tools/hov-search is not built")
     def test_native_extract_lines_matches_zstd_on_multiframe_seek_and_cap(self):
