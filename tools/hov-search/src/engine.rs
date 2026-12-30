@@ -2207,25 +2207,27 @@ pub fn gemini_key_file() -> Option<String> {
     first_config_line(&fs::read_to_string(path).ok()?)
 }
 
-/// The model `embed` uses when none is named: the one of `cards.vec`, or else of a half-built
-/// `cards.vec.next` (`stored`, in that order), unless it belongs to the other side. A configured
-/// local server means Google is out, whatever made the stored vectors.
+/// The provider and model `embed` uses when no model is named: those of `cards.vec`, or else of a half-built
+/// `cards.vec.next` (`stored`: provider and model, in that order), unless it belongs to the other
+/// side. A configured local server means Google is out, whatever made the stored vectors.
 pub fn default_embed_model(
     provider: Option<&str>,
     endpoint: Option<&str>,
-    stored: &[String],
+    stored: &[(String, String)],
     has_gemini_key_file: bool,
-) -> String {
-    let is_google = |m: &str| EmbedProvider::detect(None, "", m) == EmbedProvider::Gemini;
+) -> (EmbedProvider, String) {
+    let is_google = |s: &(String, String)| s.0 == EmbedProvider::Gemini.as_str();
     let google = match (provider, endpoint) {
-        (None, None) => has_gemini_key_file || stored.first().is_some_and(|m| is_google(m)),
+        (None, None) => has_gemini_key_file || stored.first().is_some_and(is_google),
         (p, ep) => EmbedProvider::detect(p, ep.unwrap_or(""), "") == EmbedProvider::Gemini,
     };
-    match stored.iter().find(|m| is_google(m) == google) {
-        Some(m) => m.to_string(),
-        None if google => "gemini-embedding-2".to_string(),
-        None => "local-embed".to_string(),
-    }
+    let (provider, fallback) = if google {
+        (EmbedProvider::Gemini, "gemini-embedding-2")
+    } else {
+        (EmbedProvider::OpenAi, "local-embed")
+    };
+    let kept = stored.iter().find(|s| is_google(s) == google);
+    (provider, kept.map_or_else(|| fallback.to_string(), |(_, model)| model.clone()))
 }
 
 pub fn resolve_embed_api_key(provider: EmbedProvider, explicit: Option<&str>) -> Option<String> {
@@ -2734,6 +2736,8 @@ mod tests {
     fn google_is_used_only_when_asked_for_or_its_key_file_is_the_only_setup() {
         let gem = "gemini-embedding-2";
         let (local, google) = (Some("http://127.0.0.1:1/v1/embeddings"), Some("https://generativelanguage.googleapis.com/v1beta"));
+        let of = |m: &str| (EmbedProvider::detect(None, "", m), m.to_string());
+        let made = |m: &str| (of(m).0.as_str().to_string(), m.to_string());
         // (provider flag, configured server, stored model, key file) -> model
         for (prov, ep, stored, key, want) in [
             (None, None, None, true, gem),
@@ -2752,13 +2756,19 @@ mod tests {
             (Some("openai"), None, Some("qwen"), true, "qwen"),
             (Some("openai"), None, Some(gem), true, "local-embed"),
         ] {
-            let stored: Vec<String> = stored.iter().map(|m: &&str| m.to_string()).collect();
-            assert_eq!(default_embed_model(prov, ep, &stored, key), want, "{prov:?} {ep:?} {stored:?} {key}");
+            let stored: Vec<_> = stored.iter().map(|m: &&str| made(m)).collect();
+            assert_eq!(default_embed_model(prov, ep, &stored, key), of(want), "{prov:?} {ep:?} {stored:?} {key}");
         }
         // A change from Google to a local model that is half built goes on with that model.
-        let half = [gem.to_string(), "qwen".to_string()];
-        assert_eq!(default_embed_model(None, local, &half, true), "qwen");
-        assert_eq!(default_embed_model(None, None, &half, true), gem);
+        let half = [made(gem), made("qwen")];
+        assert_eq!(default_embed_model(None, local, &half, true), of("qwen"));
+        assert_eq!(default_embed_model(None, None, &half, true), of(gem));
+        // A local server may serve a model under Google's name: it stays local.
+        let named = [("openai".to_string(), gem.to_string())];
+        for ep in [local, None] {
+            assert_eq!(default_embed_model(None, ep, &named, false), (EmbedProvider::OpenAi, gem.to_string()));
+        }
+        assert_eq!(default_embed_model(None, None, &named, true), of(gem)); // the key file asks for Google
     }
 
     #[test]
