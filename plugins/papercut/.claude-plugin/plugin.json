@@ -1,6 +1,6 @@
 {
   "name": "papercut",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "description": "Find the tool errors that keep interrupting work. A hook records failures locally and groups repeats so you can see how many Claude Code sessions each one affected.",
   "author": {
     "name": "StartupBros / House of Vibe",
