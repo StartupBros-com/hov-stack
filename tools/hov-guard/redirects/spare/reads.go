@@ -208,12 +208,20 @@ func (ev Event) written() (paths []string) {
 			case name == "tee" && !slices.Contains(rest, "-a") && !slices.Contains(rest, "--append"),
 				name == "sed" && slices.ContainsFunc(rest, func(arg string) bool { return strings.HasPrefix(arg, "-i") || strings.HasPrefix(arg, "--in-place") }):
 				to = append(to, rest...)
+			case name == "tar":
+				for i, arg := range rest[1:] {
+					if makesArchive.MatchString(rest[i]) && (i == 0 || rest[i][0] == '-') {
+						to = append(to, arg)
+					}
+				}
 			default:
 				for i, arg := range rest {
-					if name, value, ok := strings.Cut(arg, "="); ok && (name == "--file" || name == "--output" || name == "of") {
+					option, value, ok := strings.Cut(arg, "=")
+					if !ok && i > 0 {
+						option, value = rest[i-1], arg
+					}
+					if (option == "of" && ok || writesTo[option]) && !(takesFile[name] && (option == "-f" || option == "--file")) {
 						to = append(to, value)
-					} else if i > 0 && writesTo[rest[i-1]] {
-						to = append(to, arg)
 					}
 				}
 			}
@@ -224,6 +232,12 @@ func (ev Event) written() (paths []string) {
 		return strings.Join(to, " "), len(to) > 0
 	})
 }
+
+// makesArchive is what tar is told when the next word is the archive that it makes: czf, -cvzf
+var makesArchive = regexp.MustCompile(`^-?[a-zA-Z]*c[a-zA-Z]*f$`)
+
+// takesFile are tools that read the file after -f.
+var takesFile = map[string]bool{"psql": true, "mysql": true, "docker": true, "docker-compose": true, "podman": true, "kubectl": true, "helm": true, "make": true, "awk": true, "gawk": true, "jq": true, "grep": true, "rg": true}
 
 var writesTo = map[string]bool{"-f": true, "-o": true, "-O": true, "--file": true, "--output": true}
 

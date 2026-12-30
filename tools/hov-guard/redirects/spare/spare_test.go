@@ -976,10 +976,10 @@ func TestScratchFolder(t *testing.T) {
 // "2>/dev/null" next to a delete names a folder of the kernel's, which holds nobody's work.
 func TestKernelFoldersAreNotCopied(t *testing.T) {
 	store := t.TempDir()
-	if got := places(store, Event{Session: "s", Command: "rm -f x 2>/dev/null; rm -rf /sys/class /proc/self /dev/shm", Cwd: "/dev"}); len(got) != 0 {
+	if got, _ := places(store, Event{Session: "s", Command: "rm -f x 2>/dev/null; rm -rf /sys/class /proc/self /dev/shm", Cwd: "/dev"}); len(got) != 0 {
 		t.Errorf("got %v", got)
 	}
-	if got := places(store, Event{Session: "s", Command: "rm -rf /usr/share 2>/dev/null", Cwd: "/"}); len(got) != 1 {
+	if got, _ := places(store, Event{Session: "s", Command: "rm -rf /usr/share 2>/dev/null", Cwd: "/"}); len(got) != 1 {
 		t.Errorf("got %v", got)
 	}
 }
@@ -3075,6 +3075,8 @@ func TestAnOldFileWrittenOver(t *testing.T) {
 		`echo new >"$HOME"/'my backups'/backup.sql`:                                   true,
 		"sed -i 's/third/last/' DIR/backup.sql; touch -d '3 days ago' DIR/backup.sql": false,
 		"echo new >DIR/'backup'.sql":                                                  true,
+		"echo new >DIR/n; tar czf DIR/backup.sql -C DIR n":                            true,
+		"echo new >DIR/n; tar -C DIR -czf DIR/backup.sql n":                           true,
 	} {
 		top := shop(t)
 		dir := filepath.Join(filepath.Dir(top), "backups")
@@ -3099,6 +3101,49 @@ func TestAnOldFileWrittenOver(t *testing.T) {
 			restore(t, said)
 			if text, _ := os.ReadFile(filepath.Join(dir, "backup.sql")); string(text) != old {
 				t.Errorf("%s: came back as %q", command, text)
+			}
+		}
+	}
+}
+
+// A backup is large more often than not. Who writes over an old one can want it back, and who
+// deletes it wants the room.
+func TestALargeOldFile(t *testing.T) {
+	piece := strings.Repeat("INSERT INTO orders VALUES (1, 'one of many');\n", 1<<14)
+	for command, told := range map[string]bool{
+		"echo new >DIR/shop.sql":                                        true,
+		"head -c 9000000 /dev/zero >DIR/shop.sql":                       true,
+		"tar czf DIR/shop.sql -C DIR small":                             true,
+		"echo new >DIR/small; echo new >DIR/shop.sql":                   true,
+		"echo more >>DIR/shop.sql":                                      false,
+		"cat DIR/shop.sql DIR/small >DIR/n; cp DIR/n DIR/shop.sql":      false,
+		"mv DIR/shop.sql DIR/shop.old.sql; echo new >DIR/shop.sql":      false,
+		"cp DIR/shop.sql DIR/shop.old.sql; echo new >DIR/shop.sql":      false,
+		"mv DIR/shop.sql DIR/shop.old.sql; true >DIR/n; : DIR/shop.sql": false,
+		"sed -i 's/many/more/' DIR/shop.sql":                            false,
+		"rm DIR/shop.sql":                                               false,
+		"true psql -f DIR/shop.sql":                                     false,
+	} {
+		top := shop(t)
+		dir := filepath.Join(filepath.Dir(top), "backups")
+		old := strings.Repeat(piece, 12) // 9 MB
+		put(t, dir, "shop.sql", old)
+		put(t, dir, "small", "a small one\n")
+		for _, name := range []string{"shop.sql", "small"} {
+			if when := time.Now().Add(-72 * time.Hour); os.Chtimes(filepath.Join(dir, name), when, when) != nil {
+				t.Fatal(name)
+			}
+		}
+		time.Sleep(tick)
+		said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir))
+		if strings.Contains(said, "shop.sql") != told {
+			t.Errorf("%s: said %q", command, said)
+			continue
+		}
+		if told {
+			restore(t, said)
+			if text(t, filepath.Join(dir, "shop.sql")) != old {
+				t.Errorf("%s: another came back", command)
 			}
 		}
 	}
