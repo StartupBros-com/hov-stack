@@ -1000,7 +1000,11 @@ func (c *checkout) settle(ev Event, after bool) {
 		case was.Size > largest: // too much to look at line by line
 			is, sure := c.begins(filepath.Join(c.Top, path), path)
 			if is {
-				if !c.over[path] { // it is not copied again, and would be compared each time
+				others := len(c.Busy)
+				if after {
+					others--
+				}
+				if !c.over[path] && others <= 0 { // it is not copied again, and would be compared each time
 					c.forget(path)
 				}
 				continue
@@ -1184,18 +1188,17 @@ func (c *checkout) madeAnew(one loss, command string) bool {
 			return ""
 		}
 		defer f.Close()
+		if info, err := f.Stat(); err != nil || info.Size() > backup {
+			return ""
+		}
 		sum := sha256.New()
-		info, err := f.Stat()
-		if err != nil {
-			return ""
+		for {
+			if _, err := io.CopyN(sum, f, largest); err == io.EOF {
+				return fmt.Sprintf("%x", sum.Sum(nil))
+			} else if err != nil || time.Now().After(c.until) { // not known to be the same
+				return ""
+			}
 		}
-		if _, err := io.Copy(sum, io.LimitReader(f, largest)); err != nil {
-			return ""
-		}
-		if info.Size() > largest { // the rest would take too long
-			fmt.Fprint(sum, info.Size())
-		}
-		return fmt.Sprintf("%x", sum.Sum(nil))
 	}
 	path := filepath.Join(c.Top, one.path)
 	mark := filepath.Join(filepath.Dir(c.dir), fmt.Sprintf(".left-%x", sha256.Sum256([]byte(path+"\x00"+digits.ReplaceAllString(command, "0"))))[:30])
@@ -2060,7 +2063,7 @@ func (c *checkout) alsoAt(ev Event, lost []loss, held map[string]bool) {
 		for size, paths := range sizes {
 			for _, path := range paths {
 				held[path] = held[path] || slices.ContainsFunc(slices.Concat(said.files[size], said.list()[size]), func(file string) bool {
-					if out, _ := scratch(file); out || file == filepath.Join(c.Top, path) {
+					if out, _ := scratch(file); out || rebuilt(file) || file == filepath.Join(c.Top, path) {
 						return false
 					}
 					is, _ := c.begins(file, path)

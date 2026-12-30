@@ -191,15 +191,22 @@ func (ev Event) doomed() (paths []string) {
 // changed are the files in which a command changes some lines.
 func (ev Event) changed() (paths []string) {
 	return ev.paths(func(one part) (string, bool) {
-		given := arguments(one.call)
-		for len(given) > 1 && (given[0] == "sudo" || given[0] == "env" || strings.HasPrefix(given[0], "-")) {
-			given = given[1:]
-		}
+		given := bare(arguments(one.call))
 		if len(given) < 2 || filepath.Base(given[0]) != "sed" || !slices.ContainsFunc(given[1:], func(arg string) bool { return strings.HasPrefix(arg, "-i") || strings.HasPrefix(arg, "--in-place") }) {
 			return "", false
 		}
 		return asWords(given[1:]), true
 	})
+}
+
+// before is what can stand in front of the tool that a command runs: sudo, timeout -k 5 60, nice -n 10
+var before = regexp.MustCompile(`^(?:sudo|env|timeout|nice|ionice|nohup|time|-.*|\w+=.*|[\d.]+[smhd]?)$`)
+
+func bare(given []string) []string {
+	for len(given) > 1 && before.MatchString(given[0]) {
+		given = given[1:]
+	}
+	return given
 }
 
 func asWords(names []string) string {
@@ -213,10 +220,7 @@ func asWords(names []string) string {
 func (ev Event) written() (paths []string) {
 	return ev.paths(func(one part) (string, bool) {
 		to := slices.Clone(one.outs)
-		given := arguments(one.call)
-		for len(given) > 1 && (given[0] == "sudo" || given[0] == "env" || strings.HasPrefix(given[0], "-")) {
-			given = given[1:]
-		}
+		given := bare(arguments(one.call))
 		if len(given) > 1 {
 			rest := given[1:]
 			switch name := filepath.Base(given[0]); {
@@ -277,8 +281,8 @@ func archive(given []string) (file string) {
 
 // others are the tools for which an option is something else than the file they write.
 var others = map[string][]string{
-	"-f": {"rm", "ln", "[", "test", "pkill", "pgrep", "readlink", "realpath", "ssh", "ssh-keygen", "git", "gh", "touch", "chmod", "chown", "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "zip", "unzip", "curl",
-		"psql", "mysql", "docker", "docker-compose", "podman", "kubectl", "helm", "make", "awk", "gawk", "sed", "jq", "grep", "rg", "tail", "timeout", "until", "flock"},
+	"-f": {"rm", "ln", "[", "test", "pkill", "pgrep", "readlink", "realpath", "ssh", "git", "gh", "touch", "chmod", "chown", "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzip", "curl",
+		"psql", "mysql", "docker", "docker-compose", "podman", "kubectl", "helm", "make", "awk", "gawk", "sed", "jq", "grep", "rg", "tail"},
 	"--file": {"psql", "docker", "docker-compose", "podman", "make", "awk", "gawk", "sed", "grep", "rg"},
 	"-o":     {"unzip", "grep", "rg", "[", "test", "ssh", "scp", "find", "mount"},
 }

@@ -3167,6 +3167,10 @@ func TestOldFilesTogether(t *testing.T) {
 		"tar cfz DIR/a.txt -C DIR b.txt":                                                 "a.txt",
 		"rm -f DIR/shop.sql":                                                             "",
 		"rm -f DIR/shop.sql DIR/a.txt":                                                   "a.txt",
+		"timeout 60 rm -f DIR/shop.sql":                                                  "",
+		"timeout -k 5 60 tar -c -f DIR/a.txt -C DIR b.txt":                               "a.txt",
+		"nice -n 5 tar --create --file DIR/shop.sql -C DIR b.txt":                        "shop.sql",
+		"mkdir -p DIR/dist; mv DIR/a.txt DIR/dist/; echo new >DIR/a.txt":                 "a.txt",
 		"mkdir -p DIR/old; mv DIR/shop.sql DIR/old/shop.sql; echo new >DIR/shop.sql":     "",
 		"mkdir -p DIR/old; mv DIR/a.txt DIR/old/; echo new >DIR/a.txt":                   "",
 		"mkdir -p DIR/old; cp DIR/shop.sql DIR/old/monday.sql; echo new >DIR/shop.sql":   "",
@@ -3199,6 +3203,54 @@ func TestOldFilesTogether(t *testing.T) {
 			if text(t, filepath.Join(dir, name)) != all[name] {
 				t.Errorf("%s: %s did not come back", command, name)
 			}
+		}
+	}
+}
+
+func TestWhatIsWritten(t *testing.T) {
+	for command, want := range map[string]string{
+		"ssh-keygen -t ed25519 -N '' -f key":      "/w/key",
+		"timeout 60 pg_dump -f shop.sql shop":     "/w/shop.sql",
+		"sudo nice -n 10 pg_dump --file=shop.sql": "/w/shop.sql",
+		"PGUSER=me pg_dump -f shop.sql shop":      "/w/shop.sql",
+		"./export -f shop.sql":                    "/w/shop.sql",
+		"psql -f shop.sql":                        "",
+		"timeout 60 psql -f shop.sql":             "",
+		"rm -f shop.sql":                          "",
+		"[ -f shop.sql ]":                         "",
+		"unzip -o shop.zip":                       "",
+		"tar -x -f shop.tar":                      "",
+		"tar xzf shop.tgz":                        "",
+		"tar -tf shop.tar":                        "",
+		"tar czf - shop":                          "",
+	} {
+		if got := strings.Join(Event{Command: command, Cwd: "/w"}.written(), " "); got != want {
+			t.Errorf("%s: %q", command, got)
+		}
+	}
+}
+
+// What a person changes in the middle of a large file is theirs, though its size stays.
+func TestALargeFileMadeEveryDay(t *testing.T) {
+	top := shop(t)
+	dir := filepath.Join(filepath.Dir(top), "images")
+	file := filepath.Join(dir, "disk.img")
+	put(t, dir, "disk.img", strings.Repeat("the first of them\n", 600_000))
+	for day, want := range []bool{true, false, true, false} {
+		if day == 2 {
+			f, err := os.OpenFile(file, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.WriteAt([]byte("what a person put there"), 7_000_000)
+			f.Close()
+		}
+		if when := time.Now().Add(-72 * time.Hour); os.Chtimes(file, when, when) != nil {
+			t.Fatal(day)
+		}
+		time.Sleep(tick)
+		if said := around(t, fmt.Sprint("s", day), top, "head -c 9000000 /dev/urandom >"+file); (said != "") != want {
+			t.Errorf("day %d: said %q", day, said)
 		}
 	}
 }
