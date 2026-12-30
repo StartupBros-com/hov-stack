@@ -144,6 +144,7 @@ unset _data_cli
 # enabled while a ~/.local/bin link also serves cron, scripts and subagents (#440).
 HELPER_CLIS=(
   "papercut|papercut.py"
+  "recall|recall.py"
   "open-deliverable|open-deliverable"
   "hov-advise|hov-advise"
 )
