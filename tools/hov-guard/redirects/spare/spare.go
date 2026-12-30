@@ -1378,14 +1378,25 @@ func (c *checkout) follow(ev Event, one *loss) {
 	one.away, one.late, one.sure = true, said.partly, said.sure && !said.partly && len(said.files) == 0
 }
 
+var (
+	// takesNothing is a command that leaves other folders alone, whatever it is given.
+	takesNothing = regexp.MustCompile(`^(?:cd|pushd|popd|mkdir|ls|echo|printf|pwd|true|:|test|\[|sleep|date|git (?:-C \S* )?(?:clone|fetch|pull|status|log|init|config|remote|branch|rev-parse)|(?:npm|pnpm|yarn|bun|pip3?|uv|bundle|composer) (?:ci|i|install|sync))(?: |$)`)
+	// takesWhatItNames is one whose arguments say what it reads and writes.
+	takesWhatItNames = regexp.MustCompile(`^(?:/\S*/)?(?:cp|mv|rm|cat|ln|chmod|chown|touch|diff|grep|head|tail|wc)$`)
+)
+
+func under(path, folder string) bool { return path == folder || strings.HasPrefix(path, folder+"/") }
+
 // thrownAway reports a file that a command moved, alone or with a folder it was in, to a place
-// that it spells out, and then deleted there, with nothing in between that names it. It is gone,
-// whatever has come in its place: mv shop /tmp/old && git clone … shop && rm -rf /tmp/old
+// that it spells out, and then deleted there, with nothing in between that can have used it. It is
+// gone, whatever has come in its place: mv shop /tmp/old && git clone … shop && rm -rf /tmp/old
 func thrownAway(all []part, file string, in []string) bool {
-	under := func(path, folder string) bool { return path == folder || strings.HasPrefix(path, folder+"/") }
 	var there []string // where it can be after the move
 	for _, one := range all {
-		if one.loose || len(one.words) == 0 || one.expands() {
+		if !one.loose && takesNothing.MatchString(strings.Join(one.words, " ")) {
+			continue
+		}
+		if one.loose || len(one.words) == 0 || one.expands() || there != nil && !takesWhatItNames.MatchString(one.words[0]) {
 			return false
 		}
 		var paths [][]string

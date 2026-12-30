@@ -224,6 +224,10 @@ func TestSwappedForAFreshClone(t *testing.T) {
 		"cd .. && mv shop else/broken && git clone -q remote.git shop && rm -rf else/broken":                                  true,
 		"mv BASE/shop BASE/else && git clone -q BASE/remote.git BASE/shop && rm -rf BASE/else/shop":                           true,
 		"cd .. && mv shop broken && git clone -q remote.git shop && cp shop/app.ts x && rm -rf broken":                        true,
+		"cd .. && mv shop broken && git clone -q \"$PWD/remote.git\" shop && rm -rf broken":                                   true,
+		"cd .. && mv shop broken && ls broken && git clone -q remote.git shop && rm -rf broken":                               true,
+		"cd .. && mv shop broken && git clone -q remote.git shop && sh pack.sh && rm -rf broken":                              false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && git -C shop add -A && rm -rf broken":                      false,
 		"cd .. && mv shop broken && git clone -q remote.git shop":                                                             false,
 		"cd .. && mv shop broken && git clone -q remote.git shop && mv broken else/ && rm -rf broken":                         false,
 		"cd .. && mv shop broken && git clone -q remote.git shop && tar cf b.tar broken && rm -rf broken":                     false,
@@ -233,7 +237,7 @@ func TestSwappedForAFreshClone(t *testing.T) {
 		top := history(t, true)
 		put(t, top, ".env.local", "KEY=1\n")
 		base := filepath.Dir(top)
-		shell(t, top, "mkdir ../else")
+		shell(t, top, "mkdir ../else && echo 'tar cf b.tar broken' >../pack.sh")
 		said := around(t, "s", top, strings.ReplaceAll(command, "BASE", base))
 		if strings.Contains(said, ".env.local") != told {
 			t.Errorf("%s: said %q", command, said)
@@ -433,5 +437,87 @@ func TestAPackRunsNothingOfTheCheckout(t *testing.T) {
 	around(t, "s", top, "touch y; "+wipe)
 	if _, err := os.Stat(filepath.Join(filepath.Dir(top), "ran")); err == nil {
 		t.Fatal("it ran a program of the checkout")
+	}
+}
+
+// An mv that works something out says nothing of the repository unless that can be what it moved.
+func TestAnotherThingWasMoved(t *testing.T) {
+	for command, want := range map[string]string{
+		`D=$PWD/..; mv ../x.log "$D/x.old"; ` + wipe:                   "is gone, and with it",
+		`D=$PWD/..; mv "$D/x.log" "$D/x.old"; ` + wipe:                 "was moved or is gone, and with it",
+		`D=$PWD/..; mv ../shop.log "$D/shop-$(date +%s).log"; ` + wipe: "is gone, and with it",
+	} {
+		top := history(t, true)
+		shell(t, top, "touch ../x.log ../shop.log")
+		around(t, "s", top, "touch x")
+		if said := around(t, "s", top, command); !strings.Contains(said, want) {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+// A clone of a folder on the same disk has every object, and no way to the stash.
+func TestReplacedByACloneOfItself(t *testing.T) {
+	top := history(t, true)
+	around(t, "s", top, "touch x")
+	said := around(t, "s", top, `python3 -c 'import shutil, subprocess
+subprocess.run(["git", "clone", "-q", ".", "../fresh"], check=True)
+shutil.rmtree(".git")
+shutil.move("../fresh/.git", ".git")'`)
+	if !strings.Contains(said, "2 stashes") {
+		t.Fatalf("said %q", said)
+	}
+	restore(t, said)
+	if is := squeezed(shell(t, top, "git stash list | wc -l")); is != "2" {
+		t.Errorf("has %s stashes", is)
+	}
+	if again := around(t, "s", top, "touch y"); again != "" {
+		t.Errorf("then said %q", again)
+	}
+}
+
+func TestTheWayBackFetchesWhatIsMissing(t *testing.T) {
+	for name, instead := range map[string]string{
+		"a new repository": "git init -q",
+		"a shallow clone":  "git clone -q --depth 1 \"file://$(cd .. && pwd)/remote.git\" ../fresh && mv ../fresh/.git .git",
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := history(t, true)
+			shell(t, top, "for i in 1 2 3; do git commit -q --allow-empty -m pushed$i; done; git push -q origin HEAD; git commit -q --allow-empty -m mine")
+			around(t, "s", top, "touch x")
+			said := around(t, "s", top, wipe)
+			shell(t, top, instead)
+			restore(t, said)
+			if is := squeezed(shell(t, top, "git log --all --format=%s | grep -c -e pushed -e mine -e prices; git stash list | wc -l; git for-each-ref refs/hov-guard/remote | wc -l")); is != "5 2 0" {
+				t.Errorf("has %q", is)
+			}
+			if is := shell(t, top, "git status --short"); strings.Contains(is, "?? app.ts") {
+				t.Errorf("status\n%s", is)
+			}
+			shell(t, top, "git fsck --no-dangling")
+		})
+	}
+}
+
+// Somebody makes a repository in the same place while the old one is put together.
+func TestTheWayBackLeavesANewRepositoryAlone(t *testing.T) {
+	top := history(t, true)
+	around(t, "s", top, "touch x")
+	said := around(t, "s", top, wipe)
+	real := strings.TrimSpace(shell(t, top, "command -v git"))
+	put(t, top, "../bin/git", "#!/bin/sh\nif [ \"$1\" = fetch ]; then (unset GIT_DIR; cd '"+top+"' && "+real+" init -q && "+real+" -c user.name=a -c user.email=a@example.com commit -q --allow-empty -m meanwhile); fi\nexec "+real+" \"$@\"\n")
+	shell(t, top, "chmod +x ../bin/git")
+	found := back.FindStringSubmatch(said)
+	if found == nil {
+		t.Fatalf("said %q", said)
+	}
+	run := exec.Command("sh", "-c", found[1])
+	run.Env = append(os.Environ(), "PATH="+filepath.Join(filepath.Dir(top), "bin")+":"+os.Getenv("PATH"))
+	out, err := run.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "None of that is in place") {
+		t.Errorf("%v: %s", err, out)
+	}
+	if is := squeezed(shell(t, top, "git log --format=%s")); is != "meanwhile" {
+		t.Errorf("has %q", is)
 	}
 }

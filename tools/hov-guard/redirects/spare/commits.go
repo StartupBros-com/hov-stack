@@ -129,13 +129,15 @@ func packedAt(pack string) string {
 	return string(at)
 }
 
-// replaced reports whether what is in a pack is not in the repository that is there now.
+// replaced reports whether anything in a pack is not to be had in the repository that is there
+// now: a branch or tag that none leads to, or a stash that is not in the list. A clone of a folder
+// on the same disk has the objects of a stash, and nothing that leads to it.
 func (c *checkout) replaced(last string, all bool) (lost, sure bool) {
 	if all {
 		return true, true
 	}
 	var ids strings.Builder
-	for _, name := range []string{"refs", "stash", "head"} {
+	for _, name := range []string{"refs", "head"} {
 		list, err := os.ReadFile(filepath.Join(last, name))
 		if err != nil {
 			return true, false
@@ -146,8 +148,31 @@ func (c *checkout) replaced(last string, all bool) (lost, sure bool) {
 			}
 		}
 	}
+	stash, err := os.ReadFile(filepath.Join(last, "stash"))
+	if err != nil {
+		return true, false
+	}
+	if len(stash) > 0 {
+		there, _ := ask(c.Top, "", nil, "reflog", "show", "--format=%H", "refs/stash", "--")
+		beside, err := ask(c.Top, "", nil, "for-each-ref", "--format=%(objectname)", "refs/hov-guard")
+		if err != nil {
+			return true, false
+		}
+		for line := range strings.Lines(string(stash)) {
+			if id, _, _ := strings.Cut(strings.TrimSpace(line), " "); !strings.Contains(there+beside, id) {
+				return true, true
+			}
+		}
+	}
+	if ids.Len() == 0 {
+		return false, true
+	}
 	out, err := ask(c.Top, ids.String(), nil, "cat-file", "--batch-check=%(objecttype)")
-	return err != nil || strings.Contains(out, " missing\n"), err == nil
+	if err != nil || strings.Contains(out, " missing\n") {
+		return true, err == nil
+	}
+	out, err = ask(c.Top, ids.String(), nil, "rev-list", "--objects", "--max-count=1", "--stdin", "--not", "--all")
+	return err != nil || out != "", err == nil
 }
 
 // gone sets the pack of a repository aside that is not there any more, and says so unless the
@@ -158,8 +183,9 @@ func (c *checkout) gone(ev Event, after bool, last string, all bool) string {
 	alone, _ := strconv.Atoi(strings.TrimSpace(string(count)))
 	stashes := bytes.Count(stash, []byte("\n"))
 	took, ran, _ := c.whose(ev, ".git/HEAD", after)
+	moved, maybe := c.elsewhere(took, ran, filepath.Base(last))
 	quiet := alone == 0 && stashes == 0 || // a remote has all of it
-		c.elsewhere(took, ran, filepath.Base(last)) || strings.Contains(took.Command, "HOV_GUARD_REMOVE")
+		moved || strings.Contains(took.Command, "HOV_GUARD_REMOVE")
 	dir := filepath.Join(c.dir, "taken", fmt.Sprintf("%s-%d-commits", time.Now().Format("20060102-150405.000"), os.Getpid()))
 	if quiet {
 		dir += "-quiet"
@@ -180,27 +206,43 @@ func (c *checkout) gone(ev Event, after bool, last string, all bool) string {
 		had = append(had, plural(stashes, "stash"))
 	}
 	what := "is another one now, without what no remote had of the last"
-	if all {
+	if all && maybe {
+		what = "was moved or is gone, and with it what no remote has"
+	} else if all {
 		what = "is gone, and with it what no remote has"
 	}
 	return fmt.Sprintf("hov-guard: the Git repository in %s %s: %s. It is kept for two weeks. To get it back: sh %s", c.Top, what, strings.Join(had, " and "), quoted(filepath.Join(dir, "restore")))
 }
 
 // elsewhere reports whether a repository was moved: it is beside where it was or in a place the
-// command names, or the command works out where it goes.
-func (c *checkout) elsewhere(ev Event, ran bool, name string) bool {
+// command names, or the command moves it to a place that it works out. maybe is for a command that
+// works out what it moves.
+func (c *checkout) elsewhere(ev Event, ran bool, name string) (moved, maybe bool) {
 	look := []string{filepath.Dir(c.Top)}
 	if ran {
 		if thrownAway(parts(ev.Command), filepath.Join(c.Top, ".git"), append([]string{ev.Cwd, c.Top}, c.spots(ev).in...)) {
-			return false
+			return false, false
 		}
+		in := append([]string{ev.Cwd, c.Top}, c.spots(ev).in...)
 		for _, one := range parts(ev.Command) {
-			if len(one.words) > 0 && filepath.Base(one.words[0]) == "mv" && one.expands() {
-				return true
+			if len(one.words) < 3 || filepath.Base(one.words[0]) != "mv" || !one.expands() {
+				continue
+			}
+			for _, from := range one.words[1 : len(one.words)-1] {
+				if from == "" {
+					maybe = true
+				} else if !strings.HasPrefix(from, "-") && slices.ContainsFunc(in, func(dir string) bool {
+					if filepath.IsAbs(from) {
+						dir = "/"
+					}
+					return under(filepath.Join(c.Top, ".git"), filepath.Join(dir, from))
+				}) {
+					return true, false
+				}
 			}
 		}
 		for _, word := range words(ev.Command) {
-			for _, dir := range append([]string{ev.Cwd, c.Top}, c.spots(ev).in...) {
+			for _, dir := range in {
 				if filepath.IsAbs(word) {
 					dir = "/"
 				}
@@ -219,18 +261,18 @@ func (c *checkout) elsewhere(ev Event, ran bool, name string) bool {
 			continue
 		}
 		if marked(dir) == name || marked(filepath.Join(dir, ".git")) == name {
-			return true
+			return true, false
 		}
 		for _, entry := range entries {
 			if left--; left < 0 {
-				return false
+				return false, true
 			}
 			if entry.IsDir() && (marked(filepath.Join(dir, entry.Name())) == name || marked(filepath.Join(dir, entry.Name(), ".git")) == name) {
-				return true
+				return true, false
 			}
 		}
 	}
-	return false
+	return false, maybe
 }
 
 func plural(n int, one string) string {
@@ -426,7 +468,7 @@ top=%s
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE
 export HOV_GUARD_GIT=off GIT_CONFIG_COUNT=2
 export GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false
-at=$top/.git new= bad=0 away= holes=
+at=$top/.git new= bad=0 away=
 if [ -f "$at" ]; then
   echo "Nothing was changed: $at is a file that leads to a repository elsewhere." >&2
   exit 1
@@ -448,10 +490,40 @@ if [ -n "$new" ]; then
   done
 fi
 git index-pack --stdin <"$kept/pack" >/dev/null || exit 1
+head=$(cat "$kept/head")
 whole() { git rev-list --objects --quiet "$1" --not --remotes >/dev/null 2>&1; }
 short() { echo "$1" | cut -c 1-7; }
+all() {
+  cut -d ' ' -f 1 "$kept/refs" "$kept/stash"
+  case $head in refs/*) ;; *) echo "$head" ;; esac
+}
+gaps() { all | while read -r id; do whole "$id" || echo "$id"; done; }
+if [ -z "$new" ] && [ -n "$(gaps)" ]; then # this repository has less than the last one had
+  deep=
+  if [ "$(git rev-parse --is-shallow-repository)" = true ]; then deep=--unshallow; fi
+  for remote in $(git config -f "$kept/config" --name-only --get-regexp '^remote\..*\.url$' | sed 's/^remote\.//; s/\.url$//'); do
+    git fetch -q $deep --no-tags "$(git config -f "$kept/config" "remote.$remote.url")" "+refs/heads/*:refs/hov-guard/remote/$remote/*" || away="$away $remote"
+    deep=
+  done
+fi
+if [ -n "$new" ] && [ -n "$away" ] && [ -n "$(gaps)" ]; then
+  mv "$at" "$kept/unfinished-$$"
+  echo "Nothing was changed: some of the history is on a remote that could not be reached:$away. Run this again when it can." >&2
+  exit 1
+fi
+why="the remotes do not have the history below it any more"
+if [ -n "$away" ]; then why="some of its history is on a remote that could not be reached:$away. Run this again when it can"; fi
+born=1
+git rev-parse -q --verify HEAD >/dev/null || born=
 name() { # <commit> <name>
+  if ! whole "$1"; then
+    echo "not put back: $2. $why" >&2
+    bad=1
+    return
+  fi
   for as in "$2" "$2-kept-$(short "$1")" "refs/heads/kept-$(short "$1")"; do
+    # What is staged for the first commit of a new branch is not to land on this one.
+    if [ -z "$new$born" ] && [ "$as" = "$(git symbolic-ref -q HEAD)" ] && [ -n "$(git ls-files | head -n 1)" ]; then continue; fi
     have=$(git rev-parse -q --verify "$as" 2>/dev/null)
     if [ "$have" = "$1" ]; then return 0; fi
     if [ -n "$have" ]; then
@@ -464,29 +536,18 @@ name() { # <commit> <name>
   echo "not put back: $2, $1" >&2
   bad=1
 }
-while read -r id ref; do
-  if whole "$id"; then name "$id" "$ref"; else holes="$holes $ref"; fi
-done <"$kept/refs"
-head=$(cat "$kept/head")
+while read -r id ref; do name "$id" "$ref"; done <"$kept/refs"
 case $head in
   refs/*) ;;
-  *) if ! whole "$head"; then holes="$holes HEAD"; elif [ -z "$new" ] && [ -z "$(git for-each-ref --contains "$head")" ]; then name "$head" "refs/heads/kept-$(short "$head")"; fi ;;
+  *) if [ -z "$new" ] && [ -z "$(git for-each-ref --contains "$head" refs/heads refs/tags refs/remotes 2>/dev/null)" ]; then name "$head" "refs/heads/kept-$(short "$head")"; fi ;;
 esac
-if [ -n "$holes" ] && [ -n "$new" ] && [ -n "$away" ]; then
-  mv "$at" "$kept/unfinished-$$"
-  echo "Nothing was changed: some of the history is on the remote$away, which could not be reached. Run this again when it can." >&2
-  exit 1
-fi
-if [ -n "$holes" ]; then
-  echo "not put back, as the remote no longer has the commits below:$holes" >&2
-  bad=1
-fi
+if [ -z "$new$born" ] && git rev-parse -q --verify HEAD >/dev/null; then git read-tree HEAD || bad=1; fi
 there=$(git reflog show --format=%%H refs/stash -- 2>/dev/null)
 sed '1!G;h;$!d' "$kept/stash" >"$kept/stash.order"
 while read -r id note; do
   case $there in *"$id"*) continue ;; esac
   if ! whole "$id"; then
-    echo "not put back: the stash $note" >&2
+    echo "not put back: the stash $note. $why" >&2
     bad=1
   elif [ -z "$there" ]; then
     git stash store -m "$note" "$id" && echo "put back the stash $note" || bad=1
@@ -495,6 +556,7 @@ while read -r id note; do
     git update-ref "refs/hov-guard/stash-$(short "$id")" "$id" "" && echo "put back a stash beside those that are there: $note. To use it: git stash apply $id" || bad=1
   fi
 done <"$kept/stash.order"
+git for-each-ref --format='delete %%(refname)' refs/hov-guard/remote | git update-ref --stdin
 if [ -n "$new" ]; then
   case $head in
     refs/*) git symbolic-ref HEAD "$head" ;;
@@ -502,6 +564,11 @@ if [ -n "$new" ]; then
   esac || bad=1
   if git rev-parse -q --verify HEAD >/dev/null; then git read-tree HEAD || bad=1; fi
   mkdir -p "$at/hov-guard" && : >"$at/hov-guard/unfinished" || exit 1
+  if [ -e "$top/.git/HEAD" ] || [ -f "$top/.git" ]; then
+    mv "$at" "$kept/unfinished-$$"
+    echo "None of that is in place: somebody made a new repository in $top meanwhile, and it was left alone. Run this again to add to that one." >&2
+    exit 1
+  fi
   if [ -e "$top/.git" ]; then mv "$top/.git" "$kept/replaced-$$" || exit 1; fi
   mv "$at" "$top/.git" || exit 1
   GIT_DIR=$top/.git
