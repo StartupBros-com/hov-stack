@@ -111,6 +111,13 @@ func harmlessStart(words []*syntax.Word, i int) string {
 	return ""
 }
 
+var (
+	// A dump that drops each table before it makes it again.
+	cleanDump = regexp.MustCompile(`\bpg_dump(?:all)?\b[^|;&]*\s(?:--clean\b|-[A-Za-z]*c)`)
+	// SQL that a query writes out for a client to run: SELECT format('DROP TABLE %I', ...).
+	writesSQL = regexp.MustCompile(`(?i)\bselect\b[^;]*['"]\s*(?:drop\s+(?:table|schema|database)|truncate|delete\s+from)\b`)
+)
+
 const removesData = "The database client was given a DROP, TRUNCATE or unfiltered DELETE. Check the target and its backup before removing data."
 
 // Ask only the SQL consumer about this invocation. In particular, neither
@@ -141,10 +148,42 @@ func (d *decider) database(run running, input shellInputData, sh *shell) (inside
 		a.sql(run.name, args, input)
 	}
 	d.lost(a)
+	if a.far {
+		d.handedSQL(run, a, input, sh)
+	}
 	if len(a.inside) > 0 {
 		d.served(run, a.inside, a.fed, d.remotely())
 	}
 	return len(a.inside)
+}
+
+// handedSQL judges what a client on another machine's database is given in a file, and what the
+// command in front of the pipe writes for it. A migration is meant to change tables.
+func (d *decider) handedSQL(run running, a assessment, input shellInputData, sh *shell) {
+	files := a.reads
+	if a.streams {
+		if input.pipe != nil {
+			from := sh.written(input.pipe)
+			if cleanDump.MatchString(from) || isSQLClient(strings.TrimSpace(first(from))) && writesSQL.MatchString(from) {
+				d.statement(sqlRemoval)
+				return
+			}
+		}
+		files = append(files, d.streamed(input)...)
+	}
+	for _, file := range files {
+		for _, text := range d.sqlTexts(run.cwd, file) {
+			d.statement(sqlLoss(text, run.name, true))
+		}
+	}
+}
+
+// first is the first word of a text.
+func first(text string) string {
+	if words := strings.Fields(text); len(words) > 0 {
+		return words[0]
+	}
+	return ""
 }
 
 // boxed reads those words as the command they are: docker exec web dropdb shop, or kubectl
@@ -283,6 +322,7 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 					input = shellInputData{} // The stream is consumed only once.
 				} else {
 					a.review("sql")
+					a.reads = append(a.reads, file)
 				}
 				args, stdin = rest, false
 				continue
@@ -346,6 +386,8 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 	if stdin {
 		queries = append(queries, input.text())
 	}
+	a.streams = stdin
+	a.far = tool != "sqlite3" && (far || filed && !named || a.sent != nil && a.sent(named))
 	// A throwaway SQLite main database is not durable. An ATTACH can
 	// still put persistent tables in reach of the same invocation.
 	if a.strictSQL && tool == "sqlite3" && (memory || position == 0) && !slices.ContainsFunc(queries, func(q string) bool {
@@ -362,6 +404,10 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 		queries = oneSession(queries)
 	}
 	for _, query := range queries {
+		if a.strictSQL && (a.far || leaves(query)) && strings.Contains(query, `\gexec`) && writesSQL.MatchString(query) {
+			a.loss("sql")
+			continue
+		}
 		switch sqlLoss(query, tool, a.strictSQL) {
 		case sqlRemoval:
 			a.loss("sql")

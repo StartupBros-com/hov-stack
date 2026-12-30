@@ -64,6 +64,9 @@ const scriptsAtMost = 512 << 10
 // scriptText is the text of a file, when it is one that something could run. A command with
 // more of them than can be read in time brings the stand-ins unread.
 func (d *decider) scriptText(path string) (text string, ok bool) {
+	if texts := d.wrote[filepath.Clean(path)]; len(texts) > 0 {
+		return strings.Join(texts, "\n"), true
+	}
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || d.calls.Load() {
 		return "", false
@@ -91,6 +94,183 @@ func (d *decider) scriptText(path string) (text string, ok bool) {
 		_, text, _ = strings.Cut(text, "\n")
 	}
 	return text, err == nil
+}
+
+// fileTexts is what a file of SQL or of code holds when the command gets to it. That is more
+// than one text when the command may have written it by then, or may not.
+func (d *decider) fileTexts(cwd, file string) []string {
+	if !filepath.IsAbs(file) {
+		if cwd == "" || file == "" {
+			return nil
+		}
+		file = filepath.Join(cwd, file)
+	}
+	if texts, ok := d.wrote[filepath.Clean(file)]; ok {
+		return texts
+	}
+	return d.onDisk(file)
+}
+
+func (d *decider) onDisk(file string) []string {
+	info, err := os.Stat(file)
+	if err != nil || !info.Mode().IsRegular() || d.codeRead.Add(min(info.Size(), most)) > 16*most {
+		return nil
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	all, err := io.ReadAll(io.LimitReader(f, most))
+	if err != nil || bytes.IndexByte(all[:min(len(all), 8<<10)], 0) >= 0 {
+		return nil
+	}
+	text := string(all)
+	if len(text) == most { // the start of a long one, up to the end of a statement
+		text = text[:max(strings.LastIndex(text, ";\n"), 0)+1]
+	}
+	return []string{text}
+}
+
+// says is what a statement prints, as far as it is written out: echo, printf, cat with a text
+// of its own or with files, and several of them in { } or ( ).
+func (d *decider) says(st *syntax.Stmt, cwd string) (texts []string) {
+	several := func(parts []*syntax.Stmt) []string {
+		var all strings.Builder
+		for _, part := range parts {
+			if said := d.says(part, cwd); len(said) > 0 {
+				all.WriteString(said[0] + "\n")
+			}
+		}
+		return []string{all.String()}
+	}
+	switch c := st.Cmd.(type) {
+	case *syntax.Block:
+		return several(c.Stmts)
+	case *syntax.Subshell:
+		return several(c.Stmts)
+	case *syntax.CallExpr:
+		if len(c.Args) == 0 {
+			return nil
+		}
+		switch c.Args[0].Lit() {
+		case "echo", "printf":
+			if text := (shellInputData{pipe: &syntax.Stmt{Cmd: c}}).text(); text != "" {
+				return []string{text}
+			}
+		case "cat", "tee":
+			if doc := stdinDocument(st.Redirs); doc != nil && doc.Hdoc != nil {
+				text := doc.Hdoc.Lit()
+				if bare(doc.Word) {
+					text, _ = d.handed(doc.Hdoc.Parts, "$`\\")
+				}
+				return []string{text}
+			}
+			if c.Args[0].Lit() == "tee" {
+				return nil
+			}
+			var all strings.Builder
+			for _, w := range c.Args[1:] {
+				file, _ := d.handed(unslashed(w.Parts), "")
+				for _, text := range d.fileTexts(cwd, file) {
+					all.WriteString(text + "\n")
+				}
+			}
+			return []string{all.String()}
+		}
+	}
+	return nil
+}
+
+var copies = set("tee cp mv")
+
+// writes notes a file that a statement writes out itself, for what runs it afterwards:
+// cat > reset.py <<'EOF', { echo ...; echo ...; } > x.sql, tee, or cp old.sql x.sql.
+func (d *decider) writes(st *syntax.Stmt, cwd string, sh *shell) {
+	call, plain := st.Cmd.(*syntax.CallExpr)
+	if d.away || d.box || len(st.Redirs) == 0 && !(plain && len(call.Args) > 1 && copies[call.Args[0].Lit()]) {
+		return
+	}
+	filled := *st
+	filled.Redirs = d.filledRedirs(st.Redirs, sh)
+	if plain {
+		held := *call
+		held.Args = d.filledAll(call.Args, sh)
+		call, filled.Cmd = &held, &held
+	}
+	st = &filled
+	note := func(file string, adds bool, texts []string) {
+		if !filepath.IsAbs(file) {
+			if cwd == "" || file == "" {
+				return
+			}
+			file = filepath.Join(cwd, file)
+		}
+		if adds {
+			before, after := d.fileTexts(cwd, file), texts
+			texts = nil
+			for _, was := range before {
+				for _, more := range after {
+					texts = append(texts, was+"\n"+more)
+				}
+			}
+			if len(before) == 0 {
+				texts = after
+			}
+		}
+		if d.wrote == nil {
+			d.wrote = map[string][]string{}
+		}
+		d.wrote[filepath.Clean(file)] = texts[:min(len(texts), 4)]
+	}
+	var words []string
+	if plain && len(call.Args) > 1 && copies[call.Args[0].Lit()] {
+		for _, w := range call.Args[1:] {
+			if text, _ := d.handed(unslashed(w.Parts), ""); !strings.HasPrefix(text, "-") {
+				words = append(words, text)
+			}
+		}
+		if name := call.Args[0].Lit(); name == "tee" {
+			adds := slices.ContainsFunc(call.Args, func(w *syntax.Word) bool { return w.Lit() == "-a" || w.Lit() == "--append" })
+			if texts := d.says(st, cwd); texts != nil {
+				for _, file := range words {
+					note(file, adds, texts)
+				}
+			}
+		} else if len(words) == 2 {
+			if texts := d.fileTexts(cwd, words[0]); texts != nil {
+				note(words[1], false, texts)
+			}
+		}
+	}
+	for _, r := range st.Redirs {
+		if r.N != nil && r.N.Value != "1" || r.Op != syntax.RdrOut && r.Op != syntax.RdrClob && r.Op != syntax.AppOut {
+			continue
+		}
+		if texts := d.says(st, cwd); texts != nil {
+			file, _ := d.handed(unslashed(r.Word.Parts), "")
+			note(file, r.Op == syntax.AppOut, texts)
+		}
+	}
+}
+
+// perhaps keeps, after a part of the script that may not have run, what a file held before it.
+func (d *decider) perhaps(before map[string][]string) {
+	for file, texts := range d.wrote {
+		was, ok := before[file]
+		if ok && slices.Equal(was, texts) {
+			continue
+		}
+		if !ok {
+			was = d.onDisk(file)
+		}
+		for _, text := range was {
+			if !slices.Contains(texts, text) {
+				texts = append(slices.Clip(texts), text)
+			}
+		}
+		d.wrote[file] = texts
+	}
 }
 
 // named reports a file that says itself what runs it.

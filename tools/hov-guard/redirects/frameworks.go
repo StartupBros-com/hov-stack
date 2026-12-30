@@ -47,23 +47,35 @@ var emptiesTable = regexp.MustCompile(strings.Join([]string{
 	`\b[A-Z][A-Z0-9]*[a-z]\w*` + everyRow + `*(?:\.(?:find_each|each|each_record|map)|\.in_batches)` +
 		`(?:\s*\(\s*&:(?:delete|destroy)\b|\s*(?:\([^()]*\))?\s*(?:\{|do\b)\s*(?:\|\w+\|[;\s]*)?\w+\.(?:delete|destroy)(?:_all)?!?(?:\(\))?\s*(?:[;\n][^{}]*)?(?:\}|end\b))`,
 	`\bconnection\.(?:truncate|truncate_tables|drop_table)\b`,
-	// Django
-	`\.objects\.all\(\)\.(?:_raw_)?delete\(`,
+	// Django and SQLAlchemy
+	`\.objects\.all\(\)\.(?:_raw_)?delete\(|\bdelete_model\(|\.drop_all\(|\.query\(\w+\)\.delete\(\s*\)`,
+	// Prisma, Mongoose, Sequelize, TypeORM and Knex
+	`(?:[\w)]\.\w+|\b[A-Z]\w*|\))\.deleteMany\(\s*(?:\{\s*\})?\s*\)|\.sync\(\s*\{[^{}]*\bforce:\s*true|\btruncate:\s*true|\.dropDatabase\(\s*\)|\bknex\(\s*["']\w+["']\s*\)\.(?:del|delete|truncate)\(\s*\)`,
 	// Laravel
 	`::truncate\(|::(?:query|all)\(\)->(?:each->)?(?:delete|truncate)\(|\btable\(\s*["'][\w.]+["']\s*\)->(?:delete|truncate)\(|\bSchema::drop\w*\(`,
 }, "|"))
 
-// emptied gives the call in a console's code that empties a table, or the SQL that does.
-func emptied(code string) string {
-	if call := emptiesTable.FindString(code); call != "" {
-		return strings.TrimRight(call, "( ")
+// fillsTable knows the calls that overwrite a value in every row.
+var fillsTable = regexp.MustCompile(`\b[A-Z][A-Z0-9]*[a-z]\w*` + everyRow + `*\.update_all\b|\.objects(?:\.all\(\))?\.update\(`)
+
+// cached is a call on what holds copies only.
+var cached = regexp.MustCompile(`(?i)\b[\w.]*(?:cache|redis)[\w.]*\.deleteMany\(`)
+
+// emptied gives the call in code that empties a table or overwrites a value in every row, or
+// the SQL that does. in gives the text of a file of SQL that the code reads.
+func emptied(code string, hash bool, in func(file string) []string) (string, loss) {
+	code += spliced(code, hash)
+	bare := cached.ReplaceAllString(quiet(code, hash, false), "")
+	if call := emptiesTable.FindString(bare); call != "" {
+		return strings.TrimRight(call, "( "), sqlRemoval
 	}
-	for _, text := range inList.FindAllStringSubmatch(code, -1) {
-		if sqlLoss(text[1], "psql", true) == sqlRemoval {
-			return text[1]
-		}
+	if call, does := sqlIn(code, hash, in); does != sqlNoLoss {
+		return call, does
 	}
-	return ""
+	if call := fillsTable.FindString(bare); call != "" {
+		return strings.TrimRight(call, "( "), sqlEveryRow
+	}
+	return "", sqlNoLoss
 }
 
 var (
@@ -135,7 +147,11 @@ func (d *decider) framework(run running, written, env string, input shellInputDa
 			return
 		}
 		if dyno { // heroku run "rails db:reset"
-			args = append(strings.Fields(args[0]), args[1:]...)
+			said, code := args[0], []string(nil)
+			if i := strings.IndexAny(said, `'"`); i >= 0 && strings.HasSuffix(said[i+1:], said[i:i+1]) { // "rails runner 'User.delete_all'"
+				said, code = said[:i], []string{said[i+1 : len(said)-1]}
+			}
+			args = slices.Concat(strings.Fields(said), code, args[1:])
 		}
 		if len(args) == 0 {
 			return
@@ -164,8 +180,8 @@ func (d *decider) framework(run running, written, env string, input shellInputDa
 		where = "the address it is given is on another machine"
 	}
 	if start := consoles[program]; start != "" && slices.ContainsFunc(args, func(arg string) bool { return slices.Contains(strings.Split(start, "|"), arg) }) {
-		if call := emptied(strings.Join(args, " ") + "\n" + input.text()); call != "" && !(slices.Contains(args, "--sandbox") || slices.Contains(args, "-s") && !slices.ContainsFunc(args, func(arg string) bool { return arg == "runner" || arg == "r" })) {
-			d.refuse(answer{Rule: ruleDatabase, Fixed: true}, refused, "`"+call+"` deletes every row of a table, and "+where+".", askFirst)
+		if call, does := emptied(strings.Join(args, " ")+"\n"+input.text(), program != "artisan", func(file string) []string { return d.sqlTexts(run.cwd, file) }); does != sqlNoLoss && !(slices.Contains(args, "--sandbox") || slices.Contains(args, "-s") && !slices.ContainsFunc(args, func(arg string) bool { return arg == "runner" || arg == "r" })) {
+			d.takesAll(call, does, where)
 			return
 		}
 	}

@@ -21,6 +21,10 @@ type assessment struct {
 	scratch func(file string) bool // a database file that nothing is kept in, nil when nobody can say
 	sent    func(named bool) bool  // see decider.goesAway, nil when nobody can say
 
+	far     bool     // it goes to a server on another machine, or nobody can say
+	reads   []string // the files of SQL it is told to run
+	streams bool     // it runs what it reads from standard input
+
 	inside []string       // what docker exec runs, when it is not a SQL client
 	fed    shellInputData // and what that reads
 }
