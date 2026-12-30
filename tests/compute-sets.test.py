@@ -1101,6 +1101,48 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.world(machines={})
         self.until(lambda: len(self.calls("create", "instance")) == 3, "a machine in place of the one that was to stay")
 
+    def without(self, *ids):
+        self.world(machines=lambda all_: {k: m for k, m in all_.items() if k not in map(str, ids)})
+
+    def at_work(self, name):
+        """Its owner's own program keeps the machine busy."""
+        config = self.dir / "state/compute-pool/sets/s/ssh"
+        grow = "for i in $(seq 900); do echo usage_usec $((i * 1000000)) > cg/cpu.stat; sleep 0.1; done"
+        program = subprocess.Popen([self.dir / "bin/ssh", "-F", config, name, grow], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(program.wait)
+        self.addCleanup(program.kill)
+
+    def test_machines_started_again_for_a_list_are_replaced_when_they_are_gone(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "1m")
+        self.until(lambda: len(self.having("stopped")) == 2, "both stopped for idling")
+        self.cli("each", "s", self.units(8), "--detach", "--", "sleep 2")
+        self.until(lambda: len(self.having("ready")) == 2, "both started again")
+        self.at_work("s-1"), self.at_work("s-2")
+        self.until(lambda: len(self.results()) == 8, "the list is done")
+        time.sleep(4)
+        self.assertEqual(len(self.having("ready")), 2, "their owner's programs run")
+        self.without(self.having("ready")[0]["id"])
+        self.until(lambda: len(self.calls("create", "instance")) == 3, "a machine in its place")
+
+    def test_an_idle_one_and_one_at_work_are_gone_at_once(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "3")
+        self.cli("each", "s", self.units(3), "--", "true")
+        self.until(lambda: len(self.having("ready")) == 3, "three machines")
+        self.at_work("s-1"), self.at_work("s-2")
+        self.until(lambda: self.state()["machines"]["3"].get("idle", 0) > 90, "one is idle")
+        self.without(*(self.state()["machines"][k]["id"] for k in "13"))
+        self.until(lambda: len(self.state()["machines"]) == 2 and len(self.calls("create", "instance")) == 4, "one machine in place of the one at work")
+        time.sleep(3)
+        self.assertEqual(len(self.calls("create", "instance")), 4, "and none for the other")
+
+    def test_one_at_work_is_gone_and_an_idle_one_takes_its_place(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "1m")
+        self.at_work("s-1")
+        self.until(lambda: len(self.having("stopped")) == 1, "the idle one is stopped")
+        self.without(self.having("ready")[0]["id"])
+        self.until(lambda: self.having("ready") and len(self.state()["machines"]) == 1, "the stopped one starts again")
+        self.assertEqual(len(self.calls("create", "instance")), 2, "and no new one is bought")
+
     def test_a_machine_within_its_idle_time_is_replaced_when_it_is_gone(self):
         self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "2h")
         self.until(lambda: self.having("ready")[0].get("idle", 0) > 400, "seven quiet minutes")
@@ -1363,7 +1405,13 @@ class CardsOpen(unittest.TestCase):
                     (proc / f"{pid}/{where}/3").symlink_to("/dev/nvidia0")
                 else:
                     (proc / f"{pid}/fd").chmod(0)
-            with mock.patch.object(runner, "PROC", folder):
+            real = os.readlink
+
+            def readlink(path):  # another user's program in a container: its files can be listed and not read
+                if "unread" in (proc / Path(path).relative_to(proc).parts[0] / "comm").read_text():
+                    raise PermissionError(path)
+                return real(path)
+            with mock.patch.object(runner, "PROC", folder), mock.patch.object(runner.os, "readlink", readlink):
                 try:
                     return runner.cards_open()
                 finally:
@@ -1380,6 +1428,10 @@ class CardsOpen(unittest.TestCase):
     def test_a_program_that_cannot_be_looked_into(self):
         self.assertFalse(self.look(("dbus-daemon", None, 5)), "it does nothing")
         self.assertTrue(self.look(("python3", None, 50000)), "half a processor")
+
+    def test_a_program_whose_files_can_be_listed_and_not_read(self):
+        self.assertTrue(self.look(("unread", "fd", 50000)))
+        self.assertFalse(self.look(("unread", "fd", 5)))
 
 
 class DeadMan(unittest.TestCase):

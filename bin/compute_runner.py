@@ -177,22 +177,28 @@ def cards_open():
     for pid in pids:
         if (read(os.path.join(PROC, pid, "comm")) or "").startswith("nvidia-persiste"):
             continue  # the driver's own service: it has every card open all the time
-        folders = [os.path.join(PROC, pid, "fd")]
         try:
-            if not os.listdir(folders[0]):  # its first thread has ended, and the others hold the files
-                tasks = os.path.join(PROC, pid, "task")
-                folders = [os.path.join(tasks, t, "fd") for t in os.listdir(tasks)]
-            files = [os.path.join(folder, name) for folder in folders for name in os.listdir(folder)]
+            if holds_card(pid):
+                return True
         except PermissionError:
             if works(pid):
                 return True
-            continue
         except OSError:  # it has ended
             continue
-        for name in files:
+    return False
+
+
+def holds_card(pid):
+    folders = [os.path.join(PROC, pid, "fd")]
+    if not os.listdir(folders[0]):  # its first thread has ended, and the others hold the files
+        folders = [os.path.join(PROC, pid, "task", t, "fd") for t in os.listdir(os.path.join(PROC, pid, "task"))]
+    for folder in folders:
+        for name in os.listdir(folder):
             try:
-                if os.readlink(name).startswith("/dev/nvidia"):
+                if os.readlink(os.path.join(folder, name)).startswith("/dev/nvidia"):
                     return True
+            except PermissionError:  # another user's: its files can be listed and not read
+                raise
             except OSError:  # closed while we looked; the next one may be the card
                 continue
     return False
