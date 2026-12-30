@@ -102,7 +102,9 @@ const LEGACY_GATED_KEYS = new Set([
 function commandFor(hooks, key) {
   const lookup = BASH_ALL_MEMBERS.has(key) ? BASH_ALL_KEY : key;
   const hit = hooks.filter((h) => (lookup.includes(':') ? h.command.includes(`"${lookup.slice(lookup.indexOf(":") + 1)}"`) : h.command.includes(`/${lookup}"`)));
-  assert.strictEqual(hit.length, 1, `exactly one registered command for ${key}, got ${hit.length}`);
+  // One command may be registered for two events.
+  const commands = new Set(hit.map((h) => h.command));
+  assert.strictEqual(commands.size, 1, `exactly one registered command for ${key}, got ${commands.size}`);
   return hit[0];
 }
 
@@ -322,6 +324,26 @@ add(OR, 'outside-read-deliver: subagent skips delivery', 'quiet', {
   env: (_fx, home) => ({ CLAUDE_CONFIG_DIR: path.join(home, '.claude') }),
   payload: () => ({ session_id: 'golden-or-0001', agent_id: 'sub-1', tool_name: 'Bash', tool_input: { command: 'ls' } }),
 });
+
+const SR = 'PostToolUse/skill-refresh.js';
+const skillRefreshFx = () => {
+  const fx = plainFx();
+  const { root } = fx;
+  const dir = path.join(root, 'skills', 'probe');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: probe\n---\n\n# Probe\n\nnew rule\n');
+  const content = `Base directory for this skill: ${dir}\n\n# Probe\n\nold rule\n`;
+  fs.writeFileSync(path.join(root, 't.jsonl'), `${JSON.stringify({
+    type: 'attachment', attachment: { type: 'invoked_skills', skills: [], reloadTexts: [{ name: 'probe', content }] },
+  })}\n`);
+  return fx;
+};
+const skillCall = (fx, extra) => ({
+  hook_event_name: 'PostToolUse', tool_name: 'Skill', tool_input: { skill: 'probe' }, tool_use_id: 't1',
+  transcript_path: path.join(fx.root, 't.jsonl'), ...extra,
+});
+add(SR, 'skill-refresh: a replayed skill whose file changed emits the change', 'emit', { fx: skillRefreshFx, payload: (fx) => skillCall(fx) });
+add(SR, 'skill-refresh: a subagent is silent', 'quiet', { fx: skillRefreshFx, payload: (fx) => skillCall(fx, { agent_id: 'sub-1' }) });
 
 // Other events --------------------------------------------------------------
 const CP = 'PreCompact/compact-preserve.js';

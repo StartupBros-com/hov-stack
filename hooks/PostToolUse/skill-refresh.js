@@ -1,0 +1,287 @@
+#!/usr/bin/env node
+/**
+ * PostToolUse (matcher `Skill`) and SessionStart (matcher `compact`) hook: tell a chat what has changed
+ * in a skill since it loaded it.
+ *
+ * Claude Code re-reads SKILL.md when a skill is loaded again, with one exception. After a compaction that cut
+ * the skill's text short, the next Skill call replays the text kept in the transcript, headed "(Reload of
+ * /<name>: nothing was run. Below is the text loaded earlier in this conversation", and never looks at the
+ * file. Only a second call reads it. A long chat loads a skill about once per compaction, so it can keep its
+ * first copy for days. Reproduced on 2.1.358 on 2026-12-30, with a real and with a linked skill folder. In our
+ * own transcripts 2,422 of 2,422 such replays repeated the earlier text, and 1,032 of the 1,762 that could be
+ * checked against git were out of date. Reported upstream as anthropics/claude-code#116135.
+ *
+ * A skill short enough to survive a compaction whole stays in context as its old text, and nothing reloads it.
+ * That is what the SessionStart note is for. The record of what will be replayed is written after SessionStart
+ * hooks run, so the note goes by the stretch of transcript before the compaction.
+ *
+ *   consumer     the chat that is about to follow the skill.
+ *   gate         none: it adds context, and any error prints nothing.
+ *   delete-when  a Skill call after a compaction returns the file as it is.
+ */
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { readStdinCapped, DEFAULT_MAX_STDIN_CHARS } = require('../lib/stdin-read');
+const { writeHookOutput } = require('../lib/hook-output');
+
+const BOUNDARY = '"subtype":"compact_boundary"';
+const BASE = 'Base directory for this skill: ';
+const CHUNK = 1 << 20;
+const MAX_BYTES = 64 * CHUNK;
+const MAX_DIFF = 8000; // Claude Code cuts a hook's context at 10,000 characters
+const MAX_CELLS = 4e6;
+// What Claude Code fills in when it loads a skill: such a line never equals its line in the file.
+const FILLED = /\$ARGUMENTS|\$\d+|\$\{CLAUDE_[A-Z_]+\}/;
+// Filled in with any number of lines: the request, or the output of a command that the skill runs on loading.
+const SPREADS = /\$ARGUMENTS|(?:^|\s)!`|^```!/m;
+const CUT = '\n\n[... skill content truncated for compaction';
+
+/** The transcript's stretches between compactions, newest first, each as an array of lines. */
+function* stretches(file) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    let end = fs.fstatSync(fd).size;
+    const stop = Math.max(0, end - MAX_BYTES);
+    let rest = Buffer.alloc(0); // the start of a line whose beginning is in an earlier chunk
+    let lines = [];
+    while (end > stop) {
+      const start = Math.max(stop, end - CHUNK);
+      const chunk = Buffer.alloc(end - start);
+      fs.readSync(fd, chunk, 0, chunk.length, start);
+      end = start;
+      const buf = Buffer.concat([chunk, rest]);
+      const cut = start === 0 ? 0 : buf.indexOf(10) + 1;
+      if (start !== 0 && cut === 0) {
+        rest = buf;
+        continue;
+      }
+      rest = buf.subarray(0, cut);
+      const got = buf.toString('utf8', cut).split('\n');
+      for (let i = got.length - 1; i >= 0; i -= 1) {
+        if (got[i].includes(BOUNDARY)) {
+          yield lines.reverse();
+          lines = [];
+        } else if (got[i].includes(BASE)) {
+          lines.push(got[i]);
+        }
+      }
+    }
+    yield lines.reverse();
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function parsed(text) {
+  const at = typeof text === 'string' ? text.indexOf(BASE) : -1;
+  // Only the reload heading may come before it: a page that quotes a skill is not a load of it.
+  if (at < 0 || (at > 0 && !text.startsWith('(Reload of /'))) return null;
+  const line = text.indexOf('\n', at);
+  if (line < 0) return null;
+  return { dir: text.slice(at + BASE.length, line).trim(), body: text.slice(line + 1) };
+}
+
+/** What this stretch says about skills, oldest first: {dir, body, name?, replay?, call?}. */
+function copies(lines) {
+  const found = [];
+  for (const line of lines) {
+    let r;
+    try {
+      r = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const a = r.attachment;
+    if (r.type === 'attachment' && a && a.type === 'invoked_skills') {
+      for (const [list, replay] of [[a.skills, false], [a.reloadTexts, true]]) {
+        for (const s of Array.isArray(list) ? list : []) {
+          const p = parsed(s && s.content);
+          if (p) found.push({ ...p, name: s.name, replay });
+        }
+      }
+    } else if (r.type === 'user' && r.isMeta && r.message) {
+      const c = r.message.content;
+      for (const x of Array.isArray(c) ? c : [{ text: c }]) {
+        const p = parsed(x && x.text);
+        if (p) found.push({ ...p, replay: false, call: r.sourceToolUseID });
+      }
+    }
+  }
+  return found;
+}
+
+/** Where the skill in `dir` lives now: a plugin's folder is one version of it, and an update adds another. */
+function currentDir(dir) {
+  const m = /^(.*\/plugins)\/cache\/([^/]+)\/([^/]+)\/([^/]+)(\/.*)?$/.exec(dir);
+  if (!m) return { dir };
+  try {
+    const all = JSON.parse(fs.readFileSync(`${m[1]}/installed_plugins.json`, 'utf8')).plugins[`${m[3]}@${m[2]}`];
+    const mine = `${m[1]}/cache/${m[2]}/${m[3]}/${m[4]}`;
+    if (!all.length || all.some((p) => p.installPath === mine)) return { dir };
+    const last = [...all].sort((a, b) => String(a.lastUpdated).localeCompare(String(b.lastUpdated))).pop();
+    return { dir: last.installPath + (m[5] || ''), from: m[4], to: path.basename(last.installPath) };
+  } catch {
+    return { dir };
+  }
+}
+
+function sameLine(old, now) {
+  if (old === now) return true;
+  if (!FILLED.test(now)) return false;
+  const parts = now.split(new RegExp(FILLED.source, 'g'));
+  if (!old.startsWith(parts[0]) || !old.endsWith(parts[parts.length - 1])) return false;
+  let at = 0;
+  for (const p of parts) {
+    at = old.indexOf(p, at);
+    if (at < 0) return false;
+    at += p.length;
+  }
+  return true;
+}
+
+/** The changed lines from a to b under their headings, or null when there are too many to compare. */
+function diff(a, b) {
+  let s = 0;
+  while (s < a.length && s < b.length && sameLine(a[s], b[s])) s += 1;
+  let ea = a.length;
+  let eb = b.length;
+  while (ea > s && eb > s && sameLine(a[ea - 1], b[eb - 1])) {
+    ea -= 1;
+    eb -= 1;
+  }
+  const n = ea - s;
+  const m = eb - s;
+  if ((n + 1) * (m + 1) > MAX_CELLS) return null;
+  const w = m + 1;
+  const lcs = new Uint16Array((n + 1) * w);
+  for (let i = n - 1; i >= 0; i -= 1) {
+    for (let j = m - 1; j >= 0; j -= 1) {
+      lcs[i * w + j] = sameLine(a[s + i], b[s + j])
+        ? lcs[(i + 1) * w + j + 1] + 1
+        : Math.max(lcs[(i + 1) * w + j], lcs[i * w + j + 1]);
+    }
+  }
+  const out = [];
+  let under = '';
+  let i = 0;
+  let j = 0;
+  const put = (mark, line) => {
+    if (!line.trim()) return;
+    let h = s + j;
+    while (h >= 0 && !/^#{1,6} /.test(b[h] || '')) h -= 1;
+    const head = h >= 0 && b[h] !== line ? b[h] : '';
+    if (head && head !== under) out.push(`In "${head}":`);
+    under = head || under;
+    out.push(`${mark} ${line}`);
+  };
+  while (i < n || j < m) {
+    if (i < n && j < m && sameLine(a[s + i], b[s + j])) {
+      i += 1;
+      j += 1;
+    } else if (i < n && (j >= m || lcs[(i + 1) * w + j] >= lcs[i * w + j + 1])) {
+      put('-', a[s + i]);
+      i += 1;
+    } else {
+      put('+', b[s + j]);
+      j += 1;
+    }
+  }
+  return out;
+}
+
+/** How the file differs from the copy a chat holds, or null when it does not, or when that cannot be told. */
+function change(copy) {
+  const now = currentDir(copy.dir);
+  const file = path.join(now.dir, 'SKILL.md');
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+  const lines = (t) => t.trim().split('\n').map((l) => l.trimEnd());
+  text = text.replace(/^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
+  let old = copy.body;
+  const args = old.lastIndexOf('\n\nARGUMENTS: ');
+  if (args >= 0 && !text.includes('\nARGUMENTS: ')) old = old.slice(0, args);
+  const cut = old.lastIndexOf(CUT);
+  const was = lines(cut < 0 ? old : old.slice(0, cut));
+  let is = lines(text);
+  if (cut >= 0) {
+    was.pop(); // it ends anywhere in its last line
+    is = is.slice(0, was.length);
+  }
+  if (SPREADS.test(text)) {
+    const had = new Set(was);
+    if (is.every((l) => !l || had.has(l) || FILLED.test(l) || SPREADS.test(l) || l.startsWith('```'))) return null;
+    return { ...now, file, lines: null };
+  }
+  const changed = diff(was, is);
+  return changed && !changed.length ? null : { ...now, file, lines: changed };
+}
+
+function atCompaction(file) {
+  const latest = new Map();
+  let seen = 0;
+  for (const lines of stretches(file)) {
+    const found = copies(lines);
+    for (const c of found) latest.set(c.dir, c);
+    seen += 1;
+    if (found.length || seen === 2) break; // the new boundary may or may not be written yet
+  }
+  const old = [...latest.values()].map((c) => ({ name: c.name || path.basename(c.dir), is: change(c) })).filter((c) => c.is);
+  if (!old.length) return null;
+  return 'These skills have changed on disk since this chat loaded them, so a copy of them in this context is old: '
+    + `${old.map((c) => `/${c.name} (${c.is.file})`).join(', ')}. Before you follow one again, read its file.`;
+}
+
+function atLoad(file, input) {
+  const wanted = [input.tool_input && input.tool_input.skill, input.tool_response && input.tool_response.commandName]
+    .filter((n) => typeof n === 'string' && n).map((n) => n.replace(/^\//, ''));
+  const [lines] = stretches(file);
+  const found = copies(lines).filter((c) => !c.call || c.call !== input.tool_use_id);
+  const at = found.findLastIndex((c) => c.replay && wanted.some((n) => c.name === n || String(c.name).endsWith(`:${n}`)));
+  // Loaded again since the compaction: this call read the file.
+  if (at < 0 || found.slice(at + 1).some((c) => c.call && c.dir === found[at].dir)) return null;
+  const { name } = found[at];
+  const is = change(found[at]);
+  if (!is) return null;
+  if (is.to) {
+    return `The /${name} text in this reload is from version ${is.from} of its plugin, and ${is.to} is installed. `
+      + `Read ${is.file} now and follow that instead. Its base directory is ${is.dir}.`;
+  }
+  const shown = is.lines ? is.lines.join('\n') : '';
+  if (!shown || shown.length > MAX_DIFF) {
+    return `The /${name} text in this reload is an old copy: its file has changed a lot since this chat loaded it. `
+      + `Read ${is.file} now and follow that instead.`;
+  }
+  return `The /${name} text in this reload is an old copy: its file has changed since this chat loaded it. `
+    + 'These are the changes ("-" is gone, "+" is current). Follow the text with them made. '
+    + `The whole current file is ${is.file}.\n\n${shown}`;
+}
+
+function run(rawInput) {
+  try {
+    const input = JSON.parse(rawInput);
+    const file = input.transcript_path;
+    // A subagent's call carries the lead's transcript, which says nothing about the subagent's own context.
+    if (input.agent_id || typeof file !== 'string') return rawInput;
+    const event = input.hook_event_name;
+    let note = null;
+    if (event === 'SessionStart' && input.source === 'compact') note = atCompaction(file);
+    else if (event === 'PostToolUse' && input.tool_name === 'Skill') note = atLoad(file, input);
+    if (!note) return rawInput;
+    return JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: note } });
+  } catch {
+    return rawInput;
+  }
+}
+
+module.exports = { MAX_DIFF, change, copies, diff, run, stretches };
+
+if (require.main === module) {
+  const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
+  writeHookOutput(run(raw), raw);
+}

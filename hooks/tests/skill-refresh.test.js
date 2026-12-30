@@ -1,0 +1,187 @@
+'use strict';
+/** PostToolUse/skill-refresh.js: a chat that is handed an old copy of a skill learns what has changed. */
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const { runHook, mkTmp, rmTmp } = require('./lib/harness');
+const { MAX_DIFF, run } = require('../PostToolUse/skill-refresh.js');
+
+const boundary = { type: 'system', subtype: 'compact_boundary' };
+const text = (dir, body) => `Base directory for this skill: ${dir}\n\n${body}`;
+const load = (dir, body, call = 'c0', head = '') => ({
+  type: 'user', isMeta: true, sourceToolUseID: call, message: { role: 'user', content: [{ type: 'text', text: head + text(dir, body) }] },
+});
+const kept = (dir, body, name = 'probe') => ({ type: 'attachment', attachment: { type: 'invoked_skills', skills: [{ name, content: text(dir, body) }] } });
+const toReplay = (dir, body, name = 'probe') => ({
+  type: 'attachment', attachment: { type: 'invoked_skills', skills: [], skillsToReload: [name], reloadTexts: [{ name, content: text(dir, body) }] },
+});
+
+/** A scratch folder with a skill file and a transcript; `ask` returns the hook's note, or null when it is silent. */
+function world(t) {
+  const root = mkTmp('skill-refresh-');
+  t.after(() => rmTmp(root));
+  const transcript = path.join(root, 't.jsonl');
+  const skill = (body, dir = path.join(root, 'skills', 'probe')) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: probe\ndescription: d\n---\n\n${body}`);
+    return dir;
+  };
+  const log = (...rows) => fs.writeFileSync(transcript, rows.map((r) => `${JSON.stringify(r)}\n`).join(''));
+  const answer = (payload) => {
+    const raw = JSON.stringify({ transcript_path: transcript, ...payload });
+    const out = run(raw);
+    return out === raw ? null : JSON.parse(out).hookSpecificOutput;
+  };
+  const ask = (extra) => {
+    const o = answer({ hook_event_name: 'PostToolUse', tool_name: 'Skill', tool_input: { skill: 'probe' }, tool_use_id: 'c9', ...extra });
+    if (o) assert.equal(o.hookEventName, 'PostToolUse');
+    return o && o.additionalContext;
+  };
+  const compacted = () => {
+    const o = answer({ hook_event_name: 'SessionStart', source: 'compact' });
+    if (o) assert.equal(o.hookEventName, 'SessionStart');
+    return o && o.additionalContext;
+  };
+  return { root, transcript, skill, log, ask, compacted };
+}
+
+test('skill-refresh: a replayed skill whose file changed comes with the changed lines and their heading', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\n## Renting\n\nuse up\nkeep this\n');
+  w.log(load(dir, '# Probe\n\n## Renting\n\nrent by hand\nkeep this\n'), boundary, toReplay(dir, '# Probe\n\n## Renting\n\nrent by hand\nkeep this\n'));
+  const note = w.ask();
+  assert.match(note, /\/probe text in this reload is an old copy/);
+  assert.ok(note.endsWith('In "## Renting":\n- rent by hand\n+ use up'), note);
+  assert.ok(note.includes(path.join(dir, 'SKILL.md')));
+  assert.ok(!note.includes('keep this'));
+});
+
+test('skill-refresh: silent when the text is current or the call read the file', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nnew\n');
+  w.log(boundary, toReplay(dir, '# Probe\n\nnew\n'));
+  assert.equal(w.ask(), null, 'unchanged file');
+  w.log(boundary, toReplay(dir, '# Probe\n\nnew\n\nARGUMENTS: find the old thing'));
+  assert.equal(w.ask(), null, 'the arguments of the earlier call are not a change');
+  w.log(boundary, toReplay(dir, '# Probe\n\nold\n'), load(dir, '# Probe\n\nold\n', 'c1', '(Reload of /probe: nothing was run.)\n\n'));
+  assert.equal(w.ask(), null, 'the second call after a compaction reads the file');
+  w.log(toReplay(dir, '# Probe\n\nold\n'), boundary, kept(dir, '# Probe\n\nold\n'));
+  assert.equal(w.ask(), null, 'a skill that was not cut short is read again on the first call');
+  w.log(boundary, toReplay(dir, '# Probe\n\nold\n'));
+  assert.equal(w.ask({ agent_id: 'sub-1' }), null, 'a subagent has its own context');
+  assert.equal(w.ask({ tool_input: { skill: 'other' } }), null, 'another skill');
+  assert.match(w.ask(), /old copy/, 'the same transcript speaks for the chat itself');
+  fs.rmSync(dir, { recursive: true });
+  assert.equal(w.ask(), null, 'no file to compare with');
+});
+
+test('skill-refresh: this call\'s own text does not count as a later load', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nnew\n');
+  w.log(boundary, toReplay(dir, '# Probe\n\nold\n'), load(dir, '# Probe\n\nold\n', 'c9', '(Reload of /probe: nothing was run.)\n\n'));
+  assert.match(w.ask(), /old copy/);
+});
+
+test('skill-refresh: finds a skill by its bare name and by its full name', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nnew\n');
+  w.log(boundary, toReplay(dir, '# Probe\n\nold\n', 'pack:probe'));
+  for (const skill of ['probe', '/probe', 'pack:probe']) assert.match(w.ask({ tool_input: { skill } }), /\/pack:probe text/, skill);
+});
+
+test('skill-refresh: a large change gives the path and not the text', (t) => {
+  const w = world(t);
+  const dir = w.skill(`# Probe\n\n${'a line that is new here\n'.repeat(MAX_DIFF / 20)}`);
+  w.log(boundary, toReplay(dir, '# Probe\n\nold\n'));
+  const note = w.ask();
+  assert.match(note, /has changed a lot/);
+  assert.ok(note.length < 500);
+});
+
+test('skill-refresh: what Claude Code fills in on loading is not a change', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nrun ${CLAUDE_SKILL_DIR}/x.sh now\ncosts $20 a day\n');
+  w.log(boundary, toReplay(dir, `# Probe\n\nrun ${dir}/x.sh now\ncosts $20 a day\n`));
+  assert.equal(w.ask(), null);
+  w.skill('# Probe\n\nAnswer $ARGUMENTS.\n\nState:\n!`git status`\n');
+  w.log(boundary, toReplay(dir, '# Probe\n\nAnswer one\ntwo.\n\nState:\nM a\nM b\n'));
+  assert.equal(w.ask(), null, 'a request and a command output of several lines');
+  w.skill('# Probe\n\nAnswer $ARGUMENTS.\n\nA new rule.\n');
+  assert.match(w.ask(), /Read .*SKILL\.md now/);
+});
+
+test('skill-refresh: a plugin skill points at the installed version', (t) => {
+  const w = world(t);
+  const plugins = path.join(w.root, 'plugins');
+  const at = (v) => path.join(plugins, 'cache', 'market', 'pack', v, 'skills', 'probe');
+  const installed = (...versions) => fs.writeFileSync(path.join(plugins, 'installed_plugins.json'), JSON.stringify({
+    plugins: { 'pack@market': versions.map((v, i) => ({ installPath: path.join(plugins, 'cache', 'market', 'pack', v), lastUpdated: `2026-12-0${i + 1}` })) },
+  }));
+  w.skill('# Probe\n\nold\n', at('1.0.0'));
+  w.skill('# Probe\n\nnew\n', at('1.1.0'));
+  w.log(boundary, toReplay(at('1.0.0'), '# Probe\n\nold\n', 'pack:probe'));
+  installed('0.9.0', '1.1.0');
+  const note = w.ask();
+  assert.match(note, /version 1\.0\.0 of its plugin, and 1\.1\.0 is installed/);
+  assert.ok(note.includes(path.join(at('1.1.0'), 'SKILL.md')));
+  installed('1.0.0', '1.1.0');
+  assert.equal(w.ask(), null, 'one place still uses the version this chat has');
+});
+
+test('skill-refresh: after a compaction, names the loaded skills whose files changed', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nnew\n');
+  const same = w.skill('# Same\n\nsame\n', path.join(w.root, 'skills', 'same'));
+  const before = [load(dir, '# Probe\n\nold\n'), load(same, '# Same\n\nsame\n', 'c1')];
+  w.log(...before);
+  const note = w.compacted();
+  assert.ok(note.includes(`/probe (${path.join(dir, 'SKILL.md')})`));
+  assert.ok(!note.includes('/same'));
+  w.log(...before, boundary);
+  assert.equal(w.compacted(), note, 'also when the new boundary is already written');
+  w.log(...before, load(dir, '# Probe\n\nnew\n', 'c2'));
+  assert.equal(w.compacted(), null, 'the newest copy counts');
+});
+
+test('skill-refresh: a copy that a compaction cut short is judged by the part it kept', (t) => {
+  const w = world(t);
+  const cut = '\n\n[... skill content truncated for compaction; use Read on the skill path if you need the full text]';
+  const dir = w.skill('# Probe\n\none\ntwo\nthree\nfour\n');
+  w.log(kept(dir, `# Probe\n\none\ntwo\nthr${cut}`));
+  assert.equal(w.compacted(), null);
+  w.log(kept(dir, `# Probe\n\nONE\ntwo\nthr${cut}`));
+  assert.match(w.compacted(), /probe/);
+});
+
+test('skill-refresh: a page that only quotes a skill is not a load of it', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nnew\n');
+  const row = load(dir, '# Probe\n\nold\n');
+  row.message.content[0].text = `Look at this: ${row.message.content[0].text}`;
+  w.log(row);
+  assert.equal(w.compacted(), null);
+});
+
+test('skill-refresh: a record is whole however the transcript is cut into chunks', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nnew é\n');
+  const filler = (n) => ({ type: 'assistant', message: 'é'.repeat(n) });
+  for (const n of [524200, 524287, 524288, 1048500, 1700000]) {
+    w.log(toReplay(dir, '# Probe\n\nancient\n'), boundary, toReplay(dir, '# Probe\n\nold é\n'), filler(n), filler(3));
+    assert.ok(w.ask().endsWith('- old é\n+ new é'), `filler ${n}`);
+  }
+});
+
+test('skill-refresh: malformed input and a missing transcript print nothing', async () => {
+  for (const raw of ['not-json{{{', JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Skill', transcript_path: '/nonexistent' })]) {
+    const r = await runHook('PostToolUse/skill-refresh.js', raw);
+    assert.deepEqual([r.code, r.stdout, r.stderr], [0, '', '']);
+  }
+});
+
+test('skill-refresh: registered for Skill calls and for compactions', () => {
+  const { hooks } = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'settings.json'), 'utf8'));
+  const on = (event) => hooks[event].filter((e) => e.hooks.some((h) => h.command.includes('skill-refresh.js'))).map((e) => e.matcher);
+  assert.deepEqual([on('PostToolUse'), on('SessionStart')], [['Skill'], ['compact']]);
+});
