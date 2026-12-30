@@ -1,8 +1,6 @@
-<!-- queued plugin release -->
-
 ## Highlights
 
-- Searching past sessions now always uses `hov-search`. The slower Python search that stood in for it is gone, so this search needs Rust once, to build the program.
+- Searching past sessions always uses the fast hov-search program now, which needs Rust to install. The slower Python search is gone.
 
 ## Upgrade
 

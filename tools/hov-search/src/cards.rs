@@ -1,4 +1,4 @@
-//! Exact Rust port of `scripts/session-search-cards.py` BM25F file-card scoring,
+//! BM25F scoring of the file cards that `scripts/session-search-cards.py` writes,
 //! weighted rank fusion, clean boilerplate-stripped title extraction, and card embedding text.
 
 use std::borrow::Cow;
@@ -59,7 +59,7 @@ fn card_token_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[a-z0-9]+(?:-[a-z0-9]+)*").expect("valid card token regex"))
 }
 
-/// Exact port of `session-search-cards.py:query_terms()`.
+/// The query as card terms, split the way the cards were (`tokens()` in `session-search-cards.py`).
 pub fn query_terms(query: &str) -> Vec<String> {
     let lower = query.to_lowercase();
     let mut set = BTreeSet::new();
@@ -498,7 +498,7 @@ pub fn load_accumulators(
     out
 }
 
-/// Exact port of `session-search-cards.py:fuse()` — equal-weight rank fusion (k=10)
+/// Equal-weight rank fusion (k=10)
 /// over the first `min(len, 120)` candidates.
 pub fn fuse_indices(len: usize, card_scores: &[f64]) -> Vec<usize> {
     let count = len.min(120).min(card_scores.len());

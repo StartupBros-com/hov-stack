@@ -2323,7 +2323,7 @@ def main(argv: list | None = None) -> int:
     os.umask(0o077)  # the index holds transcript text; it is private to its owner
     store = args.store or archive.default_store()
     backend = args.backend or os.environ.get("SESSION_SEARCH_BACKEND") or "tantivy"
-    if backend == "tantivy":  # the name older instructions pass; anything else is a path
+    if backend in ("tantivy", "python"):  # names older setups pass; anything else is a path
         backend = find_tantivy_bin()
         if backend is None:
             log(

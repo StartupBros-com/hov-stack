@@ -231,7 +231,7 @@ class Path1ArchiveAndSeekTests(unittest.TestCase):
     def test_without_hov_search_a_run_says_how_to_install_it_and_writes_nothing(self):
         self.write_src(f"proj/{U1}.jsonl", claude_msg("heron"))
         self.capture()
-        for args in (("index",), ("--backend", "tantivy", "index")):
+        for args in (("index",), ("--backend", "tantivy", "index"), ("--backend", "python", "index")):
             out, err = io.StringIO(), io.StringIO()
             with mock.patch.dict(os.environ, {"SESSION_SEARCH_BACKEND": ""}), mock.patch.object(
                 S, "find_tantivy_bin", return_value=None
