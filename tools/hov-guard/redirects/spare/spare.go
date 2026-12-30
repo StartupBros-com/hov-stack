@@ -44,6 +44,7 @@ const (
 	largest  = 5 << 20   // one file
 	together = 200 << 20 // one checkout
 	outside  = 50 << 20  // one folder outside any
+	backup   = 500 << 20 // the old files in one such folder that a command writes over
 	most     = 1000      // files of one checkout
 	reach    = 4         // checkouts one command can name, and folders outside any
 	stays    = 14 * 24 * time.Hour
@@ -144,6 +145,7 @@ type checkout struct {
 	until time.Time // when to leave the rest for the next command
 	bytes int64
 	names []string            // for a folder outside any checkout: what a delete names there
+	over  map[string]bool     // and which of those a command writes over instead
 	off   map[string][]string // the programs of the checkout that Git is not to run
 	from  *string             // what moved has found
 	texts map[string]*reading
@@ -496,14 +498,16 @@ func each(ev Event, work func(store string, c *checkout)) {
 	type target struct {
 		top, dir string
 		names    []string
+		over     map[string]bool
 	}
 	var all []target
 	for _, top := range reached(store, ev) {
 		all = append(all, target{top: top, dir: folder(store, top)})
 	}
 	// A checkout that a command has just emptied, .git and all, is among both.
-	for top, names := range places(store, ev) {
-		all = append(all, target{top, place(store, ev, top), names})
+	found, over := places(store, ev)
+	for top, names := range found {
+		all = append(all, target{top, place(store, ev, top), names, over[top]})
 	}
 	for _, one := range all {
 		top, dir := one.top, one.dir
@@ -525,7 +529,7 @@ func each(ev Event, work func(store string, c *checkout)) {
 		if text, err := os.ReadFile(filepath.Join(dir, "state.json")); err == nil && json.Unmarshal(text, c) != nil {
 			*c = checkout{}
 		}
-		c.Top, c.dir, c.names, c.came, c.until = top, dir, one.names, start, start.Add(patience)
+		c.Top, c.dir, c.names, c.over, c.came, c.until = top, dir, one.names, one.over, start, start.Add(patience)
 		c.Files, c.Kept = renamed(c.Files, unescaped), renamed(c.Kept, unescaped)
 		if c.Here == nil {
 			c.Here = map[string]int64{}
@@ -725,11 +729,12 @@ func place(store string, ev Event, top string) string {
 }
 
 // places are the folders outside any checkout in which a command deletes something by name,
-// each with those names: "." for all of it. What is gone counts while there are copies.
-func places(store string, ev Event) map[string][]string {
-	found := map[string][]string{}
+// or writes over a file, each with those names: "." for all of it. over has the files that are
+// written over and have been left alone for a day. What is gone counts while there are copies.
+func places(store string, ev Event) (found map[string][]string, over map[string]map[string]bool) {
+	found, over = map[string][]string{}, map[string]map[string]bool{}
 	if !filepath.IsAbs(ev.Cwd) {
-		return found
+		return found, over
 	}
 	home, _ := os.UserHomeDir()
 	copied := func(top string) bool {
@@ -740,11 +745,15 @@ func places(store string, ev Event) map[string][]string {
 	if removing.MatchString(ev.Command) {
 		paths = ev.doomed()
 	}
-	doomed := len(paths)
-	for i, path := range append(paths, ev.written()...) {
+	doomed, anew := len(paths), ev.written()
+	for i, path := range slices.Concat(paths, anew, ev.changed()) {
+		old := false
 		if i >= doomed { // a file that nobody has touched for a day: an old backup, a letter
 			info, err := os.Lstat(path)
-			if err != nil || !info.Mode().IsRegular() || printed[filepath.Ext(path)] || time.Since(info.ModTime()) < 24*time.Hour && !copied(filepath.Dir(path)) {
+			if err != nil || !info.Mode().IsRegular() || printed[filepath.Ext(path)] {
+				continue
+			}
+			if old = time.Since(info.ModTime()) >= 24*time.Hour; !old && !copied(filepath.Dir(path)) {
 				continue
 			}
 		}
@@ -762,8 +771,14 @@ func places(store string, ev Event) map[string][]string {
 			continue
 		}
 		found[top] = append(found[top], name)
+		if old && name != "." && i < doomed+len(anew) {
+			if over[top] == nil {
+				over[top] = map[string]bool{}
+			}
+			over[top][name] = true
+		}
 	}
-	return found
+	return found, over
 }
 
 // printed are files that a program writes anew each time.
@@ -982,6 +997,20 @@ func (c *checkout) settle(ev Event, after bool) {
 		case !info.Mode().IsRegular():
 			one.most = true
 			one.told = ran && !c.meant(took, path, was, one)
+		case was.Size > largest: // too much to look at line by line
+			is, sure := c.begins(filepath.Join(c.Top, path), path)
+			if is {
+				others := len(c.Busy)
+				if after && !ev.Goes {
+					others--
+				}
+				if !c.over[path] && others <= 0 { // it is not copied again, and would be compared each time
+					c.forget(path)
+				}
+				continue
+			}
+			one.most = now.Size < was.Size/2
+			one.told = sure && ran && !c.meant(took, path, was, one)
 		default:
 			is, err := read(filepath.Join(c.Top, path))
 			if err != nil {
@@ -1030,7 +1059,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 	shown := strings.Contains(ev.Said, "To get it back: ") || strings.Contains(ev.Said, "To get them back: ")
 	still := c.held(lost)
 	elsewhere := maps.Clone(still)
-	c.alsoAt(lost, still)
+	c.alsoAt(ev, lost, still)
 	// When one of those that a command moved is here under its new name, the others took that
 	// name before it, or one like it.
 	arrived := slices.ContainsFunc(lost, func(one loss) bool { return one.came || one.away && still[one.path] && !elsewhere[one.path] })
@@ -1154,11 +1183,22 @@ var digits = regexp.MustCompile(`\d+`)
 // leaves is noted for the next time, in whatever session. A date in it may differ.
 func (c *checkout) madeAnew(one loss, command string) bool {
 	sum := func(path string) string {
-		is, err := read(path)
+		f, err := plain(path)
 		if err != nil {
 			return ""
 		}
-		return fmt.Sprintf("%x", sha256.Sum256(is))
+		defer f.Close()
+		if info, err := f.Stat(); err != nil || info.Size() > backup {
+			return ""
+		}
+		sum := sha256.New()
+		for {
+			if _, err := io.CopyN(sum, f, largest); err == io.EOF {
+				return fmt.Sprintf("%x", sum.Sum(nil))
+			} else if err != nil || time.Now().After(c.until) { // not known to be the same
+				return ""
+			}
+		}
 	}
 	path := filepath.Join(c.Top, one.path)
 	mark := filepath.Join(filepath.Dir(c.dir), fmt.Sprintf(".left-%x", sha256.Sum256([]byte(path+"\x00"+digits.ReplaceAllString(command, "0"))))[:30])
@@ -1328,12 +1368,8 @@ func (c *checkout) moves(ev Event, path string) bool {
 	return slices.ContainsFunc(c.reading(ev.Command).moves(), func(text string) bool { return c.spells(text, path) || c.reading(text).whole })
 }
 
-// follow looks for a file that a command moved in the places it names. Two files moved to one
-// name leave the last of them, and a folder can be deleted after the move. When it is in none,
-// that is sure unless the place can be another one: its name is worked out, or what was moved is
-// packed, sent on or changed.
-func (c *checkout) follow(ev Event, one *loss) {
-	path := one.path
+// landing is the reading of a command with where it can have moved or copied something.
+func (c *checkout) landing(ev Event) *reading {
 	at := c.spots(ev)
 	said := c.reading(ev.Command)
 	if !said.landed {
@@ -1349,6 +1385,16 @@ func (c *checkout) follow(ev Event, one *loss) {
 		}
 		said.land(words(ev.Command), append([]string{ev.Cwd, c.Top}, at.in...))
 	}
+	return said
+}
+
+// follow looks for a file that a command moved in the places it names. Two files moved to one
+// name leave the last of them, and a folder can be deleted after the move. When it is in none,
+// that is sure unless the place can be another one: its name is worked out, or what was moved is
+// packed, sent on or changed.
+func (c *checkout) follow(ev Event, one *loss) {
+	path := one.path
+	at, said := c.spots(ev), c.landing(ev)
 	if thrownAway(said.parts, filepath.Join(c.Top, path), append([]string{ev.Cwd, c.Top}, at.in...)) {
 		one.away, one.sure = true, true
 		return
@@ -1364,15 +1410,22 @@ func (c *checkout) follow(ev Event, one *loss) {
 			}
 		}
 	}
-	same := func(files []string) bool {
-		was, err := os.ReadFile(c.copyOf(path))
-		return err == nil && slices.ContainsFunc(files, func(file string) bool {
-			is, err := read(file)
-			return err == nil && bytes.Equal(is, was)
+	unsure := false
+	same := func(files []string) bool { // they have its size
+		return slices.ContainsFunc(files, func(file string) bool {
+			is, sure := c.begins(file, path)
+			unsure = unsure || !sure
+			return is
 		})
 	}
+	// One that is moved and then added to is the same file on the disk, which may also have given
+	// its number to another.
 	was := c.Files[path]
-	if one.came = same(said.files[was.Size]) || same(said.list()[was.Size]) || c.grew(path, said.byInode[was.Inode]); one.came {
+	if one.came = same(said.files[was.Size]) || same(said.list()[was.Size]) || was.Size > 0 && same([]string{said.byInode[was.Inode]}); one.came {
+		return
+	}
+	if unsure {
+		one.away, one.late = true, true
 		return
 	}
 	one.away, one.late, one.sure = true, said.partly, said.sure && !said.partly && len(said.files) == 0
@@ -1444,20 +1497,6 @@ func thrownAway(all []part, file string, in []string) bool {
 		}
 	}
 	return false
-}
-
-// grew reports a file that has all that the one at path held, and more. A file that is moved and
-// then added to is the same one on the disk, which may also have given its number to another.
-func (c *checkout) grew(path, to string) bool {
-	if to == "" {
-		return false
-	}
-	was, err := os.ReadFile(c.copyOf(path))
-	if err != nil || len(was) == 0 {
-		return false
-	}
-	is, err := read(to)
-	return err == nil && bytes.HasPrefix(is, was)
 }
 
 var sendsOn = regexp.MustCompile(`\b(?:tar|zip|7z|gzip|bzip2|xz|zstd|rsync|scp|sftp|rclone|aws|gsutil|gcloud|curl|sed|perl|jq|convert|ffmpeg)\b`)
@@ -1819,21 +1858,76 @@ func letter(r rune) rune {
 
 // read takes a file of the checkout, unless it is no plain file by now or has grown large.
 func read(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|plainly|atOnce, 0)
+	f, err := plain(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, largest+1))
+}
+
+func plain(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|plainly|atOnce, 0)
+	if err != nil {
+		return nil, err
+	}
 	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		f.Close()
 		return nil, errors.New("not a plain file")
 	}
-	return io.ReadAll(io.LimitReader(f, largest+1))
+	return f, nil
+}
+
+// begins reports whether a file begins with all that the copy of a path has. sure is false when
+// they are large and the time is over.
+func (c *checkout) begins(file, path string) (is, sure bool) {
+	f, err := plain(file)
+	if err != nil {
+		return false, true
+	}
+	defer f.Close()
+	was, err := os.Open(c.copyOf(path))
+	if err != nil {
+		return false, true
+	}
+	defer was.Close()
+	now, err := f.Stat()
+	if before, failed := was.Stat(); err != nil || failed != nil || now.Size() < before.Size() {
+		return false, true
+	}
+	here, there := make([]byte, 1<<20), make([]byte, 1<<20)
+	for done := 0; ; done += len(there) {
+		if done > largest && time.Now().After(c.until) {
+			return false, false
+		}
+		n, err := io.ReadFull(was, there)
+		if n > 0 {
+			if _, err := io.ReadFull(f, here[:n]); err != nil || !bytes.Equal(here[:n], there[:n]) {
+				return false, true
+			}
+		}
+		if err != nil {
+			return err == io.EOF || err == io.ErrUnexpectedEOF, true
+		}
+	}
+}
+
+// atMost is how large a file may be to be copied. Who deletes a large one mostly wants the room,
+// and who writes over an old one can want it back.
+func (c *checkout) atMost(path string) int64 {
+	if c.over[path] {
+		return backup
+	}
+	return largest
 }
 
 // held reports the versions that are still to be had: Git leads to the content, as after a
 // commit or a stash, or the checkout a worktree belongs to has the same file.
 func (c *checkout) held(lost []loss) map[string]bool {
 	have, absent := map[string]bool{}, map[string]bool{}
+	if c.names != nil {
+		return have
+	}
 	for _, one := range lost {
 		absent[one.path] = one.gone
 	}
@@ -1859,7 +1953,7 @@ func (c *checkout) held(lost []loss) map[string]bool {
 	if _, err := os.Stat(at); err != nil {
 		at = c.Main
 	}
-	if len(ask) == 0 || at == "" || c.names != nil {
+	if len(ask) == 0 || at == "" {
 		return have
 	}
 	lines := func(input string, args ...string) []string {
@@ -1947,7 +2041,7 @@ func blob(text []byte, length int) string {
 
 // alsoAt adds what is in the checkout under another name: moved there, or copied before the
 // file was emptied, as when a log is rotated.
-func (c *checkout) alsoAt(lost []loss, held map[string]bool) {
+func (c *checkout) alsoAt(ev Event, lost []loss, held map[string]bool) {
 	sizes := map[int64][]string{}
 	for _, one := range lost {
 		if !one.told && !one.away || held[one.path] {
@@ -1963,6 +2057,20 @@ func (c *checkout) alsoAt(lost []loss, held map[string]bool) {
 	}
 	if len(sizes) == 0 {
 		return
+	}
+	if c.names != nil { // or in a folder that the command names: mv a.sql old/ && pg_dump shop >a.sql
+		said := c.landing(ev)
+		for size, paths := range sizes {
+			for _, path := range paths {
+				held[path] = held[path] || slices.ContainsFunc(slices.Concat(said.files[size], said.list()[size]), func(file string) bool {
+					if out, _ := scratch(file); out || rebuilt(file) || file == filepath.Join(c.Top, path) {
+						return false
+					}
+					is, _ := c.begins(file, path)
+					return is
+				})
+			}
+		}
 	}
 	start := time.Now()
 	same, known := map[[sha256.Size]byte][]string{}, map[int64]bool{} // the lost ones by content, a size at a time
@@ -1988,6 +2096,14 @@ func (c *checkout) alsoAt(lost []loss, held map[string]bool) {
 		}
 		if time.Since(start) > working || time.Now().After(c.until) {
 			return
+		}
+		if now.Size > largest {
+			for _, path := range sizes[now.Size] {
+				if path != file.path && !held[path] {
+					held[path], _ = c.begins(filepath.Join(c.Top, file.path), path)
+				}
+			}
+			continue
 		}
 		is, err := read(filepath.Join(c.Top, file.path))
 		if err != nil {
@@ -2170,7 +2286,7 @@ func (c *checkout) copy(store, session string) {
 	wanted := map[string]bool{}
 	for _, file := range files {
 		now, info, err := look(filepath.Join(c.Top, file.path))
-		if err != nil || !info.Mode().IsRegular() || info.Size() > largest || info.Size() == 0 {
+		if err != nil || !info.Mode().IsRegular() || info.Size() > c.atMost(file.path) || info.Size() == 0 || wanted[file.path] {
 			continue
 		}
 		wanted[file.path] = true
@@ -2211,23 +2327,28 @@ func (c *checkout) copy(store, session string) {
 	}
 	began, made := c.began(store, session), map[string]bool{}
 	left := !whole
+	var over int64 // the old files that are written over do not take the room of those that are deleted
 	for _, one := range all {
 		was, had := c.Files[one.path]
-		if count == most || c.bytes+one.now.Size > limit {
+		used, limit := &c.bytes, limit
+		if c.over[one.path] {
+			used, limit = &over, backup
+		}
+		if count == most || *used+one.now.Size > limit {
 			if had {
 				c.forget(one.path)
 			}
 			continue
 		}
 		if had && was.same(one.now) {
-			c.bytes += was.Size
+			*used += was.Size
 			count++
 			continue
 		}
 		late := was.Size > 0 && !c.compared(one.path, one.now)
 		if late || time.Since(start) > working || time.Now().After(c.until) || room(store, one.now.Size) != nil {
 			if had {
-				c.bytes += was.Size
+				*used += was.Size
 				count++
 			}
 			left = left || !had
@@ -2251,7 +2372,7 @@ func (c *checkout) copy(store, session string) {
 			left = left || !had
 			continue
 		}
-		c.bytes += one.now.Size
+		*used += one.now.Size
 		count++
 		added += one.now.Size
 	}
@@ -2274,7 +2395,7 @@ func (c *checkout) copied(store string, size int64) {
 // take copies a file as it is now. The copy there is stays when the file is being written.
 func (c *checkout) take(path string, now known, mode fs.FileMode) bool {
 	next := filepath.Join(c.dir, "next")
-	if copyFile(filepath.Join(c.Top, path), next, mode) != nil {
+	if copyFile(filepath.Join(c.Top, path), next, mode, now.Size, c.until) != nil {
 		return false
 	}
 	if again, _, err := look(filepath.Join(c.Top, path)); err != nil || !again.same(now) || os.Rename(next, c.copyOf(path)) != nil {
@@ -2534,8 +2655,9 @@ func gitIn(ctx context.Context, top string, off []string, args ...string) *exec.
 	return run
 }
 
-// copyFile replaces the copy in one step.
-func copyFile(from, to string, mode fs.FileMode) error {
+// copyFile replaces the copy in one step. It gives up on a file that has grown, and when the time
+// is over.
+func copyFile(from, to string, mode fs.FileMode, size int64, until time.Time) error {
 	in, err := os.OpenFile(from, os.O_RDONLY|plainly|atOnce, 0)
 	if err != nil {
 		return err
@@ -2549,7 +2671,16 @@ func copyFile(from, to string, mode fs.FileMode) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, io.LimitReader(in, largest+1))
+	for left := size + 1; err == nil; left -= largest {
+		if left <= 0 || time.Now().After(until) {
+			err = errors.New("too large by now, or too slow")
+			break
+		}
+		if _, err = io.CopyN(out, in, min(left, largest)); err == io.EOF {
+			err = nil
+			break
+		}
+	}
 	err = errors.Join(err, out.Chmod(mode), out.Close(), os.Chtimes(out.Name(), info.ModTime(), info.ModTime()))
 	if err == nil {
 		err = os.Rename(out.Name(), to)
@@ -2682,6 +2813,16 @@ func sweep(store string) {
 			continue
 		}
 		os.RemoveAll(filepath.Join(dir, givenUp))
+		// A hook was stopped while it copied, unless one is copying now. How old they are says nothing:
+		// a copy has the time of its file.
+		if halves, _ := filepath.Glob(filepath.Join(dir, ".new-*")); len(halves) > 0 {
+			if free := lock(filepath.Join(dir, "lock"), 0); free != nil {
+				for _, half := range halves {
+					os.Remove(half)
+				}
+				free()
+			}
+		}
 		taken, _ := os.ReadDir(filepath.Join(dir, "taken"))
 		for _, one := range taken {
 			info, err := one.Info()

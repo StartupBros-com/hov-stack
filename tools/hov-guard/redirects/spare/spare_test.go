@@ -812,6 +812,26 @@ func TestWhenItSweeps(t *testing.T) {
 	}
 }
 
+// A copy that is being made has the time of its file, which can be years ago.
+func TestSweepLeavesACopyThatIsBeingMade(t *testing.T) {
+	store := t.TempDir()
+	dir := filepath.Join(store, "shop-1")
+	put(t, dir, ".new-1", "half of it")
+	when := time.Now().Add(-400 * 24 * time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, ".new-1"), when, when); err != nil {
+		t.Fatal(err)
+	}
+	there := func() bool { _, err := os.Lstat(filepath.Join(dir, ".new-1")); return err == nil }
+	free := lock(filepath.Join(dir, "lock"), 0)
+	if sweep(store); !there() {
+		t.Error("removed while a hook was at work")
+	}
+	free()
+	if sweep(store); there() {
+		t.Error("left there")
+	}
+}
+
 // A sweep runs beside the commands, so it can come upon one that is copying.
 func TestSweepLeavesACommandAlone(t *testing.T) {
 	top := shop(t)
@@ -976,10 +996,10 @@ func TestScratchFolder(t *testing.T) {
 // "2>/dev/null" next to a delete names a folder of the kernel's, which holds nobody's work.
 func TestKernelFoldersAreNotCopied(t *testing.T) {
 	store := t.TempDir()
-	if got := places(store, Event{Session: "s", Command: "rm -f x 2>/dev/null; rm -rf /sys/class /proc/self /dev/shm", Cwd: "/dev"}); len(got) != 0 {
+	if got, _ := places(store, Event{Session: "s", Command: "rm -f x 2>/dev/null; rm -rf /sys/class /proc/self /dev/shm", Cwd: "/dev"}); len(got) != 0 {
 		t.Errorf("got %v", got)
 	}
-	if got := places(store, Event{Session: "s", Command: "rm -rf /usr/share 2>/dev/null", Cwd: "/"}); len(got) != 1 {
+	if got, _ := places(store, Event{Session: "s", Command: "rm -rf /usr/share 2>/dev/null", Cwd: "/"}); len(got) != 1 {
 		t.Errorf("got %v", got)
 	}
 }
@@ -3075,6 +3095,8 @@ func TestAnOldFileWrittenOver(t *testing.T) {
 		`echo new >"$HOME"/'my backups'/backup.sql`:                                   true,
 		"sed -i 's/third/last/' DIR/backup.sql; touch -d '3 days ago' DIR/backup.sql": false,
 		"echo new >DIR/'backup'.sql":                                                  true,
+		"echo new >DIR/n; tar czf DIR/backup.sql -C DIR n":                            true,
+		"echo new >DIR/n; tar -C DIR -czf DIR/backup.sql n":                           true,
 	} {
 		top := shop(t)
 		dir := filepath.Join(filepath.Dir(top), "backups")
@@ -3100,6 +3122,171 @@ func TestAnOldFileWrittenOver(t *testing.T) {
 			if text, _ := os.ReadFile(filepath.Join(dir, "backup.sql")); string(text) != old {
 				t.Errorf("%s: came back as %q", command, text)
 			}
+		}
+	}
+}
+
+// A backup is large more often than not. Who writes over an old one can want it back, and who
+// deletes it wants the room.
+func TestALargeOldFile(t *testing.T) {
+	piece := strings.Repeat("INSERT INTO orders VALUES (1, 'one of many');\n", 1<<14)
+	for command, told := range map[string]bool{
+		"echo new >DIR/shop.sql":                                        true,
+		"head -c 9000000 /dev/zero >DIR/shop.sql":                       true,
+		"tar czf DIR/shop.sql -C DIR small":                             true,
+		"echo new >DIR/small; echo new >DIR/shop.sql":                   true,
+		"echo more >>DIR/shop.sql":                                      false,
+		"cat DIR/shop.sql DIR/small >DIR/n; cp DIR/n DIR/shop.sql":      false,
+		"mv DIR/shop.sql DIR/shop.old.sql; echo new >DIR/shop.sql":      false,
+		"cp DIR/shop.sql DIR/shop.old.sql; echo new >DIR/shop.sql":      false,
+		"mv DIR/shop.sql DIR/shop.old.sql; true >DIR/n; : DIR/shop.sql": false,
+		"sed -i 's/many/more/' DIR/shop.sql":                            false,
+		"rm DIR/shop.sql":                                               false,
+		"true psql -f DIR/shop.sql":                                     false,
+	} {
+		top := shop(t)
+		dir := filepath.Join(filepath.Dir(top), "backups")
+		old := strings.Repeat(piece, 12) // 9 MB
+		put(t, dir, "shop.sql", old)
+		put(t, dir, "small", "a small one\n")
+		for _, name := range []string{"shop.sql", "small"} {
+			if when := time.Now().Add(-72 * time.Hour); os.Chtimes(filepath.Join(dir, name), when, when) != nil {
+				t.Fatal(name)
+			}
+		}
+		time.Sleep(tick)
+		said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir))
+		if strings.Contains(said, "shop.sql") != told {
+			t.Errorf("%s: said %q", command, said)
+			continue
+		}
+		if told {
+			restore(t, said)
+			if text(t, filepath.Join(dir, "shop.sql")) != old {
+				t.Errorf("%s: another came back", command)
+			}
+		}
+	}
+}
+
+// What a command deletes and what it writes over do not take each other's room, and neither
+// does another part of the same command.
+func TestOldFilesTogether(t *testing.T) {
+	large := strings.Repeat("INSERT INTO orders VALUES (1, 'one of many');\n", 200_000)          // 9 MB
+	huge := strings.Repeat("INSERT INTO orders VALUES (2, 'one of a great many');\n", 1_100_000) // 58 MB
+	for command, back := range map[string]string{
+		"rm -f DIR/shop.sql; echo new >DIR/shop.sql":                                     "shop.sql",
+		"psql -c 'delete from t' >DIR/shop.sql; echo new >DIR/shop.sql":                  "shop.sql",
+		"rm DIR/a.txt DIR/b.txt; echo new >DIR/huge.sql":                                 "a.txt b.txt huge.sql",
+		"sed -i s/one/two/ DIR/a.txt; echo new >DIR/shop.sql":                            "shop.sql",
+		"sed -n 1p DIR/a.txt\ngrep -i x DIR/a.txt; echo new >DIR/shop.sql":               "shop.sql",
+		"tar -c -f DIR/a.txt -C DIR b.txt":                                               "a.txt",
+		"tar -c -z -f DIR/shop.sql -C DIR b.txt":                                         "shop.sql",
+		"tar --create --file=DIR/a.txt -C DIR b.txt":                                     "a.txt",
+		"tar --create --file DIR/a.txt -C DIR b.txt":                                     "a.txt",
+		"tar cfz DIR/a.txt -C DIR b.txt":                                                 "a.txt",
+		"rm -f DIR/shop.sql":                                                             "",
+		"rm -f DIR/shop.sql DIR/a.txt":                                                   "a.txt",
+		"timeout 60 rm -f DIR/shop.sql":                                                  "",
+		"timeout -k 5 60 tar -c -f DIR/a.txt -C DIR b.txt":                               "a.txt",
+		"nice -n 5 tar --create --file DIR/shop.sql -C DIR b.txt":                        "shop.sql",
+		"mkdir -p DIR/dist; mv DIR/a.txt DIR/dist/; echo new >DIR/a.txt":                 "a.txt",
+		"mkdir -p DIR/old; mv DIR/shop.sql DIR/old/shop.sql; echo new >DIR/shop.sql":     "",
+		"mkdir -p DIR/old; mv DIR/a.txt DIR/old/; echo new >DIR/a.txt":                   "",
+		"mkdir -p DIR/old; cp DIR/shop.sql DIR/old/monday.sql; echo new >DIR/shop.sql":   "",
+		"mkdir -p DIR/old; mv DIR/a.txt DIR/old/; echo new >DIR/a.txt; rm DIR/old/a.txt": "a.txt",
+		"mkdir -p DIR/old; echo new >DIR/old/shop.sql; cp DIR/old/shop.sql DIR/shop.sql": "shop.sql",
+	} {
+		top := shop(t)
+		dir := filepath.Join(filepath.Dir(top), "backups")
+		all := map[string]string{"shop.sql": large, "a.txt": "one of its own\nand its second line\n", "b.txt": "another\nthat says something else\n"}
+		if strings.Contains(command, "huge") {
+			all["huge.sql"] = huge
+		}
+		for name, has := range all {
+			put(t, dir, name, has)
+			if when := time.Now().Add(-72 * time.Hour); os.Chtimes(filepath.Join(dir, name), when, when) != nil {
+				t.Fatal(name)
+			}
+		}
+		time.Sleep(tick)
+		said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir))
+		if (said != "") != (back != "") {
+			t.Errorf("%s: said %q", command, said)
+			continue
+		}
+		if back == "" {
+			continue
+		}
+		restore(t, said)
+		for _, name := range strings.Fields(back) {
+			if text(t, filepath.Join(dir, name)) != all[name] {
+				t.Errorf("%s: %s did not come back", command, name)
+			}
+		}
+	}
+}
+
+func TestWhatIsWritten(t *testing.T) {
+	for command, want := range map[string]string{
+		"ssh-keygen -t ed25519 -N '' -f key":       "/w/key",
+		"timeout 60 pg_dump -f shop.sql shop":      "/w/shop.sql",
+		"sudo nice -n 10 pg_dump --file=shop.sql":  "/w/shop.sql",
+		"PGUSER=me pg_dump -f shop.sql shop":       "/w/shop.sql",
+		"sudo -u postgres tar czf shop.tgz shop":   "/w/shop.tgz",
+		"timeout -s KILL 60 tar czf shop.tgz shop": "/w/shop.tgz",
+		"sudo -s pg_dump -f shop.sql":              "/w/shop.sql",
+		"./export -f shop.sql":                     "/w/shop.sql",
+		"psql -f shop.sql":                         "",
+		"timeout 60 psql -f shop.sql":              "",
+		"rm -f shop.sql":                           "",
+		"[ -f shop.sql ]":                          "",
+		"unzip -o shop.zip":                        "",
+		"tar -x -f shop.tar":                       "",
+		"tar xzf shop.tgz":                         "",
+		"tar -tf shop.tar":                         "",
+		"tar czf - shop":                           "",
+	} {
+		if got := strings.Join(Event{Command: command, Cwd: "/w"}.written(), " "); got != want {
+			t.Errorf("%s: %q", command, got)
+		}
+	}
+}
+
+// What a person changes in the middle of a large file is theirs, though its size stays.
+func TestALargeFileMadeEveryDay(t *testing.T) {
+	top := shop(t)
+	dir := filepath.Join(filepath.Dir(top), "images")
+	file := filepath.Join(dir, "disk.img")
+	put(t, dir, "disk.img", strings.Repeat("the first of them\n", 600_000))
+	for day, want := range []bool{true, false, true, false} {
+		if day == 2 {
+			f, err := os.OpenFile(file, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.WriteAt([]byte("what a person put there"), 7_000_000)
+			f.Close()
+		}
+		if when := time.Now().Add(-72 * time.Hour); os.Chtimes(file, when, when) != nil {
+			t.Fatal(day)
+		}
+		time.Sleep(tick)
+		if said := around(t, fmt.Sprint("s", day), top, "head -c 9000000 /dev/urandom >"+file); (said != "") != want {
+			t.Errorf("day %d: said %q", day, said)
+		}
+	}
+}
+
+// A comparison that is cut off by the time keeps the copy and blames nobody.
+func TestNoTimeToCompare(t *testing.T) {
+	dir := t.TempDir()
+	c := &checkout{Top: dir, dir: filepath.Join(dir, "kept"), until: time.Now().Add(-time.Second)}
+	for name, size := range map[string]int{"small": 1000, "large": 3 * largest} {
+		put(t, dir, name, strings.Repeat("x", size))
+		put(t, filepath.Join(c.dir, "files"), name, strings.Repeat("x", size))
+		if is, sure := c.begins(filepath.Join(dir, name), name); is != (name == "small") || sure != (name == "small") {
+			t.Errorf("%s: %v %v", name, is, sure)
 		}
 	}
 }

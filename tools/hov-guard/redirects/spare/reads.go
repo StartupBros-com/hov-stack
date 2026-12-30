@@ -188,14 +188,46 @@ func (ev Event) doomed() (paths []string) {
 	return ev.paths(func(one part) (string, bool) { return one.text, removing.MatchString(one.text) })
 }
 
+// changed are the files in which a command changes some lines.
+func (ev Event) changed() (paths []string) {
+	return ev.paths(func(one part) (string, bool) {
+		given := bare(arguments(one.call))
+		if len(given) < 2 || filepath.Base(given[0]) != "sed" || !slices.ContainsFunc(given[1:], func(arg string) bool { return strings.HasPrefix(arg, "-i") || strings.HasPrefix(arg, "--in-place") }) {
+			return "", false
+		}
+		return asWords(given[1:]), true
+	})
+}
+
+// before is what can stand in front of the tool that a command runs: sudo, timeout -k 5 60, nice -n 10
+var before = regexp.MustCompile(`^(?:sudo|env|timeout|nice|ionice|nohup|time|-.*|\w+=.*|[\d.]+[smhd]?)$`)
+
+func bare(given []string) []string {
+	wrapper := ""
+	for len(given) > 1 && before.MatchString(given[0]) {
+		switch option := given[0]; {
+		case option[0] != '-':
+			wrapper = option
+		case len(given) > 2 && (option == "-u" || option == "-g" || option == "-s" && wrapper == "timeout"): // sudo -u postgres
+			given = given[1:]
+		}
+		given = given[1:]
+	}
+	return given
+}
+
+func asWords(names []string) string {
+	for i, name := range names {
+		names[i] = "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
+	}
+	return strings.Join(names, " ")
+}
+
 // written are the files a command writes over, and others that stand where such a name does.
 func (ev Event) written() (paths []string) {
 	return ev.paths(func(one part) (string, bool) {
 		to := slices.Clone(one.outs)
-		given := arguments(one.call)
-		for len(given) > 1 && (given[0] == "sudo" || given[0] == "env" || strings.HasPrefix(given[0], "-")) {
-			given = given[1:]
-		}
+		given := bare(arguments(one.call))
 		if len(given) > 1 {
 			rest := given[1:]
 			switch name := filepath.Base(given[0]); {
@@ -205,24 +237,61 @@ func (ev Event) written() (paths []string) {
 				for _, from := range rest[:len(rest)-1] {
 					to = append(to, filepath.Join(last, filepath.Base(from)))
 				}
-			case name == "tee" && !slices.Contains(rest, "-a") && !slices.Contains(rest, "--append"),
-				name == "sed" && slices.ContainsFunc(rest, func(arg string) bool { return strings.HasPrefix(arg, "-i") || strings.HasPrefix(arg, "--in-place") }):
+			case name == "tee" && !slices.Contains(rest, "-a") && !slices.Contains(rest, "--append"):
 				to = append(to, rest...)
+			case name == "tar" || name == "gtar" || name == "bsdtar":
+				to = append(to, archive(rest))
 			default:
 				for i, arg := range rest {
-					if name, value, ok := strings.Cut(arg, "="); ok && (name == "--file" || name == "--output" || name == "of") {
+					option, value, ok := strings.Cut(arg, "=")
+					if !ok && i > 0 {
+						option, value = rest[i-1], arg
+					}
+					if option == "of" && ok || writesTo[option] && !slices.Contains(others[option], name) {
 						to = append(to, value)
-					} else if i > 0 && writesTo[rest[i-1]] {
-						to = append(to, arg)
 					}
 				}
 			}
 		}
-		for i, name := range to {
-			to[i] = "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
-		}
-		return strings.Join(to, " "), len(to) > 0
+		return asWords(to), len(to) > 0
 	})
+}
+
+// archive is the file that tar makes, or nothing: czf a.tgz, -c -f a.tar, --create --file=a.tar
+func archive(given []string) (file string) {
+	makes := false
+	for i, arg := range given {
+		next := ""
+		if i+1 < len(given) {
+			next = given[i+1]
+		}
+		switch name, long := strings.CutPrefix(arg, "--file="); {
+		case long:
+			file = name
+		case arg == "--file":
+			file = next
+		case arg == "--create":
+			makes = true
+		case i > 0 && !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--"):
+		default:
+			makes = makes || strings.Contains(arg, "c")
+			if strings.HasSuffix(arg, "f") || i == 0 && arg[0] != '-' && strings.Contains(arg, "f") {
+				file = next
+			}
+		}
+	}
+	if !makes || file == "-" {
+		return ""
+	}
+	return file
+}
+
+// others are the tools for which an option is something else than the file they write.
+var others = map[string][]string{
+	"-f": {"rm", "ln", "[", "test", "pkill", "pgrep", "readlink", "realpath", "ssh", "git", "gh", "touch", "chmod", "chown", "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzip", "curl",
+		"psql", "mysql", "docker", "docker-compose", "podman", "kubectl", "helm", "make", "awk", "gawk", "sed", "jq", "grep", "rg", "tail"},
+	"--file": {"psql", "docker", "docker-compose", "podman", "make", "awk", "gawk", "sed", "grep", "rg"},
+	"-o":     {"unzip", "grep", "rg", "[", "test", "ssh", "scp", "find", "mount"},
 }
 
 var writesTo = map[string]bool{"-f": true, "-o": true, "-O": true, "--file": true, "--output": true}
