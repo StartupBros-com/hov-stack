@@ -1069,13 +1069,43 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "1m")
         self.until(lambda: len(self.having("stopped")) == 2, "both stopped for idling")
         self.world(machines={})
-        self.until(lambda: self.log().count("no longer lists it") == 2, "seeing that they are gone")
+        self.until(lambda: self.log().count("no longer lists it") == 2 or self.state()["machines"] == {}, "seeing that they are gone")
         time.sleep(3)
         self.assertEqual(len(self.calls("create", "instance")), 2)
+        self.cli("wait", "s")
+        self.assertEqual((self.state()["state"], "its idle machines are gone" in self.state()["note"]), ("stopped", True))
         self.cli("up", "s")
         self.assertEqual(len(self.calls("create", "instance")), 4, "asked for, so bought")
         self.cli("each", "s", self.units(2), "--idle", "off", "--", "true")
         self.assertEqual(len(self.results()), 2)
+
+    def test_a_machine_deleted_soon_after_its_list_is_not_bought_again(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2")
+        self.cli("each", "s", self.units(4), "--", "true")
+        one = self.until(lambda: next((m["id"] for m in self.having("ready") if m.get("idle", 0) > 90), None), "a minute and a half after the list")
+        self.world(machines=lambda all_: {k: m for k, m in all_.items() if k != str(one)})
+        self.until(lambda: len(self.state()["machines"]) == 1, "seeing that it is gone")
+        time.sleep(3)
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+        self.cli("each", "s", self.units(12), "--", "sleep 1")
+        self.assertEqual(len(self.results()), 12)
+
+    def test_after_one_not_needed_is_gone_the_other_is_still_replaced(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "10m")
+        self.cli("up", "s", "--count", "1", "--detach")
+        idle, = self.until(lambda: self.having("stopped"), "one too many is stopped")
+        self.world(machines=lambda all_: {k: m for k, m in all_.items() if k != str(idle["id"])})
+        self.until(lambda: not self.having("stopped"), "seeing that it is gone")
+        time.sleep(2)
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+        self.world(machines={})
+        self.until(lambda: len(self.calls("create", "instance")) == 3, "a machine in place of the one that was to stay")
+
+    def test_a_machine_within_its_idle_time_is_replaced_when_it_is_gone(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "2h")
+        self.until(lambda: self.having("ready")[0].get("idle", 0) > 400, "seven quiet minutes")
+        self.world(machines={})
+        self.until(lambda: len(self.calls("create", "instance")) == 2, "a machine in its place")
 
     def test_a_machine_that_was_at_work_is_replaced_when_it_is_gone(self):
         self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "10m")
@@ -1310,6 +1340,46 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.assertIn("no set called", self.cli("wait", "nope", ok=2))
         self.assertIn("no lines", self.cli("each", "s", "/dev/null", "--gpu", "RTX_5090", ok=2))
         self.assertIn("without cards", self.cli("each", "s", self.units(1), "--cores", "8", "--per", "1gpu", "--", "true", ok=2))
+
+
+class CardsOpen(unittest.TestCase):
+    """Whether a program has a card open, read from a made-up /proc."""
+
+    def look(self, *programs):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("compute_runner", ROOT / "bin/compute_runner.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        with tempfile.TemporaryDirectory(prefix="proc-") as folder:
+            proc = Path(folder)
+            (proc / "uptime").write_text("1000.00 900.00\n")
+            for pid, (name, where, ticks) in enumerate(programs, 40):
+                (proc / f"{pid}/fd").mkdir(parents=True)
+                (proc / f"{pid}/comm").write_text(name + "\n")
+                (proc / f"{pid}/stat").write_text(f"{pid} ({name}) S " + "0 " * 10 + f"{ticks} 0 " + "0 " * 6 + "0 0\n")
+                if where:
+                    (proc / f"{pid}/{where}").mkdir(parents=True, exist_ok=True)
+                    (proc / f"{pid}/{where}/3").symlink_to("/dev/nvidia0")
+                else:
+                    (proc / f"{pid}/fd").chmod(0)
+            with mock.patch.object(runner, "PROC", folder):
+                try:
+                    return runner.cards_open()
+                finally:
+                    for pid in range(40, 40 + len(programs)):
+                        (proc / f"{pid}/fd").chmod(0o700)
+
+    def test_who_counts(self):
+        self.assertFalse(self.look())
+        self.assertTrue(self.look(("bash", "other", 0), ("python3", "fd", 0)))
+        self.assertTrue(self.look(("python3", "task/41/fd", 0)), "its first thread has ended")
+        self.assertFalse(self.look(("nvidia-persiste", "fd", 0)), "the driver's own service has every card open all the time")
+
+    @unittest.skipIf(os.getuid() == 0, "root may look into everything")
+    def test_a_program_that_cannot_be_looked_into(self):
+        self.assertFalse(self.look(("dbus-daemon", None, 5)), "it does nothing")
+        self.assertTrue(self.look(("python3", None, 50000)), "half a processor")
 
 
 class DeadMan(unittest.TestCase):

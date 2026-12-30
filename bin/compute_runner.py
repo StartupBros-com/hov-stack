@@ -167,30 +167,48 @@ def gpus():
 
 
 def cards_open():
-    """Whether a program here has a graphics card open; True as well when that cannot be seen. On 2026-12-30 one of a machine's three
-    cards kept 470 MiB after its program was killed and read 14 or 29% now and then, with no program running. Each time the machine
-    counted as at work, and it stood idle for 25 minutes at $3.38 an hour without being stopped."""
+    """Whether a program here has a graphics card open. On 2026-12-30 one of a machine's three cards kept 470 MiB after its program
+    was killed and read 14 or 29% now and then, with no program running. Each time the machine counted as at work, and it stood idle
+    for 25 minutes at $3.38 an hour without being stopped. A program that cannot be looked into counts when it uses the processor."""
     try:
         pids = [n for n in os.listdir(PROC) if n.isdigit()]
     except OSError:
         return True
     for pid in pids:
-        folder = os.path.join(PROC, pid, "fd")
+        if (read(os.path.join(PROC, pid, "comm")) or "").startswith("nvidia-persiste"):
+            continue  # the driver's own service: it has every card open all the time
+        folders = [os.path.join(PROC, pid, "fd")]
         try:
-            files = os.listdir(folder)
+            if not os.listdir(folders[0]):  # its first thread has ended, and the others hold the files
+                tasks = os.path.join(PROC, pid, "task")
+                folders = [os.path.join(tasks, t, "fd") for t in os.listdir(tasks)]
+            files = [os.path.join(folder, name) for folder in folders for name in os.listdir(folder)]
         except PermissionError:
-            return True
+            if works(pid):
+                return True
+            continue
         except OSError:  # it has ended
             continue
         for name in files:
             try:
-                if os.readlink(os.path.join(folder, name)).startswith("/dev/nvidia"):
+                if os.readlink(name).startswith("/dev/nvidia"):
                     return True
-            except PermissionError:
-                return True
             except OSError:  # closed while we looked; the next one may be the card
                 continue
     return False
+
+
+def works(pid):
+    """Whether a program has used more than a hundredth of a processor since it began."""
+    try:
+        with open(os.path.join(PROC, pid, "stat")) as f:
+            fields = f.read().rpartition(")")[2].split()
+        with open(os.path.join(PROC, "uptime")) as f:
+            up = float(f.read().split()[0])
+        tick = os.sysconf("SC_CLK_TCK")
+        return (int(fields[11]) + int(fields[12])) / tick > 0.01 * (up - int(fields[19]) / tick)
+    except (OSError, ValueError, IndexError):
+        return False
 
 
 def image_env():

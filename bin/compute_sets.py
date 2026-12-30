@@ -691,21 +691,31 @@ class Keeper:
         if m["phase"] != "ending":
             self.log(f"{self.alias(k)} deleted: {why}")
             self.lose(k)
-            self.unneeded(m)
         err = self.vendor.destroy(m) if m.get("id") else None
         m.update(phase="ending", asked=time.time())
         if err:
             self.once(f"end-{k}", f"{self.alias(k)} could not be deleted yet: {err}", every=600)
 
-    def unneeded(self, m):
-        """Remember when a machine that leaves had been put down for being idle, or had nothing to do. Without this the set forgot
-        with the machine that nobody needed it: on 2026-12-30 a chat deleted the seven stopped machines of a finished list by hand,
-        and the keeper bought eight new ones for $12.90 an hour. `up`, or units for it, ask for machines again."""
-        if m["phase"] == "stopped" and not m.get("stuck"):
-            self.st["rested"] = max(self.st.get("rested") or 0, m["stopped"])
-        elif m["phase"] == "ready" and self.spec.get("idle") and min(m.get("idle", 0), (time.time() - self.spec["wake"]) * RUSH) > min(
-                IDLE_AFTER_LIST, self.spec["idle"]):
-            self.st["rested"] = time.time()
+    def rests_after(self):
+        """Idle seconds after which a machine is stopped."""
+        return min(IDLE_AFTER_LIST, self.spec["idle"]) if self.units and not self.spec.get("idle_given") else self.spec["idle"]
+
+    def enough(self):
+        """How much the set was still using when a machine was last found idle; None when there was none, or `up` was typed since."""
+        at, amount = self.st.get("enough") or (0, 0)
+        return amount if at > self.spec.get("up", 0) else None
+
+    def one_less(self, m):
+        """`m` is not needed, so nothing is bought in its place when it leaves. On 2026-12-30 a chat deleted the idle machines of a
+        finished list by hand, and the keeper bought eight new ones for $12.90 an hour. One lost at its work is still replaced."""
+        self.st["enough"] = [time.time(), sum(o["amount"] for _, o in self.having(*LIVE) if o is not m)]
+
+    def left_idle(self, m):
+        """A machine that ran is gone from the vendor's list: note when it was idle. After a list a minute is enough, since the next
+        list buys what it needs."""
+        limit = 60 if self.units and not self.spec.get("idle_given") else self.spec.get("idle")
+        if m["phase"] == "ready" and limit and not self.pending and min(m.get("idle", 0), (time.time() - self.spec["wake"]) * RUSH) > limit:
+            self.one_less(m)
 
     def put_down(self, k, why):
         """Stop a machine and keep its disk for a day. True once it is told to."""
@@ -787,7 +797,7 @@ class Keeper:
             elif m["missing"] >= 3 and asked > 120 / RUSH and at - m["gone_at"] >= (DOUBT / RUSH if doubt else 0):
                 self.log(f"{self.alias(k)} is gone: {self.spec['venue']} no longer lists it")
                 self.lose(k)
-                self.unneeded(m)
+                self.left_idle(m)
                 self.wasted(m, f"{self.spec['venue']} took it away")
                 del self.machines[k]
         return True
@@ -1150,10 +1160,11 @@ class Keeper:
                     self.end(k, "nothing left for it to do")
                 elif m["amount"] <= over and rested > 60:
                     over -= m["amount"]
-                    self.put_down(k, f"the set is to have {self.spec['count']}")
-                elif self.spec.get("idle") and rested > (min(IDLE_AFTER_LIST, self.spec["idle"]) if self.units and not self.spec.get("idle_given") else
-                                                         self.spec["idle"]) and t - m["heard"] < 120:
-                    self.put_down(k, f"idle for {pool.span(m['idle'])}")
+                    if self.put_down(k, f"the set is to have {self.spec['count']}"):
+                        self.one_less(m)
+                elif self.spec.get("idle") and rested > self.rests_after() and t - m["heard"] < 120:
+                    if self.put_down(k, f"idle for {pool.span(m['idle'])}"):
+                        self.one_less(m)
 
     def start(self, k, m):
         """Ask for a stopped machine again. The vendor's complaint, "" for none; None when the account has no room for it now."""
@@ -1254,11 +1265,12 @@ class Keeper:
             took = [m["took"] for _, m in live if m.get("took")]
             if slots >= self.left or (usual and slots and took and self.left * usual / slots < 2 * min(took)):
                 return 0  # what is here is done before a new machine has started
-        elif self.spec.get("once") or self.spec.get("up", 0) < max([m["stopped"] for _, m in self.having("stopped") if not m.get("stuck")] + [self.st.get("rested") or 0]):
+        elif self.spec.get("once") or self.spec.get("up", 0) < max([m["stopped"] for _, m in self.having("stopped") if not m.get("stuck")], default=0):
             return 0  # what is left of the list is on machines already; or one was put down for being idle, and nobody has asked for it back
         if live and not self.st.get("proved") and not known:
             return 0
-        return self.spec["count"] - sum(m["amount"] for _, m in live)
+        wanted = self.spec["count"] if self.pending or self.enough() is None else min(self.spec["count"], self.enough())
+        return wanted - sum(m["amount"] for _, m in live)
 
     def buy(self):
         t = time.time()
@@ -1418,9 +1430,13 @@ class Keeper:
                            self.why_nothing_works() if self.halted else
                            f"{self.st['dry']}. Nothing more is started" + (f", and {self.left} units wait" if self.left else "") if self.st.get("dry") else None)
         down = [m for _, m in self.having("stopped")]
+        gone = not self.machines and not self.pending and self.enough() == 0 and self.short() <= 0
+        if gone and not self.st["note"]:
+            self.st["note"] = f"its idle machines are gone, and nobody has asked for others: a new list, or `compute-pool up {self.spec['name']}`, buys them"
         waits = self.units and self.left and not (self.hopeless and not any(m.get("hushed") for m in down))
         resting = (down and not ready and not moving and (unkept or not waits or self.st.get("dry") and not any(self.wants_back(m) for m in down)) and self.short() <= 0
                    and all(m.get("listed") == "stopped" for m in down))  # seen, not hoped: it is charged for until then
+        resting = resting or gone
         self.st["state"] = ("stopped" if resting else "running" if self.units and self.left and (ready or self.good) and not (ready and self.spent) else "ready" if ready else "starting")
         if self.units and time.time() - self.said > 600 / RUSH and self.good:
             self.said = time.time()
