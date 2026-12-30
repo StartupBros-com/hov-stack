@@ -48,7 +48,7 @@ Prefer `hov-search show` over reading compressed archive files directly — `sho
   - Prior search-command echoes (`hov-search`, `session-search`, `cass`) are suppressed globally across all sessions; pass `--include-echoes` only when auditing search history.
   - Cross-agent router mirror sessions (e.g. mirrored `claude` / `antigravity` transcripts sharing workspace, title, and overlapping lifetimes) collapse to the top-ranked hit in `session` mode; pass `--include-mirrors` to see both.
   - Secrets are redacted by default.
-- **Dates:** `--days`, `--since` and `--until` go by when each message was written, and a message hit shows that time. In JSON it is `time`, absent when the hit is a whole transcript or its line has no date; `last_active` is the whole session's last message. A hit found only by meaning names no message, so under a date filter its whole transcript has to be inside the window.
+- **Dates:** `--days`, `--since` and `--until` go by when each message was written, and a message hit shows that time. In JSON it is `time`. A line with no date takes the time of the dated line before it; `time` is absent when there is none, or when the hit is a whole transcript. `last_active` is the whole session's last message. A hit found only by meaning names no message, so under a date filter its whole transcript has to be inside the window.
 - **Compact agent output:** Pass `--json --fields minimal` or `--json --fields summary` when scanning many hits to keep output small.
 
 ## Browse, diagnose, and resident mode
