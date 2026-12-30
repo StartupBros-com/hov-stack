@@ -830,12 +830,15 @@ type loss struct {
 	gone bool // the file itself is
 	most bool // or less than half its size is left
 	edit bool // or an edit in it that another agent made
-	back bool // or every edit: Git was told to put the file back as it is committed
+	back bool // or every edit: the file is as it is committed
 	told bool
 	near bool   // the command ran meanwhile, and nothing in it names the file
 	far  bool   // and most likely it was not that command, or nobody knows of any
 	lost bool   // the command works in a folder that nobody can tell
 	temp bool   // the file is in a folder that a program made for itself
+	came bool   // the command moved it, and it is there under a new name
+	away bool   // or it is not where the command says
+	sure bool   // nor can it be anywhere else
 	by   string // the session whose command took it, "" when nobody can say
 }
 
@@ -859,6 +862,10 @@ func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func()
 		one.back = ok && back && bytes.Equal(plainEnds(is), plainEnds(held))
 		if ok && theirs {
 			gone, clear := c.undone(one.path, was, held, is, have.By != "" && have.By != nobody && !strings.HasSuffix(have.By, "#"))
+			if gone && !clear && ran && !discards.MatchString(took.Command) && !commits.MatchString(took.Command) && bytes.Equal(plainEnds(is), plainEnds(held)) {
+				one.back = true // an edit of a line or two, and the command left nothing of it
+				return true, true
+			}
 			if gone && (clear || !lacks && have.Size <= small) {
 				one.edit, lacks, sure = true, true, clear
 			}
@@ -946,6 +953,9 @@ func (c *checkout) settle(ev Event, after bool) {
 				_, one.edit = last()[path]
 			}
 			one.told = !ran || !c.meant(took, path, was, one)
+			if !one.told && c.moves(took, path) && !c.mine(took, path, was, one) {
+				c.follow(took, &one)
+			}
 		case !info.Mode().IsRegular():
 			one.most = true
 			one.told = ran && !c.meant(took, path, was, one)
@@ -997,6 +1007,14 @@ func (c *checkout) keep(ev Event, lost []loss) {
 	shown := strings.Contains(ev.Said, "To get it back: ") || strings.Contains(ev.Said, "To get them back: ")
 	still := c.held(lost)
 	c.alsoAt(lost, still)
+	// When one of those that a command moved is here under its new name, the others took that
+	// name before it, or one like it.
+	arrived := slices.ContainsFunc(lost, func(one loss) bool { return one.came || one.away && still[one.path] })
+	for i := range lost {
+		if one := &lost[i]; one.away && !still[one.path] {
+			one.told = one.sure || arrived
+		}
+	}
 	now := time.Now().Unix()
 	type whom struct {
 		by   string
@@ -1241,14 +1259,81 @@ var (
 // in a folder for throwaway work: it is kept, but there is nothing to tell. So is a file of
 // its own that a formatter or a script wrote again.
 func (c *checkout) meant(ev Event, path string, was known, one loss) bool {
+	return c.mine(ev, path, was, one) || one.gone && c.moves(ev, path)
+}
+
+func (c *checkout) mine(ev Event, path string, was known, one loss) bool {
 	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit && (!one.back || names(ev.Command, filepath.Base(path)))
 	if !own {
 		own, _ = scratch(c.Top)
 	}
 	said := c.reading(ev.Command)
-	return own && (c.spells(ev.Command, path) || said.whole && removing.MatchString(ev.Command) || !one.gone && !one.most) ||
-		one.gone && slices.ContainsFunc(said.moves(), func(text string) bool { return c.spells(text, path) || c.reading(text).whole })
+	return own && (c.spells(ev.Command, path) || said.whole && removing.MatchString(ev.Command) || !one.gone && !one.most)
 }
+
+func (c *checkout) moves(ev Event, path string) bool {
+	return slices.ContainsFunc(c.reading(ev.Command).moves(), func(text string) bool { return c.spells(text, path) || c.reading(text).whole })
+}
+
+// follow looks for a file that a command moved in the places it names. Two files moved to one
+// name leave the last of them, and a folder can be deleted after the move. When it is in none,
+// that is sure unless the place can be another one: its name is worked out, or what was moved is
+// packed, sent on or changed.
+func (c *checkout) follow(ev Event, one *loss) {
+	path := one.path
+	at := c.spots(ev)
+	said := c.reading(ev.Command)
+	if !said.landed {
+		said.landed, said.sure = true, !at.lost && !sendsOn.MatchString(ev.Command)
+		for _, one := range parts(ev.Command) {
+			if one.loose || len(one.words) == 0 {
+				said.sure = said.sure && !one.loose
+			} else if name := filepath.Base(one.words[0]); name == "mv" {
+				said.sure = said.sure && !one.expands()
+			} else if renames.MatchString(one.text) || name == "rename" || name == "wt-done.sh" || name == "wt-done" || name == "git" {
+				said.sure = false
+			}
+		}
+		for _, word := range words(ev.Command) {
+			if word = filepath.Clean(word); strings.ContainsAny(word, "*?[{$") || len(said.to) > 200 {
+				continue
+			}
+			if filepath.IsAbs(word) {
+				said.to = append(said.to, word)
+				continue
+			}
+			for _, dir := range append([]string{ev.Cwd, c.Top}, at.in...) {
+				said.to = append(said.to, filepath.Join(dir, word))
+			}
+		}
+	}
+	was, _ := os.ReadFile(c.copyOf(path))
+	other := false
+	for _, to := range said.to {
+		info, err := os.Lstat(to)
+		switch {
+		case err != nil:
+			if more, _ := filepath.Glob(to + ".*"); len(more) > 0 {
+				said.sure = false
+			}
+		case info.IsDir(): // old/notes.txt, or old/a/notes.txt for data/a/notes.txt
+			for rest, more := path, true; more; _, rest, more = strings.Cut(rest, "/") {
+				if _, err := os.Lstat(filepath.Join(to, rest)); err == nil {
+					return
+				}
+			}
+		case info.Mode().IsRegular():
+			if is, err := read(to); err == nil && bytes.Equal(is, was) {
+				one.came = true
+				return
+			}
+			other = true
+		}
+	}
+	one.away, one.sure = true, said.sure && !other
+}
+
+var sendsOn = regexp.MustCompile(`\b(?:tar|zip|7z|gzip|bzip2|xz|zstd|rsync|scp|sftp|rclone|aws|gsutil|gcloud|curl|sed|perl|jq|convert|ffmpeg)\b`)
 
 // reading is what there is to know of a command, or a part of one, for each file that went.
 type reading struct {
@@ -1257,6 +1342,9 @@ type reading struct {
 	whole    bool // it names the checkout itself, not something in it
 	taken    []string
 	split    bool
+	landed   bool     // where it can have moved something is worked out:
+	to       []string // the paths it names
+	sure     bool     // and there are no others
 }
 
 func (c *checkout) reading(text string) *reading {
@@ -1587,7 +1675,7 @@ func blob(text []byte, length int) string {
 func (c *checkout) alsoAt(lost []loss, held map[string]bool) {
 	sizes := map[int64][]string{}
 	for _, one := range lost {
-		if !one.told || held[one.path] {
+		if !one.told && !one.away || held[one.path] {
 			continue
 		}
 		was := c.Files[one.path]

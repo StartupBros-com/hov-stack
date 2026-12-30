@@ -1141,6 +1141,65 @@ func TestMovedIsNotLost(t *testing.T) {
 	}
 }
 
+func TestMovedAndLost(t *testing.T) {
+	for command, want := range map[string]string{
+		"for f in a-1.txt a-2.txt; do mv \"$f\" backup; done":                                    "a-1.txt",
+		"mv a-1.txt backup; mv a-2.txt backup":                                                   "a-1.txt",
+		"for f in a-*.txt; do mv \"$f\" \"${f%-*}.txt\"; done":                                   "a-1.txt",
+		"python3 -c 'import os,glob\nfor f in sorted(glob.glob(\"a-*\")): os.replace(f, \"a\")'": "a-1.txt",
+		"mv data old && rm -rf old":                                                              "data/local.db",
+		"mv notes.txt HOME/n.txt; rm HOME/n.txt":                                                 "notes.txt",
+		// Where these went, nobody can say, or it is there.
+		"mv notes.txt n.txt && gzip n.txt":                           "",
+		"mv notes.txt \"$(mktemp -d)/\"":                             "",
+		"mkdir HOME/x; for f in a-*.txt; do mv \"$f\" HOME/x/; done": "",
+		"mkdir HOME/x; D=HOME/x; mv a-1.txt a-2.txt \"$D\"":          "",
+		"mkdir x; mv a-1.txt x/; mv a-2.txt HOME/":                   "",
+		"mv notes.txt n.txt && echo more >>n.txt":                    "",
+		"mv data HOME/old && mv HOME/old HOME/older":                 "",
+	} {
+		top := shop(t)
+		put(t, top, "a-1.txt", "the first of the two\n")
+		put(t, top, "a-2.txt", "and the second one\n")
+		command = strings.ReplaceAll(command, "HOME", filepath.Dir(top))
+		said := around(t, "s", top, command)
+		if want == "" && said != "" || !strings.Contains(said, want) || want != "" && strings.Contains(said, "a-2.txt") {
+			t.Errorf("%s: said %q", command, said)
+			continue
+		}
+		if want != "" {
+			restore(t, said)
+			if _, err := os.Stat(filepath.Join(top, want)); err != nil {
+				t.Errorf("%s: %v", command, err)
+			}
+		}
+	}
+}
+
+// An edit of one line that a command takes out whole, without a word from Git.
+func TestASmallEditUndone(t *testing.T) {
+	for _, command := range []string{
+		"git show HEAD:app.ts >app.ts",
+		"git archive HEAD app.ts | tar x",
+		"git diff app.ts | patch -R -s -p1",
+	} {
+		top := shop(t)
+		said := around(t, "s", top, command)
+		if !strings.Contains(said, "app.ts") {
+			t.Errorf("%s: said %q", command, said)
+			continue
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "app.ts")); !strings.Contains(got, "five") {
+			t.Errorf("%s: %q", command, got)
+		}
+	}
+	top := shop(t)
+	if said := around(t, "s", top, "sed -i 's/five, not/five and six, not/' app.ts"); said != "" {
+		t.Errorf("an edit of the edit: %q", said)
+	}
+}
+
 // Files come back in the checkout, not where a link leads that has taken the place of a
 // folder, and with the permissions they and their folders had.
 func TestRestoreIsExact(t *testing.T) {
