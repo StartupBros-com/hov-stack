@@ -3,9 +3,11 @@
 package spare
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -570,5 +572,290 @@ shutil.move("../fresh/.git", ".git")'`)
 	restore(t, said)
 	if is := squeezed(shell(t, top, "git for-each-ref --format='%(subject)' refs/heads/prices")); is != "prices" {
 		t.Errorf("said %q, has %q", said, is)
+	}
+}
+
+// A script in one folder deletes the checkout beside it, and the command says nothing of it.
+func TestACheckoutDeletedFromElsewhere(t *testing.T) {
+	for name, script := range map[string]string{
+		"the folder": `import shutil; shutil.rmtree("../sh" + "op")`,
+		"all in it":  "import os, shutil\nfor name in os.listdir('../sh' + 'op'):\n    path = '../sh' + 'op/' + name\n    shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := history(t, true)
+			was := shell(t, top, ofGit)
+			put(t, filepath.Dir(top), "tools/clean.py", script)
+			tools := filepath.Join(filepath.Dir(top), "tools")
+			if said := around(t, "s", top, "touch x && rm x"); said != "" {
+				t.Fatalf("said %q", said)
+			}
+			said := around(t, "s", tools, "python3 clean.py")
+			if !strings.Contains(said, "2 commits and 2 stashes") || !strings.Contains(said, "while this command ran") || !strings.Contains(said, ".env") {
+				t.Fatalf("said %q", said)
+			}
+			restore(t, said)
+			if is := shell(t, top, ofGit); is != was {
+				t.Errorf("is\n%s\nwas\n%s", is, was)
+			}
+			for _, cwd := range []string{tools, top, tools} {
+				if again := around(t, "s", cwd, "touch y"); again != "" {
+					t.Errorf("then said %q", again)
+				}
+			}
+		})
+	}
+}
+
+// Whoever closes a checkout between two commands knows of it, and so does one who names it.
+func TestACheckoutThatWentOtherwise(t *testing.T) {
+	for name, c := range map[string]struct {
+		first, before, command string
+	}{
+		"between two commands":   {"s", "rm -rf shop", "touch y"},
+		"by another session":     {"other", "", "python3 clean.py"},
+		"by a command and named": {"s", "", "HOV_GUARD_REMOVE=$PWD/shop rm -rf shop"},
+		"moved":                  {"s", "", "mv shop store"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := shop(t)
+			put(t, filepath.Dir(top), "clean.py", `import shutil; shutil.rmtree("sh" + "op")`)
+			around(t, c.first, top, "touch data/x")
+			for _, one := range []string{".env", "notes.txt", "data/local.db"} { // the session's own, or a test of whose they are
+				put(t, top, one, "made by a program\n")
+			}
+			around(t, c.first, top, "touch .env notes.txt data/local.db")
+			if c.before != "" {
+				shell(t, filepath.Dir(top), c.before)
+			}
+			said := around(t, "s", filepath.Dir(top), c.command)
+			if named := strings.Contains(c.command, "rm -rf shop"); strings.Contains(said, "this command deleted") != named || !named && said != "" {
+				t.Errorf("said %q", said)
+			}
+			if said := around(t, "s", filepath.Dir(top), "touch z"); said != "" {
+				t.Errorf("then said %q", said)
+			}
+		})
+	}
+}
+
+// A disk that was taken off has not lost anything, and one that does not answer holds nobody up:
+// what is known of the others counts.
+func TestACheckoutOnAnotherDisk(t *testing.T) {
+	top := shop(t)
+	base := filepath.Dir(top)
+	around(t, "s", top, "touch x")
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workIn(store, "s"); len(got.Tops) != 1 || got.Tops[top].Disk != diskOf(top) || len(got.Runs) > 0 {
+		t.Fatalf("the list is %v", got)
+	}
+	change(store, "s", func(w *work) { w.Tops[top] = workplace{Disk: 1} })
+	shell(t, base, "mv shop away")
+	if said := around(t, "s", base, "touch y"); said != "" {
+		t.Errorf("said %q", said)
+	}
+	if got := workIn(store, "s"); len(got.Tops) != 1 {
+		t.Errorf("then the list is %v", got)
+	}
+	was, free := there, make(chan bool)
+	t.Cleanup(func() { close(free); there = was })
+	there = func(top string) error {
+		if strings.HasSuffix(top, "/hangs") {
+			<-free
+		}
+		return was(top)
+	}
+	change(store, "s", func(w *work) {
+		w.Tops = map[string]workplace{top: {Disk: diskOf(top)}, "/hangs": {Disk: 1}}
+	})
+	start := time.Now()
+	if gone, _ := missing(store, "s"); len(gone) != 1 || gone[0] != top || time.Since(start) > 10*answers {
+		t.Errorf("gone: %q after %s", gone, time.Since(start))
+	}
+}
+
+// Two agents of one session have a command running when a script of one takes the checkout. In
+// whatever order the hooks come, the one with the script hears of it. The other can hear of it too,
+// since nobody can say which of the two did it, and is not told that it did.
+func TestACheckoutDeletedWhileAnotherRuns(t *testing.T) {
+	const script, other = "python3 clean.py", "npm test"
+	for name, order := range map[string]string{
+		"the other starts later and ends first": "main> helper> <helper <main",
+		"the other starts later and ends last":  "main> helper> <main <helper",
+		"the other starts first and ends first": "helper> main> <helper <main",
+		"the other starts first and ends last":  "helper> main> <main <helper",
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := shop(t)
+			base := filepath.Dir(top)
+			around(t, "s", top, "touch x")
+			put(t, base, "clean.py", `import shutil; shutil.rmtree("sh" + "op")`)
+			mine := Event{Session: "s", Command: script, Cwd: base}
+			theirs := Event{Session: Agent("s", "helper"), Command: other, Cwd: base}
+			said := map[string]string{}
+			for _, step := range strings.Fields(order) {
+				switch step {
+				case "main>":
+					Before(mine)
+					shell(t, base, script)
+				case "helper>":
+					Before(theirs)
+				case "<helper":
+					said["helper"] = After(theirs)
+				case "<main":
+					said["main"] = After(mine)
+				}
+			}
+			if !strings.Contains(said["main"], ".env") || strings.Contains(said["helper"], "this command deleted") {
+				t.Errorf("the one with the script heard %q, the other %q", said["main"], said["helper"])
+			}
+			for _, one := range []string{"s", Agent("s", "helper"), Agent("s", "third")} {
+				if again := around(t, one, base, "touch y"); again != "" {
+					t.Errorf("then said %q", again)
+				}
+			}
+			restore(t, said["main"])
+			if got := text(t, filepath.Join(top, ".env")); got != "TOKEN=first\n" {
+				t.Errorf(".env is %q", got)
+			}
+		})
+	}
+}
+
+// A script in the background takes it after its command came back.
+func TestACheckoutDeletedInTheBackground(t *testing.T) {
+	top := shop(t)
+	base := filepath.Dir(top)
+	around(t, "s", top, "touch x")
+	ev := Event{Session: "s", Command: "python3 clean.py", Cwd: base}
+	Before(ev)
+	ev.Goes = true
+	if said := After(ev); said != "" {
+		t.Errorf("said %q", said)
+	}
+	shell(t, base, "rm -rf shop")
+	if said := around(t, "s", base, "touch y"); !strings.Contains(said, ".env") || !strings.Contains(said, "may have done this on purpose") {
+		t.Errorf("said %q", said) // or somebody else did it since
+	}
+	if said := around(t, "s", base, "touch z"); said != "" {
+		t.Errorf("then said %q", said)
+	}
+}
+
+// When others are at work in the copies, the next command says it.
+func TestACheckoutDeletedWhileItsCopiesAreBusy(t *testing.T) {
+	top := shop(t)
+	base := filepath.Dir(top)
+	around(t, "s", top, "touch x")
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := Event{Session: "s", Command: "python3 clean.py", Cwd: base}
+	Before(ev)
+	shell(t, base, "rm -rf shop")
+	free := lock(filepath.Join(folder(store, top), "lock"), time.Second)
+	said := After(ev)
+	free()
+	if said != "" {
+		t.Errorf("said %q", said)
+	}
+	if said := around(t, "s", base, "touch y"); !strings.Contains(said, ".env") {
+		t.Errorf("then said %q", said)
+	}
+}
+
+// What two agents pass to each other is heard by the right one, once, with the folders counted once,
+// also when it is passed while that one's hook is at work.
+func TestWhatAnotherAgentWasTold(t *testing.T) {
+	base := filepath.Dir(shop(t))
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine, theirs := Event{Session: "s", Command: "npm test", Cwd: base}, Event{Session: Agent("s", "helper"), Command: "make", Cwd: base}
+	Before(mine)
+	Before(theirs)
+	pass := func(text, top string) {
+		comesBack(store, theirs, nil, nil, []passed{{message{Text: text}, top}})
+	}
+	pass("first "+strings.Repeat("x", fits)+" To get it back: sh '/none'", "/a")
+	pass("second", "/a")
+	heard := workIn(store, "s").Also
+	pass("late", "/b")
+	comesBack(store, Event{Session: "s", Command: "another"}, nil, heard, nil)
+	if left := workIn(store, "s").Also; len(left) != 1 || left[0].Text != "late" {
+		t.Errorf("left %v", left)
+	}
+	pass("first "+strings.Repeat("x", fits)+" To get it back: sh '/none'", "/b")
+	if said := After(theirs); said != "" {
+		t.Errorf("the one that passed it on heard %q", said)
+	}
+	if said := After(mine); !strings.Contains(said, "in 1 folder: /b.") {
+		t.Errorf("said %q", said)
+	}
+	if said := around(t, "s", base, "touch y"); said != "" {
+		t.Errorf("then said %q", said)
+	}
+}
+
+// The script with all the ways back leaves out those that would put an old file over newer work.
+func TestTheWaysBackOfALongMessage(t *testing.T) {
+	store := t.TempDir()
+	way := func(name string) string {
+		put(t, store, name+"/restore", "echo "+quoted(name)+" >>"+quoted(filepath.Join(store, "ran"))+"\n")
+		return "To get it back: sh " + quoted(filepath.Join(store, name, "restore"))
+	}
+	long := strings.Repeat("x", fits/2)
+	said := []message{
+		{Text: "hov-guard: gone, in /a\n$(touch /tmp/never): " + long + ". " + way("it's one")},
+		{Text: "hov-guard: undone, in /b: " + long + ". " + way("edit") + " (that sets aside what came since)", Look: true},
+		{Text: "hov-guard: gone, in /c. " + way("two")},
+		{Text: "hov-guard: a file of yours is gone, in /c. " + way("own"), Own: true}, // as 0.1.24 wrote it
+	}
+	got := brief(store, said, []string{"/a", "/b", "/c"})
+	found := regexp.MustCompile(`To get the rest back: (sh '.*')$`).FindStringSubmatch(got)
+	if found == nil || !strings.Contains(got, "in 3 folders") || !strings.Contains(got, "way back of 2 messages in it") {
+		t.Fatalf("said %q", got)
+	}
+	shell(t, "/", found[1])
+	if ran := text(t, filepath.Join(store, "ran")); ran != "it's one\ntwo\n" {
+		t.Errorf("ran %q", ran)
+	}
+	said = said[1:2]
+	said[0].Text = long + said[0].Text
+	if got := brief(store, said, []string{"/b"}); strings.Contains(got, "back: sh") || !strings.Contains(got, "in 1 folder:") {
+		t.Errorf("said %q", got)
+	}
+}
+
+// One script takes the folder with all the projects in it. The message is short, and one line of it
+// brings all of them back.
+func TestManyCheckoutsDeletedAtOnce(t *testing.T) {
+	base := filepath.Dir(shop(t))
+	const many = 14
+	at := func(i int) string { return filepath.Join(base, "all of it", fmt.Sprintf("bob's %d", i)) }
+	for i := range many {
+		put(t, at(i), "a.txt", "one\n")
+		shell(t, at(i), "git init -q && git config user.name dev && git config user.email dev@example.com && git add . && git commit -qm start")
+		put(t, at(i), "notes.txt", fmt.Sprintf("of %d\n", i))
+		around(t, "s", at(i), "touch x")
+	}
+	put(t, base, "tools/clean.py", `import shutil; shutil.rmtree("../all of" + " it")`)
+	said := around(t, "s", filepath.Join(base, "tools"), "python3 clean.py")
+	way := regexp.MustCompile(`To get all of it back: (sh '.*')$`).FindStringSubmatch(said)
+	if way == nil || len(said) > 2000 || !strings.Contains(said, fmt.Sprintf("in %d folders", many)) {
+		t.Fatalf("said %d characters: %.3000s", len(said), said)
+	}
+	shell(t, "/", way[1])
+	for i := range many {
+		if got := text(t, filepath.Join(at(i), "notes.txt")) + shell(t, at(i), "git log --format=%s"); got != fmt.Sprintf("of %d\nstart\n", i) {
+			t.Errorf("%d has %q", i, got)
+		}
+	}
+	if again := around(t, "s", filepath.Join(base, "tools"), "touch y"); again != "" {
+		t.Errorf("then said %q", again)
 	}
 }

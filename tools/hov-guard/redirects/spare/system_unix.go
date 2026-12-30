@@ -50,6 +50,15 @@ func record(info fs.FileInfo) (changed int64, inode uint64) {
 	return changedAt(stat), uint64(stat.Ino)
 }
 
+// disk tells the disks apart.
+func disk(info fs.FileInfo) uint64 {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0
+	}
+	return uint64(stat.Dev)
+}
+
 // left is the room on the disk.
 func left(store string) (int64, error) {
 	var disk syscall.Statfs_t

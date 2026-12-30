@@ -110,6 +110,9 @@ func record(info fs.FileInfo) (changed int64, inode uint64) {
 	return 0, 0
 }
 
+// disk tells a drive that is there from one that was taken off, which has no folder left to ask.
+func disk(fs.FileInfo) uint64 { return 1 }
+
 func left(store string) (int64, error) {
 	name, err := syscall.UTF16PtrFromString(host.Native(store))
 	if err != nil {
