@@ -65,6 +65,7 @@ import importlib.util
 import json
 import math
 import os
+import random
 import re
 import secrets
 import shlex
@@ -137,6 +138,11 @@ LOCK_WAIT = float(os.environ.get("COMPUTE_POOL_LOCK_WAIT", "120"))
 VAST_PASSES = max(1, int(os.environ.get("COMPUTE_POOL_VAST_PASSES", "6")))
 # On HTTP 429 the vendor backs off for ~0.4 s by default (3 tries), ~5 s with 8 tries.
 VAST_READ_ATTEMPTS = "8"
+# How long `sweep` keeps asking for its list after that. Every chat here shares one key, and each try to reach a machine
+# that is still starting reads the same list. On 2026-12-29 a sweep gave up after its 5 s while one chat was trying four
+# such machines, three of which took another minute or so to answer.
+VAST_LIST_WAIT = float(os.environ.get("COMPUTE_POOL_VAST_LIST_WAIT", "300"))
+VAST_RATE_LIMITED = re.compile(r'"status_code": 429\b')
 SOON_DAYS = 14
 
 
@@ -375,7 +381,9 @@ THREADS_CMD = ("awk '/^some/{sub(\"avg60=\",\"\",$3); printf \"wait %.2f \",$3}'
                "n() { awk 'NR>2&&$1!~/^lo/{sub(\":\",\" \");s+=$2+$10}END{printf \"%.0f\",s}' /proc/net/dev 2>/dev/null; }; "
                "p=$(n); a=$(c); sleep 3; b=$(c); q=$(n); echo \"$p $q\" | awk 'NF==2{printf \"net %.2f \",($2-$1)/3e6}'; "
                "echo \"$a $b\" | awk 'NF==2{printf \"threads %.1f gpu \",($2-$1)/3e6}'; "
-               "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1")
+               # the busiest card; one that holds under 64 MiB does nothing, whatever it reads (compute_runner.py, gpus)
+               "nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | "
+               "awk -F, '$1!~/^ *[0-9]+ *$/{e=1;print;exit} {v=$2~/^ *[0-9]+ *$/&&$2+0<64?0:$1+0; if(v>=m)m=v; n=1} END{if(n&&!e)print m+0}'")
 # A machine that is sent its data, or fetches a model, does its job with hardly a thread: 128 MB/s on one, and at most 0.02 on
 # seven others (2026-12-29).
 MOVING = 0.2
@@ -414,12 +422,14 @@ def nothing_done(said):
 
 
 def _look_inside(r):
-    """True when vast's reading of a running rental is missing, or says that much of what it costs is unused. It is often
+    """True when vast's reading of a running rental is missing, or says that much of what it costs is unused, or that its
+    card works without a program to feed it (75% on 2026-12-30, on a machine where nothing ran). It is often
     wrong: on 2026-12-27 it was 0% CPU for three machines whose 208 and 384 threads were all busy."""
     if r["state"] != "running":
         return False
     cores, cpu = r.get("cpu_cores_effective"), r.get("cpu_util")
     return bool(r.get("load_unreported") or r["idle_now"]
+                or (r["gpu_util"] and cores and cpu is not None and cpu * cores < 50)
                 or (r["gpu_util"] == 0 and cores and cores >= MANY_CORES and cpu is not None and cpu < MOST_THREADS * 100))
 
 
@@ -591,13 +601,35 @@ def refill_line(name, credit, carries, rate):
 
 
 def _vast_inventory(venue, noun, *args):
-    rc, out, err = run(tool_argv(venue) + ["--retry", VAST_READ_ATTEMPTS, "show", noun, *args, "--raw"])
+    """What vast holds. While it limits requests, ask again for as long as `may_wait` allows, which only `sweep` calls."""
+    argv = tool_argv(venue) + ["--retry", VAST_READ_ATTEMPTS, "show", noun, *args, "--raw"]
+    wait, left = venue.get("rate_limit_wait", (0, 0))
+    began, told = time.monotonic(), False
+    while True:
+        rc, out, err = run(argv)
+        if rc == 0 or not VAST_RATE_LIMITED.search(err):
+            break
+        pause = wait * random.uniform(1 / 60, 1 / 20)  # uneven, so that it falls out of step with the other callers
+        if time.monotonic() - began + pause >= left:
+            break
+        if not told:
+            told = True
+            print(f"{venue['name']} is limiting requests: asking again for up to {left:.0f} s", file=sys.stderr, flush=True)
+        time.sleep(pause)
+    if told:
+        venue["rate_limit_wait"] = wait, max(0.0, left - (time.monotonic() - began))
     if rc != 0:
-        raise RuntimeError(last_line(err) or f"exit {rc}")
+        raise RuntimeError((last_line(err) or f"exit {rc}") + (f" (asked for {time.monotonic() - began:.0f} s)" if told else ""))
     try:
         return parse_json(out)
     except ValueError as exc:
         raise RuntimeError(f"unexpected show {noun} output ({exc})")
+
+
+def may_wait(venues, seconds):
+    """Let the reads that follow wait out a rate limit, for `seconds` in all and not each."""
+    for v in venues:
+        v["rate_limit_wait"] = seconds, seconds
 
 
 def vast_resources(venue):
@@ -3019,7 +3051,9 @@ def cmd_sweep(args):
     _, venues = load_pool()
     if args.apply:
         sets.revive()
+    may_wait(venues, VAST_LIST_WAIT)
     rows, errors = gather(venues, args.venue)
+    may_wait(venues, LOCK_WAIT / 2)  # the re-checks hold the lock that `label` gives up on after LOCK_WAIT
     inventory_complete = not errors
     by_name = {v["name"]: v for v in venues}
     t = now()
@@ -3035,7 +3069,9 @@ def cmd_sweep(args):
     report = {"expired": expired, "in_grace": in_grace, "with_keeper": with_keeper, "grace_seconds": grace, "unlabelled": unlabelled,
               "errors": errors, "destroyed": [], "skipped": [], "failed": []}
     if args.apply:
-        for r in expired:
+        for n, r in enumerate(expired):
+            if n:
+                time.sleep(0.5)  # `label` looks at the lock every 0.2 s: without a gap it would wait for the last row
             v = by_name[r["venue"]]
             cur_fn = _dispatch(CURRENT_ADAPTERS, v["adapter"], "sweep current")
             del_fn = _dispatch(DESTROY_ADAPTERS, v["adapter"], "sweep destroy")
