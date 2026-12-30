@@ -202,6 +202,8 @@ func TestDecideDrivers(t *testing.T) {
 		psql + "-f db-migration-fix/wipe.sql":                     "sql",
 		psql + `-c "DELETE FROM users RETURNING id"`:              "sql",
 		psql + `-c "DELETE FROM users WHERE id = 1 RETURNING id"`: "",
+		"psql -h localhost -d shop_dev <<'EOF'\nSELECT format('DROP TABLE %I', tablename) FROM pg_tables\n\\gexec\nEOF":      "",
+		"psql -h db.example.com -d shop_dev <<'EOF'\nSELECT format('DROP TABLE %I', tablename) FROM pg_tables\n\\gexec\nEOF": "sql",
 		// A temporary table is one until it is gone.
 		psql + `-c "CREATE TEMP TABLE users (id int); DROP TABLE users"`:                             "",
 		psql + `-c "CREATE TEMP TABLE users (id int); DROP TABLE users; DROP TABLE users"`:           "sql",

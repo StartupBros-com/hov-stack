@@ -404,7 +404,7 @@ func (a *assessment) sql(tool string, args []string, input shellInputData) {
 		queries = oneSession(queries)
 	}
 	for _, query := range queries {
-		if a.strictSQL && strings.Contains(query, `\gexec`) && writesSQL.MatchString(query) {
+		if a.strictSQL && a.far && strings.Contains(query, `\gexec`) && writesSQL.MatchString(query) {
 			a.loss("sql")
 			continue
 		}
