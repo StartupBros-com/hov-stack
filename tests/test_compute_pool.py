@@ -43,7 +43,7 @@ DAY = 86400
 
 FAKE_VASTAI = textwrap.dedent('''\
     #!/usr/bin/env python3
-    import json, os, sys
+    import json, os, sys, time
     from pathlib import Path
     d = Path(os.environ["FAKE_DIR"])
     with open(d / "calls.log", "a") as f:
@@ -78,6 +78,7 @@ FAKE_VASTAI = textwrap.dedent('''\
         token = a[a.index("--next-token") + 1] if "--next-token" in a else "first"
         print((d / f"charges-{day}-{token}.json").read_text())
     elif a[:2] == ["show", "instance"]:
+        time.sleep(float(os.environ.get("FAKE_SLOW_INSTANCE", "0")))
         if fail == "instance":
             print("Failed with error 502: bad gateway", file=sys.stderr); sys.exit(1)
         override = d / f"recheck_{a[2]}.json"
@@ -459,17 +460,33 @@ class ComputePoolCLI(unittest.TestCase):
                 self.assertEqual(sum("instances" in c for c in self.calls()), 1)
 
     def test_sweep_reports_persistent_vast_rate_limits_and_destroys_nothing(self):
-        for noun, error in (("INSTANCES", "READ FAILED  vast"), ("INSTANCE", "re-check failed, not destroyed")):
+        # two expired rentals: their re-checks share one wait, half of what `label` waits for the lock, not the list's
+        self.write("vast_instances.json", [*self.vast_instances, vast_row(104, f"owner=camp-b;expires={NOW - 600}")])
+        for noun, error, failed, lock in (("INSTANCES", "READ FAILED  vast", 1, "60"), ("INSTANCE", "re-check failed, not destroyed", 2, "8")):
             with self.subTest(noun=noun):
                 (self.d / "calls.log").unlink(missing_ok=True)
                 p = self.run_cli("sweep", "--apply", "--venue", "vast", env={
-                    "FAKE_429_" + noun: "8", "COMPUTE_POOL_VAST_LIST_WAIT": "2", "COMPUTE_POOL_LOCK_WAIT": "4"})
+                    "FAKE_429_" + noun: "8", "COMPUTE_POOL_VAST_LIST_WAIT": "5" if failed == 1 else "30", "COMPUTE_POOL_LOCK_WAIT": lock})
                 self.assertEqual(p.returncode, 1, p.stderr)
-                self.assertIn(error, p.stderr)
-                self.assertRegex(p.stderr, r"429.*\(asked for \d+ s\)")
-                self.assertGreater(sum(noun.lower() in c for c in self.calls()), 1)
+                self.assertEqual(p.stderr.count(error), failed)
+                self.assertIn(f"asking again for up to {5 if failed == 1 else 4} s", p.stderr)
+                self.assertEqual(len(re.findall(r"429.*\(asked for \d+ s\)", p.stderr)), 1)
+                self.assertGreater(sum(noun.lower() in c for c in self.calls()), failed)
                 self.assertNotIn("No labelled resource is past its expiry.", p.stdout)
                 self.assertEqual(self.destroy_calls(), [])
+
+    def test_a_label_gets_its_turn_between_the_rentals_a_sweep_ends(self):
+        self.write("vast_instances.json", [vast_row(103, "job-129"), *(vast_row(n, f"owner=camp-b;expires={NOW - 600}") for n in range(110, 118))])
+        slow = {"FAKE_SLOW_INSTANCE": "1"}
+        with concurrent.futures.ThreadPoolExecutor() as workers:
+            sweep = workers.submit(self.run_cli, "sweep", "--apply", "--venue", "vast", env=slow)
+            end = time.monotonic() + 30
+            while not any("instance" in c for c in self.calls()) and time.monotonic() < end:
+                time.sleep(0.05)
+            p = self.run_cli("label", "vast", "103", "--owner", "job-129", "--ttl", "2h", env={**slow, "COMPUTE_POOL_LOCK_WAIT": "5"})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(sweep.result().returncode, 0)
+        self.assertEqual(len(self.destroy_calls()), 8)
 
     def test_sweep_apply_does_not_destroy_when_the_recheck_fails(self):
         p = self.run_cli("sweep", "--apply", "--venue", "vast", "--json", env={"FAKE_VAST_FAIL": "instance"})
