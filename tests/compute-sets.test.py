@@ -157,7 +157,8 @@ SSH = textwrap.dedent('''\
     if command == "python3 .pool/runner.py sync" and (W / "evil.py").exists():  # a host that answers what it likes
         exec((W / "evil.py").read_text(), {"ask": json.loads(sys.stdin.read()), "home": home, "W": W, "json": json, "os": os}); sys.exit(0)
     os.chdir(home)
-    env = {"HOME": str(home), "PATH": "%s/bin:%s" % (home, os.environ["PATH"]), "POOL_CGROUP": str(home / "cg"), "POOL_NETWORK": "/dev/null", "POOL_SAMPLE": "0.5", "HOSTDIR": str(home)}
+    env = {"HOME": str(home), "PATH": "%s/bin:%s" % (home, os.environ["PATH"]), "POOL_CGROUP": str(home / "cg"), "POOL_NETWORK": "/dev/null", "POOL_SAMPLE": "0.5", "HOSTDIR": str(home),
+           "POOL_PROC": str(home / "proc")}
     os.execvpe("bash", ["bash", "-c", command], env)
 ''')
 
@@ -1048,6 +1049,112 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         card(2)
         self.until(lambda: self.state()["state"] == "stopped", "stopped for idling")
 
+    def test_a_card_that_nobody_has_open_does_not_keep_a_machine(self):
+        # 2026-12-30: 470 MiB left on a card after its program was killed, and 14 or 29% now and then, for 25 minutes at $3.38 an hour
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m", "--detach")
+        host = self.until(lambda: next((self.dir / "hosts").glob("h*/bin/nvidia-smi"), None), "a machine")
+        program = host.parent.parent / "proc/77/fd"
+        program.mkdir(parents=True)
+        (program / "1").write_text("a file that cannot be read as a link, like one closed while we look")
+        (program / "3").symlink_to("/dev/nvidia0")
+        host.write_text('#!/bin/sh\ncase "$*" in *memory.used*) echo "29, 470";; *) echo 29;; esac\n')
+        self.until(lambda: self.having("ready"), "ready")
+        time.sleep(4)
+        self.assertEqual(self.state()["state"], "ready", "a program has it open")
+        (program / "3").unlink()
+        self.until(lambda: self.state()["state"] == "stopped", "stopped for idling")
+
+    def test_machines_nobody_needed_are_not_bought_again_when_they_are_gone(self):
+        # 2026-12-30: a chat ended the stopped machines of a finished list by hand, and the keeper bought eight for $12.90 an hour
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "1m")
+        self.until(lambda: len(self.having("stopped")) == 2, "both stopped for idling")
+        self.world(machines={})
+        self.until(lambda: self.log().count("no longer lists it") == 2 or self.state()["machines"] == {}, "seeing that they are gone")
+        time.sleep(3)
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+        self.cli("wait", "s")
+        self.assertEqual((self.state()["state"], "its idle machines are gone" in self.state()["note"]), ("stopped", True))
+        self.cli("up", "s")
+        self.assertEqual(len(self.calls("create", "instance")), 4, "asked for, so bought")
+        self.cli("each", "s", self.units(2), "--idle", "off", "--", "true")
+        self.assertEqual(len(self.results()), 2)
+
+    def test_a_machine_deleted_soon_after_its_list_is_not_bought_again(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2")
+        self.cli("each", "s", self.units(4), "--", "true")
+        one = self.until(lambda: next((m["id"] for m in self.having("ready") if m.get("idle", 0) > 90), None), "a minute and a half after the list")
+        self.world(machines=lambda all_: {k: m for k, m in all_.items() if k != str(one)})
+        self.until(lambda: len(self.state()["machines"]) == 1, "seeing that it is gone")
+        time.sleep(3)
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+        self.cli("each", "s", self.units(12), "--", "sleep 1")
+        self.assertEqual(len(self.results()), 12)
+
+    def test_after_one_not_needed_is_gone_the_other_is_still_replaced(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "10m")
+        self.cli("up", "s", "--count", "1", "--detach")
+        idle, = self.until(lambda: self.having("stopped"), "one too many is stopped")
+        self.world(machines=lambda all_: {k: m for k, m in all_.items() if k != str(idle["id"])})
+        self.until(lambda: not self.having("stopped"), "seeing that it is gone")
+        time.sleep(2)
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+        self.world(machines={})
+        self.until(lambda: len(self.calls("create", "instance")) == 3, "a machine in place of the one that was to stay")
+
+    def without(self, *ids):
+        self.world(machines=lambda all_: {k: m for k, m in all_.items() if k not in map(str, ids)})
+
+    def at_work(self, name):
+        """Its owner's own program keeps the machine busy."""
+        config = self.dir / "state/compute-pool/sets/s/ssh"
+        grow = "for i in $(seq 900); do echo usage_usec $((i * 1000000)) > cg/cpu.stat; sleep 0.1; done"
+        program = subprocess.Popen([self.dir / "bin/ssh", "-F", config, name, grow], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(program.wait)
+        self.addCleanup(program.kill)
+
+    def test_machines_started_again_for_a_list_are_replaced_when_they_are_gone(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "1m")
+        self.until(lambda: len(self.having("stopped")) == 2, "both stopped for idling")
+        self.cli("each", "s", self.units(8), "--detach", "--", "sleep 2")
+        self.until(lambda: len(self.having("ready")) == 2, "both started again")
+        self.at_work("s-1"), self.at_work("s-2")
+        self.until(lambda: len(self.results()) == 8, "the list is done")
+        time.sleep(4)
+        self.assertEqual(len(self.having("ready")), 2, "their owner's programs run")
+        self.without(self.having("ready")[0]["id"])
+        self.until(lambda: len(self.calls("create", "instance")) == 3, "a machine in its place")
+
+    def test_an_idle_one_and_one_at_work_are_gone_at_once(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "3")
+        self.cli("each", "s", self.units(3), "--", "true")
+        self.until(lambda: len(self.having("ready")) == 3, "three machines")
+        self.at_work("s-1"), self.at_work("s-2")
+        self.until(lambda: self.state()["machines"]["3"].get("idle", 0) > 90, "one is idle")
+        self.without(*(self.state()["machines"][k]["id"] for k in "13"))
+        self.until(lambda: len(self.state()["machines"]) == 2 and len(self.calls("create", "instance")) == 4, "one machine in place of the one at work")
+        time.sleep(3)
+        self.assertEqual(len(self.calls("create", "instance")), 4, "and none for the other")
+
+    def test_one_at_work_is_gone_and_an_idle_one_takes_its_place(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "1m")
+        self.at_work("s-1")
+        self.until(lambda: len(self.having("stopped")) == 1, "the idle one is stopped")
+        self.without(self.having("ready")[0]["id"])
+        self.until(lambda: self.having("ready") and len(self.state()["machines"]) == 1, "the stopped one starts again")
+        self.assertEqual(len(self.calls("create", "instance")), 2, "and no new one is bought")
+
+    def test_a_machine_within_its_idle_time_is_replaced_when_it_is_gone(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "2h")
+        self.until(lambda: self.having("ready")[0].get("idle", 0) > 400, "seven quiet minutes")
+        self.world(machines={})
+        self.until(lambda: len(self.calls("create", "instance")) == 2, "a machine in its place")
+
+    def test_a_machine_that_was_at_work_is_replaced_when_it_is_gone(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "10m")
+        one = str(self.having("ready")[0]["id"])
+        self.world(machines=lambda all_: {k: m for k, m in all_.items() if k != one})
+        self.until(lambda: len(self.calls("create", "instance")) == 3, "a machine in its place")
+
     def test_a_working_machine_is_not_idle(self):
         self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m")
         config = self.dir / "state/compute-pool/sets/s/ssh"
@@ -1275,6 +1382,56 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.assertIn("no set called", self.cli("wait", "nope", ok=2))
         self.assertIn("no lines", self.cli("each", "s", "/dev/null", "--gpu", "RTX_5090", ok=2))
         self.assertIn("without cards", self.cli("each", "s", self.units(1), "--cores", "8", "--per", "1gpu", "--", "true", ok=2))
+
+
+class CardsOpen(unittest.TestCase):
+    """Whether a program has a card open, read from a made-up /proc."""
+
+    def look(self, *programs):
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("compute_runner", ROOT / "bin/compute_runner.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        with tempfile.TemporaryDirectory(prefix="proc-") as folder:
+            proc = Path(folder)
+            (proc / "uptime").write_text("1000.00 900.00\n")
+            for pid, (name, where, ticks) in enumerate(programs, 40):
+                (proc / f"{pid}/fd").mkdir(parents=True)
+                (proc / f"{pid}/comm").write_text(name + "\n")
+                (proc / f"{pid}/stat").write_text(f"{pid} ({name}) S " + "0 " * 10 + f"{ticks} 0 " + "0 " * 6 + "0 0\n")
+                if where:
+                    (proc / f"{pid}/{where}").mkdir(parents=True, exist_ok=True)
+                    (proc / f"{pid}/{where}/3").symlink_to("/dev/nvidia0")
+                else:
+                    (proc / f"{pid}/fd").chmod(0)
+            real = os.readlink
+
+            def readlink(path):  # another user's program in a container: its files can be listed and not read
+                if "unread" in (proc / Path(path).relative_to(proc).parts[0] / "comm").read_text():
+                    raise PermissionError(path)
+                return real(path)
+            with mock.patch.object(runner, "PROC", folder), mock.patch.object(runner.os, "readlink", readlink):
+                try:
+                    return runner.cards_open()
+                finally:
+                    for pid in range(40, 40 + len(programs)):
+                        (proc / f"{pid}/fd").chmod(0o700)
+
+    def test_who_counts(self):
+        self.assertFalse(self.look())
+        self.assertTrue(self.look(("bash", "other", 0), ("python3", "fd", 0)))
+        self.assertTrue(self.look(("python3", "task/41/fd", 0)), "its first thread has ended")
+        self.assertFalse(self.look(("nvidia-persiste", "fd", 0)), "the driver's own service has every card open all the time")
+
+    @unittest.skipIf(os.getuid() == 0, "root may look into everything")
+    def test_a_program_that_cannot_be_looked_into(self):
+        self.assertFalse(self.look(("dbus-daemon", None, 5)), "it does nothing")
+        self.assertTrue(self.look(("python3", None, 50000)), "half a processor")
+
+    def test_a_program_whose_files_can_be_listed_and_not_read(self):
+        self.assertTrue(self.look(("unread", "fd", 50000)))
+        self.assertFalse(self.look(("unread", "fd", 5)))
 
 
 class DeadMan(unittest.TestCase):
