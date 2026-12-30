@@ -1,18 +1,16 @@
-"""Bounded transcript extraction and deterministic lexical file-card ranking."""
+"""Bounded file cards: what each transcript is about, and the word counts hov-search ranks them by."""
 
 from __future__ import annotations
 
 import collections
 import hashlib
 import json
-import math
 import re
 import sqlite3
 import zlib
 from collections.abc import Iterator
 
 FIELDS = ("title", "first_user", "users", "assistant", "last_assistant", "tool")
-WEIGHTS = (3, 2, 1, 1, 1, 0.3)
 TOKEN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 CONTEXT = (
     "# AGENTS.md instructions",
@@ -142,45 +140,6 @@ class Accumulator:
 
 def analyze(fields: dict[str, str]) -> dict:
     return {f: dict(collections.Counter(tokens(fields[f]))) for f in FIELDS}
-
-
-def query_terms(query: str) -> list[str]:
-    return sorted(set(tokens(query)))
-
-
-def score(
-    fields: dict, terms: list[str], n: int, df: dict, totals: dict, expired=None
-) -> float:
-    result = 0.0
-    lengths = {field: sum(fields[field].values()) for field in FIELDS}
-    averages = {
-        field: totals[field] / max(n, 1) if totals[field] else 1e-9 for field in FIELDS
-    }
-    for term in terms:
-        if expired is not None and expired():
-            raise TimeoutError
-        tf = 0.0
-        for field, weight in zip(FIELDS, WEIGHTS):
-            counts = fields[field]
-            length = lengths[field]
-            avg = averages[field]
-            tf += weight * counts.get(term, 0) / (1 - 0.75 + 0.75 * length / avg)
-        if tf > 0:
-            freq = df.get(term, 0)
-            result += math.log(1 + (n - freq + 0.5) / (freq + 0.5)) * tf / (1.2 + tf)
-    return result
-
-
-def fuse(hits: list, scores: list[float]) -> list:
-    count = min(len(hits), 120)
-    order = sorted(range(count), key=lambda i: (-scores[i], i))
-    ranks = {i: rank for rank, i in enumerate(order, 1)}
-    order = sorted(
-        range(count),
-        key=lambda i: (1 / (10 + i + 1) + 1 / (10 + ranks[i]), -i),
-        reverse=True,
-    )
-    return [hits[i] for i in order] + hits[count:]
 
 
 SCHEMA = """
@@ -418,29 +377,3 @@ class Store:
             return "usable"
         except sqlite3.DatabaseError:
             return "unavailable"
-
-    def scores(self, files: list[str], query: str, expired) -> list[float]:
-        if self.status() != "usable":
-            raise InvalidCard("cards not ready")
-        n = self.db.execute("SELECT n FROM card_meta WHERE id=1").fetchone()[0]
-        totals = dict(self.db.execute("SELECT field, tokens FROM card_totals LIMIT 7"))
-        terms = query_terms(query)
-        df = {}
-        for term in terms:
-            if expired():
-                raise TimeoutError
-            row = self.db.execute(
-                "SELECT files FROM card_df WHERE term=?", (term,)
-            ).fetchone()
-            df[term] = row[0] if row else 0
-            if not 0 <= df[term] <= n:
-                raise InvalidCard("invalid document frequency")
-        scores = []
-        for file in files:
-            if expired():
-                raise TimeoutError
-            row = self.row(file)
-            scores.append(
-                score(unpack(*row[:3]), terms, n, df, totals, expired) if row else 0.0
-            )
-        return scores

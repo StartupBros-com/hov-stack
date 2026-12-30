@@ -2,13 +2,13 @@
 
 Single-binary Rust search, recall, and inspection engine for coding-agent session archives (Claude Code, Codex, Antigravity, Cursor, Pi, Factory, Grok, OpenCode).
 
-Built directly on top of the existing compressed zstd archive (`~/.local/share/session-archive`) and Tantivy lexical index (`~/.local/share/session-search-tantivy`), eliminating Python startup overhead and subprocess hops while preserving 100% drop-in compatibility with `session-index-tantivy`.
+Built directly on top of the existing compressed zstd archive (`~/.local/share/session-archive`) and Tantivy lexical index (`~/.local/share/session-search-tantivy`). `scripts/session-search.py index` keeps the index up to date through this program.
 
 ## Architecture
 
 1. **Zero-copy Tantivy lexical + proximity engine (`src/index.rs`)**
-   - Native `WithFreqsAndPositions` postings with exact `fmt3` word-order proximity reranking (`compute_evidence`) and batched early-stop.
-   - Fast-field `GroupTopCollector` and `GroupCountCollector` without touching stored documents during scoring.
+   - Native `WithFreqsAndPositions` postings with word-order proximity reranking (`compute_evidence`) and batched early-stop.
+   - Fast-field `GroupTopCollector` without touching stored documents during scoring.
    - Retained `IndexHandle` with `meta.json` mtime-based live reload for sub-20 ms resident queries.
 2. **File-card BM25F fusion (`src/cards.rs`)**
    - Batched SQLite scoring over `file_cards` (1–2 queries instead of 120 sequential queries), weighted rank fusion (`fuse_indices`), and boilerplate-stripped titles/endings (including HoV Router `agy-adapter` handoff banners).

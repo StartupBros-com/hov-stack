@@ -2,10 +2,8 @@
 
 import importlib.util
 import json
-import math
 import sqlite3
 import sys
-import tempfile
 import unittest
 import zlib
 from pathlib import Path
@@ -59,32 +57,6 @@ class KernelTests(unittest.TestCase):
         self.assertEqual(a.assistant.n, 100)
         self.assertLessEqual(len(a.assistant.kept), 16)
         self.assertEqual(len(a.fields()["last_assistant"]), 2000)
-
-    def test_hand_score_and_ties(self):
-        fields = {f: "" for f in C.FIELDS}
-        fields["title"] = "cat"
-        analyzed = C.analyze(fields)
-        totals = {f: int(f == "title") for f in C.FIELDS}
-        expected = math.log(1 + 0.5 / 1.5) * 3 / 4.2
-        self.assertAlmostEqual(
-            C.score(analyzed, ["cat"], 1, {"cat": 1}, totals), expected
-        )
-        self.assertEqual(C.fuse(list(range(125)), [0.0] * 120), list(range(125)))
-        scores = [0.0] * 120
-        scores[1] = 1
-        self.assertEqual(C.fuse(list(range(125)), scores)[:2], [0, 1])
-        scores = [0.0] * 120
-        scores[19] = 1
-        self.assertLess(C.fuse(list(range(125)), scores).index(19), 19)
-        self.assertEqual(C.fuse(list(range(125)), scores)[120:], list(range(120, 125)))
-        # The card's rank counts as much as the engine's (#1083). The engine lists 0, 1, 2 and the
-        # cards rank them 2, 1, 0: the two ends tie and the middle falls behind both. With the card
-        # counted half, the engine's order stood.
-        scores = [1.0, 2.0, 3.0] + [0.0] * 117
-        self.assertEqual(C.fuse(list(range(125)), scores)[:3], [0, 2, 1])
-
-    def test_query_terms_have_prototype_order(self):
-        self.assertEqual(C.query_terms("z b-a z"), ["a", "b", "b-a", "z"])
 
     def test_every_context_prefix_and_sample_caps(self):
         for agent in ("codex", "factory"):
@@ -158,11 +130,10 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.row("one")[0], a.dumps())
         self.assertEqual(self.store.accumulator(cursor).dumps(), a.dumps())
         self.assertEqual(C.unpack(*self.store.row("one")[:3]), C.analyze(a.fields()))
-        before = self.store.scores(["one"], "anchor", lambda: False)
         # An older uncompressed row remains readable without a migration.
         self.db.execute("UPDATE file_cards SET accumulator=?", (a.dumps(),))
         self.assertEqual(self.store.accumulator(cursor).dumps(), a.dumps())
-        self.assertEqual(self.store.scores(["one"], "anchor", lambda: False), before)
+        self.assertEqual(C.unpack(*self.store.row("one")[:3]), C.analyze(a.fields()))
 
     def test_invalid_compressed_state_falls_back_and_can_be_replaced(self):
         cursor = SimpleNamespace(file="one", store_off=1, content_off=2, guard=b"guard")
@@ -179,7 +150,7 @@ class StoreTests(unittest.TestCase):
                 self.put("one", "cat")
                 self.db.execute("UPDATE file_cards SET accumulator=?", (blob,))
                 with self.assertRaises(C.InvalidCard):
-                    self.store.scores(["one"], "cat", lambda: False)
+                    self.store.row("one")
                 self.assertIsNone(self.store.accumulator(cursor))
                 self.store.remove("one")
                 self.assertEqual(
@@ -188,7 +159,6 @@ class StoreTests(unittest.TestCase):
                 self.assertEqual(self.store.status(), "backfilling")
         self.put("one", "cat")
         self.assertEqual(self.store.status(), "usable")
-        self.assertGreater(self.store.scores(["one"], "cat", lambda: False)[0], 0)
 
     def vm_steps(self, action):
         steps = 0
@@ -231,7 +201,7 @@ class StoreTests(unittest.TestCase):
             )
         self.assertLessEqual(max(costs) - min(costs), 100, costs)
 
-    def test_readiness_and_fixed_candidates_have_bounded_cost(self):
+    def test_readiness_and_writes_have_bounded_cost(self):
         costs = []
         writes = []
         appends = []
@@ -248,7 +218,6 @@ class StoreTests(unittest.TestCase):
 
             def read():
                 self.assertEqual(self.store.status(), "usable")
-                self.assertGreater(self.store.scores(["0"], "cat", lambda: False)[0], 0)
 
             costs.append(self.vm_steps(read))
             writes.append(self.vm_steps(lambda: self.put("0", "cat")))
@@ -435,7 +404,6 @@ class StoreTests(unittest.TestCase):
         self.db.execute("INSERT INTO streams VALUES ('one',1,2,?)", (b"guard",))
         self.db.execute("PRAGMA query_only=ON")
         self.assertEqual(self.store.status(), "usable")
-        self.assertGreater(self.store.scores(["one"], "cat", lambda: False)[0], 0)
         old = sqlite3.connect(":memory:", isolation_level=None)
         self.addCleanup(old.close)
         old.execute(
@@ -544,51 +512,9 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.status(), "usable")
         self.db.execute("UPDATE file_cards SET analyzed=?", (b"broken",))
         with self.assertRaises(C.InvalidCard):
-            self.store.scores(["one"], "singleton", lambda: False)
+            C.unpack(*self.store.row("one")[:3])
         self.store.remove("one")
         self.assertEqual(self.store.status(), "backfilling")
-
-    def test_statistics_and_candidates_remain_in_one_readonly_snapshot(self):
-        with tempfile.TemporaryDirectory(prefix="card-snapshot-") as tmp:
-            path = Path(tmp, "driver.sqlite3")
-            writer = sqlite3.connect(path, isolation_level=None)
-            reader = None
-            try:
-                writer.execute("PRAGMA journal_mode=WAL")
-                writer.execute(
-                    "CREATE TABLE streams(file TEXT PRIMARY KEY, store_off INTEGER, content_off INTEGER, guard BLOB)"
-                )
-                store = C.Store(writer)
-                store.create()
-                cursor = SimpleNamespace(
-                    file="one", store_off=1, content_off=2, guard=b"guard"
-                )
-                a = C.Accumulator()
-                a.add("user", "user_prompt", "cat", "claude")
-                store.replace(cursor, a, a)
-                writer.execute("INSERT INTO streams VALUES ('one',1,2,?)", (b"guard",))
-                reader = sqlite3.connect(
-                    f"file:{path}?mode=ro", uri=True, isolation_level=None
-                )
-                reader.execute("BEGIN")
-                snapshot = C.Store(reader)
-                self.assertEqual(snapshot.status(), "usable")
-                b = C.Accumulator()
-                b.add("user", "user_prompt", "dog", "claude")
-                writer.execute("BEGIN")
-                store.replace(cursor, b, b)
-                writer.execute("COMMIT")
-                # title tf=3 and first_user tf=2; both length/average=1.
-                expected = math.log(1 + 0.5 / 1.5) * 5 / 6.2
-                self.assertAlmostEqual(
-                    snapshot.scores(["one"], "cat", lambda: False)[0], expected
-                )
-                reader.execute("ROLLBACK")
-                self.assertEqual(snapshot.scores(["one"], "cat", lambda: False), [0.0])
-            finally:
-                if reader is not None:
-                    reader.close()
-                writer.close()
 
 
 if __name__ == "__main__":

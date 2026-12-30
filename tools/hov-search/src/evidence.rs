@@ -4,13 +4,12 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use regex::Regex;
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::query_parser::{lex_query, parse_query, Expr};
@@ -20,42 +19,14 @@ pub const SLACK: usize = 24;
 pub const LINE_CAP: usize = 8 << 20;
 pub const WORDS_MAX: usize = 32;
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct ExtractRequest {
-    #[serde(default = "default_deadline_ms")]
-    pub deadline_ms: u64,
-    #[serde(default = "default_line_cap")]
-    pub line_cap: usize,
-    #[serde(default = "default_workers")]
-    pub workers: usize,
-    pub jobs: Vec<ExtractJob>,
-}
-
-fn default_deadline_ms() -> u64 {
-    2500
-}
-fn default_line_cap() -> usize {
-    LINE_CAP
-}
-fn default_workers() -> usize {
-    8
-}
-fn default_first_line() -> usize {
-    1
-}
-
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct ExtractJob {
     pub path: String,
     pub limit: i64,
     pub wanted: Vec<usize>,
-    #[serde(default)]
     pub store_off: i64,
-    #[serde(default)]
     pub content_off: i64,
-    #[serde(default = "default_first_line")]
     pub first_line: usize,
-    #[serde(default)]
     pub skip_partial: bool,
 }
 
@@ -236,77 +207,6 @@ pub fn extract_jobs_inproc(
         }
     });
     out
-}
-
-/// Backwards-compatible `extract-lines` stdin/stdout binary-framed subcommand.
-pub fn cmd_extract_lines() -> io::Result<()> {
-    let mut raw = String::new();
-    io::stdin().read_to_string(&mut raw)?;
-    let req: ExtractRequest = serde_json::from_str(&raw)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bad extract request: {e}")))?;
-    if req.jobs.is_empty() || req.deadline_ms == 0 {
-        return Ok(());
-    }
-    let deadline = Instant::now() + Duration::from_millis(req.deadline_ms);
-    let n_workers = req.workers.clamp(1, 16).min(req.jobs.len());
-    let next_job = AtomicUsize::new(0);
-    let stop_flag = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel::<(u32, u32, Option<Vec<u8>>)>();
-
-    std::thread::scope(|s| {
-        for _ in 0..n_workers {
-            let tx_w = tx.clone();
-            let jobs_ref = &req.jobs;
-            let next_ref = &next_job;
-            let stop_ref = &stop_flag;
-            let line_cap = req.line_cap;
-            s.spawn(move || loop {
-                if stop_ref.load(Ordering::Relaxed) || Instant::now() >= deadline {
-                    break;
-                }
-                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                if idx >= jobs_ref.len() {
-                    break;
-                }
-                extract_one_job(
-                    idx as u32,
-                    &jobs_ref[idx],
-                    line_cap,
-                    deadline,
-                    stop_ref,
-                    &tx_w,
-                );
-            });
-        }
-        drop(tx);
-
-        let stdout = io::stdout();
-        let mut out = BufWriter::new(stdout.lock());
-        while let Ok((job_idx, line_no, data_opt)) = rx.recv() {
-            let mut hdr = [0u8; 12];
-            hdr[0..4].copy_from_slice(&job_idx.to_le_bytes());
-            hdr[4..8].copy_from_slice(&line_no.to_le_bytes());
-            let res = match data_opt {
-                Some(data) => {
-                    hdr[8..12].copy_from_slice(&(data.len() as i32).to_le_bytes());
-                    out.write_all(&hdr).and_then(|_| out.write_all(&data))
-                }
-                None => {
-                    hdr[8..12].copy_from_slice(&(-1i32).to_le_bytes());
-                    out.write_all(&hdr)
-                }
-            };
-            if let Err(e) = res.and_then(|_| out.flush()) {
-                stop_flag.store(true, Ordering::Relaxed);
-                return if e.kind() == io::ErrorKind::BrokenPipe {
-                    Ok(())
-                } else {
-                    Err(e)
-                };
-            }
-        }
-        Ok(())
-    })
 }
 
 // ---- Multi-agent transcript block parsers ------------------------------------
@@ -732,8 +632,6 @@ fn record_blocks(parser_agent: &str, val: &Value) -> Option<Vec<TranscriptBlock>
     }
     Some(out)
 }
-
-// ---- Excerpt extraction matching session-search-evidence.py ------------------
 
 fn collect_positive_words(expr: &Expr, out: &mut Vec<String>) {
     if out.len() >= WORDS_MAX {

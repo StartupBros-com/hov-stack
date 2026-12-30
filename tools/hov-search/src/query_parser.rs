@@ -1,5 +1,5 @@
 //! Exact query lexer, recursive-descent parser, tree renderer, and `explain` builder
-//! matching `scripts/session-index-backend.py` (cass-compatible lexical syntax).
+//! (cass-compatible lexical syntax).
 
 use serde::Serialize;
 
@@ -82,7 +82,7 @@ fn split_word_or_wild(s: &str) -> Vec<String> {
     out
 }
 
-/// Lex query identically to `session-index-backend.py:lex_query`.
+/// Split a query into words, phrases, operators and parentheses.
 pub fn lex_query(q: &str, upper_ops_only: bool) -> (Vec<Token>, bool) {
     let chars: Vec<(usize, char)> = q.char_indices().collect();
     let n = chars.len();

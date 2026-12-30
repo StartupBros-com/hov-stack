@@ -1,12 +1,12 @@
-//! Tantivy lexical index engine (`tantivy-2`), exact `fmt3` word-order proximity reranker
+//! Tantivy lexical index engine (`tantivy-2`), word-order proximity reranker
 //! over native `WithFreqsAndPositions` postings, fast-field session/file grouping collectors,
-//! retained `IndexHandle` for sub-20ms resident search, and drop-in backend CLI compatibility.
+//! retained `IndexHandle` for sub-20ms resident search, and the commands the indexer calls.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -225,7 +225,7 @@ pub fn inspect_format(dir: &Path) -> io::Result<FormatCheck> {
     }
 }
 
-/// Drop-in compatibility check matching `session-index-tantivy`: exits with `STALE_EXIT` (4)
+/// The `check` command: exits with `STALE_EXIT` (4)
 /// when the directory contains another format than `FORMAT_TAG`.
 pub fn check_format_or_exit(dir: &Path) -> io::Result<bool> {
     match inspect_format(dir)? {
@@ -600,24 +600,6 @@ impl IndexHandle {
         let hits = materialize_hits(&searcher, self.fields, addrs, dedup_ids)?;
         Ok((hits, truncated))
     }
-
-    #[cfg(test)]
-    pub fn count_by_prefix(&self, query: &str) -> tantivy::Result<BTreeMap<String, u64>> {
-        let (toks, _syntax) = lex_query(query, upper_ops_only());
-        let (tree, _info) = parse_query(&toks);
-        let Some(expr) = tree else {
-            return Ok(BTreeMap::new());
-        };
-        let searcher = self.reader.searcher();
-        let mut ctx = CompileCtx {
-            searcher: &searcher,
-            text_field: self.fields.text,
-            wild_cap: wild_max(),
-            truncated: false,
-        };
-        let compiled = ctx.compile(&expr)?;
-        searcher.search(&compiled, &GroupCountCollector { field: "prefix" })
-    }
 }
 
 fn parse_doc_id(id: &str) -> Option<(String, usize, usize)> {
@@ -826,7 +808,7 @@ impl ProxConfig {
     }
 }
 
-/// Exact port of `session-index-backend.py:plain_shape`.
+/// The words of a plain query (no operators or wildcards), which proximity ranking needs.
 pub fn plain_shape_words(expr: &Expr) -> Option<Vec<String>> {
     if matches!(expr, Expr::Phrase(_)) {
         return None;
@@ -861,7 +843,7 @@ pub fn plain_shape_words(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
-/// Exact port of `session-index-backend.py:evidence()`: word-order proximity in [0.0, 1.0].
+/// Word-order proximity in [0.0, 1.0].
 pub fn compute_evidence(oc: &[Vec<u32>], win: u32, decay: f64, wp: f64, wc: f64) -> f64 {
     let n = oc.len();
     if n < 2 {
@@ -1725,89 +1707,6 @@ impl<'a> Collector for GroupTopCollector<'a> {
     }
 }
 
-struct GroupCountCollector {
-    field: &'static str,
-}
-
-struct GroupCountSegmentCollector {
-    col: Option<tantivy::columnar::StrColumn>,
-    counts: HashMap<u64, u64>,
-}
-
-impl SegmentCollector for GroupCountSegmentCollector {
-    type Fruit = Vec<(String, u64)>;
-
-    fn collect(&mut self, doc: DocId, _score: Score) {
-        let Some(ref col) = self.col else {
-            return;
-        };
-        if let Some(ord) = col.term_ords(doc).next() {
-            *self.counts.entry(ord).or_insert(0) += 1;
-        }
-    }
-
-    fn harvest(self) -> Self::Fruit {
-        let Some(col) = self.col else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(self.counts.len());
-        let mut buf = String::new();
-        for (ord, cnt) in self.counts {
-            buf.clear();
-            if col.ord_to_str(ord, &mut buf).is_ok() {
-                out.push((buf.clone(), cnt));
-            }
-        }
-        out
-    }
-}
-
-impl Collector for GroupCountCollector {
-    type Fruit = BTreeMap<String, u64>;
-    type Child = GroupCountSegmentCollector;
-
-    fn for_segment(
-        &self,
-        _segment_local_id: SegmentOrdinal,
-        segment: &SegmentReader,
-    ) -> tantivy::Result<Self::Child> {
-        let col = segment.fast_fields().str(self.field)?;
-        Ok(GroupCountSegmentCollector {
-            col,
-            counts: HashMap::new(),
-        })
-    }
-
-    fn requires_scoring(&self) -> bool {
-        false
-    }
-
-    fn merge_fruits(
-        &self,
-        segment_fruits: Vec<Vec<(String, u64)>>,
-    ) -> tantivy::Result<Self::Fruit> {
-        let mut totals: BTreeMap<String, u64> = BTreeMap::new();
-        for fruit in segment_fruits {
-            for (k, c) in fruit {
-                *totals.entry(k).or_insert(0) += c;
-            }
-        }
-        Ok(totals)
-    }
-}
-
-#[derive(Serialize)]
-struct HitRow<'a> {
-    session: &'a str,
-    id: &'a str,
-    preview: &'a str,
-}
-
-#[derive(Serialize)]
-struct CountOutput {
-    counts: BTreeMap<String, u64>,
-}
-
 struct ProxRequest<'a> {
     compiled: &'a dyn Query,
     text_field: Field,
@@ -2125,181 +2024,6 @@ fn rerank_proximity(
     Ok(winners)
 }
 
-fn emit_hits(
-    searcher: &Searcher,
-    fields: Fields,
-    addrs: impl IntoIterator<Item = DocAddress>,
-    dedup_ids: bool,
-    out: &mut impl Write,
-) -> tantivy::Result<()> {
-    let mut seen_ids = HashSet::new();
-    for addr in addrs {
-        let doc: TantivyDocument = searcher.doc(addr)?;
-        let id = doc
-            .get_first(fields.id)
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if dedup_ids && !seen_ids.insert(id.to_string()) {
-            continue;
-        }
-        let session = doc
-            .get_first(fields.session)
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let preview = doc
-            .get_first(fields.preview)
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        serde_json::to_writer(&mut *out, &HitRow { session, id, preview })
-            .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
-        out.write_all(b"\n")?;
-    }
-    Ok(())
-}
-
-/// Drop-in compatibility CLI handler matching `session-index-tantivy query`.
-pub fn cmd_query(index_dir: &Path, limit: usize, q: &str, group_by: &str) -> tantivy::Result<()> {
-    let Some((index, fields)) = open_existing_index(index_dir)? else {
-        if group_by == "count" {
-            println!(
-                "{}",
-                serde_json::to_string(&CountOutput {
-                    counts: BTreeMap::new()
-                })
-                .unwrap()
-            );
-        }
-        return Ok(());
-    };
-
-    let (toks, _syntax) = lex_query(q, upper_ops_only());
-    let (tree, _info) = parse_query(&toks);
-    let Some(expr) = tree else {
-        if group_by == "count" {
-            println!(
-                "{}",
-                serde_json::to_string(&CountOutput {
-                    counts: BTreeMap::new()
-                })
-                .unwrap()
-            );
-        }
-        return Ok(());
-    };
-
-    let reader = index
-        .reader_builder()
-        .reload_policy(ReloadPolicy::Manual)
-        .try_into()?;
-    let searcher = reader.searcher();
-
-    let cap = wild_max();
-    let mut ctx = CompileCtx {
-        searcher: &searcher,
-        text_field: fields.text,
-        wild_cap: cap,
-        truncated: false,
-    };
-    let compiled = ctx.compile(&expr)?;
-    if ctx.truncated {
-        eprintln!(
-            "wildcard_truncated: a wildcard matched more than {cap} terms; the first {cap} in sorted order were used"
-        );
-    }
-
-    let prox_cfg = ProxConfig::from_env();
-    let prox_words = if prox_cfg.enabled && group_by != "count" {
-        plain_shape_words(&expr)
-    } else {
-        None
-    };
-
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-
-    match group_by {
-        "count" => {
-            let counts = searcher.search(&compiled, &GroupCountCollector { field: "prefix" })?;
-            serde_json::to_writer(&mut out, &CountOutput { counts })
-                .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?;
-            out.write_all(b"\n")?;
-        }
-        "doc" => {
-            if limit == 0 {
-                return Ok(());
-            }
-            if let Some(ref words) = prox_words {
-                let winners = rerank_proximity(
-                    &searcher,
-                    ProxRequest {
-                        compiled: compiled.as_ref(),
-                        text_field: fields.text,
-                        words,
-                        limit,
-                        group_by: "doc",
-                        cfg: prox_cfg,
-                        file_filter: None,
-                    },
-                )?;
-                emit_hits(&searcher, fields, winners, true, &mut out)?;
-            } else {
-                let top =
-                    searcher.search(&compiled, &TopDocs::with_limit(limit).order_by_score())?;
-                emit_hits(
-                    &searcher,
-                    fields,
-                    top.into_iter().map(|(_, addr)| addr),
-                    true,
-                    &mut out,
-                )?;
-            }
-        }
-        "file" | "session" => {
-            if limit == 0 {
-                return Ok(());
-            }
-            if let Some(ref words) = prox_words {
-                let winners = rerank_proximity(
-                    &searcher,
-                    ProxRequest {
-                        compiled: compiled.as_ref(),
-                        text_field: fields.text,
-                        words,
-                        limit,
-                        group_by,
-                        cfg: prox_cfg,
-                        file_filter: None,
-                    },
-                )?;
-                emit_hits(&searcher, fields, winners, false, &mut out)?;
-            } else {
-                let field_name = if group_by == "file" { "file" } else { "session" };
-                let winners = searcher.search(
-                    &compiled,
-                    &GroupTopCollector {
-                        field: field_name,
-                        limit,
-                        file_filter: None,
-                    },
-                )?;
-                emit_hits(
-                    &searcher,
-                    fields,
-                    winners.into_iter().map(|(_, addr)| addr),
-                    false,
-                    &mut out,
-                )?;
-            }
-        }
-        other => {
-            eprintln!("unknown --group-by value: {other}");
-            process::exit(2);
-        }
-    }
-    out.flush()?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2378,10 +2102,6 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].file, f_exact);
         assert_eq!(hits[1].file, f_noisy);
-
-        let counts = handle.count_by_prefix("lora").unwrap();
-        assert_eq!(counts.get(f_exact), Some(&1));
-        assert_eq!(counts.get(f_noisy), Some(&1));
 
         let _ = fs::remove_dir_all(&dir);
     }
