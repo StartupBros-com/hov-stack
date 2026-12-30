@@ -282,7 +282,7 @@ A guard and a sandbox answer different questions. A sandbox limits where a comma
 
 The script prints every one. The kinds that matter most:
 
-- A file outside any project that a command overwrites instead of deleting it, when the file changed within the last day or the command works out its name: `dd of=/srv/app/data/orders.db` on a database in use, a loop that moves several backups onto one name. A file that is older and named in the command is copied first, up to 5 MB. Many database backups are larger.
+- A file outside any project that a command overwrites instead of deleting it, when the file changed within the last day or the command works out its name: `dd of=/srv/app/data/orders.db` on a database in use, a loop that moves several backups onto one name. A file that is older and named in the command is copied first, up to 500 MB (5 MB before 0.1.25).
 - Files outside any project that a script finds by itself. hov-guard copies those only when the command spells them out.
 - `psql`, `pg_dropcluster` or `docker` called by a shell script or a Makefile. hov-guard reads those only when the agent types them.
 - A wrong filter, a trigger, an import over real rows, a column changed to a type that holds less. No check that reads the command can see those.
