@@ -165,6 +165,9 @@ func Before(ev Event) {
 			c.clear()
 			c.copy(store, ev.Session)
 		}
+		if said := c.commits(ev, false); said != "" {
+			c.Tell = append(c.Tell, message{Text: said, At: time.Now().Unix()})
+		}
 		now := time.Now()
 		c.Here[ev.Session] = now.Unix()
 		c.Busy = append(c.Busy, run{By: ev.Session, Command: ev.Command[:min(len(ev.Command), 32<<10)], Cwd: ev.Cwd, From: now.UnixNano()})
@@ -204,6 +207,9 @@ func After(ev Event) string {
 		}
 		c.Hears[sessionOf(ev.Session)] = time.Now().Unix()
 		said = append(said, c.told(ev.Session)...)
+		if lost := c.commits(ev, true); lost != "" {
+			said = append(said, lost)
+		}
 		c.clear()
 		if c.names == nil { // what this one wrote can be gone before the next one starts
 			c.copy(store, ev.Session)
@@ -1331,8 +1337,8 @@ func (c *checkout) follow(ev Event, one *loss) {
 	at := c.spots(ev)
 	said := c.reading(ev.Command)
 	if !said.landed {
-		said.landed, said.sure = true, !at.lost && !sendsOn.MatchString(ev.Command)
-		for _, one := range parts(ev.Command) {
+		said.landed, said.sure, said.parts = true, !at.lost && !sendsOn.MatchString(ev.Command), parts(ev.Command)
+		for _, one := range said.parts {
 			if one.loose || len(one.words) == 0 {
 				said.sure = said.sure && !one.loose
 			} else if name := filepath.Base(one.words[0]); name == "mv" {
@@ -1342,6 +1348,10 @@ func (c *checkout) follow(ev Event, one *loss) {
 			}
 		}
 		said.land(words(ev.Command), append([]string{ev.Cwd, c.Top}, at.in...))
+	}
+	if thrownAway(said.parts, filepath.Join(c.Top, path), append([]string{ev.Cwd, c.Top}, at.in...)) {
+		one.away, one.sure = true, true
+		return
 	}
 	if time.Now().After(c.until) {
 		one.away, one.late = true, true
@@ -1368,6 +1378,74 @@ func (c *checkout) follow(ev Event, one *loss) {
 	one.away, one.late, one.sure = true, said.partly, said.sure && !said.partly && len(said.files) == 0
 }
 
+var (
+	// takesNothing is a command that leaves other folders alone, whatever it is given.
+	takesNothing = regexp.MustCompile(`^(?:cd|pushd|popd|mkdir|ls|echo|printf|pwd|true|:|test|\[|sleep|date|git (?:-C \S* )?(?:clone|fetch|pull|status|log|init|config|remote|branch|rev-parse)|(?:npm|pnpm|yarn|bun|uv|bundle|composer) (?:ci|i|install|sync)(?: -\S+)*$)(?: |$)`)
+	// takesWhatItNames is one whose arguments say what it reads and writes.
+	takesWhatItNames = regexp.MustCompile(`^(?:/\S*/)?(?:cp|mv|rm|cat|ln|chmod|chown|touch|diff|grep|head|tail|wc)$`)
+)
+
+func under(path, folder string) bool { return path == folder || strings.HasPrefix(path, folder+"/") }
+
+// thrownAway reports a file that a command moved, alone or with a folder it was in, to a place
+// that it spells out, and then deleted there, with nothing in between that can have used it. It is
+// gone, whatever has come in its place: mv shop /tmp/old && git clone … shop && rm -rf /tmp/old
+func thrownAway(all []part, file string, in []string) bool {
+	var there []string // where it can be after the move
+	for _, one := range all {
+		if !one.loose && takesNothing.MatchString(strings.Join(one.words, " ")) {
+			continue
+		}
+		if one.loose || len(one.words) == 0 || one.expands() || there != nil && !takesWhatItNames.MatchString(one.words[0]) {
+			return false
+		}
+		var paths [][]string
+		some := false // a pattern can name it too
+		for _, word := range one.words[1:] {
+			if strings.HasPrefix(word, "-") {
+				some = some || strings.HasPrefix(word, "-t") || strings.HasPrefix(word, "--target")
+				continue
+			}
+			if made := strings.IndexAny(word, "*?[{"); made >= 0 {
+				word, some = word[:strings.LastIndex(word[:made], "/")+1]+".", true
+			}
+			var at []string
+			for _, dir := range in {
+				if filepath.IsAbs(word) {
+					dir = "/"
+				}
+				at = append(at, filepath.Join(dir, word))
+			}
+			paths = append(paths, at)
+		}
+		name := filepath.Base(one.words[0])
+		if there == nil {
+			if name != "mv" || some || len(paths) < 2 {
+				continue
+			}
+			for _, from := range paths[:len(paths)-1] {
+				for dir, from := range from { // both names are read from one folder
+					if to := paths[len(paths)-1][dir]; under(file, from) {
+						rest := file[len(from):]
+						there = append(there, to+rest, filepath.Join(to, filepath.Base(from))+rest)
+					}
+				}
+			}
+			continue
+		}
+		for _, path := range slices.Concat(paths...) {
+			if !slices.ContainsFunc(there, func(at string) bool { return under(at, path) || under(path, at) }) {
+				continue
+			}
+			return name == "rm" && !slices.ContainsFunc(there, func(at string) bool {
+				_, err := os.Lstat(at)
+				return err == nil
+			})
+		}
+	}
+	return false
+}
+
 // grew reports a file that has all that the one at path held, and more. A file that is moved and
 // then added to is the same one on the disk, which may also have given its number to another.
 func (c *checkout) grew(path, to string) bool {
@@ -1391,6 +1469,7 @@ type reading struct {
 	whole    bool // it names the checkout itself, not something in it
 	taken    []string
 	split    bool
+	parts    []part
 	landed   bool               // where it can have moved something is worked out:
 	dirs     []string           // the folders it names, or that are in front of a pattern,
 	files    map[int64][]string // the files it names, by size,
@@ -2046,8 +2125,11 @@ for one in $(echo "$all" | grep -v quiet) $(echo "$all" | grep quiet); do
   if [ $((n += 1)) -gt 9 ]; then echo "  and more in $kept/taken"; break; fi
   printf '  %%s: sh %%s\n' "$(find . -type f | sort | head -n 5 | cut -c 3- | paste -s -d ' ' -)" %s"$one/restore'"
 done
+cd "$kept" && for one in commits-*/restore taken/*-commits/restore taken/*-commits-quiet/restore; do
+  [ ! -f "$one" ] || printf 'if the Git repository lost commits: sh %%s\n' %s"$one'"
+done
 exit $bad
-`, quoted(dir), quoted(top), instead, quoted(strings.TrimSuffix(quoted(dir+"/taken/"), "'")))
+`, quoted(dir), quoted(top), instead, quoted(strings.TrimSuffix(quoted(dir+"/taken/"), "'")), quoted(strings.TrimSuffix(quoted(dir+"/"), "'")))
 	return os.WriteFile(filepath.Join(dir, "restore"), []byte(text), 0o700)
 }
 
@@ -2433,6 +2515,13 @@ func filters(top string) (off []string, err error) {
 func ask(top, input string, off []string, args ...string) (string, error) {
 	ctx, stop := context.WithTimeout(context.Background(), listing)
 	defer stop()
+	run := gitIn(ctx, top, off, args...)
+	run.Stdin = strings.NewReader(input)
+	out, err := run.Output()
+	return string(out), err
+}
+
+func gitIn(ctx context.Context, top string, off []string, args ...string) *exec.Cmd {
 	off = append([]string{"-C", os.Native(top), "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"}, off...)
 	run := exec.CommandContext(ctx, "git", append(off, args...)...)
 	for _, pair := range os.Environ() {
@@ -2440,11 +2529,9 @@ func ask(top, input string, off []string, args ...string) (string, error) {
 			run.Env = append(run.Env, pair)
 		}
 	}
-	run.Env = append(run.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "HOV_GUARD_GIT=off", "LC_ALL=C")
-	run.Stdin = strings.NewReader(input)
+	run.Env = append(run.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none", "HOV_GUARD_GIT=off", "LC_ALL=C")
 	run.WaitDelay = 100 * time.Millisecond
-	out, err := run.Output()
-	return string(out), err
+	return run
 }
 
 // copyFile replaces the copy in one step.
@@ -2628,7 +2715,7 @@ func sweep(store string) {
 			}
 			continue
 		}
-		if size := weigh(filepath.Join(dir, "files")); size > 0 {
+		if size := weigh(filepath.Join(dir, "files")) + weigh(lastPack(dir)); size > 0 {
 			total += size
 			all = append(all, old{dir, remakes, info.ModTime(), size})
 		}
@@ -2660,6 +2747,8 @@ func sweep(store string) {
 				os.RemoveAll(one.dir)
 			} else if !giveUp(one.dir, one.at, filepath.Join(one.dir, "files"), filepath.Join(one.dir, givenUp)) {
 				continue
+			} else if last := lastPack(one.dir); last != "" {
+				os.RemoveAll(last)
 			}
 			total -= one.size
 		}

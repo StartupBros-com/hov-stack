@@ -1,0 +1,574 @@
+//go:build unix
+
+package spare
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// history is a shop with a remote, and with work that only it has: a commit, a branch and two
+// stashes.
+func history(t *testing.T, remote bool) (top string) {
+	t.Helper()
+	top = shop(t)
+	if remote {
+		shell(t, top, "git init -q --bare ../remote.git && git remote add origin ../remote.git && git push -q origin HEAD")
+	}
+	shell(t, top, "git switch -qc prices && echo 12 >prices.txt && git add prices.txt && git commit -qm prices -- prices.txt && git switch -q -")
+	shell(t, top, "git add app.ts && git commit -qm 'five lines' -- app.ts")
+	for _, text := range []string{"older", "newer"} {
+		shell(t, top, "echo "+text+" >>app.ts && git stash push -qm "+text)
+	}
+	put(t, top, "app.ts", "one\ntwo\nthree\nfour\nfive, not committed\nsix\n")
+	return top
+}
+
+const ofGit = "git log --all --format=%s | sort && git branch --format='%(refname:short)' && git stash list && git status --short && cat app.ts .env && git show stash@{1}:app.ts | tail -n 1"
+
+func TestARepositoryDeletedByAProgram(t *testing.T) {
+	for name, command := range map[string]string{
+		"python": `python3 -c 'import shutil; shutil.rmtree("../shop")'`,
+		"find":   "find . -mindepth 1 -delete",
+	} {
+		for _, remote := range []bool{true, false} {
+			t.Run(name, func(t *testing.T) {
+				top := history(t, remote)
+				was := shell(t, top, ofGit)
+				ev := Event{Session: "s", Command: command, Cwd: top}
+				Before(ev)
+				run := exec.Command("bash", "-c", command)
+				run.Dir = top
+				if out, err := run.CombinedOutput(); err != nil {
+					t.Fatal(err, string(out))
+				}
+				said := After(ev)
+				if !strings.Contains(said, "2 commits and 2 stashes") && remote || !strings.Contains(said, "no remote has") {
+					t.Fatalf("said %q", said)
+				}
+				restore(t, said)
+				if is := shell(t, top, ofGit); is != was {
+					t.Errorf("is\n%s\nwas\n%s", is, was)
+				}
+				if again := around(t, "s", top, "touch x"); again != "" {
+					t.Errorf("then said %q", again)
+				}
+			})
+		}
+	}
+}
+
+func TestARepositoryReplacedByAFreshClone(t *testing.T) {
+	top := history(t, true)
+	said := around(t, "s", top, `python3 -c 'import shutil, subprocess
+shutil.rmtree(".git")
+subprocess.run(["git", "clone", "-q", "../remote.git", "../fresh"], check=True)
+shutil.move("../fresh/.git", ".git")'`)
+	if !strings.Contains(said, "is another one now, without what no remote had of the last: 2 commits and 2 stashes") {
+		t.Fatalf("said %q", said)
+	}
+	branch := strings.TrimSpace(shell(t, top, "git branch --show-current"))
+	restore(t, said)
+	if is := shell(t, top, "git log -1 --format=%s && git log -1 --format=%s prices && git log --format=%s --branches='"+branch+"-kept-*' -1 && git stash list"); is != "start\nprices\nfive lines\nstash@{0}: On "+branch+": newer\nstash@{1}: On "+branch+": older\n" {
+		t.Errorf("has %q", is)
+	}
+}
+
+func TestQuietAboutCommits(t *testing.T) {
+	top := history(t, true)
+	for _, command := range []string{
+		"touch x",
+		"git commit -q --amend -m 'five of them'",
+		"git branch -qD prices",
+		"git stash drop -q",
+		"git checkout -q --detach && git checkout -q -",
+		"git push -q origin --all",
+		"git gc -q",
+		"git stash clear",
+		`cd .. && python3 -c 'import shutil; shutil.rmtree("shop/.git")'`, // a remote has all of it
+	} {
+		if said := around(t, "s", top, command); strings.Contains(said, "no remote has") {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+func TestTheRemoteIsGone(t *testing.T) {
+	top := history(t, true)
+	around(t, "s", top, "touch x")
+	ev := Event{Session: "s", Command: "python3 clean.py", Cwd: top}
+	Before(ev)
+	shell(t, top, `python3 -c 'import shutil; shutil.rmtree(".git")' && mv ../remote.git ../away.git`)
+	_, way, _ := strings.Cut(After(ev), "To get it back: ")
+	if out, err := exec.Command("bash", "-c", way).CombinedOutput(); err == nil || !strings.Contains(string(out), "Run this again") {
+		t.Errorf("%v %s", err, out)
+	}
+	if _, err := os.Lstat(filepath.Join(top, ".git")); err == nil {
+		t.Error("half a repository is left")
+	}
+	shell(t, top, "mv ../away.git ../remote.git")
+	shell(t, "/", way)
+	if is := shell(t, top, "git log --format=%s"); is != "five lines\nstart\n" {
+		t.Errorf("has %q", is)
+	}
+}
+
+func TestPacksCountAndGo(t *testing.T) {
+	top := history(t, true)
+	around(t, "s", top, "touch x")
+	store, _ := open()
+	dir := folder(store, top)
+	if last := lastPack(dir); last == "" {
+		t.Fatal("no pack")
+	}
+	shell(t, top, "git commit -q --allow-empty -m more")
+	around(t, "s", top, "touch y")
+	if all, _ := filepath.Glob(filepath.Join(dir, "commits-*")); len(all) != 1 {
+		t.Errorf("%d packs", len(all))
+	}
+	before := ceiling
+	ceiling = 0
+	t.Cleanup(func() { ceiling = before })
+	sweep(store)
+	if last := lastPack(dir); last != "" {
+		t.Error("the pack stays when the copies go")
+	}
+	ceiling = before
+	around(t, "s", top, "touch z")
+	if last := lastPack(dir); last == "" {
+		t.Error("no pack after that")
+	}
+}
+
+func TestALinkedWorktreeHasNoPack(t *testing.T) {
+	top := history(t, true)
+	shell(t, top, "git worktree add -q ../side")
+	side := filepath.Join(filepath.Dir(top), "side")
+	if said := around(t, "s", side, "echo 1 >new && git add new && git commit -qm new -- new && rm .git"); strings.Contains(said, "no remote has") {
+		t.Errorf("said %q", said)
+	}
+	store, _ := open()
+	if last := lastPack(folder(store, side)); last != "" {
+		t.Error("has a pack")
+	}
+}
+
+func TestOtherKindsOfRepository(t *testing.T) {
+	for _, kind := range []string{"--object-format=sha256", "--ref-format=reftable"} {
+		t.Run(kind, func(t *testing.T) {
+			history(t, false) // for the settings
+			top := filepath.Join(os.Getenv("HOME"), "other")
+			if exec.Command("git", "init", "-q", kind, top).Run() != nil {
+				t.Skip("this Git does not know it")
+			}
+			shell(t, top, "git config user.name dev && git config user.email dev@example.com && echo 1 >a && git add a && git commit -qm one && echo 2 >a")
+			stashes := "0"
+			if run := exec.Command("git", "-C", top, "stash", "-q"); run.Run() == nil { // Git 2.43 cannot, with sha256
+				stashes = "1"
+			}
+			was := shell(t, top, "cat a")
+			ev := Event{Session: "s", Command: "python3 clean.py", Cwd: top}
+			Before(ev)
+			shell(t, top, `python3 -c 'import shutil; shutil.rmtree(".git")'`)
+			restore(t, After(ev))
+			if is := strings.Fields(shell(t, top, "git log --format=%s && git stash list | wc -l")); strings.Join(is, " ") != "one "+stashes {
+				t.Errorf("has %q", is)
+			}
+			if is := shell(t, top, "cat a"); is != was {
+				t.Errorf("a is %q, was %q", is, was)
+			}
+		})
+	}
+}
+
+// The hook goes with the home folder, or belongs to an agent that shows no message.
+func TestNobodyWasToldOfTheCommits(t *testing.T) {
+	top := history(t, true)
+	was := shell(t, top, ofGit)
+	around(t, "s", top, "touch x")
+	store, _ := open()
+	shell(t, top, `rm x && python3 -c 'import shutil; shutil.rmtree("../shop")'`)
+	general := filepath.Join(folder(store, top), "restore")
+	said := shell(t, "/", "sh "+quoted(general))
+	_, way, ok := strings.Cut(said, "if the Git repository lost commits: ")
+	if !ok {
+		t.Fatalf("said %q", said)
+	}
+	shell(t, "/", way)
+	shell(t, top, "rm -f x")
+	if is := shell(t, top, ofGit); is != was {
+		t.Errorf("is\n%s\nwas\n%s", is, was)
+	}
+}
+
+func TestAllIsCommitted(t *testing.T) {
+	top := history(t, true)
+	shell(t, top, "rm -rf .env notes.txt data node_modules && git commit -qam six")
+	around(t, "s", top, "touch /dev/null")
+	store, _ := open()
+	shell(t, top, `python3 -c 'import shutil; shutil.rmtree("../shop")'`)
+	_, way, _ := strings.Cut(shell(t, "/", "sh "+quoted(filepath.Join(folder(store, top), "restore"))), "if the Git repository lost commits: ")
+	shell(t, "/", way)
+	if is := shell(t, top, "git log -1 --format=%s && git status --short && tail -n 1 app.ts"); is != "six\nsix\n" {
+		t.Errorf("has %q", is)
+	}
+}
+
+func TestSwappedForAFreshClone(t *testing.T) {
+	for command, told := range map[string]bool{
+		"cd .. && mv shop broken && git clone -q remote.git shop && rm -rf broken":                                                 true,
+		"cd .. && mv shop else/broken && git clone -q remote.git shop && rm -rf else/broken":                                       true,
+		"mv BASE/shop BASE/else && git clone -q BASE/remote.git BASE/shop && rm -rf BASE/else/shop":                                true,
+		"cd .. && mv shop broken && git clone -q remote.git shop && cp shop/app.ts x && rm -rf broken":                             true,
+		"cd .. && mv shop broken && git clone -q \"$PWD/remote.git\" shop && rm -rf broken":                                        true,
+		"cd .. && mv shop broken && ls broken && git clone -q remote.git shop && rm -rf broken":                                    true,
+		"cd .. && mv shop broken && git clone -q remote.git shop && sh pack.sh && rm -rf broken":                                   false,
+		"npm() { cp -r $2 kept; }; cd .. && mv shop broken && git clone -q remote.git shop && npm install broken && rm -rf broken": false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && git -C shop add -A && rm -rf broken":                           false,
+		"cd .. && mv shop broken && git clone -q remote.git shop":                                                                  false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && mv broken else/ && rm -rf broken":                              false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && tar cf b.tar broken && rm -rf broken":                          false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && cd broken && tar cf ../b.tar . && cd .. && rm -rf broken":      false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && tar cf b.tar bro* && rm -rf broken":                            false,
+	} {
+		top := history(t, true)
+		put(t, top, ".env.local", "KEY=1\n")
+		base := filepath.Dir(top)
+		shell(t, top, "mkdir ../else && echo 'tar cf b.tar broken' >../pack.sh")
+		said := around(t, "s", top, strings.ReplaceAll(command, "BASE", base))
+		if strings.Contains(said, ".env.local") != told {
+			t.Errorf("%s: said %q", command, said)
+		}
+		if !told {
+			continue
+		}
+		restore(t, said)
+		for name, want := range map[string]string{".env.local": "KEY=1\n", ".env": "TOKEN=first\n", "notes.txt": "call the bank\nask for the form\n", "app.ts": "one\ntwo\nthree\nfour\nfive, not committed\nsix\n"} {
+			if is := text(t, filepath.Join(top, name)); is != want {
+				t.Errorf("%s: %s is %q", command, name, is)
+			}
+		}
+		if is := shell(t, top, "git stash list | wc -l && git log -1 --format=%s prices"); strings.Join(strings.Fields(is), " ") != "2 prices" {
+			t.Errorf("%s: has %q", command, is)
+		}
+	}
+}
+
+const wipe = `python3 -c 'import shutil; shutil.rmtree(".git")'`
+const swap = `python3 -c 'import shutil, subprocess
+shutil.rmtree(".git")
+subprocess.run(["git", "clone", "-q", "../remote.git", "../fresh"], check=True)
+shutil.move("../fresh/.git", ".git")'`
+
+func squeezed(text string) string { return strings.Join(strings.Fields(text), " ") }
+
+func TestCommitsRightAfterAPack(t *testing.T) {
+	top := history(t, true)
+	between = 300 * time.Millisecond
+	for _, name := range []string{"first", "second"} {
+		around(t, "s", top, "git commit -q --allow-empty -m "+name)
+	}
+	around(t, "s", top, "git stash push -qm precious")
+	restore(t, around(t, "s", top, wipe))
+	if is := squeezed(shell(t, top, "git log -2 --format=%s && git stash list | wc -l")); is != "second first 3" {
+		t.Errorf("has %q", is)
+	}
+}
+
+func TestTheOnlyPackStays(t *testing.T) {
+	top := history(t, true)
+	around(t, "s", top, "touch x")
+	store, _ := open()
+	dir := folder(store, top)
+	last := lastPack(dir)
+	shell(t, top, swap)
+	repack(top, dir) // of a process that has waited since
+	if is := lastPack(dir); is != last {
+		t.Fatalf("%q instead of %q", is, last)
+	}
+	ev := Event{Session: "s", Command: "python3 clean.py", Cwd: top}
+	Before(ev)
+	was := listing
+	listing = time.Nanosecond // Git does not answer in time
+	said := After(ev)
+	listing = was
+	if !strings.Contains(said, "is another one now") {
+		t.Errorf("said %q", said)
+	}
+	restore(t, said)
+	if is := squeezed(shell(t, top, "git log -1 --format=%s prices")); is != "prices" {
+		t.Errorf("has %q", is)
+	}
+}
+
+func TestGitCleansUp(t *testing.T) {
+	const now = " && git reflog expire --expire=now --all && git gc -q --prune=now"
+	for _, command := range []string{
+		"git branch -qD prices" + now,
+		"git commit -q --amend -m 'five of them'" + now,
+		"git stash drop -q" + now,
+		"FILTER_BRANCH_SQUELCH_WARNING=1 git filter-branch -f --index-filter 'git rm -q --cached --ignore-unmatch prices.txt' prices >/dev/null 2>&1" + now,
+	} {
+		top := history(t, true)
+		shell(t, top, "git checkout -q app.ts")
+		around(t, "s", top, "touch x")
+		if said := around(t, "s", top, command) + around(t, "s", top, "touch y"); strings.Contains(said, "no remote") {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+func TestARepositoryThatWasMoved(t *testing.T) {
+	for _, command := range []string{
+		"cd .. && mv shop shop2",
+		`cd .. && mv shop "shop-$(date +%s)"`,
+		"mv .git ../saved.git",
+		"cd .. && mkdir -p a/b && mv shop a/b/",
+		"git init -q --separate-git-dir ../apart.git",
+		`python3 -c 'import os; os.rename("../shop", "../elsewhere")'`,
+		"echo HOV_GUARD_REMOVE=BASE/shop; " + wipe,
+	} {
+		top := history(t, true)
+		around(t, "s", top, "touch x")
+		said := around(t, "s", top, command)
+		if _, err := os.Lstat(top); err != nil {
+			shell(t, filepath.Dir(top), "git clone -q remote.git shop")
+			said += around(t, "s", top, "touch y")
+		}
+		if strings.Contains(said, "no remote") {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+func TestTheWayBackIntoAnotherRepository(t *testing.T) {
+	for name, c := range map[string]struct{ before, meanwhile, want string }{
+		"a commit on no branch":    {"git checkout -q --detach && git commit -qm loose --allow-empty", "", "git log --branches='kept-*' -1 --format=%s | grep loose"},
+		"a branch in the way":      {"git branch feat prices", "git branch feat/new", "git log -1 --format=%s feat-kept-$(git rev-parse --short=7 prices) | grep prices"},
+		"a branch below":           {"git branch feat/new prices", "git branch feat", "git branch --contains prices | grep kept"},
+		"newer stashes stay first": {"true", "echo mine >>app.ts && git add app.ts && git -c user.name=a -c user.email=a@example.com stash push -qm mine", "git stash list | wc -l | grep 1 && git stash list | grep mine && git for-each-ref refs/hov-guard | wc -l | grep 2"},
+		"a branch that went on":    {"git branch far prices", "git branch far && git -c user.name=a -c user.email=a@example.com commit-tree -m more -p far 'far^{tree}' | xargs git update-ref refs/heads/far", "git log -1 --format=%s far | grep more && git branch --list 'far-kept-*' | grep far"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := history(t, true)
+			shell(t, top, "git checkout -q app.ts && "+c.before)
+			around(t, "s", top, "touch x")
+			said := around(t, "s", top, swap+" && git reset -q && git checkout -q app.ts\n"+c.meanwhile)
+			restore(t, said)
+			shell(t, top, c.want)
+			restored := shell(t, top, "git for-each-ref && git stash list && git status --short")
+			restore(t, said)
+			if again := shell(t, top, "git for-each-ref && git stash list && git status --short"); again != restored {
+				t.Errorf("then\n%s\nwas\n%s", again, restored)
+			}
+			shell(t, top, "git fsck --no-dangling")
+		})
+	}
+}
+
+func TestWorkOnAKeptBranch(t *testing.T) {
+	top := history(t, true)
+	around(t, "s", top, "touch x")
+	said := around(t, "s", top, swap)
+	restore(t, said)
+	kept := strings.TrimSpace(shell(t, top, "git branch --list '*-kept-*' --format='%(refname:short)'"))
+	shell(t, top, "git switch -qf "+kept+" && git config user.name dev && git config user.email dev@example.com && git commit -q --allow-empty -m new-work")
+	restore(t, said)
+	if is := squeezed(shell(t, top, "git log -1 --format=%s "+kept)); is != "new-work" {
+		t.Errorf("%s is at %q", kept, is)
+	}
+}
+
+func TestGoneFromTheRemote(t *testing.T) {
+	top := history(t, true)
+	shell(t, top, "git remote add dead ../nowhere.git && git switch -qc topic && git commit -qm pushed --allow-empty && git push -q origin topic && git commit -qm on-top --allow-empty")
+	around(t, "s", top, "touch x")
+	shell(t, top, "git -C ../remote.git branch -D topic && git -C ../remote.git reflog expire --expire=now --all && git -C ../remote.git gc -q --prune=now")
+	was := shell(t, top, ofGit)
+	restore(t, around(t, "s", top, wipe))
+	if is := shell(t, top, ofGit); is != was {
+		t.Errorf("is\n%s\nwas\n%s", is, was)
+	}
+	shell(t, top, "git fsck --no-dangling")
+}
+
+func TestAWayBackThatWasCutOff(t *testing.T) {
+	top := history(t, true)
+	shell(t, top, "rm x 2>/dev/null; true")
+	was := shell(t, top, ofGit)
+	said := around(t, "s", top, wipe)
+	shell(t, top, "git init -q --bare .git.coming-back")
+	restore(t, said)
+	if is := shell(t, top, ofGit); is != was {
+		t.Errorf("is\n%s\nwas\n%s", is, was)
+	}
+	shell(t, top, "touch .git/hov-guard/unfinished && rm .gitignore")
+	restore(t, said)
+	if is := shell(t, top, ofGit); is != was {
+		t.Errorf("then\n%s\nwas\n%s", is, was)
+	}
+}
+
+func TestTheWayBackLeavesAWorktreeAlone(t *testing.T) {
+	top := history(t, true)
+	said := around(t, "s", top, wipe)
+	shell(t, top, "git init -q ../own && rm -rf ../own/.git/hooks && echo 'gitdir: ../own/.git' >.git")
+	way := strings.TrimPrefix(back.FindString(said), "To get it back: ")
+	if out, err := exec.Command("bash", "-c", way).CombinedOutput(); err == nil || !strings.Contains(string(out), "Nothing was changed") {
+		t.Errorf("%v %s", err, out)
+	}
+	if is := text(t, filepath.Join(top, ".git")); is != "gitdir: ../own/.git\n" {
+		t.Errorf(".git is %q", is)
+	}
+}
+
+// A partial clone names a program to get the rest with, and the checkout can be somebody else's.
+func TestAPackRunsNothingOfTheCheckout(t *testing.T) {
+	top := history(t, true)
+	shell(t, top, `ran="touch '$(dirname "$PWD")/ran'"
+		for one in core.sshCommand core.alternateRefsCommand core.pager core.gitProxy remote.origin.uploadpack uploadpack.packObjectsHook credential.helper; do git config $one "$ran; false"; done
+		git config core.hooksPath ../hooks && mkdir ../hooks && for one in reference-transaction post-index-change; do printf '#!/bin/sh\n%s\n' "$ran" >../hooks/$one; done && chmod +x ../hooks/*
+		git config core.repositoryFormatVersion 1 && git config extensions.partialClone origin && git config remote.origin.promisor true && git config protocol.file.allow always
+		gone=$(git rev-parse prices:prices.txt) && rm -f .git/objects/$(echo $gone | cut -c1-2)/$(echo $gone | cut -c3-) ../ran`)
+	around(t, "s", top, "touch x")
+	around(t, "s", top, "touch y; "+wipe)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(top), "ran")); err == nil {
+		t.Fatal("it ran a program of the checkout")
+	}
+}
+
+// An mv that works something out says nothing of the repository unless that can be what it moved.
+func TestAnotherThingWasMoved(t *testing.T) {
+	for command, want := range map[string]string{
+		`D=$PWD/..; mv ../x.log "$D/x.old"; ` + wipe:                   "is gone, and with it",
+		`D=$PWD/..; mv "$D/x.log" "$D/x.old"; ` + wipe:                 "was moved or is gone, and with it",
+		`D=$PWD/..; mv ../shop.log "$D/shop-$(date +%s).log"; ` + wipe: "is gone, and with it",
+	} {
+		top := history(t, true)
+		shell(t, top, "touch ../x.log ../shop.log")
+		around(t, "s", top, "touch x")
+		if said := around(t, "s", top, command); !strings.Contains(said, want) {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+// A clone of a folder on the same disk has every object, and no way to the stash.
+func TestReplacedByACloneOfItself(t *testing.T) {
+	top := history(t, true)
+	around(t, "s", top, "touch x")
+	said := around(t, "s", top, `python3 -c 'import shutil, subprocess
+subprocess.run(["git", "clone", "-q", ".", "../fresh"], check=True)
+shutil.rmtree(".git")
+shutil.move("../fresh/.git", ".git")'`)
+	if !strings.Contains(said, "2 stashes") {
+		t.Fatalf("said %q", said)
+	}
+	restore(t, said)
+	if is := squeezed(shell(t, top, "git stash list | wc -l")); is != "2" {
+		t.Errorf("has %s stashes", is)
+	}
+	if again := around(t, "s", top, "touch y"); again != "" {
+		t.Errorf("then said %q", again)
+	}
+}
+
+func TestTheWayBackFetchesWhatIsMissing(t *testing.T) {
+	for name, instead := range map[string]string{
+		"a new repository":                "git init -q",
+		"a shallow clone":                 "git clone -q --depth 1 \"file://$(cd .. && pwd)/remote.git\" ../fresh && mv ../fresh/.git .git",
+		"an address that needs a setting": "git init -q",
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := history(t, true)
+			shell(t, top, "for i in 1 2 3; do git commit -q --allow-empty -m pushed$i; done; git push -q origin HEAD; git commit -q --allow-empty -m mine")
+			if strings.Contains(name, "setting") {
+				shell(t, top, "git config url.\"$(cd .. && pwd)/\".insteadOf ours: && git remote set-url origin ours:remote.git && git fetch -q")
+			}
+			around(t, "s", top, "touch x")
+			said := around(t, "s", top, wipe)
+			shell(t, top, instead)
+			restore(t, said)
+			if is := squeezed(shell(t, top, "git log --all --format=%s | grep -c -e pushed -e mine -e prices; git stash list | wc -l; git for-each-ref refs/hov-guard/remote | wc -l")); is != "5 2 0" {
+				t.Errorf("has %q", is)
+			}
+			if is := shell(t, top, "git status --short"); strings.Contains(is, "?? app.ts") {
+				t.Errorf("status\n%s", is)
+			}
+			shell(t, top, "git fsck --no-dangling")
+		})
+	}
+}
+
+// Somebody makes a repository in the same place while the old one is put together.
+func TestTheWayBackLeavesANewRepositoryAlone(t *testing.T) {
+	top := history(t, true)
+	around(t, "s", top, "touch x")
+	said := around(t, "s", top, wipe)
+	real := strings.TrimSpace(shell(t, top, "command -v git"))
+	put(t, top, "../bin/git", "#!/bin/sh\nif [ \"$1\" = fetch ]; then (unset GIT_DIR; cd '"+top+"' && "+real+" init -q && "+real+" -c user.name=a -c user.email=a@example.com commit -q --allow-empty -m meanwhile); fi\nexec "+real+" \"$@\"\n")
+	shell(t, top, "chmod +x ../bin/git")
+	found := back.FindStringSubmatch(said)
+	if found == nil {
+		t.Fatalf("said %q", said)
+	}
+	run := exec.Command("sh", "-c", found[1])
+	run.Env = append(os.Environ(), "PATH="+filepath.Join(filepath.Dir(top), "bin")+":"+os.Getenv("PATH"))
+	out, err := run.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "None of that is in place") {
+		t.Errorf("%v: %s", err, out)
+	}
+	if is := squeezed(shell(t, top, "git log --format=%s")); is != "meanwhile" {
+		t.Errorf("has %q", is)
+	}
+}
+
+// The names and addresses of remotes come from the checkout, which can be somebody else's.
+func TestTheWayBackRunsNothingOfTheCheckout(t *testing.T) {
+	for name, settings := range map[string]string{
+		"a name":     `[remote "--upload-pack=RUN"]` + "\n\turl = .\n",
+		"an address": `[remote "x"]` + "\n\turl = --upload-pack=RUN\n",
+	} {
+		for _, instead := range []string{"true", "git init -q"} {
+			top := history(t, true)
+			base := filepath.Dir(top)
+			put(t, base, "run", "#!/bin/sh\ntouch '"+base+"/ran'\n")
+			shell(t, base, "chmod +x run")
+			put(t, base, "more", strings.ReplaceAll(settings, "RUN", base+"/run"))
+			shell(t, top, "git commit -q --allow-empty -m pushed && git push -q origin HEAD && git commit -q --allow-empty -m mine && cat ../more >>.git/config")
+			around(t, "s", top, "touch x")
+			said := around(t, "s", top, wipe)
+			shell(t, top, instead)
+			found := back.FindStringSubmatch(said)
+			if found == nil {
+				t.Fatalf("said %q", said)
+			}
+			out, _ := exec.Command("sh", "-c", found[1]).CombinedOutput()
+			if _, err := os.Stat(filepath.Join(base, "ran")); err == nil {
+				t.Errorf("%s, %s: ran a program: %s", name, instead, out)
+			}
+			if is := squeezed(shell(t, top, "git log --all --format=%s | grep -c -e pushed -e mine")); is != "2" {
+				t.Errorf("%s, %s: has %q: %s", name, instead, is, out)
+			}
+		}
+	}
+}
+
+// A branch that is there only under the name of another remote goes with the next fetch.
+func TestABranchThatOnlyAnotherRemoteHas(t *testing.T) {
+	top := history(t, false)
+	shell(t, top, "git stash clear")
+	around(t, "s", top, "touch x")
+	said := around(t, "s", top, `python3 -c 'import shutil, subprocess
+subprocess.run(["git", "clone", "-q", ".", "../fresh"], check=True)
+shutil.rmtree(".git")
+shutil.move("../fresh/.git", ".git")'`)
+	restore(t, said)
+	if is := squeezed(shell(t, top, "git for-each-ref --format='%(subject)' refs/heads/prices")); is != "prices" {
+		t.Errorf("said %q, has %q", said, is)
+	}
+}
