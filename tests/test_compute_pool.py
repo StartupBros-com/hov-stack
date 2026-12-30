@@ -1199,10 +1199,10 @@ class ComputePoolCLI(unittest.TestCase):
         flips = f'n=$(cat {self.d}/n 2>/dev/null || echo 0); echo $((n+1)) > {self.d}/n; [ $n = 0 ] && {self.IDLE} || {self.BUSY}'
         rc, told, text = sweep(15, flips, "--apply")
         self.assertEqual(told, 0, "work that starts while it looks is work")
-        self.assertEqual(rc, 1, "an idle machine whose label names no chat is said by the sweep's own alert")
-        self.assertIn("vast 3 (1x RTX 4090, 256 threads, $0.52/h, owner other) is idle since 2027-01-15 08:00Z, and nobody was told: its label names no chat", text)
+        self.assertEqual(rc, 0, "the timer's alert would page a person every hour, for a machine its label ends")
+        self.assertIn("idle at this look: vast 3 (1x RTX 4090, owner other, $0.52/h), idle since 2027-01-15 08:00Z, and nobody was told: its label names no chat", text)
         rc, told, text = sweep(30, self.IDLE, "--apply", FAKE_HOV_FAILS="1")
-        self.assertEqual((rc, told), (1, 0))
+        self.assertEqual((rc, told), (0, 0))
         self.assertIn("nobody was told: mailbox locked", text)
         rc, told, text = sweep(45, self.IDLE, "--apply")
         self.assertEqual((rc, told), (0, 1), "a message that could not be stored is sent by the next sweep")
@@ -1241,7 +1241,7 @@ class ComputePoolCLI(unittest.TestCase):
                 self.write("vast_instances.json", [{**vast_row(1, label), **AT_REST}])
                 sweep(0, self.IDLE, "--apply")
                 rc, sent, text = sweep(15, self.IDLE, "--apply", FAKE_HOV_REACH=reach)
-                self.assertEqual((rc, sent), (1 if why else 0, 1), text)
+                self.assertEqual((rc, sent), (0, 1), text)
                 self.assertIn(f"nobody was told: the message {why}" if reach and why else f"nobody was told: {why}" if why else "told chat e0e0e0e0", text)
                 self.assertEqual("told chat" in text, not why)
                 self.assertEqual(sweep(30, self.IDLE, "--apply", FAKE_HOV_REACH=reach)[:2], (0, 0), "said once an hour, not at every sweep")
@@ -2086,7 +2086,27 @@ FAKE_AWS = textwrap.dedent('''\
     empty = {"describe-instances": "Reservations", "describe-volumes": "Volumes", "describe-snapshots": "Snapshots",
              "get-metric-statistics": "Datapoints", "get-products": "PriceList", "describe-spot-price-history": "SpotPriceHistory"}
     answers = json.loads((d / "aws.json").read_text())
+    machines = {m["InstanceId"]: m for g in answers.get(f"{region} describe-instances", {}).get("Reservations", []) for m in g.get("Instances", [])}
+    if verb == "stop-instances":
+        m = machines[a[a.index("--instance-ids") + 1]]
+        m["State"]["Name"] = os.environ.get("FAKE_AWS_STOPS_TO", "stopping")
+        answers[f"{region} {verb}"] = {"StoppingInstances": [{"InstanceId": m["InstanceId"], "CurrentState": m["State"]}]}
+        (d / "aws.json").write_text(json.dumps(answers))
+    if verb == "create-tags":
+        m, new = machines[a[a.index("--resources") + 1]], [dict(x.split("=", 1) for x in t.split(",")) for t in a[a.index("--tags") + 1:a.index("--region")]]
+        m["Tags"] = [t for t in m.get("Tags", []) if t["Key"] not in [n["Key"] for n in new]] + new
+        (d / "aws.json").write_text(json.dumps(answers)); sys.exit()
     answer = answers.get(f"{region} {verb}", {empty[verb]: []} if verb in empty else None)
+    if verb == "describe-instances" and "--filters" in a:
+        want = dict(f.removeprefix("Name=").split(",Values=") for f in a if f.startswith("Name="))
+        if "instance-id" in want and os.environ.get("FAKE_AWS_MEANWHILE"):  # what someone did between the list and the second look
+            machines[want["instance-id"]].update(json.loads(os.environ["FAKE_AWS_MEANWHILE"]))
+        if "instance-id" in want and os.environ.get("FAKE_AWS_FAIL") == "second-look":
+            print("Could not connect to the endpoint URL", file=sys.stderr); sys.exit(255)
+        for g in answer.get("Reservations", []) if isinstance(answer, dict) else []:
+            if "Instances" in g:
+                g["Instances"] = [m for m in g["Instances"] if m["State"]["Name"] in want["instance-state-name"].split(",")
+                                  and m["InstanceId"] == want.get("instance-id", m["InstanceId"])]
     if answer is None:
         print("unexpected " + " ".join(a), file=sys.stderr); sys.exit(9)
     print(json.dumps(answer))
@@ -2163,6 +2183,124 @@ class AwsListing(unittest.TestCase):
         verbs = {c[c.index("agent") + 2] for c in self.calls()}
         self.assertTrue(verbs and all(v.startswith(("describe-", "get-")) for v in verbs), verbs)
 
+    def sweep(self, *args, code=0, **env):
+        """The orders AWS got from one sweep that may stop machines, and what it said."""
+        before = len(self.calls())
+        p = self.run_cli("sweep", *args, env={"XDG_STATE_HOME": str(self.d / "state"), **env})
+        self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+        return [" ".join(c[3:]) for c in self.calls()[before:] if not c[4].startswith("describe-")], p.stdout + p.stderr
+
+    STOP = "ec2 stop-instances --instance-ids i-old --region us-east-1 --output json"
+
+    def test_sweep_stops_a_machine_past_its_end_and_deletes_nothing(self):
+        # 2026-12-30: until then nothing ended an AWS machine, and one at $1.22 an hour had no stop of its own
+        self.venue(stop_expired=True)
+        orders, text = self.sweep()
+        self.assertEqual(orders, [], "a dry run")
+        self.assertIn("would stop, disks kept: aws vm i-old (vm r7a.4xlarge, us-east-1, owner camp-a, expired 2027-01-15 07:50Z)", text)
+        self.assertIn("Re-run with --apply to stop the machines above.", text)
+        orders, text = self.sweep("--apply", "--grace", "30m")
+        self.assertEqual(orders, [], "ten minutes past its end, inside the grace")
+        self.assertIn("left running for now: aws vm i-old", text)
+        for only in (("--venue", "aws"), ()):
+            self.write("aws.json", self.answers)
+            orders, text = self.sweep("--apply", "--grace", "5m", *only)
+            self.assertEqual(orders, [self.STOP])
+            self.assertIn("stopped, disks kept and still billed: aws vm i-old", text)
+            self.assertIn("left alone, no owner/expiry label: aws vm i-spot", text)
+            self.assertNotIn("i-off", text, "one that is off already")
+        self.assertEqual(self.sweep("--apply")[0], [], "it is off now")
+        self.assertEqual({c[4] for c in self.calls() if not c[4].startswith("describe-")}, {"stop-instances"})
+
+    def test_sweep_reads_a_machine_again_before_it_stops_it(self):
+        self.venue(stop_expired=True)
+        moved = [{"Key": "pool-owner", "Value": "camp-a"}, {"Key": "pool-expires", "Value": str(NOW + 3600)}]
+        for meanwhile, said in (({"Tags": moved}, "left running: aws vm i-old: relabelled"), ({"Tags": []}, "left running: aws vm i-old: relabelled"),
+                                ({"State": {"Name": "stopped"}}, "left running: aws vm i-old: no longer running")):
+            orders, text = self.sweep("--apply", FAKE_AWS_MEANWHILE=json.dumps(meanwhile))
+            self.assertEqual((orders, said in text), ([], True), text)
+        orders, text = self.sweep("--apply", code=1, FAKE_AWS_FAIL="second-look")
+        self.assertEqual((orders, "re-check failed, not stopped" in text), ([], True), text)
+
+    def test_a_machine_that_could_not_be_stopped_fails_the_sweep(self):
+        self.venue(stop_expired=True)
+        self.assertIn("FAILED to stop aws vm i-old, which still bills: us-east-1 stop-instances: An error occurred (AccessDenied)",
+                      self.sweep("--apply", code=1, FAKE_AWS_FAIL="stop-instances")[1])
+        self.assertIn("AWS says it is running", self.sweep("--apply", code=1, FAKE_AWS_STOPS_TO="running")[1])
+        group = {"Key": "aws:autoscaling:groupName", "Value": "web"}
+        self.answers["us-east-1 describe-instances"]["Reservations"][0]["Instances"][0]["Tags"].append(group)
+        self.write("aws.json", self.answers)
+        orders, text = self.sweep("--apply", code=1)
+        self.assertEqual((orders, "Auto Scaling group web, which deletes a machine that stops" in text), ([], True), text)
+
+    def test_one_region_that_fails_hides_no_other(self):
+        self.venue(stop_expired=True)
+        self.write("aws.json", {**self.answers, "eu-west-1 describe-instances": {"Reservations": [{}]}})
+        orders, text = self.sweep("--apply", code=1)
+        self.assertEqual((orders, "READ FAILED  aws: eu-west-1: unexpected answer" in text), ([self.STOP], True), text)
+        text = self.sweep("--apply", code=1, FAKE_AWS_FAIL="describe-regions")[1]
+        self.assertIn("READ FAILED  aws: us-east-1 describe-regions", text)
+        self.assertNotIn("No labelled resource is past its expiry", text, "nobody looked")
+
+    def test_an_end_that_is_none_stops_nothing(self):
+        self.venue(stop_expired=True)
+        for end in ("0", str(NOW * 1000), "-5", "never"):
+            self.answers["us-east-1 describe-instances"]["Reservations"][0]["Instances"][0]["Tags"][1]["Value"] = end
+            self.write("aws.json", self.answers)
+            orders, text = self.sweep("--apply")
+            self.assertEqual((orders, "left alone, no owner/expiry label: aws vm i-old" in text), ([], True), text)
+            self.assertEqual(self.rows()[0]["i-old"]["flag"], "UNLABELLED")
+
+    def test_an_end_days_off_is_said_and_its_chat_told_once(self):
+        self.venue(stop_expired=True)
+        tags = self.answers["us-east-1 describe-instances"]["Reservations"][0]["Instances"][0]["Tags"]
+        sent, hov = self.d / "sent.log", self.d / "hov"
+        hov.write_text(f"""#!/bin/sh\n[ -z "$FAKE_HOV_FAILS" ] || {{ echo locked >&2; exit 1; }}\necho "$@" >> {sent}\necho '{{"reach": [{{"action": "restarted", "why": "x"}}]}}'\n""")
+        hov.chmod(0o755)
+
+        def told(end, *more, **env):
+            tags[1]["Value"] = str(end)
+            self.write("aws.json", self.answers)
+            had = sent.read_text().count("\n") if sent.exists() else 0
+            orders, text = self.sweep(*more, COMPUTE_POOL_HOV=str(hov), **env)
+            self.assertEqual(orders, [])
+            return (sent.read_text().count("\n") if sent.exists() else 0) - had, text
+        far = NOW + 8 * 86400
+        self.assertEqual(told(NOW + 86400, "--apply", "--tell-idle")[0], 0, "a day is a day")
+        self.assertIn("ends late: aws vm i-old (vm r7a.4xlarge, owner camp-a) runs until 2027-01-23 08:00Z, 8d0h from now", told(far)[1])
+        self.assertEqual(told(far, "--apply")[0], 0, "only the timer's flag sends")
+        count, text = told(far, "--apply", "--tell-idle", FAKE_HOV_FAILS="1")
+        self.assertEqual((count, "nobody was told: locked" in text), (0, True), text)
+        self.assertEqual([told(far, "--apply", "--tell-idle")[0] for _ in range(2)], [1, 0], "once for each end")
+        self.assertIn("--to abcdef12 ", sent.read_text())
+        self.assertIn("compute-pool label aws i-old --owner camp-a --ttl 12h", sent.read_text())
+        self.assertEqual(told(far + 60, "--apply", "--tell-idle")[0], 1, "a new end")
+        self.assertIn("so nothing stops it before then if it is forgotten", self.run_cli("ls").stdout)
+        del tags[2]
+        self.assertIn("and its tags name no chat", told(far, "--apply", "--tell-idle")[1])
+
+    def test_label_sets_an_end_where_sweep_keeps_it(self):
+        self.venue(stop_expired=True)
+
+        def label(rid, code=0, **env):
+            p = self.run_cli("label", "aws", rid, "--owner", "camp-c", "--ttl", "1h", env={"CLAUDE_CODE_SESSION_ID": "0123abcd-1", **env})
+            self.assertEqual(p.returncode, code, p.stderr)
+            return p.stdout + p.stderr
+        self.assertIn("labelled aws i-old: owner camp-c, expires 2027-01-15 09:00Z, session abcdef12 kept", label("i-old"))
+        label("i-spot")
+        rows = self.rows()[0]
+        self.assertEqual([(rows[i]["owner"], rows[i]["expires"], rows[i]["session"], rows[i]["flag"]) for i in ("i-old", "i-spot")],
+                         [("camp-c", NOW + 3600, "abcdef12", ""), ("camp-c", NOW + 3600, "0123abcd", "")])
+        self.assertEqual(self.sweep("--apply")[0], [])
+        self.assertIn("aws has no machine i-gone in the regions it lists", label("i-gone", code=1))
+        self.assertIn("AccessDenied", label("i-old", code=1, FAKE_AWS_FAIL="create-tags"))
+
+    def test_stamp_prints_the_tags_for_a_machine_and_its_disks(self):
+        p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h", "--venue", "aws", env={"CLAUDE_CODE_SESSION_ID": "0123abcd-1"})
+        tags = [{"Key": "pool-owner", "Value": "camp-a"}, {"Key": "pool-expires", "Value": str(NOW + 3600)}, {"Key": "pool-session", "Value": "0123abcd"}]
+        self.assertEqual(json.loads(p.stdout), [{"ResourceType": "instance", "Tags": tags}, {"ResourceType": "volume", "Tags": tags}])
+        self.assertEqual(pool.aws_tags({"Tags": tags}), ("camp-a", NOW + 3600, "0123abcd", None))
+
     def test_a_failed_read_is_reported_and_the_rest_still_listed(self):
         rows, doc = self.rows(code=1, FAKE_AWS_FAIL="describe-volumes,get-products")
         self.assertIn("i-old", rows)
@@ -2237,6 +2375,11 @@ class AwsListing(unittest.TestCase):
             self.venue(**bad)
             p = self.run_cli("ls")
             self.assertEqual((p.returncode, "list_adapter must be aws" in p.stderr), (2, True), p.stderr)
+        for bad in ({"stop_expired": "yes"}, {"stop_expired": True, "list_adapter": None}):
+            self.venue(**bad)
+            self.assertIn('"stop_expired" is true or false, on a venue with a list_adapter', self.run_cli("ls").stderr)
+        self.venue(state="off", stop_expired=True)
+        self.sweep("--apply")
         self.venue(state="off")
         self.run_cli("ls")
         self.assertEqual(self.calls(), [])
