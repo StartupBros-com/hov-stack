@@ -24,7 +24,7 @@ const (
 var (
 	// The calls that hand SQL over: cursor.execute(...), pool.query(...), $db->exec(...), and
 	// Ruby's conn.exec "..." and JavaScript's sql`...` without a bracket.
-	handsOver = regexp.MustCompile("(?:(?:\\.|->|::)\\$?(?:execute\\w*|exec|exec_\\w+|query\\w*|unsafe|raw|run|none|any|multi_query|real_query|prepare|statement|unprepared|delete|update|select_all|select_values)|\\b(?:mysqli_query|pg_query|pg_send_query|execute_batch|execute_values|sql|execute))\\s*[(\"'`<]|\\$(?:execute|query)Raw\\s*`")
+	handsOver = regexp.MustCompile("(?:(?:\\.|->|::)\\$?(?:execute\\w*|exec|exec_\\w+|query\\w*|unsafe|raw|run|none|any|fetch\\w*|multi_query|real_query|prepare|statement|unprepared|delete|update|select_all|select_values)|\\b(?:mysqli_query|pg_query|pg_send_query|execute_batch|execute_values|sql|execute))\\s*[(\"'`<]|\\$(?:execute|query)Raw\\s*`|\\bDB\\s*<<\\s*[\"'<]|\\bsend\\(\\s*:(?:exec\\w*|query)\\s*,\\s*[\"']")
 	// What each language fills into a text: ${x}, #{x}, {x}, %s, $x and the :x of a driver.
 	fillsIn = regexp.MustCompile(`[$#]?\{[^{}]*\}|%\(\w+\)s|%s|\$\w+`)
 	bound   = regexp.MustCompile(`([^:\w]):[A-Za-z_]\w*`)
@@ -88,7 +88,7 @@ func quiet(code string, hash, words bool) string {
 func spoken(expression string, hash bool) (text string, any bool) {
 	var b strings.Builder
 	for i := 0; i < len(expression); {
-		if m := hereText.FindStringSubmatchIndex(expression[i:]); m != nil {
+		if m := heredoc(expression[i:]); m != nil {
 			body, mark := expression[i+m[1]:], expression[i+m[2]:i+m[3]]
 			if end := regexp.MustCompile(`(?m)^\s*` + mark + `\b`).FindStringIndex(body); end != nil {
 				b.WriteString(body[:end[0]])
@@ -122,6 +122,46 @@ func spoken(expression string, hash bool) (text string, any bool) {
 	return b.String(), any
 }
 
+// heredoc finds the mark of a here-document that starts here: <<~SQL, or PHP's <<<SQL.
+func heredoc(code string) []int {
+	if code[0] != '<' {
+		return nil
+	}
+	return hereText.FindStringSubmatchIndex(code)
+}
+
+// spliced is the code that texts have in them: "gone: #{User.delete_all}", f"{db.execute(...)}".
+func spliced(code string, hash bool) string {
+	var all strings.Builder
+	for i := 0; i < len(code); {
+		end := skipped(code, i, hash)
+		if end == i {
+			i++
+			continue
+		}
+		var has *regexp.Regexp
+		switch letter := i > 0 && code[i-1]|0x20 == 'f'; {
+		case hash && letter && (code[i] == '"' || code[i] == '\''):
+			has = codeInBraces
+		case hash && code[i] == '"' && !strings.HasPrefix(code[i:], `"""`):
+			has = codeAfterHash
+		case !hash && code[i] == '`':
+			has = codeAfterDollar
+		}
+		if has != nil {
+			for _, m := range has.FindAllStringSubmatch(code[i:end], 50) {
+				all.WriteString("\n" + m[1])
+			}
+		}
+		i = end
+	}
+	return all.String()
+}
+
+const aCall = `\{([^{}]*[\w)][.(][^{}]*)\}`
+
+var codeInBraces, codeAfterHash, codeAfterDollar = regexp.MustCompile(aCall), regexp.MustCompile(`#` + aCall), regexp.MustCompile(`\$` + aCall)
+
 // bareText takes the quotes off a text.
 func bareText(text string) (string, bool) {
 	for _, mark := range []string{`"""`, "'''", `"`, "'", "`"} {
@@ -136,12 +176,17 @@ func bareText(text string) (string, bool) {
 // the files it reads some from. What a name stands for is looked up where it is set.
 func statements(code string, hash bool) (all, files []string) {
 	bare := quiet(code, hash, true)
-	add := func(text string) {
-		if sqlFile.MatchString(text) {
-			files = append(files, text)
-		} else {
-			all = append(all, text)
+	add := func(text string) { all = append(all, text) }
+	// reads notes a file of SQL that an expression names: readFileSync("wipe.sql", "utf8").
+	reads := func(expression string) (does bool) {
+		for i := 0; i < len(expression); {
+			end := skipped(expression, i, hash)
+			if text, ok := bareText(expression[i:max(i, end)]); ok && sqlFile.MatchString(text) {
+				files, does = append(files, text), true
+			}
+			i = max(end, i+1)
 		}
+		return does
 	}
 	known := map[string]bool{}
 	var set func(name string, deep int)
@@ -162,6 +207,9 @@ func statements(code string, hash bool) (all, files []string) {
 						found = append(found, text)
 					}
 				}
+				return
+			}
+			if reads(value) {
 				return
 			}
 			if text, any := spoken(value, hash); any {
@@ -196,18 +244,27 @@ func statements(code string, hash bool) (all, files []string) {
 			})
 		}
 	}
-	calls := 0
+	calls, read := 0, 0
 	outside(bare, hash, handsOver, func(start, end int) {
 		if calls++; calls > 2000 {
 			return
 		}
 		var args []string
-		if bare[end-1] == '(' {
-			args = argumentsIn(bare[end:], hash, longest)
+		reach := longest
+		if read > 1<<20 { // many calls, each with much behind it
+			reach = 1 << 10
+		}
+		if rest := bare[end:min(len(bare), end+reach)]; bare[end-1] == '(' {
+			args = argumentsIn(rest, hash, longest)
+			read += len(strings.Join(args, ""))
 		} else {
-			args = []string{expression(bare[end-1:], hash)}
+			args = []string{expression(bare[end-1:end]+rest, hash)}
+			read += len(args[0])
 		}
 		for i, arg := range args[:min(len(args), 2)] {
+			if reads(arg) {
+				return
+			}
 			text, any := spoken(arg, hash)
 			if name := strings.TrimSpace(arg); any {
 				add(text)
@@ -228,7 +285,7 @@ func expression(code string, hash bool) string {
 	code = code[:min(len(code), longest)]
 	depth := 0
 	for i := 0; i < len(code); {
-		if m := hereText.FindStringSubmatchIndex(code[i:]); m != nil {
+		if m := heredoc(code[i:]); m != nil {
 			mark := code[i+m[2] : i+m[3]]
 			if end := regexp.MustCompile(`(?m)^\s*` + mark + `\b`).FindStringIndex(code[i+m[1]:]); end != nil {
 				return code[:i+m[1]+end[1]]
@@ -282,7 +339,11 @@ func sqlIn(code string, hash bool, in func(file string) []string) (string, loss)
 	}
 	// All of them one after the other: a temporary table, or BEGIN ... ROLLBACK, makes some of
 	// them harmless. The last one shows that they were read to the end.
-	together := strings.Join(all, "\n;\n") + "\n;\n"
+	once := all
+	if stays.MatchString(quiet(code, hash, false)) { // a ROLLBACK is for when it fails
+		once = slices.DeleteFunc(slices.Clone(all), func(text string) bool { return strings.EqualFold(strings.Trim(text, "; \n"), "rollback") })
+	}
+	together := strings.Join(once, "\n;\n") + "\n;\n"
 	if sqlLoss(together, tool, true) == sqlNoLoss && sqlLoss(together+"COMMIT;\nDROP TABLE last", tool, true) == sqlRemoval {
 		return "", sqlNoLoss
 	}
@@ -387,12 +448,27 @@ func (d *decider) codeFiles(run running, input shellInputData) (all []program) {
 	}
 	read := func(file string) []program {
 		for _, text := range d.fileTexts(run.cwd, file) {
-			all = append(all, program{text, filepath.Dir(file), isTest.MatchString(file)})
+			if !migrates.MatchString(file) {
+				all = append(all, program{text, filepath.Dir(file), isTest.MatchString(file)})
+			}
 		}
 		return all
 	}
-	valued := []string{"-W", "-X", "-r", "--require", "--import", "--loader", "--env-file", "-C", "--conditions", "-I", "-d"}
+	// Its options with a value, and those that only have the file looked at.
+	valued, looks := []string{"-r", "--require", "--import", "--loader", "--env-file", "-C", "--conditions", "-I"}, regexp.MustCompile(`^(?:--check|-c)$`)
+	switch run.name {
+	case "ruby", "perl":
+		looks = regexp.MustCompile(`^-\w*c\w*$`)
+	case "php":
+		valued, looks = []string{"-d", "-c"}, regexp.MustCompile(`^(?:-l|--syntax-check)$`)
+	case "node", "nodejs", "bun", "tsx", "ts-node":
+	default:
+		valued, looks = []string{"-W", "-X"}, regexp.MustCompile(`^$`)
+	}
 	args := d.spelled(run)
+	if slices.Contains(args, "--help") || len(args) > 0 && args[len(args)-1] == "-h" {
+		return nil
+	}
 	if run.file != "" && runsAs[filepath.Ext(run.file)] == run.name {
 		args = []string{run.file}
 	}
@@ -405,6 +481,9 @@ func (d *decider) codeFiles(run running, input shellInputData) (all []program) {
 		if args = args[1:]; arg == "-m" && len(args) > 0 && strings.HasPrefix(run.name, "python") {
 			return read(strings.ReplaceAll(args[0], ".", "/") + ".py")
 		}
+		if looks.MatchString(arg) {
+			return nil
+		}
 		if strings.HasPrefix(arg, "-") && arg != "-" || arg == "run" || arg == "watch" {
 			continue
 		}
@@ -413,7 +492,7 @@ func (d *decider) codeFiles(run running, input shellInputData) (all []program) {
 		}
 		return read(arg)
 	}
-	for _, file := range d.readFrom(input) {
+	for _, file := range d.streamed(input) {
 		if scriptFiles[filepath.Ext(file)] {
 			read(file)
 		}
@@ -426,9 +505,15 @@ var (
 	pyModule  = regexp.MustCompile(`(?:^|[\n;])\s*(?:from|import)\s+\.*([\w.]+)`)
 )
 
+// loads reports code that loads a driver itself, and not in a text that it holds.
+func loads(code string, hash bool) (does bool) {
+	outside(code, hash, drives, func(int, int) { does = true })
+	return does
+}
+
 // importsDriver reports that a file of the project's own that the code imports loads a driver:
 // const db = require("./web/db"), from app.db import connection.
-func (d *decider) importsDriver(cwd string, code program) bool {
+func (d *decider) importsDriver(cwd string, code program, hash bool) bool {
 	var names []string
 	for _, m := range ownModule.FindAllStringSubmatch(code.text, 20) {
 		for _, end := range []string{"", ".js", ".ts", ".mjs", ".cjs", ".mts", ".rb", "/index.js", "/index.ts"} {
@@ -444,7 +529,7 @@ func (d *decider) importsDriver(cwd string, code program) bool {
 		if len(texts) == 0 && code.in != "" {
 			texts = d.fileTexts(cwd, name)
 		}
-		return slices.ContainsFunc(texts, drives.MatchString)
+		return slices.ContainsFunc(texts, func(text string) bool { return loads(text, hash) })
 	})
 }
 
@@ -459,8 +544,8 @@ func (d *decider) driver(st *syntax.Stmt, run running, sh *shell) {
 		return
 	}
 	for _, one := range all {
-		code, drive := one.text, drives.MatchString(one.text)
-		if !drive && (one.test || inFile.MatchString(code) || !handsOver.MatchString(code) || !d.importsDriver(run.cwd, one)) {
+		code, drive := one.text, loads(one.text, hash)
+		if !drive && (one.test || inFile.MatchString(code) || !handsOver.MatchString(code) || !d.importsDriver(run.cwd, one, hash)) {
 			continue
 		}
 		call, does := emptied(code, hash, func(file string) []string { return d.sqlTexts(run.cwd, file) })
@@ -491,6 +576,17 @@ func (d *decider) takesAll(call string, does loss, where string) {
 
 // migrates knows a file of a project's migrations, which are meant to change tables.
 var migrates = regexp.MustCompile(`(?i)(?:^|/)(?:[\w-]*[_-])?(?:migrate|migrations?)/|migrat[^/]*$`)
+
+// streamed names the files that a program reads whole on its standard input: < file, and
+// cat file |.
+func (d *decider) streamed(input shellInputData) []string {
+	if input.pipe != nil {
+		if from, ok := input.pipe.Cmd.(*syntax.CallExpr); !ok || len(from.Args) == 0 || from.Args[0].Lit() != "cat" {
+			input.pipe = nil
+		}
+	}
+	return d.readFrom(input)
+}
 
 // sqlTexts gives a file of SQL, unless it is a migration.
 func (d *decider) sqlTexts(cwd, file string) []string {

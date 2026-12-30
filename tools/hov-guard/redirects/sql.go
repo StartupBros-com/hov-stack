@@ -169,7 +169,7 @@ func (d *decider) handedSQL(run running, a assessment, input shellInputData, sh 
 				return
 			}
 		}
-		files = append(files, d.readFrom(input)...)
+		files = append(files, d.streamed(input)...)
 	}
 	for _, file := range files {
 		for _, text := range d.sqlTexts(run.cwd, file) {

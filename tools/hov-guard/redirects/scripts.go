@@ -113,14 +113,23 @@ func (d *decider) fileTexts(cwd, file string) []string {
 
 func (d *decider) onDisk(file string) []string {
 	info, err := os.Stat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > most || d.codeRead.Add(info.Size()) > 2*most {
+	if err != nil || !info.Mode().IsRegular() || d.codeRead.Add(min(info.Size(), most)) > 16*most {
 		return nil
 	}
-	text, err := os.ReadFile(file)
-	if err != nil || bytes.IndexByte(text[:min(len(text), 8<<10)], 0) >= 0 {
+	f, err := os.Open(file)
+	if err != nil {
 		return nil
 	}
-	return []string{string(text)}
+	defer f.Close()
+	all, err := io.ReadAll(io.LimitReader(f, most))
+	if err != nil || bytes.IndexByte(all[:min(len(all), 8<<10)], 0) >= 0 {
+		return nil
+	}
+	text := string(all)
+	if len(text) == most { // the start of a long one, up to the end of a statement
+		text = text[:max(strings.LastIndex(text, ";\n"), 0)+1]
+	}
+	return []string{text}
 }
 
 // says is what a statement prints, as far as it is written out: echo, printf, cat with a text

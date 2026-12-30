@@ -58,10 +58,14 @@ var emptiesTable = regexp.MustCompile(strings.Join([]string{
 // fillsTable knows the calls that overwrite a value in every row.
 var fillsTable = regexp.MustCompile(`\b[A-Z][A-Z0-9]*[a-z]\w*` + everyRow + `*\.update_all\b|\.objects(?:\.all\(\))?\.update\(`)
 
+// cached is a call on what holds copies only.
+var cached = regexp.MustCompile(`(?i)\b[\w.]*(?:cache|redis)[\w.]*\.deleteMany\(`)
+
 // emptied gives the call in code that empties a table or overwrites a value in every row, or
 // the SQL that does. in gives the text of a file of SQL that the code reads.
 func emptied(code string, hash bool, in func(file string) []string) (string, loss) {
-	bare := quiet(code, hash, false)
+	code += spliced(code, hash)
+	bare := cached.ReplaceAllString(quiet(code, hash, false), "")
 	if call := emptiesTable.FindString(bare); call != "" {
 		return strings.TrimRight(call, "( "), sqlRemoval
 	}

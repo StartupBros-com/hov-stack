@@ -275,6 +275,9 @@ func destructiveStatement(s []string, tool string, strict bool) bool {
 		}
 		break
 	}
+	if s[0] == "DELETE" && target[0] == "RETURNING" { // it empties the table and lists what was in it
+		return true
+	}
 	if s[0] == "DELETE" || tool == "sqlite3" {
 		return false
 	}
