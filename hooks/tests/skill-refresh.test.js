@@ -83,11 +83,29 @@ test('skill-refresh: this call\'s own text does not count as a later load', (t) 
   assert.match(w.ask(), /old copy/);
 });
 
-test('skill-refresh: finds a skill by its bare name and by its full name', (t) => {
+test('skill-refresh: goes by the exact name', (t) => {
   const w = world(t);
   const dir = w.skill('# Probe\n\nnew\n');
   w.log(boundary, toReplay(dir, '# Probe\n\nold\n', 'pack:probe'));
-  for (const skill of ['probe', '/probe', 'pack:probe']) assert.match(w.ask({ tool_input: { skill } }), /\/pack:probe text/, skill);
+  for (const skill of ['/pack:probe', 'pack:probe']) assert.match(w.ask({ tool_input: { skill } }), /The \/pack:probe text/, skill);
+  assert.equal(w.ask(), null, 'the user\'s own probe is another skill');
+});
+
+test('skill-refresh: a skill that the user typed since the compaction was read from the file', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nnew\n');
+  const other = w.skill('# Other\n\nx\n', path.join(w.root, 'skills', 'other'));
+  w.log(boundary, toReplay(dir, '# Probe\n\nold\n'), load(dir, '# Probe\n\nnew\n', undefined));
+  assert.equal(w.ask(), null);
+  w.log(boundary, toReplay(dir, '# Probe\n\nold\n'), load(other, '# Other\n\nx\n', undefined));
+  assert.match(w.ask(), /old copy/, 'loading another skill changes nothing');
+});
+
+test('skill-refresh: a line that is gone is shown under the heading it stood under', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\n## Alpha\n\nkeep\n\n## Beta\n\nb\n');
+  w.log(boundary, toReplay(dir, '# Probe\n\n## Alpha\n\nkeep\nnever delete the box\n\n## Beta\n\nb\n'));
+  assert.ok(w.ask().endsWith('In "## Alpha":\n- never delete the box'), w.ask());
 });
 
 test('skill-refresh: a large change gives the path and not the text', (t) => {
@@ -97,18 +115,44 @@ test('skill-refresh: a large change gives the path and not the text', (t) => {
   const note = w.ask();
   assert.match(note, /has changed a lot/);
   assert.ok(note.length < 500);
+  const many = (word) => `# Probe\n\n${Array.from({ length: 2100 }, (_, i) => `${word} ${i}\n`).join('')}`;
+  w.log(boundary, toReplay(w.skill(many('new')), many('old')));
+  assert.match(w.ask(), /has changed a lot/, 'too many lines to compare');
 });
 
 test('skill-refresh: what Claude Code fills in on loading is not a change', (t) => {
   const w = world(t);
-  const dir = w.skill('# Probe\n\nrun ${CLAUDE_SKILL_DIR}/x.sh now\ncosts $20 a day\n');
-  w.log(boundary, toReplay(dir, `# Probe\n\nrun ${dir}/x.sh now\ncosts $20 a day\n`));
+  const same = (file, loaded, why) => {
+    const dir = w.skill(file);
+    w.log(boundary, toReplay(dir, loaded.replaceAll('DIR', dir)));
+    assert.equal(w.ask(), null, why);
+  };
+  same('# Probe\n\nrun ${CLAUDE_SKILL_DIR}/x.sh now\n${CLAUDE_SKILL_DIR}\ncosts $20 a day\n', '# Probe\n\nrun DIR/x.sh now\nDIR\ncosts $20 a day\n', 'its folder');
+  same('# Probe\n\nin ${user_config.region} for $1\nkeep \\$1\n', '# Probe\n\nin eu for me\nkeep $1\n', 'a setting, a word of the request, an escaped dollar');
+  same('# Probe\n\nAnswer $ARGUMENTS.\n\nState:\n!`git status`\n\n```!\nls\n```\nend\n', '# Probe\n\nAnswer one\ntwo.\n\nState:\nM a\nM b\n\n```\nx\ny\n```\nend\n', 'a request and command outputs of several lines');
+  same('# Probe\n\n$1\nrest\n', '# Probe\n\nanything\nrest\n', 'a line that is only a placeholder');
+  const dir = w.skill('');
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), '\uFEFF---\nname: probe\n--- \n# Probe\n\nsame\n');
+  w.log(boundary, toReplay(dir, '# Probe\n\nsame\n'));
+  assert.equal(w.ask(), null, 'a byte-order mark and a space after the front matter');
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: probe\narguments: [issue]\n---\n# Probe\n\nfix $issue\n');
+  w.log(boundary, toReplay(dir, '# Probe\n\nfix 7\n'));
+  assert.equal(w.ask(), null, 'placeholders that the skill names itself');
+});
+
+test('skill-refresh: a change beside filled-in text is still a change', (t) => {
+  const w = world(t);
+  const differs = (file, loaded, want) => {
+    w.log(boundary, toReplay(w.skill(file), loaded));
+    assert.match(w.ask() || 'silent', want, file);
+  };
+  differs('# Probe\n\nSpend at most $50 a day\n', '# Probe\n\nSpend at most $20 a day\n', /- Spend at most \$20 a day\n\+ Spend at most \$50 a day$/);
+  const asks = (...rules) => `# Probe\n\n${rules.join('\n')}\n\nAnswer $ARGUMENTS now.\n\nLast rule.\n`;
+  const was = asks('one', 'two', 'three').replace('$ARGUMENTS', 'this\nand that');
+  for (const rules of [['one', 'three'], ['two', 'one', 'three'], ['one', 'two', 'three', 'four']]) differs(asks(...rules), was, /Read .*SKILL\.md now/);
+  differs(asks('one', 'two', 'three').replace('Last rule.', 'Other rule.'), was, /Read .*SKILL\.md now/);
+  w.log(boundary, toReplay(w.skill(asks('one', 'two', 'three')), was));
   assert.equal(w.ask(), null);
-  w.skill('# Probe\n\nAnswer $ARGUMENTS.\n\nState:\n!`git status`\n');
-  w.log(boundary, toReplay(dir, '# Probe\n\nAnswer one\ntwo.\n\nState:\nM a\nM b\n'));
-  assert.equal(w.ask(), null, 'a request and a command output of several lines');
-  w.skill('# Probe\n\nAnswer $ARGUMENTS.\n\nA new rule.\n');
-  assert.match(w.ask(), /Read .*SKILL\.md now/);
 });
 
 test('skill-refresh: a plugin skill points at the installed version', (t) => {
@@ -120,13 +164,33 @@ test('skill-refresh: a plugin skill points at the installed version', (t) => {
   }));
   w.skill('# Probe\n\nold\n', at('1.0.0'));
   w.skill('# Probe\n\nnew\n', at('1.1.0'));
-  w.log(boundary, toReplay(at('1.0.0'), '# Probe\n\nold\n', 'pack:probe'));
+  w.log(boundary, toReplay(at('1.0.0'), '# Probe\n\nold\n'));
   installed('0.9.0', '1.1.0');
   const note = w.ask();
   assert.match(note, /version 1\.0\.0 of its plugin, and 1\.1\.0 is installed/);
   assert.ok(note.includes(path.join(at('1.1.0'), 'SKILL.md')));
+  w.skill('# Probe\n\nolder\n', at('0.9.0'));
+  installed('1.1.0', '0.9.0');
+  assert.match(w.ask(), /0\.9\.0 is installed/, 'the newest install counts, also when it is a step back');
   installed('1.0.0', '1.1.0');
   assert.equal(w.ask(), null, 'one place still uses the version this chat has');
+});
+
+test('skill-refresh: a plugin installed for another project does not count', (t) => {
+  const w = world(t);
+  const plugins = path.join(w.root, 'plugins');
+  const root = (v) => path.join(plugins, 'cache', 'market', 'pack', v);
+  const at = (v) => path.join(root(v), 'skills', 'probe');
+  for (const v of ['1.0.0', '2.0.0', '3.0.0']) w.skill(`# Probe\n\nrule ${v}\n`, at(v));
+  fs.writeFileSync(path.join(plugins, 'installed_plugins.json'), JSON.stringify({ plugins: { 'pack@market': [
+    { scope: 'user', installPath: root('3.0.0'), lastUpdated: '2026-12-01' },
+    { scope: 'project', projectPath: '/work/other', installPath: root('2.0.0'), lastUpdated: '2026-12-02' },
+  ] } }));
+  w.log(boundary, toReplay(at('1.0.0'), '# Probe\n\nrule 1.0.0\n'));
+  assert.match(w.ask({ cwd: '/work/mine' }), /3\.0\.0 is installed/);
+  assert.match(w.ask({ cwd: '/work/other/sub' }), /2\.0\.0 is installed/);
+  w.log(load(at('1.0.0'), '# Probe\n\nrule 1.0.0\n'), load(at('3.0.0'), '# Probe\n\nrule 3.0.0\n', 'c1'));
+  assert.equal(w.compacted(), null, 'the copy from the newest version is current, whatever was loaded before it');
 });
 
 test('skill-refresh: after a compaction, names the loaded skills whose files changed', (t) => {
@@ -171,6 +235,8 @@ test('skill-refresh: a record is whole however the transcript is cut into chunks
     w.log(toReplay(dir, '# Probe\n\nancient\n'), boundary, toReplay(dir, '# Probe\n\nold é\n'), filler(n), filler(3));
     assert.ok(w.ask().endsWith('- old é\n+ new é'), `filler ${n}`);
   }
+  w.log(boundary, { ...toReplay(dir, '# Probe\n\nold é\n'), pad: 'é'.repeat(1200000) });
+  assert.ok(w.ask().endsWith('- old é\n+ new é'), 'a record longer than two chunks');
 });
 
 test('skill-refresh: malformed input and a missing transcript print nothing', async () => {

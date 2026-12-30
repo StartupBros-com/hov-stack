@@ -33,9 +33,9 @@ const MAX_BYTES = 64 * CHUNK;
 const MAX_DIFF = 8000; // Claude Code cuts a hook's context at 10,000 characters
 const MAX_CELLS = 4e6;
 // What Claude Code fills in when it loads a skill: such a line never equals its line in the file.
-const FILLED = /\$ARGUMENTS|\$\d+|\$\{CLAUDE_[A-Z_]+\}/;
+const FILLED = /\$ARGUMENTS|\$\d+|\$\{(?:CLAUDE_[A-Z_]+|user_config\.[\w.-]+)\}/;
 // Filled in with any number of lines: the request, or the output of a command that the skill runs on loading.
-const SPREADS = /\$ARGUMENTS|(?:^|\s)!`|^```!/m;
+const SPREADS = /\$ARGUMENTS|(?:^|\s)!`/;
 const CUT = '\n\n[... skill content truncated for compaction';
 
 /** The transcript's stretches between compactions, newest first, each as an array of lines. */
@@ -83,7 +83,10 @@ function parsed(text) {
   return { dir: text.slice(at + BASE.length, line).trim(), body: text.slice(line + 1) };
 }
 
-/** What this stretch says about skills, oldest first: {dir, body, name?, replay?, call?}. */
+/**
+ * What this stretch says about skills, oldest first: {dir, body} with `name` and `replay` from the record of a
+ * compaction, or with `load` for text that was handed over, and its `call` unless the user typed the skill.
+ */
 function copies(lines) {
   const found = [];
   for (const line of lines) {
@@ -105,7 +108,7 @@ function copies(lines) {
       const c = r.message.content;
       for (const x of Array.isArray(c) ? c : [{ text: c }]) {
         const p = parsed(x && x.text);
-        if (p) found.push({ ...p, replay: false, call: r.sourceToolUseID });
+        if (p) found.push({ ...p, load: true, call: r.sourceToolUseID });
       }
     }
   }
@@ -113,14 +116,16 @@ function copies(lines) {
 }
 
 /** Where the skill in `dir` lives now: a plugin's folder is one version of it, and an update adds another. */
-function currentDir(dir) {
+function currentDir(dir, cwd) {
   const m = /^(.*\/plugins)\/cache\/([^/]+)\/([^/]+)\/([^/]+)(\/.*)?$/.exec(dir);
   if (!m) return { dir };
   try {
     const all = JSON.parse(fs.readFileSync(`${m[1]}/installed_plugins.json`, 'utf8')).plugins[`${m[3]}@${m[2]}`];
     const mine = `${m[1]}/cache/${m[2]}/${m[3]}/${m[4]}`;
-    if (!all.length || all.some((p) => p.installPath === mine)) return { dir };
-    const last = [...all].sort((a, b) => String(a.lastUpdated).localeCompare(String(b.lastUpdated))).pop();
+    // A plugin can be installed for one project only, at a version of its own.
+    const here = all.filter((p) => !p.projectPath || cwd === p.projectPath || String(cwd).startsWith(`${p.projectPath}/`));
+    if (!here.length || here.some((p) => p.installPath === mine)) return { dir };
+    const last = here.sort((a, b) => String(a.lastUpdated).localeCompare(String(b.lastUpdated))).pop();
     return { dir: last.installPath + (m[5] || ''), from: m[4], to: path.basename(last.installPath) };
   } catch {
     return { dir };
@@ -129,7 +134,8 @@ function currentDir(dir) {
 
 function sameLine(old, now) {
   if (old === now) return true;
-  if (!FILLED.test(now)) return false;
+  // A dollar amount looks like a placeholder. One that is still there was not filled in.
+  if (!FILLED.test(now) || /\$\d/.test(old)) return false;
   const parts = now.split(new RegExp(FILLED.source, 'g'));
   if (!old.startsWith(parts[0]) || !old.endsWith(parts[parts.length - 1])) return false;
   let at = 0;
@@ -139,6 +145,30 @@ function sameLine(old, now) {
     at += p.length;
   }
   return true;
+}
+
+/** Whether `old` can be `now` with text of any length put in where a line takes it. */
+function filledIn(old, now) {
+  const blocks = [[]];
+  let fenced = false;
+  for (const line of now) {
+    const opens = !fenced && line.startsWith('```!');
+    if (opens || fenced || SPREADS.test(line)) blocks.push([]);
+    else blocks[blocks.length - 1].push(line);
+    if (opens) fenced = true;
+    else if (fenced && line.startsWith('```')) fenced = false;
+  }
+  const at = (block, i) => i >= 0 && block.every((line, k) => i + k < old.length && sameLine(old[i + k], line));
+  const last = blocks.pop();
+  if (!blocks.length) return old.length === last.length && at(last, 0);
+  if (!at(blocks[0], 0)) return false;
+  let from = blocks[0].length;
+  for (const block of blocks.slice(1)) {
+    while (from + block.length <= old.length && !at(block, from)) from += 1;
+    if (from + block.length > old.length) return false;
+    from += block.length;
+  }
+  return old.length - last.length >= from && at(last, old.length - last.length);
 }
 
 /** The changed lines from a to b under their headings, or null when there are too many to compare. */
@@ -169,7 +199,7 @@ function diff(a, b) {
   let j = 0;
   const put = (mark, line) => {
     if (!line.trim()) return;
-    let h = s + j;
+    let h = mark === '-' ? s + j - 1 : s + j; // b[s + j] comes after a line that is gone
     while (h >= 0 && !/^#{1,6} /.test(b[h] || '')) h -= 1;
     const head = h >= 0 && b[h] !== line ? b[h] : '';
     if (head && head !== under) out.push(`In "${head}":`);
@@ -192,61 +222,65 @@ function diff(a, b) {
 }
 
 /** How the file differs from the copy a chat holds, or null when it does not, or when that cannot be told. */
-function change(copy) {
-  const now = currentDir(copy.dir);
+function change(copy, cwd) {
+  const now = currentDir(copy.dir, cwd);
   const file = path.join(now.dir, 'SKILL.md');
   let text;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
   } catch {
     return null;
   }
-  const lines = (t) => t.trim().split('\n').map((l) => l.trimEnd());
-  text = text.replace(/^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
+  const [head] = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text) || [''];
+  if (/^arguments:/m.test(head)) return null; // it names its own placeholders
+  text = text.slice(head.length).replaceAll('${CLAUDE_SKILL_DIR}', copy.dir).replace(/\\\$(?=\d|ARGUMENTS)/g, '$$');
   let old = copy.body;
   const args = old.lastIndexOf('\n\nARGUMENTS: ');
   if (args >= 0 && !text.includes('\nARGUMENTS: ')) old = old.slice(0, args);
   const cut = old.lastIndexOf(CUT);
-  const was = lines(cut < 0 ? old : old.slice(0, cut));
+  if (cut >= 0) old = old.slice(0, cut);
+  const lines = (t) => t.trim().split('\n').map((l) => l.trimEnd());
+  const was = lines(old);
   let is = lines(text);
+  if (is.some((l) => SPREADS.test(l) || l.startsWith('```!') || (FILLED.test(l) && !l.replace(new RegExp(FILLED.source, 'g'), '').trim()))) {
+    const full = (t) => t.filter(Boolean);
+    return cut >= 0 || filledIn(full(was), full(is)) ? null : { ...now, file, lines: null };
+  }
   if (cut >= 0) {
     was.pop(); // it ends anywhere in its last line
     is = is.slice(0, was.length);
-  }
-  if (SPREADS.test(text)) {
-    const had = new Set(was);
-    if (is.every((l) => !l || had.has(l) || FILLED.test(l) || SPREADS.test(l) || l.startsWith('```'))) return null;
-    return { ...now, file, lines: null };
   }
   const changed = diff(was, is);
   return changed && !changed.length ? null : { ...now, file, lines: changed };
 }
 
-function atCompaction(file) {
+function atCompaction(file, cwd) {
   const latest = new Map();
   let seen = 0;
   for (const lines of stretches(file)) {
     const found = copies(lines);
-    for (const c of found) latest.set(c.dir, c);
+    for (const c of found) {
+      const { dir } = currentDir(c.dir, cwd); // one skill, whichever version of its plugin each copy came from
+      latest.set(dir, { ...c, name: c.name || (latest.get(dir) || {}).name });
+    }
     seen += 1;
     if (found.length || seen === 2) break; // the new boundary may or may not be written yet
   }
-  const old = [...latest.values()].map((c) => ({ name: c.name || path.basename(c.dir), is: change(c) })).filter((c) => c.is);
+  const old = [...latest.values()].map((c) => ({ name: c.name || path.basename(c.dir), is: change(c, cwd) })).filter((c) => c.is);
   if (!old.length) return null;
   return 'These skills have changed on disk since this chat loaded them, so a copy of them in this context is old: '
     + `${old.map((c) => `/${c.name} (${c.is.file})`).join(', ')}. Before you follow one again, read its file.`;
 }
 
 function atLoad(file, input) {
-  const wanted = [input.tool_input && input.tool_input.skill, input.tool_response && input.tool_response.commandName]
-    .filter((n) => typeof n === 'string' && n).map((n) => n.replace(/^\//, ''));
+  // By its exact name: pack:review and the user's own review are two skills. 2,511 of 2,513 replays had it.
+  const name = String((input.tool_input && input.tool_input.skill) || '').replace(/^\//, '');
   const [lines] = stretches(file);
   const found = copies(lines).filter((c) => !c.call || c.call !== input.tool_use_id);
-  const at = found.findLastIndex((c) => c.replay && wanted.some((n) => c.name === n || String(c.name).endsWith(`:${n}`)));
+  const at = found.findLastIndex((c) => c.replay && c.name === name);
   // Loaded again since the compaction: this call read the file.
-  if (at < 0 || found.slice(at + 1).some((c) => c.call && c.dir === found[at].dir)) return null;
-  const { name } = found[at];
-  const is = change(found[at]);
+  if (at < 0 || found.slice(at + 1).some((c) => c.load && c.dir === found[at].dir)) return null;
+  const is = change(found[at], input.cwd);
   if (!is) return null;
   if (is.to) {
     return `The /${name} text in this reload is from version ${is.from} of its plugin, and ${is.to} is installed. `
@@ -270,7 +304,7 @@ function run(rawInput) {
     if (input.agent_id || typeof file !== 'string') return rawInput;
     const event = input.hook_event_name;
     let note = null;
-    if (event === 'SessionStart' && input.source === 'compact') note = atCompaction(file);
+    if (event === 'SessionStart' && input.source === 'compact') note = atCompaction(file, input.cwd);
     else if (event === 'PostToolUse' && input.tool_name === 'Skill') note = atLoad(file, input);
     if (!note) return rawInput;
     return JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: note } });
