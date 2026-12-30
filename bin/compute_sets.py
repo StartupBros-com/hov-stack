@@ -1799,6 +1799,8 @@ def cmd_up(args):
             drop_rest(Home(name), old, spec)
         for line in spare(name, spec) if fresh else []:
             print(line, file=sys.stderr)
+        if fresh and not args.json:
+            pool.ask_for_speed(spec["owner"], spec.get("session"))
         return spec, fresh, []
     spec = begin(name, change)
     ours = pool.own_machines(f"--cores {spec['count']}" if not spec["gpu"] else "--gpu cuda --gpu-mem SIZE")
@@ -1855,6 +1857,8 @@ def cmd_each(args):
                           "tries": args.tries or listing.get("tries")})
         for line in spare(name, spec) if fresh else []:
             print(line, file=sys.stderr)
+        if fresh and not args.json:
+            pool.ask_for_speed(spec["owner"], spec.get("session"))
         home, new = Home(name), {}
         for line, cmd in commands:  # the same command with the same kit is the same unit, and is not run twice
             uid = hashlib.sha256(json.dumps([cmd, spec["digest"]]).encode()).hexdigest()[:16]

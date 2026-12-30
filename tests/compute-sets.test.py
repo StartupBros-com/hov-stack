@@ -1166,6 +1166,14 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.cli("each", "s", "units.txt", "--", "sleep 0.5")
         self.assertEqual(len(self.results()), 7)
 
+    def test_a_new_set_says_what_the_chat_already_spent_today(self):
+        log = self.dir / "state/compute-pool/use" / f"{time.strftime('%Y-%m', time.gmtime())}.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text(json.dumps({"t": int(time.time()) - 60, "owner": "x", "session": self.env["CLAUDE_CODE_SESSION_ID"][:8], "usd_h": 9.0}) + "\n")
+        self.assertNotIn("has rented for", self.cli("each", "a", self.units(1), "--gpu", "RTX_5090", "--", "true"), "$2 is no reason to ask")
+        log.write_text(log.read_text().replace("9.0", "90.0"))
+        self.assertIn("this chat has rented for about $22 on vast.ai", self.cli("each", "b", self.units(1), "--gpu", "RTX_5090", "--", "true"))
+
     def test_a_second_session_hears_of_an_idle_machine_and_can_use_it(self):
         self.cli("up", "first", "--gpu", "RTX_5090", "--idle", "30m")
         self.until(lambda: self.having("ready", "first")[0]["idle"] > 60, "a minute of idling")
