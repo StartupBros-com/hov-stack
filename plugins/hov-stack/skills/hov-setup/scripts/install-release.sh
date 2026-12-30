@@ -72,10 +72,10 @@ uv|0.14.0|linux-x86_64|https://github.com/astral-sh/uv/releases/download/0.14.0/
 uv|0.14.0|linux-aarch64|https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-unknown-linux-gnu.tar.gz|8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef|uv-aarch64-unknown-linux-gnu/uv,uv-aarch64-unknown-linux-gnu/uvx
 uv|0.14.0|darwin-arm64|https://github.com/astral-sh/uv/releases/download/0.14.0/uv-aarch64-apple-darwin.tar.gz|9f29a3f22aff771cb5695eb5e3f77e359177e6d09ea0278b0aa3928ec6b63fb1|uv-aarch64-apple-darwin/uv,uv-aarch64-apple-darwin/uvx
 uv|0.14.0|darwin-x86_64|https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-apple-darwin.tar.gz|07fdb9ee2c47f75a690aa112499a47795d16f4d4c6003e1fb039d129a7f75f45|uv-x86_64-apple-darwin/uv,uv-x86_64-apple-darwin/uvx
-jsm|0.3.52|linux-x86_64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.52/jsm-x86_64-unknown-linux-musl.tar.gz|a01bb67d79b6c1b306af502e65d5abdded09f12eda413caa57743d4853b982cc|jsm
-jsm|0.3.52|linux-aarch64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.52/jsm-aarch64-unknown-linux-gnu.tar.gz|3720c624924d8140b436a2d71bb16c6911db7f72d07b61f0459af085089ccfa9|jsm
-jsm|0.3.52|darwin-arm64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.52/jsm-aarch64-apple-darwin.tar.gz|940d220ce2cd9faa009ac2cea00493a5321fa77e643b30654eb751102d348b41|jsm
-jsm|0.3.52|darwin-x86_64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.52/jsm-x86_64-apple-darwin.tar.gz|c3aae11d993b2d4dca5300f605003ad596716e1fb1e620995dc267f6d7a65781|jsm
+jsm|0.3.57|linux-x86_64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.57/jsm-x86_64-unknown-linux-musl.tar.gz|3f181a0e60eb676378a6ca0ef918f447314830f940c83c42f567fb1d43de6f16|jsm
+jsm|0.3.57|linux-aarch64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.57/jsm-aarch64-unknown-linux-gnu.tar.gz|c5909b6a7de6e23fe765ade286fb7c739d7f5cc5c802ebd53e307ffd62cf54e1|jsm
+jsm|0.3.57|darwin-arm64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.57/jsm-aarch64-apple-darwin.tar.gz|5938ded22d37a66068aeeb8f7b489d0db29d860a2c40297eeae9c4dec7607904|jsm
+jsm|0.3.57|darwin-x86_64|https://jeffreys-skills.md/api/v1/downloads/jsm/v0.3.57/jsm-x86_64-apple-darwin.tar.gz|ce4dc960cdc0fd03b413c7876865b76bd64e499835725168c4a5ba181ea2d8f3|jsm
 '}
 
 usage() {
