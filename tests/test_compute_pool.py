@@ -3145,6 +3145,16 @@ FAKE_COLAB_STREAM_SDK = textwrap.dedent('''\
             up = job_dir / "urls.json"
             up.write_text(json.dumps(stream_plan), encoding="utf-8")
             os.chmod(up, 0o600)
+        if os.environ.get("FAKE_COLAB_VANISH"):  # Colab takes the machine away while the job runs
+            import signal, time
+            sup = subprocess.Popen([sys.executable, str(sup_path), str(cfg_path)], start_new_session=True)
+            blob, end = Path(os.environ["COMPUTE_POOL_STORAGE_FAKE_DIR"]), time.time() + float(os.environ["FAKE_COLAB_VANISH"])
+            while time.time() < end and not list(blob.glob("checkpoints/*/gen-*-" + binding["attempt"][:8] + "/checkpoint.tar.gz")):
+                time.sleep(0.05)
+            os.killpg(sup.pid, signal.SIGKILL)
+            sup.wait()
+            print(json.dumps({"error": "kernel execution failed after 3 attempts: 404 Client Error: Not Found"}))
+            sys.exit(1)
         subprocess.run([sys.executable, str(sup_path), str(cfg_path)], check=True)
         meta = json.loads((job_dir / "meta.json").read_text(encoding="utf-8"))
         stdout = (job_dir / "stdout.log").read_text(encoding="utf-8", errors="replace") if (job_dir / "stdout.log").is_file() else ""
@@ -3428,6 +3438,40 @@ class ComputePoolColabStreaming(unittest.TestCase):
         self.assertEqual(p_old.returncode, 0, p_old.stderr)
         self.assertEqual((pull_old / "state.txt").read_text().strip(), "frozen-chart-payload:step1")
         self.assertFalse((pull_old / "extra.txt").exists())
+
+    def colab_job(self, key, script, vanish=None):
+        p = self.run_cli(
+            "run", "--venue", "colab", "--key", key, "--mem", "2G", "--checkpoint-id", "long", "--json", "--", sys.executable, "-c",
+            "import os, time; from pathlib import Path; out = Path(os.environ['HOV_CHECKPOINT_OUT']); old = Path(os.environ['HOV_CHECKPOINT_IN'])\n" + script,
+            extra_env={"COLAB_SAVE_EVERY_S": "1", **({"FAKE_COLAB_VANISH": str(vanish)} if vanish else {})},
+        )
+        return json.loads(p.stdout)
+
+    def test_a_save_made_while_running_survives_the_machine(self):
+        # 2026-12-29: Colab took a machine away after 2 h 18 min, and a checkpoint was only uploaded at the end
+        doc = self.colab_job("lost-1", "(out / 'step').write_text('7'); (out / '.complete').touch(); time.sleep(60)", vanish=20)
+        self.assertEqual((doc["state"], doc["checkpoint"]["status"], doc["checkpoint"]["from_a_save_while_running"]), ("unknown", "committed", True), doc)
+        gen = doc["checkpoint"]["committed_generation"]
+        self.assertRegex(doc["reason"], f"404.*; its last save while it ran is kept as long generation {gen}")
+        # the machine was not dead after all, and writes to its URL again
+        (self.gcs_dir / f"checkpoints/long/gen-{gen}/checkpoint.tar.gz").write_bytes(b"something else")
+        doc = self.colab_job("lost-2", "print('went on from', (old / 'step').read_text())")
+        self.assertIn("went on from 7", doc["stdout"])
+        self.assertEqual(doc["checkpoint"]["restored_generation"], gen)
+
+    def test_what_is_not_said_to_be_complete_or_is_being_written_is_not_saved(self):
+        for key, script in (("no-word", "(out / 'step').write_text('7'); time.sleep(60)"),
+                            ("busy", "(out / '.complete').touch()\nwhile True: (out / 'step').write_text(str(time.time())); time.sleep(0.05)")):
+            with self.subTest(key):
+                doc = self.colab_job(key, script, vanish=4)
+                self.assertEqual((doc["state"], doc["checkpoint"].get("committed_generation")), ("unknown", None), doc)
+        self.assertNotIn("long", self.run_cli("checkpoint-ls").stdout)
+
+    def test_a_job_that_fails_after_a_good_save_keeps_it(self):
+        doc = self.colab_job("fails", "(out / 'step').write_text('7'); (out / '.complete').touch(); time.sleep(4)\n"
+                                      "(out / '.complete').unlink(); (out / 'step').write_text('half'); raise SystemExit(3)")
+        self.assertEqual((doc["state"], doc["returncode"], doc["checkpoint"]["status"]), ("failed", 3, "committed"), doc)
+        self.assertIn("went on from 7", self.colab_job("fails-2", "print('went on from', (old / 'step').read_text())")["stdout"])
 
     def test_dataset_sha256_mismatch_fails_closed_before_workload(self):
         src = self.d / "ds-bad"

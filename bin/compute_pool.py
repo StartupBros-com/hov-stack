@@ -4018,7 +4018,9 @@ guide: harness/data-source-clis.md, section compute-pool""")
     g.add_argument("--dataset", action="append", default=[],
                    help="staged immutable dataset NAME or NAME@SHA_PREFIX streamed via curl into $HOV_DATASETS_DIR/<NAME>")
     g.add_argument("--checkpoint-id", dest="checkpoint_id",
-                   help="checkpoint family id; restores latest generation into $HOV_CHECKPOINT_IN and commits $HOV_CHECKPOINT_OUT")
+                   help="checkpoint family id; restores latest generation into $HOV_CHECKPOINT_IN and commits $HOV_CHECKPOINT_OUT when the command ends. "
+                        "In a run over half an hour, touch $HOV_CHECKPOINT_OUT/.complete once its files are good to resume from: they are then "
+                        "uploaded every 15 minutes, and the last upload is kept if Colab takes the machine away")
     g.add_argument("--checkpoint-gen", dest="checkpoint_gen",
                    help="pin a specific prior generation to restore (requires --checkpoint-id)")
     g.add_argument("--transfer", metavar="SIZE", help="refuse more --input than this (default and most: 64M)")

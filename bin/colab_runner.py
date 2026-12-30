@@ -61,6 +61,7 @@ MAX_CONTENTS_TRANSFER_BYTES = 64 * 1024 * 1024
 # 16 MiB until 2026-12-24, when it refused a 49 MB file that the limit above allows and named no way round
 DEFAULT_TRANSFER_BYTES = MAX_CONTENTS_TRANSFER_BYTES
 DEFAULT_POLL_INTERVAL_S = 5.0
+CHECKPOINT_SAVE_EVERY_S = 900  # while a job runs, once it has put .complete beside its files
 NAMESPACE_COLAB = uuid.UUID("7f3b5f8e-52f8-4f58-92b1-9f31d21c7c41")
 
 JOB_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$")
@@ -1253,6 +1254,7 @@ def _mint_stream_plan(
         ckpt_upload = colab_storage.prepare_checkpoint_upload(
             storage, ckpt["checkpoint_id"], binding["attempt"], duration_s=sign_ttl
         )
+        ckpt_upload["save_every_s"] = float(os.environ.get("COLAB_SAVE_EVERY_S") or CHECKPOINT_SAVE_EVERY_S)
 
     plan = {
         "datasets": ds_urls,
@@ -1269,6 +1271,29 @@ def _mint_stream_plan(
         else None
     )
     return plan, upload_meta
+
+
+def _keep_last_save(storage: dict[str, Any] | None, upload: dict[str, Any] | None, binding: dict[str, Any], receipt: dict[str, Any]) -> str | None:
+    """What to add to the reason when a job ended without its last upload: a save from while it ran is committed, if there is one."""
+    if not storage or not upload:
+        return None
+    if not isinstance(receipt.get("checkpoint"), dict):
+        receipt["checkpoint"] = {"checkpoint_id": upload["checkpoint_id"]}
+    try:
+        kept = colab_storage.commit_last_save(
+            storage, upload["checkpoint_id"], generation=upload["generation"], object_path=upload["object_path"],
+            job_id=binding["id"], attempt=binding["attempt"], runtime_id=receipt.get("runtime_id"),
+        )
+    except (colab_storage.StorageError, colab_storage.StorageRefused, OSError, KeyError, ValueError) as exc:
+        receipt["checkpoint"]["status"] = "commit_failed"
+        return scrub_text(f"its last save while it ran could not be kept: {exc}")
+    if kept is None:
+        return None
+    receipt["checkpoint"].update(
+        status="committed", from_a_save_while_running=True, committed_generation=kept["generation"], committed_sha256=kept["sha256"],
+        committed_size_bytes=kept["size_bytes"], committed_file_count=kept["file_count"],
+    )
+    return f"its last save while it ran is kept as {upload['checkpoint_id']} generation {kept['generation']}"
 
 
 def _mark_cancelled_unasked(receipt: dict[str, Any]) -> None:
@@ -1376,7 +1401,8 @@ def _execute_worker_payload(worker_payload: dict[str, Any]) -> dict[str, Any]:
                 upsert_lease(attempt, {"status": "ambiguous"})
         receipt["state"] = "unknown"
         receipt["finished_at"] = iso_utc()
-        receipt["reason"] = scrub_text(str(exc))
+        kept = _keep_last_save(storage, ckpt_upload_meta, binding, receipt)
+        receipt["reason"] = scrub_text(str(exc)) + (f"; {kept}" if kept else "")
         _write_receipt(attempt, receipt)
         return receipt
 
@@ -1432,6 +1458,10 @@ def _execute_worker_payload(worker_payload: dict[str, Any]) -> dict[str, Any]:
             receipt["reason"] = f"{receipt['reason']}; {err_s}" if receipt.get("reason") else err_s
         elif ckpt_rcpt.get("status") == "pending":
             ckpt_rcpt["status"] = "no_output"
+        if not ckpt_report.get("uploaded"):
+            kept = _keep_last_save(storage, ckpt_upload_meta, binding, receipt)
+            if kept:
+                receipt["reason"] = f"{receipt['reason']}; {kept}" if receipt.get("reason") else kept
 
     ep = receipt.get("runtime_id")
     cleanup = receipt.get("cleanup_status")
@@ -1808,7 +1838,7 @@ def _build_remote_probe_code() -> str:
 
 def _build_remote_supervisor_script() -> str:
     return r'''#!/usr/bin/env python3
-import base64, hashlib, json, os, re, subprocess, sys, tarfile, time
+import base64, hashlib, json, os, re, subprocess, sys, tarfile, threading, time
 from pathlib import Path
 
 cfg_path = Path(sys.argv[1])
@@ -1959,6 +1989,56 @@ if cfg.get("checkpoint_id"):
     ckpt_in_dir.mkdir(parents=True, exist_ok=True)
     ckpt_out_dir.mkdir(parents=True, exist_ok=True)
 
+saves = {"count": 0, "error": None}
+job_ended = threading.Event()
+
+def ckpt_files():
+    out = []
+    for p in ckpt_out_dir.rglob("*"):
+        if p.is_file() and not p.is_symlink():
+            st = p.stat()
+            out.append((p.relative_to(ckpt_out_dir).as_posix(), st.st_size, st.st_mtime_ns))
+    return sorted(out)
+
+def save_while_running(up):
+    # Colab can take the machine away at any time. While .complete says that checkpoint_out is good to resume from,
+    # it is uploaded again and again to the one object; a new upload replaces the last one only when it is whole.
+    every = float(up.get("save_every_s") or 900)
+    quiet = min(10.0, every / 2)
+    sent, due = None, 0.0
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+    except (AttributeError, OSError):
+        pass
+    arc = job_dir / "ckpt-running.tar.gz"
+    while not job_ended.wait(min(15.0, every / 4)):
+        if time.monotonic() < due or not (ckpt_out_dir / ".complete").is_file():
+            continue
+        try:
+            seen = ckpt_files()
+            if seen == sent or time.time() - max(m for _, _, m in seen) / 1e9 < quiet:
+                continue
+            package_dir_gz(ckpt_out_dir, arc)
+            if ckpt_files() != seen:  # it was written to meanwhile
+                continue
+            curl_put(up["put_url"], arc)
+            sent = seen
+            saves["count"] += 1
+            due = time.monotonic() + every
+        except Exception as exc:  # the job goes on, and the next round tries again
+            saves["error"] = scrub(f"{type(exc).__name__}: {exc}")
+            due = time.monotonic() + min(every, 60.0)
+        finally:
+            try:
+                arc.unlink()
+            except OSError:
+                pass
+
+saver = None
+if staging_error is None and stream_plan.get("checkpoint_upload"):
+    saver = threading.Thread(target=save_while_running, args=(stream_plan["checkpoint_upload"],), daemon=True)
+    saver.start()
+
 rc = 1
 err_note = None
 if staging_error is None:
@@ -1991,6 +2071,10 @@ else:
     err_note = staging_error
     with open(stderr_file, "ab") as err_f:
         err_f.write((staging_error + "\n").encode("utf-8", errors="replace"))
+
+job_ended.set()
+if saver:
+    saver.join()  # or a late save could land on top of the last upload
 
 output_hashes = {}
 missing_outputs = []
@@ -2039,6 +2123,7 @@ meta = {
     "dataset_timings": dataset_timings,
     "checkpoint_restore_seconds": ckpt_restore_seconds,
     "checkpoint_upload": ckpt_upload_res,
+    "checkpoint_saves": saves,
     "finished_at": time.time(),
     "error": err_note,
 }
@@ -2374,6 +2459,8 @@ def _sdk_run_job(payload: dict[str, Any]) -> dict[str, Any]:
                     entry["staging_seconds"] = ds_timings[entry["name"]]
         if meta.get("checkpoint_restore_seconds") is not None and isinstance(receipt.get("checkpoint"), dict):
             receipt["checkpoint"]["restore_seconds"] = meta["checkpoint_restore_seconds"]
+        if meta.get("checkpoint_saves") and isinstance(receipt.get("checkpoint"), dict):
+            receipt["checkpoint"]["saves_while_running"] = meta["checkpoint_saves"]
 
         ckpt_upload_report = meta.get("checkpoint_upload") or {}
         if final_status == "cancelled":

@@ -441,6 +441,18 @@ def download_file(storage: dict[str, Any], object_path: str, local_path: Path) -
         raise StorageError(f"gcloud storage cp failed downloading {object_path}: {err[:300]}")
 
 
+def copy_object(storage: dict[str, Any], src: str, dst: str) -> None:
+    """Copy one object to another name inside the bucket."""
+    fake = _fake_root()
+    if fake is not None:
+        upload_file(storage, fake / src.lstrip("/"), dst)
+        return
+    proc = _run_gcloud([*_gcloud_base(storage), "storage", "cp", _gcs_uri(storage, src), _gcs_uri(storage, dst)], timeout=STORAGE_TIMEOUT_S)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+        raise StorageError(f"gcloud storage cp failed copying {src}: {err[:300]}")
+
+
 def list_prefix_manifests(storage: dict[str, Any], root_prefix: str) -> list[str]:
     """List `<root_prefix>/<name>/manifest.json` object paths under the staging bucket."""
     prefix = root_prefix.strip("/")
@@ -813,6 +825,38 @@ def commit_checkpoint_generation(
     }
     write_json_object(storage, manifest_path, manifest)
     return entry
+
+
+def commit_last_save(
+    storage: dict[str, Any],
+    checkpoint_id: str,
+    *,
+    generation: str,
+    object_path: str,
+    job_id: str,
+    attempt: str,
+    runtime_id: str | None,
+) -> dict[str, Any] | None:
+    """Commit what a machine uploaded while it ran and could not report. None when it uploaded nothing.
+
+    It is copied first: a machine we lost touch with may be alive, and its URL still lets it write to object_path."""
+    if stat_object(storage, object_path) is None:
+        return None
+    kept = f"{object_path.rsplit('/', 1)[0]}/kept.tar.gz"
+    copy_object(storage, object_path, kept)
+    with tempfile.TemporaryDirectory(prefix="hov-ckpt-kept-") as tdir:
+        arc = Path(tdir) / "checkpoint.tar.gz"
+        download_file(storage, kept, arc)
+        sha, md5_b64, size = _hash_file_dual(arc)
+        try:
+            with tarfile.open(arc, "r:*") as tf:
+                file_count = sum(m.isfile() for m in _safe_tar_members(tf))
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise StorageError(f"the save in {object_path} is not a whole archive: {exc}") from exc
+    return commit_checkpoint_generation(
+        storage, checkpoint_id, generation=generation, object_path=kept, reported_sha256=sha, reported_md5_b64=md5_b64,
+        reported_size_bytes=size, file_count=file_count, job_id=job_id, attempt=attempt, runtime_id=runtime_id,
+    )
 
 
 def checkpoint_pull(
