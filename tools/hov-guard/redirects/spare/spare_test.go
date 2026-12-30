@@ -1032,6 +1032,7 @@ func TestDeletedOutsideACheckout(t *testing.T) {
 			if i%2 == 1 { // a home folder that is a checkout itself
 				shell(t, home, "git init -q")
 			}
+			time.Sleep(tick) // or the files look like the work of the session that starts now
 			said := around(t, "s", top, c.command)
 			if want := strings.ReplaceAll(c.lost, "HOME", home); !strings.Contains(said, want) || want == "" && said != "" {
 				t.Fatalf("%s: said %q\n%s", c.command, said, shell(t, home, "find copies keys; cat copies/*/*/state.json; cat state/hov-guard/* || true"))
@@ -1113,6 +1114,7 @@ func TestEmptyGitFolder(t *testing.T) {
 	home := filepath.Dir(top)
 	put(t, home, "work/keys/a.txt", "first\n")
 	os.Mkdir(filepath.Join(home, "work/.git"), 0o700)
+	time.Sleep(tick)
 	restore(t, around(t, "s", filepath.Join(home, "work"), "rm keys/a.txt"))
 	if text(t, filepath.Join(home, "work/keys/a.txt")) != "first\n" {
 		t.Fatal("not back")
@@ -3083,6 +3085,7 @@ func TestAnOldFileWrittenOver(t *testing.T) {
 				}
 			}
 		}
+		time.Sleep(tick) // or the files look like the work of the session that starts now
 		said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir))
 		if (said != "") != told {
 			t.Errorf("%s: said %q", command, said)
