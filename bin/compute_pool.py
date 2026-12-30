@@ -1162,7 +1162,7 @@ def aws_stop(venue, r):
         answer = aws_read(venue, r["where"], "ec2", "stop-instances", "--instance-ids", r["id"])
     except RuntimeError as exc:
         if re.search(r"\((UnsupportedOperation|OperationNotPermitted)\)", str(exc)):  # a one-time Spot machine; stop protection
-            raise CannotStop(str(exc)) from exc
+            raise CannotStop(str(exc).rstrip(".")) from exc
         raise
     try:
         state = next(x["CurrentState"]["Name"] for x in answer["StoppingInstances"] if x["InstanceId"] == r["id"])

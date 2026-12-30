@@ -2360,6 +2360,17 @@ class AwsListing(unittest.TestCase):
         del tags[2]
         self.assertIn("and its tags name no chat", told(far, "--apply", "--tell-idle")[1])
 
+    def test_an_end_without_an_owner_and_a_machine_that_is_off_are_left_alone(self):
+        self.venue(stop_expired=True)
+        tags = self.first()["Tags"]
+        self.first(Tags=tags[1:])
+        orders, text = self.sweep("--apply")
+        self.assertEqual((orders, "left alone, no owner/expiry label: aws vm i-old" in text), ([], True), text)
+        for state in ("stopped", "stopping", "pending"):
+            self.first(Tags=tags, State={"Name": state})
+            orders, text = self.sweep("--apply")
+            self.assertEqual((orders, "i-old" in text), ([], False), text)
+
     def test_a_fault_at_one_venue_hides_nothing_done_at_another(self):
         self.venue(stop_expired=True)
         venues = json.loads((self.d / "pool.json").read_text())["venues"]
