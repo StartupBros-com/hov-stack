@@ -2133,7 +2133,7 @@ FAKE_AWS = textwrap.dedent('''\
     if verb in os.environ.get("FAKE_AWS_FAIL", "").split(","):
         print("An error occurred (AccessDenied) when calling the operation", file=sys.stderr); sys.exit(254)
     empty = {"describe-instances": "Reservations", "describe-volumes": "Volumes", "describe-snapshots": "Snapshots",
-             "get-metric-statistics": "Datapoints", "get-products": "PriceList", "describe-spot-price-history": "SpotPriceHistory"}
+             "get-metric-statistics": "Datapoints", "get-products": "PriceList", "describe-spot-price-history": "SpotPriceHistory", "list-rules": "Rules"}
     answers = json.loads((d / "aws.json").read_text())
     machines = {m["InstanceId"]: m for g in answers.get(f"{region} describe-instances", {}).get("Reservations", []) for m in g.get("Instances", [])}
     if verb == "describe-instance-types":
@@ -2146,8 +2146,25 @@ FAKE_AWS = textwrap.dedent('''\
         answers[f"{region} {verb}"] = {"StoppingInstances": [{"InstanceId": "i-other", "CurrentState": {"Name": "running"}},
                                                              {"InstanceId": m["InstanceId"], "CurrentState": m["State"]}]}
         (d / "aws.json").write_text(json.dumps(answers))
+    copies = answers.get(f"{region} describe-snapshots", {}).get("Snapshots", [])
+    if verb == "delete-snapshot":
+        if os.environ.get("FAKE_AWS_REFUSES"):
+            print(f"An error occurred ({os.environ['FAKE_AWS_REFUSES']}) when calling the DeleteSnapshot operation: no", file=sys.stderr); sys.exit(254)
+        copies[:] = [c for c in copies if c["SnapshotId"] != a[a.index("--snapshot-id") + 1]]
+        (d / "aws.json").write_text(json.dumps(answers)); sys.exit()
+    if verb == "describe-snapshots" and "--snapshot-ids" in a:
+        rid = a[a.index("--snapshot-ids") + 1]
+        for c in copies:
+            if c["SnapshotId"] == rid and os.environ.get("FAKE_AWS_MEANWHILE"):
+                c.update(json.loads(os.environ["FAKE_AWS_MEANWHILE"]))
+        copies = [c for c in copies if c["SnapshotId"] == rid and not c.get("Gone")]
+        if not copies:
+            print("An error occurred (InvalidSnapshot.NotFound) when calling the DescribeSnapshots operation: no", file=sys.stderr); sys.exit(254)
+        answers[f"{region} {verb}"] = {"Snapshots": copies}
+    if verb == "get-rule":
+        answers[f"{region} {verb}"] = next(r for r in answers[f"{region} list-rules"]["Rules"] if r["Identifier"] == a[a.index("--identifier") + 1])
     if verb == "create-tags":
-        m, new = machines[a[a.index("--resources") + 1]], [dict(x.split("=", 1) for x in t.split(",")) for t in a[a.index("--tags") + 1:a.index("--region")]]
+        m, new = {**machines, **{c["SnapshotId"]: c for c in copies}}[a[a.index("--resources") + 1]], [dict(x.split("=", 1) for x in t.split(",")) for t in a[a.index("--tags") + 1:a.index("--region")]]
         m["Tags"] = [t for t in m.get("Tags", []) if t["Key"] not in [n["Key"] for n in new]] + new
         (d / "aws.json").write_text(json.dumps(answers)); sys.exit()
     answer = answers.get(f"{region} {verb}", {empty[verb]: []} if verb in empty else None)
@@ -2243,7 +2260,7 @@ class AwsListing(unittest.TestCase):
         before = len(self.calls())
         p = self.run_cli("sweep", *args, env={"XDG_STATE_HOME": str(self.d / "state"), **env})
         self.assertEqual(p.returncode, code, p.stdout + p.stderr)
-        return [" ".join(c[3:]) for c in self.calls()[before:] if not c[4].startswith("describe-")], p.stdout + p.stderr
+        return [" ".join(c[3:]) for c in self.calls()[before:] if not c[4].startswith(("describe-", "list-", "get-"))], p.stdout + p.stderr
 
     STOP = "ec2 stop-instances --instance-ids i-old --region us-east-1 --output json"
 
@@ -2445,6 +2462,110 @@ class AwsListing(unittest.TestCase):
         self.write("aws.json", self.answers)
         self.assertEqual(self.sweep("--apply", "--venue", "second", code=1)[0], [], "only the one that was named")
 
+    GONE = "ec2 delete-snapshot --snapshot-id snap-1 --region us-east-1"
+
+    def copy(self, end=NOW - 7200, rules=({},), **more):
+        """A venue that deletes snapshots, one snapshot with that end, and the region's Recycle Bin rules."""
+        self.venue(**{"stop_expired": True, "delete_expired_snapshots": True, **more})
+        self.first(State={"Name": "stopped"})
+        tags = [{"Key": k, "Value": v} for k, v in (("pool-owner", "camp-a"), ("pool-expires", str(end)), ("pool-session", "abcdef12"))]
+        self.answers["us-east-1 describe-snapshots"] = {"Snapshots": [{"SnapshotId": "snap-1", "VolumeSize": 600, "State": "completed", "Tags": tags}]}
+        self.answers["us-east-1 list-rules"] = {"Rules": [{"Identifier": f"r{n}", "Status": "available", "ResourceTags": [],
+                                                           "RetentionPeriod": {"RetentionPeriodValue": 7, "RetentionPeriodUnit": "DAYS"}, **r} for n, r in enumerate(rules)]}
+        self.write("aws.json", self.answers)
+
+    def test_sweep_deletes_a_snapshot_past_its_end(self):
+        # 2026-12-30: one that nobody needed waited for a person to delete it
+        self.copy()
+        orders, text = self.sweep("--grace", "30m")
+        self.assertEqual(orders, [], "a dry run")
+        self.assertIn("would delete: aws snapshot snap-1 (snapshot of a 600 GiB disk, us-east-1, owner camp-a, expired 2027-01-15 06:00Z)", text)
+        self.assertIn("Re-run with --apply to delete the snapshots above.", text)
+        hov, sent = self.fake_hov()
+        orders, text = self.sweep("--apply", "--grace", "30m", "--tell-idle", **hov)
+        self.assertEqual((orders, sent()), ([self.GONE], 1), text)
+        back = "--profile agent ec2 restore-snapshot-from-recycle-bin --region us-east-1 --snapshot-id snap-1"
+        self.assertIn("deleted: aws snapshot snap-1", text)
+        self.assertIn("for 7 days it still bills and comes back with: ", text)
+        self.assertIn(back, text)
+        for said in ("--to abcdef12 ", f"{back} && compute-pool label aws snap-1 --owner camp-a --ttl 7d"):
+            self.assertIn(said, (self.d / "sent.log").read_text())
+        self.assertEqual(self.sweep("--apply")[0], [])
+        self.copy()
+        self.assertEqual((self.sweep("--apply", **hov)[0], sent()), ([self.GONE], 1), "only the timer's flag sends")
+
+    def test_a_snapshot_is_left_alone(self):
+        for end, more in ((NOW - 600, {}), (NOW + 60, {}), ("never", {}), (NOW - 7200, {"delete_expired_snapshots": False}), (NOW - 7200, {"state": "off"})):
+            self.copy(end, **more)
+            orders, text = self.sweep("--apply", "--grace", "30m")
+            self.assertEqual((orders, "snap-1" in text), ([], end == NOW - 600), text)
+        self.copy()
+        for meanwhile, said in (({"Tags": []}, "relabelled since the listing"), ({"Gone": True}, "gone before the delete")):
+            self.write("aws.json", self.answers)
+            orders, text = self.sweep("--apply", FAKE_AWS_MEANWHILE=json.dumps(meanwhile))
+            self.assertEqual((orders, f"kept: aws snapshot snap-1: {said}" in text), ([], True), text)
+        self.write("aws.json", self.answers)
+        self.assertIn("kept: aws snapshot snap-1: a machine image of ours uses it", self.sweep("--apply", FAKE_AWS_REFUSES="InvalidSnapshot.InUse")[1])
+        for _ in range(2):  # it may work next time, so each failure counts
+            self.assertIn("FAILED to delete aws snapshot snap-1, which still bills: An error occurred (InternalError)",
+                          self.sweep("--apply", code=1, FAKE_AWS_REFUSES="InternalError")[1])
+        text = self.sweep("--apply", code=1, FAKE_AWS_FAIL="describe-snapshots")[1]
+        self.assertIn("READ FAILED  aws: us-east-1 describe-snapshots", text)
+        self.assertNotIn("No labelled resource is past its expiry", text, "nobody looked")
+
+    def test_a_snapshot_goes_only_where_it_can_be_brought_back(self):
+        # a snapshot can carry its machine's end, copied with the tags, and be the only copy of the work
+        short = {"RetentionPeriod": {"RetentionPeriodValue": 3, "RetentionPeriodUnit": "DAYS"}}
+        some = [{"ResourceTagKey": "a", "ResourceTagValue": "b"}]
+        for rules in ((), (short,), ({"Status": "pending"},), ({"ResourceTags": some},), ({"ExcludeResourceTags": some},)):
+            self.copy(rules=rules)
+            shutil.rmtree(self.d / "state", ignore_errors=True)
+            orders, text = self.sweep("--apply", code=1)
+            self.assertEqual(orders, [], rules)
+            self.assertIn("CANNOT be deleted from here, and still bills: aws snapshot snap-1 (snapshot of a 600 GiB disk, us-east-1, owner camp-a, expired "
+                          "2027-01-15 06:00Z): not deleted, because it could not be brought back", text)
+            self.assertIn("rbin create-rule --region us-east-1 --resource-type EBS_SNAPSHOT --retention-period RetentionPeriodValue=7,RetentionPeriodUnit=DAYS", text)
+        self.assertEqual(self.sweep("--apply", FAKE_AWS_FAIL="list-rules")[0], [], "nobody knows")
+        self.copy(rules=(short, {}))
+        self.assertEqual(self.sweep("--apply")[0], [self.GONE], "the longest rule counts")
+
+    def test_a_snapshot_that_can_never_be_deleted_alerts_once_a_day(self):
+        for more, env in (({"rules": ()}, {}), ({}, {"FAKE_AWS_REFUSES": "SnapshotLocked"}), ({}, {"FAKE_AWS_FAIL": "list-rules"})):
+            shutil.rmtree(self.d / "state", ignore_errors=True)
+            self.copy(**more)
+            for hours, code in ((0, 1), (0.25, 0), (23, 0), (24.5, 1)):
+                text = self.sweep("--apply", code=code, COMPUTE_POOL_NOW=str(NOW + int(hours * 3600)), **env)[1]
+                self.assertIn("CANNOT be deleted from here, and still bills: aws snapshot snap-1", text)
+                self.assertEqual("READ FAILED  aws snap-1 (snapshot of a 600 GiB disk, owner camp-a) is past its end" in text, code == 1, text)
+        for more, code in (((), 0), (("--tell-idle",), 1), (("--tell-idle",), 0)):
+            self.sweep("--apply", *more, code=code, COMPUTE_POOL_NOW=str(NOW + 25 * 3600), **env)  # by hand, then the timer
+
+    def test_the_way_back_is_sent_again_until_it_arrives(self):
+        self.copy()
+        hov, sent = self.fake_hov()
+
+        def sweep(hours, code=0, **env):
+            return self.sweep("--apply", "--tell-idle", code=code, COMPUTE_POOL_NOW=str(NOW + int(hours * 3600)), **hov, **env)
+        orders, text = sweep(0, FAKE_HOV_FAILS="1")
+        self.assertEqual((orders, "nobody was told: locked" in text), ([self.GONE], True), text)
+        self.assertIn("no message could be sent about aws snap-1 at 2 sweeps in a row", sweep(0.25, 1, FAKE_HOV_FAILS="1")[1])
+        self.assertEqual((sweep(0.5)[0], sent()), ([], 1))
+        self.assertIn("restore-snapshot-from-recycle-bin", (self.d / "sent.log").read_text())
+        sweep(0.75)
+        self.assertEqual(sent(), 1, "once")
+        self.copy()
+        sweep(1, FAKE_HOV_FAILS="1")
+        sweep(1 + 7 * 24)
+        self.assertEqual(sent(), 1, "by then it cannot be brought back")
+
+    def test_label_moves_a_snapshots_end(self):
+        self.copy()
+        for rid, code, said in (("snap-1", 0, "labelled aws snap-1: owner camp-c, expires 2027-01-15 09:00Z, session abcdef12 kept"),
+                                ("snap-9", 1, "aws has no snapshot snap-9 in the regions it lists"), ("vol-1", 1, "is no machine's or snapshot's id")):
+            p = self.run_cli("label", "aws", rid, "--owner", "camp-c", "--ttl", "1h")
+            self.assertEqual((p.returncode, said in p.stdout + p.stderr), (code, True), p.stdout + p.stderr)
+        self.assertEqual(self.sweep("--apply")[0], [])
+
     def test_label_sets_an_end_where_sweep_keeps_it(self):
         self.venue(stop_expired=True)
 
@@ -2462,7 +2583,7 @@ class AwsListing(unittest.TestCase):
         self.assertEqual(self.rows()[0]["i-off"]["owner"], "camp-c")
         self.assertIn("aws has no machine i-gone in the regions it lists", label("i-gone", code=1))
         for rid in ("", "vol-loose", "i-old,i-spot"):
-            self.assertIn("is no machine's id", label(rid, code=1))
+            self.assertIn("is no machine's or snapshot's id", label(rid, code=1))
         self.assertIn("AccessDenied", label("i-old", code=1, FAKE_AWS_FAIL="create-tags"))
 
     def test_stamp_prints_the_tags_for_a_machine_and_its_disks(self):
@@ -2548,6 +2669,9 @@ class AwsListing(unittest.TestCase):
         for bad in ({"stop_expired": "yes"}, {"stop_expired": True, "list_adapter": None}):
             self.venue(**bad)
             self.assertIn('"stop_expired" is true or false, on a venue with a list_adapter', self.run_cli("ls").stderr)
+        for bad in ({"delete_expired_snapshots": True}, {"stop_expired": True, "delete_expired_snapshots": 1}):
+            self.venue(**bad)
+            self.assertIn('"delete_expired_snapshots" is true or false, on a venue with "stop_expired": true', self.run_cli("ls").stderr)
         self.venue(state="off", stop_expired=True)
         self.sweep("--apply")
         self.venue(state="off")

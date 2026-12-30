@@ -93,11 +93,12 @@
       "tool": "aws --profile your-agent-profile",
       "regions": ["us-east-1", "us-west-2"],
       "stop_expired": false,
+      "delete_expired_snapshots": false,
       "rents": "EC2 machines, by hand",
       "allowed": "see the venue's terms",
       "credit": [],
       "missing": [],
-      "notes": "list_adapter: ls shows machines, disks, snapshots and the bill; leave regions out to read every region. stop_expired: true lets label set an end on a machine and sweep --apply stop it past that end, never delete it"
+      "notes": "list_adapter: ls shows machines, disks, snapshots and the bill; leave regions out to read every region. stop_expired: true lets label set an end on a machine and sweep --apply stop it past that end, never delete it. delete_expired_snapshots: true, beside it, also deletes a snapshot past its own end, in regions where a Recycle Bin rule keeps deleted snapshots for 7 days"
     },
     {
       "name": "example-cloud",

@@ -13,7 +13,9 @@
                    owner and expiry written on it at create time; UNLABELLED and
                    EXPIRED rows are flagged. A venue with "list_adapter": "aws" is listed too:
                    its machines, disks and snapshots, read only. With "stop_expired": true, `label` works
-                   there and `sweep --apply` stops a machine past its end; its disks stay, and nothing is deleted
+                   there and `sweep --apply` stops a machine past its end; its disks stay. With
+                   "delete_expired_snapshots": true it also deletes a snapshot past its own end, where AWS's
+                   Recycle Bin keeps it for a week or more
   prices           the cheapest live single-GPU offers on the wired venues (vast.ai
                    on-demand and interruptible floor, Nebius preemptible spot, Azure
                    Spot and pay-as-you-go list prices per GPU, with the vCPUs each size
@@ -43,7 +45,7 @@ instances, disks and jobs; compute-pool writes pool-owner=<owner>, pool-expires=
 seconds> and pool-session=<session>. Azure carries the same three as tags, on a
 resource group made for the rental ("pool-<owner>-<expires>", listed and swept as one
 row with everything in it) or on a VM, disk, snapshot or public IP outside such a
-group. AWS carries them as tags on the machine. A Modal app carries them in its name, pool-<owner>-<expires>-s<session>, which cannot
+group. AWS carries them as tags on the machine or snapshot. A Modal app carries them in its name, pool-<owner>-<expires>-s<session>, which cannot
 change once it runs, so `label` refuses there. An owner is lowercase letters, digits and "-" (a
 campaign slug, or a session id). The session is the first 8 hex characters of the
 renting agent session's id (CLAUDE_CODE_SESSION_ID, else CODEX_COMPANION_SESSION_ID, else
@@ -131,7 +133,7 @@ NEBIUS_SESSION = "pool-session"
 MODAL_NAME = re.compile(r"pool-(.+)-(\d{10})(?:-s([0-9a-f]{8}))?")  # 10 digits: a date in a hand-made name is no expiry
 MODAL_MAX_CORES = 64  # physical cores one CPU container may ask for (docs, guide/resources, 2026-12-24)
 ADAPTERS = ("vast", "nebius", "azure", "colab", "modal", "kaggle")
-LIST_ADAPTERS = ("aws",)  # `ls` reads these. With "stop_expired": true, `label` works there too and `sweep` stops machines; it never deletes
+LIST_ADAPTERS = ("aws",)  # `ls` reads these. With "stop_expired": true, `label` works there too and `sweep` stops machines
 STATES = ("wired", "granted", "applied", "paid", "off")
 SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)([kmgt]?)(i?b)?$", re.IGNORECASE)
 SIZE_UNITS = {"": 1, "k": 2**10, "m": 2**20, "g": 2**30, "t": 2**40}
@@ -199,6 +201,8 @@ def load_pool():
             v["adapter"] = None
         if not isinstance(v.get("stop_expired", False), bool) or v.get("stop_expired") and not v.get("list_adapter"):
             raise UsageError(f"{where}: \"stop_expired\" is true or false, on a venue with a list_adapter")
+        if not isinstance(v.get("delete_expired_snapshots", False), bool) or v.get("delete_expired_snapshots") and not v.get("stop_expired"):
+            raise UsageError(f"{where}: \"delete_expired_snapshots\" is true or false, on a venue with \"stop_expired\": true")
         adapter = v.get("adapter")
         if adapter is not None and adapter not in ADAPTERS:
             raise UsageError(f"{where}: adapter must be one of {', '.join(ADAPTERS)} or null")
@@ -1143,8 +1147,40 @@ def aws_machines(venue, states, rid=None, regions=None):
     return [m for found, _ in answers for m in found], [e for _, e in answers if e]
 
 
+def aws_snapshots(venue, rid=None, regions=None):
+    """(our snapshots, errors), each as AWS has it now."""
+    def read(region):
+        try:
+            found = []
+            for item in aws_read(venue, region, *AWS_READS["Snapshots"], *(["--snapshot-ids", rid] if rid else []))["Snapshots"]:
+                owner, expires, session, _ = aws_tags(item)
+                found.append({"venue": venue["name"], "kind": "snapshot", "id": item["SnapshotId"], "where": region,
+                              "what": f"snapshot of a {item.get('VolumeSize')} GiB disk", "owner": owner, "expires": expires, "session": session})
+            return found, None
+        except RuntimeError as exc:
+            return [], None if rid and "(InvalidSnapshot.NotFound)" in str(exc) else str(exc)
+        except (LookupError, TypeError, AttributeError) as exc:
+            return [], f"{region}: unexpected answer ({type(exc).__name__}: {exc})"
+    with ThreadPoolExecutor(8) as ex:
+        answers = list(ex.map(read, regions or aws_regions(venue)))
+    return [s for found, _ in answers for s in found], [e for _, e in answers if e]
+
+
+def aws_bin_days(venue, region):
+    """How many days the region's Recycle Bin keeps any snapshot that is deleted; 0 without a rule for all of them."""
+    days = [0]
+    for rule in aws_order(venue, region, "rbin", "list-rules", "--resource-type", "EBS_SNAPSHOT")["Rules"]:
+        rule = aws_order(venue, region, "rbin", "get-rule", "--identifier", rule["Identifier"])
+        if rule["Status"] == "available" and not rule.get("ResourceTags") and not rule.get("ExcludeResourceTags"):
+            days.append(rule["RetentionPeriod"]["RetentionPeriodValue"])  # DAYS is the only unit AWS has
+    return max(days)
+
+
+AWS_NEVER = re.compile(r"\((UnsupportedOperation|OperationNotPermitted|UnauthorizedOperation|AccessDenied\w*|SnapshotLocked)\)")
+
+
 class CannotStop(RuntimeError):
-    """No later sweep could stop this machine either."""
+    """No later sweep could stop this machine, or delete this snapshot, either."""
 
 
 def aws_order(venue, region, *args):
@@ -1152,7 +1188,7 @@ def aws_order(venue, region, *args):
     try:
         return aws_read(venue, region, *args)
     except RuntimeError as exc:
-        if re.search(r"\((UnsupportedOperation|OperationNotPermitted|UnauthorizedOperation|AccessDenied\w*)\)", str(exc)):
+        if AWS_NEVER.search(str(exc)):
             raise CannotStop(str(exc).rstrip(".")) from exc
         raise
 
@@ -2891,14 +2927,18 @@ def _label_modal(venue, args, owner, expires):
 
 
 def _label_aws(venue, args, owner, expires):
-    if not re.fullmatch(r"i-\w+", args.id):
-        return 1, None, f"label failed: {args.id!r} is no machine's id (i-0123abcd...)"
+    copy = args.id.startswith("snap-")
+    if not re.fullmatch(r"(i|snap)-\w+", args.id):
+        return 1, None, f"label failed: {args.id!r} is no machine's or snapshot's id (i-0123abcd..., snap-0123abcd...)"
+
+    def read(regions=None):
+        return aws_snapshots(venue, args.id, regions) if copy else aws_machines(venue, AWS_LIVE, args.id, regions)
     try:
-        found, errors = aws_machines(venue, AWS_LIVE, args.id)
+        found, errors = read()
     except RuntimeError as exc:
         found, errors = [], [str(exc)]
     if not found:
-        return 1, None, f"label failed: {'; '.join(errors) or venue['name'] + ' has no machine ' + args.id + ' in the regions it lists'}"
+        return 1, None, f"label failed: {'; '.join(errors) or venue['name'] + (' has no snapshot ' if copy else ' has no machine ') + args.id + ' in the regions it lists'}"
     m = found[0]
     tags = azure_tags(owner, expires, m["session"] or session_token())  # one made by hand carries no session yet, and a message needs one
     rc, out, err = run(tool_argv(venue) + ["ec2", "create-tags", "--resources", args.id, "--tags",
@@ -2906,7 +2946,7 @@ def _label_aws(venue, args, owner, expires):
     if rc != 0:
         return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
     for _ in range(5):  # AWS can show the old tag for a moment, and a sweep that waits for this lock would go by it
-        seen, _ = aws_machines(venue, AWS_LIVE, args.id, [m["where"]])
+        seen, _ = read([m["where"]])
         if not seen or seen[0]["expires"] == expires:
             break
         time.sleep(LOOK_GAP / 20)
@@ -3256,6 +3296,114 @@ def stop_expired(did, venues, only, grace, apply):
     return errors
 
 
+BIN_DAYS = 7  # a snapshot is deleted by itself only where AWS keeps it at least this long afterwards
+
+
+def delete_copies(did, venues, only, grace, apply):
+    """Errors; `did` gets what was found and done. On the venues with "delete_expired_snapshots", a snapshot `grace` past its own end is
+    deleted, if the region's Recycle Bin keeps it for BIN_DAYS: a snapshot can carry the end of the machine it was made from, copied with
+    its tags, and be the only copy of the work. On 2026-12-30 one that nobody needed waited for a person to delete it."""
+    errors, orders, days = [], 0, {}
+    for v in stop_venues(venues, only):
+        if not v.get("delete_expired_snapshots"):
+            continue
+        try:
+            rows, failed = aws_snapshots(v)
+        except ODD as exc:
+            rows, failed = [], [str(exc) or type(exc).__name__]
+        errors += [f"{v['name']}: {e}" for e in failed]
+        for r in rows:
+            if r["owner"] is None or r["expires"] is None or r["expires"] > now():
+                continue
+            if r["expires"] + grace > now():
+                did["in_grace"].append(r)
+                continue
+            did["past"].append(r)
+            if not apply:
+                continue
+            if orders:
+                time.sleep(0.5)  # as between two deletes: room for `label`
+            orders += 1
+            try:
+                with label_lock():
+                    current, failed = aws_snapshots(v, r["id"], [r["where"]])
+                    if failed:
+                        raise RuntimeError(f"re-check failed, not deleted: {failed[0]}")
+                    if not current:
+                        did["kept"].append({**r, "result": "gone before the delete"})
+                        continue
+                    if (current[0]["owner"], current[0]["expires"]) != (r["owner"], r["expires"]):
+                        did["kept"].append({**r, "result": "relabelled since the listing"})
+                        continue
+                    if (v["name"], r["where"]) not in days:
+                        days[v["name"], r["where"]] = aws_bin_days(v, r["where"])
+                    r["bin_days"] = days[v["name"], r["where"]]
+                    if r["bin_days"] < BIN_DAYS:
+                        raise CannotStop(f"not deleted, because it could not be brought back: no Recycle Bin rule in {r['where']} keeps every deleted snapshot for "
+                                           f"{BIN_DAYS} days. To add one: {v['tool']} rbin create-rule --region {r['where']} --resource-type EBS_SNAPSHOT "
+                                           f"--retention-period RetentionPeriodValue={BIN_DAYS},RetentionPeriodUnit=DAYS")
+                    rc, _, err = run(tool_argv(v) + ["ec2", "delete-snapshot", "--snapshot-id", r["id"], "--region", r["where"]])
+            except CannotStop as exc:
+                did["cannot"].append({**r, "result": str(exc)})
+                continue
+            except ODD as exc:
+                did["failed"].append({**r, "result": str(exc) or type(exc).__name__})
+                continue
+            if rc != 0:
+                key = "kept" if "(InvalidSnapshot.InUse)" in err else "cannot" if AWS_NEVER.search(err) else "failed"
+                did[key].append({**r, "result": "a machine image of ours uses it" if key == "kept" else last_line(err) or f"exit {rc}"})
+                continue
+            r["restore"] = (f"{v['tool']} ec2 restore-snapshot-from-recycle-bin --region {r['where']} --snapshot-id {r['id']} && "  # with a new end, or the next sweep deletes it again
+                            f"compute-pool label {r['venue']} {r['id']} --owner {r['owner'] if OWNER.fullmatch(r['owner']) else 'restored'} --ttl 7d")
+            did["deleted"].append(r)
+    return errors
+
+
+def tell_copies(did, send):
+    """Errors: a snapshot that can never be deleted here, once a day. With `send`, the chat of each deleted one gets the command that
+    brings it back, and a message that could not be sent goes again at the next sweeps while AWS still keeps the snapshot."""
+    kept, t, errors = sets.root().parent / "aws-copies.json", int(now()), []
+    try:
+        before = json.loads(kept.read_text(encoding="utf-8"))
+        said = {k: at for k, at in before["said"].items() if t - at < 86400}
+        mail = {k: m for k, m in before["mail"].items() if m["until"] > t}
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        said, mail = {}, {}
+    was = json.dumps([said, mail])
+
+    def keep():
+        nonlocal was
+        if json.dumps([said, mail]) != was:
+            was = json.dumps([said, mail])
+            try:
+                sets.write_json(kept, {"said": said, "mail": mail})
+            except OSError as exc:
+                errors.append(f"{kept} cannot be written, so what was said about AWS snapshots is not remembered: {exc}")
+    for r in did["cannot"]:
+        key = f"{r['venue']} {r['id']}{'' if send else ' by hand'}"  # a sweep by hand must not use up the timer's alert
+        if key not in said:
+            said[key] = t
+            errors.append(f"{r['venue']} {r['id']} ({r['what']}, owner {r['owner']}) is past its end and still bills: {r['result']}")
+    if send:
+        rows = {f"{r['venue']} {r['id']}": r for r in did["deleted"] if r["session"]}
+        for key, r in rows.items():
+            mail[key] = {"to": r["session"], "until": t + r["bin_days"] * 86400, "times": 0, "subject": f"Your AWS snapshot {r['id']} was past its end and is deleted",
+                         "text": f"The clean-up deleted {key} ({r['what']}, {r['where']}, owner {r['owner']}), which was to end at {iso(r['expires'])}. AWS keeps it until "
+                                 f"{iso(t + r['bin_days'] * 86400)}. If you still need it, bring it back with a new end: {r['restore']}. This message is automatic and needs no answer."}
+        keep()  # before the first send, or a sweep that is cut off there loses the others
+        for key, m in list(mail.items()):
+            stored, unread = tell_chat(m["to"], m["subject"], m["text"])
+            if key in rows:
+                rows[key].update(told=unread is None, untold=unread and f"nobody was told: {unread}")
+            if stored:
+                del mail[key]
+            else:
+                m["times"] += 1
+                errors += unsendable(key, m["times"], unread)
+    keep()
+    return errors
+
+
 def unsendable(what, times, why):
     """An error at the second sweep in a row that could not send a message, and then once a day while it lasts."""
     return [f"no message could be sent about {what} at {times} sweeps in a row: {why}"] if times % 96 == 2 else []
@@ -3376,6 +3524,16 @@ def cmd_sweep(args):
     except ODD as exc:  # what was destroyed must still be reported
         errors.append(f"machines that are only stopped could not all be looked at: {type(exc).__name__}: {exc}")
         inventory_complete = False
+    copies = report["copies"] = {k: [] for k in ("past", "in_grace", "deleted", "kept", "failed", "cannot")}
+    try:
+        unread = delete_copies(copies, venues, args.venue, grace, args.apply)
+        errors += unread
+        inventory_complete = inventory_complete and not unread
+        if args.apply:
+            errors += tell_copies(copies, send=args.tell_idle)
+    except ODD as exc:
+        errors.append(f"snapshots past their end could not all be looked at: {type(exc).__name__}: {exc}")
+        inventory_complete = False
     # after the deletes: reading a bill can take minutes, and must not hold one up
     report["credit_low"] = []
     try:
@@ -3395,7 +3553,7 @@ def cmd_sweep(args):
     if args.json:
         print(json.dumps(report, indent=1))
     else:
-        if inventory_complete and not (expired or in_grace or with_keeper or stops["past"] or stops["in_grace"]):
+        if inventory_complete and not (expired or in_grace or with_keeper or stops["past"] or stops["in_grace"] or copies["past"] or copies["in_grace"]):
             print("No labelled resource is past its expiry.")
         for r in with_keeper:
             print(f"left to its set's keeper: {r['venue']} {r['kind']} {r['id']} ({r['what']}, set {r['set']}, expired {iso(r['expires'])})")
@@ -3436,16 +3594,32 @@ def cmd_sweep(args):
         for r in stops["ends_late"]:
             print(f"ends late: {r['venue']} {r['kind']} {r['id']} ({r['what']}, owner {r['owner']}) runs until {iso(r['expires'])}, "
                   f"{span(r['expires'] - now())} from now" + (f", told chat {r['session']}" if r.get("told") else f", {r['untold']}" if r.get("untold") else "" if r["session"] else ", and its tags name no chat"))
+        for r in copies["past"] if not args.apply else ():
+            print(f"would delete: {r['venue']} snapshot {r['id']} ({r['what']}, {r['where']}, owner {r['owner']}, expired {iso(r['expires'])})")
+        for r in copies["in_grace"]:
+            print(f"inside the {args.grace} grace, left for now: {r['venue']} snapshot {r['id']} ({r['what']}, owner {r['owner']}, "
+                  f"expired {iso(r['expires'])}, deleted from {iso(r['expires'] + grace)})")
+        for r in copies["deleted"]:
+            print(f"deleted: {r['venue']} snapshot {r['id']} ({r['what']}, {r['where']}, owner {r['owner']}, expired {iso(r['expires'])}); for {r['bin_days']} days it "
+                  f"still bills and comes back with: {r['restore']}" + (f"; told chat {r['session']}" if r.get("told") else f"; {r['untold']}" if r.get("untold") else ""))
+        for r in copies["kept"]:
+            print(f"kept: {r['venue']} snapshot {r['id']}: {r['result']}")
+        for r in copies["cannot"]:
+            print(f"CANNOT be deleted from here, and still bills: {r['venue']} snapshot {r['id']} ({r['what']}, {r['where']}, owner {r['owner']}, "
+                  f"expired {iso(r['expires'])}): {r['result']}")
+        for r in copies["failed"]:
+            print(f"FAILED to delete {r['venue']} snapshot {r['id']}, which still bills: {r['result']}", file=sys.stderr)
         for r in report["credit_low"]:
             print(f"{'paged: ' if r['paged'] else ''}{r['text']}")
         for r in report["idle"]:
             print(f"idle at this look: {r['venue']} {r['id']} ({r['what']}, owner {r['owner']}, ${r['usd_per_hour'] or 0:.2f}/h)"
                   + (f", told chat {r['session']}" if r.get("told") else f", {r['untold']}" if r.get("untold") else ""))
-        if (expired or stops["past"]) and not args.apply:
-            print("Dry run. Re-run with --apply to " + " and to ".join(["destroy the rows above"] * bool(expired) + ["stop the machines above"] * bool(stops["past"])) + ".")
+        if (expired or stops["past"] or copies["past"]) and not args.apply:
+            print("Dry run. Re-run with --apply to " + " and to ".join(["destroy the rows above"] * bool(expired) + ["stop the machines above"] * bool(stops["past"])
+                                                                       + ["delete the snapshots above"] * bool(copies["past"])) + ".")
         for e in errors:
             print(f"READ FAILED  {e}", file=sys.stderr)
-    return 1 if errors or report["failed"] or stops["failed"] else 0
+    return 1 if errors or report["failed"] or stops["failed"] or copies["failed"] else 0
 
 
 def _job_venues(only=None):
@@ -4312,7 +4486,7 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--kind", choices=("instance", "disk"), default="instance",
                    help="Nebius only; an Azure id (group or resource) names its own kind")
     s.set_defaults(fn=cmd_label)
-    s = sub.add_parser("sweep", help="resources past their own expiry label; --apply destroys them, or on AWS stops them")
+    s = sub.add_parser("sweep", help="resources past their own expiry label; --apply destroys them, or on AWS stops machines and deletes snapshots")
     s.add_argument("--venue")
     s.add_argument("--apply", action="store_true")
     s.add_argument("--grace", default="0", help="leave a resource alone until this long past its expiry "
