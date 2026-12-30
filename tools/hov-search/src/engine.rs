@@ -2207,20 +2207,21 @@ pub fn gemini_key_file() -> Option<String> {
     first_config_line(&fs::read_to_string(path).ok()?)
 }
 
-/// The model `embed` uses when none is named: the stored one, unless it belongs to the other side.
-/// A configured local server means Google is out, whatever made the stored vectors.
+/// The model `embed` uses when none is named: the one of `cards.vec`, or else of a half-built
+/// `cards.vec.next` (`stored`, in that order), unless it belongs to the other side. A configured
+/// local server means Google is out, whatever made the stored vectors.
 pub fn default_embed_model(
     provider: Option<&str>,
     endpoint: Option<&str>,
-    stored: Option<&str>,
+    stored: &[String],
     has_gemini_key_file: bool,
 ) -> String {
     let is_google = |m: &str| EmbedProvider::detect(None, "", m) == EmbedProvider::Gemini;
     let google = match (provider, endpoint) {
-        (None, None) => has_gemini_key_file || stored.is_some_and(is_google),
+        (None, None) => has_gemini_key_file || stored.first().is_some_and(|m| is_google(m)),
         (p, ep) => EmbedProvider::detect(p, ep.unwrap_or(""), "") == EmbedProvider::Gemini,
     };
-    match stored.filter(|m| is_google(m) == google) {
+    match stored.iter().find(|m| is_google(m) == google) {
         Some(m) => m.to_string(),
         None if google => "gemini-embedding-2".to_string(),
         None => "local-embed".to_string(),
@@ -2751,8 +2752,13 @@ mod tests {
             (Some("openai"), None, Some("qwen"), true, "qwen"),
             (Some("openai"), None, Some(gem), true, "local-embed"),
         ] {
-            assert_eq!(default_embed_model(prov, ep, stored, key), want, "{prov:?} {ep:?} {stored:?} {key}");
+            let stored: Vec<String> = stored.iter().map(|m: &&str| m.to_string()).collect();
+            assert_eq!(default_embed_model(prov, ep, &stored, key), want, "{prov:?} {ep:?} {stored:?} {key}");
         }
+        // A change from Google to a local model that is half built goes on with that model.
+        let half = [gem.to_string(), "qwen".to_string()];
+        assert_eq!(default_embed_model(None, local, &half, true), "qwen");
+        assert_eq!(default_embed_model(None, None, &half, true), gem);
     }
 
     #[test]

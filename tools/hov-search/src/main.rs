@@ -1007,22 +1007,24 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
             json,
         } => {
             let resolved_ep = resolve_embed_endpoint(endpoint.as_deref());
-            let existing_hdr = vectors::CardVectorIndex::read_header(&index_dir.join("cards.vec"))
-                .ok()
-                .flatten();
+            let stored: Vec<String> = ["cards.vec", "cards.vec.next"]
+                .iter()
+                .filter_map(|f| vectors::CardVectorIndex::read_header(&index_dir.join(f)).ok().flatten())
+                .map(|h| h.model)
+                .collect();
             let mdl = model.or_else(|| env::var("HOV_EMBED_MODEL").ok()).unwrap_or_else(|| {
                 default_embed_model(
                     provider.as_deref(),
                     resolved_ep.as_deref(),
-                    existing_hdr.as_ref().map(|h| h.model.as_str()),
+                    &stored,
                     gemini_key_file().is_some(),
                 )
             });
-            let prov = EmbedProvider::detect(
-                provider.as_deref(),
-                resolved_ep.as_deref().unwrap_or(""),
-                &mdl,
-            );
+            // With a server configured its address decides, whatever name it serves a model under.
+            let prov = match (&provider, &resolved_ep) {
+                (None, Some(ep)) => EmbedProvider::detect(None, ep, ""),
+                _ => EmbedProvider::detect(provider.as_deref(), "", &mdl),
+            };
             let api_key = resolve_embed_api_key(prov, None);
             let qpref = if no_query_prefix {
                 Some("")
