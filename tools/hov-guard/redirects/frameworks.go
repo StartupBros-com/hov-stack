@@ -164,6 +164,11 @@ func (d *decider) framework(run running, written, env string, input shellInputDa
 	hosted := hostedURL(written) || hostedURL(env) && !databaseURL.MatchString(written)
 	live := atProduction(written) || program == "gitlab-rails" // which comes with a GitLab server only
 	tests := (atTests.MatchString(written) || atTests.MatchString(env)) && !hosted && !dyno && (!away || byEnvironment.MatchString(program))
+	from := ""
+	if !live && !tests && !away && !hosted {
+		is := d.frameworkEnv(run.cwd, program, strings.Join([]string{d.typed, written, env}, "\n"))
+		hosted, from = is.far && !is.near, is.from
+	}
 	if !live && (tests || !away && !hosted && !atProduction(env)) {
 		return
 	}
@@ -178,6 +183,9 @@ func (d *decider) framework(run running, written, env string, input shellInputDa
 		where = "it would run on another machine"
 	case hosted && !live:
 		where = "the address it is given is on another machine"
+		if from != "" {
+			where = "its database is on another machine (" + from + ")"
+		}
 	}
 	if start := consoles[program]; start != "" && slices.ContainsFunc(args, func(arg string) bool { return slices.Contains(strings.Split(start, "|"), arg) }) {
 		if call, does := emptied(strings.Join(args, " ")+"\n"+input.text(), program != "artisan", func(file string) []string { return d.sqlTexts(run.cwd, file) }); does != sqlNoLoss && !(slices.Contains(args, "--sandbox") || slices.Contains(args, "-s") && !slices.ContainsFunc(args, func(arg string) bool { return arg == "runner" || arg == "r" })) {
