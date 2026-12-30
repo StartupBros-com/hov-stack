@@ -233,13 +233,14 @@ class ComputePoolCLI(unittest.TestCase):
     def write_registry(self):
         self.write("pool.json", self.registry)
 
-    def run_cli(self, *args, env=None, merged=False):
+    def run_cli(self, *args, env=None, merged=False, redirect=None):
         e = {"PATH": os.environ["PATH"], "HOME": str(self.d), "FAKE_DIR": str(self.d),
              "COMPUTE_POOL_FILE": str(self.d / "pool.json"), "COMPUTE_POOL_NOW": str(NOW),
              "COMPUTE_POOL_LOCK": str(self.d / "label.lock"),
              "COMPUTE_POOL_NEBIUS_SPOT_URL": (self.d / "spot.json").as_uri()}
         e.update(env or {})
-        return subprocess.run([str(CLI), *args], check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merged else subprocess.PIPE,
+        argv = ["bash", "-c", f'"$@" {redirect}', "bash", str(CLI), *args] if redirect else [str(CLI), *args]
+        return subprocess.run(argv, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merged else subprocess.PIPE,
                               text=True, env=e, timeout=60)
 
     def calls(self):
@@ -1387,7 +1388,7 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertIn("this chat has rented for about $24 on vast.ai in the last 24 hours. Before you rent more", p.stderr, "its own, whatever it called them")
         for why, rows in (("under $20", [(ago, 0.8, "d37d5842", "camp-a") for ago in day]),
                           ("older than a day", [(ago + 85500, 50.0, "d37d5842", "camp-a") for ago in day]),
-                          ("one look after a long gap stands for half an hour, not for the gap", [(80000, 25.0, "d37d5842", "camp-a"), (60, 25.0, "d37d5842", "camp-a")]),
+                          ("one look after a long gap stands for 20 minutes, not for the gap", [(80000, 25.0, "d37d5842", "camp-a"), (60, 25.0, "d37d5842", "camp-a")]),
                           ("nothing written down", [])):
             with self.subTest(why):
                 p = self.run_cli(*stamp, env=self.looks(*rows))
@@ -1403,6 +1404,14 @@ class ComputePoolCLI(unittest.TestCase):
         env = self.looks(*[(ago, 1.0, "d37d5842", "squares") for ago in range(900, 86400, 900)])
         p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h", "--venue", "vast", env=env, merged=True)
         self.assertEqual(p.stdout, f"owner=camp-a;expires={NOW + 3600};.s-d37d5842\n")
+        for why, end in (("stderr is closed", "2>&-"), ("stderr is full", "2>/dev/full"), ("nobody reads stderr", "2> >(exec true)")):
+            with self.subTest(why):
+                p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h", "--venue", "vast", env=env, redirect=end)
+                self.assertEqual((p.returncode, p.stdout), (0, f"owner=camp-a;expires={NOW + 3600};.s-d37d5842\n"))
+        log = self.d / "state/compute-pool/use/2027-01.jsonl"
+        log.write_bytes(b"\xff\xfe\n[1]\n3\n" + json.dumps({"t": NOW, "session": "d37d5842", "owner": "camp-a", "usd_h": 10 ** 400}).encode() + b"\n" + log.read_bytes())
+        p = self.run_cli("stamp", "--owner", "camp-a", "--ttl", "1h", "--venue", "vast", env=env)
+        self.assertEqual((p.returncode, p.stdout), (0, f"owner=camp-a;expires={NOW + 3600};.s-d37d5842\n"), "a broken record costs nobody a label")
 
     def test_prices_merges_vast_searches_that_return_different_machines(self):
         # vast answers each search with a different subset of machines: here only the fourth
