@@ -246,7 +246,7 @@ pub fn run_doctor(index_dir: &Path, archive_dir: &Path) -> DoctorReport {
                 if endpoint.is_some() { "configured" } else { "unset" }
             ),
             remediation: Some(
-                "Optional: set HOV_EMBED_ENDPOINT and run `hov-search embed` to unlock --hybrid RRF search"
+                "Optional: to match by meaning too, set up a local server or a Google key (hov-search README, \"Matching by meaning\") and run `hov-search embed`"
                     .to_string(),
             ),
         });

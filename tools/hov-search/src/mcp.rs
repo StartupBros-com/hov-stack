@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::db::parse_time_arg;
+use crate::db::{parse_time_arg, TIME_FORMS};
 use crate::engine::{SearchEngine, SearchRequest, SessionsRequest};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -267,14 +267,8 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
                     .into_iter()
                     .chain(str_or_vec(args.get("workspaces")))
                     .collect(),
-                since: args
-                    .get("since")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| parse_time_arg(s, now_secs, false)),
-                until: args
-                    .get("until")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| parse_time_arg(s, now_secs, true)),
+                since: time_bound(args, "since", now_secs)?,
+                until: time_bound(args, "until", now_secs)?,
                 exclude_sessions: str_or_vec(args.get("exclude_session")),
                 keep_own_session: args
                     .get("keep_own_session")
@@ -343,14 +337,8 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
         "sessions" => {
             let agent = args.get("agent").and_then(|v| v.as_str());
             let workspace = args.get("workspace").and_then(|v| v.as_str());
-            let since = args
-                .get("since")
-                .and_then(|v| v.as_str())
-                .and_then(|s| parse_time_arg(s, now_secs, false));
-            let until = args
-                .get("until")
-                .and_then(|v| v.as_str())
-                .and_then(|s| parse_time_arg(s, now_secs, true));
+            let since = time_bound(args, "since", now_secs)?;
+            let until = time_bound(args, "until", now_secs)?;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
             let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let (total, sessions) = engine.sessions(&SessionsRequest {
@@ -391,6 +379,22 @@ fn dispatch_op(engine: &mut SearchEngine, op: &str, args: &Value) -> Result<Valu
     }
 }
 
+/// A `since` or `until` argument; blank means none. One that cannot be read is an error: dropping it
+/// would search every date.
+fn time_bound(args: &Value, name: &str, now_secs: i64) -> Result<Option<i64>, String> {
+    let raw = match args.get(name) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(other) => other.to_string(),
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    parse_time_arg(&raw, now_secs, name == "until")
+        .map(Some)
+        .ok_or_else(|| format!("cannot parse {name} {raw:?} ({TIME_FORMS})"))
+}
+
 fn str_or_vec(val: Option<&Value>) -> Vec<String> {
     match val {
         Some(Value::String(s)) if !s.trim().is_empty() => vec![s.clone()],
@@ -417,7 +421,7 @@ fn mcp_tool_definitions() -> Value {
                     "group_by": { "type": "string", "enum": ["session", "file", "doc"], "default": "session" },
                     "agent": { "type": "string", "description": "Filter by originating agent (claude, codex, antigravity, cursor, pi, omp, factory, grok, opencode)" },
                     "workspace": { "type": "string", "description": "Substring filter on session working directory" },
-                    "since": { "type": "string", "description": "Lower time bound (YYYY-MM-DD, ISO-8601, 7d, 24h, today, yesterday)" },
+                    "since": { "type": "string", "description": "Lower time bound (YYYY-MM-DD, YYYY-MM-DDTHH:MM, ISO-8601, 7d, 24h, today, yesterday)" },
                     "until": { "type": "string", "description": "Upper time bound" },
                     "days": { "type": "integer", "description": "Shorthand for last N days" },
                     "fields": { "type": "string", "description": "Optional field preset ('minimal', 'summary') or comma-separated list" },
@@ -489,4 +493,20 @@ fn mcp_tool_definitions() -> Value {
             }
         }
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_date_is_an_error_and_never_every_date() {
+        let args = json!({ "since": "last tuesday", "until": "2026-12-24T03:01", "blank": "", "none": null, "n": 1_700_000_000 });
+        assert!(time_bound(&args, "since", 0).unwrap_err().contains("last tuesday"));
+        assert_eq!(time_bound(&args, "until", 0).unwrap(), Some(1_798_081_319));
+        for unset in ["blank", "none", "absent"] {
+            assert_eq!(time_bound(&args, unset, 0).unwrap(), None, "{unset}");
+        }
+        assert_eq!(time_bound(&args, "n", 0).unwrap(), Some(1_700_000_000));
+    }
 }

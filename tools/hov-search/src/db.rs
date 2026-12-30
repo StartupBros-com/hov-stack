@@ -878,6 +878,58 @@ fn stream_filter_sql(
     (where_sql, bind)
 }
 
+/// What an unreadable time argument's error offers instead.
+pub const TIME_FORMS: &str =
+    "use YYYY-MM-DD, YYYY-MM-DDTHH:MM, ISO-8601, 7d, 24h, now, today or yesterday";
+
+/// The clock part of a time argument, as (hours, minutes, seconds) to add to midnight UTC: an offset
+/// moves the hours and minutes, so they can leave 0..24 and 0..60. A clock with no seconds covers its
+/// whole minute, as a date with no clock covers its whole day. Anything it cannot read is `None`, never
+/// the whole day.
+fn parse_clock(raw: &str, end: bool) -> Option<(i64, i64, i64)> {
+    let two = |t: &str, max: i64| -> Option<i64> {
+        if t.len() != 2 || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        t.parse::<i64>().ok().filter(|n| *n <= max)
+    };
+    let rest = raw.strip_prefix(['T', 't', ' '])?;
+    let zone_at = rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len());
+    let (clock, zone) = rest.split_at(zone_at);
+    let mut parts = clock.trim_end().split(':');
+    let hh = two(parts.next()?, 23)?;
+    let mm = two(parts.next()?, 59)?;
+    let ss = match parts.next() {
+        Some(sec) => {
+            let (whole, frac) = sec.split_once('.').unwrap_or((sec, "0"));
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            two(whole, 60)?
+        }
+        None if end => 59,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    if zone.is_empty() || zone.eq_ignore_ascii_case("z") {
+        return Some((hh, mm, ss));
+    }
+    let (sign, off) = zone.split_at(1);
+    if !matches!(sign, "+" | "-") {
+        return None;
+    }
+    let (oh, om) = match off.len() {
+        2 => (two(off, 23)?, 0),
+        4 => (two(&off[..2], 23)?, two(&off[2..], 59)?),
+        5 if off.as_bytes()[2] == b':' => (two(&off[..2], 23)?, two(&off[3..], 59)?),
+        _ => return None,
+    };
+    let sign = if sign == "+" { -1 } else { 1 };
+    Some((hh + sign * oh, mm + sign * om, ss))
+}
+
 /// Parse ISO-8601 UTC timestamp, `YYYY-MM-DD`, or relative (`7d`, `24h`, `30m`, `today`, `yesterday`)
 /// into Unix epoch seconds.
 pub fn parse_time_arg(raw: &str, now_secs: i64, end_of_day: bool) -> Option<i64> {
@@ -917,18 +969,17 @@ pub fn parse_time_arg(raw: &str, now_secs: i64, end_of_day: bool) -> Option<i64>
             }
         }
     }
-    // ISO-8601: YYYY-MM-DD[THH:MM:SS[.fff][Z]]
+    // ISO-8601: YYYY-MM-DD[(T| )HH:MM[:SS[.fff]][Z|+HH:MM|-HH:MM]]
     let bytes = s.as_bytes();
     if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
         let yr: i64 = s[0..4].parse().ok()?;
         let mo: i64 = s[5..7].parse().ok()?;
         let dy: i64 = s[8..10].parse().ok()?;
-        let (hh, mm, ss) = if s.len() >= 19 && (bytes[10] == b'T' || bytes[10] == b' ') {
-            (
-                s[11..13].parse::<i64>().ok()?,
-                s[14..16].parse::<i64>().ok()?,
-                s[17..19].parse::<i64>().ok()?,
-            )
+        if !(1..=12).contains(&mo) || !(1..=31).contains(&dy) {
+            return None;
+        }
+        let (hh, mm, ss) = if s.len() > 10 {
+            parse_clock(&s[10..], end_of_day)?
         } else if end_of_day {
             (23, 59, 59)
         } else {
@@ -957,6 +1008,36 @@ mod tests {
         }
         assert!(parse_time_arg("9999999999999999d", 1_000_000, false).is_some());
         assert_eq!(parse_time_arg("2d", 1_000_000, false), Some(1_000_000 - 2 * 86_400));
+    }
+
+    #[test]
+    fn a_clock_is_honoured_or_refused_and_never_read_as_the_whole_day() {
+        let at = |raw: &str| parse_time_arg(raw, 0, false);
+        let until = |raw: &str| parse_time_arg(raw, 0, true);
+        let t = at("2026-12-24T02:49:00Z").unwrap();
+        for raw in [
+            "2026-12-24T02:49",
+            "2026-12-24 02:49",
+            "2026-12-24T02:49Z",
+            "2026-12-24T02:49:00",
+            "2026-12-24T02:49:00.123Z",
+            "2026-12-24T02:49:00+00:00",
+            "2026-12-23T21:49-05:00",
+            "2026-12-23T21:49:00-0500",
+            "2026-12-24T08:19+05:30",
+        ] {
+            assert_eq!(at(raw), Some(t), "{raw}");
+        }
+        assert_eq!(until("2026-12-24T02:49"), Some(t + 59));
+        assert_eq!(until("2026-12-24T02:49:00Z"), Some(t));
+        assert_eq!(until("2026-12-24"), at("2026-12-24").map(|d| d + 86_399));
+        for raw in [
+            "2026-12-24T", "2026-12-24T02", "2026-12-24T2:49", "2026-12-24T25:00", "2026-12-24T02:61",
+            "2026-12-24T02:49:", "2026-12-24T02:49:00.", "2026-12-24T02:49:00:00", "2026-12-24T02:49 PM",
+            "2026-12-24T02:49+5", "2026-12-24T02:49ZZ", "2026-12-24x", "2026-13-01", "2026-12-00",
+        ] {
+            assert_eq!(at(raw), None, "{raw}");
+        }
     }
 
     #[test]

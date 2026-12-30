@@ -21,7 +21,7 @@ Built directly on top of the existing compressed zstd archive (`~/.local/share/s
    - Linear-time Rust `regex` secret redaction (no catastrophic backtracking).
 5. **Zero-copy `mmap` + AVX-VNNI/AVX2/NEON compact int8 card vectors (`src/vectors.rs`)**
    - Memory-maps `cards.vec` (`HOVVEC02`, quantized `i8`, storing provider, model, dim, and query instruction prefix) via `memmap2` with exact multi-threaded SIMD `dot_i8` + bounded min-heap top-K cosine scan + weighted Reciprocal Rank Fusion (default `k=30`, `sem_weight=0.35`), supporting both OpenAI-compatible `/v1/embeddings` (with persistent HTTP/TLS keep-alive pooling) and native Google Gemini (`RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY` + Matryoshka `--dim`).
-   - Auto-enables hybrid retrieval once `cards.vec` covers >= 80% of `file_cards` and an embedding endpoint (`HOV_EMBED_ENDPOINT` or `~/.config/hov-search/endpoint`) is configured, with overlapped query embedding, `--lexical` opt-out, crash-safe zero-clone checkpointing, PID lockfile, and automatic 4s fail-open lexical fallback.
+   - Auto-enables hybrid retrieval once `cards.vec` covers >= 80% of `file_cards` and an embedding endpoint (`HOV_EMBED_ENDPOINT` or `~/.config/hov-search/endpoint`) or, for vectors made by Google, its key is configured, with overlapped query embedding, `--lexical` opt-out, crash-safe zero-clone checkpointing, PID lockfile, and automatic 4s fail-open lexical fallback.
 6. **Resident stdio & MCP server (`src/mcp.rs`)**
    - `hov-search serve --stdio` (JSON-lines RPC) and `hov-search serve --stdio --mcp` (standard MCP JSON-RPC 2.0 exposing `hov_search`, `hov_show`, `hov_sessions`, `hov_timeline`, `hov_stats`, `hov_status`).
 
@@ -58,12 +58,32 @@ hov-search doctor --json
 # Resident MCP server (for Claude Code, Antigravity, Cursor, Codex)
 hov-search serve --stdio --mcp
 
-# Optional: build/update compact int8 card vectors (OpenAI-compatible local server OR Google Gemini API)
-hov-search embed --endpoint http://127.0.0.1:8080/v1/embeddings --model local-embed
-GEMINI_API_KEY=... hov-search embed --provider gemini --model gemini-embedding-2 --dim 1024
+# Optional: match by meaning too (see below)
+hov-search embed
 ```
 
-`embed` rewrites `cards.vec` only when cards changed. A new file stores at most 1,024 numbers a card, and later runs keep the length the file has. `--dim` with a smaller number cuts the stored vectors in place without calling the model; a larger one embeds every card again. An OpenAI-compatible server's key comes from `HOV_EMBED_API_KEY` or `~/.config/hov-search/key`.
+## Matching by meaning (optional)
+
+Word search needs none of this. With an embedding model, `search` also finds sessions that say the same thing in other words. `embed` turns a short card of each session (its folder, first request, a few follow-ups and how it ended, about 1,400 characters, with credentials masked) into numbers and stores them in `cards.vec`. Search uses them once 80% of the sessions have them. `session-search.timer` keeps them up to date.
+
+**A model on this computer or your network** (any server with an OpenAI-compatible `/v1/embeddings`). With [Ollama](https://ollama.com/download):
+
+```bash
+ollama pull qwen3-embedding:0.6b
+mkdir -p ~/.config/hov-search
+echo http://127.0.0.1:11434/v1/embeddings > ~/.config/hov-search/endpoint
+hov-search embed --model qwen3-embedding:0.6b
+```
+
+Without a graphics card or an Apple chip this is slow at first: a busy laptop (Intel i7-12700H) did about 10 sessions a minute. `embed` saves as it goes, so a run that stops is continued by the next one. Later runs keep the model the file was built with. If the server needs a key, it comes from `HOV_EMBED_API_KEY` or `~/.config/hov-search/key`.
+
+**Google**, when this computer cannot run a model. Save a Gemini API key as the only line of `~/.config/hov-search/gemini-key` (`chmod 600`), then run `hov-search embed`. Google then receives the card of every session and the words of every search. It charges by the amount of text; a few thousand sessions should come to well under a dollar. Without the file, `GEMINI_API_KEY=... hov-search embed --provider gemini` builds them by hand, and later runs and searches use that variable only because the vectors are Google's: on its own it never makes `embed` use Google. While an `endpoint` file is there, `embed` uses that server and not Google, unless you ask with `--provider gemini`.
+
+To change the model, run `embed` with the new one until it is done, however many runs that takes. The old file stays in use until then. If it was made by Google, the words you search for keep going there; if it was made by a local server whose `endpoint` file you removed, search matches words only.
+
+To go back to words only, delete `~/.config/hov-search/endpoint` or `gemini-key`, and `cards.vec` and `cards.vec.next` in the index folder.
+
+`embed` rewrites `cards.vec` only when cards changed. A new file stores at most 1,024 numbers a card, and later runs keep the length the file has. `--dim` with a smaller number cuts the stored vectors in place without calling the model; a larger one embeds every card again.
 
 ## Build & Install
 

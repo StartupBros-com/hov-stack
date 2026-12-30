@@ -41,7 +41,7 @@ Prefer `hov-search show` over reading compressed archive files directly — `sho
 
 ## Retrieval modes & defaults
 
-- **Auto-hybrid (default):** When `cards.vec` covers at least 80% of indexed cards and an embedding endpoint is configured (`HOV_EMBED_ENDPOINT` or `~/.config/hov-search/endpoint`), `search` fuses Tantivy proximity + file-card BM25F with dense int8 card vectors (`RRF k=30, sem_weight=0.35`) and falls back to lexical if the endpoint does not answer in 4 s, which the `note` line (`mode_note` in JSON) says.
+- **Auto-hybrid (default):** When `cards.vec` covers at least 80% of indexed cards and an embedding endpoint (`HOV_EMBED_ENDPOINT` or `~/.config/hov-search/endpoint`) or, for vectors made by Google, its key is configured, `search` fuses Tantivy proximity + file-card BM25F with dense int8 card vectors (`RRF k=30, sem_weight=0.35`) and falls back to lexical if the model does not answer in 4 s, which the `note` line (`mode_note` in JSON) says.
 - **`--lexical`:** Forces pure local Tantivy + file-card search (zero network calls; best for exact error strings, symbol names, or offline runs).
 - **`--semantic`:** Pure dense card-vector search when you remember what a session was about but none of the exact words.
 - **Built-in noise suppression (on by default):**

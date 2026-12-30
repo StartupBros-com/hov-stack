@@ -17,9 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 
-use crate::db::{default_archive_dir, default_index_dir, format_utc_ts, parse_time_arg};
+use crate::db::{default_archive_dir, default_index_dir, format_utc_ts, parse_time_arg, TIME_FORMS};
 use crate::engine::{
-    resolve_embed_api_key, resolve_embed_endpoint, EmbedRequest, SearchEngine, SearchRequest,
+    default_embed_model, gemini_key_file, resolve_embed_api_key, resolve_embed_endpoint, EmbedRequest, SearchEngine, SearchRequest,
     SessionsRequest, ShowResponse,
 };
 use crate::index::upper_ops_only;
@@ -336,8 +336,9 @@ enum Commands {
         #[arg(long)]
         no_query_prefix: bool,
 
-        #[arg(long, default_value_t = 64)]
-        batch_size: usize,
+        /// Cards sent in one request (default: 64 for Gemini, and 8 otherwise, because a model on a laptop's processor needs seconds a card)
+        #[arg(long)]
+        batch_size: Option<usize>,
 
         /// Delay in milliseconds between API batches to respect provider rate limits (default: 0 for OpenAI, 1100 for Gemini)
         #[arg(long)]
@@ -450,12 +451,12 @@ fn resolve_bounds(
     }
     if let Some(s) = since {
         let ts = parse_time_arg(s, now, false)
-            .ok_or_else(|| format!("cannot parse --since {s:?} (use YYYY-MM-DD, ISO-8601, 7d, 24h, today, yesterday)"))?;
+            .ok_or_else(|| format!("cannot parse --since {s:?} ({TIME_FORMS})"))?;
         lows.push(ts);
     }
     if let Some(u) = until {
         let ts = parse_time_arg(u, now, true)
-            .ok_or_else(|| format!("cannot parse --until {u:?} (use YYYY-MM-DD, ISO-8601, now, today, yesterday)"))?;
+            .ok_or_else(|| format!("cannot parse --until {u:?} ({TIME_FORMS})"))?;
         highs.push(ts);
     }
     Ok((lows.into_iter().max(), highs.into_iter().min()))
@@ -1006,24 +1007,19 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
             json,
         } => {
             let resolved_ep = resolve_embed_endpoint(endpoint.as_deref());
-            let existing_hdr = vectors::CardVectorIndex::read_header(&index_dir.join("cards.vec"))
-                .ok()
-                .flatten();
-            let mdl = model
-                .or_else(|| env::var("HOV_EMBED_MODEL").ok())
-                .or_else(|| existing_hdr.as_ref().map(|h| h.model.clone()))
-                .unwrap_or_else(|| {
-                    if provider.as_deref() == Some("gemini") {
-                        "gemini-embedding-2".to_string()
-                    } else {
-                        "local-embed".to_string()
-                    }
-                });
-            let prov = EmbedProvider::detect(
-                provider.as_deref(),
-                resolved_ep.as_deref().unwrap_or(""),
-                &mdl,
-            );
+            let stored: Vec<(String, String)> = ["cards.vec", "cards.vec.next"]
+                .iter()
+                .filter_map(|f| vectors::CardVectorIndex::read_header(&index_dir.join(f)).ok().flatten())
+                .map(|h| (h.provider, h.model))
+                .collect();
+            let (prov, mdl) = match (model.or_else(|| env::var("HOV_EMBED_MODEL").ok()), &resolved_ep) {
+                (None, ep) => {
+                    default_embed_model(provider.as_deref(), ep.as_deref(), &stored, gemini_key_file().is_some())
+                }
+                // With a server configured its address decides, whatever name it serves a model under.
+                (Some(m), Some(ep)) => (EmbedProvider::detect(provider.as_deref(), ep, ""), m),
+                (Some(m), None) => (EmbedProvider::detect(provider.as_deref(), "", &m), m),
+            };
             let api_key = resolve_embed_api_key(prov, None);
             let qpref = if no_query_prefix {
                 Some("")
@@ -1034,12 +1030,13 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
             let mut engine = SearchEngine::open(index_dir, archive_dir)?;
             let rep = engine.embed_cards(&EmbedRequest {
                 provider: Some(prov.as_str()),
-                endpoint: resolved_ep.as_deref(),
+                // The configured server is not Google's: only an address named here may get Google's key.
+                endpoint: if prov == EmbedProvider::Gemini { endpoint.as_deref() } else { resolved_ep.as_deref() },
                 model: &mdl,
                 api_key: api_key.as_deref(),
                 output_dim: dim,
                 query_prefix: qpref,
-                batch_size,
+                batch_size: batch_size.unwrap_or(if prov == EmbedProvider::Gemini { 64 } else { 8 }),
                 pace_ms: pace,
                 max_cards,
                 max_new,
