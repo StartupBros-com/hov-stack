@@ -40,6 +40,8 @@ pub const DEFAULT_RRF_K: f64 = 30.0;
 pub const DEFAULT_SEM_WEIGHT: f64 = 0.35;
 pub const AUTO_HYBRID_MIN_COVERAGE_PCT: usize = 80;
 const CHECKPOINT_EVERY: usize = 1000;
+/// A model on a laptop's processor needs seconds a card, so time counts too.
+const CHECKPOINT_MAX_WAIT: Duration = Duration::from_secs(60);
 const MIRROR_OVERLAP_SLACK_SECS: i64 = 300;
 const MIRROR_MIN_TITLE_LEN: usize = 24;
 
@@ -1100,7 +1102,11 @@ impl SearchEngine {
             &model,
         );
         let endpoint = match provider {
-            EmbedProvider::Gemini => resolve_embed_endpoint(req.embed_endpoint.as_deref())
+            // Never the configured local server: the request carries the Google key.
+            EmbedProvider::Gemini => req
+                .embed_endpoint
+                .clone()
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| GEMINI_BASE_URL.to_string()),
             EmbedProvider::OpenAi => resolve_embed_endpoint(req.embed_endpoint.as_deref())
                 .ok_or_else(|| "no embedding endpoint (set HOV_EMBED_ENDPOINT or ~/.config/hov-search/endpoint)".to_string())?,
@@ -1421,8 +1427,8 @@ impl SearchEngine {
     }
 
     /// Incrementally build or update `<index_dir>/cards.vec` from `file_cards`, reusing any
-    /// unchanged card digest and saving periodic atomic checkpoints every 2,000 cards so
-    /// large corpus builds are crash-safe and resume cleanly.
+    /// unchanged card digest and saving atomic checkpoints (every 1,000 cards or 60 s, and
+    /// when the server fails) so large corpus builds are crash-safe and resume cleanly.
     pub fn embed_cards(&mut self, req: &EmbedRequest<'_>) -> Result<EmbedReport, String> {
         let t0 = Instant::now();
         let provider = EmbedProvider::detect(
@@ -1515,11 +1521,20 @@ impl SearchEngine {
 
         let mut newly_embedded = 0usize;
         let mut since_checkpoint = 0usize;
+        let mut last_checkpoint = Instant::now();
+        let mut failed: Option<String> = None;
         let bsz = req.batch_size.max(1);
         let total_pending = pending.len();
         for chunk in pending.chunks(bsz) {
             let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
-            let embs = embed_batch(&call, &texts)?;
+            // What a server that stops answering has done so far is saved below, not lost.
+            let embs = match embed_batch(&call, &texts) {
+                Ok(embs) => embs,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            };
             for ((file, dig, _), emb) in chunk.iter().zip(embs) {
                 let emb_slice = if let Some(target_dim) = effective_dim {
                     if emb.len() < target_dim {
@@ -1553,7 +1568,8 @@ impl SearchEngine {
                 newly_embedded += 1;
                 since_checkpoint += 1;
             }
-            if since_checkpoint >= CHECKPOINT_EVERY && newly_embedded < total_pending {
+            let due = since_checkpoint >= CHECKPOINT_EVERY || last_checkpoint.elapsed() >= CHECKPOINT_MAX_WAIT;
+            if due && newly_embedded < total_pending {
                 if let Some(dim) = known_dim {
                     let _ = CardVectorIndex::save_parts_atomic(
                         &vec_path,
@@ -1572,12 +1588,16 @@ impl SearchEngine {
                     );
                 }
                 since_checkpoint = 0;
+                last_checkpoint = Instant::now();
             }
             if req.pace_ms > 0 && newly_embedded < total_pending {
                 std::thread::sleep(Duration::from_millis(req.pace_ms));
             }
         }
 
+        if let (Some(e), 0) = (&failed, newly_embedded) {
+            return Err(e.clone());
+        }
         let dim = known_dim.unwrap_or(0);
         let unchanged = prev_ref.is_some_and(|prev| prev.dim == dim)
             && newly_embedded == 0
@@ -1598,6 +1618,11 @@ impl SearchEngine {
                 .map_err(|e| format!("failed to write {}: {e}", vec_path.display()))?;
             self.vectors = Some(idx);
             self.vectors_mtime = fs::metadata(&vec_path).and_then(|m| m.modified()).ok();
+        }
+        if let Some(e) = failed {
+            return Err(format!(
+                "{e}; saved the {newly_embedded} of {total_pending} new cards done before that, run it again for the rest"
+            ));
         }
         let output_bytes = fs::metadata(&vec_path).map(|m| m.len()).unwrap_or(0);
 
@@ -2118,6 +2143,32 @@ pub fn resolve_embed_endpoint(explicit: Option<&str>) -> Option<String> {
     None
 }
 
+/// The Google key a person saved for hov-search (`~/.config/hov-search/gemini-key`). The file is the
+/// opt-in: with no local server configured, `embed` uses Google when it exists. A `GEMINI_API_KEY` set
+/// for something else never does that.
+pub fn gemini_key_file() -> Option<String> {
+    let path = PathBuf::from(env::var("HOME").ok()?).join(".config/hov-search/gemini-key");
+    first_config_line(&fs::read_to_string(path).ok()?)
+}
+
+/// The model `embed` uses when none is named.
+pub fn default_embed_model(
+    provider: Option<&str>,
+    has_endpoint: bool,
+    stored: Option<&str>,
+    has_gemini_key_file: bool,
+) -> String {
+    let google = provider == Some("gemini") || (provider.is_none() && !has_endpoint && has_gemini_key_file);
+    let stored = stored.filter(|m| {
+        !google || EmbedProvider::detect(None, "", m) == EmbedProvider::Gemini
+    });
+    match stored {
+        Some(m) => m.to_string(),
+        None if google => "gemini-embedding-2".to_string(),
+        None => "local-embed".to_string(),
+    }
+}
+
 pub fn resolve_embed_api_key(provider: EmbedProvider, explicit: Option<&str>) -> Option<String> {
     if let Some(k) = explicit {
         if !k.is_empty() {
@@ -2133,7 +2184,7 @@ pub fn resolve_embed_api_key(provider: EmbedProvider, explicit: Option<&str>) ->
                 return Some(k.trim().to_string());
             }
         }
-        return None;
+        return gemini_key_file();
     }
     if let Ok(k) = env::var("HOV_EMBED_API_KEY") {
         if !k.trim().is_empty() {
@@ -2612,6 +2663,27 @@ mod tests {
     }
 
     #[test]
+    fn google_is_used_only_when_asked_for_or_its_key_file_is_the_only_setup() {
+        let gem = "gemini-embedding-2";
+        // (provider flag, local server, stored model, key file) -> model
+        for (prov, ep, stored, key, want) in [
+            (None, false, None, true, gem),
+            (None, false, Some(gem), true, gem),
+            (None, false, Some("gemini-embedding-001"), true, "gemini-embedding-001"),
+            (None, false, Some("local-embed"), true, gem),
+            (None, true, None, true, "local-embed"),
+            (None, true, Some("qwen"), true, "qwen"),
+            (None, false, None, false, "local-embed"),
+            (None, false, Some(gem), false, gem),
+            (Some("gemini"), true, Some("qwen"), false, gem),
+            (Some("gemini"), false, Some(gem), false, gem),
+            (Some("openai"), false, Some("qwen"), true, "qwen"),
+        ] {
+            assert_eq!(default_embed_model(prov, ep, stored, key), want, "{prov:?} {ep} {stored:?} {key}");
+        }
+    }
+
+    #[test]
     fn collapse_cross_agent_mirrors_dedups_router_pairs_only() {
         let mk_hit = |file: &str, session: &str, agent: &str, cwd: &str, fts: i64, lts: i64| {
             CandidateHit {
@@ -2781,13 +2853,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn embed_cards_caps_new_vectors_cuts_stored_ones_and_leaves_an_unchanged_file_alone() {
+    /// An index folder with two session cards.
+    fn two_card_index() -> PathBuf {
         use flate2::{write::ZlibEncoder, Compression};
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::Write;
 
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("hov-embed-cards-{nanos}"));
+        let dir = std::env::temp_dir().join(format!("hov-embed-cards-{nanos}-{:?}", std::thread::current().id()));
         fs::create_dir_all(&dir).unwrap();
         let conn = rusqlite::Connection::open(dir.join("driver.sqlite3")).unwrap();
         conn.execute_batch(
@@ -2807,9 +2879,13 @@ mod tests {
             )
             .unwrap();
         }
-        drop(conn);
+        dir
+    }
 
-        // Answers one request with 1500 numbers a card, then goes away.
+    /// An embedding server that answers one request with 1500 numbers a card, then goes away.
+    fn one_answer_server() -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1/embeddings", server.local_addr().unwrap());
         let answered = std::thread::spawn(move || {
@@ -2824,11 +2900,57 @@ mod tests {
             }
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
-            let row = |i: usize| serde_json::json!({"index": i, "embedding": vec![0.5; 1500]});
-            let reply = serde_json::json!({"data": [row(0), row(1)]}).to_string();
+            let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let cards = asked["input"].as_array().map_or(1, Vec::len);
+            let rows: Vec<_> = (0..cards)
+                .map(|i| serde_json::json!({"index": i, "embedding": vec![0.5; 1500]}))
+                .collect();
+            let reply = serde_json::json!({ "data": rows }).to_string();
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())
                 .unwrap();
         });
+        (endpoint, answered)
+    }
+
+    #[test]
+    fn embed_cards_saves_what_was_done_when_the_server_stops_answering() {
+        let dir = two_card_index();
+        let run = |endpoint: &str| {
+            SearchEngine::open(dir.clone(), dir.clone()).unwrap().embed_cards(&EmbedRequest {
+                provider: Some("openai"),
+                endpoint: Some(endpoint),
+                model: "m",
+                api_key: None,
+                output_dim: None,
+                query_prefix: None,
+                batch_size: 1,
+                pace_ms: 0,
+                max_cards: None,
+                max_new: None,
+            })
+        };
+        let stored = || CardVectorIndex::load(&dir.join("cards.vec")).unwrap().map(|v| v.len());
+        let (endpoint, answered) = one_answer_server();
+        let err = run(&endpoint).unwrap_err();
+        answered.join().unwrap();
+        assert!(err.contains("saved the 1 of 2 new cards"), "{err}");
+        assert_eq!(stored(), Some(1));
+        // The next run does only the other one.
+        let (endpoint, answered) = one_answer_server();
+        let report = run(&endpoint).unwrap();
+        answered.join().unwrap();
+        assert_eq!((report.reused, report.newly_embedded), (1, 1));
+        // A server that never answers leaves no file where there was none.
+        fs::remove_file(dir.join("cards.vec")).unwrap();
+        assert!(!run(&endpoint).unwrap_err().contains("saved"));
+        assert!(!dir.join("cards.vec").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embed_cards_caps_new_vectors_cuts_stored_ones_and_leaves_an_unchanged_file_alone() {
+        let dir = two_card_index();
+        let (endpoint, answered) = one_answer_server();
 
         let embed = |output_dim: Option<usize>, max_new: Option<usize>| {
             let mut engine = SearchEngine::open(dir.clone(), dir.clone()).unwrap();

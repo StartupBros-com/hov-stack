@@ -1202,7 +1202,7 @@ fn embed_gemini(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
     let api_key = call
         .api_key
         .filter(|k| !k.is_empty())
-        .ok_or_else(|| "GEMINI_API_KEY is required for Gemini embeddings".to_string())?;
+        .ok_or_else(|| "no Google key: set GEMINI_API_KEY or save it in ~/.config/hov-search/gemini-key".to_string())?;
     let base = if call.endpoint.trim().is_empty() {
         GEMINI_BASE_URL
     } else {

@@ -454,7 +454,7 @@ Check: the detector reports it `installed`. There is nothing else to set up.
 
 ### hov-search
 
-**Card:** Searches everything you and your coding agents said in past sessions, so Claude can find how a problem was solved before instead of starting over. Built in hov-stack, free, and keeps all search files on this computer. Needs Rust (`cargo`) to build from your hov-stack folder. Good for people who use Claude most days.
+**Card:** Searches everything you and your coding agents said in past sessions, so Claude can find how a problem was solved before instead of starting over. Built in hov-stack, free, and keeps all search files on this computer; nothing leaves it unless you choose the optional Google step. Needs Rust (`cargo`) to build from your hov-stack folder. Good for people who use Claude most days.
 
 Check:
 
@@ -474,9 +474,15 @@ Ready means both succeed and `hov-search status` shows an indexed session store.
    ```
 
    Run the second one again while its summary shows `deferred` or `left_for_next_run` above 0. On Linux with systemd, offer to keep the index current by turning on `session-archive.timer` and then `session-search.timer` (`systemd/README.md`).
-3. Run the check.
-4. Tell them how to use it: ask Claude in plain words to look through their past sessions, such as "how did we fix the login bug last month?". hov-stack's `hov-search` skill tells Claude how.
-5. Updates: as in Step 4's "Updates" paragraph.
+3. Ask one question: is matching the words they type enough, or should search also find sessions that say the same thing in other words? The answers, words only being the default:
+   - **Words only (recommended).** Nothing more to set up. Most of the quality comes from this.
+   - **Also by meaning, with a small model on this computer.** Free, and nothing leaves the computer. Needs [Ollama](https://ollama.com/download), a download of about 640 MB and 1.2 GB of memory while it runs. On a computer without a graphics card or an Apple chip the first pass is slow: a busy laptop did about 10 sessions a minute, so 1,000 sessions take around two hours in the background.
+   - **Also by meaning, with Google.** For a computer that cannot run a model. Say this before they choose: Google receives a short summary of every session (its folder, their first request, a few follow-ups and how it ended, with credentials masked) and the words of every search. It needs a Gemini API key with billing; a few thousand sessions should cost well under a dollar.
+
+   Words only: go on. Otherwise follow "Matching by meaning" in `tools/hov-search/README.md` of their hov-stack checkout. The Google key is theirs to save, in their own editor; it never goes into this chat or a command. The first `hov-search embed` covers every indexed session; run it in the background, and if it stops, run it again and it goes on from there. `hov-search status` shows how many sessions have vectors, and search uses them from 80%. The timer from step 2 keeps them current; without it, they run `hov-search embed` after each index run.
+4. Run the check.
+5. Tell them how to use it: ask Claude in plain words to look through their past sessions, such as "how did we fix the login bug last month?". hov-stack's `hov-search` skill tells Claude how.
+6. Updates: as in Step 4's "Updates" paragraph.
 
 ### jeffreys-skills
 
