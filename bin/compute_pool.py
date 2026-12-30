@@ -3256,8 +3256,8 @@ def tell_ends(did, send):
         else:
             subject, text = f"Your machine {r['id']} ends only in {span(r['expires'] - t)}", (
                 f"{what} is labelled to end at {iso(r['expires'])}, {span(r['expires'] - t)} from now. The clean-up stops a machine soon after "
-                "its own end and not before, so if this one is forgotten it bills until then. It can never stop one-time Spot, a machine in an Auto "
-                "Scaling group or one with disks of its own (i4i, g5): end such a machine yourself. If its work ends sooner, set the end you expect, "
+                "its own end and not before, so if this one is forgotten it bills until then. It can never stop one-time Spot, a machine with stop "
+                "protection or in an Auto Scaling group, or one with disks of its own (i4i, g5): end such a machine yourself. If its work ends sooner, set the end you expect, "
                 f"and move it again when you need longer: {move}. If it needs all that time, leave it. This message is automatic, comes once "
                 "for each end you set, and needs no answer.")
         stored, unread = tell_chat(r["session"], subject, text)
