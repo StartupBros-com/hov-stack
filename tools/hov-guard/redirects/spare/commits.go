@@ -191,7 +191,7 @@ func (c *checkout) gone(ev Event, after bool, last string, all bool) string {
 	stash, _ := os.ReadFile(filepath.Join(last, "stash"))
 	alone, _ := strconv.Atoi(strings.TrimSpace(string(count)))
 	stashes := bytes.Count(stash, []byte("\n"))
-	took, ran, _ := c.whose(ev, ".git/HEAD", after)
+	took, ran, named := c.whose(ev, ".git/HEAD", after)
 	moved, maybe := c.elsewhere(took, ran, filepath.Base(last))
 	quiet := alone == 0 && stashes == 0 || // a remote has all of it
 		moved || strings.Contains(took.Command, "HOV_GUARD_REMOVE")
@@ -220,7 +220,11 @@ func (c *checkout) gone(ev Event, after bool, last string, all bool) string {
 	} else if all {
 		what = "is gone, and with it what no remote has"
 	}
-	return fmt.Sprintf("hov-guard: the Git repository in %s %s: %s. It is kept for two weeks. To get it back: sh %s", c.Top, what, strings.Join(had, " and "), quoted(filepath.Join(dir, "restore")))
+	doubt := ""
+	if !named {
+		doubt = " No command names it, so another chat, a program or a person may have done this on purpose: put it back only if your command did it, or if it was not meant."
+	}
+	return fmt.Sprintf("hov-guard: the Git repository in %s %s: %s. It is kept for two weeks.%s To get it back: sh %s", c.Top, what, strings.Join(had, " and "), doubt, quoted(filepath.Join(dir, "restore")))
 }
 
 // elsewhere reports whether a repository was moved: it is beside where it was or in a place the

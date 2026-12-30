@@ -97,7 +97,7 @@ type Event struct {
 	Said    string // what it printed, as far as the hook after it is told
 	Goes    bool   // it goes on in the background when that hook runs
 
-	gone []string // checkouts that went while it ran
+	gone []string // checkouts of its session that are not there after it
 }
 
 // known is a file that has a copy, as it was when it was copied.
@@ -122,7 +122,8 @@ type run struct {
 // message is for the session whose command it is about, or for whichever is next.
 type message struct {
 	To   string `json:"to,omitempty"`
-	Own  bool   `json:"own,omitempty"` // it is about that session's own work, and nobody else's business
+	Own  bool   `json:"own,omitempty"`  // it is about that session's own work, and nobody else's business
+	Look bool   `json:"look,omitempty"` // its way back can take newer work away: it is for one who has read it
 	Text string `json:"text"`
 	At   int64  `json:"at"`
 }
@@ -164,7 +165,7 @@ func Before(ev Event) {
 	}
 	if store, err := open(); err == nil {
 		starts(store, ev)
-		strike(store, ev.Session, vanished(store, ev.Session)) // no command of this session took these
+		begins(store, ev)
 	}
 	each(ev, func(store string, c *checkout) {
 		if !c.restoredBy(ev.Command) {
@@ -186,20 +187,32 @@ var wayBack = regexp.MustCompile(`To get it back: (sh '(?:[^'\n]|'\\'')*')`)
 // brief makes one message of many, as after a script that took a folder with all the projects in
 // it. Claude Code shows 2,000 characters of one that is over 10,000, and keeps the rest in a folder
 // that can be among what is gone. So the ways back go into one script, with what is said of each.
-func brief(store string, said, at []string) string {
-	text := strings.Join(said, "\n")
-	ways := wayBack.FindAllStringSubmatch(text, -1)
-	if len(text) <= fits || len(ways) < 2 {
+// It does not run those that could take newer work away.
+func brief(store string, said []message, at []string) string {
+	var all []string
+	for _, one := range said {
+		all = append(all, one.Text)
+	}
+	text := strings.Join(all, "\n")
+	if len(text) <= fits || !wayBack.MatchString(text) {
 		return text
 	}
 	var script strings.Builder
-	script.WriteString("#!/bin/sh\n# Every way back that one message of hov-guard had. Each line works alone too.\nfailed=0\n")
+	script.WriteString("#!/bin/sh\n# The ways back of one long message of hov-guard. Each line works alone too.\nfailed=0\n")
+	runs, shown := 0, 0
 	for _, one := range said {
-		for line := range strings.Lines(one) {
+		for line := range strings.Lines(one.Text) {
 			script.WriteString("# " + strings.TrimSuffix(line, "\n") + "\n")
 		}
-		for _, way := range wayBack.FindAllStringSubmatch(one, -1) {
+		ways := wayBack.FindAllStringSubmatch(one.Text, -1)
+		if one.Look && len(ways) > 0 {
+			script.WriteString("# This one is not run from here.\n")
+			shown++
+			continue
+		}
+		for _, way := range ways {
 			script.WriteString(way[1] + " || failed=1\n")
+			runs++
 		}
 	}
 	script.WriteString("exit $failed\n")
@@ -207,8 +220,17 @@ func brief(store string, said, at []string) string {
 	if os.WriteFile(path, []byte(script.String()), 0o600) != nil {
 		return text
 	}
-	return fmt.Sprintf("hov-guard: work that Git does not hold was deleted or overwritten in %d folders: %s. It is kept for two weeks. What is gone from each, and the way back for it alone, is in %s: read that first, and put back only what your command took. To get all of it back: sh %s",
-		len(at), sample(at), path, quoted(path))
+	text = fmt.Sprintf("hov-guard: work that Git does not hold was deleted or overwritten in %s: %s. It is kept for two weeks. What is gone from each, and the way back for it alone, is in %s: read that first, and put back only what your command took.",
+		plural(len(at), "folder"), sample(at), path)
+	what := "all of it"
+	if shown > 0 {
+		text += fmt.Sprintf(" %s in it can be about newer work of somebody else: the script does not run the way back of those, so look at each.", plural(shown, "message"))
+		what = "the rest"
+	}
+	if runs > 0 {
+		text += " To get " + what + " back: sh " + quoted(path)
+	}
+	return text
 }
 
 // restoredBy reports whether the command puts these copies back and does nothing else.
@@ -228,7 +250,8 @@ func After(ev Event) string {
 	if ev.Command == "" || Reads(ev.Command) {
 		return ""
 	}
-	var said, at []string
+	var said []message
+	var at, done []string
 	store, err := open()
 	if err != nil {
 		return unusable(err)
@@ -236,19 +259,34 @@ func After(ev Event) string {
 	if from := started(store, ev); from != "" {
 		ev.Cwd, ev.Ends = from, ev.Cwd
 	}
-	ev.gone = vanished(store, ev.Session)
-	defer strike(store, ev.Session, ev.gone)
+	var owed []string
+	ev.gone, owed = missing(store, ev.Session)
+	for _, one := range workIn(store, ev.Session).Also {
+		if one.To == ev.Session {
+			said, at = append(said, one.message), append(at, one.Top)
+		}
+	}
+	var others []passed
 	each(ev, func(store string, c *checkout) {
-		back := time.Now() // what changes from here on is not this command's, and settle can miss it
-		c.settle(ev, true)
+		back := time.Now()                      // what changes from here on is not this command's, and settle can miss it
+		during := !slices.Contains(owed, c.Top) // it was there when this one began
+		c.settle(ev, during)
 		if !ev.Goes {
 			c.done(ev, back)
 		}
 		c.Hears[sessionOf(ev.Session)] = time.Now().Unix()
 		had := len(said)
 		said = append(said, c.told(ev.Session)...)
-		if lost := c.commits(ev, true); lost != "" {
-			said = append(said, lost)
+		if lost := c.commits(ev, during); lost != "" {
+			said = append(said, message{Text: lost})
+		}
+		if !slices.ContainsFunc(c.Tell, func(m message) bool { return sessionOf(m.To) == sessionOf(ev.Session) }) {
+			done = append(done, c.Top) // else another agent of the session is still to hear of it
+		}
+		if _, _, named := c.whose(ev, ".git/HEAD", during); !named && slices.Contains(ev.gone, c.Top) {
+			for _, one := range said[had:] {
+				others = append(others, passed{one, c.Top})
+			}
 		}
 		if len(said) > had && !slices.Contains(at, c.Top) {
 			at = append(at, c.Top)
@@ -258,9 +296,12 @@ func After(ev Event) string {
 			c.copy(store, ev.Session)
 		}
 		if room(store, 0) != nil {
-			said = append(said, short(store)...)
+			for _, one := range short(store) {
+				said = append(said, message{Text: one})
+			}
 		}
 	})
+	comesBack(store, ev, done, others)
 	return brief(store, said, at)
 }
 
@@ -507,7 +548,7 @@ func (c *checkout) done(ev Event, back time.Time) {
 
 // told takes out the messages for a session. One whose own session does not come for it is
 // for anybody, unless it is about that session's own work.
-func (c *checkout) told(session string) (texts []string) {
+func (c *checkout) told(session string) (all []message) {
 	c.Tell = slices.DeleteFunc(c.Tell, func(m message) bool {
 		waits := time.Since(time.Unix(m.At, 0))
 		if m.To != "" && m.To != session && waits < busy {
@@ -516,10 +557,10 @@ func (c *checkout) told(session string) (texts []string) {
 		if m.Own && sessionOf(m.To) != sessionOf(session) {
 			return waits > stays
 		}
-		texts = append(texts, m.Text)
+		all = append(all, m)
 		return true
 	})
-	return texts
+	return all
 }
 
 // each runs work on every checkout the command can reach by the folder it runs in or a path
@@ -769,92 +810,6 @@ func reached(store string, ev Event) (tops []string) {
 		}
 	}
 	return tops
-}
-
-// placesOf is the list of the checkouts that a session has worked in. A script that is started in
-// another folder can delete one of them, and the command does not have a word of that.
-func placesOf(store, session string) string {
-	return filepath.Join(store, fmt.Sprintf(".work-%x", sha256.Sum256([]byte(sessionOf(session))))[:30])
-}
-
-// worked adds to the list, each with the disk it is on.
-func worked(store, session string, tops []string) {
-	if len(tops) == 0 {
-		return
-	}
-	list, _ := os.ReadFile(placesOf(store, session))
-	var added strings.Builder
-	for _, top := range tops {
-		if strings.Contains(top, "\n") || strings.Contains(string(list), " "+top+"\n") {
-			continue
-		}
-		if _, err := os.Lstat(filepath.Join(top, ".git")); err == nil {
-			fmt.Fprintf(&added, "%d %s\n", diskOf(top), top)
-		}
-	}
-	if added.Len() == 0 {
-		return
-	}
-	if file, err := os.OpenFile(placesOf(store, session), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-		file.WriteString(added.String())
-		file.Close()
-	}
-}
-
-// vanished gives those on the list that are not there any more. One on a disk that was taken off
-// is not gone, and one on a network that does not answer is not waited for.
-func vanished(store, session string) (gone []string) {
-	list, err := os.ReadFile(placesOf(store, session))
-	if err != nil {
-		return nil
-	}
-	found := make(chan []string, 1)
-	go func() {
-		var gone []string
-		for line := range strings.Lines(string(list)) {
-			disk, top, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
-			if _, err := os.Lstat(filepath.Join(top, ".git")); errors.Is(err, fs.ErrNotExist) && fmt.Sprint(diskOf(top)) == disk {
-				gone = append(gone, top)
-			}
-		}
-		found <- gone
-	}()
-	select {
-	case gone = <-found:
-	case <-time.After(answers):
-	}
-	return gone
-}
-
-func strike(store, session string, gone []string) {
-	if len(gone) == 0 {
-		return
-	}
-	list, _ := os.ReadFile(placesOf(store, session))
-	var rest strings.Builder
-	for line := range strings.Lines(string(list)) {
-		if _, top, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " "); !slices.Contains(gone, top) {
-			rest.WriteString(line)
-		}
-	}
-	next := fmt.Sprintf("%s.%d", placesOf(store, session), os.Getpid())
-	if os.WriteFile(next, []byte(rest.String()), 0o600) != nil || os.Rename(next, placesOf(store, session)) != nil {
-		os.Remove(next)
-	}
-}
-
-// diskOf tells the disk that a path is on, or was when it is gone.
-func diskOf(path string) uint64 {
-	for {
-		if info, err := os.Lstat(path); err == nil {
-			return disk(info)
-		}
-		up := filepath.Dir(path)
-		if up == path {
-			return 0
-		}
-		path = up
-	}
 }
 
 // place is where the copies of a folder outside any checkout are: for one command only.
@@ -1281,7 +1236,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 			text = strings.Replace(text, "this command", "while this command ran, something", 1)
 			text = strings.Replace(text, back, "Nothing in the command names this work, so another chat or program may have done this on purpose: put it back only if your command did it. "+back, 1)
 		}
-		c.Tell = append(c.Tell, message{To: to.by, At: now, Text: "hov-guard: " + text})
+		c.Tell = append(c.Tell, message{To: to.by, Look: to.edit, At: now, Text: "hov-guard: " + text})
 	}
 	for to, paths := range owners {
 		dir := record(paths, "kept")
@@ -1294,7 +1249,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 			text = fmt.Sprintf("a change of yours that is not committed is gone from the file, in %s: %s. No command names it, so another chat, a program or a person took it out. If that was not meant, make it again in the file as it is now: your version is kept for two weeks in %s. %s (that puts the whole file back and sets aside what came since)",
 				c.Top, sample(paths), filepath.Join(dir, "files"), back)
 		}
-		c.Tell = append(c.Tell, message{To: to.by, Own: true, At: now, Text: "hov-guard: " + text})
+		c.Tell = append(c.Tell, message{To: to.by, Own: true, Look: true, At: now, Text: "hov-guard: " + text})
 	}
 	record(quiet, "kept quietly")
 	for path, by := range next {
