@@ -1328,6 +1328,24 @@ cancelled, unknown, or not finished when `job-result` asked.
 
 For Kaggle only, set `job_adapter` to `kaggle` (older CLIs then skip it for rental operations), `account` to the authenticated user's slug and `tool` to the Kaggle CLI (or its credential wrapper) in the host venue file. The CLI needs `quota --csv` and versioned kernel output. `status` and `prices --gpu T4 --duration 2h` show weekly hours (`weekly_options` separately from dollars and subscription units). `run --venue kaggle --accelerator T4` requires two T4s, not one card with combined memory. `TPUV5E8` requests a TPU slice. Use at most 12h GPU or 9h TPU. The session timeout includes setup. Kaggle keeps a private, internet-disabled script containing argv and up to 512 KiB of named files. Never send secrets. Output files must be ordinary files with distinct plain names. `jobs` lists runs submitted here, not other notebooks. `job-logs` has the last 64 KiB after exit, `job-result` checks hashes from the pinned version before handing over files. Stop a session in the Kaggle UI (`job-cancel` gives the link). Nothing is deleted by `sweep`.
 
+### Sharing CPUs on a checked batch: `split`
+
+Use this for independent, repeatable CPU cases with read-only inputs, a bounded runtime and an additive measure of useful work. Both setups must use the same starting point and quality checks. Choose a split that fits memory. A program that ignores its thread budget, writes a shared result or makes a paid request for each attempt is not a fit.
+
+```bash
+# On this machine, including one rented by hand. Add --hourly USD for the assigned share's rate.
+compute-pool split cases.txt --cores 16 --split 4 --check ./verify --out results -- ./solve {}
+# Or on a set: each line of batches.txt names a case file inside ./kit.
+compute-pool each solve batches.txt --kit ./kit --cores 64 --per 16cores --split 4 --check ./verify -- ./solve {}
+```
+
+On a host without the CLI, copy `bin/compute_split.py` and substitute `python3 -I compute_split.py` for `compute-pool split`. With `each`, the worker goes into the kit snapshot. A batch is one unit for timeout, retry and collection. When a machine restarts with a partial batch still on disk, the worker keeps it under `interrupted-*/split` and starts a fresh comparison. A lost machine cannot bring back uncollected output. Use a fresh set name when changing the kit or share of an active split list.
+
+- Each batch file contains distinct case names, one per line. A standalone `{}` argument gets the literal name, otherwise it is appended. The solver writes into its own `$OUT` and must honor `OMP_NUM_THREADS` (use a wrapper if it takes a thread count as an argument). Both programs run from the same working directory. Reserve `log` in each output for the worker.
+- The checker receives the case name and `$OUT`. Check the actual answer, then print one finite nonnegative number and exit 0: e.g. `1` for an accepted solution, or the improvement over a fixed reference. Zero means a valid attempt with no gain. Exit nonzero for an invalid answer. Check returned files again locally before trusting a rented host.
+- Put representative cases first. The first two groups of N run both ways on the same CPU share, in opposite order. The split uses `floor(threads/N)` threads per case. It must save at least 25% in elapsed seconds per checked unit in **both groups and overall** to run the rest that way. On a fixed rate this is the same percentage off compute cost. Fewer than 4N cases skip the trial. No signal keeps the control. If a split fails later, only its failed cases repeat at full threads, and the rest go one at a time. Control failure exits 6.
+- `report.json` (`split/report.json` in each unit) records both trials, every attempt and the path to the best checked result for each case. The total counts each case once but times all attempts and checks. Dollar estimates use the supplied hourly rate or the host rate divided by worker slots. These exclude boot, idle time, transfers and earlier attempts of a retried batch. Compare the **whole batch** against an unchanged run and the provider bill before generalizing a pilot saving.
+
 ### Compute sets: `up`, `each`, `wait`, `down`
 
 A set is a named group of rented machines. One process per set, its keeper (`bin/compute_sets.py`, a transient
