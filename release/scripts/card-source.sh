@@ -29,7 +29,9 @@ card_source() {
     git-subdir)
       path="$(jq -er '.source.path | select(type == "string" and length > 0)' <<<"$card")" \
         || { printf 'error: %s git-subdir card has an empty or invalid path\n' "$name" >&2; return 1; }
-      prefix="$name--v" ;;
+      # plugins/<name> is a folder of the shared repository, whose tags name the plugin. Any
+      # other folder is in a repository the plugin has to itself.
+      if [ "$path" = "plugins/$name" ]; then prefix="$name--v"; else prefix=v; fi ;;
     *) printf 'error: %s has an unknown source shape: %s\n' "$name" "$shape" >&2; return 1 ;;
   esac
   url="$(jq -er '.source.url | select(type == "string" and length > 0)' <<<"$card")" \
