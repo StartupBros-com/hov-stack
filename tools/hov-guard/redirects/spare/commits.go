@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os/exec"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,23 +21,30 @@ import (
 // A program other than rm can delete a checkout with its .git, or put a fresh clone in its
 // place. What only that repository held is kept as well: the commits that no remote has, the
 // branches and the stash. They are in one pack, made again after a branch or the stash moved.
+//
+// A file in .git has the name of the last pack. While it is there the repository is the same one,
+// and commits that are gone from it were cleaned up by Git.
 
 // Pack is the argument that makes this program do that and nothing else: <checkout> <folder>.
 const Pack = "--commits"
 
-const atMost = time.Minute // for one pack
+const (
+	atMost = time.Minute      // for one pack
+	tooBig = 10 * time.Minute // until the next try, after one that was too large
+	enough = 20 << 20         // for a pack that has more than what no remote has
+)
 
-var between = 10 * time.Second // two packs of one checkout
+var between = 3 * time.Second // two packs of one checkout
 
-// tips is a mark of where the branches, also those of a remote, the tags and the stash are. It is empty when there is no
-// repository here, or when it is a worktree of one that is elsewhere.
+// tips is a mark of where the branches, also those of a remote, the tags and the stash are. It is
+// empty when there is no repository here.
 func tips(top string) string {
 	in := filepath.Join(top, ".git")
-	if info, err := os.Lstat(filepath.Join(in, "HEAD")); err != nil || !info.Mode().IsRegular() {
+	if _, err := os.Stat(filepath.Join(in, "HEAD")); err != nil {
 		return ""
 	}
 	sum := sha256.New()
-	for _, name := range []string{"HEAD", "packed-refs", "refs/stash", "logs/refs/stash", "refs/heads", "refs/tags", "refs/remotes", "reftable"} {
+	for _, name := range []string{"HEAD", "packed-refs", "refs", "logs/refs/stash", "reftable"} {
 		filepath.WalkDir(filepath.Join(in, name), func(path string, entry fs.DirEntry, err error) error {
 			if err == nil && !entry.IsDir() {
 				if info, err := entry.Info(); err == nil {
@@ -48,26 +57,19 @@ func tips(top string) string {
 	return fmt.Sprintf("%x", sum.Sum(nil)[:8])
 }
 
-// commits looks whether commits are gone since the last hook, and sees to a new pack. It returns
-// what to say about those that are.
-func (c *checkout) commits() (said string) {
-	if c.names != nil || c.throwaway() {
-		return ""
+func markIn(git string) string { return filepath.Join(git, "hov-guard", "pack") }
+
+// marked gives the name of the pack that was last made of a repository.
+func marked(git string) string {
+	name, _ := os.ReadFile(markIn(git))
+	return string(name)
+}
+
+func mark(git, name string) error {
+	if err := os.MkdirAll(filepath.Dir(markIn(git)), 0o700); err != nil {
+		return err
 	}
-	now, first := tips(c.Top), c.Tips == ""
-	if now == "" && first {
-		return ""
-	}
-	if now != c.Tips {
-		said = c.missing(now == "")
-		c.Tips, c.Moved = now, now != ""
-	}
-	last := lastPack(c.dir)
-	if made, err := os.Stat(last); c.Moved && (last == "" || err != nil || time.Since(made.ModTime()) > between) {
-		c.Moved = false
-		pack(c.Top, c.dir, first)
-	}
-	return said
+	return os.WriteFile(markIn(git), []byte(name), 0o600)
 }
 
 // lastPack is the folder of the newest pack that is whole.
@@ -80,37 +82,96 @@ func lastPack(dir string) string {
 	return slices.Max(all)
 }
 
-// missing sets the pack aside when the repository has lost any commit in it.
-func (c *checkout) missing(all bool) string {
-	last := lastPack(c.dir)
-	list, err := os.ReadFile(filepath.Join(last, "refs"))
-	stash, _ := os.ReadFile(filepath.Join(last, "stash"))
-	count, _ := os.ReadFile(filepath.Join(last, "count"))
-	if last == "" || err != nil {
+// commits looks whether the repository is still the one it was, and sees to a new pack. It
+// returns what to say when it is not. after says that the event's command has just run.
+func (c *checkout) commits(ev Event, after bool) (said string) {
+	if c.names != nil || c.throwaway() {
 		return ""
 	}
+	git := filepath.Join(c.Top, ".git")
+	info, err := os.Stat(git)
+	if err == nil && !info.IsDir() || err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "" // the repository is elsewhere: this is a worktree, or was made to be like one
+	}
+	now, last := tips(c.Top), lastPack(c.dir)
+	if had := marked(git); last != "" && had != filepath.Base(last) {
+		lost, sure := c.replaced(last, now == "")
+		switch {
+		case !sure && had != "":
+			return "" // an older pack of the same one, most likely: the next hook looks again
+		case !lost && now != "":
+			if mark(git, filepath.Base(last)) != nil {
+				return ""
+			}
+		default:
+			said, last = c.gone(ev, after, last, now == ""), ""
+		}
+	}
+	if now == "" || last != "" && packedAt(last) == now {
+		return said
+	}
+	failed, err := os.Stat(noPack(c.dir))
+	if err == nil {
+		if at, _ := os.ReadFile(noPack(c.dir)); string(at) == now || len(at) == 0 && time.Since(failed.ModTime()) < tooBig {
+			return said
+		}
+	}
+	pack(c.Top, c.dir, last == "" && err != nil && said == "")
+	return said
+}
+
+// noPack is a file that says where the branches were when no pack could be made. It is empty when
+// one was too large.
+func noPack(dir string) string { return filepath.Join(dir, "commits.failed") }
+
+func packedAt(pack string) string {
+	at, _ := os.ReadFile(filepath.Join(pack, "tips"))
+	return string(at)
+}
+
+// replaced reports whether what is in a pack is not in the repository that is there now.
+func (c *checkout) replaced(last string, all bool) (lost, sure bool) {
+	if all {
+		return true, true
+	}
+	var ids strings.Builder
+	for _, name := range []string{"refs", "stash", "head"} {
+		list, err := os.ReadFile(filepath.Join(last, name))
+		if err != nil {
+			return true, false
+		}
+		for line := range strings.Lines(string(list)) {
+			if id, _, _ := strings.Cut(strings.TrimSpace(line), " "); !strings.HasPrefix(id, "refs/") {
+				ids.WriteString(id + "\n")
+			}
+		}
+	}
+	out, err := ask(c.Top, ids.String(), nil, "cat-file", "--batch-check=%(objecttype)")
+	return err != nil || strings.Contains(out, " missing\n"), err == nil
+}
+
+// gone sets the pack of a repository aside that is not there any more, and says so unless the
+// command moved it or was told to delete it.
+func (c *checkout) gone(ev Event, after bool, last string, all bool) string {
+	count, _ := os.ReadFile(filepath.Join(last, "count"))
+	stash, _ := os.ReadFile(filepath.Join(last, "stash"))
 	alone, _ := strconv.Atoi(strings.TrimSpace(string(count)))
 	stashes := bytes.Count(stash, []byte("\n"))
-	if alone == 0 && stashes == 0 { // a remote has all of it
-		return ""
-	}
-	if !all {
-		var ids strings.Builder
-		for line := range strings.Lines(string(list) + string(stash)) {
-			id, _, _ := strings.Cut(line, " ")
-			ids.WriteString(id + "\n")
-		}
-		out, err := ask(c.Top, ids.String(), nil, "cat-file", "--batch-check=%(objecttype)")
-		if err != nil || !strings.Contains(out, " missing\n") {
-			return ""
-		}
-	}
+	took, ran, _ := c.whose(ev, ".git/HEAD", after)
+	quiet := alone == 0 && stashes == 0 || // a remote has all of it
+		c.elsewhere(took, ran, filepath.Base(last)) || strings.Contains(took.Command, "HOV_GUARD_REMOVE")
 	dir := filepath.Join(c.dir, "taken", fmt.Sprintf("%s-%d-commits", time.Now().Format("20060102-150405.000"), os.Getpid()))
+	if quiet {
+		dir += "-quiet"
+	}
 	if os.MkdirAll(filepath.Dir(dir), 0o700) != nil || os.Rename(last, dir) != nil {
-		return ""
+		return "" // another hook was first
 	}
 	now := time.Now()
 	os.Chtimes(dir, now, now) // two weeks from here
+	if quiet {
+		return ""
+	}
 	var had []string
 	if alone > 0 {
 		had = append(had, plural(alone, "commit"))
@@ -118,11 +179,58 @@ func (c *checkout) missing(all bool) string {
 	if stashes > 0 {
 		had = append(had, plural(stashes, "stash"))
 	}
-	what := "has lost"
+	what := "is another one now, without what no remote had of the last"
 	if all {
-		what = "is gone, and with it"
+		what = "is gone, and with it what no remote has"
 	}
-	return fmt.Sprintf("hov-guard: the Git repository in %s %s what no remote has: %s. It is kept for two weeks. To get it back: sh %s", c.Top, what, strings.Join(had, " and "), quoted(filepath.Join(dir, "restore")))
+	return fmt.Sprintf("hov-guard: the Git repository in %s %s: %s. It is kept for two weeks. To get it back: sh %s", c.Top, what, strings.Join(had, " and "), quoted(filepath.Join(dir, "restore")))
+}
+
+// elsewhere reports whether a repository was moved: it is beside where it was or in a place the
+// command names, or the command works out where it goes.
+func (c *checkout) elsewhere(ev Event, ran bool, name string) bool {
+	look := []string{filepath.Dir(c.Top)}
+	if ran {
+		if thrownAway(parts(ev.Command), filepath.Join(c.Top, ".git"), append([]string{ev.Cwd, c.Top}, c.spots(ev).in...)) {
+			return false
+		}
+		for _, one := range parts(ev.Command) {
+			if len(one.words) > 0 && filepath.Base(one.words[0]) == "mv" && one.expands() {
+				return true
+			}
+		}
+		for _, word := range words(ev.Command) {
+			for _, dir := range append([]string{ev.Cwd, c.Top}, c.spots(ev).in...) {
+				if filepath.IsAbs(word) {
+					dir = "/"
+				}
+				look = append(look, filepath.Join(dir, word))
+			}
+		}
+	}
+	left, seen := 2000, map[string]bool{}
+	for _, dir := range look {
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		if marked(dir) == name || marked(filepath.Join(dir, ".git")) == name {
+			return true
+		}
+		for _, entry := range entries {
+			if left--; left < 0 {
+				return false
+			}
+			if entry.IsDir() && (marked(filepath.Join(dir, entry.Name())) == name || marked(filepath.Join(dir, entry.Name(), ".git")) == name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func plural(n int, one string) string {
@@ -163,43 +271,62 @@ var pack = func(top, dir string, wait bool) {
 func Commits(top, dir string) {
 	yield()
 	listing = atMost // nobody waits for this one
-	time.AfterFunc(3*atMost, func() { os.Exit(1) })
+	time.AfterFunc(10*atMost, func() { os.Exit(1) })
 	repack(top, dir)
 }
 
+// repack makes packs until there is one of what is there. A second process finds the lock taken
+// and leaves: the first one looks again after it has let go.
 func repack(top, dir string) {
-	free := lock(filepath.Join(dir, "commits.lock"), 0)
-	if free == nil {
-		return
-	}
-	defer free()
-	for range 3 { // a branch can move meanwhile
-		at := tips(top)
-		if at == "" || !packed(top, dir) || tips(top) == at {
+	for range 20 {
+		free := lock(filepath.Join(dir, "commits.lock"), 0)
+		if free == nil {
+			return
+		}
+		last := lastPack(dir)
+		if made, err := os.Stat(last); last != "" && err == nil {
+			time.Sleep(between - time.Since(made.ModTime()))
+		}
+		ok := packed(top, dir, last)
+		free()
+		if !ok || tips(top) == packedAt(lastPack(dir)) {
 			return
 		}
 	}
 }
 
-func packed(top, dir string) bool {
-	if room(filepath.Dir(dir), 0) != nil {
+// packed makes one pack. The one before it goes only when the repository is still the same.
+func packed(top, dir, last string) (ok bool) {
+	git := filepath.Join(top, ".git")
+	at, same := tips(top), func() bool { return last == "" || marked(git) == filepath.Base(last) }
+	if at == "" || !same() || room(filepath.Dir(dir), 0) != nil {
 		return false
 	}
+	why := at
+	defer func() {
+		if ok {
+			os.Remove(noPack(dir))
+		} else {
+			os.WriteFile(noPack(dir), []byte(why), 0o600)
+		}
+	}()
 	all, err := ask(top, "", nil, "for-each-ref", "--format=%(objectname) %(refname)")
 	if err != nil {
 		return false
 	}
-	var mine, revs strings.Builder
-	remote := false
+	// A branch can be gone from the remote while this repository still has the name. What was on
+	// it is packed too, unless that is a lot, and only the remote's main branch is taken to stay.
+	var mine, want, stays, others strings.Builder
 	for line := range strings.Lines(all) {
-		id, name, _ := strings.Cut(line, " ")
-		switch {
-		case strings.HasPrefix(name, "refs/remotes/"):
-			revs.WriteString("^" + id + "\n")
-			remote = true
-		case name != "refs/stash\n":
+		id, name, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if on, ok := strings.CutPrefix(name, "refs/remotes/"); ok {
+			others.WriteString("^" + id + "\n")
+			if _, on, _ = strings.Cut(on, "/"); slices.Contains([]string{"HEAD", "main", "master", "trunk", "develop"}, on) {
+				stays.WriteString("^" + id + "\n")
+			}
+		} else if name != "refs/stash" {
 			mine.WriteString(line)
-			revs.WriteString(id + "\n")
+			want.WriteString(id + "\n")
 		}
 	}
 	head, err := ask(top, "", nil, "symbolic-ref", "-q", "HEAD")
@@ -207,36 +334,33 @@ func packed(top, dir string) bool {
 		if head, err = ask(top, "", nil, "rev-parse", "--verify", "-q", "HEAD"); err != nil {
 			return false
 		}
-		revs.WriteString(head)
+		want.WriteString(head)
 	}
-	count, err := ask(top, revs.String(), nil, "rev-list", "--count", "--stdin")
+	count, err := ask(top, want.String()+others.String(), nil, "rev-list", "--exclude-promisor-objects", "--count", "--stdin")
 	if err != nil {
 		return false
 	}
 	stash, _ := ask(top, "", nil, "reflog", "show", "--format=%H %gs", "refs/stash", "--")
 	for line := range strings.Lines(stash) {
 		id, _, _ := strings.Cut(line, " ")
-		revs.WriteString(id + "\n")
+		want.WriteString(strings.TrimSpace(id) + "\n")
 	}
-	to := filepath.Join(dir, fmt.Sprintf("commits-%020d", time.Now().UnixNano()))
+	half, _ := filepath.Glob(filepath.Join(dir, "commits-*.new")) // of a process that was stopped
+	for _, one := range half {
+		os.RemoveAll(one)
+	}
+	name := fmt.Sprintf("commits-%020d", time.Now().UnixNano())
+	to := filepath.Join(dir, name)
 	making := to + ".new"
 	defer os.RemoveAll(making)
 	if os.MkdirAll(making, 0o700) != nil {
 		return false
 	}
-	file, err := os.OpenFile(filepath.Join(making, "pack"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
+	if !packInto(top, making, want.String()+stays.String(), enough) && !packInto(top, making, want.String()+others.String(), together) {
+		why = ""
 		return false
 	}
-	ctx, stop := context.WithTimeout(context.Background(), atMost)
-	defer stop()
-	run := gitIn(ctx, top, nil, "pack-objects", "--revs", "--stdout", "-q", "--threads=1")
-	run.Stdin, run.Stdout = strings.NewReader(revs.String()), &upTo{file, together}
-	err = run.Run()
-	if closed := file.Close(); err != nil || closed != nil {
-		return false
-	}
-	for name, text := range map[string]string{"refs": mine.String(), "stash": stash, "head": head, "count": count} {
+	for name, text := range map[string]string{"refs": mine.String(), "stash": stash, "head": head, "count": count, "tips": at} {
 		if os.WriteFile(filepath.Join(making, name), []byte(text), 0o600) != nil {
 			return false
 		}
@@ -244,15 +368,12 @@ func packed(top, dir string) bool {
 	if os.WriteFile(filepath.Join(making, "restore"), []byte(fmt.Sprintf(bringBack, quoted(top))), 0o700) != nil {
 		return false
 	}
-	if remote {
-		os.WriteFile(filepath.Join(making, "remote"), nil, 0o600)
-	}
 	for _, name := range []string{"config", "info/exclude"} {
-		if text, err := read(filepath.Join(top, ".git", name)); err == nil {
-			os.WriteFile(filepath.Join(making, filepath.Base(name)), text, 0o600)
+		if text, err := read(filepath.Join(git, name)); err == nil {
+			os.WriteFile(filepath.Join(making, path.Base(name)), text, 0o600)
 		}
 	}
-	if os.Rename(making, to) != nil {
+	if !same() || os.Rename(making, to) != nil || mark(git, name) != nil {
 		return false
 	}
 	// The script for the files names this one too, and there is none yet when none was copied.
@@ -260,13 +381,25 @@ func packed(top, dir string) bool {
 		info, err := os.Lstat(top)
 		script(dir, top, err == nil && info.Mode()&fs.ModeSymlink != 0)
 	}
-	old, _ := filepath.Glob(filepath.Join(dir, "commits-*"))
-	for _, one := range old {
-		if one < to {
-			os.RemoveAll(one)
-		}
+	if last != "" {
+		os.RemoveAll(last)
 	}
 	return true
+}
+
+// packInto writes the pack, unless it gets too large.
+func packInto(top, dir, revs string, most int64) bool {
+	os.Remove(filepath.Join(dir, "pack")) // of the first try
+	file, err := os.OpenFile(filepath.Join(dir, "pack"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false
+	}
+	ctx, stop := context.WithTimeout(context.Background(), atMost)
+	defer stop()
+	run := gitIn(ctx, top, nil, "pack-objects", "--revs", "--stdout", "-q", "--threads=1", "--exclude-promisor-objects")
+	run.Stdin, run.Stdout = strings.NewReader(revs), &upTo{file, most}
+	err = run.Run()
+	return errors.Join(err, file.Close()) == nil
 }
 
 // upTo writes no more than a number of bytes, and fails instead.
@@ -282,57 +415,100 @@ func (u *upTo) Write(text []byte) (int, error) {
 	return u.file.Write(text)
 }
 
-// bringBack is the way back. It takes nothing from the repository that is there now.
+// bringBack is the way back. It only adds to a repository that is there. A new one is put
+// together beside its place, and moved there when all of it is right.
 const bringBack = `#!/bin/sh
-# Puts back the commits, branches and stashes beside this script. A branch that has gone on
-# elsewhere since stays as it is, and the kept one gets a name of its own.
-umask 077
+# Puts back the commits, branches, tags and stashes beside this script. It changes no branch, no
+# file and no stash that is there: what has gone on since stays, and the kept one gets a name of
+# its own. It can be run again.
 kept=$(cd "$(dirname "$0")" && pwd) || exit 1
 top=%s
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
-export HOV_GUARD_GIT=off
-new= bad=0
-if [ ! -e "$top/.git/HEAD" ]; then
-  if [ -e "$top/.git" ]; then mv "$top/.git" "$kept/replaced-$$" || exit 1; fi
-  format=$(git config -f "$kept/config" extensions.objectformat)
-  mkdir -p "$top" && git init -q ${format:+--object-format="$format"} "$top" || exit 1
-  cp "$kept/config" "$top/.git/config" || exit 1
-  git config -f "$top/.git/config" --unset extensions.refstorage # git init has made the usual one
-  if [ -f "$kept/exclude" ]; then mkdir -p "$top/.git/info" && cp "$kept/exclude" "$top/.git/info/exclude"; fi
-  new=1
-fi
-cd "$top" || exit 1
-if [ -n "$new" ] && [ -f "$kept/remote" ] && ! git fetch -q --all --tags; then
-  mv "$top/.git" "$kept/failed-$$"
-  echo "The rest of the commits is on the remote, and it could not be reached. Run this again when it can." >&2
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE
+export HOV_GUARD_GIT=off GIT_CONFIG_COUNT=2
+export GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false
+at=$top/.git new= bad=0 away= holes=
+if [ -f "$at" ]; then
+  echo "Nothing was changed: $at is a file that leads to a repository elsewhere." >&2
   exit 1
 fi
-if ! git index-pack --stdin <"$kept/pack" >/dev/null; then exit 1; fi
-while read -r id ref; do
-  have=$(git rev-parse -q --verify "$ref^{}" 2>/dev/null)
-  if [ -z "$have" ]; then
-    git update-ref "$ref" "$id" && echo "put back $ref" || bad=1
-  elif ! git merge-base --is-ancestor "$id" "$have" 2>/dev/null; then
-    other=$ref-kept-$(printf %%.7s "$id")
-    git update-ref "$other" "$id" && echo "put back $ref as $other" || bad=1
-  fi
-done <"$kept/refs"
-if [ -s "$kept/stash" ]; then
-  there=$(git reflog show --format=%%H refs/stash -- 2>/dev/null)
-  sed '1!G;h;$!d' "$kept/stash" >"$kept/stash.order"
-  while read -r id note; do
-    case $there in *"$id"*) continue ;; esac
-    git stash store -m "$note" "$id" && echo "put back the stash $note" || bad=1
-  done <"$kept/stash.order"
+if [ ! -e "$at/HEAD" ]; then
+  new=1 at=$top/.git.coming-back
+  mkdir -p "$top" || exit 1
+  if [ -e "$at" ]; then mv "$at" "$kept/unfinished-$$" || exit 1; fi
+  format=$(git config -f "$kept/config" extensions.objectformat)
+  git init -q --bare ${format:+--object-format="$format"} "$at" && cp "$kept/config" "$at/config" || exit 1
+  git config -f "$at/config" --unset extensions.refstorage # git init has made the usual one
+  if [ -f "$kept/exclude" ]; then mkdir -p "$at/info" && cp "$kept/exclude" "$at/info/exclude"; fi
 fi
+cd "$top" || exit 1
+export GIT_DIR="$at"
 if [ -n "$new" ]; then
-  head=$(cat "$kept/head")
+  for remote in $(git remote); do
+    git fetch -q --tags "$remote" || away="$away $remote"
+  done
+fi
+git index-pack --stdin <"$kept/pack" >/dev/null || exit 1
+whole() { git rev-list --objects --quiet "$1" --not --remotes >/dev/null 2>&1; }
+short() { echo "$1" | cut -c 1-7; }
+name() { # <commit> <name>
+  for as in "$2" "$2-kept-$(short "$1")" "refs/heads/kept-$(short "$1")"; do
+    have=$(git rev-parse -q --verify "$as" 2>/dev/null)
+    if [ "$have" = "$1" ]; then return 0; fi
+    if [ -n "$have" ]; then
+      if git merge-base --is-ancestor "$1" "$have" 2>/dev/null; then return 0; fi
+    elif git update-ref "$as" "$1" "" 2>/dev/null; then
+      echo "put back $as"
+      return 0
+    fi
+  done
+  echo "not put back: $2, $1" >&2
+  bad=1
+}
+while read -r id ref; do
+  if whole "$id"; then name "$id" "$ref"; else holes="$holes $ref"; fi
+done <"$kept/refs"
+head=$(cat "$kept/head")
+case $head in
+  refs/*) ;;
+  *) if ! whole "$head"; then holes="$holes HEAD"; elif [ -z "$new" ] && [ -z "$(git for-each-ref --contains "$head")" ]; then name "$head" "refs/heads/kept-$(short "$head")"; fi ;;
+esac
+if [ -n "$holes" ] && [ -n "$new" ] && [ -n "$away" ]; then
+  mv "$at" "$kept/unfinished-$$"
+  echo "Nothing was changed: some of the history is on the remote$away, which could not be reached. Run this again when it can." >&2
+  exit 1
+fi
+if [ -n "$holes" ]; then
+  echo "not put back, as the remote no longer has the commits below:$holes" >&2
+  bad=1
+fi
+there=$(git reflog show --format=%%H refs/stash -- 2>/dev/null)
+sed '1!G;h;$!d' "$kept/stash" >"$kept/stash.order"
+while read -r id note; do
+  case $there in *"$id"*) continue ;; esac
+  if ! whole "$id"; then
+    echo "not put back: the stash $note" >&2
+    bad=1
+  elif [ -z "$there" ]; then
+    git stash store -m "$note" "$id" && echo "put back the stash $note" || bad=1
+  elif ! git rev-parse -q --verify "refs/hov-guard/stash-$(short "$id")" >/dev/null; then
+    # git stash pop is to take the newest one, as before
+    git update-ref "refs/hov-guard/stash-$(short "$id")" "$id" "" && echo "put back a stash beside those that are there: $note. To use it: git stash apply $id" || bad=1
+  fi
+done <"$kept/stash.order"
+if [ -n "$new" ]; then
   case $head in
     refs/*) git symbolic-ref HEAD "$head" ;;
     *) git update-ref --no-deref HEAD "$head" ;;
   esac || bad=1
+  if git rev-parse -q --verify HEAD >/dev/null; then git read-tree HEAD || bad=1; fi
+  mkdir -p "$at/hov-guard" && : >"$at/hov-guard/unfinished" || exit 1
+  if [ -e "$top/.git" ]; then mv "$top/.git" "$kept/replaced-$$" || exit 1; fi
+  mv "$at" "$top/.git" || exit 1
+  GIT_DIR=$top/.git
+fi
+if [ -e "$GIT_DIR/hov-guard/unfinished" ]; then
   # Files that Git has and that are not there. One that is there stays as it is.
-  git read-tree HEAD && git ls-files -d -z | git checkout-index -q -z --stdin || bad=1
+  if git ls-files -d -z | git checkout-index -q -z --stdin; then rm -f "$GIT_DIR/hov-guard/unfinished"; else bad=1; fi
   echo "put back the repository in $top"
 fi
 exit $bad
