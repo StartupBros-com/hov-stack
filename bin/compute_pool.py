@@ -4232,7 +4232,7 @@ def _set_parsers(sub):
         g.add_argument("--unverified", action="store_true", help="vast: also hosts vast has not checked")
         g = s.add_argument_group("what is on them, and for how long")
         g.add_argument("--kit", metavar="FOLDER", help="copied to ~/kit on each machine; commands start there")
-        g.add_argument("--setup", metavar="CMD|FILE", help="run once on each machine, in ~/kit, before anything else")
+        g.add_argument("--setup", metavar="CMD|FILE", help="run once on each machine, in ~/kit, before anything else: installs go here, since units start together and share the machine's folders")
         g.add_argument("--idle", metavar="TIME", help="stop a machine that did nothing for this long, and keep its disk 24 h (default 15m, or 5m on a set that has run a list; `off` never)")
         g.add_argument("--for", dest="for_", metavar="TIME", help="end the set after this long, whatever it is doing (default 3d)")
         g.add_argument("--owner", metavar="NAME", help="who it is for, on the labels (default: the set's name)")
