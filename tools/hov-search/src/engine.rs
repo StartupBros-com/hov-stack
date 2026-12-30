@@ -20,7 +20,7 @@ use crate::db::{StreamActivity,
 use crate::evidence::{
     excerpt, extract_jobs_inproc, parse_record_blocks, query_words, ExtractJob, LINE_CAP, WIDTH,
 };
-use crate::index::{upper_ops_only, FileFilter, IndexHandle, RawHit};
+use crate::index::{upper_ops_only, FileFilter, IndexHandle, RawHit, TimeWindow};
 use crate::query_parser::{explain_query, ExplainOutput};
 use crate::redact::redact;
 use crate::vectors::{
@@ -144,6 +144,9 @@ pub struct SearchHit {
     pub line: usize,
     pub block: usize,
     pub r#ref: String,
+    /// When this message was written; absent for a hit on the whole transcript or an undated line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
     pub last_active: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -544,13 +547,14 @@ impl SearchEngine {
                         collected.clear();
                         for (f, sc) in sem_hits {
                             if let Some(meta) = sem_metas.get(&f) {
-                                if passes_filters(meta, req) {
+                                if card_passes_filters(meta, req) {
                                     collected.push(CandidateHit {
                                         raw: RawHit {
                                             file: meta.file.clone(),
                                             line: 1,
                                             block: 0,
                                             preview: String::new(),
+                                            ts: 0,
                                         },
                                         meta: meta.clone(),
                                         semantic_only: true,
@@ -572,7 +576,7 @@ impl SearchEngine {
                             .into_iter()
                             .filter(|(f, _)| {
                                 by_file.contains_key(f)
-                                    || sem_metas.get(f).is_some_and(|m| passes_filters(m, req))
+                                    || sem_metas.get(f).is_some_and(|m| card_passes_filters(m, req))
                             })
                             .take(200)
                             .collect();
@@ -598,6 +602,7 @@ impl SearchEngine {
                                         line: 1,
                                         block: 0,
                                         preview: String::new(),
+                                        ts: 0,
                                     },
                                     meta: meta.clone(),
                                     semantic_only: true,
@@ -806,6 +811,7 @@ impl SearchEngine {
                 line: c.raw.line,
                 block: c.raw.block,
                 r#ref: format!("{}:{}", c.meta.file, c.raw.line),
+                time: (c.raw.ts > 0).then(|| format_utc_ts(c.raw.ts)),
                 last_active: format_utc_ts(c.meta.last_ts),
                 title,
                 snippet,
@@ -914,7 +920,7 @@ impl SearchEngine {
         let mut hits = scan(limit, filter)?;
         hits.ranked.retain(|(f, _)| {
             lexical.contains(f.as_str())
-                || hits.metas.get(f).is_some_and(|m| passes_filters(m, req))
+                || hits.metas.get(f).is_some_and(|m| card_passes_filters(m, req))
         });
         if hits.ranked.len() >= top_k || index.len() <= limit {
             hits.ranked.truncate(top_k);
@@ -960,7 +966,13 @@ impl SearchEngine {
 
         loop {
             let (raw_hits, trunc) = idx
-                .search_raw_filtered(query, ask, group_by, file_filter)
+                .search_raw_filtered(
+                    query,
+                    ask,
+                    group_by,
+                    file_filter,
+                    TimeWindow { since: req.since, until: req.until },
+                )
                 .map_err(|e| format!("Tantivy query failed: {e}"))?;
             wildcard_truncated |= trunc;
             let raw_count = raw_hits.len();
@@ -1828,6 +1840,16 @@ fn own_session_id(keep_own: bool, exclude: &[String]) -> Option<String> {
     }
 }
 
+/// The filters for a hit on a transcript's summary, which names no message: under a date filter the
+/// whole transcript has to be inside the window, or the match may come from a message outside it.
+fn card_passes_filters(meta: &StreamMeta, req: &SearchRequest) -> bool {
+    passes_filters(meta, req)
+        && req.since.is_none_or(|since| meta.first_ts >= since)
+        && req.until.is_none_or(|until| meta.last_ts <= until)
+}
+
+/// Whether a transcript can hold a hit. Its dates only have to overlap the window; the index then
+/// keeps the messages that are inside it.
 fn passes_filters(meta: &StreamMeta, req: &SearchRequest) -> bool {
     if !req.agents.is_empty() {
         let orig = meta.origin_agent.to_lowercase();
@@ -2598,6 +2620,7 @@ mod tests {
                     line: 1,
                     block: 0,
                     preview: String::new(),
+                    ts: 0,
                 },
                 meta: StreamMeta {
                     file: file.to_string(),
@@ -2732,6 +2755,21 @@ mod tests {
             let req = SearchRequest { since, until, ..Default::default() };
             assert!(!passes_filters(&meta, &req));
         }
+    }
+
+    #[test]
+    fn a_summary_hit_needs_its_whole_transcript_inside_the_window() {
+        let engine = engine_over("('s','claude','s',1,'s','/w',0,0,1,100,900,1)");
+        let meta = engine.resolve_stream("s").unwrap();
+        let passes = |since, until| {
+            let req = SearchRequest { since, until, ..Default::default() };
+            (passes_filters(&meta, &req), card_passes_filters(&meta, &req))
+        };
+        assert_eq!(passes(None, None), (true, true));
+        assert_eq!(passes(Some(100), Some(900)), (true, true));
+        assert_eq!(passes(Some(101), None), (true, false));
+        assert_eq!(passes(None, Some(899)), (true, false));
+        assert_eq!(passes(Some(901), None), (false, false));
     }
 
     #[test]

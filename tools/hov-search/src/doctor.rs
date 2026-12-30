@@ -162,8 +162,8 @@ pub fn run_doctor(index_dir: &Path, archive_dir: &Path) -> DoctorReport {
                     name: "tantivy_backend".to_string(),
                     status: if warn { "warn" } else { "ok" }.to_string(),
                     detail: format!(
-                        "format=tantivy-1, {} docs across {} segments (driver delta={})",
-                        sum.num_docs, sum.num_segments, delta
+                        "format={}, {} docs across {} segments (driver delta={})",
+                        crate::index::FORMAT_TAG, sum.num_docs, sum.num_segments, delta
                     ),
                     remediation: if warn {
                         Some("Large doc-count drift vs driver.sqlite3; check recent indexer logs".to_string())
@@ -195,7 +195,7 @@ pub fn run_doctor(index_dir: &Path, archive_dir: &Path) -> DoctorReport {
             name: "tantivy_backend".to_string(),
             status: "error".to_string(),
             detail: msg,
-            remediation: Some("Rebuild backend into tantivy-1 format".to_string()),
+            remediation: Some(format!("Rebuild backend into {} format", crate::index::FORMAT_TAG)),
         }),
         Err(e) => checks.push(CheckItem {
             name: "tantivy_backend".to_string(),

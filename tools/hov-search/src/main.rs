@@ -759,10 +759,9 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
                 for h in &resp.hits {
                     let ws = h.workspace.as_deref().unwrap_or("-");
                     println!();
-                    println!(
-                        "{}. [{}] {}  {}  {}",
-                        h.rank, h.agent, h.last_active, ws, h.r#ref
-                    );
+                    // A hit on the whole transcript has no time of its own.
+                    let when = h.time.clone().unwrap_or_else(|| format!("last {}", h.last_active));
+                    println!("{}. [{}] {when}  {}  {}", h.rank, h.agent, ws, h.r#ref);
                     if let Some(ref title) = h.title {
                         println!("   title: {title}");
                     }
