@@ -19,7 +19,6 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"math"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -1026,16 +1025,9 @@ func (c *checkout) keep(ev Event, lost []loss) {
 	still := c.held(lost)
 	elsewhere := maps.Clone(still)
 	c.alsoAt(lost, still)
-	// When one of those that a command moved is here under its new name, and fewer came than went,
-	// the others took that name before it, or one like it.
-	moved := 0
-	for _, one := range lost {
-		if one.came || one.away {
-			moved++
-		}
-	}
-	arrived := slices.ContainsFunc(lost, func(one loss) bool { return one.came || one.away && still[one.path] && !elsewhere[one.path] }) &&
-		c.reading(ev.Command).landedSince(c.since(ev)) < moved
+	// When one of those that a command moved is here under its new name, the others took that
+	// name before it, or one like it.
+	arrived := slices.ContainsFunc(lost, func(one loss) bool { return one.came || one.away && still[one.path] && !elsewhere[one.path] })
 	for i := range lost {
 		if one := &lost[i]; one.away && !still[one.path] {
 			one.told = one.sure || arrived && !one.late
@@ -1147,17 +1139,6 @@ func (c *checkout) keep(ev Event, lost []loss) {
 			delete(c.Kept, path)
 		}
 	}
-}
-
-// since is when the event's command began.
-func (c *checkout) since(ev Event) int64 {
-	all := append(slices.Clone(c.Did), c.Busy...)
-	for i := len(all) - 1; i >= 0; i-- {
-		if all[i].By == ev.Session && strings.HasPrefix(ev.Command, all[i].Command) {
-			return all[i].From - int64(tick)
-		}
-	}
-	return time.Now().UnixNano()
 }
 
 var digits = regexp.MustCompile(`\d+`)
@@ -1380,11 +1361,25 @@ func (c *checkout) follow(ev Event, one *loss) {
 			return err == nil && bytes.Equal(is, was)
 		})
 	}
-	size := c.Files[path].Size
-	if one.came = same(said.files[size]) || same(said.list()[size]); one.came {
+	was := c.Files[path]
+	if one.came = same(said.files[was.Size]) || same(said.list()[was.Size]) || c.grew(path, said.byInode[was.Inode]); one.came {
 		return
 	}
 	one.away, one.late, one.sure = true, said.partly, said.sure && !said.partly && len(said.files) == 0
+}
+
+// grew reports a file that has all that the one at path held, and more. A file that is moved and
+// then added to is the same one on the disk, which may also have given its number to another.
+func (c *checkout) grew(path, to string) bool {
+	if to == "" {
+		return false
+	}
+	was, err := os.ReadFile(c.copyOf(path))
+	if err != nil || len(was) == 0 {
+		return false
+	}
+	is, err := read(to)
+	return err == nil && bytes.HasPrefix(is, was)
 }
 
 var sendsOn = regexp.MustCompile(`\b(?:tar|zip|7z|gzip|bzip2|xz|zstd|rsync|scp|sftp|rclone|aws|gsutil|gcloud|curl|sed|perl|jq|convert|ffmpeg)\b`)
@@ -1401,7 +1396,7 @@ type reading struct {
 	files    map[int64][]string // the files it names, by size,
 	inDirs   map[int64][]string // and those in the folders,
 	partly   bool               // as far as they were looked through
-	changed  map[string]int64   // when each of all these did last
+	byInode  map[uint64]string  // all of these
 	sure     bool               // and there are no others
 }
 
@@ -1445,11 +1440,11 @@ func (r *reading) list() map[int64][]string {
 	if r.inDirs != nil {
 		return r.inDirs
 	}
-	r.inDirs, r.changed = map[int64][]string{}, map[string]int64{}
+	r.inDirs, r.byInode = map[int64][]string{}, map[uint64]string{}
 	for _, names := range r.files {
 		for _, name := range names {
 			if now, _, err := look(name); err == nil {
-				r.changed[name] = now.Ctime
+				r.byInode[now.Inode] = name
 			}
 		}
 	}
@@ -1464,25 +1459,12 @@ func (r *reading) list() map[int64][]string {
 			if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
 				name := filepath.Join(dir, entry.Name())
 				r.inDirs[info.Size()] = append(r.inDirs[info.Size()], name)
-				r.changed[name], _ = record(info)
+				_, inode := record(info)
+				r.byInode[inode] = name
 			}
 		}
 	}
 	return r.inDirs
-}
-
-// landedSince counts the files in those places that came there, or changed there, since then. A
-// folder too large to look through can have any number of them.
-func (r *reading) landedSince(then int64) (count int) {
-	if r.list(); r.partly {
-		return math.MaxInt
-	}
-	for _, at := range r.changed {
-		if at >= then {
-			count++
-		}
-	}
-	return count
 }
 
 func (c *checkout) reading(text string) *reading {

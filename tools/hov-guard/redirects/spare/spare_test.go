@@ -3154,15 +3154,24 @@ func TestManyMovedToOneNameTheyWorkOut(t *testing.T) {
 	}
 }
 
-// As many came as went, so nothing was written over: one of them was changed after the move.
+// One of them was added to after the move. It is not one that another was written over.
 func TestMovedAndThenChanged(t *testing.T) {
-	for _, after := range []string{"echo more >>../o/x-a-1.txt", "sed -i s/number/no./ ../o/x-a-1.txt", "true"} {
+	for _, after := range []string{"echo more >>../o/x-a-1.txt", "chmod 600 ../o/x-a-1.txt", "true"} {
 		top := shop(t)
 		for i := range 3 {
 			put(t, top, fmt.Sprintf("a-%d.txt", i), fmt.Sprintf("the text of number %d\nand more of it\n", i))
 		}
 		if said := around(t, "s", top, `mkdir -p ../o; for f in a-*.txt; do mv "$f" ../o/x-"$f"; done; `+after); said != "" {
 			t.Errorf("%s: said %q", after, said)
+		}
+	}
+	// And whatever else the command does there, one that was written over is told.
+	for _, after := range []string{"true", "echo ok >../o/done.txt", "echo ok >>../move.log", "mv notes.txt ../o/", "chmod 644 ../o/*", "echo more >>../o/a.txt"} {
+		top := shop(t)
+		put(t, top, "a-1.txt", "the first of the two\n")
+		put(t, top, "a-2.txt", "and the second one\n")
+		if said := around(t, "s", top, `mkdir -p ../o; for f in a-1.txt a-2.txt; do mv "$f" ../o/"${f%-*}".txt; done; `+after); !strings.Contains(said, "a-1.txt") {
+			t.Errorf("written over, then %s: said %q", after, said)
 		}
 	}
 	// In a folder with too many files to look through, nobody can say that it is not there.
