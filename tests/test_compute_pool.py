@@ -2488,7 +2488,7 @@ class AwsListing(unittest.TestCase):
         self.assertIn("deleted: aws snapshot snap-1", text)
         self.assertIn("for 7 days it still bills and comes back with: ", text)
         self.assertIn(back, text)
-        for said in ("--to abcdef12 ", back, "compute-pool label aws snap-1 --owner camp-a --ttl 7d"):
+        for said in ("--to abcdef12 ", f"{back} && compute-pool label aws snap-1 --owner camp-a --ttl 7d"):
             self.assertIn(said, (self.d / "sent.log").read_text())
         self.assertEqual(self.sweep("--apply")[0], [])
         self.copy()
@@ -2506,8 +2506,9 @@ class AwsListing(unittest.TestCase):
             self.assertEqual((orders, f"kept: aws snapshot snap-1: {said}" in text), ([], True), text)
         self.write("aws.json", self.answers)
         self.assertIn("kept: aws snapshot snap-1: a machine image of ours uses it", self.sweep("--apply", FAKE_AWS_REFUSES="InvalidSnapshot.InUse")[1])
-        text = self.sweep("--apply", code=1, FAKE_AWS_REFUSES="UnauthorizedOperation")[1]
-        self.assertIn("FAILED to delete aws snapshot snap-1, which still bills: An error occurred (UnauthorizedOperation)", text)
+        for _ in range(2):  # it may work next time, so each failure counts
+            self.assertIn("FAILED to delete aws snapshot snap-1, which still bills: An error occurred (InternalError)",
+                          self.sweep("--apply", code=1, FAKE_AWS_REFUSES="InternalError")[1])
         text = self.sweep("--apply", code=1, FAKE_AWS_FAIL="describe-snapshots")[1]
         self.assertIn("READ FAILED  aws: us-east-1 describe-snapshots", text)
         self.assertNotIn("No labelled resource is past its expiry", text, "nobody looked")
@@ -2518,13 +2519,42 @@ class AwsListing(unittest.TestCase):
         some = [{"ResourceTagKey": "a", "ResourceTagValue": "b"}]
         for rules in ((), (short,), ({"Status": "pending"},), ({"ResourceTags": some},), ({"ExcludeResourceTags": some},)):
             self.copy(rules=rules)
+            shutil.rmtree(self.d / "state", ignore_errors=True)
             orders, text = self.sweep("--apply", code=1)
             self.assertEqual(orders, [], rules)
-            self.assertIn("FAILED to delete aws snapshot snap-1, which still bills: not deleted, because it could not be brought back", text)
+            self.assertIn("CANNOT be deleted from here, and still bills: aws snapshot snap-1 (snapshot of a 600 GiB disk, us-east-1, owner camp-a, expired "
+                          "2027-01-15 06:00Z): not deleted, because it could not be brought back", text)
             self.assertIn("rbin create-rule --region us-east-1 --resource-type EBS_SNAPSHOT --retention-period RetentionPeriodValue=7,RetentionPeriodUnit=DAYS", text)
-        self.assertEqual(self.sweep("--apply", code=1, FAKE_AWS_FAIL="list-rules")[0], [], "nobody knows")
+        self.assertEqual(self.sweep("--apply", FAKE_AWS_FAIL="list-rules")[0], [], "nobody knows")
         self.copy(rules=(short, {}))
         self.assertEqual(self.sweep("--apply")[0], [self.GONE], "the longest rule counts")
+
+    def test_a_snapshot_that_can_never_be_deleted_alerts_once_a_day(self):
+        for more, env in (({"rules": ()}, {}), ({}, {"FAKE_AWS_REFUSES": "SnapshotLocked"}), ({}, {"FAKE_AWS_FAIL": "list-rules"})):
+            shutil.rmtree(self.d / "state", ignore_errors=True)
+            self.copy(**more)
+            for hours, code in ((0, 1), (0.25, 0), (23, 0), (24.5, 1)):
+                text = self.sweep("--apply", code=code, COMPUTE_POOL_NOW=str(NOW + int(hours * 3600)), **env)[1]
+                self.assertIn("CANNOT be deleted from here, and still bills: aws snapshot snap-1", text)
+                self.assertEqual("READ FAILED  aws snap-1 (snapshot of a 600 GiB disk, owner camp-a) is past its end" in text, code == 1, text)
+
+    def test_the_way_back_is_sent_again_until_it_arrives(self):
+        self.copy()
+        hov, sent = self.fake_hov()
+
+        def sweep(hours, code=0, **env):
+            return self.sweep("--apply", "--tell-idle", code=code, COMPUTE_POOL_NOW=str(NOW + int(hours * 3600)), **hov, **env)
+        orders, text = sweep(0, FAKE_HOV_FAILS="1")
+        self.assertEqual((orders, "nobody was told: locked" in text), ([self.GONE], True), text)
+        self.assertIn("no message could be sent about aws snap-1 at 2 sweeps in a row", sweep(0.25, 1, FAKE_HOV_FAILS="1")[1])
+        self.assertEqual((sweep(0.5)[0], sent()), ([], 1))
+        self.assertIn("restore-snapshot-from-recycle-bin", (self.d / "sent.log").read_text())
+        sweep(0.75)
+        self.assertEqual(sent(), 1, "once")
+        self.copy()
+        sweep(1, FAKE_HOV_FAILS="1")
+        sweep(1 + 7 * 24)
+        self.assertEqual(sent(), 1, "by then it cannot be brought back")
 
     def test_label_moves_a_snapshots_end(self):
         self.copy()

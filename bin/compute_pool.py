@@ -1169,15 +1169,18 @@ def aws_snapshots(venue, rid=None, regions=None):
 def aws_bin_days(venue, region):
     """How many days the region's Recycle Bin keeps any snapshot that is deleted; 0 without a rule for all of them."""
     days = [0]
-    for rule in aws_read(venue, region, "rbin", "list-rules", "--resource-type", "EBS_SNAPSHOT")["Rules"]:
-        rule = aws_read(venue, region, "rbin", "get-rule", "--identifier", rule["Identifier"])
+    for rule in aws_order(venue, region, "rbin", "list-rules", "--resource-type", "EBS_SNAPSHOT")["Rules"]:
+        rule = aws_order(venue, region, "rbin", "get-rule", "--identifier", rule["Identifier"])
         if rule["Status"] == "available" and not rule.get("ResourceTags") and not rule.get("ExcludeResourceTags"):
             days.append(rule["RetentionPeriod"]["RetentionPeriodValue"])  # DAYS is the only unit AWS has
     return max(days)
 
 
+AWS_NEVER = re.compile(r"\((UnsupportedOperation|OperationNotPermitted|UnauthorizedOperation|AccessDenied\w*|SnapshotLocked)\)")
+
+
 class CannotStop(RuntimeError):
-    """No later sweep could stop this machine either."""
+    """No later sweep could stop this machine, or delete this snapshot, either."""
 
 
 def aws_order(venue, region, *args):
@@ -1185,7 +1188,7 @@ def aws_order(venue, region, *args):
     try:
         return aws_read(venue, region, *args)
     except RuntimeError as exc:
-        if re.search(r"\((UnsupportedOperation|OperationNotPermitted|UnauthorizedOperation|AccessDenied\w*)\)", str(exc)):
+        if AWS_NEVER.search(str(exc)):
             raise CannotStop(str(exc).rstrip(".")) from exc
         raise
 
@@ -3296,7 +3299,7 @@ def stop_expired(did, venues, only, grace, apply):
 BIN_DAYS = 7  # a snapshot is deleted by itself only where AWS keeps it at least this long afterwards
 
 
-def delete_copies(did, venues, only, grace, apply, send):
+def delete_copies(did, venues, only, grace, apply):
     """Errors; `did` gets what was found and done. On the venues with "delete_expired_snapshots", a snapshot `grace` past its own end is
     deleted, if the region's Recycle Bin keeps it for BIN_DAYS: a snapshot can carry the end of the machine it was made from, copied with
     its tags, and be the only copy of the work. On 2026-12-30 one that nobody needed waited for a person to delete it."""
@@ -3336,28 +3339,62 @@ def delete_copies(did, venues, only, grace, apply, send):
                         days[v["name"], r["where"]] = aws_bin_days(v, r["where"])
                     r["bin_days"] = days[v["name"], r["where"]]
                     if r["bin_days"] < BIN_DAYS:
-                        raise RuntimeError(f"not deleted, because it could not be brought back: no Recycle Bin rule in {r['where']} keeps every deleted snapshot for "
+                        raise CannotStop(f"not deleted, because it could not be brought back: no Recycle Bin rule in {r['where']} keeps every deleted snapshot for "
                                            f"{BIN_DAYS} days. To add one: {v['tool']} rbin create-rule --region {r['where']} --resource-type EBS_SNAPSHOT "
                                            f"--retention-period RetentionPeriodValue={BIN_DAYS},RetentionPeriodUnit=DAYS")
                     rc, _, err = run(tool_argv(v) + ["ec2", "delete-snapshot", "--snapshot-id", r["id"], "--region", r["where"]])
+            except CannotStop as exc:
+                did["cannot"].append({**r, "result": str(exc)})
+                continue
             except ODD as exc:
                 did["failed"].append({**r, "result": str(exc) or type(exc).__name__})
                 continue
-            if rc != 0 and "(InvalidSnapshot.InUse)" in err:
-                did["kept"].append({**r, "result": "a machine image of ours uses it"})
-                continue
             if rc != 0:
-                did["failed"].append({**r, "result": last_line(err) or f"exit {rc}"})
+                key = "kept" if "(InvalidSnapshot.InUse)" in err else "cannot" if AWS_NEVER.search(err) else "failed"
+                did[key].append({**r, "result": "a machine image of ours uses it" if key == "kept" else last_line(err) or f"exit {rc}"})
                 continue
-            r["restore"] = f"{v['tool']} ec2 restore-snapshot-from-recycle-bin --region {r['where']} --snapshot-id {r['id']}"
+            r["restore"] = (f"{v['tool']} ec2 restore-snapshot-from-recycle-bin --region {r['where']} --snapshot-id {r['id']} && "  # with a new end, or the next sweep deletes it again
+                            f"compute-pool label {r['venue']} {r['id']} --owner {r['owner'] if OWNER.fullmatch(r['owner']) else 'NAME'} --ttl 7d")
             did["deleted"].append(r)
-            if send and r["session"]:
-                _, unread = tell_chat(r["session"], f"Your AWS snapshot {r['id']} was past its end and is deleted", (
-                    f"The clean-up deleted {r['venue']} {r['id']} ({r['what']}, {r['where']}, owner {r['owner']}), which was to end at {iso(r['expires'])}. "
-                    f"AWS keeps it for {r['bin_days']} more days. If you still need it, bring it back now: {r['restore']}. Then set a new end: "
-                    f"compute-pool label {r['venue']} {r['id']} --owner {r['owner'] if OWNER.fullmatch(r['owner']) else 'NAME'} --ttl 7d. "
-                    "This message is automatic and needs no answer."))
-                r["told"], r["untold"] = unread is None, unread and f"nobody was told: {unread}"
+    return errors
+
+
+def tell_copies(did, send):
+    """Errors: a snapshot that can never be deleted here, once a day. With `send`, the chat of each deleted one gets the command that
+    brings it back, and a message that could not be sent goes again at the next sweeps while AWS still keeps the snapshot."""
+    kept, t, errors = sets.root().parent / "aws-copies.json", int(now()), []
+    try:
+        before = json.loads(kept.read_text(encoding="utf-8"))
+        said = {k: at for k, at in before["said"].items() if t - at < 86400}
+        mail = {k: m for k, m in before["mail"].items() if m["until"] > t}
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        said, mail = {}, {}
+    was = json.dumps([said, mail])
+    for r in did["cannot"]:
+        key = f"{r['venue']} {r['id']}"
+        if key not in said:
+            said[key] = t
+            errors.append(f"{key} ({r['what']}, owner {r['owner']}) is past its end and still bills: {r['result']}")
+    if send:
+        rows = {f"{r['venue']} {r['id']}": r for r in did["deleted"] if r["session"]}
+        for key, r in rows.items():
+            mail[key] = {"to": r["session"], "until": t + r["bin_days"] * 86400, "times": 0, "subject": f"Your AWS snapshot {r['id']} was past its end and is deleted",
+                         "text": f"The clean-up deleted {key} ({r['what']}, {r['where']}, owner {r['owner']}), which was to end at {iso(r['expires'])}. AWS keeps it until "
+                                 f"{iso(t + r['bin_days'] * 86400)}. If you still need it, bring it back with a new end: {r['restore']}. This message is automatic and needs no answer."}
+        for key, m in list(mail.items()):
+            stored, unread = tell_chat(m["to"], m["subject"], m["text"])
+            if key in rows:
+                rows[key].update(told=unread is None, untold=unread and f"nobody was told: {unread}")
+            if stored:
+                del mail[key]
+            else:
+                m["times"] += 1
+                errors += unsendable(key, m["times"], unread)
+    if json.dumps([said, mail]) != was:
+        try:
+            sets.write_json(kept, {"said": said, "mail": mail})
+        except OSError as exc:
+            errors.append(f"{kept} cannot be written, so what was said about AWS snapshots is not remembered: {exc}")
     return errors
 
 
@@ -3481,11 +3518,13 @@ def cmd_sweep(args):
     except ODD as exc:  # what was destroyed must still be reported
         errors.append(f"machines that are only stopped could not all be looked at: {type(exc).__name__}: {exc}")
         inventory_complete = False
-    copies = report["copies"] = {k: [] for k in ("past", "in_grace", "deleted", "kept", "failed")}
+    copies = report["copies"] = {k: [] for k in ("past", "in_grace", "deleted", "kept", "failed", "cannot")}
     try:
-        unread = delete_copies(copies, venues, args.venue, grace, args.apply, args.tell_idle)
+        unread = delete_copies(copies, venues, args.venue, grace, args.apply)
         errors += unread
         inventory_complete = inventory_complete and not unread
+        if args.apply:
+            errors += tell_copies(copies, send=args.tell_idle)
     except ODD as exc:
         errors.append(f"snapshots past their end could not all be looked at: {type(exc).__name__}: {exc}")
         inventory_complete = False
@@ -3559,6 +3598,9 @@ def cmd_sweep(args):
                   f"still bills and comes back with: {r['restore']}" + (f"; told chat {r['session']}" if r.get("told") else f"; {r['untold']}" if r.get("untold") else ""))
         for r in copies["kept"]:
             print(f"kept: {r['venue']} snapshot {r['id']}: {r['result']}")
+        for r in copies["cannot"]:
+            print(f"CANNOT be deleted from here, and still bills: {r['venue']} snapshot {r['id']} ({r['what']}, {r['where']}, owner {r['owner']}, "
+                  f"expired {iso(r['expires'])}): {r['result']}")
         for r in copies["failed"]:
             print(f"FAILED to delete {r['venue']} snapshot {r['id']}, which still bills: {r['result']}", file=sys.stderr)
         for r in report["credit_low"]:
