@@ -110,12 +110,12 @@ func begins(store string, ev Event) {
 	})
 }
 
-// comesBack notes that a command is back, that these of the checkouts have been looked at, and what
-// its agent was told that others have to hear as well.
-func comesBack(store string, ev Event, done []string, told []passed) {
+// comesBack notes that a command is back, that these of the checkouts have been looked at, what its
+// agent has heard from others, and what it was told that others have to hear as well.
+func comesBack(store string, ev Event, done []string, heard, told []passed) {
 	change(store, ev.Session, func(w *work) {
 		w.Also = slices.DeleteFunc(w.Also, func(one passed) bool {
-			return one.To == ev.Session || time.Since(time.Unix(one.At, 0)) > stays
+			return slices.Contains(heard, one) || time.Since(time.Unix(one.At, 0)) > stays
 		})
 		if i := slices.IndexFunc(w.Runs, func(one run) bool { return one.By == ev.Session && one.Command == markOf(ev.Command) }); i >= 0 && !ev.Goes {
 			w.Runs = slices.Delete(w.Runs, i, i+1)

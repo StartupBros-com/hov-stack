@@ -205,7 +205,7 @@ func brief(store string, said []message, at []string) string {
 			script.WriteString("# " + strings.TrimSuffix(line, "\n") + "\n")
 		}
 		ways := wayBack.FindAllStringSubmatch(one.Text, -1)
-		if one.Look && len(ways) > 0 {
+		if (one.Look || one.Own) && len(ways) > 0 {
 			script.WriteString("# This one is not run from here.\n")
 			shown++
 			continue
@@ -224,7 +224,7 @@ func brief(store string, said []message, at []string) string {
 		plural(len(at), "folder"), sample(at), path)
 	what := "all of it"
 	if shown > 0 {
-		text += fmt.Sprintf(" %s in it can be about newer work of somebody else: the script does not run the way back of those, so look at each.", plural(shown, "message"))
+		text += fmt.Sprintf(" The script does not run the way back of %s in it, which could put an old file over newer work or bring back what was meant to go: look at each.", plural(shown, "message"))
 		what = "the rest"
 	}
 	if runs > 0 {
@@ -261,12 +261,16 @@ func After(ev Event) string {
 	}
 	var owed []string
 	ev.gone, owed = missing(store, ev.Session)
+	var heard, others []passed
 	for _, one := range workIn(store, ev.Session).Also {
-		if one.To == ev.Session {
-			said, at = append(said, one.message), append(at, one.Top)
+		if one.To != ev.Session {
+			continue
+		}
+		heard, said = append(heard, one), append(said, one.message)
+		if !slices.Contains(at, one.Top) {
+			at = append(at, one.Top)
 		}
 	}
-	var others []passed
 	each(ev, func(store string, c *checkout) {
 		back := time.Now()                      // what changes from here on is not this command's, and settle can miss it
 		during := !slices.Contains(owed, c.Top) // it was there when this one began
@@ -285,7 +289,9 @@ func After(ev Event) string {
 		}
 		if _, _, named := c.whose(ev, ".git/HEAD", during); !named && slices.Contains(ev.gone, c.Top) {
 			for _, one := range said[had:] {
-				others = append(others, passed{one, c.Top})
+				if !one.Own { // that is about its own work, and nobody else's business
+					others = append(others, passed{one, c.Top})
+				}
 			}
 		}
 		if len(said) > had && !slices.Contains(at, c.Top) {
@@ -301,7 +307,7 @@ func After(ev Event) string {
 			}
 		}
 	})
-	comesBack(store, ev, done, others)
+	comesBack(store, ev, done, heard, others)
 	return brief(store, said, at)
 }
 
@@ -1230,6 +1236,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 				c.Top, sample(paths), filepath.Join(dir, "files"), back)
 		case to.by == "":
 			text = strings.Replace(text, "this command", "something since the last command", 1)
+			text = strings.Replace(text, back, "Another chat, a program or a person may have done this on purpose: put it back only if it was not meant. "+back, 1)
 		}
 		if to.by != "" && !named[to.by] {
 			// The way back stays last: it is copied from here.

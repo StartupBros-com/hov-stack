@@ -428,7 +428,8 @@ func TestCopiesStayInTheBackground(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(shop, ".env"), []byte("TOKEN=first\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			ev := map[string]any{"session_id": "s-1", "hook_event_name": "PreToolUse", "tool_name": c.tool, "cwd": shop,
+			// A session of its own: the folder of the last one went while its command ran, and that is told of.
+			ev := map[string]any{"session_id": "s-" + name, "hook_event_name": "PreToolUse", "tool_name": c.tool, "cwd": shop,
 				"tool_input": map[string]any{"command": "sleep 9; rm .env", "run_in_background": c.asked}}
 			if out, err := p.run("--keep", ev); out != "" || err != nil {
 				t.Fatalf("before: %q %v", out, err)

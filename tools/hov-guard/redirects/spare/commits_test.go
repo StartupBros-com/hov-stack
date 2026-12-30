@@ -736,8 +736,8 @@ func TestACheckoutDeletedInTheBackground(t *testing.T) {
 		t.Errorf("said %q", said)
 	}
 	shell(t, base, "rm -rf shop")
-	if said := around(t, "s", base, "touch y"); !strings.Contains(said, ".env") {
-		t.Errorf("said %q", said)
+	if said := around(t, "s", base, "touch y"); !strings.Contains(said, ".env") || !strings.Contains(said, "may have done this on purpose") {
+		t.Errorf("said %q", said) // or somebody else did it since
 	}
 	if said := around(t, "s", base, "touch z"); said != "" {
 		t.Errorf("then said %q", said)
@@ -767,6 +767,40 @@ func TestACheckoutDeletedWhileItsCopiesAreBusy(t *testing.T) {
 	}
 }
 
+// What two agents pass to each other is heard by the right one, once, with the folders counted once,
+// also when it is passed while that one's hook is at work.
+func TestWhatAnotherAgentWasTold(t *testing.T) {
+	base := filepath.Dir(shop(t))
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine, theirs := Event{Session: "s", Command: "npm test", Cwd: base}, Event{Session: Agent("s", "helper"), Command: "make", Cwd: base}
+	Before(mine)
+	Before(theirs)
+	pass := func(text, top string) {
+		comesBack(store, theirs, nil, nil, []passed{{message{Text: text}, top}})
+	}
+	pass("first "+strings.Repeat("x", fits)+" To get it back: sh '/none'", "/a")
+	pass("second", "/a")
+	heard := workIn(store, "s").Also
+	pass("late", "/b")
+	comesBack(store, Event{Session: "s", Command: "another"}, nil, heard, nil)
+	if left := workIn(store, "s").Also; len(left) != 1 || left[0].Text != "late" {
+		t.Errorf("left %v", left)
+	}
+	pass("first "+strings.Repeat("x", fits)+" To get it back: sh '/none'", "/b")
+	if said := After(theirs); said != "" {
+		t.Errorf("the one that passed it on heard %q", said)
+	}
+	if said := After(mine); !strings.Contains(said, "in 1 folder: /b.") {
+		t.Errorf("said %q", said)
+	}
+	if said := around(t, "s", base, "touch y"); said != "" {
+		t.Errorf("then said %q", said)
+	}
+}
+
 // The script with all the ways back leaves out those that would put an old file over newer work.
 func TestTheWaysBackOfALongMessage(t *testing.T) {
 	store := t.TempDir()
@@ -779,10 +813,11 @@ func TestTheWaysBackOfALongMessage(t *testing.T) {
 		{Text: "hov-guard: gone, in /a\n$(touch /tmp/never): " + long + ". " + way("it's one")},
 		{Text: "hov-guard: undone, in /b: " + long + ". " + way("edit") + " (that sets aside what came since)", Look: true},
 		{Text: "hov-guard: gone, in /c. " + way("two")},
+		{Text: "hov-guard: a file of yours is gone, in /c. " + way("own"), Own: true}, // as 0.1.24 wrote it
 	}
 	got := brief(store, said, []string{"/a", "/b", "/c"})
 	found := regexp.MustCompile(`To get the rest back: (sh '.*')$`).FindStringSubmatch(got)
-	if found == nil || !strings.Contains(got, "in 3 folders") || !strings.Contains(got, "1 message in it") {
+	if found == nil || !strings.Contains(got, "in 3 folders") || !strings.Contains(got, "way back of 2 messages in it") {
 		t.Fatalf("said %q", got)
 	}
 	shell(t, "/", found[1])
