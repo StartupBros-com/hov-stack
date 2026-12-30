@@ -128,8 +128,8 @@
 #      ours still runs as ~/.claude/bin/<name>. Nothing turns this off: a link you remove is
 #      reported missing by --check. setup installs none of their Python packages; gsc, ga4
 #      and vastai each say how to add theirs when it is missing.
-#      The same way, a "helpers" row links papercut (bin/papercut.py), open-deliverable,
-#      and hov-advise, the harness helper commands agents run by name (lib/manifest.sh's HELPER_CLIS).
+#      The same way, a "helpers" row links papercut (bin/papercut.py), recall
+#      (bin/recall.py), open-deliverable and hov-advise, the harness helper commands agents run by name (lib/manifest.sh's HELPER_CLIS).
 #   2. With --dcg, or where dcg is installed already: installs dcg with dcg/install.sh, one
 #      pinned release (a newer one is kept), checked against its checksum and a minisign
 #      signature before it lands. Its licence

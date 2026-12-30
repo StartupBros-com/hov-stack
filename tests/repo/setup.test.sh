@@ -73,8 +73,8 @@ ok() { pass=$((pass + 1)); echo "ok $pass - $*"; }
 # The data commands setup links into ~/.local/bin (DATA_CLIS), from the file setup reads.
 # shellcheck source=lib/manifest.sh
 . "$ROOT/lib/manifest.sh"
-[ "${#HELPER_CLIS[@]}" -eq 3 ] && [[ " ${HELPER_CLIS[*]} " == *" papercut|papercut.py "* ]] && [[ " ${HELPER_CLIS[*]} " == *" open-deliverable|open-deliverable "* ]] && [[ " ${HELPER_CLIS[*]} " == *" hov-advise|hov-advise "* ]] \
-  || fail "lib/manifest.sh's HELPER_CLIS lost papercut, open-deliverable, or hov-advise: ${HELPER_CLIS[*]}"
+[ "${#HELPER_CLIS[@]}" -eq 4 ] && [[ " ${HELPER_CLIS[*]} " == *" papercut|papercut.py "* ]] && [[ " ${HELPER_CLIS[*]} " == *" recall|recall.py "* ]] && [[ " ${HELPER_CLIS[*]} " == *" open-deliverable|open-deliverable "* ]] && [[ " ${HELPER_CLIS[*]} " == *" hov-advise|hov-advise "* ]] \
+  || fail "lib/manifest.sh's HELPER_CLIS lost papercut, recall, open-deliverable, or hov-advise: ${HELPER_CLIS[*]}"
 [ "${#DATA_CLIS[@]}" -ge 13 ] && [[ " ${DATA_CLIS[*]} " == *" gsc "* ]] && [[ " ${DATA_CLIS[*]} " == *" vastai "* ]] \
   || fail "lib/manifest.sh's DATA_CLIS lost the data commands: ${DATA_CLIS[*]}"
 # stray_local <home> <checkout>: anything under <home>/.local but bin/ and the data commands'
@@ -569,7 +569,7 @@ grep -q -E "^  commands +failed +could not make ~/\.local/bin, so no data comman
 [ "$(cat "$HCF/.local/bin")" = "not a directory" ] || fail "the file at ~/.local/bin was changed"
 [ -L "$HCF/.claude/hooks" ] || fail "a failed commands step stopped the other links"
 ok "a ~/.local/bin that is a file fails the commands row and the run, is left as it was, and the other steps still run"
-# The helper commands (HELPER_CLIS): papercut is bin/papercut.py, open-deliverable is bin/open-deliverable, hov-advise is bin/hov-advise.
+# The helper commands (HELPER_CLIS): papercut is bin/papercut.py, recall is bin/recall.py, open-deliverable is bin/open-deliverable, hov-advise is bin/hov-advise.
 for hc in "${HELPER_CLIS[@]}"; do
   hname=${hc%%|*}; hfile=${hc#*|}
   [ -L "$HOME/.local/bin/$hname" ] && [ "$(readlink "$HOME/.local/bin/$hname")" = "$ROOT/bin/$hfile" ] \
@@ -577,7 +577,7 @@ for hc in "${HELPER_CLIS[@]}"; do
   [ -x "$ROOT/bin/$hfile" ] || fail "$ROOT/bin/$hfile is not executable, so the link would not run"
 done
 for log in run1 run2; do
-  grep -q -E "^  helpers +ok +3 helper commands linked into ~/\.local/bin; ~/\.local/bin is not on this shell's PATH" "$WORK/$log.log" \
+  grep -q -E "^  helpers +ok +4 helper commands linked into ~/\.local/bin; ~/\.local/bin is not on this shell's PATH" "$WORK/$log.log" \
     || { cat "$WORK/$log.log"; fail "$log has no 'helpers ok' row with the PATH note"; }
 done
 ok "papercut, open-deliverable and hov-advise are linked into ~/.local/bin, and a rerun replaces nothing"
@@ -593,7 +593,7 @@ HOME=$HHL PATH=$HHL/.local/bin:$PATH bash "$ROOT/setup" --no-dcg > "$WORK/run-he
   || fail "the user's own open-deliverable was moved or changed"
 [ "$(readlink "$HHL/.local/bin/papercut")" = "$HHL/elsewhere/papercut" ] || fail "the user's own papercut link was replaced"
 [ "$(readlink "$HHL/.local/bin/hov-advise")" = "$ROOT/bin/hov-advise" ] || fail "hov-advise was not linked beside foreign helpers"
-grep -q -x -E "  helpers +ok +1 of 3 helper commands linked into ~/\.local/bin; left alone, not hov-stack's: papercut, open-deliverable \(ours runs as ~/\.claude/bin/<name>\)" "$WORK/run-helpers.log" \
+grep -q -x -E "  helpers +ok +2 of 4 helper commands linked into ~/\.local/bin; left alone, not hov-stack's: papercut, open-deliverable \(ours runs as ~/\.claude/bin/<name>\)" "$WORK/run-helpers.log" \
   || { cat "$WORK/run-helpers.log"; fail "the helpers row does not name papercut and open-deliverable as left alone"; }
 # A papercut link to nothing is replaced, and --check on a never-run HOME names all helpers missing.
 HHB=$WORK/home-helpers-broken
@@ -604,7 +604,7 @@ HOME=$HHB bash "$ROOT/setup" --no-dcg > "$WORK/run-helpers-broken.log" 2>&1 || {
 grep -q -x -F "  ~/.local/bin/papercut pointed at $HHB/gone/papercut, which is gone; it now runs hov-stack's" "$WORK/run-helpers-broken.log" \
   || { cat "$WORK/run-helpers-broken.log"; fail "the replaced papercut link's old target was not shown"; }
 rc=0; HOME=$WORK/home-helpers-never bash "$ROOT/setup" --check --no-dcg > "$WORK/check-helpers-never.log" 2>&1 || rc=$?
-grep -q -E "^  helpers +missing +0 of 3 helper commands linked into ~/\.local/bin; not linked: papercut open-deliverable hov-advise; run \./setup" "$WORK/check-helpers-never.log" \
+grep -q -E "^  helpers +missing +0 of 4 helper commands linked into ~/\.local/bin; not linked: papercut recall open-deliverable hov-advise; run \./setup" "$WORK/check-helpers-never.log" \
   || { cat "$WORK/check-helpers-never.log"; fail "--check on a never-run HOME did not name all helper commands missing"; }
 [ ! -e "$WORK/home-helpers-never/.local" ] || fail "--check made ~/.local"
 ok "a foreign open-deliverable file and a papercut link of the user's own are left alone and named; hov-advise still links; a papercut link to nothing is replaced; --check names all helpers missing without writing"

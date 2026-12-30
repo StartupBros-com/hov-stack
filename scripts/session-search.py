@@ -737,6 +737,8 @@ SEARCH_PROGRAMS = {
     "cass": {"search", "view", "expand"},
     "cass-rerank": None,
     "cass-vec": None,
+    "recall": None,
+    "recall.py": None,
 }
 _DEFAULT_SEARCH_PROGRAMS = dict(SEARCH_PROGRAMS)
 _SEARCH_NEEDLE_RE = re.compile(
