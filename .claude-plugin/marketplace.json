@@ -177,13 +177,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/papercut",
-        "sha": "f3ed71ea0e55c0fd596e2da5a26827842e14d495"
+        "sha": "b920590700dc265c8e0972103cf6574533593d0b"
       },
       "description": "Friction your agents route around silently, captured automatically and mined into ranked, verified fixes. A PostToolUseFailure hook logs every hard tool failure; a stdlib-only CLI ranks by distinct sessions hit, folds duplicates into causal families, and refuses to call a fix verified on silence alone.",
       "metadata": {
-        "version": "0.1.31",
-        "releaseId": 501594204,
-        "releaseTag": "papercut--v0.1.31"
+        "version": "0.1.32",
+        "releaseId": 503472142,
+        "releaseTag": "papercut--v0.1.32"
       },
       "card": {
         "rows": [
@@ -246,13 +246,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/harness-optimizer",
-        "sha": "c57fd018ff3e8e2b377365620f7f44ca937c486c"
+        "sha": "816836773efc2185ed1bb37c3c99a850b8549150"
       },
       "description": "Investigate recurring Claude Code setup problems across six evidence lanes, select up to three repair families, and independently challenge the diagnosis, changes and outcome. Explicitly invoked, with existing permissions and specialist consent preserved. Attempt limits are not spending caps.",
       "metadata": {
-        "version": "0.2.4",
-        "releaseId": 501918697,
-        "releaseTag": "harness-optimizer--v0.2.4"
+        "version": "0.2.5",
+        "releaseId": 503455339,
+        "releaseTag": "harness-optimizer--v0.2.5"
       },
       "card": {
         "tagline": "Claude Code plugin: investigate recurring setup problems before changing things",
