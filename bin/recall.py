@@ -5,10 +5,12 @@
   recall -u 'never email'          only what the user typed
   recall -n 20 -w 600 WORDS        more passages, wider passages
 
-Prints short dated passages, never whole records. The transcript is found by CLAUDE_CODE_SESSION_ID;
-name another with --transcript PATH. Exit 0: matches or none. Exit 2: no transcript."""
+Prints short dated passages with known credential shapes masked, never whole records. The transcript is found by CLAUDE_CODE_SESSION_ID;
+name another with --transcript PATH. Exit 0: matches or none. Exit 2: no transcript, or the masking
+rules did not load."""
 import argparse
 import glob
+import importlib.util
 import json
 import math
 import os
@@ -16,14 +18,25 @@ import re
 import sys
 
 SKIP_KEYS = {"signature", "data", "id", "tool_use_id", "type", "thinking"}
-SECRET = re.compile(
-    r"\b(?:sk|pk|rk)-(?:proj-|live-|test-|ant-)?[\w-]{16,}|\bgh[pousr]_\w{16,}|\bgithub_pat_\w{16,}"
-    r"|\bxox[bpoa]-[\w-]{10,}|\bAKIA[0-9A-Z]{16}\b|-----BEGIN [A-Z ]*PRIVATE KEY-----.*"
-    r"|(?i:\bbearer\s+)[\w.~+/-]{16,}", re.DOTALL)
+# Messages the harness or another agent put in the user's place: the list in hooks/lib/compact-anchors.js.
+NOT_TYPED = ("This session is being continued", "Caveat:", "[Request interrupted", "hov restarted this finished session")
 WEIGHT = {"summary": 0.6, "note": 0.6, "user": 1.15}  # the record outranks a retelling of it
 ECHO_WEIGHT = 0.4  # an earlier lookup and what it printed: copies, never the source
-RECALL_CALL = re.compile(r"(?:^|[\s;&|(/])recall(?:\.py)?\s")
+RECALL_CALL = re.compile(r"(?:^|[;&|(\n]|\bpython3?(?: -\w+)*)\s*(?:[\w./~-]*/)?recall(?:\.py)?\s")  # run as a command, not named as a word
 MAX_HITS_SCANNED = 400  # per block: one huge file dump must not make a lookup slow
+
+
+def load_redact():
+    """The archive search's redactor: one list of credential shapes for the repo, not a second one here."""
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # the installed command is a symlink
+    name = "session_search_for_recall"
+    spec = importlib.util.spec_from_file_location(name, os.path.join(here, "scripts", "session-search.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    if module.redaction_rules() is None:
+        raise RuntimeError("the credential rules did not load")
+    return module.redact
 
 
 def leaves(x):
@@ -47,7 +60,20 @@ def find_transcript(env):
     return max(glob.glob(os.path.join(glob.escape(root), "projects", "*", sid + ".jsonl")), key=os.path.getmtime, default=None)
 
 
-def kind_of(record, block):
+def typed(record, text):
+    """Whether the user typed this, rather than the harness or another agent."""
+    origin = record.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") != "human":
+        return False
+    if record.get("promptSource") not in (None, "typed", "queued") or "toolUseResult" in record or "sourceToolAssistantUUID" in record:
+        return False
+    if any(record.get(k) for k in ("isMeta", "isReplay", "isSynthetic", "isInjected")):
+        return False
+    text = text.lstrip()
+    return not text.startswith(("<", *NOT_TYPED))
+
+
+def kind_of(record, block, text):
     if record.get("isCompactSummary"):
         return "summary"
     if block.get("type") == "tool_result":
@@ -55,14 +81,30 @@ def kind_of(record, block):
     if block.get("type") == "tool_use":
         return "tool call"
     if record["type"] == "user":
-        return "note" if record.get("isMeta") else "user"
+        return "user" if typed(record, text) else "note"
     return "you"
 
 
+def content_of(d):
+    """The record's content blocks; none for a record that holds no conversation."""
+    if d.get("type") == "attachment":  # typed while the agent was working, and sometimes kept only here
+        a = d.get("attachment")
+        ours = isinstance(a, dict) and a.get("type") == "queued_command" and a.get("commandMode") == "prompt"
+        if not ours or not isinstance(a.get("prompt"), str):
+            return []
+        d.update({k: a[k] for k in ("origin", "isMeta") if a.get(k) is not None}, type="user")
+        return [{"type": "text", "text": a["prompt"]}]
+    message = d.get("message")
+    if d.get("type") not in ("user", "assistant") or not isinstance(message, dict):
+        return []
+    content = message.get("content")
+    return content if isinstance(content, list) else [{"type": "text", "text": content}]
+
+
 def blocks(path, terms):
-    """(line number, time, kind, text, lowered text, terms found, is a copy) for each block holding a term."""
-    needles = [t.encode() for t in terms]
-    lookups = set()  # ids of earlier recall calls, to know their results
+    """(line number, time, kind, text, terms found, is a copy) for each block holding a term."""
+    needles = [t.encode() for t in terms] + [b"recall"]  # an earlier lookup has to be seen to know its result is a copy
+    lookups = set()
     ascii_only = all(t.isascii() for t in terms)  # the file escapes other characters, so the byte filter would miss them
     with open(path, "rb") as f:
         for n, line in enumerate(f, 1):
@@ -74,47 +116,64 @@ def blocks(path, terms):
                 d = json.loads(line)
             except ValueError:
                 continue  # the last line may be half written
-            if not isinstance(d, dict) or d.get("type") not in ("user", "assistant") or d.get("isSidechain"):
+            if not isinstance(d, dict) or d.get("isSidechain"):
                 continue
-            content = (d.get("message") or {}).get("content")
-            for b in content if isinstance(content, list) else [{"type": "text", "text": content}]:
+            for b in content_of(d):
                 if not isinstance(b, dict) or b.get("type") == "thinking":
                     continue
-                kind = kind_of(d, b)
-                if kind == "tool call" and RECALL_CALL.search(str((b.get("input") or {}).get("command", ""))):
+                is_call = b.get("type") == "tool_use"
+                if is_call and RECALL_CALL.search(str((b.get("input") or {}).get("command", ""))):
                     lookups.add(b.get("id"))
-                copy = b.get("id") in lookups if kind == "tool call" else kind == "result" and b.get("tool_use_id") in lookups
-                text = "\n".join(leaves(b.get("input") if kind == "tool call" else b))
-                lowered = text.lower()
-                if len(lowered) != len(text):  # a few letters change length in lower case, which would shift the passage
-                    lowered = "".join(c.lower() if len(c.lower()) == 1 else c for c in text)
+                    continue  # the running command is in the transcript too, and would always find itself
+                text = "\n".join(leaves(b.get("input") if is_call else b))
+                lowered = lower(text)
                 hit = [t for t in terms if t in lowered]
                 if hit:
-                    yield n, (d.get("timestamp") or "")[:16], kind, text, lowered, hit, copy
+                    copy = b.get("type") == "tool_result" and b.get("tool_use_id") in lookups
+                    yield n, str(d.get("timestamp") or "")[:16], kind_of(d, b, text), text, hit, copy
+
+
+def lower(text):
+    lowered = text.lower()
+    if len(lowered) != len(text):  # a few letters change length in lower case, which would shift the passage
+        lowered = "".join(c.lower() if len(c.lower()) == 1 else c for c in text)
+    return lowered
+
+
+def best_window(text, hit, weight, width):
+    """(score, start) of the stretch of `width` characters holding the most, and the rarest, of the words."""
+    lowered = lower(text)
+    pattern = re.compile("|".join(map(re.escape, sorted(hit, key=len, reverse=True))))
+    best, at = -1.0, 0
+    for i, m in enumerate(pattern.finditer(lowered)):
+        if i >= MAX_HITS_SCANNED:
+            break
+        start = max(0, m.start() - width // 2)
+        window = lowered[start:start + width]
+        score = sum(weight[t] for t in hit if t in window)
+        if score > best:
+            best, at = score, start
+    return best, at
 
 
 def search(path, terms, user_only, width):
     rows = [r for r in blocks(path, terms) if not user_only or r[2] == "user"]
-    freq = {t: sum(t in r[5] for r in rows) for t in terms}
+    freq = {t: sum(t in r[4] for r in rows) for t in terms}
     weight = {t: math.log(1 + len(rows) / (1 + freq[t])) for t in terms}
-    out = []
-    for n, when, kind, text, lowered, hit, copy in rows:
-        pattern = re.compile("|".join(map(re.escape, sorted(hit, key=len, reverse=True))))
-        best, at = -1.0, 0
-        for i, m in enumerate(pattern.finditer(lowered)):
-            if i >= MAX_HITS_SCANNED:
-                break
-            start = max(0, m.start() - width // 2)
-            window = lowered[start:start + width]
-            score = sum(weight[t] for t in hit if t in window)
-            if score > best:
-                best, at = score, start
-        # Redact before cutting, so a cut cannot leave half a secret that no longer looks like one.
-        left = max(0, at - 200)
-        around = SECRET.sub(lambda m: "[secret]".ljust(len(m[0]), "\0"), text[left:at + width + 200])
-        passage = re.sub(r"\s+", " ", around[at - left:at - left + width].replace("\0", "")).strip()
-        out.append((best * (ECHO_WEIGHT if copy else WEIGHT.get(kind, 1)), n, when, kind, passage))
-    return sorted(out, key=lambda r: (-r[0], -r[1]))
+    ranked = []
+    for n, when, kind, text, hit, copy in rows:
+        best, _ = best_window(text, hit, weight, width)
+        ranked.append((best * (ECHO_WEIGHT if copy else WEIGHT.get(kind, 1)), n, when, kind, text, hit))
+    return sorted(ranked, key=lambda r: (-r[0], -r[1])), weight
+
+
+def passage(text, hit, weight, width, redact):
+    """The best stretch of the block, cut only after the whole block is redacted: half a key no longer looks like one."""
+    safe = redact(text)
+    best, at = best_window(safe, hit, weight, width)
+    if best < 0:
+        return ""  # the words were inside a credential
+    return re.sub(r"\s+", " ", safe[at:at + width]).strip().encode("utf-8", "replace").decode()
 
 
 def main(argv=None):
@@ -132,17 +191,24 @@ def main(argv=None):
     terms = list(dict.fromkeys(t.lower() for w in a.words for t in re.findall(r"[\w./:@#$~-]+", w)))
     if not terms:
         p.error("give at least one word")
-    found = search(path, terms, a.user, max(40, a.w))
+    try:
+        redact = load_redact()
+    except (AssertionError, ImportError, OSError, RuntimeError, SyntaxError, AttributeError) as e:
+        print(f"recall: cannot mask credentials, so nothing is shown ({e}); run ./setup in hov-stack", file=sys.stderr)
+        return 2
+    width = max(40, a.w)
+    found, weight = search(path, terms, a.user, width)
     shown, seen = 0, set()
-    for _, n, when, kind, passage in found:
-        if passage[:120] in seen:
+    for _, n, when, kind, text, hit in found:
+        out = passage(text, hit, weight, width, redact)
+        if not out or out[:120] in seen:
             continue
-        seen.add(passage[:120])
-        print(f"[{when} {kind}, line {n}] {passage}")
+        seen.add(out[:120])
+        print(f"[{when} {kind}, line {n}] {out}")
         shown += 1
         if shown >= a.n:
             break
-    if not found:
+    if not shown:
         print("nothing in this transcript matches: " + " ".join(terms))
     elif len(found) > shown:
         print(f"({len(found)} matches; add words to narrow, or -n for more)")
