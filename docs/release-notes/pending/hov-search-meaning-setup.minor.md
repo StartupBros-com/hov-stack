@@ -1,6 +1,6 @@
 ## Highlights
 
-- Setup now asks whether search of past sessions should also match by meaning, with a small model on your computer or with Google. Words only stays the default.
+- Search by meaning now works with a small model on a laptop's processor. Before, its first run always timed out and threw away what was done.
 - With only a Google key, new sessions now get meaning search by themselves. Before, the scheduled update skipped them.
 - A date with a time but no seconds, such as 2026-12-24T14:30, now limits a search to that minute. Before, the time was dropped without a word.
 
