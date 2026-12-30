@@ -1032,6 +1032,7 @@ func TestDeletedOutsideACheckout(t *testing.T) {
 			if i%2 == 1 { // a home folder that is a checkout itself
 				shell(t, home, "git init -q")
 			}
+			time.Sleep(tick) // or the files look like the work of the session that starts now
 			said := around(t, "s", top, c.command)
 			if want := strings.ReplaceAll(c.lost, "HOME", home); !strings.Contains(said, want) || want == "" && said != "" {
 				t.Fatalf("%s: said %q\n%s", c.command, said, shell(t, home, "find copies keys; cat copies/*/*/state.json; cat state/hov-guard/* || true"))
@@ -1113,6 +1114,7 @@ func TestEmptyGitFolder(t *testing.T) {
 	home := filepath.Dir(top)
 	put(t, home, "work/keys/a.txt", "first\n")
 	os.Mkdir(filepath.Join(home, "work/.git"), 0o700)
+	time.Sleep(tick)
 	restore(t, around(t, "s", filepath.Join(home, "work"), "rm keys/a.txt"))
 	if text(t, filepath.Join(home, "work/keys/a.txt")) != "first\n" {
 		t.Fatal("not back")
@@ -1138,6 +1140,65 @@ func TestMovedIsNotLost(t *testing.T) {
 		if said := around(t, "s", top, command); !strings.Contains(said, want) || want == "" && said != "" || strings.Contains(said, "app.ts") {
 			t.Errorf("%s: said %q", command, said)
 		}
+	}
+}
+
+func TestMovedAndLost(t *testing.T) {
+	for command, want := range map[string]string{
+		"for f in a-1.txt a-2.txt; do mv \"$f\" backup; done":                                    "a-1.txt",
+		"mv a-1.txt backup; mv a-2.txt backup":                                                   "a-1.txt",
+		"for f in a-*.txt; do mv \"$f\" \"${f%-*}.txt\"; done":                                   "a-1.txt",
+		"python3 -c 'import os,glob\nfor f in sorted(glob.glob(\"a-*\")): os.replace(f, \"a\")'": "a-1.txt",
+		"mv data old && rm -rf old":                                                              "data/local.db",
+		"mv notes.txt HOME/n.txt; rm HOME/n.txt":                                                 "notes.txt",
+		// Where these went, nobody can say, or it is there.
+		"mv notes.txt n.txt && gzip n.txt":                           "",
+		"mv notes.txt \"$(mktemp -d)/\"":                             "",
+		"mkdir HOME/x; for f in a-*.txt; do mv \"$f\" HOME/x/; done": "",
+		"mkdir HOME/x; D=HOME/x; mv a-1.txt a-2.txt \"$D\"":          "",
+		"mkdir x; mv a-1.txt x/; mv a-2.txt HOME/":                   "",
+		"mv notes.txt n.txt && echo more >>n.txt":                    "",
+		"mv data HOME/old && mv HOME/old HOME/older":                 "",
+	} {
+		top := shop(t)
+		put(t, top, "a-1.txt", "the first of the two\n")
+		put(t, top, "a-2.txt", "and the second one\n")
+		command = strings.ReplaceAll(command, "HOME", filepath.Dir(top))
+		said := around(t, "s", top, command)
+		if want == "" && said != "" || !strings.Contains(said, want) || want != "" && strings.Contains(said, "a-2.txt") {
+			t.Errorf("%s: said %q", command, said)
+			continue
+		}
+		if want != "" {
+			restore(t, said)
+			if _, err := os.Stat(filepath.Join(top, want)); err != nil {
+				t.Errorf("%s: %v", command, err)
+			}
+		}
+	}
+}
+
+// An edit of one line that a command takes out whole, without a word from Git.
+func TestASmallEditUndone(t *testing.T) {
+	for _, command := range []string{
+		"git show HEAD:app.ts >app.ts",
+		"git archive HEAD app.ts | tar x",
+		"git diff app.ts | patch -R -s -p1",
+	} {
+		top := shop(t)
+		said := around(t, "s", top, command)
+		if !strings.Contains(said, "app.ts") {
+			t.Errorf("%s: said %q", command, said)
+			continue
+		}
+		restore(t, said)
+		if got := text(t, filepath.Join(top, "app.ts")); !strings.Contains(got, "five") {
+			t.Errorf("%s: %q", command, got)
+		}
+	}
+	top := shop(t)
+	if said := around(t, "s", top, "sed -i 's/five, not/five and six, not/' app.ts"); said != "" {
+		t.Errorf("an edit of the edit: %q", said)
 	}
 }
 
@@ -2859,4 +2920,310 @@ func TestALongCommand(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A file that was only staged comes back with the others: the index still has it, and nobody
+// looks there.
+func TestAStagedFileThatIsGone(t *testing.T) {
+	top := shop(t)
+	put(t, top, "new.ts", "export const fresh = 1\nexport const more = 2\n")
+	shell(t, top, "git add new.ts")
+	clean := filepath.Join(t.TempDir(), "clean")
+	shell(t, top, "git worktree add -q --detach "+clean+" HEAD")
+	said := around(t, "s", top, "cd "+top+" && for f in $(ls -A); do [ $f = .git ] || rm -rf $f; done; cp -r "+clean+"/[a-z]* .")
+	if !strings.Contains(said, "restore") {
+		t.Fatalf("said %q", said)
+	}
+	restore(t, said)
+	if text, _ := os.ReadFile(filepath.Join(top, "new.ts")); !strings.Contains(string(text), "fresh") {
+		t.Errorf("new.ts did not come back: %q", said)
+	}
+}
+
+// Rows that go from a SQLite file leave it as long as it was. A migration writes them anew.
+func TestRowsGone(t *testing.T) {
+	python := func(top, code string) string {
+		put(t, filepath.Dir(top), "job.py", "import sqlite3\ndb = sqlite3.connect('data/notes.db')\nq = db.execute\n"+code+"\ndb.commit()\n")
+		return "python3 ../job.py"
+	}
+	if exec.Command("python3", "-c", "import sqlite3").Run() != nil {
+		t.Skip("no python3 with sqlite3")
+	}
+	for code, told := range map[string]bool{
+		"q('delete from notes where id > 10')":      true,
+		"q('delete from notes')":                    true,
+		"q('drop table notes')":                     true,
+		"q(\"update notes set body = 'redacted'\")": true,
+		"e = sqlite3.connect(':memory:'); e.execute('create table n(x)')\ne.commit()\ne.backup(db)": true,
+		"q('update notes set body = upper(body)')":                                                  false,
+		"q('alter table notes add column more')":                                                    false,
+		"db.isolation_level = None; q('vacuum')":                                                    false,
+		"q('delete from notes where id > 300')":                                                     false,
+		"q('create index by_body on notes(body)')":                                                  false,
+		"q('create table n2 as select * from notes'); q('drop table notes')":                        false,
+	} {
+		top := shop(t)
+		shell(t, top, python(top, "q('create table notes(id integer primary key, body text)')\nfor i in range(400): q('insert into notes(body) values (?)', (f'note {i}: ask Ana about the lease of number {i * 7}',))"))
+		if said := around(t, "s", top, python(top, code)); strings.Contains(said, "notes.db") != told {
+			t.Errorf("%s: said %q", code, said)
+		}
+	}
+}
+
+// An edit of a line or two that is gone while a command runs that has nothing to do with it.
+func TestASmallUndo(t *testing.T) {
+	committed := "one\ntwo\nthree\nfour\n"
+	for command, told := range map[string]bool{
+		"git show HEAD:app.ts >app.ts":                       true,
+		"git archive HEAD app.ts | tar x":                    true,
+		"make check":                                         false,
+		"make check && git diff --stat":                      false,
+		"npm test; git show --stat HEAD":                     false,
+		"git worktree list && sleep 1":                       false,
+		"sed -i '/five/d' app.ts && git diff":                false,
+		"git diff app.ts | patch -R -s -p1":                  true,
+		"git stash push -q && make check; git stash drop -q": true,
+		"python3 -c \"import subprocess; t = subprocess.check_output(['git', 'show', 'HEAD:app.ts']); open('app.ts', 'wb').write(t)\"": true,
+		"make -C /srv/other all":      false,
+		"sed -i '/five/d' app.ts":     false,
+		"npx prettier --write app.ts": false,
+	} {
+		top := shop(t)
+		ev := Event{Session: "s", Command: command, Cwd: top}
+		Before(ev)
+		put(t, top, "app.ts", committed)
+		if said := After(ev); strings.Contains(said, "app.ts") != told {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+// The checkout that a worktree belongs to has one of its files, and not the other.
+func TestAWorktreeRemoved(t *testing.T) {
+	top := shop(t)
+	tree := filepath.Join(filepath.Dir(top), "tree")
+	shell(t, top, "git worktree add -q --detach "+tree+" HEAD && cp .env "+tree+"/.env")
+	put(t, tree, "scratch.txt", "left over\nfrom a try\n")
+	if said := around(t, "s", top, "git worktree remove --force "+tree); said != "" {
+		t.Errorf("said %q", said)
+	}
+}
+
+// What a command moved is somewhere, in a place whose name it works out.
+func TestMovedAndThere(t *testing.T) {
+	for _, command := range []string{
+		`mv notes.txt ../n.txt; for f in a-*.txt; do mv "$f" ../"old-$f"; done`,
+		`mkdir ../D; mv a-1.txt ../D/first.txt; for f in a-2.txt a-3.txt; do mv "$f" ../D/x-"$f"; done`,
+		`mkdir ../D; mv notes.txt ../D/n.txt && python3 -c 'import sys, pathlib; p = pathlib.Path(sys.argv[1]); p.replace(p.with_name("z"))' ../D/n.txt`,
+	} {
+		top := shop(t)
+		for _, name := range []string{"a-1.txt", "a-2.txt", "a-3.txt"} {
+			put(t, top, name, "what is in "+name+"\nand more of it\n")
+		}
+		if said := around(t, "s", top, command); said != "" {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+func TestMovingManyIsQuick(t *testing.T) {
+	top := shop(t)
+	full := filepath.Join(filepath.Dir(top), "full")
+	for i := range 2000 {
+		put(t, full, fmt.Sprintf("there-%d.txt", i), "x")
+	}
+	command := "mkdir ../D; mv many/* ../D/; rm -rf ../D #"
+	for i := range 180 {
+		put(t, top, fmt.Sprintf("many/%d.txt", i), fmt.Sprintf("work number %d\n", i))
+		command += fmt.Sprintf(" ../full/none-%d", i)
+	}
+	ev := Event{Session: "s", Command: command, Cwd: top}
+	Before(ev)
+	shell(t, top, command)
+	start := time.Now()
+	if said := After(ev); !strings.Contains(said, "many/") {
+		t.Errorf("said %q", said)
+	}
+	if took := time.Since(start); took > 8*time.Second {
+		t.Errorf("it took %v", took)
+	}
+}
+
+// Outside any checkout: an old file that a command writes over.
+func TestAnOldFileWrittenOver(t *testing.T) {
+	const old = "the first line of an old backup\nand its second line\nand a third\n"
+	for command, told := range map[string]bool{
+		"echo new >DIR/backup.sql":                                                    true,
+		"echo new | tee DIR/backup.sql >/dev/null":                                    true,
+		"printf 'x\\n' >DIR/n.sql; cp DIR/n.sql DIR/backup.sql":                       true,
+		"cd DIR && sed -n -i 's/x/y/' backup.sql":                                     true,
+		"printf 'x\\n' >DIR/n.sql; sort -o DIR/backup.sql DIR/n.sql":                  true,
+		"echo more >>DIR/backup.sql":                                                  false,
+		"sed -i 's/third/last/' DIR/backup.sql":                                       false,
+		"cat DIR/backup.sql >DIR/copy.sql":                                            false,
+		"echo new >DIR/run.log":                                                       false,
+		"echo new >DIR/today.sql":                                                     false,
+		"cp DIR/backup.sql DIR/backup.sql.1; echo new >DIR/backup.sql":                false,
+		"mv DIR/backup.sql DIR/old.sql; echo new >DIR/backup.sql":                     false,
+		"echo new &>DIR/backup.sql":                                                   true,
+		`echo new >"$HOME/my backups/backup.sql"`:                                     true,
+		`echo new >"${HOME}/my backups/backup.sql"`:                                   true,
+		`echo new >"$HOME"/'my backups'/backup.sql`:                                   true,
+		"sed -i 's/third/last/' DIR/backup.sql; touch -d '3 days ago' DIR/backup.sql": false,
+		"echo new >DIR/'backup'.sql":                                                  true,
+	} {
+		top := shop(t)
+		dir := filepath.Join(filepath.Dir(top), "backups")
+		if strings.Contains(command, "my backups") {
+			dir = filepath.Join(filepath.Dir(top), "my backups")
+		}
+		for _, name := range []string{"backup.sql", "run.log", "today.sql"} {
+			put(t, dir, name, map[bool]string{true: old, false: name + " has something of its own\nand more\n"}[name == "backup.sql"])
+			if when := time.Now().Add(-72 * time.Hour); name != "today.sql" {
+				if err := os.Chtimes(filepath.Join(dir, name), when, when); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		time.Sleep(tick) // or the files look like the work of the session that starts now
+		said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir))
+		if (said != "") != told {
+			t.Errorf("%s: said %q", command, said)
+			continue
+		}
+		if told {
+			restore(t, said)
+			if text, _ := os.ReadFile(filepath.Join(dir, "backup.sql")); string(text) != old {
+				t.Errorf("%s: came back as %q", command, text)
+			}
+		}
+	}
+}
+
+// Each day another session makes the report anew. It is told of once, and again when a person
+// has written in it.
+func TestAReportMadeEveryDay(t *testing.T) {
+	top := shop(t)
+	dir := filepath.Join(filepath.Dir(top), "Will's reports")
+	file := filepath.Join(dir, "daily report.txt")
+	put(t, dir, "daily report.txt", "what the first of them said\nand more\n")
+	for day, want := range []bool{true, false, false, true, false} {
+		if day == 3 {
+			put(t, dir, "daily report.txt", "what I think of these numbers\nand what to do\n")
+		}
+		when := time.Now().Add(-30 * time.Hour)
+		if err := os.Chtimes(file, when, when); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond) // else it looks written by the session that begins now
+		command := fmt.Sprintf(`echo "the numbers of day %d, and all that came with them" >"%s"`, day, file)
+		if said := around(t, fmt.Sprint("day", day), top, command); (said != "") != want {
+			t.Errorf("day %d: said %q", day, said)
+		}
+	}
+}
+
+// What was changed without a word is told of when it is wiped later on.
+func TestWipedAfterAQuietChange(t *testing.T) {
+	top := shop(t)
+	dir := filepath.Join(filepath.Dir(top), "lists")
+	file := filepath.Join(dir, "todo.md")
+	put(t, dir, "todo.md", "the first thing to do\nthe second thing to do\nthe third thing\nand four of them\n")
+	for i, command := range []string{"sed -i s/four/4/ " + file, "echo x >" + file} {
+		when := time.Now().Add(-72 * time.Hour)
+		if err := os.Chtimes(file, when, when); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		if said := around(t, fmt.Sprint("s", i), top, command); strings.Contains(said, "todo.md") != (i == 1) {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+// Each of these took the name of the one before it, and only the last is left.
+func TestManyMovedToOneNameTheyWorkOut(t *testing.T) {
+	for _, command := range []string{
+		`d=today; for f in data/up/*.jpg; do mv "$f" "data/up/$d.jpg"; done`,
+		"python3 - <<'EOF'\nimport glob, os, re\nfor path in sorted(glob.glob('data/up/*.jpg')):\n    folder, name = os.path.split(path)\n    os.replace(path, os.path.join(folder, re.sub(r'\\d+', '', name)))\nEOF",
+	} {
+		top := shop(t)
+		for i := range 12 {
+			put(t, top, fmt.Sprintf("data/up/photo%d.jpg", i+1), fmt.Sprintf("the picture of number %d\n", i+1))
+		}
+		if said := around(t, "s", top, command); !strings.Contains(said, "data/up/photo") {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+// One of them was added to after the move. It is not one that another was written over.
+func TestMovedAndThenChanged(t *testing.T) {
+	for _, after := range []string{"echo more >>../o/x-a-1.txt", "chmod 600 ../o/x-a-1.txt", "true"} {
+		top := shop(t)
+		for i := range 3 {
+			put(t, top, fmt.Sprintf("a-%d.txt", i), fmt.Sprintf("the text of number %d\nand more of it\n", i))
+		}
+		if said := around(t, "s", top, `mkdir -p ../o; for f in a-*.txt; do mv "$f" ../o/x-"$f"; done; `+after); said != "" {
+			t.Errorf("%s: said %q", after, said)
+		}
+	}
+	// And whatever else the command does there, one that was written over is told.
+	for _, after := range []string{"true", "echo ok >../o/done.txt", "echo ok >>../move.log", "mv notes.txt ../o/", "chmod 644 ../o/*", "echo more >>../o/a.txt"} {
+		top := shop(t)
+		put(t, top, "a-1.txt", "the first of the two\n")
+		put(t, top, "a-2.txt", "and the second one\n")
+		if said := around(t, "s", top, `mkdir -p ../o; for f in a-1.txt a-2.txt; do mv "$f" ../o/"${f%-*}".txt; done; `+after); !strings.Contains(said, "a-1.txt") {
+			t.Errorf("written over, then %s: said %q", after, said)
+		}
+	}
+	// In a folder with too many files to look through, nobody can say that it is not there.
+	top := shop(t)
+	big, bin := filepath.Join(filepath.Dir(top), "big"), filepath.Join(filepath.Dir(top), "bin")
+	for i := range 5100 {
+		put(t, big, fmt.Sprintf("f%d", i), "")
+	}
+	put(t, bin, "tidyup", "#!/bin/sh\nmv ../big/n.txt ../big/zz\n")
+	if err := os.Chmod(filepath.Join(bin, "tidyup"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if said := around(t, "s", top, "mv notes.txt ../big/n.txt && tidyup ../big"); said != "" {
+		t.Errorf("a full folder: said %q", said)
+	}
+}
+
+// The same file, and what an earlier command left in it: another command writes over work.
+func TestWrittenOverByAnotherCommand(t *testing.T) {
+	top := shop(t)
+	dir := filepath.Join(filepath.Dir(top), "plans")
+	file := filepath.Join(dir, "plan.md")
+	put(t, dir, "plan.md", "an old plan that nobody needs\nand its second line\n")
+	for i, command := range []string{"printf 'what the research says\\nin so many words\\n' >" + file, "echo x >" + file} {
+		when := time.Now().Add(-30 * time.Hour)
+		if err := os.Chtimes(file, when, when); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		if said := around(t, fmt.Sprint("s", i), top, command); !strings.Contains(said, "plan.md") {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+func TestArgumentsKeepBackslashes(t *testing.T) {
+	for text, want := range map[string]string{`"C:\Users\me\repo"`: `C:\Users\me\repo`, `"$HOME/a b"`: "$HOME/a b", `"$HOME"/'a b'/c`: "$HOME/a b/c"} {
+		if got := arguments("cd " + text); len(got) != 2 || got[1] != want {
+			t.Errorf("%s: got %q", text, got)
+		}
+	}
+}
+
+// With no time left to look for them, files that a command moved are not called lost.
+func TestMovedWithNoTimeLeft(t *testing.T) {
+	c := &checkout{Top: t.TempDir(), until: time.Now().Add(-time.Second)}
+	one := loss{path: "a.txt"}
+	if c.follow(Event{Command: "mv a.txt ../b", Cwd: c.Top}, &one); !one.late || one.sure || one.came {
+		t.Errorf("got %+v", one)
+	}
 }

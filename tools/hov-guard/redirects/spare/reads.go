@@ -116,6 +116,7 @@ type part struct {
 	text  string
 	call  string   // the text without redirections
 	words []string // "" for one with an expansion in it
+	outs  []string // the files it is redirected to, over what they have
 	loose bool     // an assignment, a list to go through, or what is piped on
 }
 
@@ -157,6 +158,17 @@ func parts(command string) (all []part) {
 			for _, arg := range call.Args {
 				one.words = append(one.words, literal(arg))
 			}
+			for _, r := range x.Redirs {
+				if r.Op == syntax.RdrOut || r.Op == syntax.ClbOut || r.Op == syntax.RdrAll {
+					name := literal(r.Word)
+					if name == "" { // with an expansion in it
+						if name = strings.Trim(text(r.Word), `"`); len(arguments(text(r.Word))) == 1 {
+							name = arguments(text(r.Word))[0] // the home folder
+						}
+					}
+					one.outs = append(one.outs, name)
+				}
+			}
 			one.loose = functions[one.words[0]]
 			all = append(all, one)
 		}
@@ -173,6 +185,50 @@ func (p part) expands() bool {
 // doomed are the paths that the deleting parts of a command spell out. When one has a name
 // from a variable or a pipe, the paths that could be in there count too.
 func (ev Event) doomed() (paths []string) {
+	return ev.paths(func(one part) (string, bool) { return one.text, removing.MatchString(one.text) })
+}
+
+// written are the files a command writes over, and others that stand where such a name does.
+func (ev Event) written() (paths []string) {
+	return ev.paths(func(one part) (string, bool) {
+		to := slices.Clone(one.outs)
+		given := arguments(one.call)
+		for len(given) > 1 && (given[0] == "sudo" || given[0] == "env" || strings.HasPrefix(given[0], "-")) {
+			given = given[1:]
+		}
+		if len(given) > 1 {
+			rest := given[1:]
+			switch name := filepath.Base(given[0]); {
+			case name == "cp" || name == "mv" || name == "install":
+				last := rest[len(rest)-1]
+				to = append(to, last)
+				for _, from := range rest[:len(rest)-1] {
+					to = append(to, filepath.Join(last, filepath.Base(from)))
+				}
+			case name == "tee" && !slices.Contains(rest, "-a") && !slices.Contains(rest, "--append"),
+				name == "sed" && slices.ContainsFunc(rest, func(arg string) bool { return strings.HasPrefix(arg, "-i") || strings.HasPrefix(arg, "--in-place") }):
+				to = append(to, rest...)
+			default:
+				for i, arg := range rest {
+					if name, value, ok := strings.Cut(arg, "="); ok && (name == "--file" || name == "--output" || name == "of") {
+						to = append(to, value)
+					} else if i > 0 && writesTo[rest[i-1]] {
+						to = append(to, arg)
+					}
+				}
+			}
+		}
+		for i, name := range to {
+			to[i] = "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
+		}
+		return strings.Join(to, " "), len(to) > 0
+	})
+}
+
+var writesTo = map[string]bool{"-f": true, "-o": true, "-O": true, "--file": true, "--output": true}
+
+// paths are those named in the parts of a command that count, wherever it is by then.
+func (ev Event) paths(counts func(part) (text string, does bool)) (paths []string) {
 	in, unknown := []string{ev.Cwd}, false // the folders it goes through
 	named := func(text string) (paths []string) {
 		for _, word := range words(text) {
@@ -204,9 +260,11 @@ func (ev Event) doomed() (paths []string) {
 				}
 				in = append(in, dir)
 			}
-		case removing.MatchString(one.text):
-			paths = append(paths, named(one.text)...)
-			unknown = unknown || one.expands()
+		default:
+			if text, does := counts(one); does {
+				paths = append(paths, named(text)...)
+				unknown = unknown || one.expands()
+			}
 		}
 	}
 	if unknown {
@@ -220,7 +278,7 @@ func (ev Event) doomed() (paths []string) {
 	})
 }
 
-var renames = regexp.MustCompile(`\b(?:os\.replace|shutil\.move|rename|renameSync)\(`)
+var renames = regexp.MustCompile(`\b(?:os\.replace|shutil\.move|rename|renameSync)\(|\.with_(?:name|stem|suffix)\(`)
 
 // moves are the parts of a command that take a file somewhere else. One whose names come from
 // somewhere else can be about any that the command has, but for what it deletes.
@@ -258,8 +316,10 @@ func arguments(command string) (words []string) {
 		}
 		parts, home := w.Parts, ""
 		if len(parts) > 0 {
-			if q, ok := parts[0].(*syntax.DblQuoted); ok && len(q.Parts) > 1 {
-				parts = append([]syntax.WordPart{q.Parts[0], &syntax.DblQuoted{Parts: q.Parts[1:]}}, parts[1:]...)
+			if q, ok := parts[0].(*syntax.DblQuoted); ok && len(q.Parts) > 0 {
+				if _, home := q.Parts[0].(*syntax.ParamExp); home { // "$HOME/a b"
+					parts = append([]syntax.WordPart{q.Parts[0], &syntax.DblQuoted{Parts: q.Parts[1:]}}, parts[1:]...)
+				}
 			}
 			if p, ok := parts[0].(*syntax.ParamExp); ok && p.Param != nil && p.Param.Value == "HOME" && p.Exp == nil {
 				parts, home = parts[1:], "$HOME"

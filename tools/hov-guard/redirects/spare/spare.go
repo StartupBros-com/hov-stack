@@ -11,12 +11,14 @@ import (
 	"context"
 	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -720,7 +722,7 @@ func place(store string, ev Event, top string) string {
 // each with those names: "." for all of it. What is gone counts while there are copies.
 func places(store string, ev Event) map[string][]string {
 	found := map[string][]string{}
-	if !removing.MatchString(ev.Command) || !filepath.IsAbs(ev.Cwd) {
+	if !filepath.IsAbs(ev.Cwd) {
 		return found
 	}
 	home, _ := os.UserHomeDir()
@@ -728,7 +730,18 @@ func places(store string, ev Event) map[string][]string {
 		_, err := os.Lstat(filepath.Join(place(store, ev, top), "files"))
 		return err == nil
 	}
-	for _, path := range ev.doomed() {
+	var paths []string
+	if removing.MatchString(ev.Command) {
+		paths = ev.doomed()
+	}
+	doomed := len(paths)
+	for i, path := range append(paths, ev.written()...) {
+		if i >= doomed { // a file that nobody has touched for a day: an old backup, a letter
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() || printed[filepath.Ext(path)] || time.Since(info.ModTime()) < 24*time.Hour && !copied(filepath.Dir(path)) {
+				continue
+			}
+		}
 		if is, _ := scratch(path); is || path == "/" || path == home || strings.HasPrefix(home, path+"/") || rebuilt(filepath.Base(path)) || inside(path, home) {
 			continue
 		}
@@ -746,6 +759,9 @@ func places(store string, ev Event) map[string][]string {
 	}
 	return found
 }
+
+// printed are files that a program writes anew each time.
+var printed = map[string]bool{".log": true, ".out": true, ".err": true, ".tmp": true, ".lock": true}
 
 // isCheckout reports whether a folder is the top of one. An empty .git, which some sandboxes
 // leave behind, does not make it one.
@@ -830,12 +846,16 @@ type loss struct {
 	gone bool // the file itself is
 	most bool // or less than half its size is left
 	edit bool // or an edit in it that another agent made
-	back bool // or every edit: Git was told to put the file back as it is committed
+	back bool // or every edit: the file is as it is committed
 	told bool
 	near bool   // the command ran meanwhile, and nothing in it names the file
 	far  bool   // and most likely it was not that command, or nobody knows of any
 	lost bool   // the command works in a folder that nobody can tell
 	temp bool   // the file is in a folder that a program made for itself
+	came bool   // the command moved it, and it is there under a new name
+	away bool   // or it is not where the command says
+	sure bool   // nor can it be anywhere else
+	late bool   // there was no time to look
 	by   string // the session whose command took it, "" when nobody can say
 }
 
@@ -859,6 +879,10 @@ func (c *checkout) lacks(one *loss, is []byte, took Event, ran bool, last func()
 		one.back = ok && back && bytes.Equal(plainEnds(is), plainEnds(held))
 		if ok && theirs {
 			gone, clear := c.undone(one.path, was, held, is, have.By != "" && have.By != nobody && !strings.HasSuffix(have.By, "#"))
+			if gone && !clear && ran && givesOut.MatchString(took.Command) && !discards.MatchString(took.Command) && !commits.MatchString(took.Command) && bytes.Equal(plainEnds(is), plainEnds(held)) {
+				one.back = true // an edit of a line or two, and the command left nothing of it
+				return true, true
+			}
 			if gone && (clear || !lacks && have.Size <= small) {
 				one.edit, lacks, sure = true, true, clear
 			}
@@ -946,6 +970,9 @@ func (c *checkout) settle(ev Event, after bool) {
 				_, one.edit = last()[path]
 			}
 			one.told = !ran || !c.meant(took, path, was, one)
+			if !one.told && c.moves(took, path) && !c.mine(took, path, was, one) {
+				c.follow(took, &one)
+			}
 		case !info.Mode().IsRegular():
 			one.most = true
 			one.told = ran && !c.meant(took, path, was, one)
@@ -996,7 +1023,16 @@ func (c *checkout) keep(ev Event, lost []loss) {
 	sort.Slice(lost, func(i, j int) bool { return lost[i].path < lost[j].path })
 	shown := strings.Contains(ev.Said, "To get it back: ") || strings.Contains(ev.Said, "To get them back: ")
 	still := c.held(lost)
+	elsewhere := maps.Clone(still)
 	c.alsoAt(lost, still)
+	// When one of those that a command moved is here under its new name, the others took that
+	// name before it, or one like it.
+	arrived := slices.ContainsFunc(lost, func(one loss) bool { return one.came || one.away && still[one.path] && !elsewhere[one.path] })
+	for i := range lost {
+		if one := &lost[i]; one.away && !still[one.path] {
+			one.told = one.sure || arrived && !one.late
+		}
+	}
 	now := time.Now().Unix()
 	type whom struct {
 		by   string
@@ -1007,6 +1043,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 	next := map[string]string{} // who made what a file has now that the edit of another is gone
 	for _, one := range lost {
 		size, soon := c.Files[one.path].Size, now < c.Kept[one.path]
+		again := c.names != nil && !one.gone && c.madeAnew(one, ev.Command)
 		// Nobody can say that this command did it. To blame it could make its agent put the old
 		// version back over what the other one has written since.
 		unclear := one.far && (!one.back || one.lost)
@@ -1026,7 +1063,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 			owners[to] = append(owners[to], one.path)
 		case unclear && one.edit && !one.gone && (owner != "" && c.hears(owner) || one.by == ""):
 			quiet = append(quiet, one.path)
-		case one.told && !shown && (one.gone || one.most || one.edit || one.back || !soon):
+		case one.told && !shown && !again && (one.gone || one.most || one.edit || one.back || !soon):
 			if one.edit {
 				next[one.path] = one.by
 			}
@@ -1102,6 +1139,31 @@ func (c *checkout) keep(ev Event, lost []loss) {
 			delete(c.Kept, path)
 		}
 	}
+}
+
+var digits = regexp.MustCompile(`\d+`)
+
+// madeAnew reports whether a file outside a checkout had just what the same command left in it
+// when that had written over it before, as a report that is made every day has. What this command
+// leaves is noted for the next time, in whatever session. A date in it may differ.
+func (c *checkout) madeAnew(one loss, command string) bool {
+	sum := func(path string) string {
+		is, err := read(path)
+		if err != nil {
+			return ""
+		}
+		return fmt.Sprintf("%x", sha256.Sum256(is))
+	}
+	path := filepath.Join(c.Top, one.path)
+	mark := filepath.Join(filepath.Dir(c.dir), fmt.Sprintf(".left-%x", sha256.Sum256([]byte(path+"\x00"+digits.ReplaceAllString(command, "0"))))[:30])
+	left, _ := os.ReadFile(mark)
+	again := len(left) > 0 && string(left) == sum(c.copyOf(one.path))
+	if one.by == "" || one.far { // a person or an editor can have written it
+		os.Remove(mark)
+	} else {
+		os.WriteFile(mark, []byte(sum(path)), 0o600)
+	}
+	return again
 }
 
 // whose gives the command that took a file: the one that has just run, or one that has not
@@ -1231,6 +1293,9 @@ var (
 	// git reset --hard and the like say what they took and where it is, but not when they run
 	// past the stand-in for git: under sudo or `env -i`, or by the full path.
 	discards = regexp.MustCompile(`\bgit\b[^\n;|&]*\s(?:reset|checkout|restore|switch)\b`)
+	// Other ways to put a committed file in place of the one with the edit: git show HEAD:a >a,
+	// a fresh clone or worktree that is copied over this one, and a stash that is dropped.
+	givesOut = regexp.MustCompile(`\bgit\b[^\n;|&]*[\s"'](?:show["',\s]+[^\n;|&]*:[^\s;|&]|cat-file\b|archive\b|checkout-index\b|read-tree\b|worktree\s+add\b|clone\b|apply\b|stash\s+(?:drop|clear)\b)|\bgit\b[^\n;|&]*\sdiff\b[^\n;&]*\|\s*patch\b`)
 	// Work can be in a commit in other words, when a hook of the project writes it anew.
 	commits  = regexp.MustCompile(`\bgit\b[^\n;|&]*\scommit\b`)
 	sweeps   = regexp.MustCompile(`\b(?:rm|shred|trash)\b[^\n;|&]*\s["']?(?:\./?|(?:\./)?\*[^\s/]*)["']?(?:$|[\s;|&)])|\bfind\b[^\n|&]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|\bxargs\b[^\n;|&]*\brm\b`)
@@ -1241,14 +1306,83 @@ var (
 // in a folder for throwaway work: it is kept, but there is nothing to tell. So is a file of
 // its own that a formatter or a script wrote again.
 func (c *checkout) meant(ev Event, path string, was known, one loss) bool {
+	return c.mine(ev, path, was, one) || one.gone && c.moves(ev, path)
+}
+
+func (c *checkout) mine(ev Event, path string, was known, one loss) bool {
 	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit && (!one.back || names(ev.Command, filepath.Base(path)))
 	if !own {
 		own, _ = scratch(c.Top)
 	}
 	said := c.reading(ev.Command)
-	return own && (c.spells(ev.Command, path) || said.whole && removing.MatchString(ev.Command) || !one.gone && !one.most) ||
-		one.gone && slices.ContainsFunc(said.moves(), func(text string) bool { return c.spells(text, path) || c.reading(text).whole })
+	return own && (c.spells(ev.Command, path) || said.whole && removing.MatchString(ev.Command) || !one.gone && !one.most)
 }
+
+func (c *checkout) moves(ev Event, path string) bool {
+	return slices.ContainsFunc(c.reading(ev.Command).moves(), func(text string) bool { return c.spells(text, path) || c.reading(text).whole })
+}
+
+// follow looks for a file that a command moved in the places it names. Two files moved to one
+// name leave the last of them, and a folder can be deleted after the move. When it is in none,
+// that is sure unless the place can be another one: its name is worked out, or what was moved is
+// packed, sent on or changed.
+func (c *checkout) follow(ev Event, one *loss) {
+	path := one.path
+	at := c.spots(ev)
+	said := c.reading(ev.Command)
+	if !said.landed {
+		said.landed, said.sure = true, !at.lost && !sendsOn.MatchString(ev.Command)
+		for _, one := range parts(ev.Command) {
+			if one.loose || len(one.words) == 0 {
+				said.sure = said.sure && !one.loose
+			} else if name := filepath.Base(one.words[0]); name == "mv" {
+				said.sure = said.sure && !one.expands()
+			} else if renames.MatchString(one.text) || name == "rename" || name == "wt-done.sh" || name == "wt-done" || name == "git" {
+				said.sure = false
+			}
+		}
+		said.land(words(ev.Command), append([]string{ev.Cwd, c.Top}, at.in...))
+	}
+	if time.Now().After(c.until) {
+		one.away, one.late = true, true
+		return
+	}
+	for _, dir := range said.dirs { // old/notes.txt, or old/a/notes.txt for data/a/notes.txt
+		for rest, more := path, true; more; _, rest, more = strings.Cut(rest, "/") {
+			if _, err := os.Lstat(filepath.Join(dir, rest)); err == nil {
+				return
+			}
+		}
+	}
+	same := func(files []string) bool {
+		was, err := os.ReadFile(c.copyOf(path))
+		return err == nil && slices.ContainsFunc(files, func(file string) bool {
+			is, err := read(file)
+			return err == nil && bytes.Equal(is, was)
+		})
+	}
+	was := c.Files[path]
+	if one.came = same(said.files[was.Size]) || same(said.list()[was.Size]) || c.grew(path, said.byInode[was.Inode]); one.came {
+		return
+	}
+	one.away, one.late, one.sure = true, said.partly, said.sure && !said.partly && len(said.files) == 0
+}
+
+// grew reports a file that has all that the one at path held, and more. A file that is moved and
+// then added to is the same one on the disk, which may also have given its number to another.
+func (c *checkout) grew(path, to string) bool {
+	if to == "" {
+		return false
+	}
+	was, err := os.ReadFile(c.copyOf(path))
+	if err != nil || len(was) == 0 {
+		return false
+	}
+	is, err := read(to)
+	return err == nil && bytes.HasPrefix(is, was)
+}
+
+var sendsOn = regexp.MustCompile(`\b(?:tar|zip|7z|gzip|bzip2|xz|zstd|rsync|scp|sftp|rclone|aws|gsutil|gcloud|curl|sed|perl|jq|convert|ffmpeg)\b`)
 
 // reading is what there is to know of a command, or a part of one, for each file that went.
 type reading struct {
@@ -1257,6 +1391,80 @@ type reading struct {
 	whole    bool // it names the checkout itself, not something in it
 	taken    []string
 	split    bool
+	landed   bool               // where it can have moved something is worked out:
+	dirs     []string           // the folders it names, or that are in front of a pattern,
+	files    map[int64][]string // the files it names, by size,
+	inDirs   map[int64][]string // and those in the folders,
+	partly   bool               // as far as they were looked through
+	byInode  map[uint64]string  // all of these
+	sure     bool               // and there are no others
+}
+
+// land finds what is there of the places that a command names.
+func (r *reading) land(words, in []string) {
+	r.files = map[int64][]string{}
+	seen := map[string]bool{}
+	for _, word := range words {
+		made := strings.IndexAny(word, "*?[{$")
+		if made >= 0 { // ../old-$f
+			if word = word[:strings.LastIndex(word[:made], "/")+1]; word == "" {
+				continue
+			}
+		}
+		word = filepath.Clean(word)
+		for _, dir := range in {
+			to := word
+			if !filepath.IsAbs(word) {
+				to = filepath.Join(dir, word)
+			}
+			if seen[to] || len(seen) > 200 {
+				continue
+			}
+			seen[to] = true
+			switch info, err := os.Lstat(to); {
+			case err != nil:
+				if more, _ := filepath.Glob(to + ".*"); r.sure && len(more) > 0 {
+					r.sure = false
+				}
+			case info.IsDir():
+				r.dirs = append(r.dirs, to)
+			case info.Mode().IsRegular():
+				r.files[info.Size()] = append(r.files[info.Size()], to)
+			}
+		}
+	}
+}
+
+// list gives the files right in those folders, for one that has a name worked out by now.
+func (r *reading) list() map[int64][]string {
+	if r.inDirs != nil {
+		return r.inDirs
+	}
+	r.inDirs, r.byInode = map[int64][]string{}, map[uint64]string{}
+	for _, names := range r.files {
+		for _, name := range names {
+			if now, _, err := look(name); err == nil {
+				r.byInode[now.Inode] = name
+			}
+		}
+	}
+	left := 5000
+	for _, dir := range r.dirs {
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if left--; left < 0 {
+				r.partly = true
+				return r.inDirs
+			}
+			if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+				name := filepath.Join(dir, entry.Name())
+				r.inDirs[info.Size()] = append(r.inDirs[info.Size()], name)
+				_, inode := record(info)
+				r.byInode[inode] = name
+			}
+		}
+	}
+	return r.inDirs
 }
 
 func (c *checkout) reading(text string) *reading {
@@ -1342,10 +1550,77 @@ func erased(was, is []byte, command string, after bool) (took, sure bool) {
 		if bytes.Equal(was, is) {
 			return false, false
 		}
-		return true, len(is) < len(was)/2 || after && destroys.MatchString(command)
+		return true, len(is) < len(was)/2 || after && (destroys.MatchString(command) || emptied(was, is))
 	}
 	lines := without(was, nil)
 	return len(without(was, is))*2 > len(lines), true
+}
+
+// emptied reports a SQLite file whose rows hold less than half of what they did. The file does
+// not shrink when rows go, and still has their text here and there.
+func emptied(was, is []byte) bool {
+	return inRows(is)*2 < inRows(was)
+}
+
+// inRows adds up what the rows in a SQLite file hold: the cells of its table leaves, for the
+// pages that are in use. https://www.sqlite.org/fileformat2.html
+func inRows(db []byte) (held uint64) {
+	if len(db) < 512 || !bytes.HasPrefix(db, []byte("SQLite format 3\x00")) {
+		return 0
+	}
+	at := binary.BigEndian
+	size := int(at.Uint16(db[16:]))
+	if size == 1 {
+		size = 1 << 16
+	}
+	if size < 512 {
+		return 0
+	}
+	page := func(number uint32) []byte {
+		if from := (int(number) - 1) * size; number > 0 && from+size <= len(db) {
+			return db[from : from+size]
+		}
+		return nil
+	}
+	free := map[uint32]bool{}
+	for trunk := at.Uint32(db[32:]); !free[trunk]; {
+		is := page(trunk)
+		if is == nil {
+			break
+		}
+		free[trunk] = true
+		for i := 0; i < int(min(at.Uint32(is[4:]), uint32(size/4-2))); i++ {
+			free[at.Uint32(is[8+4*i:])] = true
+		}
+		trunk = at.Uint32(is)
+	}
+	for number := uint32(1); ; number++ {
+		is := page(number)
+		if is == nil {
+			return held
+		}
+		if number == 1 {
+			continue // the names of the tables
+		}
+		if free[number] || is[0] != 0x0d {
+			continue
+		}
+		for i := 0; i < int(at.Uint16(is[3:])) && 10+2*i <= size; i++ {
+			if cell := int(at.Uint16(is[8+2*i:])); cell < size {
+				held += varint(is[cell:])
+			}
+		}
+	}
+}
+
+// varint is a number as SQLite writes it: seven bits a byte, the high ones first.
+func varint(from []byte) (n uint64) {
+	for _, b := range from[:min(len(from), 8)] {
+		if n = n<<7 | uint64(b&0x7f); b < 0x80 {
+			break
+		}
+	}
+	return n
 }
 
 // undone reports an edit that is not committed and that a file has lost: lines that it had added
@@ -1479,7 +1754,10 @@ func read(path string) ([]byte, error) {
 // held reports the versions that are still to be had: Git leads to the content, as after a
 // commit or a stash, or the checkout a worktree belongs to has the same file.
 func (c *checkout) held(lost []loss) map[string]bool {
-	have := map[string]bool{}
+	have, absent := map[string]bool{}, map[string]bool{}
+	for _, one := range lost {
+		absent[one.path] = one.gone
+	}
 	var ask []string
 	var plain [][]byte // the same with the line ends that Git keeps, when they differ
 	var paths strings.Builder
@@ -1543,7 +1821,13 @@ func (c *checkout) held(lost []loss) map[string]bool {
 	}
 	for _, line := range lines("", "ls-files", "-s") {
 		if part := strings.Fields(line); len(part) > 1 {
+			// A file that is gone and was only staged would be missing from what comes back.
+			gone := slices.DeleteFunc(slices.Clone(left[part[1]]), func(path string) bool { return !absent[path] })
 			take(part[1])
+			for _, path := range gone {
+				delete(have, path)
+				left[part[1]] = append(left[part[1]], path)
+			}
 		}
 	}
 	if len(left) == 0 {
@@ -1587,7 +1871,7 @@ func blob(text []byte, length int) string {
 func (c *checkout) alsoAt(lost []loss, held map[string]bool) {
 	sizes := map[int64][]string{}
 	for _, one := range lost {
-		if !one.told || held[one.path] {
+		if !one.told && !one.away || held[one.path] {
 			continue
 		}
 		was := c.Files[one.path]
@@ -1598,12 +1882,26 @@ func (c *checkout) alsoAt(lost []loss, held map[string]bool) {
 		}
 		sizes[was.Size] = append(sizes[was.Size], one.path)
 	}
-	if len(sizes) == 0 || c.names != nil {
+	if len(sizes) == 0 {
 		return
 	}
 	start := time.Now()
 	same, known := map[[sha256.Size]byte][]string{}, map[int64]bool{} // the lost ones by content, a size at a time
-	files, _, _ := c.list()
+	var files []listedFile
+	if c.names == nil {
+		files, _, _ = c.list()
+	} else { // a copy beside it: cp a.conf a.conf.bak
+		looked := map[string]bool{}
+		for _, one := range lost {
+			if dir := filepath.Dir(one.path); !looked[dir] && len(looked) < 20 {
+				looked[dir] = true
+				entries, _ := os.ReadDir(filepath.Join(c.Top, dir))
+				for _, entry := range entries[:min(len(entries), 5000)] {
+					files = append(files, listedFile{path: filepath.Join(dir, entry.Name())})
+				}
+			}
+		}
+	}
 	for _, file := range files {
 		now, info, err := look(filepath.Join(c.Top, file.path))
 		if err != nil || !info.Mode().IsRegular() || len(sizes[now.Size]) == 0 {
@@ -2286,7 +2584,7 @@ func sweep(store string) {
 	for _, entry := range checkouts {
 		dir := filepath.Join(store, entry.Name())
 		if !entry.IsDir() {
-			if info, err := entry.Info(); err == nil && (strings.HasPrefix(entry.Name(), ".first-") && time.Since(info.ModTime()) > stays ||
+			if info, err := entry.Info(); err == nil && ((strings.HasPrefix(entry.Name(), ".first-") || strings.HasPrefix(entry.Name(), ".left-")) && time.Since(info.ModTime()) > stays ||
 				strings.HasPrefix(entry.Name(), ".from-") && time.Since(info.ModTime()) > 24*time.Hour) {
 				os.Remove(dir)
 			}

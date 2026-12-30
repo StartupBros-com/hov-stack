@@ -712,13 +712,30 @@ func copyFile(from, to string, mode fs.FileMode) error {
 	return os.Chtimes(to, info.ModTime(), info.ModTime())
 }
 
-// clears prints how to get back the stashes that `git stash clear` drops: unlike `git
-// stash drop`, it does not say which commits they were.
+// clears prints how to get back the stashes that `git stash clear` drops, and the one that
+// `git stash drop -q` does: unlike `git stash drop`, they do not say which commits they were.
 func (c call) clears() {
-	if c.command != "stash" || len(c.rest) == 0 || c.rest[0] != "clear" {
+	if c.command != "stash" || len(c.rest) == 0 {
 		return
 	}
-	if list, _ := c.git("", "stash", "list", "--format=%H %gs"); list != "" {
+	verb, rest := "stash", []string{"list", "--format=%H %gs"}
+	switch {
+	case c.rest[0] == "clear":
+	case c.rest[0] == "drop" && slices.ContainsFunc(c.rest[1:], func(arg string) bool { return arg == "-q" || arg == "--quiet" }):
+		one := "stash@{0}"
+		for _, arg := range c.rest[1:] {
+			if !strings.HasPrefix(arg, "-") {
+				one = arg
+			}
+		}
+		if strings.Trim(one, "0123456789") == "" {
+			one = "stash@{" + one + "}"
+		}
+		verb, rest = "log", []string{"-g", "-n", "1", "--format=%H %gs", one, "--"}
+	default:
+		return
+	}
+	if list, _ := c.git("", verb, rest...); list != "" {
 		fmt.Fprintf(os.Stderr, "hov-guard: git still holds these stashes for two weeks. To get one back: git stash apply <commit>\n%s\n", list)
 	}
 }

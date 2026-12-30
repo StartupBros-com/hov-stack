@@ -303,6 +303,14 @@ func TestClearedStashesAreNamed(t *testing.T) {
 	}
 	b.sh(b.repo, "git stash apply -q "+found[1][1])
 	b.holds(b.repo+"/tracked.txt", "one\n")
+	for command, named := range map[string]bool{
+		"git stash drop -q": true, "git stash drop --quiet 0": true, "git stash drop -q stash@{0}": true, "git stash drop": false,
+	} {
+		_, stderr := b.sh(b.repo, "echo three >tracked.txt; git stash -q; "+command)
+		if got := regexp.MustCompile(`(?m)^[0-9a-f]{40} WIP on main`).MatchString(stderr); got != named {
+			t.Errorf("%s: stderr %q", command, stderr)
+		}
+	}
 }
 
 // A push that overwrites or deletes goes ahead only if this clone can put back what was there.
