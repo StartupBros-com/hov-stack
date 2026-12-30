@@ -317,7 +317,9 @@ func arguments(command string) (words []string) {
 		parts, home := w.Parts, ""
 		if len(parts) > 0 {
 			if q, ok := parts[0].(*syntax.DblQuoted); ok && len(q.Parts) > 0 {
-				parts = append([]syntax.WordPart{q.Parts[0], &syntax.DblQuoted{Parts: q.Parts[1:]}}, parts[1:]...)
+				if _, home := q.Parts[0].(*syntax.ParamExp); home { // "$HOME/a b"
+					parts = append([]syntax.WordPart{q.Parts[0], &syntax.DblQuoted{Parts: q.Parts[1:]}}, parts[1:]...)
+				}
 			}
 			if p, ok := parts[0].(*syntax.ParamExp); ok && p.Param != nil && p.Param.Value == "HOME" && p.Exp == nil {
 				parts, home = parts[1:], "$HOME"

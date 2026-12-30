@@ -19,6 +19,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -1025,9 +1026,16 @@ func (c *checkout) keep(ev Event, lost []loss) {
 	still := c.held(lost)
 	elsewhere := maps.Clone(still)
 	c.alsoAt(lost, still)
-	// When one of those that a command moved is here under its new name, the others took that
-	// name before it, or one like it.
-	arrived := slices.ContainsFunc(lost, func(one loss) bool { return one.came || one.away && still[one.path] && !elsewhere[one.path] })
+	// When one of those that a command moved is here under its new name, and fewer came than went,
+	// the others took that name before it, or one like it.
+	moved := 0
+	for _, one := range lost {
+		if one.came || one.away {
+			moved++
+		}
+	}
+	arrived := slices.ContainsFunc(lost, func(one loss) bool { return one.came || one.away && still[one.path] && !elsewhere[one.path] }) &&
+		c.reading(ev.Command).landedSince(c.since(ev)) < moved
 	for i := range lost {
 		if one := &lost[i]; one.away && !still[one.path] {
 			one.told = one.sure || arrived && !one.late
@@ -1043,7 +1051,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 	next := map[string]string{} // who made what a file has now that the edit of another is gone
 	for _, one := range lost {
 		size, soon := c.Files[one.path].Size, now < c.Kept[one.path]
-		again := c.names != nil && !one.gone && c.madeAnew(one)
+		again := c.names != nil && !one.gone && c.madeAnew(one, ev.Command)
 		// Nobody can say that this command did it. To blame it could make its agent put the old
 		// version back over what the other one has written since.
 		unclear := one.far && (!one.back || one.lost)
@@ -1141,10 +1149,23 @@ func (c *checkout) keep(ev Event, lost []loss) {
 	}
 }
 
-// madeAnew reports whether a file outside a checkout had just what an earlier command left in it
-// when that had written over it too, as a report that is made every day has. What this command
-// leaves is noted for the next one, of whatever session.
-func (c *checkout) madeAnew(one loss) bool {
+// since is when the event's command began.
+func (c *checkout) since(ev Event) int64 {
+	all := append(slices.Clone(c.Did), c.Busy...)
+	for i := len(all) - 1; i >= 0; i-- {
+		if all[i].By == ev.Session && strings.HasPrefix(ev.Command, all[i].Command) {
+			return all[i].From - int64(tick)
+		}
+	}
+	return time.Now().UnixNano()
+}
+
+var digits = regexp.MustCompile(`\d+`)
+
+// madeAnew reports whether a file outside a checkout had just what the same command left in it
+// when that had written over it before, as a report that is made every day has. What this command
+// leaves is noted for the next time, in whatever session. A date in it may differ.
+func (c *checkout) madeAnew(one loss, command string) bool {
 	sum := func(path string) string {
 		is, err := read(path)
 		if err != nil {
@@ -1153,7 +1174,7 @@ func (c *checkout) madeAnew(one loss) bool {
 		return fmt.Sprintf("%x", sha256.Sum256(is))
 	}
 	path := filepath.Join(c.Top, one.path)
-	mark := filepath.Join(filepath.Dir(c.dir), fmt.Sprintf(".left-%x", sha256.Sum256([]byte(path)))[:30])
+	mark := filepath.Join(filepath.Dir(c.dir), fmt.Sprintf(".left-%x", sha256.Sum256([]byte(path+"\x00"+digits.ReplaceAllString(command, "0"))))[:30])
 	left, _ := os.ReadFile(mark)
 	again := len(left) > 0 && string(left) == sum(c.copyOf(one.path))
 	if one.by == "" || one.far { // a person or an editor can have written it
@@ -1363,7 +1384,7 @@ func (c *checkout) follow(ev Event, one *loss) {
 	if one.came = same(said.files[size]) || same(said.list()[size]); one.came {
 		return
 	}
-	one.away, one.late, one.sure = true, said.partly, said.sure && len(said.files) == 0
+	one.away, one.late, one.sure = true, said.partly, said.sure && !said.partly && len(said.files) == 0
 }
 
 var sendsOn = regexp.MustCompile(`\b(?:tar|zip|7z|gzip|bzip2|xz|zstd|rsync|scp|sftp|rclone|aws|gsutil|gcloud|curl|sed|perl|jq|convert|ffmpeg)\b`)
@@ -1380,6 +1401,7 @@ type reading struct {
 	files    map[int64][]string // the files it names, by size,
 	inDirs   map[int64][]string // and those in the folders,
 	partly   bool               // as far as they were looked through
+	changed  map[string]int64   // when each of all these did last
 	sure     bool               // and there are no others
 }
 
@@ -1423,7 +1445,14 @@ func (r *reading) list() map[int64][]string {
 	if r.inDirs != nil {
 		return r.inDirs
 	}
-	r.inDirs = map[int64][]string{}
+	r.inDirs, r.changed = map[int64][]string{}, map[string]int64{}
+	for _, names := range r.files {
+		for _, name := range names {
+			if now, _, err := look(name); err == nil {
+				r.changed[name] = now.Ctime
+			}
+		}
+	}
 	left := 5000
 	for _, dir := range r.dirs {
 		entries, _ := os.ReadDir(dir)
@@ -1433,11 +1462,27 @@ func (r *reading) list() map[int64][]string {
 				return r.inDirs
 			}
 			if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
-				r.inDirs[info.Size()] = append(r.inDirs[info.Size()], filepath.Join(dir, entry.Name()))
+				name := filepath.Join(dir, entry.Name())
+				r.inDirs[info.Size()] = append(r.inDirs[info.Size()], name)
+				r.changed[name], _ = record(info)
 			}
 		}
 	}
 	return r.inDirs
+}
+
+// landedSince counts the files in those places that came there, or changed there, since then. A
+// folder too large to look through can have any number of them.
+func (r *reading) landedSince(then int64) (count int) {
+	if r.list(); r.partly {
+		return math.MaxInt
+	}
+	for _, at := range r.changed {
+		if at >= then {
+			count++
+		}
+	}
+	return count
 }
 
 func (c *checkout) reading(text string) *reading {

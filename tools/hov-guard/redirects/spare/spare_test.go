@@ -3154,6 +3154,59 @@ func TestManyMovedToOneNameTheyWorkOut(t *testing.T) {
 	}
 }
 
+// As many came as went, so nothing was written over: one of them was changed after the move.
+func TestMovedAndThenChanged(t *testing.T) {
+	for _, after := range []string{"echo more >>../o/x-a-1.txt", "sed -i s/number/no./ ../o/x-a-1.txt", "true"} {
+		top := shop(t)
+		for i := range 3 {
+			put(t, top, fmt.Sprintf("a-%d.txt", i), fmt.Sprintf("the text of number %d\nand more of it\n", i))
+		}
+		if said := around(t, "s", top, `mkdir -p ../o; for f in a-*.txt; do mv "$f" ../o/x-"$f"; done; `+after); said != "" {
+			t.Errorf("%s: said %q", after, said)
+		}
+	}
+	// In a folder with too many files to look through, nobody can say that it is not there.
+	top := shop(t)
+	big, bin := filepath.Join(filepath.Dir(top), "big"), filepath.Join(filepath.Dir(top), "bin")
+	for i := range 5100 {
+		put(t, big, fmt.Sprintf("f%d", i), "")
+	}
+	put(t, bin, "tidyup", "#!/bin/sh\nmv ../big/n.txt ../big/zz\n")
+	if err := os.Chmod(filepath.Join(bin, "tidyup"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if said := around(t, "s", top, "mv notes.txt ../big/n.txt && tidyup ../big"); said != "" {
+		t.Errorf("a full folder: said %q", said)
+	}
+}
+
+// The same file, and what an earlier command left in it: another command writes over work.
+func TestWrittenOverByAnotherCommand(t *testing.T) {
+	top := shop(t)
+	dir := filepath.Join(filepath.Dir(top), "plans")
+	file := filepath.Join(dir, "plan.md")
+	put(t, dir, "plan.md", "an old plan that nobody needs\nand its second line\n")
+	for i, command := range []string{"printf 'what the research says\\nin so many words\\n' >" + file, "echo x >" + file} {
+		when := time.Now().Add(-30 * time.Hour)
+		if err := os.Chtimes(file, when, when); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		if said := around(t, fmt.Sprint("s", i), top, command); !strings.Contains(said, "plan.md") {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+func TestArgumentsKeepBackslashes(t *testing.T) {
+	for text, want := range map[string]string{`"C:\Users\me\repo"`: `C:\Users\me\repo`, `"$HOME/a b"`: "$HOME/a b", `"$HOME"/'a b'/c`: "$HOME/a b/c"} {
+		if got := arguments("cd " + text); len(got) != 2 || got[1] != want {
+			t.Errorf("%s: got %q", text, got)
+		}
+	}
+}
+
 // With no time left to look for them, files that a command moved are not called lost.
 func TestMovedWithNoTimeLeft(t *testing.T) {
 	c := &checkout{Top: t.TempDir(), until: time.Now().Add(-time.Second)}
