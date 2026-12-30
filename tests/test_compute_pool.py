@@ -1308,6 +1308,29 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual([(r["idle_now"], r["underused"] or r["crowded"], r["net_mb_s"]) for r in rows],
                          [(False, False, 128.69), (True, False, 0.02), (False, False, 3.1), (False, False, 5.0)])  # the last one sends results home
 
+    def test_a_card_that_reads_100_and_holds_nothing_is_idle(self):
+        # 2026-12-30: vast said 75% and the driver 100% on a machine where no program ran
+        row = {"cpu_util": 0.001, "cpu_cores_effective": 80.0, "mem_limit": 63.0}
+        self.write("vast_instances.json", [{**vast_row(n, f"owner=a;expires={NOW + 3600}"), **row, "gpu_util": 75.0} for n in (1, 2)]
+                   + [{**vast_row(3, f"owner=a;expires={NOW + 3600}"), **row, "gpu_util": 97.0, "cpu_util": 3.0}])
+        self.fake_vast_ssh('case $1 in 1) echo "net 0.00 threads 0.0 gpu 0";; 2) echo "net 0.00 threads 0.1 gpu 100";; *) echo asked >&2; exit 1;; esac\n')
+        rows = json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]
+        self.assertEqual([(r["idle_now"], r["load_from"]) for r in rows], [(True, "machine"), (False, "machine"), (False, "vast")])
+
+    def test_the_cards_are_read_with_what_they_hold(self):
+        smi = self.d / "nvidia-smi"
+        spec = importlib.util.spec_from_file_location("compute_runner", ROOT / "bin/compute_runner.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        for said, busiest, loads in (("100, 2\\n0, 2", "0", [0, 0]), ("100, 578\\n0, 2", "100", [100, 0]), ("37\\n0", "37", [37, 0]),
+                                     ("88, [N/A]", "88", [88]), ("[N/A], 5", "[N/A], 5", [0]), ("Failed to initialize NVML", "Failed to initialize NVML", [0])):
+            with self.subTest(said):
+                smi.write_text(f"#!/bin/sh\nprintf '{said}\\n'\n")
+                smi.chmod(0o755)
+                with mock.patch.dict(os.environ, {"PATH": f"{self.d}:{os.environ['PATH']}"}):
+                    out = subprocess.run(["sh", "-c", pool.THREADS_CMD.replace("sleep 3", "true")], capture_output=True, text=True, timeout=20).stdout
+                    self.assertEqual((out.split("gpu ")[-1].strip(), runner.gpus()), (busiest, loads))
+
     def test_thread_count_keeps_the_time_of_processes_that_ended(self):
         # the first version summed /proc: 8 threads of short jobs read as 0 threads, which ls would call idle
         for name, first, second in (("cpu.stat", "usage_usec 1000000\\nuser_usec 5\\n", "usage_usec 7000000\\nuser_usec 5\\n"),
