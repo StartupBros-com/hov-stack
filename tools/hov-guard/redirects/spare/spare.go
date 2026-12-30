@@ -848,7 +848,7 @@ func places(store string, ev Event) (found map[string][]string, over map[string]
 			if err != nil || !info.Mode().IsRegular() || printed[filepath.Ext(path)] {
 				continue
 			}
-			if old = time.Since(info.ModTime()) >= 24*time.Hour && !program(path); !old && !copied(filepath.Dir(path)) {
+			if old = time.Since(info.ModTime()) >= 24*time.Hour; !old && !copied(filepath.Dir(path)) {
 				continue
 			}
 		}
@@ -890,7 +890,7 @@ var backups = func() map[string]bool {
 	return ends
 }()
 
-// program reports a file that a build makes again: for Linux, macOS or Windows.
+// program reports a file that a build makes, for Linux, macOS or Windows.
 func program(path string) bool {
 	f, err := plain(path)
 	if err != nil {
@@ -905,7 +905,7 @@ func program(path string) bool {
 	case "\x7fELF", "\xcf\xfa\xed\xfe", "\xca\xfe\xba\xbe":
 		return true
 	}
-	return string(head[:2]) == "MZ"
+	return string(head[:2]) == "MZ" && head[3] == 0
 }
 
 // isCheckout reports whether a folder is the top of one. An empty .git, which some sandboxes
@@ -1146,6 +1146,9 @@ func (c *checkout) settle(ev Event, after bool) {
 			}
 			sure = sure || c.replaces(took, path, was) && c.another(path, is)
 			one.told = sure && (ran && !c.meant(took, path, was, one) || !ran && one.edit && c.news(now))
+		}
+		if one.told && !one.gone && !one.most && program(filepath.Join(c.Top, path)) && program(c.copyOf(path)) {
+			one.told = false // a newer build of it, or another version
 		}
 		one.temp = c.passing(path)
 		if main, ok := journalOf(path); ok && one.told {
@@ -1497,11 +1500,25 @@ func (c *checkout) replaces(ev Event, path string, was known) bool {
 	return c.names != nil && c.came.Sub(time.Unix(0, was.Mtime)) >= 24*time.Hour && slices.Contains(ev.written(), filepath.Join(c.Top, path))
 }
 
-// another reports a binary file that is not the old one with more at its end. What a SQLite
-// file has lost is in its rows.
+// another reports a binary file that is not the old one with more at its end. A SQLite file can
+// also be the old one with other rows, and then most of it is where it was.
 func (c *checkout) another(path string, is []byte) bool {
 	was, err := os.ReadFile(c.copyOf(path))
-	return err == nil && !bytes.HasPrefix(is, was) && !(bytes.HasPrefix(was, sqlite) && bytes.HasPrefix(is, sqlite))
+	if err != nil || bytes.HasPrefix(is, was) {
+		return false
+	}
+	if !bytes.HasPrefix(was, sqlite) || !bytes.HasPrefix(is, sqlite) {
+		return true
+	}
+	const page = 4096
+	all, same := 0, 0
+	for at := 0; at < len(was); at += page {
+		all++
+		if end := min(at+page, len(was)); end <= len(is) && bytes.Equal(was[at:end], is[at:end]) {
+			same++
+		}
+	}
+	return same*2 < all
 }
 
 func (c *checkout) moves(ev Event, path string) bool {

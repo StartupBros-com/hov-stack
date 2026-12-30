@@ -3335,14 +3335,31 @@ func TestABinaryWrittenOver(t *testing.T) {
 		{"cat DIR/n >>DIR/shop.gz", was, true, false},
 		{"sh DIR/job", was, true, false},
 		{"cp DIR/shop.gz DIR/old.gz; cp DIR/n DIR/shop.gz", was, true, false},
-		{"cp DIR/n DIR/shop.gz", "\x7fELF\x00" + was, true, false}, // a build made it, and makes it again
-		{"cp DIR/n DIR/shop.gz", "\x7fELF" + large, true, false},
 		{"cp DIR/n DIR/shop.gz", "\x1f\x8b" + large, true, true},
+		{"cp DIR/program DIR/shop.gz", "\x7fELF\x00" + was, true, false}, // a newer build
+		{"cat DIR/program /dev/zero | head -c 8000000 >DIR/shop.gz", "\x7fELF" + large, true, false},
+		{"cp DIR/n DIR/shop.gz", "\x7fELF\x00" + was, true, true}, // it is no program any more
+		{"head -c 100 DIR/program >DIR/shop.gz", "\x7fELF\x00" + was, true, true},
+		{"head -c 100 DIR/program >DIR/shop.gz", "\x7fELF" + large, true, true},
+		{": >DIR/shop.gz", "\x7fELF" + large, true, true},
+		{"echo new >DIR/shop.gz", "MZ,Mozambique,orders\nand more of them\n", true, true},
+		{"sqlite3 DIR/shop.gz 'UPDATE t SET a = 1 WHERE rowid = 7'", "a database", true, false},
+		{"sqlite3 DIR/other 'CREATE TABLE u (b); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) INSERT INTO u SELECT hex(randomblob(20)) FROM n'; cp DIR/other DIR/shop.gz", "a database", true, true},
+		{"cp DIR/shop.gz DIR/../next.db; sqlite3 DIR/../next.db 'UPDATE t SET a = 1 WHERE rowid = 7'; cp DIR/../next.db DIR/shop.gz", "a database", true, false}, // the same with one row changed
 	} {
 		top := shop(t)
 		dir := filepath.Join(filepath.Dir(top), "backups")
 		put(t, dir, "n", is)
+		put(t, dir, "program", "\x7fELF\x00"+is)
 		put(t, dir, "shop.gz", one.was)
+		if one.was == "a database" {
+			if _, err := exec.LookPath("sqlite3"); err != nil {
+				continue
+			}
+			os.Remove(filepath.Join(dir, "shop.gz"))
+			shell(t, dir, "sqlite3 shop.gz 'CREATE TABLE t (a); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) INSERT INTO t SELECT hex(randomblob(20)) FROM n'")
+			one.was = text(t, filepath.Join(dir, "shop.gz"))
+		}
 		put(t, dir, "job", "cat '"+dir+"/n' >'"+dir+"/shop.gz'\n")
 		if when := time.Now().Add(-30 * time.Hour); one.old && os.Chtimes(filepath.Join(dir, "shop.gz"), when, when) != nil {
 			t.Fatal(one.command)
