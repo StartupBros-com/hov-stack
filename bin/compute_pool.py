@@ -65,6 +65,7 @@ import importlib.util
 import json
 import math
 import os
+import random
 import re
 import secrets
 import shlex
@@ -137,6 +138,11 @@ LOCK_WAIT = float(os.environ.get("COMPUTE_POOL_LOCK_WAIT", "120"))
 VAST_PASSES = max(1, int(os.environ.get("COMPUTE_POOL_VAST_PASSES", "6")))
 # On HTTP 429 the vendor backs off for ~0.4 s by default (3 tries), ~5 s with 8 tries.
 VAST_READ_ATTEMPTS = "8"
+# How long `sweep` keeps asking for its list after that. Every chat here shares one key, and each try to reach a machine
+# that is still starting reads the same list. On 2026-12-29 a sweep gave up after its 5 s while one chat was trying four
+# such machines, three of which took another minute or so to answer.
+VAST_LIST_WAIT = float(os.environ.get("COMPUTE_POOL_VAST_LIST_WAIT", "300"))
+VAST_RATE_LIMITED = re.compile(r'"status_code": 429\b')
 SOON_DAYS = 14
 
 
@@ -591,13 +597,35 @@ def refill_line(name, credit, carries, rate):
 
 
 def _vast_inventory(venue, noun, *args):
-    rc, out, err = run(tool_argv(venue) + ["--retry", VAST_READ_ATTEMPTS, "show", noun, *args, "--raw"])
+    """What vast holds. While it limits requests, ask again for as long as `may_wait` allows, which only `sweep` calls."""
+    argv = tool_argv(venue) + ["--retry", VAST_READ_ATTEMPTS, "show", noun, *args, "--raw"]
+    wait, left = venue.get("rate_limit_wait", (0, 0))
+    began, told = time.monotonic(), False
+    while True:
+        rc, out, err = run(argv)
+        if rc == 0 or not VAST_RATE_LIMITED.search(err):
+            break
+        pause = wait * random.uniform(1 / 60, 1 / 20)  # uneven, so that it falls out of step with the other callers
+        if time.monotonic() - began + pause >= left:
+            break
+        if not told:
+            told = True
+            print(f"{venue['name']} is limiting requests: asking again for up to {left:.0f} s", file=sys.stderr, flush=True)
+        time.sleep(pause)
+    if told:
+        venue["rate_limit_wait"] = wait, max(0.0, left - (time.monotonic() - began))
     if rc != 0:
-        raise RuntimeError(last_line(err) or f"exit {rc}")
+        raise RuntimeError((last_line(err) or f"exit {rc}") + (f" (asked for {time.monotonic() - began:.0f} s)" if told else ""))
     try:
         return parse_json(out)
     except ValueError as exc:
         raise RuntimeError(f"unexpected show {noun} output ({exc})")
+
+
+def may_wait(venues, seconds):
+    """Let the reads that follow wait out a rate limit, for `seconds` in all and not each."""
+    for v in venues:
+        v["rate_limit_wait"] = seconds, seconds
 
 
 def vast_resources(venue):
@@ -3019,7 +3047,9 @@ def cmd_sweep(args):
     _, venues = load_pool()
     if args.apply:
         sets.revive()
+    may_wait(venues, VAST_LIST_WAIT)
     rows, errors = gather(venues, args.venue)
+    may_wait(venues, LOCK_WAIT / 2)  # the re-checks hold the lock that `label` gives up on after LOCK_WAIT
     inventory_complete = not errors
     by_name = {v["name"]: v for v in venues}
     t = now()
@@ -3035,7 +3065,9 @@ def cmd_sweep(args):
     report = {"expired": expired, "in_grace": in_grace, "with_keeper": with_keeper, "grace_seconds": grace, "unlabelled": unlabelled,
               "errors": errors, "destroyed": [], "skipped": [], "failed": []}
     if args.apply:
-        for r in expired:
+        for n, r in enumerate(expired):
+            if n:
+                time.sleep(0.5)  # `label` looks at the lock every 0.2 s: without a gap it would wait for the last row
             v = by_name[r["venue"]]
             cur_fn = _dispatch(CURRENT_ADAPTERS, v["adapter"], "sweep current")
             del_fn = _dispatch(DESTROY_ADAPTERS, v["adapter"], "sweep destroy")
