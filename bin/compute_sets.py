@@ -691,10 +691,20 @@ class Keeper:
         if m["phase"] != "ending":
             self.log(f"{self.alias(k)} deleted: {why}")
             self.lose(k)
+            self.unneeded(m)
         err = self.vendor.destroy(m) if m.get("id") else None
         m.update(phase="ending", asked=time.time())
         if err:
             self.once(f"end-{k}", f"{self.alias(k)} could not be deleted yet: {err}", every=600)
+
+    def unneeded(self, m):
+        """Remember when a machine that leaves had been put down for being idle, or had nothing to do. Without this the set forgot
+        with the machine that nobody needed it: on 2026-12-30 a chat deleted the seven stopped machines of a finished list by hand,
+        and the keeper bought eight new ones for $12.90 an hour. `up`, or units for it, ask for machines again."""
+        if m["phase"] == "stopped" and not m.get("stuck"):
+            self.st["rested"] = max(self.st.get("rested") or 0, m["stopped"])
+        elif m["phase"] == "ready" and self.spec.get("idle") and m.get("idle", 0) > min(IDLE_AFTER_LIST, self.spec["idle"]):
+            self.st["rested"] = time.time()
 
     def put_down(self, k, why):
         """Stop a machine and keep its disk for a day. True once it is told to."""
@@ -776,6 +786,7 @@ class Keeper:
             elif m["missing"] >= 3 and asked > 120 / RUSH and at - m["gone_at"] >= (DOUBT / RUSH if doubt else 0):
                 self.log(f"{self.alias(k)} is gone: {self.spec['venue']} no longer lists it")
                 self.lose(k)
+                self.unneeded(m)
                 self.wasted(m, f"{self.spec['venue']} took it away")
                 del self.machines[k]
         return True
@@ -1242,7 +1253,7 @@ class Keeper:
             took = [m["took"] for _, m in live if m.get("took")]
             if slots >= self.left or (usual and slots and took and self.left * usual / slots < 2 * min(took)):
                 return 0  # what is here is done before a new machine has started
-        elif self.spec.get("once") or self.spec.get("up", 0) < max([m["stopped"] for _, m in self.having("stopped") if not m.get("stuck")], default=0):
+        elif self.spec.get("once") or self.spec.get("up", 0) < max([m["stopped"] for _, m in self.having("stopped") if not m.get("stuck")] + [self.st.get("rested") or 0]):
             return 0  # what is left of the list is on machines already; or one was put down for being idle, and nobody has asked for it back
         if live and not self.st.get("proved") and not known:
             return 0

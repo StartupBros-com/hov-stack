@@ -27,6 +27,7 @@ import time
 POOL = os.path.expanduser("~/.pool")
 CGROUP = os.environ.get("POOL_CGROUP", "/sys/fs/cgroup")
 NETWORK = os.environ.get("POOL_NETWORK", "/proc/net/dev")
+PROC = os.environ.get("POOL_PROC", "/proc")
 SAMPLE = float(os.environ.get("POOL_SAMPLE", "20"))
 QUIET_IDLE = 3600        # nobody called for this long and nothing runs: stop
 QUIET_BUSY = 6 * 3600    # nobody called for this long, whatever runs: stop
@@ -165,6 +166,33 @@ def gpus():
     return loads
 
 
+def cards_open():
+    """Whether a program here has a graphics card open; True as well when that cannot be seen. On 2026-12-30 one of a machine's three
+    cards kept 470 MiB after its program was killed and read 14 or 29% now and then, with no program running. Each time the machine
+    counted as at work, and it stood idle for 25 minutes at $3.38 an hour without being stopped."""
+    try:
+        pids = [n for n in os.listdir(PROC) if n.isdigit()]
+    except OSError:
+        return True
+    for pid in pids:
+        folder = os.path.join(PROC, pid, "fd")
+        try:
+            files = os.listdir(folder)
+        except PermissionError:
+            return True
+        except OSError:  # it has ended
+            continue
+        for name in files:
+            try:
+                if os.readlink(os.path.join(folder, name)).startswith("/dev/nvidia"):
+                    return True
+            except PermissionError:
+                return True
+            except OSError:  # closed while we looked; the next one may be the card
+                continue
+    return False
+
+
 def image_env():
     """The variables the machine's image sets. A container's ssh sessions do not get them, so a command
     that works in the image would not find its own python. Nothing that names a secret is passed on."""
@@ -249,7 +277,7 @@ def serve():
         if time.time() - last[0] >= SAMPLE:
             now = (time.time(), cpu_seconds(), net_bytes())
             over = max(now[0] - last[0], 1e-3)
-            if (now[1] - last[1]) / over > BUSY_CORES or (now[2] - last[2]) / over > BUSY_BYTES or any(gpus()):
+            if (now[1] - last[1]) / over > BUSY_CORES or (now[2] - last[2]) / over > BUSY_BYTES or any(gpus()) and cards_open():
                 touch("busy")
             last = now
         dead_man(conf)

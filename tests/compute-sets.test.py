@@ -157,7 +157,8 @@ SSH = textwrap.dedent('''\
     if command == "python3 .pool/runner.py sync" and (W / "evil.py").exists():  # a host that answers what it likes
         exec((W / "evil.py").read_text(), {"ask": json.loads(sys.stdin.read()), "home": home, "W": W, "json": json, "os": os}); sys.exit(0)
     os.chdir(home)
-    env = {"HOME": str(home), "PATH": "%s/bin:%s" % (home, os.environ["PATH"]), "POOL_CGROUP": str(home / "cg"), "POOL_NETWORK": "/dev/null", "POOL_SAMPLE": "0.5", "HOSTDIR": str(home)}
+    env = {"HOME": str(home), "PATH": "%s/bin:%s" % (home, os.environ["PATH"]), "POOL_CGROUP": str(home / "cg"), "POOL_NETWORK": "/dev/null", "POOL_SAMPLE": "0.5", "HOSTDIR": str(home),
+           "POOL_PROC": str(home / "proc")}
     os.execvpe("bash", ["bash", "-c", command], env)
 ''')
 
@@ -1047,6 +1048,40 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.assertEqual(self.state()["state"], "ready", "a card at work keeps it")
         card(2)
         self.until(lambda: self.state()["state"] == "stopped", "stopped for idling")
+
+    def test_a_card_that_nobody_has_open_does_not_keep_a_machine(self):
+        # 2026-12-30: 470 MiB left on a card after its program was killed, and 14 or 29% now and then, for 25 minutes at $3.38 an hour
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m", "--detach")
+        host = self.until(lambda: next((self.dir / "hosts").glob("h*/bin/nvidia-smi"), None), "a machine")
+        program = host.parent.parent / "proc/77/fd"
+        program.mkdir(parents=True)
+        (program / "1").write_text("a file that cannot be read as a link, like one closed while we look")
+        (program / "3").symlink_to("/dev/nvidia0")
+        host.write_text('#!/bin/sh\ncase "$*" in *memory.used*) echo "29, 470";; *) echo 29;; esac\n')
+        self.until(lambda: self.having("ready"), "ready")
+        time.sleep(4)
+        self.assertEqual(self.state()["state"], "ready", "a program has it open")
+        (program / "3").unlink()
+        self.until(lambda: self.state()["state"] == "stopped", "stopped for idling")
+
+    def test_machines_nobody_needed_are_not_bought_again_when_they_are_gone(self):
+        # 2026-12-30: a chat ended the stopped machines of a finished list by hand, and the keeper bought eight for $12.90 an hour
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "1m")
+        self.until(lambda: len(self.having("stopped")) == 2, "both stopped for idling")
+        self.world(machines={})
+        self.until(lambda: self.log().count("no longer lists it") == 2, "seeing that they are gone")
+        time.sleep(3)
+        self.assertEqual(len(self.calls("create", "instance")), 2)
+        self.cli("up", "s")
+        self.assertEqual(len(self.calls("create", "instance")), 4, "asked for, so bought")
+        self.cli("each", "s", self.units(2), "--idle", "off", "--", "true")
+        self.assertEqual(len(self.results()), 2)
+
+    def test_a_machine_that_was_at_work_is_replaced_when_it_is_gone(self):
+        self.cli("up", "s", "--gpu", "RTX_5090", "--count", "2", "--idle", "10m")
+        one = str(self.having("ready")[0]["id"])
+        self.world(machines=lambda all_: {k: m for k, m in all_.items() if k != one})
+        self.until(lambda: len(self.calls("create", "instance")) == 3, "a machine in its place")
 
     def test_a_working_machine_is_not_idle(self):
         self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m")
