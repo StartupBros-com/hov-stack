@@ -2755,12 +2755,6 @@ class AntigravityTests(Case):
         self.assertEqual(self.streams(), filled)
 
 
-# ---- the shipped backend ---------------------------------------------------------------
-
-
-# ---- search, show and status, end to end on the shipped backend ---------------------------
-
-
 KEY_HEADER ="-----BEGIN OPENSSH " + "PRIV" + "ATE KEY-----"
 KEY_FOOTER = "-----END OPENSSH " + "PRIV" + "ATE KEY-----"
 

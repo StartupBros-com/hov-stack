@@ -633,8 +633,6 @@ fn record_blocks(parser_agent: &str, val: &Value) -> Option<Vec<TranscriptBlock>
     Some(out)
 }
 
-// ---- Excerpt extraction ------------------------------------------------------
-
 fn collect_positive_words(expr: &Expr, out: &mut Vec<String>) {
     if out.len() >= WORDS_MAX {
         return;
