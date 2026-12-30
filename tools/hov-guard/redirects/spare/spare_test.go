@@ -3278,6 +3278,104 @@ func TestALargeFileMadeEveryDay(t *testing.T) {
 	}
 }
 
+// A session can go on for days, and a timer makes a dump in the meantime. Nobody can say that it
+// was not the session, so an old backup that is written over is told of whoever made it.
+func TestABackupMadeDuringTheSession(t *testing.T) {
+	for command, told := range map[string]bool{
+		"echo new >DIR/shop.sql":                    true,
+		"echo new | gzip >DIR/shop.SQL.gz":          true,
+		"cp DIR/n DIR/shop.db":                      true,
+		"echo new >DIR/today.sql":                   false, // of today, and so its own
+		"echo new >DIR/notes.txt":                   false, // its own notes
+		"rm DIR/shop.sql":                           false, // who deletes it wants the room
+		"rm -f DIR/*.tmp; sh DIR/job":               false, // its script changed its own database
+		"mv DIR/shop.sql DIR/old.sql":               false,
+		"echo more >>DIR/shop.sql":                  false,
+		"cp DIR/shop.sql DIR/s; echo >DIR/shop.sql": false,
+	} {
+		top := shop(t)
+		dir := filepath.Join(filepath.Dir(top), "backups")
+		put(t, dir, "n", "something new\n")
+		around(t, "s", top, "touch started")
+		time.Sleep(tick)
+		put(t, dir, "x.tmp", "of no use\n")
+		put(t, dir, "job", "printf WHAT | dd conv=notrunc of='"+dir+"/shop.db'\n")
+		for _, name := range []string{"shop.sql", "shop.SQL.gz", "shop.db", "today.sql", "notes.txt"} {
+			put(t, dir, name, "what "+name+" had\x00in it\nand its second line\n")
+			if when := time.Now().Add(-30 * time.Hour); name != "today.sql" && os.Chtimes(filepath.Join(dir, name), when, when) != nil {
+				t.Fatal(name)
+			}
+		}
+		time.Sleep(tick)
+		if said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir)); (strings.Contains(said, "shop.") || strings.Contains(said, "notes") || strings.Contains(said, "today")) != told {
+			t.Errorf("%s: said %q", command, said)
+		} else if told {
+			restore(t, said)
+			for _, name := range []string{"shop.sql", "shop.SQL.gz", "shop.db"} {
+				if text(t, filepath.Join(dir, name)) != "what "+name+" had\x00in it\nand its second line\n" {
+					t.Errorf("%s: %s did not come back", command, name)
+				}
+			}
+		}
+	}
+}
+
+// Today's dump is about as large as the one it is written over.
+func TestABinaryWrittenOver(t *testing.T) {
+	was, is := "\x1f\x8b\x00"+strings.Repeat("what was in the orders\x00", 9_000), "\x1f\x8b\x00"+strings.Repeat("and what is in there now\x00", 9_000)
+	large := strings.Repeat("\x00 of a large program", 400_000)
+	for _, one := range []struct {
+		command, was string
+		old, told    bool
+	}{
+		{"cat DIR/n >DIR/shop.gz", was, true, true},
+		{"cp DIR/n DIR/shop.gz", was, true, true},
+		{"cat DIR/n | tee DIR/shop.gz >/dev/null", was, true, true},
+		{"cat DIR/n >DIR/shop.gz", was, false, false},
+		{"cat DIR/n >>DIR/shop.gz", was, true, false},
+		{"sh DIR/job", was, true, false},
+		{"cp DIR/shop.gz DIR/old.gz; cp DIR/n DIR/shop.gz", was, true, false},
+		{"cp DIR/n DIR/shop.gz", "\x1f\x8b" + large, true, true},
+		{"cp DIR/program DIR/shop.gz", "\x7fELF\x00" + was, true, false}, // a newer build
+		{"cat DIR/program /dev/zero | head -c 8000000 >DIR/shop.gz", "\x7fELF" + large, true, false},
+		{"cp DIR/n DIR/shop.gz", "\x7fELF\x00" + was, true, true}, // it is no program any more
+		{"head -c 100 DIR/program >DIR/shop.gz", "\x7fELF\x00" + was, true, true},
+		{"head -c 100 DIR/program >DIR/shop.gz", "\x7fELF" + large, true, true},
+		{": >DIR/shop.gz", "\x7fELF" + large, true, true},
+		{"echo new >DIR/shop.gz", "MZ,Mozambique,orders\nand more of them\n", true, true},
+		{"sqlite3 DIR/shop.gz 'UPDATE t SET a = 1 WHERE rowid = 7'", "a database", true, false},
+		{"sqlite3 DIR/other 'CREATE TABLE u (b); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) INSERT INTO u SELECT hex(randomblob(20)) FROM n'; cp DIR/other DIR/shop.gz", "a database", true, true},
+		{"cp DIR/shop.gz DIR/../next.db; sqlite3 DIR/../next.db 'UPDATE t SET a = 1 WHERE rowid = 7'; cp DIR/../next.db DIR/shop.gz", "a database", true, false}, // the same with one row changed
+	} {
+		top := shop(t)
+		dir := filepath.Join(filepath.Dir(top), "backups")
+		put(t, dir, "n", is)
+		put(t, dir, "program", "\x7fELF\x00"+is)
+		put(t, dir, "shop.gz", one.was)
+		if one.was == "a database" {
+			if _, err := exec.LookPath("sqlite3"); err != nil {
+				continue
+			}
+			os.Remove(filepath.Join(dir, "shop.gz"))
+			shell(t, dir, "sqlite3 shop.gz 'CREATE TABLE t (a); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000) INSERT INTO t SELECT hex(randomblob(20)) FROM n'")
+			one.was = text(t, filepath.Join(dir, "shop.gz"))
+		}
+		put(t, dir, "job", "cat '"+dir+"/n' >'"+dir+"/shop.gz'\n")
+		if when := time.Now().Add(-30 * time.Hour); one.old && os.Chtimes(filepath.Join(dir, "shop.gz"), when, when) != nil {
+			t.Fatal(one.command)
+		}
+		time.Sleep(tick)
+		if said := around(t, "s", top, strings.ReplaceAll(one.command, "DIR", dir)); (said != "") != one.told {
+			t.Errorf("%s (%d bytes, old %v): said %q", one.command, len(one.was), one.old, said)
+		} else if one.told {
+			restore(t, said)
+			if text(t, filepath.Join(dir, "shop.gz")) != one.was {
+				t.Errorf("%s: it did not come back", one.command)
+			}
+		}
+	}
+}
+
 // A comparison that is cut off by the time keeps the copy and blames nobody.
 func TestNoTimeToCompare(t *testing.T) {
 	dir := t.TempDir()

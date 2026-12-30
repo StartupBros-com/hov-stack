@@ -879,6 +879,35 @@ func places(store string, ev Event) (found map[string][]string, over map[string]
 // printed are files that a program writes anew each time.
 var printed = map[string]bool{".log": true, ".out": true, ".err": true, ".tmp": true, ".lock": true}
 
+// backups are files that hold what is hard to make again. Outside a checkout, all that changed
+// since a session's first command is taken to be its own, and a session can go on for days: the
+// dump that a timer made on its second day is not.
+var backups = func() map[string]bool {
+	ends := map[string]bool{}
+	for _, end := range strings.Fields(".sql .dump .bak .db .sqlite .sqlite3 .rdb .tar .tgz .gz .bz2 .xz .zst .zip .7z") {
+		ends[end] = true
+	}
+	return ends
+}()
+
+// program reports a file that a build makes, for Linux, macOS or Windows.
+func program(path string) bool {
+	f, err := plain(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(f, head); err != nil {
+		return false
+	}
+	switch string(head) {
+	case "\x7fELF", "\xcf\xfa\xed\xfe", "\xca\xfe\xba\xbe":
+		return true
+	}
+	return string(head[:2]) == "MZ" && head[3] == 0
+}
+
 // isCheckout reports whether a folder is the top of one. An empty .git, which some sandboxes
 // leave behind, does not make it one.
 func isCheckout(dir string) bool {
@@ -1115,7 +1144,11 @@ func (c *checkout) settle(ev Event, after bool) {
 			if !gone {
 				continue
 			}
+			sure = sure || c.replaces(took, path, was) && c.another(path, is)
 			one.told = sure && (ran && !c.meant(took, path, was, one) || !ran && one.edit && c.news(now))
+		}
+		if one.told && !one.gone && !one.most && program(filepath.Join(c.Top, path)) && program(c.copyOf(path)) {
+			one.told = false // a newer build of it, or another version
 		}
 		one.temp = c.passing(path)
 		if main, ok := journalOf(path); ok && one.told {
@@ -1452,12 +1485,40 @@ func (c *checkout) meant(ev Event, path string, was known, one loss) bool {
 }
 
 func (c *checkout) mine(ev Event, path string, was known, one loss) bool {
-	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit && (!one.back || names(ev.Command, filepath.Base(path)))
+	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit && (!one.back || names(ev.Command, filepath.Base(path))) &&
+		!(!one.gone && backups[strings.ToLower(filepath.Ext(path))] && c.replaces(ev, path, was))
 	if !own {
 		own, _ = scratch(c.Top)
 	}
 	said := c.reading(ev.Command)
 	return own && (c.spells(ev.Command, path) || said.whole && removing.MatchString(ev.Command) || !one.gone && !one.most)
+}
+
+// replaces reports a command that writes a file outside a checkout anew, by its name, when nobody
+// had touched it for a day.
+func (c *checkout) replaces(ev Event, path string, was known) bool {
+	return c.names != nil && c.came.Sub(time.Unix(0, was.Mtime)) >= 24*time.Hour && slices.Contains(ev.written(), filepath.Join(c.Top, path))
+}
+
+// another reports a binary file that is not the old one with more at its end. A SQLite file can
+// also be the old one with other rows, and then most of it is where it was.
+func (c *checkout) another(path string, is []byte) bool {
+	was, err := os.ReadFile(c.copyOf(path))
+	if err != nil || bytes.HasPrefix(is, was) {
+		return false
+	}
+	if !bytes.HasPrefix(was, sqlite) || !bytes.HasPrefix(is, sqlite) {
+		return true
+	}
+	const page = 4096
+	all, same := 0, 0
+	for at := 0; at < len(was); at += page {
+		all++
+		if end := min(at+page, len(was)); end <= len(is) && bytes.Equal(was[at:end], is[at:end]) {
+			same++
+		}
+	}
+	return same*2 < all
 }
 
 func (c *checkout) moves(ev Event, path string) bool {
@@ -1776,10 +1837,12 @@ func emptied(was, is []byte) bool {
 	return inRows(is)*2 < inRows(was)
 }
 
+var sqlite = []byte("SQLite format 3\x00")
+
 // inRows adds up what the rows in a SQLite file hold: the cells of its table leaves, for the
 // pages that are in use. https://www.sqlite.org/fileformat2.html
 func inRows(db []byte) (held uint64) {
-	if len(db) < 512 || !bytes.HasPrefix(db, []byte("SQLite format 3\x00")) {
+	if len(db) < 512 || !bytes.HasPrefix(db, sqlite) {
 		return 0
 	}
 	at := binary.BigEndian
