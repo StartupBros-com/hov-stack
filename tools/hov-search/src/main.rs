@@ -1013,7 +1013,7 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
             let mdl = model.or_else(|| env::var("HOV_EMBED_MODEL").ok()).unwrap_or_else(|| {
                 default_embed_model(
                     provider.as_deref(),
-                    resolved_ep.is_some(),
+                    resolved_ep.as_deref(),
                     existing_hdr.as_ref().map(|h| h.model.as_str()),
                     gemini_key_file().is_some(),
                 )
@@ -1033,7 +1033,8 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
             let mut engine = SearchEngine::open(index_dir, archive_dir)?;
             let rep = engine.embed_cards(&EmbedRequest {
                 provider: Some(prov.as_str()),
-                endpoint: resolved_ep.as_deref(),
+                // The configured server is not Google's: only an address named here may get Google's key.
+                endpoint: if prov == EmbedProvider::Gemini { endpoint.as_deref() } else { resolved_ep.as_deref() },
                 model: &mdl,
                 api_key: api_key.as_deref(),
                 output_dim: dim,
