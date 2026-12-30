@@ -1380,7 +1380,7 @@ func (c *checkout) follow(ev Event, one *loss) {
 
 var (
 	// takesNothing is a command that leaves other folders alone, whatever it is given.
-	takesNothing = regexp.MustCompile(`^(?:cd|pushd|popd|mkdir|ls|echo|printf|pwd|true|:|test|\[|sleep|date|git (?:-C \S* )?(?:clone|fetch|pull|status|log|init|config|remote|branch|rev-parse)|(?:npm|pnpm|yarn|bun|pip3?|uv|bundle|composer) (?:ci|i|install|sync))(?: |$)`)
+	takesNothing = regexp.MustCompile(`^(?:cd|pushd|popd|mkdir|ls|echo|printf|pwd|true|:|test|\[|sleep|date|git (?:-C \S* )?(?:clone|fetch|pull|status|log|init|config|remote|branch|rev-parse)|(?:npm|pnpm|yarn|bun|uv|bundle|composer) (?:ci|i|install|sync)(?: -\S+)*$)(?: |$)`)
 	// takesWhatItNames is one whose arguments say what it reads and writes.
 	takesWhatItNames = regexp.MustCompile(`^(?:/\S*/)?(?:cp|mv|rm|cat|ln|chmod|chown|touch|diff|grep|head|tail|wc)$`)
 )

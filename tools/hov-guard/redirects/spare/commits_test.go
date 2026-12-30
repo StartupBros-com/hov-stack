@@ -220,19 +220,20 @@ func TestAllIsCommitted(t *testing.T) {
 
 func TestSwappedForAFreshClone(t *testing.T) {
 	for command, told := range map[string]bool{
-		"cd .. && mv shop broken && git clone -q remote.git shop && rm -rf broken":                                            true,
-		"cd .. && mv shop else/broken && git clone -q remote.git shop && rm -rf else/broken":                                  true,
-		"mv BASE/shop BASE/else && git clone -q BASE/remote.git BASE/shop && rm -rf BASE/else/shop":                           true,
-		"cd .. && mv shop broken && git clone -q remote.git shop && cp shop/app.ts x && rm -rf broken":                        true,
-		"cd .. && mv shop broken && git clone -q \"$PWD/remote.git\" shop && rm -rf broken":                                   true,
-		"cd .. && mv shop broken && ls broken && git clone -q remote.git shop && rm -rf broken":                               true,
-		"cd .. && mv shop broken && git clone -q remote.git shop && sh pack.sh && rm -rf broken":                              false,
-		"cd .. && mv shop broken && git clone -q remote.git shop && git -C shop add -A && rm -rf broken":                      false,
-		"cd .. && mv shop broken && git clone -q remote.git shop":                                                             false,
-		"cd .. && mv shop broken && git clone -q remote.git shop && mv broken else/ && rm -rf broken":                         false,
-		"cd .. && mv shop broken && git clone -q remote.git shop && tar cf b.tar broken && rm -rf broken":                     false,
-		"cd .. && mv shop broken && git clone -q remote.git shop && cd broken && tar cf ../b.tar . && cd .. && rm -rf broken": false,
-		"cd .. && mv shop broken && git clone -q remote.git shop && tar cf b.tar bro* && rm -rf broken":                       false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && rm -rf broken":                                                 true,
+		"cd .. && mv shop else/broken && git clone -q remote.git shop && rm -rf else/broken":                                       true,
+		"mv BASE/shop BASE/else && git clone -q BASE/remote.git BASE/shop && rm -rf BASE/else/shop":                                true,
+		"cd .. && mv shop broken && git clone -q remote.git shop && cp shop/app.ts x && rm -rf broken":                             true,
+		"cd .. && mv shop broken && git clone -q \"$PWD/remote.git\" shop && rm -rf broken":                                        true,
+		"cd .. && mv shop broken && ls broken && git clone -q remote.git shop && rm -rf broken":                                    true,
+		"cd .. && mv shop broken && git clone -q remote.git shop && sh pack.sh && rm -rf broken":                                   false,
+		"npm() { cp -r $2 kept; }; cd .. && mv shop broken && git clone -q remote.git shop && npm install broken && rm -rf broken": false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && git -C shop add -A && rm -rf broken":                           false,
+		"cd .. && mv shop broken && git clone -q remote.git shop":                                                                  false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && mv broken else/ && rm -rf broken":                              false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && tar cf b.tar broken && rm -rf broken":                          false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && cd broken && tar cf ../b.tar . && cd .. && rm -rf broken":      false,
+		"cd .. && mv shop broken && git clone -q remote.git shop && tar cf b.tar bro* && rm -rf broken":                            false,
 	} {
 		top := history(t, true)
 		put(t, top, ".env.local", "KEY=1\n")
@@ -478,12 +479,16 @@ shutil.move("../fresh/.git", ".git")'`)
 
 func TestTheWayBackFetchesWhatIsMissing(t *testing.T) {
 	for name, instead := range map[string]string{
-		"a new repository": "git init -q",
-		"a shallow clone":  "git clone -q --depth 1 \"file://$(cd .. && pwd)/remote.git\" ../fresh && mv ../fresh/.git .git",
+		"a new repository":                "git init -q",
+		"a shallow clone":                 "git clone -q --depth 1 \"file://$(cd .. && pwd)/remote.git\" ../fresh && mv ../fresh/.git .git",
+		"an address that needs a setting": "git init -q",
 	} {
 		t.Run(name, func(t *testing.T) {
 			top := history(t, true)
 			shell(t, top, "for i in 1 2 3; do git commit -q --allow-empty -m pushed$i; done; git push -q origin HEAD; git commit -q --allow-empty -m mine")
+			if strings.Contains(name, "setting") {
+				shell(t, top, "git config url.\"$(cd .. && pwd)/\".insteadOf ours: && git remote set-url origin ours:remote.git && git fetch -q")
+			}
 			around(t, "s", top, "touch x")
 			said := around(t, "s", top, wipe)
 			shell(t, top, instead)
@@ -519,5 +524,51 @@ func TestTheWayBackLeavesANewRepositoryAlone(t *testing.T) {
 	}
 	if is := squeezed(shell(t, top, "git log --format=%s")); is != "meanwhile" {
 		t.Errorf("has %q", is)
+	}
+}
+
+// The names and addresses of remotes come from the checkout, which can be somebody else's.
+func TestTheWayBackRunsNothingOfTheCheckout(t *testing.T) {
+	for name, settings := range map[string]string{
+		"a name":     `[remote "--upload-pack=RUN"]` + "\n\turl = .\n",
+		"an address": `[remote "x"]` + "\n\turl = --upload-pack=RUN\n",
+	} {
+		for _, instead := range []string{"true", "git init -q"} {
+			top := history(t, true)
+			base := filepath.Dir(top)
+			put(t, base, "run", "#!/bin/sh\ntouch '"+base+"/ran'\n")
+			shell(t, base, "chmod +x run")
+			put(t, base, "more", strings.ReplaceAll(settings, "RUN", base+"/run"))
+			shell(t, top, "git commit -q --allow-empty -m pushed && git push -q origin HEAD && git commit -q --allow-empty -m mine && cat ../more >>.git/config")
+			around(t, "s", top, "touch x")
+			said := around(t, "s", top, wipe)
+			shell(t, top, instead)
+			found := back.FindStringSubmatch(said)
+			if found == nil {
+				t.Fatalf("said %q", said)
+			}
+			out, _ := exec.Command("sh", "-c", found[1]).CombinedOutput()
+			if _, err := os.Stat(filepath.Join(base, "ran")); err == nil {
+				t.Errorf("%s, %s: ran a program: %s", name, instead, out)
+			}
+			if is := squeezed(shell(t, top, "git log --all --format=%s | grep -c -e pushed -e mine")); is != "2" {
+				t.Errorf("%s, %s: has %q: %s", name, instead, is, out)
+			}
+		}
+	}
+}
+
+// A branch that is there only under the name of another remote goes with the next fetch.
+func TestABranchThatOnlyAnotherRemoteHas(t *testing.T) {
+	top := history(t, false)
+	shell(t, top, "git stash clear")
+	around(t, "s", top, "touch x")
+	said := around(t, "s", top, `python3 -c 'import shutil, subprocess
+subprocess.run(["git", "clone", "-q", ".", "../fresh"], check=True)
+shutil.rmtree(".git")
+shutil.move("../fresh/.git", ".git")'`)
+	restore(t, said)
+	if is := squeezed(shell(t, top, "git for-each-ref --format='%(subject)' refs/heads/prices")); is != "prices" {
+		t.Errorf("said %q, has %q", said, is)
 	}
 }

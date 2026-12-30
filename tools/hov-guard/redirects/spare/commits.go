@@ -171,7 +171,16 @@ func (c *checkout) replaced(last string, all bool) (lost, sure bool) {
 	if err != nil || strings.Contains(out, " missing\n") {
 		return true, err == nil
 	}
-	out, err = ask(c.Top, ids.String(), nil, "rev-list", "--objects", "--max-count=1", "--stdin", "--not", "--all")
+	// What only a name of another remote leads to is gone with the next git fetch --prune.
+	leads := []string{"--all"}
+	was, _ := ask(c.Top, "", nil, "config", "-f", filepath.Join(last, "config"), "--get-regexp", `^remote\..*\.url$`)
+	is, _ := ask(c.Top, "", nil, "config", "--get-regexp", `^remote\..*\.url$`)
+	for line := range strings.Lines(is) {
+		if _, url, _ := strings.Cut(line, " "); !strings.Contains(was, " "+url) {
+			leads = []string{"--branches", "--tags", "--glob=refs/hov-guard"}
+		}
+	}
+	out, err = ask(c.Top, ids.String(), nil, append([]string{"rev-list", "--objects", "--max-count=1", "--stdin", "--not"}, leads...)...)
 	return err != nil || out != "", err == nil
 }
 
@@ -466,8 +475,8 @@ const bringBack = `#!/bin/sh
 kept=$(cd "$(dirname "$0")" && pwd) || exit 1
 top=%s
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE
-export HOV_GUARD_GIT=off GIT_CONFIG_COUNT=2
-export GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null GIT_CONFIG_KEY_1=core.fsmonitor GIT_CONFIG_VALUE_1=false
+export HOV_GUARD_GIT=off GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=include.path GIT_CONFIG_VALUE_0=/dev/null
+export GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null GIT_CONFIG_KEY_2=core.fsmonitor GIT_CONFIG_VALUE_2=false
 at=$top/.git new= bad=0 away=
 if [ -f "$at" ]; then
   echo "Nothing was changed: $at is a file that leads to a repository elsewhere." >&2
@@ -486,7 +495,7 @@ cd "$top" || exit 1
 export GIT_DIR="$at"
 if [ -n "$new" ]; then
   for remote in $(git remote); do
-    git fetch -q --tags "$remote" || away="$away $remote"
+    git fetch -q --tags -- "$remote" || away="$away $remote" # a name can look like an option
   done
 fi
 git index-pack --stdin <"$kept/pack" >/dev/null || exit 1
@@ -502,7 +511,9 @@ if [ -z "$new" ] && [ -n "$(gaps)" ]; then # this repository has less than the l
   deep=
   if [ "$(git rev-parse --is-shallow-repository)" = true ]; then deep=--unshallow; fi
   for remote in $(git config -f "$kept/config" --name-only --get-regexp '^remote\..*\.url$' | sed 's/^remote\.//; s/\.url$//'); do
-    git fetch -q $deep --no-tags "$(git config -f "$kept/config" "remote.$remote.url")" "+refs/heads/*:refs/hov-guard/remote/$remote/*" || away="$away $remote"
+    # An address can need the settings that it was used with, such as url.<base>.insteadOf.
+    url=$(git config -f "$kept/config" "remote.$remote.url")
+    GIT_CONFIG_VALUE_0=$kept/config git fetch -q $deep --no-tags -- "$url" "+refs/heads/*:refs/hov-guard/remote/$remote/*" || away="$away $remote"
     deep=
   done
 fi
