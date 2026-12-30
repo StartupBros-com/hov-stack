@@ -515,6 +515,40 @@ expect_fail_reason "a hook plugin pin that registers no hook rejected" "plugin g
 write_guard_manifest "$GUARD_SHA"
 expect_pass "a hook plugin pin with a registered hook and no skill" validate full
 
+# hov-guard has a repository of its own, where only the folder plugin/ is the plugin and
+# the tags carry no name. The entry in the monorepo stays valid too.
+OWN="$TMP/hov-guard" OWN_REMOTE="$REMOTE_ROOT/StartupBros-com/hov-guard.git"
+git init -q "$OWN"
+git -C "$OWN" config user.name Fixture
+git -C "$OWN" config user.email fixture@example.com
+mkdir -p "$OWN/plugin/.claude-plugin" "$OWN/plugin/hooks"
+printf '{"name":"hov-guard","version":"0.2.0"}\n' >"$OWN/plugin/.claude-plugin/plugin.json"
+printf '0.2.0\n' >"$OWN/plugin/VERSION"
+cp "$GUARD_DIR/hooks/hooks.json" "$OWN/plugin/hooks/"
+git -C "$OWN" add plugin
+git -C "$OWN" commit -qm 'hov-guard 0.2.0'
+git -C "$OWN" branch -M main
+git -C "$OWN" tag v0.2.0
+git init -q --bare "$OWN_REMOTE"
+git -C "$OWN" push -q "$OWN_REMOTE" main --tags
+write_own_manifest() {
+  write_mixed_manifest
+  mutate_manifest --arg sha "$(git -C "$OWN" rev-parse HEAD)" '.plugins += [{name: "hov-guard", source: {source: "git-subdir", url: "https://github.com/StartupBros-com/hov-guard.git", path: "plugin", sha: $sha}, description: "Guard.", metadata: {version: "0.2.0", releaseId: 42, releaseTag: "v0.2.0"}}]'
+}
+write_own_manifest
+expect_pass "a plugin in the folder plugin/ of its own repository" validate full
+mutate_manifest '(.plugins[] | select(.name == "hov-guard") | .metadata.releaseTag) = "hov-guard--v0.2.0"'
+expect_fail_reason "a monorepo tag on an entry of its own repository rejected" "plugin hov-guard metadata.releaseTag does not match metadata.version" validate syntax
+write_own_manifest
+mutate_manifest '(.plugins[] | select(.name == "hov-guard") | .source.path) = "plugins/hov-guard"'
+expect_fail_reason "another folder of its own repository rejected" "plugin hov-guard git-subdir entry path must be plugin in its own repository" validate syntax
+write_own_manifest
+mutate_manifest '(.plugins[] | select(.name == "hov-guard")) |= (.source.url = "https://github.com/StartupBros-com/hov-stack.git" | .source.path = "plugins/hov-guard" | .metadata.releaseTag = "hov-guard--v0.2.0")'
+expect_pass "its entry in the monorepo stays valid" validate syntax
+write_mixed_manifest
+mutate_manifest '(.plugins[] | select(.name == "sign-it")) |= (.source.url = "https://github.com/StartupBros-com/hov-guard.git" | .source.path = "plugin" | .metadata.releaseTag = "v0.5.0")'
+expect_fail_reason "the repository of another plugin rejected" "plugin sign-it git-subdir entry must use the monorepo source" validate syntax
+
 # Negative: a prefixed tag on a commit that is not on main is reachable at
 # the remote but is not a main sha. The second git-subdir entry carries the
 # bad pin: the first entry's fetch must be reused for the traced count to

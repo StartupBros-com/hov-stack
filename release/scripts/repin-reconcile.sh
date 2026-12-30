@@ -20,8 +20,8 @@ set -euo pipefail
 # changes nothing the second time, which is what makes it safe to run on a timer,
 # after a failure, or halfway through a botched release.
 #
-# Cards may be per-plugin url entries or git-subdir entries in the shared
-# repository. Each shape selects only its own prefix: v or <name>--v.
+# A card points at a plugin's own repository (tags v<version>) or at plugins/<name> in the
+# shared one (tags <name>--v<version>), and selects only releases with its own prefix.
 #
 # CREDENTIAL POSTURE
 #

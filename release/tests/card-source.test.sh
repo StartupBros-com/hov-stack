@@ -70,6 +70,9 @@ pass 'url card preserves an empty path and the v prefix'
 fields="$(card_source <<<'{"name":"gadget","source":{"source":"git-subdir","url":"https://github.com/acme/mono.git","path":"plugins/gadget"}}')"
 [ "$fields" = $'git-subdir\tacme/mono\tplugins/gadget\tgadget--v\thttps://github.com/acme/mono.git' ] || die 'subdir fields wrong'
 pass 'git-subdir card has the exact plugin prefix'
+fields="$(card_source <<<'{"name":"gadget","source":{"source":"git-subdir","url":"https://github.com/acme/gadget.git","path":"plugin"}}')"
+[ "$fields" = $'git-subdir\tacme/gadget\tplugin\tv\thttps://github.com/acme/gadget.git' ] || die 'own-repository fields wrong'
+pass 'a git-subdir card of a repository of its own has the v prefix'
 for card in '{"source":{"source":"unknown"}}' '{"name":"gadget","source":{"source":"git-subdir","path":"","url":"https://github.com/acme/mono.git"}}' \
   '{"source":{"source":"url"}}' '{"source":{"source":"url","url":"https://elsewhere.com/acme/mono.git"}}'; do
   if card_source <<<"$card" >"$TMP/out" 2>"$TMP/err"; then die "accepted invalid card $card"; fi

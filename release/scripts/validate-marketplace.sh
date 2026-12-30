@@ -16,8 +16,8 @@ EXPECTED_SHA="${EXPECTED_SHA:-}"
 EXPECTED_PAYLOAD_PATHS="${EXPECTED_PAYLOAD_PATHS:-}"
 ALLOW_LOCAL_FILE_REMOTES="${ALLOW_LOCAL_FILE_REMOTES:-0}"
 MARKETPLACE_TEST_REMOTE_ROOT="${MARKETPLACE_TEST_REMOTE_ROOT:-}"
-# The one repository a git-subdir entry may point at: the monorepo that holds
-# plugins/<name>/ (the renamed marketplace repo). A single configuration value,
+# The repository a git-subdir entry points at unless own_repository names another: the
+# monorepo that holds plugins/<name>/ (the renamed marketplace repo). A single configuration value,
 # so the gate-2 rehearsal can aim the check at a scratch repository without
 # editing the check itself.
 MONOREPO_SOURCE_URL="${MONOREPO_SOURCE_URL:-https://github.com/StartupBros-com/hov-stack.git}"
@@ -110,14 +110,22 @@ approved_subdir_plugin_name() {
   esac
 }
 
-# Each shape has its own tag rule: a url entry releases v<version> from its
-# own repository; a git-subdir entry releases <name>--v<version> from the
-# monorepo, where the prefix is what keeps twelve release trains apart.
+# Plugins that moved out of the monorepo into a repository of their own, which holds more
+# than the plugin: only the folder plugin/ is what gets installed.
+own_repository() {
+  case "$1" in
+    hov-guard) printf '%s\n' 'https://github.com/StartupBros-com/hov-guard.git' ;;
+    *) return 1 ;;
+  esac
+}
+
+# A plugin with a repository to itself releases v<version> there; one in the monorepo
+# releases <name>--v<version>, where the prefix is what keeps twelve release trains apart.
 expected_release_tag() {
-  local name="$1" shape="$2" version="$3"
-  case "$shape" in
-    url) printf 'v%s\n' "$version" ;;
-    git-subdir) printf '%s--v%s\n' "$name" "$version" ;;
+  local name="$1" shape="$2" version="$3" path="$4"
+  case "$shape:$path" in
+    url:*|git-subdir:plugin) printf 'v%s\n' "$version" ;;
+    git-subdir:*) printf '%s--v%s\n' "$name" "$version" ;;
     *) return 1 ;;
   esac
 }
@@ -214,8 +222,12 @@ validate_shape() {
         ;;
       git-subdir)
         approved_subdir_plugin_name "$name" || fail "plugin $name is not approved for this marketplace"
-        [[ "$url" == "$MONOREPO_SOURCE_URL" ]] || fail "plugin $name git-subdir entry must use the monorepo source $MONOREPO_SOURCE_URL"
-        [[ "$path" == "plugins/$name" ]] || fail "plugin $name git-subdir entry path must be plugins/$name"
+        if approved_url="$(own_repository "$name")" && [[ "$url" == "$approved_url" ]]; then
+          [[ "$path" == plugin ]] || fail "plugin $name git-subdir entry path must be plugin in its own repository"
+        else
+          [[ "$url" == "$MONOREPO_SOURCE_URL" ]] || fail "plugin $name git-subdir entry must use the monorepo source $MONOREPO_SOURCE_URL"
+          [[ "$path" == "plugins/$name" ]] || fail "plugin $name git-subdir entry path must be plugins/$name"
+        fi
         [[ -n "$version" ]] || fail "plugin $name git-subdir entry must carry release metadata"
         [[ -n "$release_tag" ]] || fail "plugin $name git-subdir entry must carry a non-empty release tag"
         ;;
@@ -224,7 +236,7 @@ validate_shape() {
     [[ -z "$version" ]] && continue
     is_semver "$version" || fail "plugin $name metadata.version is not semver"
     is_uint "$release_id" || fail "plugin $name metadata.releaseId is not an unsigned integer"
-    [[ "$release_tag" == "$(expected_release_tag "$name" "$shape" "$version")" ]] || fail "plugin $name metadata.releaseTag does not match metadata.version for a $shape entry"
+    [[ "$release_tag" == "$(expected_release_tag "$name" "$shape" "$version" "$path")" ]] || fail "plugin $name metadata.releaseTag does not match metadata.version for a $shape entry"
   done < <(jq -r '.plugins[] | [.name, .source.source, .source.url, (.metadata.version // ""), (.metadata.releaseId // "" | tostring), (.metadata.releaseTag // ""), (.source.path // "")] | join("\u001f")' "$MANIFEST")
 }
 
@@ -385,7 +397,7 @@ remote_tag_resolves_to() {
   [[ "$resolved" == "$sha" ]]
 }
 
-# A git-subdir entry pins a commit of the monorepo. main is fetched in full,
+# A git-subdir entry pins a commit of the repository it names. main is fetched in full,
 # once per distinct remote per run, because ancestry cannot be answered by a
 # depth-one fetch, and a reachable sha is not a main sha once the repository
 # hosts forks' objects.
