@@ -62,6 +62,9 @@ FAKE_VASTAI = textwrap.dedent('''\
     fail = os.environ.get("FAKE_VAST_FAIL", "")
     if a[:1] == ["show"] and attempts <= int(os.environ.get("FAKE_429_" + a[1].upper(), "0")):
         rate_limited()
+    asked = [json.loads(line) for line in (d / "calls.log").read_text().splitlines()]
+    if a[:1] == ["show"] and sum(a[1] in c for c in asked) <= int(os.environ.get("FAKE_BURST_" + a[1].upper(), "0")):
+        rate_limited()  # this read's first commands, whatever number of tries they came with
     if a[:2] == ["show", "user"]:
         print(json.dumps({"credit": 5.6499, "balance": 0, **json.loads(os.environ.get("FAKE_VAST_USER", "{}"))}))
     elif a[:2] == ["show", "instances"]:
@@ -438,13 +441,33 @@ class ComputePoolCLI(unittest.TestCase):
             ["vastai", "destroy", "instance", "102", "-y"],
         ])
 
+    def test_sweep_keeps_asking_through_a_burst_that_outlasts_the_vendors_tries(self):
+        p = self.run_cli("sweep", "--apply", "--venue", "vast", env={
+            "FAKE_BURST_INSTANCES": "3", "FAKE_BURST_INSTANCE": "2", "COMPUTE_POOL_VAST_LIST_WAIT": "20", "COMPUTE_POOL_LOCK_WAIT": "20"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([c[3:5] for c in self.calls()[:-1]], [["show", "instances"]] * 4 + [["show", "instance"]] * 3)
+        self.assertEqual(self.destroy_calls(), [["vastai", "destroy", "instance", "102", "-y"]])
+        self.assertIn("vast is limiting requests: asking again for up to 20 s", p.stderr)
+        self.assertNotIn("READ FAILED", p.stderr)
+
+    def test_only_a_rate_limit_and_only_the_sweep_ask_again(self):
+        for argv, env in ((("sweep", "--apply"), {"FAKE_VAST_FAIL": "instances"}), (("ls",), {"FAKE_BURST_INSTANCES": "1"})):
+            with self.subTest(argv=argv):
+                (self.d / "calls.log").unlink(missing_ok=True)
+                p = self.run_cli(*argv, "--venue", "vast", env={"COMPUTE_POOL_VAST_LIST_WAIT": "20", **env})
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertEqual(sum("instances" in c for c in self.calls()), 1)
+
     def test_sweep_reports_persistent_vast_rate_limits_and_destroys_nothing(self):
         for noun, error in (("INSTANCES", "READ FAILED  vast"), ("INSTANCE", "re-check failed, not destroyed")):
             with self.subTest(noun=noun):
-                p = self.run_cli("sweep", "--apply", "--venue", "vast", env={"FAKE_429_" + noun: "8"})
+                (self.d / "calls.log").unlink(missing_ok=True)
+                p = self.run_cli("sweep", "--apply", "--venue", "vast", env={
+                    "FAKE_429_" + noun: "8", "COMPUTE_POOL_VAST_LIST_WAIT": "2", "COMPUTE_POOL_LOCK_WAIT": "4"})
                 self.assertEqual(p.returncode, 1, p.stderr)
                 self.assertIn(error, p.stderr)
-                self.assertIn("429", p.stderr)
+                self.assertRegex(p.stderr, r"429.*\(asked for \d+ s\)")
+                self.assertGreater(sum(noun.lower() in c for c in self.calls()), 1)
                 self.assertNotIn("No labelled resource is past its expiry.", p.stdout)
                 self.assertEqual(self.destroy_calls(), [])
 
