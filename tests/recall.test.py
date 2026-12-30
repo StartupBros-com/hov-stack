@@ -58,8 +58,15 @@ class Recall(unittest.TestCase):
     def test_a_lookup_does_not_find_itself(self):
         self.write([user("our plan is alpha"), call("b", "cd /x && recall zzqq"), call("c", "python3 -B bin/recall.py -n 3 zzqq")])
         self.assertIn("nothing in this transcript", self.recall("zzqq").stdout)
-        self.write([call("d", "grep -r recall zzqq/")])
-        self.assertIn("grep -r recall zzqq/", self.recall("zzqq").stdout)
+        for run in ("timeout 30 recall zzqq", "X=1 recall zzqq", '"$HOME/.local/bin/recall" zzqq', "recall 'zzqq (a|b)' 2>&1 | head -20"):
+            self.write([call("d", run)])
+            self.assertIn("nothing in this transcript", self.recall("zzqq").stdout, run)
+
+    def test_a_command_that_only_mentions_recall_is_still_found(self):
+        for command in ("grep -r recall zzqq/", 'git commit -m "fix: zzqq folder\nrecall now masks"', "cat > n.md <<'E'\nrecall zzqq\nE\nmv n.md /srv/zzqq",
+                        'grep -rn "x\\|recall zzqq" src', 'gh issue create --body "zzqq (recall it later)"', "recall zzqq; rm -r /srv/zzqq"):
+            self.write([call("d", command)])
+            self.assertIn("tool call, line 1]", self.recall("zzqq").stdout, command)
 
     def test_user_only_is_what_the_user_typed(self):
         agent = {"origin": {"kind": "task-notification"}}
@@ -74,6 +81,13 @@ class Recall(unittest.TestCase):
         out = self.recall("-u", "-n", "20", "never email").stdout
         self.assertEqual(sorted(int(x.split("]")[0]) for x in out.split("line ")[1:]), [1, 2, 8], out)
         self.assertIn("note, line 4]", self.recall("-n", "20", "never email").stdout)
+
+    def test_a_typed_command_and_pasted_markup_are_the_users_words(self):
+        tag = "<command-name>/goal</command-name><command-args>{}</command-args>"
+        self.write([user(tag.format("never email")), user(tag.format("") + " never email"), user("<div>never email</div>"),
+                    user("<div>never email</div> pasted", origin={"kind": "human"}), user(tag.format("never email, a skill"), isMeta=True)])
+        out = self.recall("-u", "-n", "20", "never email").stdout
+        self.assertEqual(sorted(int(x.split("]")[0]) for x in out.split("line ")[1:]), [1, 4], out)
 
     def test_another_session_in_the_same_folder_is_never_searched(self):
         self.write([user("our plan is alpha")])
@@ -95,6 +109,17 @@ class Recall(unittest.TestCase):
                     out = self.recall("-w", width, "zebra").stdout
                     self.assertIn("zebra", out, shape[:14])
                     self.assertNotRegex(out, "(?i)a1b2a1b2", shape[:14] + width)
+
+    def test_a_credential_known_only_by_its_key_is_masked(self):
+        value = "a1B2" * 8
+        for fields in ({"api_key": value}, {"password": value}, {"headers": {"x-api-key": value}}, {"env": {"TOKEN": value, "AWS_SECRET_ACCESS_KEY": value}},
+                       {"password": [value]}, {"env": [{"name": "API_TOKEN", "value": value}]}):
+            made = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "a", "name": "X", "input": {"q": "zebra", **fields}}]}}
+            for record in (made, result("a", [{"type": "text", "text": "zebra"}, fields])):
+                self.write([record])
+                out = self.recall("-w", "5000", "zebra").stdout
+                self.assertIn("zebra", out)
+                self.assertNotIn("a1B2", out, fields)
 
     def test_a_word_found_only_inside_a_credential_shows_nothing(self):
         self.write([user("token gh" + "p_" + "a1B2" * 9)])
