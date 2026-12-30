@@ -13,8 +13,10 @@ var ownLine = regexp.MustCompile(`^\\(?:restrict|unrestrict|set|unset|echo|qecho
 // copyLine copies rows between a table and a file of the client. It ends with its line, and
 // not at a semicolon. A query in it can do more than read, so that one is left alone.
 var (
-	copyLine  = regexp.MustCompile(`(?i)^\\copy[ \t]+(?:\([ \t]*(?:select|table|values)\b|[\w."])[^\n]*(?:\n|$)`)
-	fromInput = regexp.MustCompile(`(?i)\sfrom[ \t]+p?stdin\b`)
+	copyLine = regexp.MustCompile(`(?i)^\\copy[ \t]+(?:\([ \t]*(?:select|table|values)\b|[\w."])[^\n]*(?:\n|$)`)
+	copyRows = regexp.MustCompile(`(?i)^\\copy[ \t]+[\w."]+[ \t]*(?:\([^)\n]*\))?[ \t]*from[ \t]+stdin\b`)
+	lastRow  = regexp.MustCompile(`\n\\\.\r?(?:\n|$)`)
+	copyMore = regexp.MustCompile(`^(?:[^;'"]|'[^']*'|"[^"]*")*;`) // psql sends the server what follows
 )
 
 // What a statement does to the data that is there.
@@ -127,8 +129,14 @@ func sqlLoss(text, tool string, strict bool) (found loss) {
 			_, text, _ = strings.Cut(text, "\n")
 		case strict && tool == "psql" && len(stmt) == 0 && copyLine.MatchString(text):
 			line, rest, _ := strings.Cut(text, "\n")
-			if fromInput.MatchString(line) { // its rows follow, up to a line with \.
-				_, rest, _ = strings.Cut(text[len(line):], "\n\\.\n")
+			if more := line[len(copyMore.FindString(line)):]; more != line && strings.TrimSpace(more) != "" {
+				return max(found, sqlLoss(more, tool, strict))
+			}
+			if copyRows.MatchString(line) { // they follow, up to a line with \.
+				rest = ""
+				if end := lastRow.FindStringIndex(text[len(line):]); end != nil {
+					rest = text[len(line)+end[1]:]
+				}
 			}
 			text = rest
 		case text[0] == '$' || text[0] == '\\' || text[0] == '[' || text[0] == ':':
