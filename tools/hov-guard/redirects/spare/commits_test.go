@@ -3,9 +3,11 @@
 package spare
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -570,5 +572,123 @@ shutil.move("../fresh/.git", ".git")'`)
 	restore(t, said)
 	if is := squeezed(shell(t, top, "git for-each-ref --format='%(subject)' refs/heads/prices")); is != "prices" {
 		t.Errorf("said %q, has %q", said, is)
+	}
+}
+
+// A script in one folder deletes the checkout beside it, and the command says nothing of it.
+func TestACheckoutDeletedFromElsewhere(t *testing.T) {
+	for name, script := range map[string]string{
+		"the folder": `import shutil; shutil.rmtree("../sh" + "op")`,
+		"all in it":  "import os, shutil\nfor name in os.listdir('../sh' + 'op'):\n    path = '../sh' + 'op/' + name\n    shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := history(t, true)
+			was := shell(t, top, ofGit)
+			put(t, filepath.Dir(top), "tools/clean.py", script)
+			tools := filepath.Join(filepath.Dir(top), "tools")
+			if said := around(t, "s", top, "touch x && rm x"); said != "" {
+				t.Fatalf("said %q", said)
+			}
+			said := around(t, "s", tools, "python3 clean.py")
+			if !strings.Contains(said, "2 commits and 2 stashes") || !strings.Contains(said, "while this command ran") || !strings.Contains(said, ".env") {
+				t.Fatalf("said %q", said)
+			}
+			restore(t, said)
+			if is := shell(t, top, ofGit); is != was {
+				t.Errorf("is\n%s\nwas\n%s", is, was)
+			}
+			for _, cwd := range []string{tools, top, tools} {
+				if again := around(t, "s", cwd, "touch y"); again != "" {
+					t.Errorf("then said %q", again)
+				}
+			}
+		})
+	}
+}
+
+// Whoever closes a checkout between two commands knows of it, and so does one who names it.
+func TestACheckoutThatWentOtherwise(t *testing.T) {
+	for name, c := range map[string]struct {
+		first, before, command string
+	}{
+		"between two commands":   {"s", "rm -rf shop", "touch y"},
+		"by another session":     {"other", "", `python3 -c 'import shutil; shutil.rmtree("sh" + "op")'`},
+		"by a command and named": {"s", "", "HOV_GUARD_REMOVE=$PWD/shop rm -rf shop"},
+		"moved":                  {"s", "", "mv shop store"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := shop(t)
+			around(t, c.first, top, "touch data/x")
+			for _, one := range []string{".env", "notes.txt", "data/local.db"} { // the session's own, or a test of whose they are
+				put(t, top, one, "made by a program\n")
+			}
+			around(t, c.first, top, "touch .env notes.txt data/local.db")
+			if c.before != "" {
+				shell(t, filepath.Dir(top), c.before)
+			}
+			said := around(t, "s", filepath.Dir(top), c.command)
+			if named := strings.Contains(c.command, "rm -rf shop"); strings.Contains(said, "this command deleted") != named || !named && said != "" {
+				t.Errorf("said %q", said)
+			}
+			if said := around(t, "s", filepath.Dir(top), "touch z"); said != "" {
+				t.Errorf("then said %q", said)
+			}
+		})
+	}
+}
+
+// A disk that was taken off has not lost anything, and one that does not answer holds nobody up.
+func TestACheckoutOnAnotherDisk(t *testing.T) {
+	top := shop(t)
+	around(t, "s", top, "touch x")
+	store, err := open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := placesOf(store, "s")
+	if got := text(t, list); got != fmt.Sprintf("%d %s\n", diskOf(top), top) {
+		t.Fatalf("the list is %q", got)
+	}
+	if err := os.WriteFile(list, []byte("1 "+top+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shell(t, filepath.Dir(top), "mv shop away")
+	if gone := vanished(store, "s"); len(gone) > 0 {
+		t.Errorf("gone: %q", gone)
+	}
+	if said := around(t, "s", filepath.Dir(top), "touch y"); said != "" {
+		t.Errorf("said %q", said)
+	}
+	if got := text(t, list); got != "1 "+top+"\n" {
+		t.Errorf("then the list is %q", got)
+	}
+}
+
+// One script takes the folder with all the projects in it. The message is short, and one line of it
+// brings all of them back.
+func TestManyCheckoutsDeletedAtOnce(t *testing.T) {
+	base := filepath.Dir(shop(t))
+	const many = 14
+	at := func(i int) string { return filepath.Join(base, "all of it", fmt.Sprintf("bob's %d", i)) }
+	for i := range many {
+		put(t, at(i), "a.txt", "one\n")
+		shell(t, at(i), "git init -q && git config user.name dev && git config user.email dev@example.com && git add . && git commit -qm start")
+		put(t, at(i), "notes.txt", fmt.Sprintf("of %d\n", i))
+		around(t, "s", at(i), "touch x")
+	}
+	put(t, base, "tools/clean.py", `import shutil; shutil.rmtree("../all of" + " it")`)
+	said := around(t, "s", filepath.Join(base, "tools"), "python3 clean.py")
+	way := regexp.MustCompile(`To get all of it back: (sh '.*')$`).FindStringSubmatch(said)
+	if way == nil || len(said) > 2000 || !strings.Contains(said, fmt.Sprintf("in %d folders", many)) {
+		t.Fatalf("said %d characters: %.3000s", len(said), said)
+	}
+	shell(t, "/", way[1])
+	for i := range many {
+		if got := text(t, filepath.Join(at(i), "notes.txt")) + shell(t, at(i), "git log --format=%s"); got != fmt.Sprintf("of %d\nstart\n", i) {
+			t.Errorf("%d has %q", i, got)
+		}
+	}
+	if again := around(t, "s", filepath.Join(base, "tools"), "touch y"); again != "" {
+		t.Errorf("then said %q", again)
 	}
 }

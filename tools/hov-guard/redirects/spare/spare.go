@@ -60,9 +60,11 @@ var (
 	spareDisk = int64(1 << 30) // what a copy must leave free on the disk
 	listing   = time.Second
 	working   = 2 * time.Second
-	waiting   = 2 * time.Second  // for another session in the same checkout
-	patience  = 4 * time.Second  // for all of them: what is left waits for the next command
-	early     = 10 * time.Minute // what was written this long before a session's first command can be its own
+	waiting   = 2 * time.Second        // for another session in the same checkout
+	fits      = 8000                   // characters of a message
+	answers   = 300 * time.Millisecond // for a look whether they are there
+	patience  = 4 * time.Second        // for all of them: what is left waits for the next command
+	early     = 10 * time.Minute       // what was written this long before a session's first command can be its own
 )
 
 // scratch reports whether path is in a folder for throwaway work, and whether one that holds
@@ -94,6 +96,8 @@ type Event struct {
 	Ends    string // the one the shell is in after it, if that is another
 	Said    string // what it printed, as far as the hook after it is told
 	Goes    bool   // it goes on in the background when that hook runs
+
+	gone []string // checkouts that went while it ran
 }
 
 // known is a file that has a copy, as it was when it was copied.
@@ -160,6 +164,7 @@ func Before(ev Event) {
 	}
 	if store, err := open(); err == nil {
 		starts(store, ev)
+		strike(store, ev.Session, vanished(store, ev.Session)) // no command of this session took these
 	}
 	each(ev, func(store string, c *checkout) {
 		if !c.restoredBy(ev.Command) {
@@ -174,6 +179,36 @@ func Before(ev Event) {
 		c.Here[ev.Session] = now.Unix()
 		c.Busy = append(c.Busy, run{By: ev.Session, Command: ev.Command[:min(len(ev.Command), 32<<10)], Cwd: ev.Cwd, From: now.UnixNano()})
 	})
+}
+
+var wayBack = regexp.MustCompile(`To get it back: (sh '(?:[^'\n]|'\\'')*')`)
+
+// brief makes one message of many, as after a script that took a folder with all the projects in
+// it. Claude Code shows 2,000 characters of one that is over 10,000, and keeps the rest in a folder
+// that can be among what is gone. So the ways back go into one script, with what is said of each.
+func brief(store string, said, at []string) string {
+	text := strings.Join(said, "\n")
+	ways := wayBack.FindAllStringSubmatch(text, -1)
+	if len(text) <= fits || len(ways) < 2 {
+		return text
+	}
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\n# Every way back that one message of hov-guard had. Each line works alone too.\nfailed=0\n")
+	for _, one := range said {
+		for line := range strings.Lines(one) {
+			script.WriteString("# " + strings.TrimSuffix(line, "\n") + "\n")
+		}
+		for _, way := range wayBack.FindAllStringSubmatch(one, -1) {
+			script.WriteString(way[1] + " || failed=1\n")
+		}
+	}
+	script.WriteString("exit $failed\n")
+	path := filepath.Join(store, fmt.Sprintf(".all-%s-%d", time.Now().Format("20060102-150405.000"), os.Getpid()))
+	if os.WriteFile(path, []byte(script.String()), 0o600) != nil {
+		return text
+	}
+	return fmt.Sprintf("hov-guard: work that Git does not hold was deleted or overwritten in %d folders: %s. It is kept for two weeks. What is gone from each, and the way back for it alone, is in %s: read that first, and put back only what your command took. To get all of it back: sh %s",
+		len(at), sample(at), path, quoted(path))
 }
 
 // restoredBy reports whether the command puts these copies back and does nothing else.
@@ -193,7 +228,7 @@ func After(ev Event) string {
 	if ev.Command == "" || Reads(ev.Command) {
 		return ""
 	}
-	var said []string
+	var said, at []string
 	store, err := open()
 	if err != nil {
 		return unusable(err)
@@ -201,6 +236,8 @@ func After(ev Event) string {
 	if from := started(store, ev); from != "" {
 		ev.Cwd, ev.Ends = from, ev.Cwd
 	}
+	ev.gone = vanished(store, ev.Session)
+	defer strike(store, ev.Session, ev.gone)
 	each(ev, func(store string, c *checkout) {
 		back := time.Now() // what changes from here on is not this command's, and settle can miss it
 		c.settle(ev, true)
@@ -208,9 +245,13 @@ func After(ev Event) string {
 			c.done(ev, back)
 		}
 		c.Hears[sessionOf(ev.Session)] = time.Now().Unix()
+		had := len(said)
 		said = append(said, c.told(ev.Session)...)
 		if lost := c.commits(ev, true); lost != "" {
 			said = append(said, lost)
+		}
+		if len(said) > had && !slices.Contains(at, c.Top) {
+			at = append(at, c.Top)
 		}
 		c.clear()
 		if c.names == nil { // what this one wrote can be gone before the next one starts
@@ -220,7 +261,7 @@ func After(ev Event) string {
 			said = append(said, short(store)...)
 		}
 	})
-	return strings.Join(said, "\n")
+	return brief(store, said, at)
 }
 
 var goes = regexp.MustCompile(`\b(?:cd|pushd|popd)\b`)
@@ -501,7 +542,14 @@ func each(ev Event, work func(store string, c *checkout)) {
 		over     map[string]bool
 	}
 	var all []target
-	for _, top := range reached(store, ev) {
+	tops := reached(store, ev)
+	worked(store, ev.Session, tops)
+	for _, top := range ev.gone {
+		if !slices.Contains(tops, top) {
+			tops = append(tops, top)
+		}
+	}
+	for _, top := range tops {
 		all = append(all, target{top: top, dir: folder(store, top)})
 	}
 	// A checkout that a command has just emptied, .git and all, is among both.
@@ -721,6 +769,92 @@ func reached(store string, ev Event) (tops []string) {
 		}
 	}
 	return tops
+}
+
+// placesOf is the list of the checkouts that a session has worked in. A script that is started in
+// another folder can delete one of them, and the command does not have a word of that.
+func placesOf(store, session string) string {
+	return filepath.Join(store, fmt.Sprintf(".work-%x", sha256.Sum256([]byte(sessionOf(session))))[:30])
+}
+
+// worked adds to the list, each with the disk it is on.
+func worked(store, session string, tops []string) {
+	if len(tops) == 0 {
+		return
+	}
+	list, _ := os.ReadFile(placesOf(store, session))
+	var added strings.Builder
+	for _, top := range tops {
+		if strings.Contains(top, "\n") || strings.Contains(string(list), " "+top+"\n") {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(top, ".git")); err == nil {
+			fmt.Fprintf(&added, "%d %s\n", diskOf(top), top)
+		}
+	}
+	if added.Len() == 0 {
+		return
+	}
+	if file, err := os.OpenFile(placesOf(store, session), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		file.WriteString(added.String())
+		file.Close()
+	}
+}
+
+// vanished gives those on the list that are not there any more. One on a disk that was taken off
+// is not gone, and one on a network that does not answer is not waited for.
+func vanished(store, session string) (gone []string) {
+	list, err := os.ReadFile(placesOf(store, session))
+	if err != nil {
+		return nil
+	}
+	found := make(chan []string, 1)
+	go func() {
+		var gone []string
+		for line := range strings.Lines(string(list)) {
+			disk, top, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
+			if _, err := os.Lstat(filepath.Join(top, ".git")); errors.Is(err, fs.ErrNotExist) && fmt.Sprint(diskOf(top)) == disk {
+				gone = append(gone, top)
+			}
+		}
+		found <- gone
+	}()
+	select {
+	case gone = <-found:
+	case <-time.After(answers):
+	}
+	return gone
+}
+
+func strike(store, session string, gone []string) {
+	if len(gone) == 0 {
+		return
+	}
+	list, _ := os.ReadFile(placesOf(store, session))
+	var rest strings.Builder
+	for line := range strings.Lines(string(list)) {
+		if _, top, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " "); !slices.Contains(gone, top) {
+			rest.WriteString(line)
+		}
+	}
+	next := fmt.Sprintf("%s.%d", placesOf(store, session), os.Getpid())
+	if os.WriteFile(next, []byte(rest.String()), 0o600) != nil || os.Rename(next, placesOf(store, session)) != nil {
+		os.Remove(next)
+	}
+}
+
+// diskOf tells the disk that a path is on, or was when it is gone.
+func diskOf(path string) uint64 {
+	for {
+		if info, err := os.Lstat(path); err == nil {
+			return disk(info)
+		}
+		up := filepath.Dir(path)
+		if up == path {
+			return 0
+		}
+		path = up
+	}
 }
 
 // place is where the copies of a folder outside any checkout are: for one command only.
@@ -2802,7 +2936,7 @@ func sweep(store string) {
 	for _, entry := range checkouts {
 		dir := filepath.Join(store, entry.Name())
 		if !entry.IsDir() {
-			if info, err := entry.Info(); err == nil && ((strings.HasPrefix(entry.Name(), ".first-") || strings.HasPrefix(entry.Name(), ".left-")) && time.Since(info.ModTime()) > stays ||
+			if info, err := entry.Info(); err == nil && ((strings.HasPrefix(entry.Name(), ".first-") || strings.HasPrefix(entry.Name(), ".left-") || strings.HasPrefix(entry.Name(), ".work-") || strings.HasPrefix(entry.Name(), ".all-")) && time.Since(info.ModTime()) > stays ||
 				strings.HasPrefix(entry.Name(), ".from-") && time.Since(info.ModTime()) > 24*time.Hour) {
 				os.Remove(dir)
 			}
