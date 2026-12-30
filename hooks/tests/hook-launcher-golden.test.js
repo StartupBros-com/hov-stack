@@ -102,9 +102,7 @@ const LEGACY_GATED_KEYS = new Set([
 function commandFor(hooks, key) {
   const lookup = BASH_ALL_MEMBERS.has(key) ? BASH_ALL_KEY : key;
   const hit = hooks.filter((h) => (lookup.includes(':') ? h.command.includes(`"${lookup.slice(lookup.indexOf(":") + 1)}"`) : h.command.includes(`/${lookup}"`)));
-  // One command may be registered for two events.
-  const commands = new Set(hit.map((h) => h.command));
-  assert.strictEqual(commands.size, 1, `exactly one registered command for ${key}, got ${commands.size}`);
+  assert.strictEqual(hit.length, 1, `exactly one registered command for ${key}, got ${hit.length}`);
   return hit[0];
 }
 
@@ -344,6 +342,9 @@ const skillCall = (fx, extra) => ({
 });
 add(SR, 'skill-refresh: a replayed skill whose file changed emits the change', 'emit', { fx: skillRefreshFx, payload: (fx) => skillCall(fx) });
 add(SR, 'skill-refresh: a subagent is silent', 'quiet', { fx: skillRefreshFx, payload: (fx) => skillCall(fx, { agent_id: 'sub-1' }) });
+const compactedFx = (fx, source) => ({ hook_event_name: 'SessionStart', source, transcript_path: path.join(fx.root, 't.jsonl') });
+add('SessionStart/compact-skills.js', 'compact-skills: a loaded skill whose file changed is named', 'emit', { fx: skillRefreshFx, payload: (fx) => compactedFx(fx, 'compact') });
+add('SessionStart/compact-skills.js', 'compact-skills: a fresh session is silent', 'quiet', { fx: skillRefreshFx, payload: (fx) => compactedFx(fx, 'startup') });
 
 // Other events --------------------------------------------------------------
 const CP = 'PreCompact/compact-preserve.js';

@@ -4,4 +4,4 @@
 
 ## Details
 
-`hooks/PostToolUse/skill-refresh.js` runs on each Skill call and after each compaction. It says nothing when the text is current. When much has changed, or a newer version of the skill's plugin is installed, it gives the path of the current file instead of the lines. `./setup` registers it.
+`hooks/PostToolUse/skill-refresh.js` runs on each Skill call, and `hooks/SessionStart/compact-skills.js` after each compaction. They say nothing when the text is current. When much has changed, or a newer version of the skill's plugin is installed, they give the path of the current file instead of the lines. `./setup` registers both.

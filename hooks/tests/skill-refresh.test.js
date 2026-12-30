@@ -257,6 +257,6 @@ test('skill-refresh: malformed input and a missing transcript print nothing', as
 
 test('skill-refresh: registered for Skill calls and for compactions', () => {
   const { hooks } = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'settings.json'), 'utf8'));
-  const on = (event) => hooks[event].filter((e) => e.hooks.some((h) => h.command.includes('skill-refresh.js'))).map((e) => e.matcher);
-  assert.deepEqual([on('PostToolUse'), on('SessionStart')], [['Skill'], ['compact']]);
+  const on = (event, file) => hooks[event].filter((e) => e.hooks.some((h) => h.command.includes(`/${event}/${file}`))).map((e) => e.matcher);
+  assert.deepEqual([on('PostToolUse', 'skill-refresh.js'), on('SessionStart', 'compact-skills.js')], [['Skill'], ['compact']]);
 });

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * PostToolUse (matcher `Skill`) and SessionStart (matcher `compact`) hook: tell a chat what has changed
- * in a skill since it loaded it.
+ * PostToolUse (matcher `Skill`) hook: tell a chat what has changed in a skill since it loaded it.
+ * SessionStart/compact-skills.js runs the same code after a compaction.
  *
  * Claude Code re-reads SKILL.md when a skill is loaded again, with one exception. After a compaction that cut
  * the skill's text short, the next Skill call replays the text kept in the transcript, headed "(Reload of

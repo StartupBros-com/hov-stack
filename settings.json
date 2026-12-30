@@ -695,7 +695,7 @@
           },
           {
             "type": "command",
-            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PostToolUse/skill-refresh.js\"",
+            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/SessionStart/compact-skills.js\"",
             "timeout": 5
           }
         ]
