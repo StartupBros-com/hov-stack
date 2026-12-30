@@ -3288,6 +3288,7 @@ func TestABackupMadeDuringTheSession(t *testing.T) {
 		"echo new >DIR/today.sql":                   false, // of today, and so its own
 		"echo new >DIR/notes.txt":                   false, // its own notes
 		"rm DIR/shop.sql":                           false, // who deletes it wants the room
+		"rm -f DIR/*.tmp; sh DIR/job":               false, // its script changed its own database
 		"mv DIR/shop.sql DIR/old.sql":               false,
 		"echo more >>DIR/shop.sql":                  false,
 		"cp DIR/shop.sql DIR/s; echo >DIR/shop.sql": false,
@@ -3297,21 +3298,62 @@ func TestABackupMadeDuringTheSession(t *testing.T) {
 		put(t, dir, "n", "something new\n")
 		around(t, "s", top, "touch started")
 		time.Sleep(tick)
+		put(t, dir, "x.tmp", "of no use\n")
+		put(t, dir, "job", "printf WHAT | dd conv=notrunc of='"+dir+"/shop.db'\n")
 		for _, name := range []string{"shop.sql", "shop.SQL.gz", "shop.db", "today.sql", "notes.txt"} {
-			put(t, dir, name, "what "+name+" had in it\nand its second line\n")
+			put(t, dir, name, "what "+name+" had\x00in it\nand its second line\n")
 			if when := time.Now().Add(-30 * time.Hour); name != "today.sql" && os.Chtimes(filepath.Join(dir, name), when, when) != nil {
 				t.Fatal(name)
 			}
 		}
 		time.Sleep(tick)
-		if said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir)); (said != "") != told {
+		if said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir)); (strings.Contains(said, "shop.") || strings.Contains(said, "notes") || strings.Contains(said, "today")) != told {
 			t.Errorf("%s: said %q", command, said)
 		} else if told {
 			restore(t, said)
 			for _, name := range []string{"shop.sql", "shop.SQL.gz", "shop.db"} {
-				if text(t, filepath.Join(dir, name)) != "what "+name+" had in it\nand its second line\n" {
+				if text(t, filepath.Join(dir, name)) != "what "+name+" had\x00in it\nand its second line\n" {
 					t.Errorf("%s: %s did not come back", command, name)
 				}
+			}
+		}
+	}
+}
+
+// Today's dump is about as large as the one it is written over.
+func TestABinaryWrittenOver(t *testing.T) {
+	was, is := "\x1f\x8b\x00"+strings.Repeat("what was in the orders\x00", 9_000), "\x1f\x8b\x00"+strings.Repeat("and what is in there now\x00", 9_000)
+	large := strings.Repeat("\x00 of a large program", 400_000)
+	for _, one := range []struct {
+		command, was string
+		old, told    bool
+	}{
+		{"cat DIR/n >DIR/shop.gz", was, true, true},
+		{"cp DIR/n DIR/shop.gz", was, true, true},
+		{"cat DIR/n | tee DIR/shop.gz >/dev/null", was, true, true},
+		{"cat DIR/n >DIR/shop.gz", was, false, false},
+		{"cat DIR/n >>DIR/shop.gz", was, true, false},
+		{"sh DIR/job", was, true, false},
+		{"cp DIR/shop.gz DIR/old.gz; cp DIR/n DIR/shop.gz", was, true, false},
+		{"cp DIR/n DIR/shop.gz", "\x7fELF\x00" + was, true, false}, // a build made it, and makes it again
+		{"cp DIR/n DIR/shop.gz", "\x7fELF" + large, true, false},
+		{"cp DIR/n DIR/shop.gz", "\x1f\x8b" + large, true, true},
+	} {
+		top := shop(t)
+		dir := filepath.Join(filepath.Dir(top), "backups")
+		put(t, dir, "n", is)
+		put(t, dir, "shop.gz", one.was)
+		put(t, dir, "job", "cat '"+dir+"/n' >'"+dir+"/shop.gz'\n")
+		if when := time.Now().Add(-30 * time.Hour); one.old && os.Chtimes(filepath.Join(dir, "shop.gz"), when, when) != nil {
+			t.Fatal(one.command)
+		}
+		time.Sleep(tick)
+		if said := around(t, "s", top, strings.ReplaceAll(one.command, "DIR", dir)); (said != "") != one.told {
+			t.Errorf("%s (%d bytes, old %v): said %q", one.command, len(one.was), one.old, said)
+		} else if one.told {
+			restore(t, said)
+			if text(t, filepath.Join(dir, "shop.gz")) != one.was {
+				t.Errorf("%s: it did not come back", one.command)
 			}
 		}
 	}
