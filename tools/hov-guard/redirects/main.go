@@ -263,6 +263,9 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	case len(os.Args) == 4 && os.Args[1] == spare.Pack:
+		spare.Commits(os.Args[2], os.Args[3])
+		return
 	case len(os.Args) == 2 && os.Args[1] == spare.Tidy:
 		spare.Sweep()
 		return

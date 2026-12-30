@@ -138,6 +138,8 @@ type checkout struct {
 	Here  map[string]int64 `json:"here,omitempty"`  // the sessions at work here, and when last
 	Hears map[string]int64 `json:"hears,omitempty"` // those that have a hook after a command, and when last
 	Link  bool             `json:"link,omitempty"`  // the folder is one by a link
+	Tips  string           `json:"tips,omitempty"`  // where the branches were when the last hook came
+	Moved bool             `json:"moved,omitempty"` // they have moved since the last pack
 
 	dir   string
 	came  time.Time // when this hook came
@@ -164,6 +166,9 @@ func Before(ev Event) {
 			c.settle(ev, false)
 			c.clear()
 			c.copy(store, ev.Session)
+		}
+		if said := c.commits(); said != "" {
+			c.Tell = append(c.Tell, message{Text: said, At: time.Now().Unix()})
 		}
 		now := time.Now()
 		c.Here[ev.Session] = now.Unix()
@@ -204,6 +209,9 @@ func After(ev Event) string {
 		}
 		c.Hears[sessionOf(ev.Session)] = time.Now().Unix()
 		said = append(said, c.told(ev.Session)...)
+		if lost := c.commits(); lost != "" {
+			said = append(said, lost)
+		}
 		c.clear()
 		if c.names == nil { // what this one wrote can be gone before the next one starts
 			c.copy(store, ev.Session)
@@ -2046,8 +2054,11 @@ for one in $(echo "$all" | grep -v quiet) $(echo "$all" | grep quiet); do
   if [ $((n += 1)) -gt 9 ]; then echo "  and more in $kept/taken"; break; fi
   printf '  %%s: sh %%s\n' "$(find . -type f | sort | head -n 5 | cut -c 3- | paste -s -d ' ' -)" %s"$one/restore'"
 done
+cd "$kept" && for one in commits-*/restore taken/*-commits/restore; do
+  [ ! -f "$one" ] || printf 'if the Git repository lost commits: sh %%s\n' %s"$one'"
+done
 exit $bad
-`, quoted(dir), quoted(top), instead, quoted(strings.TrimSuffix(quoted(dir+"/taken/"), "'")))
+`, quoted(dir), quoted(top), instead, quoted(strings.TrimSuffix(quoted(dir+"/taken/"), "'")), quoted(strings.TrimSuffix(quoted(dir+"/"), "'")))
 	return os.WriteFile(filepath.Join(dir, "restore"), []byte(text), 0o700)
 }
 
@@ -2433,6 +2444,13 @@ func filters(top string) (off []string, err error) {
 func ask(top, input string, off []string, args ...string) (string, error) {
 	ctx, stop := context.WithTimeout(context.Background(), listing)
 	defer stop()
+	run := gitIn(ctx, top, off, args...)
+	run.Stdin = strings.NewReader(input)
+	out, err := run.Output()
+	return string(out), err
+}
+
+func gitIn(ctx context.Context, top string, off []string, args ...string) *exec.Cmd {
 	off = append([]string{"-C", os.Native(top), "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"}, off...)
 	run := exec.CommandContext(ctx, "git", append(off, args...)...)
 	for _, pair := range os.Environ() {
@@ -2441,10 +2459,8 @@ func ask(top, input string, off []string, args ...string) (string, error) {
 		}
 	}
 	run.Env = append(run.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "HOV_GUARD_GIT=off", "LC_ALL=C")
-	run.Stdin = strings.NewReader(input)
 	run.WaitDelay = 100 * time.Millisecond
-	out, err := run.Output()
-	return string(out), err
+	return run
 }
 
 // copyFile replaces the copy in one step.
@@ -2628,7 +2644,7 @@ func sweep(store string) {
 			}
 			continue
 		}
-		if size := weigh(filepath.Join(dir, "files")); size > 0 {
+		if size := weigh(filepath.Join(dir, "files")) + weigh(lastPack(dir)); size > 0 {
 			total += size
 			all = append(all, old{dir, remakes, info.ModTime(), size})
 		}
@@ -2660,6 +2676,8 @@ func sweep(store string) {
 				os.RemoveAll(one.dir)
 			} else if !giveUp(one.dir, one.at, filepath.Join(one.dir, "files"), filepath.Join(one.dir, givenUp)) {
 				continue
+			} else if last := lastPack(one.dir); last != "" {
+				os.RemoveAll(last)
 			}
 			total -= one.size
 		}
