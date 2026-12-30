@@ -84,6 +84,11 @@ chmod -x tests/plugins/a/ci.sh
 reject 'tests/plugins/a/ci.sh exists but is not executable' bash "$SCRIPT" plugins/a
 chmod +x tests/plugins/a/ci.sh
 pass 'an external-only suite runs at the plugin root and must be executable'
+for name in harness-optimizer papercut; do
+  plugin "$name"
+  reject "missing tests/plugins/$name/ci.sh" bash "$SCRIPT" "plugins/$name"
+done
+pass 'a missing external suite cannot silently disable plugin tests'
 plugin a 2.0.0-rc1
 reject 'is not release semver' bash "$SCRIPT" plugins/a
 pass 'prerelease VERSION is refused'

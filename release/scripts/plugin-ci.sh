@@ -86,12 +86,12 @@ if [ -e "$dir/tests/ci.sh" ]; then
   if [ ! -x "$dir/tests/ci.sh" ]; then problem "$dir/tests/ci.sh exists but is not executable";
   elif (cd "$dir" && ./tests/ci.sh); then ok "$name tests/ci.sh passed"; else problem "$name tests/ci.sh failed"; fi
 fi
-# Instruction-only bundles keep their development executables out of the install.
+# Some plugins keep development tools and fixtures outside the install.
 external="tests/plugins/$name/ci.sh"
 if [ -e "$external" ]; then
   if [ ! -x "$external" ]; then problem "$external exists but is not executable";
   elif (cd "$dir" && "$OLDPWD/$external"); then ok "$external passed"; else problem "$external failed"; fi
-elif [ "$name" = harness-optimizer ]; then
+elif [ "$name" = harness-optimizer ] || [ "$name" = papercut ]; then
   problem "missing $external"
 fi
 exit "$failed"

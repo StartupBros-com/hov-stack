@@ -18,7 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-LAUNCHER = (Path(__file__).resolve().parent.parent / "scripts" / "papercut")
+LAUNCHER = Path(__file__).resolve().parents[3] / "plugins/papercut/scripts/papercut"
 
 
 def run_launcher(args, cwd, store, extra_env=None, launcher=None):

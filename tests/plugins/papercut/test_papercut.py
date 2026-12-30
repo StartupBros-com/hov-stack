@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for bin/papercut.py — the friction log's write path and rollup.
+"""Tests for the packaged papercut/cli.py — the friction log's write path and rollup.
 
 The rollup is the half that keeps the store from becoming write-only, so its
 ranking and thresholding are what these tests actually pin down.
@@ -21,8 +21,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-CLAUDE = Path(__file__).resolve().parents[1]
-PAPERCUT = CLAUDE / "papercut" / "cli.py"
+PAPERCUT = Path(__file__).resolve().parents[3] / "plugins/papercut/papercut/cli.py"
 
 _spec = importlib.util.spec_from_file_location("papercut_module", PAPERCUT)
 PC = importlib.util.module_from_spec(_spec)
@@ -908,6 +907,7 @@ class TestResolveVisibility(PapercutBase):
 class TestRedaction(PapercutBase):
     # Mirrors the JS cases in papercut-log.test.js. The two REDACTIONS lists must
     # agree, so both copies get the same corpus.
+    FAKE_STRIPE_KEY = "sk_live_" + "EXAMPLE" * 3
     SECRETS = [
         ('curl -H "Authorization: Bearer sk-abc123def456ghi789"', "sk-abc123def456ghi789"),  # gitleaks:allow
         ("psql postgres://admin:hunter2swordfish@db:5432/app", "hunter2swordfish"),  # gitleaks:allow
@@ -915,7 +915,7 @@ class TestRedaction(PapercutBase):
         ("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),  # gitleaks:allow
         ("PGPASSWORD=s3cr3tvalue psql -h db", "s3cr3tvalue"),  # gitleaks:allow
         ('{"api_key": "abcd1234efgh5678"}', "abcd1234efgh5678"),  # gitleaks:allow
-        ("stripe error: using key sk_live_51H8xAbCdEfGhIjKlMnOp", "sk_live_51H8xAbCdEfGhIjKlMnOp"),  # gitleaks:allow
+        (f"stripe error: using key {FAKE_STRIPE_KEY}", FAKE_STRIPE_KEY),
         ("stripe test mode pk_test_51H8xAbCdEfGhIjKlMnOp failed", "pk_test_51H8xAbCdEfGhIjKlMnOp"),  # gitleaks:allow
         ("GET https://maps.googleapis.com/api?key=AIzaSyD1234567890abcdefghijklmnopqrst",  # gitleaks:allow
          "AIzaSyD1234567890abcdefghijklmnopqrst"),  # gitleaks:allow

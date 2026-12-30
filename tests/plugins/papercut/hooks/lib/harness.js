@@ -7,7 +7,7 @@
  * Hooks are exercised BLACK-BOX: spawn `node <hook>`, feed a JSON payload on
  * stdin, and assert on {exit code, stdout, stderr} — exactly how the packaged
  * hooks.json invokes them. This deliberately runs the hooks at their SHIPPED
- * path (repo-root/hooks/*.js), not a source copy, so a packaging-only
+ * path (plugins/papercut/hooks/*.js), not a source copy, so a packaging-only
  * regression (e.g. a sibling require that only resolves relative to the
  * installed layout) is caught here even though the private harness's own
  * source-side suite has no way to see it.
@@ -25,8 +25,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-// tests/hooks/lib/harness.js  ->  ../../../hooks = the shipped hooks directory
-const HOOKS_DIR = path.resolve(__dirname, '..', '..', '..', 'hooks');
+const HOOKS_DIR = path.resolve(__dirname, '../../../../../plugins/papercut/hooks');
 
 // Env vars that change where a hook writes; cleared before each spawn so a
 // developer's real environment can never leak into a test run.

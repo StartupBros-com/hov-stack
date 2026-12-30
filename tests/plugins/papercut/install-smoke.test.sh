@@ -13,7 +13,7 @@
 # the real store or into each other.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../plugins/papercut" && pwd)"
 SCRATCH="$(mktemp -d)" || exit 1
 trap 'rm -rf "$SCRATCH"' EXIT
 
@@ -31,6 +31,9 @@ fail() { printf 'FAIL - %s\n' "$1" >&2; exit 1; }
 
 command -v python3 >/dev/null 2>&1 || fail "python3 is required (the CLI runs as python3 -m papercut)"
 command -v node >/dev/null 2>&1 || fail "node is required (the hook is a node script)"
+
+[ ! -e "$ROOT/tests" ] || fail "redaction fixtures belong in the repository test suite, not the install"
+pass "the plugin contains no bundled test suite"
 
 # --- Hermetic fixture -------------------------------------------------------
 # Two independent fake profiles, plus a working directory that is NOT this

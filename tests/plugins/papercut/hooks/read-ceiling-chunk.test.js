@@ -14,9 +14,9 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
-const { runHook, assertPassThrough, assertPreToolUseDeny, mkTmp, rmTmp } = require('./lib/harness');
-const { projectSlug } = require('../../hooks/papercut-log.js');
-const { rungFor } = require('../../hooks/read-ceiling-chunk.js');
+const { runHook, assertPassThrough, assertPreToolUseDeny, mkTmp, rmTmp, HOOKS_DIR } = require('./lib/harness');
+const { projectSlug } = require(path.join(HOOKS_DIR, 'papercut-log.js'));
+const { rungFor } = require(path.join(HOOKS_DIR, 'read-ceiling-chunk.js'));
 
 const HOOK = 'read-ceiling-chunk.js';
 const CEILING_SIG = 'read:file content (<n> tokens) exceeds maximum allowed tokens (<n>). use offset and limit parameters to read specific portion';

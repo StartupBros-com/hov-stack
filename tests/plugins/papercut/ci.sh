@@ -3,11 +3,13 @@
 # ci.yml's steps, minus the ones that guarded that repository's own workflows and release
 # train. pipefail is set, so a piped runner cannot report its filter's status.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-python3 -m unittest discover -s tests -p 'test_*.py' -v
+suite="$(cd "$(dirname "$0")" && pwd)"
+cd "$suite/../../../plugins/papercut"
+export PYTHONDONTWRITEBYTECODE=1
+python3 -m unittest discover -s "$suite" -p 'test_*.py' -v
 # Globbed, not a directory positional: Node 24 loads a directory positional as a module.
-node --test tests/hooks/*.test.js
-bash tests/install-smoke.test.sh
+node --test "$suite"/hooks/*.test.js
+bash "$suite/install-smoke.test.sh"
 python3 scripts/check_stdlib_only.py
 python3 scripts/check_no_private_refs.py
 python3 scripts/check_version_consistency.py
