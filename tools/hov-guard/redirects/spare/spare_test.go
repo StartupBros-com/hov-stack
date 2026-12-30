@@ -3278,6 +3278,45 @@ func TestALargeFileMadeEveryDay(t *testing.T) {
 	}
 }
 
+// A session can go on for days, and a timer makes a dump in the meantime. Nobody can say that it
+// was not the session, so an old backup that is written over is told of whoever made it.
+func TestABackupMadeDuringTheSession(t *testing.T) {
+	for command, told := range map[string]bool{
+		"echo new >DIR/shop.sql":                    true,
+		"echo new | gzip >DIR/shop.SQL.gz":          true,
+		"cp DIR/n DIR/shop.db":                      true,
+		"echo new >DIR/today.sql":                   false, // of today, and so its own
+		"echo new >DIR/notes.txt":                   false, // its own notes
+		"rm DIR/shop.sql":                           false, // who deletes it wants the room
+		"mv DIR/shop.sql DIR/old.sql":               false,
+		"echo more >>DIR/shop.sql":                  false,
+		"cp DIR/shop.sql DIR/s; echo >DIR/shop.sql": false,
+	} {
+		top := shop(t)
+		dir := filepath.Join(filepath.Dir(top), "backups")
+		put(t, dir, "n", "something new\n")
+		around(t, "s", top, "touch started")
+		time.Sleep(tick)
+		for _, name := range []string{"shop.sql", "shop.SQL.gz", "shop.db", "today.sql", "notes.txt"} {
+			put(t, dir, name, "what "+name+" had in it\nand its second line\n")
+			if when := time.Now().Add(-30 * time.Hour); name != "today.sql" && os.Chtimes(filepath.Join(dir, name), when, when) != nil {
+				t.Fatal(name)
+			}
+		}
+		time.Sleep(tick)
+		if said := around(t, "s", top, strings.ReplaceAll(command, "DIR", dir)); (said != "") != told {
+			t.Errorf("%s: said %q", command, said)
+		} else if told {
+			restore(t, said)
+			for _, name := range []string{"shop.sql", "shop.SQL.gz", "shop.db"} {
+				if text(t, filepath.Join(dir, name)) != "what "+name+" had in it\nand its second line\n" {
+					t.Errorf("%s: %s did not come back", command, name)
+				}
+			}
+		}
+	}
+}
+
 // A comparison that is cut off by the time keeps the copy and blames nobody.
 func TestNoTimeToCompare(t *testing.T) {
 	dir := t.TempDir()

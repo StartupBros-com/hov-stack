@@ -879,6 +879,17 @@ func places(store string, ev Event) (found map[string][]string, over map[string]
 // printed are files that a program writes anew each time.
 var printed = map[string]bool{".log": true, ".out": true, ".err": true, ".tmp": true, ".lock": true}
 
+// backups are files that hold what is hard to make again. Outside a checkout, all that changed
+// since a session's first command is taken to be its own, and a session can go on for days: the
+// dump that a timer made on its second day is not.
+var backups = func() map[string]bool {
+	ends := map[string]bool{}
+	for _, end := range strings.Fields(".sql .dump .bak .db .sqlite .sqlite3 .rdb .tar .tgz .gz .bz2 .xz .zst .zip .7z") {
+		ends[end] = true
+	}
+	return ends
+}()
+
 // isCheckout reports whether a folder is the top of one. An empty .git, which some sandboxes
 // leave behind, does not make it one.
 func isCheckout(dir string) bool {
@@ -1452,7 +1463,8 @@ func (c *checkout) meant(ev Event, path string, was known, one loss) bool {
 }
 
 func (c *checkout) mine(ev Event, path string, was known, one loss) bool {
-	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit && (!one.back || names(ev.Command, filepath.Base(path)))
+	own := was.By != "" && sessionOf(was.By) == sessionOf(ev.Session) && !one.edit && (!one.back || names(ev.Command, filepath.Base(path))) &&
+		!(c.names != nil && !one.gone && backups[strings.ToLower(filepath.Ext(path))] && c.came.Sub(time.Unix(0, was.Mtime)) >= 24*time.Hour)
 	if !own {
 		own, _ = scratch(c.Top)
 	}
