@@ -1146,24 +1146,29 @@ class CannotStop(RuntimeError):
     """No later sweep could stop this machine either."""
 
 
+def aws_order(venue, region, *args):
+    """aws_read, with CannotStop for an answer that stays the same: a one-time Spot machine, stop protection, a right that is missing."""
+    try:
+        return aws_read(venue, region, *args)
+    except RuntimeError as exc:
+        if re.search(r"\((UnsupportedOperation|OperationNotPermitted|UnauthorizedOperation|AccessDenied\w*)\)", str(exc)):
+            raise CannotStop(str(exc).rstrip(".")) from exc
+        raise
+
+
 def aws_stop(venue, r):
     """Stop a machine: its disks stay and go on billing, and it can be started again. CannotStop when stopping would lose something
     or AWS never does it for such a machine; RuntimeError for a failure the next sweep may not see."""
     if r["group"]:
         raise CannotStop(f"it is in the Auto Scaling group {r['group']}, which deletes a machine that stops")
-    answer = aws_read(venue, r["where"], "ec2", "describe-instance-types", "--instance-types", r["type"])
+    answer = aws_order(venue, r["where"], "ec2", "describe-instance-types", "--instance-types", r["type"])
     try:
         wiped = answer["InstanceTypes"][0]["InstanceStorageSupported"]
     except (LookupError, TypeError) as exc:
         raise RuntimeError(f"AWS did not say whether a {r['type']} has disks of its own ({type(exc).__name__}: {exc})") from exc
     if wiped is not False:
         raise CannotStop(f"a {r['type']} has disks of its own, and AWS wipes them when the machine stops")
-    try:
-        answer = aws_read(venue, r["where"], "ec2", "stop-instances", "--instance-ids", r["id"])
-    except RuntimeError as exc:
-        if re.search(r"\((UnsupportedOperation|OperationNotPermitted)\)", str(exc)):  # a one-time Spot machine; stop protection
-            raise CannotStop(str(exc).rstrip(".")) from exc
-        raise
+    answer = aws_order(venue, r["where"], "ec2", "stop-instances", "--instance-ids", r["id"])
     try:
         state = next(x["CurrentState"]["Name"] for x in answer["StoppingInstances"] if x["InstanceId"] == r["id"])
     except (LookupError, TypeError, StopIteration) as exc:
@@ -3121,9 +3126,8 @@ def tell_idle(rows, venues, send=False):
         spell = spells[r["spell"]]
         if stored:
             spell["told"] = t
-        elif spell.get("unsent"):  # this sweep and the one before it
-            errors.append(f"no message could be sent about {what} at two sweeps in a row: {unread}")
-        spell["unsent"] = not stored  # then the next sweep tries again
+        spell["unsent"] = 0 if stored else (spell.get("unsent") or 0) + 1  # then the next sweep tries again
+        errors += unsendable(what, spell["unsent"], unread)
         keep()
         r["told"], r["untold"] = unread is None, unread and f"idle since {since}, and nobody was told: {unread}"
     return idle, errors
@@ -3206,6 +3210,11 @@ def stop_expired(did, venues, only, grace, apply):
     return errors
 
 
+def unsendable(what, times, why):
+    """An error at the second sweep in a row that could not send a message, and then once a day while it lasts."""
+    return [f"no message could be sent about {what} at {times} sweeps in a row: {why}"] if times % 96 == 2 else []
+
+
 def tell_ends(did, send):
     """Errors. A machine past its end that cannot be stopped bills until a person ends it: that is an error, which raises the timer's
     alert, once a day and not at every sweep. With `send`, its chat hears that often too, and the chat of a machine that ends more than
@@ -3225,14 +3234,16 @@ def tell_ends(did, send):
             return False
         return True
     for kind, r in [("cannot", r) for r in did["cannot"]] + [("late", r) for r in did["ends_late"]]:
-        key, tell = f"{kind} {r['venue']} {r['id']}", send and r["session"]
+        # a sweep by hand sends nothing, and must not use up the timer's alert and message
+        key, tell = f"{kind}{'' if send else ' by hand'} {r['venue']} {r['id']}", send and r["session"]
         last = said.get(key) or {}
-        if last.get("end") == r["expires"] and (kind == "late" or t - last["at"] < 86400) or kind == "late" and not tell:
+        due = last.get("end") != r["expires"] or kind == "cannot" and t - last["at"] >= 86400
+        if kind == "late" and not tell or not due and not (tell and last.get("unsent")):
             continue
-        said[key] = {"end": r["expires"], "at": t}
+        said[key] = {"end": r["expires"], "at": t if due else last["at"]}
         written = keep()  # first, or a full disk would send it at every sweep
         name, owner = f"{r['venue']} {r['id']}", r["owner"] if OWNER.fullmatch(r["owner"]) else "NAME"
-        if kind == "cannot":
+        if kind == "cannot" and due:
             errors.append(f"{name} ({r['what']}, owner {r['owner']}) is past its end and still bills, and nothing here can stop it: {r['result']}")
         if not (tell and written):
             continue
@@ -3245,15 +3256,15 @@ def tell_ends(did, send):
         else:
             subject, text = f"Your machine {r['id']} ends only in {span(r['expires'] - t)}", (
                 f"{what} is labelled to end at {iso(r['expires'])}, {span(r['expires'] - t)} from now. The clean-up stops a machine soon after "
-                "its own end and not before, so if this one is forgotten it bills until then. If its work ends sooner, set the end you expect, "
+                "its own end and not before, so if this one is forgotten it bills until then. It can never stop one-time Spot, a machine in an Auto "
+                "Scaling group or one with disks of its own (i4i, g5): end such a machine yourself. If its work ends sooner, set the end you expect, "
                 f"and move it again when you need longer: {move}. If it needs all that time, leave it. This message is automatic, comes once "
                 "for each end you set, and needs no answer.")
         stored, unread = tell_chat(r["session"], subject, text)
         r["told"], r["untold"] = unread is None, unread and f"nobody was told: {unread}"
-        if not stored:  # the next sweep tries again, and says so if it cannot send either
-            if last.get("unsent"):
-                errors.append(f"no message could be sent about {name} at two sweeps in a row: {unread}")
-            said[key] = {"end": None, "at": t, "unsent": True}
+        if not stored:  # the next sweep sends it again
+            said[key]["unsent"] = (last.get("unsent") or 0) + 1
+            errors += unsendable(name, said[key]["unsent"], unread)
             keep()
     return errors
 

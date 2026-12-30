@@ -1207,6 +1207,8 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertIn("nobody was told: mailbox locked", text)
         rc, told, text = sweep(38, self.IDLE, "--apply", FAKE_HOV_FAILS="1")
         self.assertEqual((rc, "no message could be sent about vast 1" in text), (1, True), "a sender that stays broken is a fault")
+        rc, told, text = sweep(39, self.IDLE, "--apply", FAKE_HOV_FAILS="1")
+        self.assertEqual(rc, 0, "and said once a day")
         rc, told, text = sweep(45, self.IDLE, "--apply")
         self.assertEqual((rc, told), (0, 1), "a message that could not be stored is sent by the next sweep")
         self.assertIn("told chat d37d5842", text)
@@ -2252,8 +2254,8 @@ class AwsListing(unittest.TestCase):
     def test_a_machine_that_could_not_be_stopped_fails_the_sweep(self):
         self.venue(stop_expired=True)
         for _ in range(2):  # at every sweep: the next one may work
-            self.assertIn("FAILED to stop aws vm i-old, which still bills: us-east-1 stop-instances: An error occurred (AccessDenied)",
-                          self.sweep("--apply", code=1, FAKE_AWS_FAIL="stop-instances")[1])
+            self.assertIn("FAILED to stop aws vm i-old, which still bills: us-east-1 stop-instances: An error occurred (RequestLimitExceeded)",
+                          self.sweep("--apply", code=1, FAKE_AWS_REFUSES="RequestLimitExceeded")[1])
         self.assertIn("AWS says it is running", self.sweep("--apply", code=1, FAKE_AWS_STOPS_TO="running")[1])
         self.assertIn("did not say whether a r7a.4xlarge has disks of its own", self.sweep_types({"InstanceTypes": []}, code=1)[1])
         with open(self.d / "label.lock", "w") as held:
@@ -2281,7 +2283,7 @@ class AwsListing(unittest.TestCase):
         # one-time Spot, AWS's default, cannot be stopped; an alert at every sweep would be ninety a day
         self.venue(stop_expired=True)
         hov, sent = self.fake_hov()
-        for refusal in ("UnsupportedOperation", "OperationNotPermitted"):
+        for refusal in ("UnsupportedOperation", "OperationNotPermitted", "UnauthorizedOperation", "AccessDeniedException"):
             shutil.rmtree(self.d / "state", ignore_errors=True)
             had = sent()
 
@@ -2297,6 +2299,21 @@ class AwsListing(unittest.TestCase):
             self.assertEqual(sent() - had, 1)
             sweep(24.5, 1, "--tell-idle")
             self.assertEqual(sent() - had, 2)
+        # by hand, nothing is sent, and the timer still says it all afterwards
+        shutil.rmtree(self.d / "state")
+        had = sent()
+        for more, code in (((), 1), ((), 0), (("--tell-idle",), 1), (("--tell-idle",), 0)):
+            sweep(0, code, *more)
+        self.assertEqual(sent() - had, 1)
+        # a message that cannot be sent is tried again; the alert about the machine is not raised again for it
+        shutil.rmtree(self.d / "state")
+        for code, said in ((1, "past its end and still bills, and nothing here"), (1, "no message could be sent about aws i-old at 2 sweeps in a row"), (0, "locked")):
+            self.assertIn(said, sweep(0, code, "--tell-idle", FAKE_HOV_FAILS="1"))
+        had = sent()
+        for _ in range(2):
+            sweep(0, 0, "--tell-idle")
+        self.assertEqual(sent() - had, 1)
+        self.assertIn("An error occurred (AccessDenied)", self.sweep("--apply", FAKE_AWS_FAIL="describe-instance-types", code=1)[1])
 
     def test_one_region_that_fails_hides_no_other(self):
         self.venue(stop_expired=True)
@@ -2337,7 +2354,7 @@ class AwsListing(unittest.TestCase):
         self.assertEqual(told(far, "--apply")[0], 0, "only the timer's flag sends")
         count, text = told(far, "--apply", "--tell-idle", FAKE_HOV_FAILS="1")
         self.assertEqual((count, "nobody was told: locked" in text), (0, True), text)
-        self.assertIn("no message could be sent about aws i-old at two sweeps in a row", told(far, "--apply", "--tell-idle", code=1, FAKE_HOV_FAILS="1")[1])
+        self.assertIn("no message could be sent about aws i-old at 2 sweeps in a row", told(far, "--apply", "--tell-idle", code=1, FAKE_HOV_FAILS="1")[1])
         self.assertEqual([told(far, "--apply", "--tell-idle", FAKE_HOV_DOES="none")[0] for _ in range(2)], [1, 0], "once for each end, read or not")
         self.assertIn("--to abcdef12 ", (self.d / "sent.log").read_text())
         self.assertIn("compute-pool label aws i-old --owner camp-a --ttl 12h", (self.d / "sent.log").read_text())
