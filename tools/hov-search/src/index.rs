@@ -2557,9 +2557,9 @@ mod tests {
         let docs = dir.join("docs.jsonl");
         let row = |file: &str, line: usize, ts: i64, text: &str| {
             serde_json::json!({
-                "id": format!("claude/{file}.jsonl:{line}:0"),
+                "id": format!("codex/{file}.jsonl:{line}:0"),
                 "session": file,
-                "file": format!("claude/{file}.jsonl"),
+                "file": format!("codex/{file}.jsonl"),
                 "ts": ts,
                 "text": text
             })
@@ -2581,7 +2581,7 @@ mod tests {
                 .unwrap();
             let mut out: Vec<(String, usize, i64)> = hits
                 .into_iter()
-                .map(|h| (h.file.replace("claude/", "").replace(".jsonl", ""), h.line, h.ts / DAY))
+                .map(|h| (h.file.replace("codex/", "").replace(".jsonl", ""), h.line, h.ts / DAY))
                 .collect();
             out.sort();
             out

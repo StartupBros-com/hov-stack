@@ -1,5 +1,8 @@
-<!-- queued plugin release -->
-
 ## Highlights
 
-- Searching past sessions by date now goes by when each message was written. `hov-search search "..." --days 7` no longer brings back old messages from a long-running session, and each message found shows its time. The first index run after you update builds the index again from your saved sessions, so searches find only part of your history until it has finished.
+- Searching past sessions by date goes by when each message was written, so a long session no longer brings back old messages.
+- Every message that a session search finds now shows when it was written.
+
+## Upgrade
+
+The first index run after you update builds the search index again from your saved sessions. Until it has finished, a search finds only what has been indexed again. `hov-search status` shows how far it is.
