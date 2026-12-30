@@ -3,7 +3,8 @@
 # session after an install or an update downloads the one for this system from the
 # plugin's release and checks it against the hash in programs.sha256.
 # --after is the hook after a command: it tells what the command took, and never downloads.
-# A second word names the agent, for the ones that are not Claude Code or Codex.
+# A second word names the agent, for the ones that are not Claude Code or Codex, or the
+# PowerShell tool.
 if [ "${2-}" = agy ]; then
   # agy lets a command through when its hook fails, so this always answers. It names no data
   # folder; one that is set comes from another agent that agy was started in.
@@ -18,6 +19,17 @@ if [ "${2-}" = agy ]; then
     echo '{}'
   fi
   exit 0
+fi
+if [ "${2-}" = powershell ]; then
+  # A failure of this hook does not block, as it does for Bash: on Windows without Git Bash it
+  # can never start. Where it does start, a check that breaks or hangs says no itself.
+  limit=
+  [ ! -x /usr/bin/timeout ] || limit='/usr/bin/timeout 25' # hooks.json gives up after 30
+  code=0
+  $limit sh "$0" "$1" || code=$?
+  case $code in 0 | 2) exit "$code" ;; esac
+  echo 'hov-guard could not check this command: the check itself failed. Tell the user. To turn the guard off: claude plugin disable hov-guard' >&2
+  exit 2
 fi
 mode=$1 after=
 [ "$mode" != --after ] || mode=--hook after=1

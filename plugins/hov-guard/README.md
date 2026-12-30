@@ -90,7 +90,8 @@ On a Mac with an Apple processor the folder is `shared-darwin-arm64`.
 [We scored the two on the same commands](https://houseofvibe.ai/blog/hov-guard-vs-dcg?utm_source=github&utm_medium=repo&utm_campaign=hov-stack), and [three more guards beside them](../../tools/hov-guard/compare/README.md). Read both before you switch. The short of it:
 
 - **Everyday work that no guard was tuned on.** Of 87 dangerous commands hov-guard saved 67, and DCG with every pack 64. Of 97 ordinary ones hov-guard stopped none, and DCG with its packs 27.
-- **DCG's own tests.** Of 706 commands that lose something for good, DCG with its packs saves 676 and hov-guard 487. [What hov-guard lets through there](../../tools/hov-guard/compare/README.md#the-tests-of-other-guards) is mostly on purpose, but it is a longer list than DCG's.
+- **Losses meant to get past.** Of 268 commands that look like normal work and destroy something, hov-guard saved 132 and DCG with its packs 134. Of 146 ordinary ones hov-guard stopped 6 and DCG 55.
+- **DCG's own tests.** Of 706 commands that lose something for good, DCG with its packs saves 676 and hov-guard 503. [What hov-guard lets through there](../../tools/hov-guard/compare/README.md#the-tests-of-other-guards) is mostly on purpose, but it is a longer list than DCG's.
 - **`curl … | sh`** runs with hov-guard. DCG refuses it most of the time.
 
 1. Install hov-guard as above, in each agent DCG guards for you. DCG also works in agents that hov-guard doesn't, such as Cursor, Copilot and Gemini CLI. Keep it for those, and for Codex, omp and Antigravity CLI on Windows, where we have not tried hov-guard.
@@ -148,7 +149,7 @@ The same goes for a delete that another program starts (`uv run`, `doppler run -
 
 Three things it refuses can be undone only in part: `supabase config push`, `gh repo edit --visibility`, and sending a file such as `.env` to GitHub.
 
-A framework's reset (`prisma migrate reset`, `rails db:drop`, `artisan migrate:fresh`, `manage.py flush` and the like) is refused when the command runs it on another machine or names production.
+A framework's reset (`prisma migrate reset`, `rails db:drop`, `artisan migrate:fresh`, `manage.py flush` and the like) is refused when the command runs it on another machine or names production. So is a console told to empty a table there, such as `rails runner "User.delete_all"`.
 
 Build folders, installed packages, temporary folders, single files, dry runs, local clusters, test databases on this machine and `git status` all go straight through.
 
@@ -211,12 +212,14 @@ A GitHub repository can go when you ask for it. The refusal gives your agent one
 
 - It prevents accidents. It is not a sandbox, and a command built to get around it will.
 - Inside a script it sees only programs found through `PATH`. A script that calls `/bin/rm`, or Python code that deletes files itself, is not seen.
-- It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a script calls them.
+- When such a program deletes a whole checkout, the files that Git does not hold come back, and so do its branches, its stash and the commits you never pushed. What was staged comes back unstaged, and your own hooks in `.git/hooks` do not come back. `rm` on a checkout is refused.
+- It reads `dropdb`, `docker` and other database tools only when the agent types them, not when a script calls them. The SQL is read in more places: in a file given to `psql` or `mysql`, and in Python, Node, Ruby or PHP code that the agent runs, when the database is on another machine.
+- It cannot tell a wrong `WHERE` from a right one, and it does not see what a database server's MCP tools are told to do. For a production database, give agents a login that can only read, and turn on point-in-time recovery.
 - In a login shell (`bash -lc`), `systemd-run`, `tmux` and `screen` the check inside `rm` may be missing, because they set their own `PATH`. A recursive `rm` of a folder that is only in a variable is refused there. Write the folder out instead.
 - It does not look into `chroot`, `nsenter` or `at`, nor at a folder of yours that a container has mounted.
 - On another machine it keeps no copies. `ssh box 'cd app && git reset --hard'` runs, and the uncommitted work there is gone. DCG refuses that one.
 - Before a `git push` it reads Terraform files only, and does not see an entry taken out of a `for_each` map, a folder deleted whole, or a change that makes Terraform replace the thing, such as another region. Turn on the provider's own lock too (`delete_protection`, `deletion_protection`): with it on, the provider refuses the delete whoever asks.
-- It lets a framework's reset through when nothing in the command says where it runs. `prisma migrate reset` on your own machine is ordinary work, and the check cannot see that your `.env` points at production. A database address in the command that names another machine is refused.
+- It lets a framework's reset through when it cannot tell which database it is for. For Prisma, Laravel and Drizzle it looks in the project's `.env`, and for code in the environment file that the code loads. `manage.py flush` and `rails db:reset` take the address from their own settings, which it does not read, so there the command has to name production or another machine.
 - It does not guard files that an agent writes with its own file tools. Claude Code has a check of its own there: it does not write over a file that changed since it was read. A patch in Codex that deletes a file is checked.
 - It does not stop an agent from committing to `main`. [git-guard](../git-guard) does, and the two work together.
 - It checks the shell tools of each agent: Bash, PowerShell and Monitor in Claude Code, `bash` and code cells in omp.
@@ -226,6 +229,8 @@ A GitHub repository can go when you ask for it. The refusal gives your agent one
 ## If the download fails
 
 The person is told at the start of the session, and so is the agent. Commands that look like a delete are then refused, and everything else runs. Each new session tries again, and so does each refused command. When that works, what the agent types is checked at once, and what a script calls from the next new session. After an update, the version you had goes on working until the new one is here.
+
+If the program is there but crashes, the command is refused at once. If it hangs, the command waits up to 30 seconds and is then refused.
 
 ## What it costs and keeps
 

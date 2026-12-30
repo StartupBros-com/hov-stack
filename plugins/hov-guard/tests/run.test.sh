@@ -127,6 +127,20 @@ printf '#!/bin/sh\nexit 1\n' >"$tmp/with-agy/hov-guard/$version-$os-$arch/hov-gu
 broken=$(agy with-agy release --hook "$(called ls)")
 check 'agy: a check that breaks denies the command' 'deny exit 0' "$(sed '$d' <<<"$broken" | jq -r .decision) $(tail -n 1 <<<"$broken")"
 
+# PowerShell, where Claude Code runs the command when the hook fails with anything but 2
+powershell() { # <data folder> <release folder> <input>
+  local code=0
+  printf '%s' "$3" | CLAUDE_PLUGIN_DATA="$tmp/$1" HOV_GUARD_DOWNLOADS="$files/$2" sh "$tmp/plugin/hooks/run.sh" --hook powershell 2>&1 || code=$?
+  echo "exit $code"
+}
+check 'PowerShell: the program answers' $'--hook: {"a":4}\nexit 0' "$(powershell data empty '{"a":4}')"
+check 'PowerShell: with no program one that looks like a delete is refused' 'exit 2' "$(powershell none empty "$(typed 'Remove-Item -Recurse x')" | tail -n 1)"
+mkdir -p "$tmp/broken/$version-$os-$arch"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/broken/$version-$os-$arch/hov-guard$exe"
+chmod +x "$tmp/broken/$version-$os-$arch/hov-guard$exe"
+check 'PowerShell: a check that breaks refuses the command' 'the check itself failed exit 2' \
+  "$(powershell broken release "$(typed ls)" | grep -o 'the check itself failed\|^exit 2' | xargs)"
+
 mkdir "$tmp/wrong"
 echo 'echo something else' | gzip -n >"$tmp/wrong/$name.gz"
 check 'a program with another hash is not run' 'exit 2' "$(run bad wrong --hook "$(typed 'rm -rf x')" | tail -n 1)"
