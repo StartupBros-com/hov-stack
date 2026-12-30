@@ -1,6 +1,6 @@
 ## Highlights
 
-- `compute-pool sweep` now waits when Vast.ai limits requests, instead of failing after five seconds.
+- The compute-pool sweep now waits when Vast.ai limits requests, instead of failing after five seconds.
 
 ## Details
 
