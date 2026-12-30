@@ -28,9 +28,11 @@ func shop(t *testing.T) string {
 	old, slack := scratch, early
 	scratch = func(path string) (bool, bool) { return strings.Contains(path, "/work/tmp/"), false }
 	early = 0
-	aside := tidy
+	aside, commits, rest := tidy, pack, between
 	tidy = sweep // at once, not in a process of its own
-	t.Cleanup(func() { scratch, early, tidy = old, slack, aside })
+	pack = func(top, dir string, wait bool) { repack(top, dir) }
+	between = 0
+	t.Cleanup(func() { scratch, early, tidy, pack, between = old, slack, aside, commits, rest })
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -1150,6 +1152,7 @@ func TestMovedAndLost(t *testing.T) {
 		"for f in a-*.txt; do mv \"$f\" \"${f%-*}.txt\"; done":                                   "a-1.txt",
 		"python3 -c 'import os,glob\nfor f in sorted(glob.glob(\"a-*\")): os.replace(f, \"a\")'": "a-1.txt",
 		"mv data old && rm -rf old":                                                              "data/local.db",
+		"mkdir HOME/k; mv data HOME/k/d && git status -s && rm -rf HOME/k/*":                     "data/local.db",
 		"mv notes.txt HOME/n.txt; rm HOME/n.txt":                                                 "notes.txt",
 		// Where these went, nobody can say, or it is there.
 		"mv notes.txt n.txt && gzip n.txt":                           "",
@@ -1159,6 +1162,7 @@ func TestMovedAndLost(t *testing.T) {
 		"mkdir x; mv a-1.txt x/; mv a-2.txt HOME/":                   "",
 		"mv notes.txt n.txt && echo more >>n.txt":                    "",
 		"mv data HOME/old && mv HOME/old HOME/older":                 "",
+		"mkdir HOME/k; mv data HOME/k/d && rm -rf HOME/k/other*":     "",
 	} {
 		top := shop(t)
 		put(t, top, "a-1.txt", "the first of the two\n")
