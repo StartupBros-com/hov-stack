@@ -2813,10 +2813,14 @@ func sweep(store string) {
 			continue
 		}
 		os.RemoveAll(filepath.Join(dir, givenUp))
-		halves, _ := filepath.Glob(filepath.Join(dir, ".new-*")) // a hook was stopped while it copied
-		for _, half := range halves {
-			if info, err := os.Lstat(half); err == nil && time.Since(info.ModTime()) > time.Hour {
-				os.Remove(half)
+		// A hook was stopped while it copied, unless one is copying now. How old they are says nothing:
+		// a copy has the time of its file.
+		if halves, _ := filepath.Glob(filepath.Join(dir, ".new-*")); len(halves) > 0 {
+			if free := lock(filepath.Join(dir, "lock"), 0); free != nil {
+				for _, half := range halves {
+					os.Remove(half)
+				}
+				free()
 			}
 		}
 		taken, _ := os.ReadDir(filepath.Join(dir, "taken"))

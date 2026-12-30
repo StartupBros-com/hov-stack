@@ -812,6 +812,26 @@ func TestWhenItSweeps(t *testing.T) {
 	}
 }
 
+// A copy that is being made has the time of its file, which can be years ago.
+func TestSweepLeavesACopyThatIsBeingMade(t *testing.T) {
+	store := t.TempDir()
+	dir := filepath.Join(store, "shop-1")
+	put(t, dir, ".new-1", "half of it")
+	when := time.Now().Add(-400 * 24 * time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, ".new-1"), when, when); err != nil {
+		t.Fatal(err)
+	}
+	there := func() bool { _, err := os.Lstat(filepath.Join(dir, ".new-1")); return err == nil }
+	free := lock(filepath.Join(dir, "lock"), 0)
+	if sweep(store); !there() {
+		t.Error("removed while a hook was at work")
+	}
+	free()
+	if sweep(store); there() {
+		t.Error("left there")
+	}
+}
+
 // A sweep runs beside the commands, so it can come upon one that is copying.
 func TestSweepLeavesACommandAlone(t *testing.T) {
 	top := shop(t)
