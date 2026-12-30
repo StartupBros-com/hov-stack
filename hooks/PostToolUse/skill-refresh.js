@@ -36,6 +36,8 @@ const MAX_CELLS = 4e6;
 const FILLED = /\$ARGUMENTS|\$\d+|\$\{(?:CLAUDE_[A-Z_]+|user_config\.[\w.-]+)\}/;
 // Filled in with any number of lines: the request, or the output of a command that the skill runs on loading.
 const SPREADS = /\$ARGUMENTS|(?:^|\s)!`/;
+const RUNS = /^\s*```!/; // opens a block of such commands
+const spreads = (line) => SPREADS.test(line) || (FILLED.test(line) && !line.replace(new RegExp(FILLED.source, 'g'), '').trim());
 const CUT = '\n\n[... skill content truncated for compaction';
 
 /** The transcript's stretches between compactions, newest first, each as an array of lines. */
@@ -122,9 +124,10 @@ function currentDir(dir, cwd) {
   try {
     const all = JSON.parse(fs.readFileSync(`${m[1]}/installed_plugins.json`, 'utf8')).plugins[`${m[3]}@${m[2]}`];
     const mine = `${m[1]}/cache/${m[2]}/${m[3]}/${m[4]}`;
+    if (all.some((p) => p.installPath === mine)) return { dir };
     // A plugin can be installed for one project only, at a version of its own.
     const here = all.filter((p) => !p.projectPath || cwd === p.projectPath || String(cwd).startsWith(`${p.projectPath}/`));
-    if (!here.length || here.some((p) => p.installPath === mine)) return { dir };
+    if (!here.length) return { dir };
     const last = here.sort((a, b) => String(a.lastUpdated).localeCompare(String(b.lastUpdated))).pop();
     return { dir: last.installPath + (m[5] || ''), from: m[4], to: path.basename(last.installPath) };
   } catch {
@@ -134,9 +137,12 @@ function currentDir(dir, cwd) {
 
 function sameLine(old, now) {
   if (old === now) return true;
-  // A dollar amount looks like a placeholder. One that is still there was not filled in.
-  if (!FILLED.test(now) || /\$\d/.test(old)) return false;
-  const parts = now.split(new RegExp(FILLED.source, 'g'));
+  if (!FILLED.test(now)) return false;
+  // A dollar amount looks like a placeholder. One that is still there was not filled in, and must be the same.
+  const amounts = old.match(/\$\d+/g) || [];
+  const stays = now.match(/\$\d+/g) || [];
+  if (amounts.some((x) => !stays.includes(x))) return false;
+  const parts = now.replace(new RegExp(FILLED.source, 'g'), (x) => (amounts.includes(x) ? x : '\0')).split('\0');
   if (!old.startsWith(parts[0]) || !old.endsWith(parts[parts.length - 1])) return false;
   let at = 0;
   for (const p of parts) {
@@ -152,11 +158,11 @@ function filledIn(old, now) {
   const blocks = [[]];
   let fenced = false;
   for (const line of now) {
-    const opens = !fenced && line.startsWith('```!');
-    if (opens || fenced || SPREADS.test(line)) blocks.push([]);
+    const opens = !fenced && RUNS.test(line);
+    if (opens || fenced || spreads(line)) blocks.push([]);
     else blocks[blocks.length - 1].push(line);
     if (opens) fenced = true;
-    else if (fenced && line.startsWith('```')) fenced = false;
+    else if (fenced && line.trim().startsWith('```')) fenced = false;
   }
   const at = (block, i) => i >= 0 && block.every((line, k) => i + k < old.length && sameLine(old[i + k], line));
   const last = blocks.pop();
@@ -242,7 +248,7 @@ function change(copy, cwd) {
   const lines = (t) => t.trim().split('\n').map((l) => l.trimEnd());
   const was = lines(old);
   let is = lines(text);
-  if (is.some((l) => SPREADS.test(l) || l.startsWith('```!') || (FILLED.test(l) && !l.replace(new RegExp(FILLED.source, 'g'), '').trim()))) {
+  if (is.some((l) => spreads(l) || RUNS.test(l))) {
     const full = (t) => t.filter(Boolean);
     return cut >= 0 || filledIn(full(was), full(is)) ? null : { ...now, file, lines: null };
   }
@@ -278,8 +284,10 @@ function atLoad(file, input) {
   const [lines] = stretches(file);
   const found = copies(lines).filter((c) => !c.call || c.call !== input.tool_use_id);
   const at = found.findLastIndex((c) => c.replay && c.name === name);
-  // Loaded again since the compaction: this call read the file.
-  if (at < 0 || found.slice(at + 1).some((c) => c.load && c.dir === found[at].dir)) return null;
+  if (at < 0) return null;
+  // Loaded again since the compaction, from whichever version of its plugin: this call read the file.
+  const home = (c) => currentDir(c.dir, input.cwd).dir;
+  if (found.slice(at + 1).some((c) => c.load && home(c) === home(found[at]))) return null;
   const is = change(found[at], input.cwd);
   if (!is) return null;
   if (is.to) {

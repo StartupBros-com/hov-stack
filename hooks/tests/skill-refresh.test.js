@@ -129,8 +129,10 @@ test('skill-refresh: what Claude Code fills in on loading is not a change', (t) 
   };
   same('# Probe\n\nrun ${CLAUDE_SKILL_DIR}/x.sh now\n${CLAUDE_SKILL_DIR}\ncosts $20 a day\n', '# Probe\n\nrun DIR/x.sh now\nDIR\ncosts $20 a day\n', 'its folder');
   same('# Probe\n\nin ${user_config.region} for $1\nkeep \\$1\n', '# Probe\n\nin eu for me\nkeep $1\n', 'a setting, a word of the request, an escaped dollar');
-  same('# Probe\n\nAnswer $ARGUMENTS.\n\nState:\n!`git status`\n\n```!\nls\n```\nend\n', '# Probe\n\nAnswer one\ntwo.\n\nState:\nM a\nM b\n\n```\nx\ny\n```\nend\n', 'a request and command outputs of several lines');
+  same('# Probe\n\nAnswer $ARGUMENTS.\n\nState:\n!`git status`\n\n  ```!\n  ls\n  ```\nend\n', '# Probe\n\nAnswer one\ntwo.\n\nState:\nM a\nM b\n\n  ```\n  x\n  y\n  ```\nend\n', 'a request and command outputs of several lines');
   same('# Probe\n\n$1\nrest\n', '# Probe\n\nanything\nrest\n', 'a line that is only a placeholder');
+  same('# Probe\n\n$1\nrest\n', '# Probe\n\n\nrest\n', 'the same line, filled in with nothing');
+  same('# Probe\n\nbash ${CLAUDE_PLUGIN_ROOT}/x.sh "$1"\n$20 a day in ${user_config.region}\n', '# Probe\n\nbash /p/x.sh "$1"\n$20 a day in eu\n', 'an amount that stays beside a placeholder that does not');
   const dir = w.skill('');
   fs.writeFileSync(path.join(dir, 'SKILL.md'), '\uFEFF---\nname: probe\n--- \n# Probe\n\nsame\n');
   w.log(boundary, toReplay(dir, '# Probe\n\nsame\n'));
@@ -147,6 +149,9 @@ test('skill-refresh: a change beside filled-in text is still a change', (t) => {
     assert.match(w.ask() || 'silent', want, file);
   };
   differs('# Probe\n\nSpend at most $50 a day\n', '# Probe\n\nSpend at most $20 a day\n', /- Spend at most \$20 a day\n\+ Spend at most \$50 a day$/);
+  for (const now of ['$200', '$2', '$50']) {
+    differs(`# Probe\n\nSpend ${now} in \${user_config.region}\n`, '# Probe\n\nSpend $20 in eu\n', /- Spend \$20 in eu\n/);
+  }
   const asks = (...rules) => `# Probe\n\n${rules.join('\n')}\n\nAnswer $ARGUMENTS now.\n\nLast rule.\n`;
   const was = asks('one', 'two', 'three').replace('$ARGUMENTS', 'this\nand that');
   for (const rules of [['one', 'three'], ['two', 'one', 'three'], ['one', 'two', 'three', 'four']]) differs(asks(...rules), was, /Read .*SKILL\.md now/);
@@ -189,6 +194,10 @@ test('skill-refresh: a plugin installed for another project does not count', (t)
   w.log(boundary, toReplay(at('1.0.0'), '# Probe\n\nrule 1.0.0\n'));
   assert.match(w.ask({ cwd: '/work/mine' }), /3\.0\.0 is installed/);
   assert.match(w.ask({ cwd: '/work/other/sub' }), /2\.0\.0 is installed/);
+  w.log(boundary, toReplay(at('1.0.0'), '# Probe\n\nrule 1.0.0\n'), load(at('3.0.0'), '# Probe\n\nrule 3.0.0\n', undefined));
+  assert.equal(w.ask({ cwd: '/work/mine' }), null, 'the newer version was loaded since');
+  w.log(boundary, toReplay(at('2.0.0'), '# Probe\n\nrule 2.0.0\n'));
+  assert.equal(w.ask({ cwd: '/work/other-worktree' }), null, 'a version that some project has installed is not old');
   w.log(load(at('1.0.0'), '# Probe\n\nrule 1.0.0\n'), load(at('3.0.0'), '# Probe\n\nrule 3.0.0\n', 'c1'));
   assert.equal(w.compacted(), null, 'the copy from the newest version is current, whatever was loaded before it');
 });
