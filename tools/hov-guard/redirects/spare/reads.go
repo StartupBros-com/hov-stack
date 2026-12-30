@@ -161,8 +161,10 @@ func parts(command string) (all []part) {
 			for _, r := range x.Redirs {
 				if r.Op == syntax.RdrOut || r.Op == syntax.ClbOut || r.Op == syntax.RdrAll {
 					name := literal(r.Word)
-					if name == "" {
-						name = text(r.Word) // with an expansion in it
+					if name == "" { // with an expansion in it
+						if name = strings.Trim(text(r.Word), `"`); len(arguments(text(r.Word))) == 1 {
+							name = arguments(text(r.Word))[0] // the home folder
+						}
 					}
 					one.outs = append(one.outs, name)
 				}
@@ -314,7 +316,7 @@ func arguments(command string) (words []string) {
 		}
 		parts, home := w.Parts, ""
 		if len(parts) > 0 {
-			if q, ok := parts[0].(*syntax.DblQuoted); ok && len(q.Parts) > 1 {
+			if q, ok := parts[0].(*syntax.DblQuoted); ok && len(q.Parts) > 0 {
 				parts = append([]syntax.WordPart{q.Parts[0], &syntax.DblQuoted{Parts: q.Parts[1:]}}, parts[1:]...)
 			}
 			if p, ok := parts[0].(*syntax.ParamExp); ok && p.Param != nil && p.Param.Value == "HOME" && p.Exp == nil {

@@ -855,6 +855,7 @@ type loss struct {
 	came bool   // the command moved it, and it is there under a new name
 	away bool   // or it is not where the command says
 	sure bool   // nor can it be anywhere else
+	late bool   // there was no time to look
 	by   string // the session whose command took it, "" when nobody can say
 }
 
@@ -1029,7 +1030,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 	arrived := slices.ContainsFunc(lost, func(one loss) bool { return one.came || one.away && still[one.path] && !elsewhere[one.path] })
 	for i := range lost {
 		if one := &lost[i]; one.away && !still[one.path] {
-			one.told = one.sure || arrived
+			one.told = one.sure || arrived && !one.late
 		}
 	}
 	now := time.Now().Unix()
@@ -1042,7 +1043,7 @@ func (c *checkout) keep(ev Event, lost []loss) {
 	next := map[string]string{} // who made what a file has now that the edit of another is gone
 	for _, one := range lost {
 		size, soon := c.Files[one.path].Size, now < c.Kept[one.path]
-		again := soon && c.names != nil && !one.gone // a report that is made every day
+		again := c.names != nil && !one.gone && c.madeAnew(one)
 		// Nobody can say that this command did it. To blame it could make its agent put the old
 		// version back over what the other one has written since.
 		unclear := one.far && (!one.back || one.lost)
@@ -1081,9 +1082,6 @@ func (c *checkout) keep(ev Event, lost []loss) {
 			continue
 		}
 		c.Kept[one.path] = max(c.Kept[one.path], now+3600) // it may be written over and over
-		if c.names != nil && !one.gone {
-			c.Kept[one.path] = now + 14*24*3600
-		}
 		if size > small {
 			c.Kept[one.path] = max(c.Kept[one.path], now+24*3600)
 		}
@@ -1141,6 +1139,29 @@ func (c *checkout) keep(ev Event, lost []loss) {
 			delete(c.Kept, path)
 		}
 	}
+}
+
+// madeAnew reports whether a file outside a checkout had just what an earlier command left in it
+// when that had written over it too, as a report that is made every day has. What this command
+// leaves is noted for the next one, of whatever session.
+func (c *checkout) madeAnew(one loss) bool {
+	sum := func(path string) string {
+		is, err := read(path)
+		if err != nil {
+			return ""
+		}
+		return fmt.Sprintf("%x", sha256.Sum256(is))
+	}
+	path := filepath.Join(c.Top, one.path)
+	mark := filepath.Join(filepath.Dir(c.dir), fmt.Sprintf(".left-%x", sha256.Sum256([]byte(path)))[:30])
+	left, _ := os.ReadFile(mark)
+	again := len(left) > 0 && string(left) == sum(c.copyOf(one.path))
+	if one.by == "" || one.far { // a person or an editor can have written it
+		os.Remove(mark)
+	} else {
+		os.WriteFile(mark, []byte(sum(path)), 0o600)
+	}
+	return again
 }
 
 // whose gives the command that took a file: the one that has just run, or one that has not
@@ -1271,8 +1292,8 @@ var (
 	// past the stand-in for git: under sudo or `env -i`, or by the full path.
 	discards = regexp.MustCompile(`\bgit\b[^\n;|&]*\s(?:reset|checkout|restore|switch)\b`)
 	// Other ways to put a committed file in place of the one with the edit: git show HEAD:a >a,
-	// and a fresh clone or worktree that is copied over this one.
-	givesOut = regexp.MustCompile(`\bgit\b[^\n;|&]*\s(?:show|diff|cat-file|archive|checkout-index|read-tree|worktree|clone|apply)\b`)
+	// a fresh clone or worktree that is copied over this one, and a stash that is dropped.
+	givesOut = regexp.MustCompile(`\bgit\b[^\n;|&]*[\s"'](?:show["',\s]+[^\n;|&]*:[^\s;|&]|cat-file\b|archive\b|checkout-index\b|read-tree\b|worktree\s+add\b|clone\b|apply\b|stash\s+(?:drop|clear)\b)|\bgit\b[^\n;|&]*\sdiff\b[^\n;&]*\|\s*patch\b`)
 	// Work can be in a commit in other words, when a hook of the project writes it anew.
 	commits  = regexp.MustCompile(`\bgit\b[^\n;|&]*\scommit\b`)
 	sweeps   = regexp.MustCompile(`\b(?:rm|shred|trash)\b[^\n;|&]*\s["']?(?:\./?|(?:\./)?\*[^\s/]*)["']?(?:$|[\s;|&)])|\bfind\b[^\n|&]*\s-(?:delete\b|exec(?:dir)?\s+rm\b)|\bxargs\b[^\n;|&]*\brm\b`)
@@ -1321,7 +1342,7 @@ func (c *checkout) follow(ev Event, one *loss) {
 		said.land(words(ev.Command), append([]string{ev.Cwd, c.Top}, at.in...))
 	}
 	if time.Now().After(c.until) {
-		one.away = true
+		one.away, one.late = true, true
 		return
 	}
 	for _, dir := range said.dirs { // old/notes.txt, or old/a/notes.txt for data/a/notes.txt
@@ -1339,10 +1360,10 @@ func (c *checkout) follow(ev Event, one *loss) {
 		})
 	}
 	size := c.Files[path].Size
-	if one.came = same(said.files[size]); one.came || same(said.list()[size]) {
+	if one.came = same(said.files[size]) || same(said.list()[size]); one.came {
 		return
 	}
-	one.away, one.sure = true, said.sure && len(said.files) == 0
+	one.away, one.late, one.sure = true, said.partly, said.sure && len(said.files) == 0
 }
 
 var sendsOn = regexp.MustCompile(`\b(?:tar|zip|7z|gzip|bzip2|xz|zstd|rsync|scp|sftp|rclone|aws|gsutil|gcloud|curl|sed|perl|jq|convert|ffmpeg)\b`)
@@ -1357,7 +1378,8 @@ type reading struct {
 	landed   bool               // where it can have moved something is worked out:
 	dirs     []string           // the folders it names, or that are in front of a pattern,
 	files    map[int64][]string // the files it names, by size,
-	inDirs   map[int64][]string // and those in the folders
+	inDirs   map[int64][]string // and those in the folders,
+	partly   bool               // as far as they were looked through
 	sure     bool               // and there are no others
 }
 
@@ -1407,7 +1429,7 @@ func (r *reading) list() map[int64][]string {
 		entries, _ := os.ReadDir(dir)
 		for _, entry := range entries {
 			if left--; left < 0 {
-				r.sure = false
+				r.partly = true
 				return r.inDirs
 			}
 			if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
@@ -2535,7 +2557,7 @@ func sweep(store string) {
 	for _, entry := range checkouts {
 		dir := filepath.Join(store, entry.Name())
 		if !entry.IsDir() {
-			if info, err := entry.Info(); err == nil && (strings.HasPrefix(entry.Name(), ".first-") && time.Since(info.ModTime()) > stays ||
+			if info, err := entry.Info(); err == nil && ((strings.HasPrefix(entry.Name(), ".first-") || strings.HasPrefix(entry.Name(), ".left-")) && time.Since(info.ModTime()) > stays ||
 				strings.HasPrefix(entry.Name(), ".from-") && time.Since(info.ModTime()) > 24*time.Hour) {
 				os.Remove(dir)
 			}

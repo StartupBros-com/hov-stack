@@ -2972,12 +2972,19 @@ func TestRowsGone(t *testing.T) {
 func TestASmallUndo(t *testing.T) {
 	committed := "one\ntwo\nthree\nfour\n"
 	for command, told := range map[string]bool{
-		"git show HEAD:app.ts >app.ts":    true,
-		"git archive HEAD app.ts | tar x": true,
-		"make check":                      false,
-		"make -C /srv/other all":          false,
-		"sed -i '/five/d' app.ts":         false,
-		"npx prettier --write app.ts":     false,
+		"git show HEAD:app.ts >app.ts":                       true,
+		"git archive HEAD app.ts | tar x":                    true,
+		"make check":                                         false,
+		"make check && git diff --stat":                      false,
+		"npm test; git show --stat HEAD":                     false,
+		"git worktree list && sleep 1":                       false,
+		"sed -i '/five/d' app.ts && git diff":                false,
+		"git diff app.ts | patch -R -s -p1":                  true,
+		"git stash push -q && make check; git stash drop -q": true,
+		"python3 -c \"import subprocess; t = subprocess.check_output(['git', 'show', 'HEAD:app.ts']); open('app.ts', 'wb').write(t)\"": true,
+		"make -C /srv/other all":      false,
+		"sed -i '/five/d' app.ts":     false,
+		"npx prettier --write app.ts": false,
 	} {
 		top := shop(t)
 		ev := Event{Session: "s", Command: command, Cwd: top}
@@ -3044,23 +3051,30 @@ func TestMovingManyIsQuick(t *testing.T) {
 func TestAnOldFileWrittenOver(t *testing.T) {
 	const old = "the first line of an old backup\nand its second line\nand a third\n"
 	for command, told := range map[string]bool{
-		"echo new >DIR/backup.sql":                                     true,
-		"echo new | tee DIR/backup.sql >/dev/null":                     true,
-		"printf 'x\\n' >DIR/n.sql; cp DIR/n.sql DIR/backup.sql":        true,
-		"cd DIR && sed -n -i 's/x/y/' backup.sql":                      true,
-		"sort -o DIR/backup.sql /dev/null":                             true,
-		"echo more >>DIR/backup.sql":                                   false,
-		"sed -i 's/third/last/' DIR/backup.sql":                        false,
-		"cat DIR/backup.sql >DIR/copy.sql":                             false,
-		"echo new >DIR/run.log":                                        false,
-		"echo new >DIR/today.sql":                                      false,
-		"cp DIR/backup.sql DIR/backup.sql.1; echo new >DIR/backup.sql": false,
-		"mv DIR/backup.sql DIR/old.sql; echo new >DIR/backup.sql":      false,
-		"echo new &>DIR/backup.sql":                                    true,
-		"echo new >DIR/'backup'.sql":                                   true,
+		"echo new >DIR/backup.sql":                                                    true,
+		"echo new | tee DIR/backup.sql >/dev/null":                                    true,
+		"printf 'x\\n' >DIR/n.sql; cp DIR/n.sql DIR/backup.sql":                       true,
+		"cd DIR && sed -n -i 's/x/y/' backup.sql":                                     true,
+		"sort -o DIR/backup.sql /dev/null":                                            true,
+		"echo more >>DIR/backup.sql":                                                  false,
+		"sed -i 's/third/last/' DIR/backup.sql":                                       false,
+		"cat DIR/backup.sql >DIR/copy.sql":                                            false,
+		"echo new >DIR/run.log":                                                       false,
+		"echo new >DIR/today.sql":                                                     false,
+		"cp DIR/backup.sql DIR/backup.sql.1; echo new >DIR/backup.sql":                false,
+		"mv DIR/backup.sql DIR/old.sql; echo new >DIR/backup.sql":                     false,
+		"echo new &>DIR/backup.sql":                                                   true,
+		`echo new >"$HOME/my backups/backup.sql"`:                                     true,
+		`echo new >"${HOME}/my backups/backup.sql"`:                                   true,
+		`echo new >"$HOME"/'my backups'/backup.sql`:                                   true,
+		"sed -i 's/third/last/' DIR/backup.sql; touch -d '3 days ago' DIR/backup.sql": false,
+		"echo new >DIR/'backup'.sql":                                                  true,
 	} {
 		top := shop(t)
 		dir := filepath.Join(filepath.Dir(top), "backups")
+		if strings.Contains(command, "my backups") {
+			dir = filepath.Join(filepath.Dir(top), "my backups")
+		}
 		for _, name := range []string{"backup.sql", "run.log", "today.sql"} {
 			put(t, dir, name, map[bool]string{true: old, false: name + " has something of its own\nand more\n"}[name == "backup.sql"])
 			if when := time.Now().Add(-72 * time.Hour); name != "today.sql" {
@@ -3083,19 +3097,68 @@ func TestAnOldFileWrittenOver(t *testing.T) {
 	}
 }
 
-// A report that is made anew every day is told of the first time.
+// Each day another session makes the report anew. It is told of once, and again when a person
+// has written in it.
 func TestAReportMadeEveryDay(t *testing.T) {
 	top := shop(t)
 	dir := filepath.Join(filepath.Dir(top), "Will's reports")
-	command := `echo "the numbers of $(date +%N)" >"` + dir + `/daily report.txt"`
-	for day := range 3 {
-		put(t, dir, "daily report.txt", fmt.Sprintf("what it said on day %d\nand more\n", day))
+	file := filepath.Join(dir, "daily report.txt")
+	put(t, dir, "daily report.txt", "what the first of them said\nand more\n")
+	for day, want := range []bool{true, false, false, true, false} {
+		if day == 3 {
+			put(t, dir, "daily report.txt", "what I think of these numbers\nand what to do\n")
+		}
 		when := time.Now().Add(-30 * time.Hour)
-		if err := os.Chtimes(filepath.Join(dir, "daily report.txt"), when, when); err != nil {
+		if err := os.Chtimes(file, when, when); err != nil {
 			t.Fatal(err)
 		}
-		if said := around(t, "s", top, command); (said != "") != (day == 0) {
+		time.Sleep(20 * time.Millisecond) // else it looks written by the session that begins now
+		command := fmt.Sprintf(`echo "the numbers of day %d, and all that came with them" >"%s"`, day, file)
+		if said := around(t, fmt.Sprint("day", day), top, command); (said != "") != want {
 			t.Errorf("day %d: said %q", day, said)
 		}
+	}
+}
+
+// What was changed without a word is told of when it is wiped later on.
+func TestWipedAfterAQuietChange(t *testing.T) {
+	top := shop(t)
+	dir := filepath.Join(filepath.Dir(top), "lists")
+	file := filepath.Join(dir, "todo.md")
+	put(t, dir, "todo.md", "the first thing to do\nthe second thing to do\nthe third thing\nand four of them\n")
+	for i, command := range []string{"sed -i s/four/4/ " + file, "echo x >" + file} {
+		when := time.Now().Add(-72 * time.Hour)
+		if err := os.Chtimes(file, when, when); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		if said := around(t, fmt.Sprint("s", i), top, command); strings.Contains(said, "todo.md") != (i == 1) {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+// Each of these took the name of the one before it, and only the last is left.
+func TestManyMovedToOneNameTheyWorkOut(t *testing.T) {
+	for _, command := range []string{
+		`d=today; for f in data/up/*.jpg; do mv "$f" "data/up/$d.jpg"; done`,
+		"python3 - <<'EOF'\nimport glob, os, re\nfor path in sorted(glob.glob('data/up/*.jpg')):\n    folder, name = os.path.split(path)\n    os.replace(path, os.path.join(folder, re.sub(r'\\d+', '', name)))\nEOF",
+	} {
+		top := shop(t)
+		for i := range 12 {
+			put(t, top, fmt.Sprintf("data/up/photo%d.jpg", i+1), fmt.Sprintf("the picture of number %d\n", i+1))
+		}
+		if said := around(t, "s", top, command); !strings.Contains(said, "data/up/photo") {
+			t.Errorf("%s: said %q", command, said)
+		}
+	}
+}
+
+// With no time left to look for them, files that a command moved are not called lost.
+func TestMovedWithNoTimeLeft(t *testing.T) {
+	c := &checkout{Top: t.TempDir(), until: time.Now().Add(-time.Second)}
+	one := loss{path: "a.txt"}
+	if c.follow(Event{Command: "mv a.txt ../b", Cwd: c.Top}, &one); !one.late || one.sure || one.came {
+		t.Errorf("got %+v", one)
 	}
 }
