@@ -3215,6 +3215,7 @@ func TestWhatIsWritten(t *testing.T) {
 		"PGUSER=me pg_dump -f shop.sql shop":       "/w/shop.sql",
 		"sudo -u postgres tar czf shop.tgz shop":   "/w/shop.tgz",
 		"timeout -s KILL 60 tar czf shop.tgz shop": "/w/shop.tgz",
+		"sudo -s pg_dump -f shop.sql":              "/w/shop.sql",
 		"./export -f shop.sql":                     "/w/shop.sql",
 		"psql -f shop.sql":                         "",
 		"timeout 60 psql -f shop.sql":              "",

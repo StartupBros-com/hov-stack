@@ -203,8 +203,12 @@ func (ev Event) changed() (paths []string) {
 var before = regexp.MustCompile(`^(?:sudo|env|timeout|nice|ionice|nohup|time|-.*|\w+=.*|[\d.]+[smhd]?)$`)
 
 func bare(given []string) []string {
+	wrapper := ""
 	for len(given) > 1 && before.MatchString(given[0]) {
-		if (given[0] == "-u" || given[0] == "-g" || given[0] == "-s") && len(given) > 2 { // sudo -u postgres, timeout -s KILL
+		switch option := given[0]; {
+		case option[0] != '-':
+			wrapper = option
+		case len(given) > 2 && (option == "-u" || option == "-g" || option == "-s" && wrapper == "timeout"): // sudo -u postgres
 			given = given[1:]
 		}
 		given = given[1:]
