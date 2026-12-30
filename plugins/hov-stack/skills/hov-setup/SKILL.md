@@ -454,7 +454,7 @@ Check: the detector reports it `installed`. There is nothing else to set up.
 
 ### hov-search
 
-**Card:** Searches everything you and your coding agents said in past sessions, so Claude can find how a problem was solved before instead of starting over. Built in hov-stack, free, and keeps all search files on this computer. Needs Rust (`cargo`) to build from your hov-stack folder; without Rust, the checkout's Python search script works too. Good for people who use Claude most days.
+**Card:** Searches everything you and your coding agents said in past sessions, so Claude can find how a problem was solved before instead of starting over. Built in hov-stack, free, and keeps all search files on this computer. Needs Rust (`cargo`) to build from your hov-stack folder. Good for people who use Claude most days.
 
 Check:
 
@@ -465,15 +465,15 @@ hov-search status
 
 Ready means both succeed and `hov-search status` shows an indexed session store.
 
-1. If the detector reports hov-search `absent`, run its `next` line. It builds `hov-search` from your hov-stack checkout into `~/.local/bin`. If `cargo` is not installed, tell them they can either install Rust or use the checkout's Python `session-search.py` script with the `session-search.timer` unit (`systemd/README.md`) instead.
+1. If the detector reports hov-search `absent`, run its `next` line. It builds `hov-search` from your hov-stack checkout into `~/.local/bin`. If `cargo` is not installed, tell them it needs Rust and offer to install Rust from https://rustup.rs first; there is no search without it.
 2. Index their past sessions on this computer. Tell the user the first pass reads their saved sessions and can take a few minutes, then run these from the hov-stack checkout (they need the `zstd` command):
 
    ```bash
    python3 -I scripts/session-archive.py capture
-   python3 -I scripts/session-search.py --backend tantivy index
+   python3 -I scripts/session-search.py index
    ```
 
-   Without `hov-search`, leave out `--backend tantivy`. Run the second one again while its summary shows `deferred` or `left_for_next_run` above 0. On Linux with systemd, offer to keep the index current by turning on `session-archive.timer` and then `session-search.timer` (`systemd/README.md`).
+   Run the second one again while its summary shows `deferred` or `left_for_next_run` above 0. On Linux with systemd, offer to keep the index current by turning on `session-archive.timer` and then `session-search.timer` (`systemd/README.md`).
 3. Run the check.
 4. Tell them how to use it: ask Claude in plain words to look through their past sessions, such as "how did we fix the login bug last month?". hov-stack's `hov-search` skill tells Claude how.
 5. Updates: as in Step 4's "Updates" paragraph.

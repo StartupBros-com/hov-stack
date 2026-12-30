@@ -158,7 +158,7 @@ Most of these are not part of this repository: `gsc`, `ga4` and `vastai` are its
 - `compound-engineering` (Every): Every's plan, build, review and learn loop, which token-eater's reviews use. MIT.
 - `codex` (OpenAI): OpenAI's plugin for handing tasks and reviews to Codex. It needs a ChatGPT plan with Codex or OpenAI credits, and its stop-time review gate stays off unless you turn it on.
 - `skill-creator` (Anthropic): Anthropic's skill for writing, testing and tuning your own skills.
-- `hov-search` (hov-stack): searches past coding-agent sessions on this machine with hybrid Tantivy lexical + vector retrieval; built from `tools/hov-search` via `scripts/install-hov-search.sh` (or use `scripts/session-search.py` without Rust).
+- `hov-search` (hov-stack): searches past coding-agent sessions on this machine with hybrid Tantivy lexical + vector retrieval; built from `tools/hov-search` via `scripts/install-hov-search.sh`, which needs Rust.
 - `jeffreys-skills` (Jeffrey Emanuel): a paid skill library ($20 a month or $216 a year, no trial) and its manager, `jsm`. This repository never redistributes those skills: `/hov-setup` installs `jsm`, the login runs in the browser through `jsm login --remote`, and you choose which skills to install.
 
 ## Optional: hov-stack on omp

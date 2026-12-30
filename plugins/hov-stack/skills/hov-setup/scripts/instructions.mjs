@@ -3,8 +3,6 @@
   Writes Claude's tool instructions: <config-dir>/rules/hov-stack-tools.md, holding
   ../instructions/<offer>.md for each installed offer that has one, in offers.json order,
   then ../instructions/data-commands.md naming the bundled data commands on PATH.
-  Where session-search's timer is enabled and hov-search is not already on PATH,
-  ../instructions/session-search.md is appended as the fallback past-session search line.
   In a plugin-only install (no ./setup beside the plugin) an offer's lines are not copied: the
   file imports <offer>.md from the marketplace clone in the config dir, which Claude Code's own
   plugin updates move forward, so new wording needs no rerun of /hov-setup (#1624). An offer the
@@ -76,12 +74,6 @@ export const DATA_COMMANDS = [
   ["deep-think"],
 ];
 const DATA = "data-commands";
-// session-search (scripts/session-search.py) is not an offer: every checkout ships it, and its
-// index is worth searching only on a host whose owner turned its timer on (systemd/README.md).
-// When hov-search is not already installed on PATH, its line appears while `systemctl --user
-// enable` has linked the timer and the config dir holds the script. HOME and XDG_CONFIG_HOME are
-// read from the environment, never the password file, so a run without them reads the timer as off.
-const SESSION_SEARCH = "session-search";
 
 function stat(path) {
   try {
@@ -192,28 +184,6 @@ function dataBlock(cfg, search, leftOut, keepLines = null) {
   return { name: DATA, text: template.replace("{commands}", listed.join(", ")) };
 }
 
-// session-search's block, or null while its timer is not enabled. A timer that is on with no
-// script in the config dir is left out, with why.
-function sessionSearchBlock(cfg, leftOut) {
-  const home = process.env.HOME;
-  const xdg = process.env.XDG_CONFIG_HOME || (home ? join(home, ".config") : null);
-  if (!xdg || !stat(join(xdg, "systemd/user/timers.target.wants/session-search.timer")))
-    return null;
-  const script = join(cfg, "scripts", "session-search.py");
-  if (!realOrNull(script)) {
-    leftOut.push({ name: SESSION_SEARCH, why: `its timer is on, but ${script} is missing` });
-    return null;
-  }
-  const template = readFileSync(join(SOURCES, `${SESSION_SEARCH}.md`), "utf8").trim();
-  return { name: SESSION_SEARCH, text: template.replaceAll("{script}", shownPath(script)) };
-}
-
-// A path as a line shows it: under ~ when HOME holds it, else in full.
-function shownPath(path) {
-  const home = process.env.HOME;
-  return home && path.startsWith(home + "/") ? "~" + path.slice(home.length) : path;
-}
-
 // The blocks this config dir should get, and the installed offers left out, with why.
 // keep (--sync: the file's current text) is for Claude Code's PATH, which can be narrower
 // than the terminal's that last wrote the file: a tool this PATH does not reach (found off it,
@@ -258,11 +228,6 @@ function wanted(report, cfg, keep = null) {
       continue;
     }
     blocks.push(block);
-  }
-  // When hov-search is not already emitted on PATH, session-search's line stands in while its timer is on.
-  if (!blocks.some((b) => b.name === "hov-search")) {
-    const ss = sessionSearchBlock(cfg, leftOut);
-    if (ss) blocks.push(ss);
   }
   const data = dataBlock(cfg, search, leftOut, keepLines);
   if (data) blocks.push(data);

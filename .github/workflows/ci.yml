@@ -114,9 +114,9 @@ jobs:
           fi
           cargo test --locked --manifest-path tools/hov-search/Cargo.toml
           cargo clippy --locked --manifest-path tools/hov-search/Cargo.toml --all-targets -- -D warnings
-      # session-search.py builds and reads hov-search's index through this program. The suite
-      # jobs have no Rust build, so its tests of that skip there and run here.
-      - name: Session search on the hov-search engine
+      # session-search.py writes hov-search's index through this program. The suite jobs have
+      # no Rust build, so its tests of that skip there and run here.
+      - name: The session indexer against hov-search
         run: |
           command -v zstd >/dev/null 2>&1 || { sudo apt-get update -q && sudo apt-get install -y --no-install-recommends zstd; }
           export PATH="$HOME/.cargo/bin:$PATH"

@@ -362,9 +362,8 @@ enum Commands {
     },
 }
 
-/// Drop-in compatibility dispatch for `session-index-tantivy` backend subcommands
-/// (`build`, `update`, `remove`, `query`, `check`, `extract-lines`).
-fn maybe_run_backend_compat(args: &[String]) -> Option<i32> {
+/// The commands the indexer (`scripts/session-search.py`) calls: `build`, `update`, `remove` and `check`.
+fn maybe_run_indexer_command(args: &[String]) -> Option<i32> {
     if args.len() < 2 {
         return None;
     }
@@ -395,44 +394,6 @@ fn maybe_run_backend_compat(args: &[String]) -> Option<i32> {
                 }
             }
         }
-        "query" => {
-            if args.len() < 5 {
-                eprintln!(
-                    "usage: hov-search query <dir> <limit> <query> [--group-by session|file|doc|count]"
-                );
-                return Some(2);
-            }
-            let dir = Path::new(&args[2]);
-            let limit: usize = match args[3].parse() {
-                Ok(n) => n,
-                Err(_) => {
-                    eprintln!("invalid limit: {}", args[3]);
-                    return Some(2);
-                }
-            };
-            let q = &args[4];
-            let mut group_by = "session";
-            let mut i = 5;
-            while i < args.len() {
-                if args[i] == "--group-by" && i + 1 < args.len() {
-                    group_by = &args[i + 1];
-                    i += 2;
-                } else if let Some(val) = args[i].strip_prefix("--group-by=") {
-                    group_by = val;
-                    i += 1;
-                } else {
-                    eprintln!("unknown query option: {}", args[i]);
-                    return Some(2);
-                }
-            }
-            match index::cmd_query(dir, limit, q, group_by) {
-                Ok(()) => Some(0),
-                Err(e) => {
-                    eprintln!("hov-search: {e}");
-                    Some(1)
-                }
-            }
-        }
         "check" => {
             if args.len() < 3 {
                 eprintln!("usage: hov-search check <dir>");
@@ -446,13 +407,6 @@ fn maybe_run_backend_compat(args: &[String]) -> Option<i32> {
                 }
             }
         }
-        "extract-lines" => match evidence::cmd_extract_lines() {
-            Ok(()) => Some(0),
-            Err(e) => {
-                eprintln!("hov-search extract-lines: {e}");
-                Some(1)
-            }
-        },
         _ => None,
     }
 }
@@ -609,7 +563,7 @@ fn parse_dim(raw: &str) -> Result<usize, String> {
 
 fn main() {
     let raw_args: Vec<String> = env::args().collect();
-    if let Some(code) = maybe_run_backend_compat(&raw_args) {
+    if let Some(code) = maybe_run_indexer_command(&raw_args) {
         process::exit(code);
     }
 
