@@ -1069,9 +1069,9 @@ def aws_tags(item):
     """(owner, expires, session, name) from the tags: ours, else a plain `owner` and an `expires` date."""
     tags = {t.get("Key"): t.get("Value") for t in item.get("Tags") or []}
     owner, expires = parse_nebius_labels(tags)
-    if expires is None and _is_date(tags.get("expires")):
+    if NEBIUS_EXPIRES not in tags and _is_date(tags.get("expires")):  # a pool-expires nobody can read is no reason to go by an older date
         expires = int(datetime.strptime(tags["expires"], "%Y-%m-%d").replace(tzinfo=UTC).timestamp()) + 86400  # that day included
-    if expires is not None and not 0 < expires < 253402300800:  # 0 for "never", or milliseconds: no end that anyone meant
+    if expires is not None and not 1_600_000_000 < expires < 253402300800:  # 0 for "never", 20270115, 24 hours, milliseconds: no end that is meant
         expires = None
     return owner or tags.get("owner"), expires, parse_nebius_session(tags), tags.get("Name")
 
@@ -1130,7 +1130,7 @@ def aws_machines(venue, states, rid=None, regions=None):
             for m in (m for group in aws_read(venue, region, *ask)["Reservations"] for m in group["Instances"]):
                 owner, expires, session, _ = aws_tags(m)
                 found.append({"venue": venue["name"], "kind": "vm", "id": m["InstanceId"], "where": region, "what": f"vm {m.get('InstanceType')}",
-                              "state": m["State"]["Name"], "owner": owner, "expires": expires, "session": session,
+                              "type": m["InstanceType"], "state": m["State"]["Name"], "owner": owner, "expires": expires, "session": session,
                               "group": next((t.get("Value") for t in m.get("Tags") or [] if t.get("Key") == "aws:autoscaling:groupName"), None)})
             return found, None
         except RuntimeError as exc:
@@ -1142,11 +1142,28 @@ def aws_machines(venue, states, rid=None, regions=None):
     return [m for found, _ in answers for m in found], [e for _, e in answers if e]
 
 
+class CannotStop(RuntimeError):
+    """No later sweep could stop this machine either."""
+
+
 def aws_stop(venue, r):
-    """Stop a machine: its disks stay and go on billing, and it can be started again. Raises when AWS did not take the order."""
+    """Stop a machine: its disks stay and go on billing, and it can be started again. CannotStop when stopping would lose something
+    or AWS never does it for such a machine; RuntimeError for a failure the next sweep may not see."""
     if r["group"]:
-        raise RuntimeError(f"it is in the Auto Scaling group {r['group']}, which deletes a machine that stops: end it there by hand")
-    answer = aws_read(venue, r["where"], "ec2", "stop-instances", "--instance-ids", r["id"])
+        raise CannotStop(f"it is in the Auto Scaling group {r['group']}, which deletes a machine that stops")
+    answer = aws_read(venue, r["where"], "ec2", "describe-instance-types", "--instance-types", r["type"])
+    try:
+        wiped = answer["InstanceTypes"][0]["InstanceStorageSupported"]
+    except (LookupError, TypeError) as exc:
+        raise RuntimeError(f"AWS did not say whether a {r['type']} has disks of its own ({type(exc).__name__}: {exc})") from exc
+    if wiped is not False:
+        raise CannotStop(f"a {r['type']} has disks of its own, and AWS wipes them when the machine stops")
+    try:
+        answer = aws_read(venue, r["where"], "ec2", "stop-instances", "--instance-ids", r["id"])
+    except RuntimeError as exc:
+        if re.search(r"\((UnsupportedOperation|OperationNotPermitted)\)", str(exc)):  # a one-time Spot machine; stop protection
+            raise CannotStop(str(exc)) from exc
+        raise
     try:
         state = next(x["CurrentState"]["Name"] for x in answer["StoppingInstances"] if x["InstanceId"] == r["id"])
     except (LookupError, TypeError, StopIteration) as exc:
@@ -1196,7 +1213,7 @@ def aws_resources(venue):
                             spot = " Spot" if m.get("InstanceLifecycle") == "spot" else ""
                             state = (m.get("State") or {}).get("Name")
                             made = row("vm", region, m, m["InstanceId"], f"vm {m.get('InstanceType')}{spot}", state, m.get("LaunchTime"))
-                            made["ends_late"] = aws_ends_late(state, made["expires"])
+                            made["ends_late"] = bool(venue.get("stop_expired")) and aws_ends_late(state, made["expires"])
                             if state == "running":
                                 running.append((made, ex.submit(ask, aws_rate, region, m), ex.submit(ask, aws_cpu, region, m)))
                 except (LookupError, TypeError, AttributeError) as exc:  # one odd row must not hide the other venues
@@ -2757,7 +2774,7 @@ def cmd_ls(args):
 
 def aws_tag_text(owner, expires, session=None):
     """For `aws ec2 run-instances --tag-specifications`: the same tags on the machine and on its disks."""
-    tags = [dict(zip(("Key", "Value"), t.split("=", 1), strict=True)) for t in azure_tags(owner, expires, session)]
+    tags = [{"Key": key, "Value": value} for key, _, value in (t.partition("=") for t in azure_tags(owner, expires, session))]
     return json.dumps([{"ResourceType": kind, "Tags": tags} for kind in ("instance", "volume")], separators=(",", ":"))
 
 
@@ -2866,6 +2883,8 @@ def _label_modal(venue, args, owner, expires):
 
 
 def _label_aws(venue, args, owner, expires):
+    if not re.fullmatch(r"i-\w+", args.id):
+        return 1, None, f"label failed: {args.id!r} is no machine's id (i-0123abcd...)"
     try:
         found, errors = aws_machines(venue, AWS_LIVE, args.id)
     except RuntimeError as exc:
@@ -2878,6 +2897,11 @@ def _label_aws(venue, args, owner, expires):
                                            *("Key={},Value={}".format(*t.split("=", 1)) for t in tags), "--region", m["where"]])
     if rc != 0:
         return 1, None, f"label failed: {last_line(err) or last_line(out) or f'exit {rc}'}"
+    for _ in range(5):  # AWS can show the old tag for a moment, and a sweep that waits for this lock would go by it
+        seen, _ = aws_machines(venue, AWS_LIVE, args.id, [m["where"]])
+        if not seen or seen[0]["expires"] == expires:
+            break
+        time.sleep(LOOK_GAP / 20)
     return 0, m["session"], None
 
 
@@ -3094,9 +3118,13 @@ def tell_idle(rows, venues, send=False):
                 f"read it, and in two more looks {LOOK_GAP:g} seconds apart just now. If its next work starts within minutes, leave it. "
                 f"If not, bring home what is only there and end it: vastai destroy instance {r['id']} -y. This message is automatic "
                 "and needs no answer."))
-        if stored:  # else the next sweep tries again
-            spells[r["spell"]]["told"] = t
-            keep()
+        spell = spells[r["spell"]]
+        if stored:
+            spell["told"] = t
+        elif spell.get("unsent"):  # this sweep and the one before it
+            errors.append(f"no message could be sent about {what} at two sweeps in a row: {unread}")
+        spell["unsent"] = not stored  # then the next sweep tries again
+        keep()
         r["told"], r["untold"] = unread is None, unread and f"idle since {since}, and nobody was told: {unread}"
     return idle, errors
 
@@ -3129,15 +3157,19 @@ def recorded_use(dates):
             for owner, o in sorted(owners.items(), key=lambda i: -i[1]["paid"])]
 
 
-def stop_expired(venues, only, grace, apply):
-    """(what was done, errors). On the venues with "stop_expired", a running machine `grace` past its own end is stopped, never deleted:
-    its disks stay. Until 2026-12-30 such a machine ran until someone looked, and one had an end eight days off."""
-    did, errors = {k: [] for k in ("past", "in_grace", "stopped", "kept", "failed", "unlabelled", "ends_late")}, []
+ODD = (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError, UsageError)  # UsageError: another run holds the lock
+
+
+def stop_expired(did, venues, only, grace, apply):
+    """Errors; `did` gets what was found and done, so that a fault halfway hides nothing. On the venues with "stop_expired", a running
+    machine `grace` past its own end is stopped, never deleted: its disks stay. Until 2026-12-30 such a machine ran until someone
+    looked, and one had an end eight days off."""
+    errors, orders = [], 0
     for v in stop_venues(venues, only):
         try:
             rows, failed = aws_machines(v, "running")
-        except RuntimeError as exc:
-            rows, failed = [], [str(exc)]
+        except ODD as exc:
+            rows, failed = [], [str(exc) or type(exc).__name__]
         errors += [f"{v['name']}: {e}" for e in failed]
         for r in rows:
             if r["owner"] is None or r["expires"] is None:
@@ -3152,6 +3184,9 @@ def stop_expired(venues, only, grace, apply):
             did["past"].append(r)
             if not apply:
                 continue
+            if orders:
+                time.sleep(0.5)  # as between two deletes: room for `label`
+            orders += 1
             try:
                 with label_lock():  # as for a delete: only what is still past its end when it is read again
                     current, failed = aws_machines(v, "running", r["id"], [r["where"]])
@@ -3164,34 +3199,63 @@ def stop_expired(venues, only, grace, apply):
                     else:
                         aws_stop(v, current[0])
                         did["stopped"].append(r)
-            except (RuntimeError, UsageError) as exc:  # UsageError: another run holds the lock
-                did["failed"].append({**r, "result": str(exc)})
-    return did, errors
+            except CannotStop as exc:
+                did["cannot"].append({**r, "result": str(exc)})
+            except ODD as exc:
+                did["failed"].append({**r, "result": str(exc) or type(exc).__name__})
+    return errors
 
 
-def tell_late(rows):
-    """Tell each chat, once for each end it set, that its machine ends more than a day from now. Nothing else would stop a forgotten one."""
-    kept = sets.root().parent / "late.json"
+def tell_ends(did, send):
+    """Errors. A machine past its end that cannot be stopped bills until a person ends it: that is an error, which raises the timer's
+    alert, once a day and not at every sweep. With `send`, its chat hears that often too, and the chat of a machine that ends more than
+    a day from now hears once for each end it set: until then nothing would stop a forgotten one."""
+    kept, t, errors = sets.root().parent / "aws-ends.json", int(now()), []
     try:
-        told = json.loads(kept.read_text(encoding="utf-8"))
-        told = {k: e for k, e in told.items() if _reading(e) and e > now()}
+        before = json.loads(kept.read_text(encoding="utf-8")).items()
     except (OSError, ValueError, AttributeError):
-        told = {}
-    for r in rows:
-        key = f"{r['venue']} {r['id']}"
-        if not r["session"] or told.get(key) == r["expires"]:
+        before = ()
+    said = {k: m for k, m in before if isinstance(m, dict) and _reading(m.get("at")) and (t - m["at"] < 7 * 86400 or (m.get("end") or 0) > t)}
+
+    def keep():
+        try:
+            sets.write_json(kept, said)
+        except OSError as exc:
+            errors.append(f"{kept} cannot be written, so no chat is told of an AWS machine's end: {exc}")
+            return False
+        return True
+    for kind, r in [("cannot", r) for r in did["cannot"]] + [("late", r) for r in did["ends_late"]]:
+        key, tell = f"{kind} {r['venue']} {r['id']}", send and r["session"]
+        last = said.get(key) or {}
+        if last.get("end") == r["expires"] and (kind == "late" or t - last["at"] < 86400) or kind == "late" and not tell:
             continue
-        owner = r["owner"] if OWNER.fullmatch(r["owner"]) else "NAME"
-        stored, unread = tell_chat(r["session"], f"Your machine {r['id']} ends only in {span(r['expires'] - now())}", (
-            f"Your machine {r['venue']} {r['id']} ({r['what']}, {r['where']}, owner {r['owner']}) is labelled to end at {iso(r['expires'])}, "
-            f"{span(r['expires'] - now())} from now. The clean-up stops a machine soon after its own end and not before, so if this one is "
-            "forgotten it bills until then. If its work ends sooner, set the end you expect, and move it again when you need longer: "
-            f"compute-pool label {r['venue']} {r['id']} --owner {owner} --ttl 12h. If it needs all that time, leave it. "
-            "This message is automatic, comes once for each end you set, and needs no answer."))
+        said[key] = {"end": r["expires"], "at": t}
+        written = keep()  # first, or a full disk would send it at every sweep
+        name, owner = f"{r['venue']} {r['id']}", r["owner"] if OWNER.fullmatch(r["owner"]) else "NAME"
+        if kind == "cannot":
+            errors.append(f"{name} ({r['what']}, owner {r['owner']}) is past its end and still bills, and nothing here can stop it: {r['result']}")
+        if not (tell and written):
+            continue
+        what = f"Your machine {name} ({r['what']}, {r['where']}, owner {r['owner']})"
+        move = f"compute-pool label {name} --owner {owner} --ttl 12h"
+        if kind == "cannot":
+            subject, text = f"Your machine {r['id']} is past its end and still bills", (
+                f"{what} was to end at {iso(r['expires'])}. It still runs and bills, and the clean-up cannot stop it: {r['result']}. Bring home "
+                f"what is only there and end it yourself, or set a new end: {move}. This message is automatic, comes once a day while it lasts, and needs no answer.")
+        else:
+            subject, text = f"Your machine {r['id']} ends only in {span(r['expires'] - t)}", (
+                f"{what} is labelled to end at {iso(r['expires'])}, {span(r['expires'] - t)} from now. The clean-up stops a machine soon after "
+                "its own end and not before, so if this one is forgotten it bills until then. If its work ends sooner, set the end you expect, "
+                f"and move it again when you need longer: {move}. If it needs all that time, leave it. This message is automatic, comes once "
+                "for each end you set, and needs no answer.")
+        stored, unread = tell_chat(r["session"], subject, text)
         r["told"], r["untold"] = unread is None, unread and f"nobody was told: {unread}"
-        if stored:
-            told[key] = r["expires"]
-            sets.write_json(kept, told)
+        if not stored:  # the next sweep tries again, and says so if it cannot send either
+            if last.get("unsent"):
+                errors.append(f"no message could be sent about {name} at two sweeps in a row: {unread}")
+            said[key] = {"end": None, "at": t, "unsent": True}
+            keep()
+    return errors
 
 
 def cmd_sweep(args):
@@ -3245,15 +3309,13 @@ def cmd_sweep(args):
                 rc, out, err = del_fn(v, r)
             (report["destroyed"] if rc == 0 else report["failed"]).append(
                 {**r, "result": "ok" if rc == 0 else (last_line(err) or last_line(out) or f"exit {rc}")})
-    report["stops"] = {}
+    stops = report["stops"] = {k: [] for k in ("past", "in_grace", "stopped", "kept", "failed", "cannot", "unlabelled", "ends_late")}
     try:
-        report["stops"], failed = stop_expired(venues, args.venue, grace, args.apply)
-        errors += failed
-        if args.apply and args.tell_idle:
-            tell_late(report["stops"]["ends_late"])
-    except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError) as exc:  # what was destroyed must still be reported
-        errors.append(f"machines that are only stopped could not be looked at: {type(exc).__name__}: {exc}")
-    stops = {k: report["stops"].get(k, []) for k in ("past", "in_grace", "stopped", "kept", "failed", "unlabelled", "ends_late")}
+        errors += stop_expired(stops, venues, args.venue, grace, args.apply)
+        if args.apply:
+            errors += tell_ends(stops, send=args.tell_idle)
+    except ODD as exc:  # what was destroyed must still be reported
+        errors.append(f"machines that are only stopped could not all be looked at: {type(exc).__name__}: {exc}")
     # after the deletes: reading a bill can take minutes, and must not hold one up
     report["credit_low"] = []
     try:
@@ -3305,6 +3367,9 @@ def cmd_sweep(args):
             print(f"left running: {r['venue']} {r['kind']} {r['id']}: {r['result']}")
         for r in stops["failed"]:
             print(f"FAILED to stop {r['venue']} {r['kind']} {r['id']}, which still bills: {r['result']}", file=sys.stderr)
+        for r in stops["cannot"]:
+            print(f"CANNOT be stopped from here, and still bills: {r['venue']} {r['kind']} {r['id']} ({r['what']}, {r['where']}, owner {r['owner']}, "
+                  f"expired {iso(r['expires'])}): {r['result']}. End it by hand" + (f", told chat {r['session']}" if r.get("told") else f", {r['untold']}" if r.get("untold") else ""))
         for r in stops["unlabelled"]:
             print(f"left alone, no owner/expiry label: {r['venue']} {r['kind']} {r['id']} ({r['what']}, {r['where']}, running); "
                   "label it with `compute-pool label` or stop it by hand")
