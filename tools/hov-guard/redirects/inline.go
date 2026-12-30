@@ -301,7 +301,7 @@ func outside(code string, python bool, what *regexp.Regexp, each func(start, end
 	}
 }
 
-var quoteMark = regexp.MustCompile("^\\?\\\\?[\"'`]")
+var quoteMark = regexp.MustCompile("^\\?\\\\?[\"'`](?:[\\s;,)\\]}]|$)")
 
 // skipped gives the end of the comment, the quoted text or the JavaScript pattern that
 // starts at i, or i when none does.
@@ -314,19 +314,19 @@ func skipped(code string, i int, python bool) int {
 	}
 	rest := code[i:]
 	switch q := rest[0]; {
-	case python && q == '#', !python && strings.HasPrefix(rest, "//"):
+	case python && q == '#' && !strings.HasPrefix(rest, "#{"), !python && strings.HasPrefix(rest, "//"):
 		return until(i, "\n")
 	case !python && strings.HasPrefix(rest, "/*"):
 		return until(i+2, "*/")
 	case python && q == '?' && i > 0 && strings.IndexByte(" (,=", code[i-1]) >= 0 && quoteMark.MatchString(rest): // Ruby's ?"
-		return i + len(quoteMark.FindString(rest))
+		return i + len(strings.TrimRight(quoteMark.FindString(rest), " \t\n;,)]}"))
 	case q == '/':
 		// After a value it divides. Anywhere else it starts a pattern, which can hold
 		// what looks like a comment or a quote.
 		before := strings.TrimRight(code[max(0, i-64):i], " \t\n")
 		starts := "(,=:[!&|?{};>+"
 		if python {
-			starts = "(,=~" // in Ruby and Perl
+			starts = "(,=~[&|!{;" // in Ruby and Perl
 		}
 		if before == "" && python || before != "" && !strings.ContainsRune(starts, rune(before[len(before)-1])) && (python || !strings.HasSuffix(before, "return")) {
 			return i

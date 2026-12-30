@@ -139,28 +139,30 @@ func spliced(code string, hash bool) string {
 			i++
 			continue
 		}
-		var has *regexp.Regexp
-		switch letter := i > 0 && code[i-1]|0x20 == 'f'; {
-		case hash && letter && (code[i] == '"' || code[i] == '\''):
-			has = codeInBraces
+		has := "" // what code starts with in a text of this kind
+		before := strings.ToLower(code[max(0, i-2):i])
+		switch marked := strings.HasSuffix(before, "f") || strings.HasSuffix(before, "fr"); {
+		case hash && marked && (code[i] == '"' || code[i] == '\''):
+			has = "{"
 		case hash && code[i] == '"' && !strings.HasPrefix(code[i:], `"""`):
-			has = codeAfterHash
+			has = "#{"
 		case !hash && code[i] == '`':
-			has = codeAfterDollar
+			has = "${"
 		}
-		if has != nil {
-			for _, m := range has.FindAllStringSubmatch(code[i:end], 50) {
-				all.WriteString("\n" + m[1])
+		for from := i; has != ""; {
+			at := strings.Index(code[from:end], has)
+			if at < 0 {
+				break
+			}
+			from += at + len(has)
+			if inner := expression(code[from:end], hash); strings.ContainsAny(inner, ".(") {
+				all.WriteString("\n" + inner)
 			}
 		}
 		i = end
 	}
 	return all.String()
 }
-
-const aCall = `\{([^{}]*[\w)][.(][^{}]*)\}`
-
-var codeInBraces, codeAfterHash, codeAfterDollar = regexp.MustCompile(aCall), regexp.MustCompile(`#` + aCall), regexp.MustCompile(`\$` + aCall)
 
 // bareText takes the quotes off a text.
 func bareText(text string) (string, bool) {

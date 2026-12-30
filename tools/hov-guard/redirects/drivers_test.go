@@ -149,6 +149,11 @@ func TestDecideDrivers(t *testing.T) {
 		"P='psql -h db.example.com -U postgres'; $P -f supabase/migrations/001.sql":                                                             ruleDatabase,
 		"psql -h /tmp/pg -f supabase/migrations/001.sql":                                                                                        "",
 		`A="aws ec2 --profile ops --region us-east-1"; $A delete-snapshot --snapshot-id snap-1`:                                                 "infrastructure",
+		rail + `'flag = x ?"--all" : ""; User.delete_all'`:                                                                                      ruleDatabase,
+		rail + "'x = name[/\"/]; User.delete_all'":                                                                                              ruleDatabase,
+		rail + `'puts "n=#{User.all.each { |u| u.destroy }.size}"'`:                                                                             ruleDatabase,
+		rail + `'puts %(gone #{User.delete_all})'`:                                                                                              ruleDatabase,
+		"python manage.py shell -c 'print(fr\"{User.objects.all().delete()}\")' --settings=shop.settings.production":                            ruleDatabase,
 		// Only looked at.
 		"node --check wipe.js":                  "",
 		"node -c wipe.js":                       "",
