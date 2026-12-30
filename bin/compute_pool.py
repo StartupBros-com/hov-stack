@@ -375,7 +375,9 @@ THREADS_CMD = ("awk '/^some/{sub(\"avg60=\",\"\",$3); printf \"wait %.2f \",$3}'
                "n() { awk 'NR>2&&$1!~/^lo/{sub(\":\",\" \");s+=$2+$10}END{printf \"%.0f\",s}' /proc/net/dev 2>/dev/null; }; "
                "p=$(n); a=$(c); sleep 3; b=$(c); q=$(n); echo \"$p $q\" | awk 'NF==2{printf \"net %.2f \",($2-$1)/3e6}'; "
                "echo \"$a $b\" | awk 'NF==2{printf \"threads %.1f gpu \",($2-$1)/3e6}'; "
-               "nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1")
+               # the busiest card; one that holds under 64 MiB does nothing, whatever it reads (compute_runner.py, gpus)
+               "nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits 2>/dev/null | "
+               "awk -F, '$1!~/^ *[0-9]+ *$/{e=1;print;exit} {v=$2~/^ *[0-9]+ *$/&&$2+0<64?0:$1+0; if(v>=m)m=v; n=1} END{if(n&&!e)print m+0}'")
 # A machine that is sent its data, or fetches a model, does its job with hardly a thread: 128 MB/s on one, and at most 0.02 on
 # seven others (2026-12-29).
 MOVING = 0.2
@@ -414,12 +416,14 @@ def nothing_done(said):
 
 
 def _look_inside(r):
-    """True when vast's reading of a running rental is missing, or says that much of what it costs is unused. It is often
+    """True when vast's reading of a running rental is missing, or says that much of what it costs is unused, or that its
+    card works without a program to feed it (75% on 2026-12-30, on a machine where nothing ran). It is often
     wrong: on 2026-12-27 it was 0% CPU for three machines whose 208 and 384 threads were all busy."""
     if r["state"] != "running":
         return False
     cores, cpu = r.get("cpu_cores_effective"), r.get("cpu_util")
     return bool(r.get("load_unreported") or r["idle_now"]
+                or (r["gpu_util"] and cores and cpu is not None and cpu * cores < 50)
                 or (r["gpu_util"] == 0 and cores and cores >= MANY_CORES and cpu is not None and cpu < MOST_THREADS * 100))
 
 

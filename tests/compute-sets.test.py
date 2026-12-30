@@ -1034,6 +1034,20 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         p = subprocess.run([self.dir / "bin/ssh", "-F", config, "s-1", "cat notes"], env=self.env, capture_output=True, text=True)
         self.assertEqual(p.stdout, "mine\n")
 
+    def test_a_card_that_reads_100_and_holds_nothing_does_not_keep_a_machine(self):
+        # 2026-12-30: three of four RTX 5090 read 100% for as long as we looked, 2 MiB in use, no program running
+        self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m", "--detach")
+        host = self.until(lambda: next((self.dir / "hosts").glob("h*/bin/nvidia-smi"), None), "a machine")
+
+        def card(held):
+            host.write_text(f'#!/bin/sh\ncase "$*" in *memory.used*) echo "100, {held}";; *) echo 100;; esac\n')
+        card(578)
+        self.until(lambda: self.having("ready"), "ready")
+        time.sleep(4)
+        self.assertEqual(self.state()["state"], "ready", "a card at work keeps it")
+        card(2)
+        self.until(lambda: self.state()["state"] == "stopped", "stopped for idling")
+
     def test_a_working_machine_is_not_idle(self):
         self.cli("up", "s", "--gpu", "RTX_5090", "--idle", "1m")
         config = self.dir / "state/compute-pool/sets/s/ssh"

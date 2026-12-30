@@ -32,6 +32,7 @@ QUIET_IDLE = 3600        # nobody called for this long and nothing runs: stop
 QUIET_BUSY = 6 * 3600    # nobody called for this long, whatever runs: stop
 RESTARTS = 3             # times a unit is started again after dying with its machine
 BUSY_CORES = 0.5
+CARD_EMPTY = 64          # MiB in use on a card; a program that computes on one holds hundreds
 BUSY_BYTES = 50000       # a second, over the network
 
 
@@ -147,15 +148,21 @@ def net_bytes():
 
 
 def gpus():
-    """The load of each card, in percent; [] without a card."""
+    """The load of each card, in percent; [] without a card. A card that holds next to nothing does nothing: on 2026-12-30
+    three of a machine's four read 100% for as long as we looked, with 2 MiB in use and no program running."""
     try:
-        out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+        out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"],
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return []
     if out.returncode:
         return []
-    return [int(x) if x.strip().isdigit() else 0 for x in out.stdout.decode().split("\n") if x.strip()]
+    loads = []
+    for line in out.stdout.decode().split("\n"):
+        if line.strip():
+            load, _, held = (x.strip() for x in line.partition(","))
+            loads.append(int(load) if load.isdigit() and not (held.isdigit() and int(held) < CARD_EMPTY) else 0)
+    return loads
 
 
 def image_env():
