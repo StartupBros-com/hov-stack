@@ -872,6 +872,7 @@ class Keeper:
                 self.rsync("--partial", f"{kit}/", f"{host}:kit/")
         for uid in ask.pop("saved"):
             self.rsync("--mkpath", f"{self.out}/.saves/{uid}/", f"{host}:.pool/held/{uid}/")
+        as_of = time.time()  # what is copied home below can take many minutes
         reply = plain(json.loads(self.ssh(k, "python3 .pool/runner.py sync", json.dumps(ask))))
         try:  # only names we gave out: the machine's own would be paths here
             done = [u for u, _, _ in reply["done"] if u in units]
@@ -889,7 +890,7 @@ class Keeper:
                     self.rsync("--force", f"{host}:.pool/work/{uid}/", f"{self.out}/.saves/{uid}/", only=["save/"])  # a folder, a link to one, or a file
         except (NotKept, OSError) as exc:
             reply["not_kept"] = str(exc)[:300]
-        return {**reply, "digest": digest}
+        return {**reply, "digest": digest, "as_of": as_of}
 
     def call(self):
         """Take in the visits that ended, and send out the next ones."""
@@ -929,8 +930,10 @@ class Keeper:
 
     def hear(self, k, m, reply):
         t = time.time()
+        since = m.get("since", {}) if m["phase"] == "ready" else {}
         m.update(called=t, digest=reply["digest"], slots=reply["slots"], cores=reply["cores"], gpus=reply["gpus"], free_gb=reply["free_gb"],
-                 idle=reply["idle"] * RUSH, heard=t, queued=reply["queued"], running=[u for u, _ in reply["running"]])
+                 idle=reply["idle"] * RUSH, heard=t, as_of=reply["as_of"], queued=reply["queued"], running=[u for u, _ in reply["running"]])
+        m["since"] = {u: since.get(u, m["as_of"]) for u in m["queued"]}  # when each was first seen in line
         m["longest"] = max([s for _, s in reply["running"]], default=0)
         m["forget"] = []
         if m["phase"] == "ready" and not (self.units and self.left) and t - m.get("ready_at", t) > WORTH / RUSH:
@@ -990,6 +993,7 @@ class Keeper:
             self.pending.remove(uid)
         if rc == 0:
             self.good.add(uid)
+            self.bad.discard(uid)  # its other copy failed, on a machine it was moved to
             if seconds is not None:
                 self.st["seconds"][m["model"]] = [*self.st["seconds"].get(m["model"], []), seconds][-50:]
             shutil.rmtree(self.out / ".saves" / uid, ignore_errors=True)
@@ -1021,6 +1025,30 @@ class Keeper:
             self.pending.remove(uid)
             self.st["on"][uid] = k
             room -= 1
+        moved = self.waiting(k, to_move=True)[:max(0, slots - len(self.on(k)))]
+        for uid in moved:
+            self.st["on"][uid] = k  # the machine it waits on is told to drop it at its next visit
+        if moved:
+            self.log(f"{self.alias(k)} takes {len(moved)} unit{'s' * (len(moved) > 1)} that waited on another machine")
+
+    def waiting(self, k, to_move=False):
+        """Units in line on other machines, for a machine that has run out. A list whose median is short and whose longest
+        units are not leaves one machine with a long line (2026-12-29: 117 units behind 92, beside 180 free threads).
+        `to_move`: only those that will not have begun by now, for one that has is stopped there and starts anew here."""
+        me = self.machines[k]
+        if self.pending or me.get("silent") or not me.get("slots") or self.st.get("not_kept") or self.st.get("finishing") or self.st.get("dry"):
+            return []
+        lines = []
+        for i, o in self.having("ready"):
+            line = [u for u in o.get("queued", []) if self.st["on"].get(u) == i]
+            starts = max(0, (o.get("slots") or 0) - len(o.get("running", [])))  # these had only just arrived and start by themselves
+            line = [u for u in line[starts:][::-1] if u != me.get("last_bad")]
+            if to_move:
+                seen, since = o.get("as_of", 0), o.get("since", {})  # 5 s: the machine starts units at its own pace, in tests too
+                line = [u for u in line if seen - since.get(u, seen) >= 5] if time.time() - seen <= 60 / RUSH else []
+            if i != k and not o.get("silent"):
+                lines.append(line)
+        return [u for line in sorted(lines, key=len, reverse=True) for u in line]
 
     def watch(self):
         """Machines that never came up, went silent, were cut off, or have nothing to do."""
@@ -1103,7 +1131,8 @@ class Keeper:
                     self.end(k, "no answer for 24 h" if m.get("hushed") else "stopped for 24 h")
             elif unkept and m["phase"] == "ready" and t - unkept["since"] > HOME_LIMIT / RUSH and not m.get("running") and not m.get("queued"):
                 m["holds"] = self.put_down(k, f"results cannot be written here ({unkept['why']}), and are still on it")
-            elif m["phase"] == "ready" and not m.get("silent") and not self.on(k) and (not self.pending or dry and not (m.get("holds") or unkept)):
+            elif (m["phase"] == "ready" and not m.get("silent") and not self.on(k) and (not self.pending or dry and not (m.get("holds") or unkept))
+                  and not self.waiting(k)):
                 rested = min(m.get("idle", 0), (t - self.spec["wake"]) * RUSH)
                 if self.spec.get("once") and self.units:
                     self.end(k, "nothing left for it to do")

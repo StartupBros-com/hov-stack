@@ -301,6 +301,8 @@ func outside(code string, python bool, what *regexp.Regexp, each func(start, end
 	}
 }
 
+var quoteMark = regexp.MustCompile("^\\?\\\\?[\"'`](?:[\\s;,)\\]}]|$)")
+
 // skipped gives the end of the comment, the quoted text or the JavaScript pattern that
 // starts at i, or i when none does.
 func skipped(code string, i int, python bool) int {
@@ -312,15 +314,21 @@ func skipped(code string, i int, python bool) int {
 	}
 	rest := code[i:]
 	switch q := rest[0]; {
-	case python && q == '#', !python && strings.HasPrefix(rest, "//"):
+	case python && q == '#' && !strings.HasPrefix(rest, "#{"), !python && strings.HasPrefix(rest, "//"):
 		return until(i, "\n")
 	case !python && strings.HasPrefix(rest, "/*"):
 		return until(i+2, "*/")
-	case !python && q == '/':
+	case python && q == '?' && i > 0 && strings.IndexByte(" (,=", code[i-1]) >= 0 && quoteMark.MatchString(rest): // Ruby's ?"
+		return i + len(strings.TrimRight(quoteMark.FindString(rest), " \t\n;,)]}"))
+	case q == '/':
 		// After a value it divides. Anywhere else it starts a pattern, which can hold
 		// what looks like a comment or a quote.
 		before := strings.TrimRight(code[max(0, i-64):i], " \t\n")
-		if before != "" && !strings.ContainsRune("(,=:[!&|?{};>+", rune(before[len(before)-1])) && !strings.HasSuffix(before, "return") {
+		starts := "(,=:[!&|?{};>+"
+		if python {
+			starts = "(,=~[&|!{;" // in Ruby and Perl
+		}
+		if before == "" && python || before != "" && !strings.ContainsRune(starts, rune(before[len(before)-1])) && (python || !strings.HasSuffix(before, "return")) {
 			return i
 		}
 		for j, class := i+1, false; j < len(code) && code[j] != '\n'; j++ {
@@ -355,8 +363,11 @@ func skipped(code string, i int, python bool) int {
 
 // arguments splits what follows an opening bracket, up to the one that closes it. It
 // gives nothing when that is not in the next few lines.
-func arguments(code string, python bool) (args []string) {
-	code = code[:min(len(code), 4096)]
+func arguments(code string, python bool) []string { return argumentsIn(code, python, 4096) }
+
+// argumentsIn looks for that bracket in the first so many characters.
+func argumentsIn(code string, python bool, most int) (args []string) {
+	code = code[:min(len(code), most)]
 	depth, from := 0, 0
 	for i := 0; i < len(code); {
 		if end := skipped(code, i, python); end > i {

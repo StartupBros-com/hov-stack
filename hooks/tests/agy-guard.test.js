@@ -125,7 +125,10 @@ test('files Git does not hold are copied before a command that is allowed, and o
   fs.writeFileSync(decide1, `#!/bin/sh
 case "$1" in
   --keep) cat >> '${seen}'; exit 3 ;;
-  *) echo '{"decision":"deny","rule":"home","message":"no"}' ;;
+  *) case "$(cat)" in
+    *'rm -rf'*) echo '{"decision":"deny","rule":"home","message":"no"}' ;;
+    *) echo '{"decision":"allow"}' ;;
+  esac ;;
 esac
 `, { mode: 0o755 });
   const on = { ...BASE, HOV_GUARD_DECIDE: decide1 };

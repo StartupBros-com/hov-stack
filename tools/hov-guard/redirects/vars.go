@@ -394,15 +394,17 @@ func (d *decider) set(assigns []*syntax.Assign, sh *shell) {
 			d.meant(d.filled(a.Value, sh))
 			continue
 		}
-		name, value := a.Name.Value, ""
+		name, value, line := a.Name.Value, "", ""
 		if d.steady(name) && a.Value != nil {
 			if text, ok := d.path(unslashed(d.filled(a.Value, sh).Parts)); ok && plainValue.MatchString(text) {
 				value = text
+			} else if ok && plainLine.MatchString(text) {
+				line = text
 			} else if makesFolder(a.Value) {
 				value = madeHere
 			}
 		}
-		if held, ok := sh.vars[name]; ok && held == value {
+		if held, ok := sh.vars[name]; ok && held == value && line == sh.vars["$"+name] {
 			continue
 		}
 		sh.vars = maps.Clone(sh.vars) // a subshell shares it until it sets one of its own
@@ -410,7 +412,30 @@ func (d *decider) set(assigns []*syntax.Assign, sh *shell) {
 			sh.vars = map[string]string{}
 		}
 		sh.vars[name] = value // "" is a value nobody knows
+		if line != "" || sh.vars["$"+name] != "" {
+			sh.vars["$"+name] = line // several words, for spread
+		}
 	}
+}
+
+// plainLine is a program with its first options, as in P='psql -h db.example.com'; $P -c ...
+var plainLine = regexp.MustCompile(`^[A-Za-z0-9_./-]+(?: [A-Za-z0-9_./+:@%,=-]+)+$`)
+
+// spread puts such a line where its variable starts a command: outside quotes, the shell
+// makes words of it.
+func (d *decider) spread(args []*syntax.Word, sh *shell) []*syntax.Word {
+	if len(args) == 0 || len(args[0].Parts) != 1 {
+		return args
+	}
+	p, ok := args[0].Parts[0].(*syntax.ParamExp)
+	if !ok || !plainParam(p, p.Param.Value) || !d.steady(p.Param.Value) || sh.vars["$"+p.Param.Value] == "" {
+		return args
+	}
+	var words []*syntax.Word
+	for _, text := range strings.Fields(sh.vars["$"+p.Param.Value]) {
+		words = append(words, &syntax.Word{Parts: []syntax.WordPart{&syntax.Lit{ValuePos: args[0].Pos(), ValueEnd: args[0].End(), Value: text}}})
+	}
+	return append(words, args[1:]...)
 }
 
 // agreed gives what is still known after a part of the script that may not have run.
@@ -433,6 +458,10 @@ func (sh *shell) forget(part syntax.Node) {
 		if a, ok := node.(*syntax.Assign); ok && a.Name != nil && sh.vars[a.Name.Value] != "" {
 			sh.vars = maps.Clone(sh.vars)
 			sh.vars[a.Name.Value] = ""
+		}
+		if a, ok := node.(*syntax.Assign); ok && a.Name != nil && sh.vars["$"+a.Name.Value] != "" {
+			sh.vars = maps.Clone(sh.vars)
+			sh.vars["$"+a.Name.Value] = ""
 		}
 		return true
 	})

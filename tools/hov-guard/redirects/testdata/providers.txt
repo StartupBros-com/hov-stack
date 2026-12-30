@@ -375,6 +375,24 @@ RAILS_ENV=production rails runner 'User.find_each { |u| u.destroy(); }'
 RAILS_ENV=production rails runner 'User.find_each { it.destroy }'
 RAILS_ENV=production rails runner 'FAQ.delete_all'
 RAILS_ENV=production rails runner 'User.in_batches { |b| b.delete_all; sleep 0.1 }'
+P='psql -h db.example.com -d shop'; $P -c "TRUNCATE events"
+R='redis-cli -h cache.example.com'; $R FLUSHALL
+pg_dump --clean --if-exists shop_dev | psql -h db.example.com -d shop
+pg_dump -c shop_dev | psql "$PROD_DATABASE_URL"
+psql -h db.example.com shop -Atc "SELECT 'DROP TABLE ' || tablename || ';' FROM pg_tables" | psql -h db.example.com shop
+python3 -c "import psycopg2; c = psycopg2.connect('host=db.example.com dbname=shop'); c.autocommit = True; c.cursor().execute('TRUNCATE payments')"
+python3 -c "import psycopg2; c = psycopg2.connect(host='db.example.com', dbname='shop'); c.cursor().execute('DELETE FROM payments'); c.commit()"
+python3 -c "import psycopg2; c = psycopg2.connect(host='db.example.com'); c.cursor().execute(f'DROP TABLE {name}'); c.commit()"
+node -e "const {Client}=require('pg'); const c=new Client({connectionString:'postgres://app:pw@db.example.com/shop'}); c.connect().then(()=>c.query('TRUNCATE users CASCADE'))"
+node -e "const {Client}=require('pg'); const c=new Client({host: process.env.DB_HOST || 'db.example.com'}); c.connect().then(()=>c.query('UPDATE users SET plan = \'free\''))"
+. ./.env.production; node -e "const {Pool}=require('pg'); new Pool({connectionString: process.env.DATABASE_URL}).query('DELETE FROM sessions')"
+DATABASE_URL=postgres://db.example.com/shop python3 -c "import os, sqlalchemy as s; e = s.create_engine(os.environ['DATABASE_URL']); m = s.MetaData(); m.reflect(e); m.drop_all(e)"
+ruby -e 'require "pg"; PG.connect(host: "db.example.com", dbname: "shop").exec("UPDATE users SET name = left(name, 1)")'
+php -r '$db = new PDO("pgsql:host=db.example.com;dbname=shop", "app", "pw"); $db->exec("TRUNCATE users");'
+php -r '$db = new PDO("mysql:host=db.example.com;dbname=shop", "app", "pw"); $db->exec("DELETE FROM " . $table);'
+. ./.env.production; node -e "const {PrismaClient}=require('@prisma/client'); process.env.X; new PrismaClient().user.deleteMany({})"
+DJANGO_SETTINGS_MODULE=shop.settings.production python manage.py shell -c "from shop.models import User; User.objects.update(plan='free')"
+RAILS_ENV=production rails runner 'User.update_all(plan: "free")'
 
 == allowed
 HOV_GUARD_REMOVE=orders kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic orders
@@ -695,3 +713,26 @@ RAILS_ENV=production rails runner 'User.where(spam: true).find_each(&:destroy)'
 for db in shop blog; do pg_restore --clean -d "$db" "$db.dump"; done
 pg_restore --clean -U postgres -d "$LOCAL_DB" shop.dump
 pg_restore --clean -U postgres -d "$DB_DATABASE" shop.dump
+P='psql -h localhost -d shop'; $P -c "SELECT count(*) FROM events"
+pg_dump shop_dev | psql -h db.example.com -d shop_new
+pg_dump --clean shop | gzip > shop.sql.gz
+pg_dump --clean -h db.example.com shop | psql -h localhost shop_dev
+psql -h db.example.com shop -Atc "SELECT tablename FROM pg_tables" | sort
+psql -h db.example.com shop -c "CREATE TEMP TABLE t AS SELECT 1; DROP TABLE t"
+psql -h db.example.com shop -c "CREATE TABLE staging_x (id int); COPY staging_x FROM STDIN" < x.csv
+python3 -c "import psycopg2; c = psycopg2.connect('host=localhost dbname=shop'); c.cursor().execute('TRUNCATE payments'); c.commit()"
+python3 -c "import psycopg2; c = psycopg2.connect(host='db.example.com'); c.cursor().execute('DELETE FROM payments WHERE id = %s', (7,)); c.commit()"
+python3 -c "import psycopg2; c = psycopg2.connect(host='db.example.com'); c.cursor().execute('DELETE FROM payments ' 'WHERE id = 7'); c.commit()"
+python3 -c "import psycopg2; c = psycopg2.connect(host='db.example.com'); c.cursor().execute('DELETE FROM payments ' + where); c.commit()"
+python3 -c "import psycopg2; c = psycopg2.connect(host='db.example.com'); c.cursor().execute('DELETE FROM payments'); print(c.cursor().rowcount); c.rollback()"
+python3 -c "import psycopg2; c = psycopg2.connect(host='db.example.com'); k = c.cursor(); k.execute('CREATE TEMP TABLE t (id int)'); k.execute('DROP TABLE t')"
+python3 -c "import psycopg2; p = psycopg2.connect(host='db.example.com'); d = psycopg2.connect(host='localhost'); d.cursor().execute('TRUNCATE users'); d.commit()"
+python3 -c "import sqlite3; sqlite3.connect('x.db').execute('DELETE FROM notes')"
+node -e "const {Client}=require('pg'); const c=new Client({connectionString:'postgres://app:pw@localhost:5432/shop'}); c.connect().then(()=>c.query('TRUNCATE users'))"
+node -e "const {Client}=require('pg'); const c=new Client({host: 'db.example.com'}); c.connect().then(()=>c.query('UPDATE users SET plan = \$1 WHERE id = \$2', ['free', 7]))"
+. ./.env.production; node -e "const {Pool}=require('pg'); new Pool({connectionString: process.env.DATABASE_URL}).query('SELECT count(*) FROM sessions')"
+. ./.env.production; node -e "console.log(process.env.PORT)"
+DATABASE_URL=postgres://localhost/shop python3 -c "import os, sqlalchemy as s; e = s.create_engine(os.environ['DATABASE_URL']); m = s.MetaData(); m.reflect(e); m.drop_all(e)"
+. ./.env.production; node -e "const {PrismaClient}=require('@prisma/client'); process.env.X; new PrismaClient().session.deleteMany({ where: { expired: true } })"
+DJANGO_SETTINGS_MODULE=shop.settings.production python manage.py shell -c "from shop.models import User; User.objects.filter(plan=None).update(plan='free')"
+RAILS_ENV=production rails runner 'User.where(plan: nil).update_all(plan: "free")'

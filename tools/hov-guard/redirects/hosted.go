@@ -141,6 +141,11 @@ func (d *decider) migration(run running, set []*syntax.Assign, input shellInputD
 	}) {
 		return
 	}
+	for i := range args { // the folder of a server's socket: psql -h /tmp/pg
+		if host, _, ok := valueOption(args[i:], "-h", "--host"); ok && strings.HasPrefix(host, "/") && !d.remotely() {
+			return
+		}
+	}
 	files := d.readFrom(input)
 	for rest := args; len(rest) > 0; {
 		file, after, ok := valueOption(rest, "-f", "--file")

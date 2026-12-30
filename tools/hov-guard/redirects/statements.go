@@ -1,9 +1,13 @@
 package main
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 )
+
+// ownLine is a line for psql itself that changes neither the server nor what is read next.
+var ownLine = regexp.MustCompile(`^\\(?:set|unset|echo|qecho|warn|timing|pset|x|t|a|encoding|if|elif|else|endif|d\w*)\b[^\\\n]*(?:\n|$)`)
 
 // What a statement does to the data that is there.
 type loss int
@@ -17,7 +21,10 @@ const (
 // Recognize a narrow statement grammar, not SQL substrings. Stop rather
 // than resynchronize inside unfamiliar client directives, escapes, dollar
 // strings or bulk input. Non-matches remain review, not a read-only verdict.
+//
+// A temporary table holds nothing but what the same script put there.
 func sqlLoss(text, tool string, strict bool) (found loss) {
+	var made []string
 	mysql := tool == "mysql" || tool == "mariadb"
 	inDefinition := false
 	// What a transaction does is held back until it is clear whether it is undone.
@@ -37,6 +44,12 @@ func sqlLoss(text, tool string, strict bool) (found loss) {
 					inDefinition = len(stmt) != 1 || stmt[0] != "END"
 				} else if strict && storedBody(stmt, tool) {
 					inDefinition = true
+				} else if name := temporary(stmt); strict && !mysql && name != "" {
+					made = append(made, name)
+				} else if strict && !mysql && onlyMade(stmt, made) {
+					if stmt[0] == "DROP" { // the next one of that name is another table
+						made = slices.DeleteFunc(made, func(name string) bool { return slices.Contains(stmt, name) })
+					}
 				} else if destructiveStatement(stmt, tool, strict) || strict && dropsColumn(stmt) {
 					// MySQL cannot take back a DROP or a TRUNCATE.
 					if !open || mysql && stmt[0] != "DELETE" {
@@ -50,6 +63,7 @@ func sqlLoss(text, tool string, strict bool) (found loss) {
 					case !open && begins(stmt):
 						open, before = true, found
 					case open && undoes(stmt, tool):
+						made = nil
 						open, found = strings.HasSuffix(strings.Join(stmt, " "), "AND CHAIN"), before
 					case open && (slices.Contains([]string{"COMMIT", "END", "BEGIN", "START", "PREPARE"}, stmt[0]) || mysql && commits(stmt)):
 						open = false
@@ -101,6 +115,8 @@ func sqlLoss(text, tool string, strict bool) (found loss) {
 				n = 1
 			}
 			stmt, text = append(stmt, text[:n]), text[n:]
+		case strict && tool == "psql" && len(stmt) == 0 && ownLine.MatchString(text): // \set ON_ERROR_STOP on
+			_, text, _ = strings.Cut(text, "\n")
 		case text[0] == '$' || text[0] == '\\' || text[0] == '[' || text[0] == ':':
 			return found
 		case sqlLetter(text[0]):
@@ -113,6 +129,50 @@ func sqlLoss(text, tool string, strict bool) (found loss) {
 			stmt, text = append(stmt, text[:1]), text[1:]
 		}
 	}
+}
+
+// temporary gives the name of the temporary table that a statement makes. One that lasts is
+// no use here: psql goes on after a CREATE TABLE that found the table there.
+func temporary(s []string) string {
+	if len(s) < 4 || s[0] != "CREATE" || s[1] != "TEMP" && s[1] != "TEMPORARY" || s[2] != "TABLE" {
+		return ""
+	}
+	if at := slices.Index(s, "COMMIT"); at > 0 && at+1 < len(s) && s[at+1] == "DROP" {
+		return "" // it goes at the end of the transaction, wherever that is
+	}
+	name := s[3:]
+	if len(name) > 3 && name[0] == "IF" && name[2] == "EXISTS" {
+		name = name[3:]
+	}
+	if name[0] == "_quoted" {
+		return ""
+	}
+	return name[0]
+}
+
+// onlyMade reports a DROP, a TRUNCATE or a DELETE of one temporary table of the script.
+func onlyMade(s []string, made []string) bool {
+	s = slices.DeleteFunc(slices.Clone(s), func(word string) bool { return word == "IF" || word == "EXISTS" })
+	if len(s) < 2 {
+		return false
+	}
+	at := 1
+	switch s[0] {
+	case "DROP":
+		if s[1] != "TABLE" {
+			return false
+		}
+		at = 2
+	case "TRUNCATE":
+		if s[1] == "TABLE" {
+			at = 2
+		}
+	case "DELETE", "ALTER":
+		at = 2
+	default:
+		return false
+	}
+	return at < len(s) && slices.Contains(made, s[at]) && (at+1 == len(s) || s[at+1] != "," && s[at+1] != ".")
 }
 
 // begins reports the start of a transaction, whatever kind it asks for.
@@ -214,6 +274,9 @@ func destructiveStatement(s []string, tool string, strict bool) bool {
 			continue
 		}
 		break
+	}
+	if s[0] == "DELETE" && target[0] == "RETURNING" { // it empties the table and lists what was in it
+		return true
 	}
 	if s[0] == "DELETE" || tool == "sqlite3" {
 		return false

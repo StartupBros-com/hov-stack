@@ -43,7 +43,7 @@ DAY = 86400
 
 FAKE_VASTAI = textwrap.dedent('''\
     #!/usr/bin/env python3
-    import json, os, sys
+    import json, os, sys, time
     from pathlib import Path
     d = Path(os.environ["FAKE_DIR"])
     with open(d / "calls.log", "a") as f:
@@ -62,6 +62,9 @@ FAKE_VASTAI = textwrap.dedent('''\
     fail = os.environ.get("FAKE_VAST_FAIL", "")
     if a[:1] == ["show"] and attempts <= int(os.environ.get("FAKE_429_" + a[1].upper(), "0")):
         rate_limited()
+    asked = [json.loads(line) for line in (d / "calls.log").read_text().splitlines()]
+    if a[:1] == ["show"] and sum(a[1] in c for c in asked) <= int(os.environ.get("FAKE_BURST_" + a[1].upper(), "0")):
+        rate_limited()  # this read's first commands, whatever number of tries they came with
     if a[:2] == ["show", "user"]:
         print(json.dumps({"credit": 5.6499, "balance": 0, **json.loads(os.environ.get("FAKE_VAST_USER", "{}"))}))
     elif a[:2] == ["show", "instances"]:
@@ -75,6 +78,7 @@ FAKE_VASTAI = textwrap.dedent('''\
         token = a[a.index("--next-token") + 1] if "--next-token" in a else "first"
         print((d / f"charges-{day}-{token}.json").read_text())
     elif a[:2] == ["show", "instance"]:
+        time.sleep(float(os.environ.get("FAKE_SLOW_INSTANCE", "0")))
         if fail == "instance":
             print("Failed with error 502: bad gateway", file=sys.stderr); sys.exit(1)
         override = d / f"recheck_{a[2]}.json"
@@ -438,15 +442,51 @@ class ComputePoolCLI(unittest.TestCase):
             ["vastai", "destroy", "instance", "102", "-y"],
         ])
 
-    def test_sweep_reports_persistent_vast_rate_limits_and_destroys_nothing(self):
-        for noun, error in (("INSTANCES", "READ FAILED  vast"), ("INSTANCE", "re-check failed, not destroyed")):
-            with self.subTest(noun=noun):
-                p = self.run_cli("sweep", "--apply", "--venue", "vast", env={"FAKE_429_" + noun: "8"})
+    def test_sweep_keeps_asking_through_a_burst_that_outlasts_the_vendors_tries(self):
+        p = self.run_cli("sweep", "--apply", "--venue", "vast", env={
+            "FAKE_BURST_INSTANCES": "3", "FAKE_BURST_INSTANCE": "2", "COMPUTE_POOL_VAST_LIST_WAIT": "20", "COMPUTE_POOL_LOCK_WAIT": "20"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([c[3:5] for c in self.calls()[:-1]], [["show", "instances"]] * 4 + [["show", "instance"]] * 3)
+        self.assertEqual(self.destroy_calls(), [["vastai", "destroy", "instance", "102", "-y"]])
+        self.assertIn("vast is limiting requests: asking again for up to 20 s", p.stderr)
+        self.assertNotIn("READ FAILED", p.stderr)
+
+    def test_only_a_rate_limit_and_only_the_sweep_ask_again(self):
+        for argv, env in ((("sweep", "--apply"), {"FAKE_VAST_FAIL": "instances"}), (("ls",), {"FAKE_BURST_INSTANCES": "1"})):
+            with self.subTest(argv=argv):
+                (self.d / "calls.log").unlink(missing_ok=True)
+                p = self.run_cli(*argv, "--venue", "vast", env={"COMPUTE_POOL_VAST_LIST_WAIT": "20", **env})
                 self.assertEqual(p.returncode, 1, p.stderr)
-                self.assertIn(error, p.stderr)
-                self.assertIn("429", p.stderr)
+                self.assertEqual(sum("instances" in c for c in self.calls()), 1)
+
+    def test_sweep_reports_persistent_vast_rate_limits_and_destroys_nothing(self):
+        # two expired rentals: their re-checks share one wait, half of what `label` waits for the lock, not the list's
+        self.write("vast_instances.json", [*self.vast_instances, vast_row(104, f"owner=camp-b;expires={NOW - 600}")])
+        for noun, error, failed, lock in (("INSTANCES", "READ FAILED  vast", 1, "60"), ("INSTANCE", "re-check failed, not destroyed", 2, "8")):
+            with self.subTest(noun=noun):
+                (self.d / "calls.log").unlink(missing_ok=True)
+                p = self.run_cli("sweep", "--apply", "--venue", "vast", env={
+                    "FAKE_429_" + noun: "8", "COMPUTE_POOL_VAST_LIST_WAIT": "5" if failed == 1 else "30", "COMPUTE_POOL_LOCK_WAIT": lock})
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertEqual(p.stderr.count(error), failed)
+                self.assertEqual(p.stderr.count(f"asking again for up to {5 if failed == 1 else 4} s"), 1)
+                self.assertRegex(p.stderr, r"429.*\(asked for \d+ s\)")
+                self.assertGreater(sum(noun.lower() in c for c in self.calls()), failed)
                 self.assertNotIn("No labelled resource is past its expiry.", p.stdout)
                 self.assertEqual(self.destroy_calls(), [])
+
+    def test_a_label_gets_its_turn_between_the_rentals_a_sweep_ends(self):
+        self.write("vast_instances.json", [vast_row(103, "job-129"), *(vast_row(n, f"owner=camp-b;expires={NOW - 600}") for n in range(110, 118))])
+        slow = {"FAKE_SLOW_INSTANCE": "1"}
+        with concurrent.futures.ThreadPoolExecutor() as workers:
+            sweep = workers.submit(self.run_cli, "sweep", "--apply", "--venue", "vast", env=slow)
+            end = time.monotonic() + 30
+            while not any("instance" in c for c in self.calls()) and time.monotonic() < end:
+                time.sleep(0.05)
+            p = self.run_cli("label", "vast", "103", "--owner", "job-129", "--ttl", "2h", env={**slow, "COMPUTE_POOL_LOCK_WAIT": "5"})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(sweep.result().returncode, 0)
+        self.assertEqual(len(self.destroy_calls()), 8)
 
     def test_sweep_apply_does_not_destroy_when_the_recheck_fails(self):
         p = self.run_cli("sweep", "--apply", "--venue", "vast", "--json", env={"FAKE_VAST_FAIL": "instance"})
@@ -1267,6 +1307,29 @@ class ComputePoolCLI(unittest.TestCase):
         rows = json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]
         self.assertEqual([(r["idle_now"], r["underused"] or r["crowded"], r["net_mb_s"]) for r in rows],
                          [(False, False, 128.69), (True, False, 0.02), (False, False, 3.1), (False, False, 5.0)])  # the last one sends results home
+
+    def test_a_card_that_reads_100_and_holds_nothing_is_idle(self):
+        # 2026-12-30: vast said 75% and the driver 100% on a machine where no program ran
+        row = {"cpu_util": 0.001, "cpu_cores_effective": 80.0, "mem_limit": 63.0}
+        self.write("vast_instances.json", [{**vast_row(n, f"owner=a;expires={NOW + 3600}"), **row, "gpu_util": 75.0} for n in (1, 2)]
+                   + [{**vast_row(3, f"owner=a;expires={NOW + 3600}"), **row, "gpu_util": 97.0, "cpu_util": 3.0}])
+        self.fake_vast_ssh('case $1 in 1) echo "net 0.00 threads 0.0 gpu 0";; 2) echo "net 0.00 threads 0.1 gpu 100";; *) echo asked >&2; exit 1;; esac\n')
+        rows = json.loads(self.run_cli("ls", "--venue", "vast", "--json").stdout)["resources"]
+        self.assertEqual([(r["idle_now"], r["load_from"]) for r in rows], [(True, "machine"), (False, "machine"), (False, "vast")])
+
+    def test_the_cards_are_read_with_what_they_hold(self):
+        smi = self.d / "nvidia-smi"
+        spec = importlib.util.spec_from_file_location("compute_runner", ROOT / "bin/compute_runner.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        for said, busiest, loads in (("100, 2\\n0, 2", "0", [0, 0]), ("100, 578\\n0, 2", "100", [100, 0]), ("37\\n0", "37", [37, 0]),
+                                     ("88, [N/A]", "88", [88]), ("[N/A], 5", "[N/A], 5", [0]), ("Failed to initialize NVML", "Failed to initialize NVML", [0])):
+            with self.subTest(said):
+                smi.write_text(f"#!/bin/sh\nprintf '{said}\\n'\n")
+                smi.chmod(0o755)
+                with mock.patch.dict(os.environ, {"PATH": f"{self.d}:{os.environ['PATH']}"}):
+                    out = subprocess.run(["sh", "-c", pool.THREADS_CMD.replace("sleep 3", "true")], capture_output=True, text=True, timeout=20).stdout
+                    self.assertEqual((out.split("gpu ")[-1].strip(), runner.gpus()), (busiest, loads))
 
     def test_thread_count_keeps_the_time_of_processes_that_ended(self):
         # the first version summed /proc: 8 threads of short jobs read as 0 threads, which ls would call idle
@@ -3145,6 +3208,16 @@ FAKE_COLAB_STREAM_SDK = textwrap.dedent('''\
             up = job_dir / "urls.json"
             up.write_text(json.dumps(stream_plan), encoding="utf-8")
             os.chmod(up, 0o600)
+        if os.environ.get("FAKE_COLAB_VANISH"):  # Colab takes the machine away while the job runs
+            import signal, time
+            sup = subprocess.Popen([sys.executable, str(sup_path), str(cfg_path)], start_new_session=True)
+            blob, end = Path(os.environ["COMPUTE_POOL_STORAGE_FAKE_DIR"]), time.time() + float(os.environ["FAKE_COLAB_VANISH"])
+            while time.time() < end and not list(blob.glob("checkpoints/*/gen-*-" + binding["attempt"][:8] + "/checkpoint.tar.gz")):
+                time.sleep(0.05)
+            os.killpg(sup.pid, signal.SIGKILL)
+            sup.wait()
+            print(json.dumps({"error": "kernel execution failed after 3 attempts: 404 Client Error: Not Found"}))
+            sys.exit(1)
         subprocess.run([sys.executable, str(sup_path), str(cfg_path)], check=True)
         meta = json.loads((job_dir / "meta.json").read_text(encoding="utf-8"))
         stdout = (job_dir / "stdout.log").read_text(encoding="utf-8", errors="replace") if (job_dir / "stdout.log").is_file() else ""
@@ -3204,7 +3277,7 @@ class ComputePoolColabStreaming(unittest.TestCase):
         self.d = Path(self.temp.name)
         self.gcs_dir = self.d / "fake-gcs"
         self.gcs_dir.mkdir()
-        self.faults = {"tamper_get": False, "fail_put": False}
+        self.faults = {"tamper_get": False, "fail_put": False, "hang_puts": 0}
 
         gcs_base = os.path.normpath(str(self.gcs_dir.resolve()))
         faults = self.faults
@@ -3236,6 +3309,10 @@ class ComputePoolColabStreaming(unittest.TestCase):
             def do_PUT(self):
                 length = int(self.headers.get("Content-Length") or "0")
                 body = self.rfile.read(length) if length > 0 else b""
+                if faults["hang_puts"]:
+                    faults["hang_puts"] -= 1
+                    time.sleep(40)
+                    return
                 if faults["fail_put"]:
                     self.send_response(500)
                     self.end_headers()
@@ -3428,6 +3505,94 @@ class ComputePoolColabStreaming(unittest.TestCase):
         self.assertEqual(p_old.returncode, 0, p_old.stderr)
         self.assertEqual((pull_old / "state.txt").read_text().strip(), "frozen-chart-payload:step1")
         self.assertFalse((pull_old / "extra.txt").exists())
+
+    def colab_job(self, key, script, vanish=None, detach=False):
+        p = self.run_cli(
+            "run", "--venue", "colab", "--key", key, "--mem", "2G", "--checkpoint-id", "long", "--json", *["--detach"] * detach, "--", sys.executable, "-c",
+            "import os, time; from pathlib import Path; out = Path(os.environ['HOV_CHECKPOINT_OUT']); old = Path(os.environ['HOV_CHECKPOINT_IN'])\n" + script,
+            extra_env={"COLAB_SAVE_EVERY_S": "1", **({"FAKE_COLAB_VANISH": str(vanish)} if vanish else {})},
+        )
+        return json.loads(p.stdout)
+
+    def test_a_save_made_while_running_survives_the_machine(self):
+        # 2026-12-29: Colab took a machine away after 2 h 18 min, and a checkpoint was only uploaded at the end
+        doc = self.colab_job("lost-1", "(out / 'step').write_text('7'); (out / '.complete').touch(); time.sleep(60)", vanish=20)
+        self.assertEqual((doc["state"], doc["checkpoint"]["status"], doc["checkpoint"]["from_a_save_while_running"]), ("unknown", "committed", True), doc)
+        gen = doc["checkpoint"]["committed_generation"]
+        self.assertRegex(doc["reason"], f"404.*; its last save while it ran is kept as long generation {gen}")
+        # the machine was not dead after all, and writes to its URL again
+        (self.gcs_dir / f"checkpoints/long/gen-{gen}/checkpoint.tar.gz").write_bytes(b"something else")
+        doc = self.colab_job("lost-2", "print('went on from', (old / 'step').read_text())")
+        self.assertIn("went on from 7", doc["stdout"])
+        self.assertEqual(doc["checkpoint"]["restored_generation"], gen)
+
+    def test_what_is_not_said_to_be_complete_or_is_being_written_is_not_saved(self):
+        for key, script in (("no-word", "(out / 'step').write_text('7'); time.sleep(60)"),
+                            ("nothing-else", "(out / '.complete').touch(); time.sleep(60)"),
+                            ("busy", "(out / '.complete').touch()\nwhile True: (out / 'step').write_text(str(time.time())); time.sleep(0.05)")):
+            with self.subTest(key):
+                doc = self.colab_job(key, script, vanish=4)
+                self.assertEqual((doc["state"], doc["checkpoint"].get("committed_generation")), ("unknown", None), doc)
+        self.assertNotIn("long", self.run_cli("checkpoint-ls").stdout)
+
+    def detached(self, key, script):
+        """A job that has made a save and still runs; returns its receipt's path."""
+        self.colab_job(key, "(out / 'step').write_text('1'); (out / 'same').hardlink_to(out / 'step'); (out / '.complete').touch()\n" + script, detach=True)
+        until = time.time() + 20
+        while not (found := list(self.gcs_dir.glob("checkpoints/long/gen-*/checkpoint.tar.gz"))) and time.time() < until:
+            time.sleep(0.05)
+        self.assertTrue(found, "no save arrived")
+        attempt = json.loads((self.state_dir / f"colab/requests/{key}.json").read_text())["attempt"]
+        return self.state_dir / f"colab/attempts/{attempt}/receipt.json"
+
+    def test_an_older_job_s_save_does_not_replace_what_a_newer_one_finished(self):
+        go = self.d / "go"
+        self.detached("older", f"while not Path({str(go)!r}).exists(): time.sleep(0.1)\n(out / '.complete').unlink(); raise SystemExit(3)")
+        newer = self.colab_job("newer", "(out / 'step').write_text('9')")["checkpoint"]["committed_generation"]
+        go.touch()
+        until = time.time() + 20
+        while (doc := json.loads(self.run_cli("job-status", "older", "--json").stdout))["state"] in ("starting", "running", "stopping") and time.time() < until:
+            time.sleep(0.2)
+        kept = doc["checkpoint"]["committed_generation"]
+        self.assertRegex(doc["reason"], f"another job has committed since.*--checkpoint-gen {kept}")
+        shown = json.loads(self.run_cli("checkpoint-show", "long", "--json").stdout)
+        self.assertEqual((shown["latest_generation"], {g["generation"] for g in shown["generations"]}), (newer, {newer, kept}))
+
+    def test_cancel_keeps_the_save_when_the_worker_is_gone(self):  # stopped by the cancel, or by a restart of this computer
+        receipt = self.detached("gone", "time.sleep(60)")
+        os.killpg(json.loads(receipt.read_text())["supervisor_pid"], signal.SIGKILL)
+        doc = json.loads(self.run_cli("job-cancel", "gone", "--json").stdout)
+        self.assertEqual((doc["state"], doc["checkpoint"]["status"]), ("cancelled", "committed"), doc)
+        self.assertIn("went on from 1 1", self.colab_job("gone-2", "print('went on from', (old / 'step').read_text(), (old / 'same').read_text())")["stdout"])
+
+    def test_an_upload_that_hangs_does_not_hold_up_the_end_for_long(self):
+        self.faults["hang_puts"] = 1
+        began = time.time()
+        doc = self.colab_job("hangs", "(out / 'step').write_text('1'); (out / '.complete').touch(); time.sleep(3); (out / 'step').write_text('2')")
+        self.assertLess(time.time() - began, 25)
+        self.assertEqual((doc["state"], doc["checkpoint"]["status"]), ("succeeded", "committed"), doc)
+
+    def test_a_job_is_not_over_until_its_checkpoint_is_put_away(self):
+        self.colab_job("over", "(out / 'step').write_text('1')")
+        path = next(self.state_dir.glob("colab/attempts/*/receipt.json"))
+        doc = json.loads(path.read_text())
+        sleeper = subprocess.Popen(["tail", "-f", "/dev/null", path])  # known by the attempt's id in its command line
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        doc["checkpoint"]["status"] = "pending"
+        path.write_text(json.dumps({**doc, "supervisor_pid": sleeper.pid}))
+        self.assertEqual(json.loads(self.run_cli("job-status", "over", "--json").stdout)["state"], "stopping")
+
+    def test_a_checkpoint_job_longer_than_its_links_is_refused(self):
+        p = self.run_cli("run", "--venue", "colab", "--key", "day", "--timeout", "20h", "--checkpoint-id", "long", "--json", "--", "true")
+        self.assertIn("at most 705m", p.stdout + p.stderr)
+
+    def test_a_job_that_fails_after_a_good_save_keeps_it(self):
+        doc = self.colab_job("fails", "(out / 'step').write_text('7'); (out / '.complete').touch(); time.sleep(4)\n"
+                                      "(out / '.complete').unlink(); (out / 'step').write_text('half'); raise SystemExit(3)")
+        self.assertEqual((doc["state"], doc["returncode"], doc["checkpoint"]["status"]), ("failed", 3, "committed"), doc)
+        self.assertNotIn("another job", doc["reason"])
+        self.assertIn("went on from 7", self.colab_job("fails-2", "print('went on from', (old / 'step').read_text())")["stdout"])
 
     def test_dataset_sha256_mismatch_fails_closed_before_workload(self):
         src = self.d / "ds-bad"
