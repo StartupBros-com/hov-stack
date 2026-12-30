@@ -204,6 +204,9 @@ var before = regexp.MustCompile(`^(?:sudo|env|timeout|nice|ionice|nohup|time|-.*
 
 func bare(given []string) []string {
 	for len(given) > 1 && before.MatchString(given[0]) {
+		if (given[0] == "-u" || given[0] == "-g" || given[0] == "-s") && len(given) > 2 { // sudo -u postgres, timeout -s KILL
+			given = given[1:]
+		}
 		given = given[1:]
 	}
 	return given

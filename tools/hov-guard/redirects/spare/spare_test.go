@@ -3209,20 +3209,22 @@ func TestOldFilesTogether(t *testing.T) {
 
 func TestWhatIsWritten(t *testing.T) {
 	for command, want := range map[string]string{
-		"ssh-keygen -t ed25519 -N '' -f key":      "/w/key",
-		"timeout 60 pg_dump -f shop.sql shop":     "/w/shop.sql",
-		"sudo nice -n 10 pg_dump --file=shop.sql": "/w/shop.sql",
-		"PGUSER=me pg_dump -f shop.sql shop":      "/w/shop.sql",
-		"./export -f shop.sql":                    "/w/shop.sql",
-		"psql -f shop.sql":                        "",
-		"timeout 60 psql -f shop.sql":             "",
-		"rm -f shop.sql":                          "",
-		"[ -f shop.sql ]":                         "",
-		"unzip -o shop.zip":                       "",
-		"tar -x -f shop.tar":                      "",
-		"tar xzf shop.tgz":                        "",
-		"tar -tf shop.tar":                        "",
-		"tar czf - shop":                          "",
+		"ssh-keygen -t ed25519 -N '' -f key":       "/w/key",
+		"timeout 60 pg_dump -f shop.sql shop":      "/w/shop.sql",
+		"sudo nice -n 10 pg_dump --file=shop.sql":  "/w/shop.sql",
+		"PGUSER=me pg_dump -f shop.sql shop":       "/w/shop.sql",
+		"sudo -u postgres tar czf shop.tgz shop":   "/w/shop.tgz",
+		"timeout -s KILL 60 tar czf shop.tgz shop": "/w/shop.tgz",
+		"./export -f shop.sql":                     "/w/shop.sql",
+		"psql -f shop.sql":                         "",
+		"timeout 60 psql -f shop.sql":              "",
+		"rm -f shop.sql":                           "",
+		"[ -f shop.sql ]":                          "",
+		"unzip -o shop.zip":                        "",
+		"tar -x -f shop.tar":                       "",
+		"tar xzf shop.tgz":                         "",
+		"tar -tf shop.tar":                         "",
+		"tar czf - shop":                           "",
 	} {
 		if got := strings.Join(Event{Command: command, Cwd: "/w"}.written(), " "); got != want {
 			t.Errorf("%s: %q", command, got)

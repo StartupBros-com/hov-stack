@@ -1001,7 +1001,7 @@ func (c *checkout) settle(ev Event, after bool) {
 			is, sure := c.begins(filepath.Join(c.Top, path), path)
 			if is {
 				others := len(c.Busy)
-				if after {
+				if after && !ev.Goes {
 					others--
 				}
 				if !c.over[path] && others <= 0 { // it is not copied again, and would be compared each time
