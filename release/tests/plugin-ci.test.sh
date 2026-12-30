@@ -84,6 +84,18 @@ chmod -x tests/plugins/a/ci.sh
 reject 'tests/plugins/a/ci.sh exists but is not executable' bash "$SCRIPT" plugins/a
 chmod +x tests/plugins/a/ci.sh
 pass 'an external-only suite runs at the plugin root and must be executable'
+for name in harness-optimizer papercut; do
+  plugin "$name"
+  reject "missing tests/plugins/$name/ci.sh" bash "$SCRIPT" "plugins/$name"
+done
+pass 'a missing external suite cannot silently disable plugin tests'
+mkdir -p plugins/papercut/tests
+printf '#!/bin/sh\nexit 0\n' >plugins/papercut/tests/ci.sh
+chmod +x plugins/papercut/tests/ci.sh
+bash "$SCRIPT" plugins/papercut >"$TMP/out" || die 'bundled-only Papercut suite'
+mkdir -p tests/plugins/papercut
+reject 'missing tests/plugins/papercut/ci.sh' bash "$SCRIPT" plugins/papercut
+pass 'a bundled Papercut suite cannot hide an incomplete external suite'
 plugin a 2.0.0-rc1
 reject 'is not release semver' bash "$SCRIPT" plugins/a
 pass 'prerelease VERSION is refused'

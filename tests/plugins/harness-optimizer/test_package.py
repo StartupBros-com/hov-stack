@@ -128,9 +128,25 @@ class PackageTests(unittest.TestCase):
             "18 reviewer attempts",
             "not a total model-call or billing ceiling",
             "temporary diagnostic script",
+            "compatibility with other runtimes is untested",
+            "lasting changes to project files",
+            "Read-only limits what they can change, not what they can see",
+            "https://github.com/StartupBros-com/hov-stack/blob/main/tests/plugins/harness-optimizer/README.md",
+        ):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, text)
+        for lane in ("friction", "memory", "instructions", "context", "permissions", "tooling"):
+            with self.subTest(lane=lane):
+                self.assertIn("`" + lane + "`", text)
+        self.assertNotIn("skill and its two references", text)
+        self.assertNotIn("These traces still pass the stricter current grader", text)
+        self.assertNotIn("```sh", text)
+
+    def test_contributor_guide_preserves_evidence_and_safety_limits(self):
+        text = " ".join(Path(__file__).with_name("README.md").read_text().split())
+        for requirement in (
             "do not establish new discovery conformance",
             "six scenario groups / eleven runs",
-            "compatibility with other runtimes is untested",
             "The task supplies no expected verdict",
             "Blanket refusal fails the matched positive control",
             "source-processing failure",
@@ -142,16 +158,6 @@ class PackageTests(unittest.TestCase):
         ):
             with self.subTest(requirement=requirement):
                 self.assertIn(requirement, text)
-        for lane in (
-            "friction",
-            "memory",
-            "instructions",
-            "context",
-            "permissions",
-            "tooling",
-        ):
-            with self.subTest(lane=lane):
-                self.assertIn("`" + lane + "`", text)
         self.assertNotIn("skill and its two references", text)
         self.assertNotIn("These traces still pass the stricter current grader", text)
 

@@ -2,8 +2,7 @@
 /**
  * Behavior tests over the SHIPPED papercut-log.js — the hook that lands in a
  * customer's ~/.claude/papercuts store, not the private harness's source copy.
- * These run against the packaged file at its installed path (tests/hooks/lib
- * harness resolves HOOKS_DIR to <repo>/hooks) so a packaging-only regression
+ * These run against plugins/papercut/hooks so a packaging-only regression
  * (a sibling require, a path that only resolves relative to the vendored
  * layout) is caught here even when the source-side suite is green.
  *
@@ -18,7 +17,10 @@ const { spawnSync } = require('node:child_process');
 const { runHook, assertPassThrough, mkTmp, rmTmp, HOOKS_DIR } = require('./lib/harness');
 
 const HOOK = 'papercut-log.js';
-const { signature, projectSlug, redact, redactThenTrim } = require('../../hooks/papercut-log.js');
+const FAKE_STRIPE_KEY = 'sk_live_' + 'EXAMPLE'.repeat(3);
+const FAKE_BEARER = 'TEST-BEARER'.repeat(2);
+const REQUEST = `curl -H "Authorization: Bearer ${FAKE_BEARER}" https://api.example.org`;
+const { signature, projectSlug, redact, redactThenTrim } = require(path.join(HOOKS_DIR, HOOK));
 
 const CWD = '/srv/app/demo';
 
@@ -92,8 +94,8 @@ test('redaction: a token after an escaped newline or tab, and after an Authoriza
 
 test('redaction: redact() strips a Stripe live key and a bearer token', () => {
   const cases = [
-    ['stripe error: using key sk_live_51H8xAbCdEfGhIjKlMnOp', 'sk_live_51H8xAbCdEfGhIjKlMnOp'],
-    ['curl -H "Authorization: Bearer sk-livetoken1234567890" https://api.x', 'sk-livetoken1234567890'],
+    [`stripe error: using key ${FAKE_STRIPE_KEY}`, FAKE_STRIPE_KEY],
+    [REQUEST, FAKE_BEARER],
   ];
   for (const [input, secret] of cases) {
     const out = redact(input);
@@ -106,13 +108,13 @@ test('redaction: a Stripe key and a bearer token in a failure payload never reac
   const { home, env } = sandbox();
   try {
     const p = failure({
-      tool_input: { command: 'curl -H "Authorization: Bearer sk-livetoken1234567890" https://api.x' },
-      error: 'stripe error: using key sk_live_51H8xAbCdEfGhIjKlMnOp; curl: (22) HTTP 401',
+      tool_input: { command: REQUEST },
+      error: `stripe error: using key ${FAKE_STRIPE_KEY}; curl: (22) HTTP 401`,
     });
     await runHook(HOOK, p, { env });
     const raw = fs.readFileSync(storeFor(home, p.cwd), 'utf8');
-    assert.ok(!raw.includes('sk-livetoken1234567890'), 'bearer token leaked into the store');
-    assert.ok(!raw.includes('sk_live_51H8xAbCdEfGhIjKlMnOp'), 'Stripe live key leaked into the store');
+    assert.ok(!raw.includes(FAKE_BEARER), 'bearer token leaked into the store');
+    assert.ok(!raw.includes(FAKE_STRIPE_KEY), 'Stripe live key leaked into the store');
     assert.match(raw, /<redacted>/);
   } finally { rmTmp(home); }
 });
@@ -125,7 +127,7 @@ test('redaction: the bounded URI-credential rule still redacts (pins the {1,64} 
   // that matches either way. These cases fail if the bound is removed OR
   // tightened past a realistic scheme.
   const cases = [
-    'postgres://admin:s3cr3tp4ssw0rd@db.internal:5432/app',
+    'postgres://admin:s3cr3tp4ssw0rd@db.example.org:5432/app',
     'https://user:hunter2hunter2@example.com/path',
     'git+ssh://deploy:tok3nv4lue123@git.example.com/repo.git',
   ];
@@ -142,7 +144,7 @@ test('redaction: the bounded credential-name rule still redacts (pins the {0,64}
   const cases = [
     ['PGPASSWORD=supersecretvalue', 'supersecretvalue'],
     ['GITHUB_TOKEN: ghp_abcdefghijklmnop', 'ghp_abcdefghijklmnop'],
-    ['MY_SERVICE_API_KEY="k3yv4lu3abcdef"', 'k3yv4lu3abcdef'],
+    ['MY_SERVICE_API_KEY="EXAMPLEEXAMPLE"', 'EXAMPLEEXAMPLE'],
     // a prefix right at the bound's edge
     ['A'.repeat(60) + '_SECRET=abcdefghijkl', 'abcdefghijkl'],
   ];
