@@ -149,7 +149,7 @@ The same goes for a delete that another program starts (`uv run`, `doppler run -
 
 Three things it refuses can be undone only in part: `supabase config push`, `gh repo edit --visibility`, and sending a file such as `.env` to GitHub.
 
-A framework's reset (`prisma migrate reset`, `rails db:drop`, `artisan migrate:fresh`, `manage.py flush` and the like) is refused when the command runs it on another machine or names production. For Prisma, Laravel and Drizzle an address in the project's `.env` counts too, when it is a public server. So is a console told to empty a table there, such as `rails runner "User.delete_all"`.
+A framework's reset (`prisma migrate reset`, `rails db:drop`, `artisan migrate:fresh`, `manage.py flush` and the like) is refused when the command runs it on another machine or names production. So is a console told to empty a table there, such as `rails runner "User.delete_all"`. For the resets of Prisma, Laravel and Drizzle an address in the project's `.env` counts too, when it is a public server.
 
 Build folders, installed packages, temporary folders, single files, dry runs, local clusters, test databases on this machine and `git status` all go straight through.
 
@@ -213,7 +213,7 @@ A GitHub repository can go when you ask for it. The refusal gives your agent one
 - It prevents accidents. It is not a sandbox, and a command built to get around it will.
 - Inside a script it sees only programs found through `PATH`. A script that calls `/bin/rm`, or Python code that deletes files itself, is not seen.
 - When such a program deletes a whole checkout, the files that Git does not hold come back, and so do its branches, its stash and the commits you never pushed. What was staged comes back unstaged, and your own hooks in `.git/hooks` do not come back. `rm` on a checkout is refused.
-- It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a shell script or a Makefile calls them. The SQL is read in more places: in a file given to `psql` or `mysql`, and in Python, Node, Ruby or PHP code that the agent runs, when the database is on another machine. An address that it finds in a file counts only for a public server, not for one in your own network such as `10.0.1.5`.
+- It reads `psql`, `dropdb`, `docker` and other database tools only when the agent types them, not when a script or a Makefile calls them. The SQL is read in more places: in a file given to `psql` or `mysql`, and in Python, Node, Ruby or PHP code that the agent runs, when the database is on another machine. An address that it finds in an environment file counts only for a public server, not for one in your own network such as `10.0.1.5`.
 - It cannot tell a wrong `WHERE` from a right one, and it does not see what a database server's MCP tools are told to do. For a production database, give agents a login that can only read, and turn on point-in-time recovery.
 - In a login shell (`bash -lc`), `systemd-run`, `tmux` and `screen` the check inside `rm` may be missing, because they set their own `PATH`. A recursive `rm` of a folder that is only in a variable is refused there. Write the folder out instead.
 - It does not look into `chroot`, `nsenter` or `at`, nor at a folder of yours that a container has mounted.
