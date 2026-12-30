@@ -59,7 +59,7 @@ cat >"$FAKE_GO" <<EOF
 set -euo pipefail
 if [ "\$1 \$2" = "mod download" ]; then
   echo "\$*" >>"$CALLS.mod"
-  [ "\${GO_TEST:-ok}" != offline ] || { echo 'fake go: no network' >&2; exit 1; }
+  [ "\${GO_TEST:-ok}" != offline ] || { printf '{"Error": "no network here"}\n'; exit 1; }
   printf '{"Path": "github.com/StartupBros-com/hov-guard", "Dir": "%s"}\n' "$TMP/kept/hov-guard@\${4##*@}"
   exit 0
 fi
@@ -317,6 +317,7 @@ card 1.2.4
 rc=0; out=$(GO_TEST=offline run --dir "$DEST") || rc=$?
 chk 'a version that is not to be had exits 1' 1 "$rc"
 has 'and is named' "$out" 'could not install: hov-guard 1.2.4 was not downloaded; what was there is unchanged'
+has 'and so is the reason' "$out" 'no network here'
 chk 'and leaves the stand-in' v2 "$(cat "$DEST/rm")"
 rc=0; out=$(run --dir "$DEST") || rc=$?
 chk 'a moved card installs its version' v3 "$(cat "$DEST/rm")"

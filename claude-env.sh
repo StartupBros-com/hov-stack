@@ -312,7 +312,7 @@ if [ -n "${BASH_VERSION-}" ] && [ -n "${CLAUDE_CODE_SESSION_ID-}" ] &&
   esac
 fi
 
-# hov-guard's rm stand-in (tools/hov-guard/README.md, "The rm stand-in"). Off unless
+# hov-guard's rm stand-in (tools/hov-guard/README.md, "The rm and git stand-ins"). Off unless
 # HOV_GUARD_RM=on, which the overlay's env file above can set for every tool shell. On,
 # rm in a tool shell and in every script that shell starts refuses a recursive removal
 # of the home folder, a Git checkout, a linked worktree or a folder that holds them.

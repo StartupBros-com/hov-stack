@@ -65,6 +65,8 @@ done < <(find "$workflows" -type f \( -name '*.yml' -o -name '*.yaml' \) -print0
 if [ -d "$plugins" ]; then
   for path in "$plugins"/* "$plugins"/.[!.]* "$plugins"/..?*; do
     [ -e "$path" ] || [ -L "$path" ] || continue
+    # A plugin that moved to a repository of its own leaves a README that says where.
+    if [ ! -L "$path" ] && [ -f "$path/README.md" ] && [ "$(ls -A "$path")" = README.md ]; then continue; fi
     if [ ! -d "$path" ] || [ ! -f "$path/.claude-plugin/plugin.json" ]; then
       problem "plugin path $path is not a directory carrying .claude-plugin/plugin.json"
     fi

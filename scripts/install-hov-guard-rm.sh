@@ -178,7 +178,7 @@ trap cleanup EXIT
 # the installer. GOAMD64 exists only on an amd64 host. A session older than the last Go
 # upgrade still exports the GOROOT of the release that is gone, and nothing builds with it;
 # go finds its own.
-BUILD_ENV=(-u GOWORK -u GOROOT -u GOTOOLDIR -u GOFLAGS -u GOOS -u GOARCH GOEXPERIMENT= CGO_ENABLED=0)
+BUILD_ENV=(-u GOROOT -u GOTOOLDIR -u GOFLAGS -u GOOS -u GOARCH GOWORK=off GOEXPERIMENT= CGO_ENABLED=0)
 case $(uname -m) in x86_64|amd64) BUILD_ENV+=(GOAMD64=v1) ;; esac
 
 # The pinned version, and the folder that go keeps its sources in.
@@ -196,6 +196,7 @@ print(version)' "$REPO/.claude-plugin/marketplace.json" 2>/dev/null) || {
   }
   answer=$(cd "$WORK" && env "${BUILD_ENV[@]}" "$GO_BIN" mod download -json "$MODULE@v$version") || {
     echo "install-hov-guard-rm: could not install: hov-guard $version was not downloaded; what was there is unchanged" >&2
+    printf '%s' "$answer" | python3 -IS -c 'import json, sys; print(json.load(sys.stdin)["Error"])' >&2 2>/dev/null
     return 1
   }
   printf '%s' "$answer" | python3 -IS -c 'import json, sys; print(json.load(sys.stdin)["Dir"])'
