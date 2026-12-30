@@ -1,6 +1,6 @@
 ## Highlights
 
-- `compute-pool sweep` can stop an AWS machine that ran past its own end time. It never deletes one.
+- The rental clean-up can stop an AWS machine that ran past its own end time. It never deletes one.
 
 ## Details
 
