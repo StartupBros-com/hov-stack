@@ -13,12 +13,15 @@ const home = process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME || os.h
 let settings = '';
 try {
   settings = fs.readFileSync(path.join(home, 'settings.json'), 'utf8');
-} catch {}
+} catch (e) {}
 if (settings.includes('/PostToolUse/skill-watch.js')) process.exit(0);
+// hov-stack 0.25 speaks at a load and after a compaction, and not between. What it says there is only noted here.
+const noted = process.argv[2] !== 'watch' && settings.includes('/SessionStart/compact-skills.js');
 
 const { readStdinCapped, DEFAULT_MAX_STDIN_CHARS } = require('../lib/stdin-read');
 const { writeHookOutput } = require('../lib/hook-output');
 const { run } = require('./skill-refresh');
 
 const raw = readStdinCapped(DEFAULT_MAX_STDIN_CHARS);
-writeHookOutput(run(raw, process.argv[2] === 'watch'), raw);
+const answer = run(raw, process.argv[2] === 'watch');
+writeHookOutput(noted ? raw : answer, raw);

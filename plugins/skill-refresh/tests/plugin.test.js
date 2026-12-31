@@ -92,11 +92,21 @@ test('silent beside the whole harness, but only when its settings run the same c
   assert.match(w.step(), /- old\n\+ new$/, 'files that nothing runs do not count');
 });
 
+test('beside hov-stack 0.25, which speaks after a compaction, only the edits in between are told here', (t) => {
+  const w = world(t);
+  fs.writeFileSync(path.join(w.config, 'settings.json'), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ command: '"$HOME/.claude/hooks/SessionStart/compact-skills.js"' }] }] } }));
+  w.write('# Probe\n\nnew\n');
+  assert.equal(w.fire('SessionStart', { source: 'compact' }), null);
+  assert.equal(w.step(), null, 'it has been told there');
+  w.write('# Probe\n\nnewer\n');
+  assert.match(w.step(), /- old\n\+ newer$/);
+});
+
 test('without a usable Node the user is told when a chat starts, and no step fails', (t) => {
   const w = world(t);
   w.write('# Probe\n\nnew\n');
   const old = `#!/bin/sh\nexec "${process.execPath}" -e 'Object.defineProperty(process, "versions", { value: { node: "16.20.2" } }); process.argv.splice(1, 0, ""); require(process.argv[2])' "$@"\n`;
-  for (const node of [undefined, old]) {
+  for (const node of [undefined, old, '#!/bin/sh\nexit 126\n']) {
     const env = { PATH: tools(w.home, ['sh', 'tr'], node) };
     assert.match(w.fire('SessionStart', { source: 'startup' }, env), /needs Node\.js 18 or later/);
     assert.equal(w.step(env), null);

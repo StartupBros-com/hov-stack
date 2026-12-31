@@ -133,14 +133,14 @@ function copies(lines) {
 
 /** Where the skill in `dir` lives now: a plugin's folder is one version of it, and an update adds another. */
 function currentDir(dir, cwd) {
-  const m = /^(.*\/plugins)\/cache\/([^/]+)\/([^/]+)\/([^/]+)(\/.*)?$/.exec(dir);
+  const m = /^(.*[\\/]plugins)[\\/]cache[\\/]([^\\/]+)[\\/]([^\\/]+)[\\/]([^\\/]+)([\\/].*)?$/.exec(dir);
   if (!m) return { dir };
   try {
     const all = JSON.parse(fs.readFileSync(`${m[1]}/installed_plugins.json`, 'utf8')).plugins[`${m[3]}@${m[2]}`];
-    const mine = `${m[1]}/cache/${m[2]}/${m[3]}/${m[4]}`;
+    const mine = dir.slice(0, dir.length - (m[5] || '').length);
     if (all.some((p) => p.installPath === mine)) return { dir };
     // A plugin can be installed for one project only, at a version of its own.
-    const here = all.filter((p) => !p.projectPath || cwd === p.projectPath || String(cwd).startsWith(`${p.projectPath}/`));
+    const here = all.filter((p) => !p.projectPath || cwd === p.projectPath || (String(cwd).startsWith(p.projectPath) && /[\\/]/.test(cwd[p.projectPath.length])));
     if (!here.length) return { dir };
     const last = here.sort((a, b) => String(a.lastUpdated).localeCompare(String(b.lastUpdated))).pop();
     return { dir: last.installPath + (m[5] || ''), from: m[4], to: path.basename(last.installPath) };
@@ -253,7 +253,10 @@ function change(copy, cwd) {
   }
   const [head] = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text) || [''];
   if (/^arguments:/m.test(head)) return undefined; // it names its own placeholders
-  text = text.slice(head.length).replaceAll('${CLAUDE_SKILL_DIR}', copy.dir).replace(/\\\$(?=\d|ARGUMENTS)/g, '$$');
+  text = text.slice(head.length);
+  // On Windows the folder may be filled in with the other slash. Left as it is, the line matches either.
+  if (!copy.dir.includes('\\')) text = text.replaceAll('${CLAUDE_SKILL_DIR}', copy.dir);
+  text = text.replace(/\\\$(?=\d|ARGUMENTS)/g, '$$');
   let old = copy.body;
   const args = old.lastIndexOf('\n\nARGUMENTS: ');
   if (args >= 0 && !text.includes('\nARGUMENTS: ')) old = old.slice(0, args);
@@ -359,8 +362,9 @@ function atStep(file, input) {
     const files = new Set();
     for (const [dir, copy] of held(file, input.cwd)) {
       const skill = path.join(dir, 'SKILL.md');
-      files.add(skill).add(dir); // the folder too: a file moved into place can be older than the last look
-      const m = /^(.*\/plugins)\/cache\//.exec(dir);
+      // The folder too: a file moved into place can be older than the last look. And the one above it, for a link to another folder.
+      files.add(skill).add(dir).add(path.dirname(dir));
+      const m = /^(.*[\\/]plugins)[\\/]cache[\\/]/.exec(dir);
       if (m) files.add(`${m[1]}/installed_plugins.json`);
       const now = print(dir);
       if (!now || state[dir] === now) continue;

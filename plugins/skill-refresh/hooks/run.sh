@@ -51,12 +51,11 @@ done
 IFS=$old_ifs
 set +f
 
-# plugin.js exits 3 when its Node is too old. The one that the shell itself would run may be newer.
+# That Node may be too old (plugin.js then exits 3) or broken. The one that the shell itself would run may be better.
 other=$(command -v node)
 for node in "$node" "$other"; do
   [ -n "$node" ] || continue
-  printf '%s' "$input" | "$node" "${0%/*}/plugin.js" "$1" 2>/dev/null
-  [ $? = 3 ] || exit 0
+  printf '%s' "$input" | "$node" "${0%/*}/plugin.js" "$1" 2>/dev/null && exit 0
 done
 [ "$1" != start ] ||
   echo '{"systemMessage": "The skill-refresh plugin needs Node.js 18 or later and found none, so open chats will not hear when you edit a skill."}'

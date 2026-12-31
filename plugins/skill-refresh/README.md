@@ -22,7 +22,7 @@ In Claude Code:
 /plugin install skill-refresh@hov
 ```
 
-Then run `/reload-plugins` in a chat that is already open, or start a new one. It needs Node.js 18 or later. On Windows it needs Git Bash.
+The chat you install it from has it at once. In any other open chat, run `/reload-plugins`, or start a new one. It needs Node.js 18 or later. On Windows it needs Git Bash.
 
 If you installed the whole harness with `./setup` and let it write your `settings.json`, you already have this. The plugin notices and stays quiet.
 
@@ -44,13 +44,13 @@ We edited a skill while a chat was using it, then gave the chat a task the edite
 | Claude Code as it comes | 0 of 144 | |
 | Our first fix, which spoke only after a compaction | 63 of 144 | about 600 tokens |
 | This hook | 143 of 144 | none on balance |
-| A hook that sends the whole file again, modelled on opencode's | 143 of 144 | about 2,900 tokens |
+| A hook modelled on opencode's: the changed lines, and the whole file again after a compaction | 143 of 144 | about 2,900 tokens |
 
 What to know about those numbers:
 
 - The skills were made up so that a chat could not know the answer another way. Every edit changed one rule that the next command depended on.
-- They were measured with the hook as it runs in our own harness. Installed as this plugin, over settings that someone already had, 20 of 20 chats followed the edit.
-- [The benchmark, its rules and every scored chat](https://github.com/StartupBros-com/hov-stack/tree/main/tools/skill-freshness) are in this repository, with the other ways we tried.
+- [The benchmark, its rules and every chat behind the table](https://github.com/StartupBros-com/hov-stack/tree/main/tools/skill-freshness) are in this repository, with the other ways we tried.
+- The table was measured with the hook as it runs in our own harness. We then ran 20 more chats with it installed as this plugin, beside settings that were already there, and all 20 followed the edit. Those are not in the results files.
 
 ## What it does not do
 
@@ -65,4 +65,4 @@ What to know about those numbers:
 /plugin uninstall skill-refresh@hov
 ```
 
-It sends nothing anywhere. It keeps a list of the skill files each chat uses in `~/.claude/run/skill-watch/`, and clears a chat's list after 14 days without use.
+It sends nothing anywhere. It keeps a list of the skill files each chat uses in `~/.claude/run/skill-watch/`, and clears a chat's list once it has gone 14 days without a skill being loaded or changed.
