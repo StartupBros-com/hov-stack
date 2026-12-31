@@ -1048,8 +1048,8 @@ class Keeper:
                  idle=reply["idle"] * RUSH, heard=t, as_of=reply["as_of"], queued=reply["queued"], running=[u for u, _ in reply["running"]])
         m["since"] = {u: since.get(u, m["as_of"]) for u in m["queued"]}  # when each was first seen in line
         m["longest"] = max([s for _, s in reply["running"]], default=0)
-        limits = reply["limits"]
-        self.warn_of_limit(m, [(u, s, limits[u]) for u, s in reply["running"] if u in self.units and u not in reply["saves"] and s > 0.8 * limits.get(u, math.inf)])
+        limits, saves = reply.get("limits", {}), reply.get("saves", [])
+        self.warn_of_limit(m, [(u, s, limits[u]) for u, s in reply["running"] if u in self.units and u not in saves and s > 0.8 * limits.get(u, math.inf)])
         m["forget"] = []
         if m["phase"] == "ready" and not (self.units and self.left) and t - m.get("ready_at", t) > WORTH / RUSH:
             self.worth(m)
