@@ -1,7 +1,7 @@
 """Verify entries Git may omit from status, without touching the real index.
 
-Read `git ls-files -v --stage -z` on stdin. Used by wt-preserve.sh and
-embedded in hov-rm so both judge the same bytes. Any error keeps the tree.
+Read `git ls-files -v --stage -z` on stdin. Used by wt-preserve.sh;
+hov-guard has the same file (internal/keep/skipped.py), so both judge the same bytes. Any error keeps the tree.
 """
 
 from __future__ import annotations

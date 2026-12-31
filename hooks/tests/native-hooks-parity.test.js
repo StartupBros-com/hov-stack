@@ -821,7 +821,7 @@ test('compiled native binary: byte-identical differential matrix across the guar
   fs.writeFileSync(hgRules, `#!/bin/sh\ncase $(cat) in *'"rules":"'*'"agent":"claude"'*) printf '%s\\n' '{"decision":"deny","rule":"house","message":"held"}' ;; *) printf '%s\\n' '{"decision":"allow"}' ;; esac\n`, { mode: 0o755 });
   const hgBadRules = path.join(fxBase, 'hov-guard-bad-rules');
   fs.mkdirSync(hgBadRules, { recursive: true });
-  const hgExample = fs.readFileSync(path.join(HOOKS_DIR, '..', 'tools', 'hov-guard', 'guard-rules.example.json'), 'utf8');
+  const hgExample = fs.readFileSync(path.join(HOOKS_DIR, '..', 'config', 'guard-rules.example.json'), 'utf8');
   fs.writeFileSync(path.join(hgOverlay, 'guard-rules.json'), hgExample);
   fs.writeFileSync(path.join(hgBadRules, 'guard-rules.json'), hgExample.slice(0, -4));
   const hgStandIn = path.join(fxBase, 'stand-in');

@@ -76,6 +76,12 @@ pass 'future paths become mandatory when plugins exists'
 touch setup
 bash "$SCRIPT" >"$TMP/out" || die 'setup file should be allowed'
 pass 'setup may be a file and existing plugin paths pass'
+mkdir plugins/moved; printf 'It has a repository of its own.\n' >plugins/moved/README.md
+bash "$SCRIPT" >"$TMP/out" || die 'a README that says where a plugin went should be allowed'
+printf 'echo hi\n' >plugins/moved/run.sh
+reject 'plugin path plugins/moved is not a directory carrying .claude-plugin/plugin.json' bash "$SCRIPT"
+rm -r plugins/moved
+pass 'a plugin that moved away may leave a README, and nothing else'
 printf 'env:\n  RELEASE_PAT: nope\n' >.github/workflows/leak.yml
 reject 'workflow .github/workflows/leak.yml contains forbidden user token RELEASE_PAT' bash "$SCRIPT"
 pass 'user token error names workflow and token'

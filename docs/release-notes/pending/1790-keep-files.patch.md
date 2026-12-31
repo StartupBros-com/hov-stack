@@ -6,6 +6,6 @@
 
 ## Details
 
-Both are part of the installable hov-guard, which `./setup` installs switched off. The file copies are a separate hook that `./setup` does not register: `tools/hov-guard/README.md`, "The file copies". In Codex and Antigravity the hook that checks a command makes the copies too, and those agents are not told of a loss.
+Both are part of the installable hov-guard, which has [a repository of its own](https://github.com/StartupBros-com/hov-guard) now and which `./setup` installs switched off. The file copies are a separate hook that `./setup` does not register: `tools/hov-guard/README.md`, "The file copies". In Codex and Antigravity the hook that checks a command makes the copies too, and those agents are not told of a loss.
 
 A reset or a drop on another machine is refused also when only a setting of the client says so, such as `PGHOST`, a service name or a database URL, and whatever the database is called.

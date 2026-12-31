@@ -438,7 +438,7 @@ out=$(HOME="$H/home" XDG_DATA_HOME='' XDG_STATE_HOME='' XDG_CONFIG_HOME='' CLAUD
 assert_contains "$out" "agy" "setup --check with agy shows agy row"
 assert_omits "$out" "agy            missing" "setup --check with agy is not missing"
 
-# hov-guard in agy: installed from this checkout, again when agy's copy is older, never against a "disabled".
+# hov-guard in agy: installed in the version on the card, again when agy's copy is older, never against a "disabled".
 cat >"$H/stub-with-agy/agy" <<'SH'
 #!/bin/sh
 have=$HOME/agy-has
@@ -446,11 +446,11 @@ case "$*" in
   'plugin list --json') [ ! -f "$HOME/agy-old" ] || { echo 'Error: unknown command'; exit 1; }
     printf '['; [ ! -f "$have" ] || cat "$have"; echo ']' ;;
   'plugin install '*) echo "$*" >>"$HOME/agy-calls"
-    printf '{"name":"hov-guard","enabled":true,"version":"%s"}' "$(cat "$3/VERSION")" >"$have" ;;
+    printf '{"name":"hov-guard","enabled":true,"version":"%s"}' "$(printf '%s' "$3" | sed 's|.*/tree/v\([0-9.]*\)/plugin$|\1|')" >"$have" ;;
   *) echo 1.6.4 ;;
 esac
 SH
-guard_version=$(cat "$REPO/plugins/hov-guard/VERSION")
+guard_version=$(jq -r '.plugins[] | select(.name == "hov-guard") | .metadata.version' "$REPO/.claude-plugin/marketplace.json")
 agy_setup() {
   HOME="$H/guard-home" XDG_DATA_HOME='' XDG_STATE_HOME='' XDG_CONFIG_HOME='' PATH="$H/stub-with-agy:$NODE_DIR:/usr/bin:/bin" HOV_STACK_OVERLAY="$H/guard-home/overlay" HOV_GUARD_COMMANDS='' HOV_GUARD_DECIDE='' bash "$REPO/setup" "$@" 2>&1
 }
@@ -477,7 +477,7 @@ assert_contains "$out" "agy-guard    ok       hov-guard $guard_version" "setup i
 assert_eq "$(asks)" "yes" "with that copy off, the settings that go with it are taken back"
 assert_contains "$out" "agy no longer asks before a command that hov-guard could read and has nothing against" "setup says that the plugin approves"
 assert_eq "$(cat "$approve")" "on" "and turns that on"
-assert_eq "$(cat "$H/guard-home/agy-calls")" "plugin install $REPO/plugins/hov-guard" "agy is given the checkout's plugin"
+assert_eq "$(cat "$H/guard-home/agy-calls")" "plugin install https://github.com/StartupBros-com/hov-guard/tree/v$guard_version/plugin" "agy is given the version on the card"
 echo off >"$approve"
 assert_omits "$(agy_setup)" "agy no longer asks" "a rerun says nothing about asking"
 assert_eq "$(cat "$approve")" "off" "and leaves the user's off alone"

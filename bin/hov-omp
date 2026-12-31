@@ -86,8 +86,8 @@ unset CLAUDE_ENV_FILE
 . "$STACK/omp/lib/bun.sh"
 omp_bun_first
 
-# hov-guard's rm stand-in (tools/hov-guard/README.md, "The rm stand-in"), as claude-env.sh puts it
-# on PATH for Claude Code's tool shells. Off unless HOV_GUARD_RM=on, which the overlay's env file
+# hov-guard's rm stand-in (tools/hov-guard/README.md, "The rm and git stand-ins"), as claude-env.sh
+# puts it on PATH for Claude Code's tool shells. Off unless HOV_GUARD_RM=on, which the overlay's env file
 # above can set. On, rm in omp's shell tool and in every script it starts refuses a recursive
 # removal of the home folder, a Git checkout, a linked worktree or a folder that holds them. It
 # goes in after the bun step: behind another folder's rm the stand-in does nothing.

@@ -13,7 +13,7 @@
  *
  * The judgment is not made here. This file decides whether the command could be one
  * of those from its text, and only then asks the `decide` program that
- * scripts/install-hov-guard-rm.sh builds from tools/hov-guard/redirects, which reads
+ * scripts/install-hov-guard-rm.sh builds from github.com/StartupBros-com/hov-guard, which reads
  * the command with a shell parser and applies the same policy the stand-in applies
  * when a removal runs. What it covers and what it leaves out:
  * tools/hov-guard/README.md.
@@ -42,7 +42,7 @@ const DECIDE_TIMEOUT_MS = 5000;
 const KEEP_TIMEOUT_MS = 9000;
 
 // Spellings only this layer covers: the stand-in never sees what they remove. Kept in
-// step with `uncovered` in tools/hov-guard/redirects/decide.go.
+// step with `uncovered` in hov-guard's cmd/hov-guard/decide.go.
 const UNCOVERED = /\b(sudo|doas|busybox|toybox|find|terraform|tofu|hcloud|kubectl|helm|pulumi|aws|gcloud|gsutil|az|doctl|eksctl|flyctl|heroku|vercel|wrangler|netlify|firebase|railway|neonctl|turso|pscale|rclone|s3cmd|s5cmd|azcopy|redis-cli|mongosh|mongorestore|pg_restore|mkfs|mke2fs|mkdosfs|mkntfs|mkexfatfs|mkswap|wipefs|blkdiscard|shred|sgdisk|sfdisk|fdisk|gdisk|parted|cryptsetup|btrfs|ddrescue|nvme|sg_format|badblocks|nwipe|hdparm|mdadm|diskutil|lvreduce|lvresize|diskpart|vssadmin|wbadmin|wmic|powershell|PowerShell|pwsh|cmd\.exe|format\.com|scrub|wipe|api\.github\.com|api\.hetzner\.cloud|lvremove|vgremove|pvremove|zpool|zfs|rsync|rimraf|wsl|dd|gh|docker|podman|supabase|dropdb|pg_dropcluster|psql|mysql|mariadb|sqlite3|prisma|manage\.py|django-admin|rails|rake|artisan|doctrine|alembic|sequelize|typeorm|knex|drizzle-kit|ecto|flyway|liquibase)\b|>|\/dev\/|command\s+-\w*p|env\s+-|exec\s+-|\/rm\b|PATH=|HOV_GUARD_RM=/;
 
 // A tool or a web API that no line below names: a word that ends something, and a thing
