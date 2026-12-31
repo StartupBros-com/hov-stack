@@ -22,6 +22,7 @@ if [ "$1" = watch ]; then
         *)
           if [ -f "$seen.files" ] && [ ! -e "$seen.new" ]; then
             due=
+            # shellcheck disable=SC2094 # both only read
             while IFS= read -r file; do
               [ -n "$file" ] && [ "$file" -nt "$seen.files" ] && due=1
             done <"$seen.files"
