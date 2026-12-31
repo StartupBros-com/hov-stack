@@ -2679,6 +2679,72 @@ class AwsListing(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
 
+class Split(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / 'cases').write_text('\n'.join(map(str, range(10))))
+        self.script('solve', 'printf "%s:%s" "$1" "$OMP_NUM_THREADS" > "$OUT/value"')
+        self.script('check', 'test "$(cat "$OUT/value")" = "$1:$OMP_NUM_THREADS" || exit 2\n'
+                    'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; else echo 10; fi')
+
+    def script(self, name, body):
+        path = self.root / name
+        path.write_text('#!/bin/sh\nset -eu\n' + body + '\n')
+        path.chmod(0o755)
+
+    def trial(self, out='result', rc=0):
+        p = subprocess.run([str(CLI), 'split', 'cases', '--cores', '4', '--split', '2', '--out', out,
+                            '--hourly', '3.6', '--check', './check', '--json', '--', './solve', '{}'],
+                           cwd=self.root, capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(p.returncode, rc, p.stderr)
+        if rc != 2:
+            report = json.loads((self.root / out / 'report.json').read_text())
+            self.assertEqual(json.loads(p.stdout), report)
+            return report
+
+    def test_measures_twice_then_runs_the_rest_and_counts_each_case_once(self):
+        report = self.trial()
+        self.assertEqual(report['parallel'], 2)
+        self.assertEqual(report['work'], 100)
+        self.assertEqual([r['order'] for r in report['pairs']], [['control', 'split'], ['split', 'control']])
+        self.assertAlmostEqual(report['estimated_usd_per_work'], report['seconds'] / 100000)
+        for i, row in enumerate(report['best']):
+            self.assertEqual((self.root / 'result' / row['path'] / 'value').read_text(), f'{i}:2')
+        self.assertEqual(len(list((self.root / 'result').glob('*/*/value'))), 14)
+        self.trial(rc=2)  # never overwrite an existing run
+
+    def test_a_bad_second_block_does_not_select_the_split_or_discard_the_first(self):
+        self.script('check', 'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; elif [ "$1" -lt 2 ]; then echo 20; else echo 0; fi')
+        r = self.trial()
+        self.assertEqual((r['parallel'], r['work']), (1, 48))
+        self.assertEqual(r['best'][-1]['work'], 1)
+
+    def test_invalid_checker_cannot_win_and_a_failed_control_is_an_error(self):
+        self.script('check', 'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; else echo nan; fi')
+        r = self.trial()
+        self.assertEqual((r['parallel'], r['work']), (1, 10))
+        self.script('check', 'echo -1')
+        r = self.trial('failed', rc=6)
+        self.assertFalse(r['complete'])
+
+    def test_failure_after_promotion_returns_to_control_without_repeating_successes(self):
+        self.script('solve', 'if [ "$OMP_NUM_THREADS:$1" = 2:4 ]; then exit 9; fi\n'
+                    'printf "%s:%s" "$1" "$OMP_NUM_THREADS" > "$OUT/value"')
+        r = self.trial()
+        self.assertEqual(r['parallel'], 1)
+        self.assertEqual([row['work'] for row in r['best']], [10]*4 + [1, 10] + [1]*4)
+
+    def test_short_batch_and_literal_case_names(self):
+        (self.root / 'cases').write_text('x; touch bad\n../a\n')
+        report = self.trial()
+        self.assertEqual((report['pairs'], report['work']), ([], 2))
+        self.assertFalse((self.root / 'bad').exists())
+        (self.root / 'cases').write_text('dup\ndup\n')
+        self.trial('duplicates', rc=2)
+
+
 class Helpers(unittest.TestCase):
     def test_gpu_family(self):
         self.assertEqual(pool.gpu_family("H100")[1:], (["H100_SXM", "H100_PCIE", "H100_NVL"], "h100"))

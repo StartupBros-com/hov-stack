@@ -101,6 +101,7 @@ colab_runner = _load_sibling("colab_runner")
 azure_jobs = _load_sibling("azure_jobs")
 kaggle = _load_sibling("kaggle_jobs")
 sets = _load_sibling("compute_sets")
+split = _load_sibling("compute_split")
 
 
 class _ThisModule:
@@ -4250,6 +4251,7 @@ EXAMPLES = {
            "compute-pool up arena --cores 256 --idle 10m"],
     "each": ["compute-pool each seeds seeds.txt --gpu RTX_5090 --count 24 --kit ./kit --out runs --timeout 20m -- ./search --seed {}",
              "compute-pool each solve cases.txt --cores 256 --per 4cores --kit ./solver --setup 'make -j' --out solved -- ./solve {}"],
+    "split": [split.EXAMPLE],
     "wait": ["compute-pool wait seeds"],
     "down": ["compute-pool down liver"],
     "prices": ["compute-pool prices --gpu A100", "compute-pool prices --cores 64 --mem 128"],
@@ -4332,7 +4334,7 @@ class Parser(argparse.ArgumentParser):
     def parse_args(self, args=None, namespace=None):
         Parser.typed = args = list(sys.argv[1:] if args is None else args)
         command = None
-        if args[:1] == ["each"] and "--" in args:  # argparse would give everything after the file to the command
+        if args[:1] in (["each"], ["split"]) and "--" in args:  # argparse would give everything after the file to the command
             command = args[args.index("--") + 1:]
             args = args[:args.index("--")]
         found, extra = self.parse_known_args(args, namespace)
@@ -4426,6 +4428,8 @@ def _set_parsers(sub):
                    "without a command each line is one, and without a file the command runs once")
     s.add_argument("--out", metavar="FOLDER", help="where results go (default NAME-out)")
     s.add_argument("--per", metavar="SHARE", help="what one unit takes: 1gpu, 0.5gpu, 4cores (default 1gpu, or 1core)")
+    s.add_argument("--split", type=_positive_int, metavar="N", help="try N cases at once within --per; each line names a batch file in --kit (see split --help)")
+    s.add_argument("--check", metavar="FILE", help="with --split: executable in the kit that measures useful work per case")
     s.add_argument("--timeout", type=_positive_seconds, metavar="TIME", help="the most one unit may run (default 6h)")
     s.add_argument("--tries", type=_positive_int, metavar="N", help="runs of a unit that exits with an error (default 2)")
     made_of(s)
@@ -4496,6 +4500,7 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_sweep)
     _set_parsers(sub)
+    split.arguments(sub.add_parser("split", help="try sharing CPUs on checked cases and finish with the cheaper setting (no rental)"))
     s = sub.add_parser("run", help="run a command on a GPU for a limited time: Kaggle, Colab, the Azure credit, or a rented machine",
                        formatter_class=argparse.RawDescriptionHelpFormatter,
                        description="Run a command on a rented GPU for a limited time, bring back its files, and release the machine. "

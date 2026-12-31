@@ -947,11 +947,18 @@ class Keeper:
                 self.feed(k, m)
             known = set(m.get("queued", [])) | set(m.get("running", []))
             feed = [u for u in self.on(k) if u not in known]
+            if (self.spec.get("list") or {}).get("split") and (
+                    m["phase"] != "ready" or not self.fits_split(m) or m.get("uncollected") or self.st.get("not_kept")):
+                feed = []  # never replay a saved assignment before capacity and collection are settled
             fetch = t - m.get("saved", 0) > 120 / RUSH
             m["saved"] = t if fetch else m.get("saved", 0)
             ask = {"deploy": m.get("digest") != self.spec["digest"], "conf": {"per": self.spec.get("per"), "guard": self.vendor.guard},
                    "forget": m.get("forget", []), "drop": [u for u in known if self.st["on"].get(u) != k], "fetch_saves": fetch, "saved": [u for u in feed if self.out and (self.out / ".saves" / u).is_dir()],
                    "feed": [{"id": u, "cmd": self.units[u][1], "timeout": self.spec["list"]["timeout"]} for u in feed]}
+            if feed and self.spec["list"].get("split") and m.get("usd_h") is not None and m.get("slots"):
+                prefix = f"POOL_SLOT_HOURLY={m['usd_h'] / m['slots']} "
+                for task in ask["feed"]:
+                    task["cmd"] = prefix + task["cmd"]
             if self.spec.get("setup"):
                 ask["setup"] = {"id": self.spec["digest"], "script": self.spec["setup"]}
             self.visits[k] = self.busy.submit(self.visit, k, ask, self.spec["digest"], self.units, self.spec.get("kit"))
@@ -979,6 +986,8 @@ class Keeper:
                     trouble = str(exc)
                     break
             m["forget"].append(uid)  # only now: the machine deletes what it is told to forget
+        if (self.spec.get("list") or {}).get("split"):
+            m["uncollected"] = bool(trouble)  # a successful visit to another host can clear the set-wide flag
         if trouble:
             self.st["not_kept"] = {"since": (self.st.get("not_kept") or {}).get("since", t), "why": trouble}
         else:
@@ -988,7 +997,10 @@ class Keeper:
         if m["phase"] == "ready":
             return
         # model "?" was taken back after a lost state file: its amount is a guess, and a unit may be running on it
-        if not self.spec.get("gpu") and not m.get("was_ready") and m["model"] != "?" and reply["cores"] < m["amount"] / 2:
+        minimum = m["amount"] / 2
+        if (self.spec.get("list") or {}).get("split"):
+            minimum = max(minimum, self.spec["per"]["cores"])
+        if not self.spec.get("gpu") and not m.get("was_ready") and m["model"] != "?" and reply["cores"] < minimum:
             # 2026-12-29: one sold as 128 threads was capped at 2.56, and a list went on with two units at a time for $1.03 an hour
             return self.dud(k, f"it gives {reply['cores']:g} of the {m['amount']:g} threads it is sold with")
         if setup and setup["rc"] is None:
@@ -1036,15 +1048,33 @@ class Keeper:
         else:  # nothing has worked yet: find out now whether anything will
             self.pending.insert(0, uid)
 
+    def fits_split(self, m):
+        return not (self.spec.get("list") or {}).get("split") or m.get("cores", 0) >= self.spec["per"]["cores"]
+
     def feed(self, k, m):
         """Enough for the slots, plus what they get through between two visits, and never more than this machine's share.
         Long units wait here, where any machine can take them."""
-        if self.st.get("not_kept") or self.st.get("finishing") or self.st.get("dry"):
+        if self.st.get("not_kept") or m.get("uncollected") or self.st.get("finishing") or self.st.get("dry"):
+            return
+        if not self.fits_split(m):
+            need = self.spec["per"]["cores"]
+            known = set(m.get("queued", [])) | set(m.get("running", []))
+            for uid in self.on(k):
+                if uid not in known:
+                    self.st["on"].pop(uid)
+                    self.pending.append(uid)
+            if self.pending and not self.st["on"] and all(
+                    host["phase"] == "ready" and not host.get("uncollected") and not self.fits_split(host)
+                    for host in self.machines.values()):
+                self.log(f"no host has the {need:g} threads a split batch needs; {len(self.pending)} batches not started")
+                self.bad.update(self.pending)
+                self.pending.clear()
             return
         usual, slots, ready = self.median(), m.get("slots") or 0, len(self.having("ready"))
         ahead = min(5000, math.ceil(slots * 25 / RUSH / max(usual, 0.05))) if usual is not None and usual < 600 else 0
         room = min(slots + ahead - len(self.on(k)), max(slots - len(self.on(k)), math.ceil(len(self.pending) / ready)))
-        others = [o for i, o in self.having("ready") if i != k and not o.get("silent") and len(self.on(i)) < (o.get("slots") or 0)]
+        others = [o for i, o in self.having("ready") if i != k and not o.get("silent") and self.fits_split(o)
+                  and not o.get("uncollected") and len(self.on(i)) < (o.get("slots") or 0)]
         for uid in list(self.pending[:max(0, room) + 5]):
             if room <= 0:
                 break
@@ -1634,7 +1664,7 @@ def digest_of(kit, setup):
     return h.hexdigest()[:16]
 
 
-def snapshot(home, kit, setup):
+def snapshot(home, kit, setup, split=False):
     """(digest, path) of a copy of the kit as it is now: a machine bought in an hour must run what the first one ran,
     whatever has been edited since."""
     if not kit:
@@ -1652,6 +1682,11 @@ def snapshot(home, kit, setup):
     if links:  # what they point at may be private, and nobody named it
         print(f"compute-pool: left out of the kit, because they point outside it: {', '.join(links[:5])}{f' and {len(links) - 5} more' if len(links) > 5 else ''}. "
               "Copy in what the work needs", file=sys.stderr)
+    if split:
+        worker = fresh / ".pool-split.py"
+        if os.path.lexists(worker):
+            raise pool.UsageError('--split reserves .pool-split.py; remove it from the source kit or use another kit')
+        shutil.copyfile(RUNNER.with_name('compute_split.py'), worker)
     digest = digest_of(fresh, setup)
     final = home.dir / f"kit-{digest}"
     if final.exists():
@@ -1719,7 +1754,7 @@ def wanted(args, old, name):
     if args.setup:
         spec["setup"] = Path(args.setup).read_text(encoding="utf-8") if os.path.isfile(args.setup) else args.setup
     if fresh or args.kit or args.setup:
-        spec["digest"], spec["kit"] = snapshot(Home(name), args.kit or spec["kit"], spec["setup"])
+        spec["digest"], spec["kit"] = snapshot(Home(name), args.kit or spec["kit"], spec["setup"], getattr(args, 'split', None))
     if args.idle or "idle" not in spec:
         spec.update(idle=None if args.idle == "off" else pool.duration(args.idle or "15m", "--idle"), idle_given=bool(args.idle))
     if args.for_ or fresh or spec["until"] < time.time():
@@ -1829,6 +1864,9 @@ def cmd_up(args):
 
     def change(old):
         spec, fresh = wanted(args, old, name)
+        if not fresh and (old.get("list") or {}).get("split") and (
+                spec["digest"] != old["digest"] or spec["gpu"] or spec["at_least"] < old["per"]["cores"]):
+            raise pool.UsageError("use another set name to change the active split kit or CPU allocation")
         spec.update(up=spec["asked"], once=False)  # start all of them, and keep them when a list is done
         if not fresh and spec.get("list") and spec["digest"] != old["digest"]:
             drop_rest(Home(name), old, spec)
@@ -1859,6 +1897,8 @@ def read_units(args):
     lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
     if not lines:
         raise pool.UsageError(f"{args.units} has no lines")
+    if getattr(args, "split", None):
+        return [(ln, None) for ln in lines]
     return [(ln, ln if not template else template.replace("{}", ln) if "{}" in template else f"{template} {ln}") for ln in lines]
 
 
@@ -1872,8 +1912,39 @@ def drop_rest(home, old, spec, named=()):
               + ("the kit or setup changed" if old["digest"] != spec["digest"] else "none of them worked"), file=sys.stderr)
 
 
+def split_commands(args, commands, spec, per):
+    """A line names a batch in the kit. Only that batch's process may redistribute its own CPU share."""
+    cores = per.get('cores', 0)
+    if spec['gpu'] or not 2 <= args.split <= cores or not cores.is_integer():
+        raise pool.UsageError('--split needs a CPU set and at least that many whole threads in --per')
+    kit = Path(spec['kit']).resolve()
+
+    def member(name):
+        path = kit / name
+        if Path(name).is_absolute() or '..' in Path(name).parts or not path.resolve().is_relative_to(kit) or not path.is_file():
+            raise pool.UsageError(f'--split: {name!r} must name a file inside the kit')
+        return path
+
+    if not os.access(member(args.check), os.X_OK):
+        raise pool.UsageError(f'--check {args.check}: not executable')
+    result = []
+    for line, _ in commands:
+        path = member(line)
+        try:
+            pool.split.read_cases(path)
+        except (OSError, ValueError) as exc:
+            raise pool.UsageError(str(exc)) from None
+        words = [f'./{line}', '--cores', str(int(cores)), '--split', str(args.split), '--check', f'./{args.check}', '--', *args.command]
+        result.append((line, 'python3 -I .pool-split.py --managed --out "$OUT/split" ' + shlex.join(words)))
+    return result
+
+
 def cmd_each(args):
     name = check_name(args.name)
+    splitting = bool(getattr(args, 'split', None))
+    if (splitting or getattr(args, 'check', None) is not None) and not (
+            splitting and args.check and args.kit and args.units and args.command and args.command[0] != '{}'):
+        raise pool.UsageError('each --split needs --check, --kit, a list of batch files and a command after --')
     commands, at, mine = read_units(args), logged(name), []
 
     def change(old):
@@ -1884,7 +1955,13 @@ def cmd_each(args):
             raise pool.UsageError(f"{name} already writes to {listing['out']}")
         os.makedirs(out, exist_ok=True)
         per = parse_per(args.per, spec["gpu"]) if args.per or not spec.get("per") else spec["per"]
-        need, there = math.ceil(max(per.values())), [m["amount"] for m in ({} if fresh else Home(name).state().get("machines", {})).values()]
+        was_split = bool(listing.get("split"))
+        if listing and (splitting != was_split or splitting and (old["digest"] != spec["digest"] or old["per"] != per)):
+            raise pool.UsageError("use another set name to change the active split kit or CPU allocation")
+        units = split_commands(args, commands, spec, per) if splitting else commands
+        machines = {} if fresh else Home(name).state().get("machines", {})
+        need = math.ceil(max(per.values()))
+        there = [min(m["amount"], m.get("cores", m["amount"])) if splitting else m["amount"] for m in machines.values()]
         if there and min(there) < need:
             raise pool.UsageError(f"--per {args.per}: a machine of {name} has only {min(there)}; use another name, so that machines of that size are rented")
         spec.update(per=per, once=bool(fresh or spec.get("once")), at_least=max(spec["at_least"], need), count=max(spec["count"], need),
@@ -1895,7 +1972,9 @@ def cmd_each(args):
         if fresh and not args.json:
             pool.ask_for_speed(spec["owner"], spec.get("session"))
         home, new = Home(name), {}
-        for line, cmd in commands:  # the same command with the same kit is the same unit, and is not run twice
+        if splitting:
+            spec['list']['split'] = True
+        for line, cmd in units:  # the same command with the same kit is the same unit, and is not run twice
             uid = hashlib.sha256(json.dumps([cmd, spec["digest"]]).encode()).hexdigest()[:16]
             new[uid] = [uid, f"{re.sub(r'[^A-Za-z0-9._=-]+', '_', line or name).strip('_.')[:60] or 'unit'}-{uid[:8]}", cmd]
         if listing and (old["digest"] != spec["digest"] or home.state().get("halted")):
