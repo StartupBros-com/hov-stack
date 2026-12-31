@@ -78,8 +78,8 @@ def dated_citation_offenders(text: str) -> list[int]:
 # 23rd of 3,663 because the agent that launched it had written "run the kill test early; if it says
 # we cannot win, stop". Replayed at that moment on four models, 0 of 4 went on with the old text and
 # 7 of 8 with this one and the contest skill's matching edit; without the skill, 0 of 4 and 2 of 4.
-# Eight cases where a limit must hold (cores, a second account, a stake, a pause, a finished job, a
-# measured bar, a one-round brief, a wait) came out the same on both texts.
+# Seven limits that must hold (cores, a second account, a stake, a pause, a finished job, a measured
+# bar, a one-round brief) held on all four models, and a pointless wait was broken on both texts.
 #
 # CLAUDE.md only, deliberately. The memory index (MEMORY.md) is the other
 # always-loaded file, but its committed copy under memory/ is a mirror
