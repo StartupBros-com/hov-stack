@@ -358,7 +358,7 @@ test('auto-format gate drift: the launcher endings are the JS regex, the argv is
   assert.strictEqual((sh.match(/\[ -z "\$_hn_stdin" \] \|\| \{ printf '%s' "\$_hn_buf" \| /g) || []).length, 2);
 });
 
-test('auto-format gate: only post:edit:format and outside-read-deliver match PostToolUse Edit|Write|MultiEdit', () => {
+test('auto-format gate: only post:edit:format, outside-read-deliver and skill-watch match PostToolUse Edit|Write|MultiEdit', () => {
   const settings = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'settings.json'), 'utf8'));
   const onEdit = [];
   for (const g of settings.hooks.PostToolUse) {
@@ -368,6 +368,7 @@ test('auto-format gate: only post:edit:format and outside-read-deliver match Pos
   assert.deepStrictEqual(onEdit, [
     ['Edit|Write|MultiEdit', '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/run-with-flags.js" "post:edit:format" "PostToolUse/auto-format.js" "standard,strict"'],
     ['*', '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/PostToolUse/outside-read-deliver.js"'],
+    ['*', '"$HOME/.claude/hooks/bin/node-hook" "$HOME/.claude/hooks/PostToolUse/skill-watch.js"'],
   ]);
 });
 

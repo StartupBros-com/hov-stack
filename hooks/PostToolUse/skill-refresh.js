@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * PostToolUse (matcher `Skill`) hook: tell a chat what has changed in a skill since it loaded it.
- * SessionStart/compact-skills.js runs the same code after a compaction.
+ * SessionStart/compact-skills.js runs the same code after a compaction, and PostToolUse/skill-watch.js and
+ * UserPromptSubmit/skill-watch-prompt.js run it after every step and at every prompt.
  *
  * Claude Code re-reads SKILL.md when a skill is loaded again, with one exception. After a compaction that cut
  * the skill's text short, the next Skill call replays the text kept in the transcript, headed "(Reload of
@@ -15,6 +16,12 @@
  * That is what the SessionStart note is for. The record of what will be replayed is written after SessionStart
  * hooks run, so the note goes by the stretch of transcript before the compaction.
  *
+ * A skill that changes while its text is in context gets no word from Claude Code either. The watch compares the
+ * file with the text in the transcript, so what it says always starts from the copy that the chat holds. To cost
+ * nothing on the other calls it keeps a list of the files to look at, whose own time is that of the last look;
+ * hooks/bin/node-hook compares the times in the shell and starts node only when a file is newer.
+ * tools/skill-freshness is the benchmark that this was chosen by.
+ *
  *   consumer     the chat that is about to follow the skill.
  *   gate         none: it adds context, and any error prints nothing.
  *   delete-when  a Skill call after a compaction returns the file as it is.
@@ -22,7 +29,10 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { updateState } = require('../lib/session-state');
 const { readStdinCapped, DEFAULT_MAX_STDIN_CHARS } = require('../lib/stdin-read');
 const { writeHookOutput } = require('../lib/hook-output');
 
@@ -32,6 +42,9 @@ const CHUNK = 1 << 20;
 const MAX_BYTES = 64 * CHUNK;
 const MAX_DIFF = 8000; // Claude Code cuts a hook's context at 10,000 characters
 const MAX_CELLS = 4e6;
+const SETTLE_MS = 20000; // a skill's text reaches the transcript after the hooks of its Skill call have run
+const KEEP_MS = 14 * 24 * 3600 * 1000;
+const SESSION_ID = /^[A-Za-z0-9_-]{1,80}$/;
 // What Claude Code fills in when it loads a skill: such a line never equals its line in the file.
 const FILLED = /\$ARGUMENTS|\$\d+|\$\{(?:CLAUDE_[A-Z_]+|user_config\.[\w.-]+)\}/;
 // Filled in with any number of lines: the request, or the output of a command that the skill runs on loading.
@@ -260,7 +273,113 @@ function change(copy, cwd) {
   return changed && !changed.length ? null : { ...now, file, lines: changed };
 }
 
-function atCompaction(file, cwd) {
+const stateDir = () => path.join(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME || os.homedir(), '.claude'), 'run', 'skill-watch');
+const print = (dir) => {
+  try {
+    return createHash('sha256').update(fs.readFileSync(path.join(dir, 'SKILL.md'))).digest('hex').slice(0, 16);
+  } catch {
+    return null;
+  }
+};
+
+/** Look again at the next step: a skill was loaded, or a compaction changed what the chat holds. */
+function lookAgain(sid) {
+  if (!SESSION_ID.test(sid || '')) return;
+  fs.mkdirSync(stateDir(), { recursive: true });
+  fs.writeFileSync(path.join(stateDir(), `${sid}.new`), '');
+}
+
+/** Note that the chat has been told of these versions, {home: print}. */
+function told(sid, prints) {
+  if (SESSION_ID.test(sid || '')) updateState(stateDir(), sid, { reapOlderThanMs: KEEP_MS, requireLock: true }, (state) => ({ ...state, ...prints }));
+}
+
+/** The latest text of each skill in context, by the folder where the skill lives now. */
+function held(file, cwd) {
+  const latest = new Map();
+  const [lines] = stretches(file);
+  for (const c of copies(lines)) {
+    if (c.replay) continue; // kept to be handed back later, not in context
+    const { dir } = currentDir(c.dir, cwd);
+    latest.set(dir, { ...c, name: c.name || (latest.get(dir) || {}).name });
+  }
+  return latest;
+}
+
+/** One note for each changed skill, [{name, is, part}]: its changed lines while there is room, else its file. */
+function notes(changed) {
+  let room = MAX_DIFF;
+  return changed.map(({ name, is, part }) => {
+    const shown = is.lines ? is.lines.join('\n') : '';
+    const moved = is.to ? ` Version ${is.to} of its plugin is installed now, and its base directory is ${is.dir}.` : '';
+    if (!shown || shown.length > room) {
+      return `The file of the /${name} skill has changed a lot since this chat loaded it, so the copy in this context is old.${moved} Read ${is.file} before you follow the skill again.`;
+    }
+    room -= shown.length;
+    return `The file of the /${name} skill has changed since this chat loaded it, so the copy in this context is old.${moved} `
+      + (part ? 'These are the changes in the part that is still here' : 'These are all the changes, so there is no need to read the file again')
+      + ` ("-" is gone, "+" is current). From now on, follow the skill with them made.\n\n${shown}`;
+  });
+}
+
+function atStep(file, input) {
+  const sid = input.session_id;
+  if (!SESSION_ID.test(sid || '') || input.tool_name === 'Skill') return null;
+  if (input.hook_event_name === 'UserPromptSubmit' && /^\s*\//.test(input.prompt || '')) lookAgain(sid); // a typed /skill
+  const list = path.join(stateDir(), `${sid}.files`);
+  const fresh = path.join(stateDir(), `${sid}.new`);
+  const time = (p) => (fs.statSync(p, { throwIfNoEntry: false }) || {}).mtimeMs || 0;
+  const due = () => {
+    if (time(fresh) || !time(list)) return true;
+    const last = time(list);
+    return fs.readFileSync(list, 'utf8').split('\n').some((p) => p && time(p) > last);
+  };
+  if (!due()) return null;
+  const back = [];
+  const changed = [];
+  // Without the lock another step of this chat is looking, and will tell it.
+  updateState(stateDir(), sid, { reapOlderThanMs: KEEP_MS, requireLock: true }, (state) => {
+    if (!due()) return state;
+    const start = Date.now();
+    if (time(fresh) && start - time(fresh) > SETTLE_MS) fs.rmSync(fresh, { force: true });
+    const files = new Set();
+    for (const [dir, copy] of held(file, input.cwd)) {
+      const skill = path.join(dir, 'SKILL.md');
+      files.add(skill).add(dir); // the folder too: a file moved into place can be older than the last look
+      const m = /^(.*\/plugins)\/cache\//.exec(dir);
+      if (m) files.add(`${m[1]}/installed_plugins.json`);
+      const now = print(dir);
+      if (!now || state[dir] === now) continue;
+      const is = change(copy, input.cwd);
+      const name = copy.name || path.basename(copy.dir);
+      if (!is) {
+        if (state[dir] && !copy.body.includes(CUT)) back.push(`The file of the /${name} skill is back to the text that this chat loaded. Drop the changes you were told of.`);
+        delete state[dir];
+        continue;
+      }
+      state[dir] = now;
+      const mine = input.tool_input && input.tool_input.file_path;
+      if (!mine || real(mine) !== real(skill)) changed.push({ name, is, part: copy.body.includes(CUT) }); // not the chat's own edit
+    }
+    const tmp = `${list}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, `${[...files].join('\n')}\n`);
+    // Two seconds back: some shells compare whole seconds, and a file may be changing right now.
+    fs.utimesSync(tmp, new Date(start - 2000), new Date(start - 2000));
+    fs.renameSync(tmp, list);
+    return state;
+  });
+  return [...back, ...notes(changed)].join('\n\n') || null;
+}
+
+function real(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+function atCompaction(file, cwd, sid) {
   const latest = new Map();
   let seen = 0;
   for (const lines of stretches(file)) {
@@ -272,13 +391,15 @@ function atCompaction(file, cwd) {
     seen += 1;
     if (found.length || seen === 2) break; // the new boundary may or may not be written yet
   }
-  const old = [...latest.values()].map((c) => ({ name: c.name || path.basename(c.dir), is: change(c, cwd) })).filter((c) => c.is);
+  const old = [...latest.values()].map((c) => ({ name: c.name || path.basename(c.dir), is: change(c, cwd), part: c.body.includes(CUT) })).filter((c) => c.is);
+  lookAgain(sid);
   if (!old.length) return null;
-  return 'These skills have changed on disk since this chat loaded them, so a copy of them in this context is old: '
-    + `${old.map((c) => `/${c.name} (${c.is.file})`).join(', ')}. Before you follow one again, read its file.`;
+  told(sid, Object.fromEntries(old.map((c) => [c.is.dir, print(c.is.dir)])));
+  return notes(old).join('\n\n');
 }
 
 function atLoad(file, input) {
+  lookAgain(input.session_id);
   // By its exact name: pack:review and the user's own review are two skills. 2,511 of 2,513 replays had it.
   const name = String((input.tool_input && input.tool_input.skill) || '').replace(/^\//, '');
   const [lines] = stretches(file);
@@ -290,6 +411,7 @@ function atLoad(file, input) {
   if (found.slice(at + 1).some((c) => c.load && home(c) === home(found[at]))) return null;
   const is = change(found[at], input.cwd);
   if (!is) return null;
+  told(input.session_id, { [is.dir]: print(is.dir) });
   if (is.to) {
     return `The /${name} text in this reload is from version ${is.from} of its plugin, and ${is.to} is installed. `
       + `Read ${is.file} now and follow that instead. Its base directory is ${is.dir}.`;
@@ -300,11 +422,11 @@ function atLoad(file, input) {
       + `Read ${is.file} now and follow that instead.`;
   }
   return `The /${name} text in this reload is an old copy: its file has changed since this chat loaded it. `
-    + 'These are the changes ("-" is gone, "+" is current). Follow the text with them made. '
-    + `The whole current file is ${is.file}.\n\n${shown}`;
+    + 'These are all the changes ("-" is gone, "+" is current), so there is no need to read the file again. '
+    + `Follow the text with them made.\n\n${shown}`;
 }
 
-function run(rawInput) {
+function run(rawInput, watch = false) {
   try {
     const input = JSON.parse(rawInput);
     const file = input.transcript_path;
@@ -312,7 +434,8 @@ function run(rawInput) {
     if (input.agent_id || typeof file !== 'string') return rawInput;
     const event = input.hook_event_name;
     let note = null;
-    if (event === 'SessionStart' && input.source === 'compact') note = atCompaction(file, input.cwd);
+    if (watch) note = atStep(file, input);
+    else if (event === 'SessionStart' && input.source === 'compact') note = atCompaction(file, input.cwd, input.session_id);
     else if (event === 'PostToolUse' && input.tool_name === 'Skill') note = atLoad(file, input);
     if (!note) return rawInput;
     return JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: note } });

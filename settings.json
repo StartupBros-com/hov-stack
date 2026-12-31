@@ -572,6 +572,16 @@
         ]
       },
       {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/PostToolUse/skill-watch.js\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
         "matcher": "Skill",
         "hooks": [
           {
@@ -707,6 +717,15 @@
           {
             "type": "command",
             "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/UserPromptSubmit/skill-mention-resolver.js\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/hooks/bin/node-hook\" \"$HOME/.claude/hooks/UserPromptSubmit/skill-watch-prompt.js\"",
             "timeout": 5
           }
         ]

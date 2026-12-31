@@ -19,10 +19,18 @@ def start(args):
 OURS = {'hooks': {'PostToolUse': [{'matcher': 'Skill', 'hooks': [{'type': 'command', 'command': '/usr/bin/node /opt/arms/shipped/hooks/PostToolUse/skill-refresh.js', 'timeout': 10}]}],
                   'SessionStart': [{'matcher': 'compact', 'hooks': [{'type': 'command', 'command': '/usr/bin/node /opt/arms/shipped/hooks/SessionStart/compact-skills.js', 'timeout': 10}]}]}}
 
+def hybrid(script): return {'hooks': [{'type': 'command', 'command': f'/opt/arms/hybrid/hooks/bin/node-hook /opt/arms/hybrid/hooks/{script}', 'timeout': 10}]}
+
+
+HYBRID = {'hooks': {'PostToolUse': [{'matcher': 'Skill', **hybrid('PostToolUse/skill-refresh.js')}, {'matcher': '*', **hybrid('PostToolUse/skill-watch.js')}],
+                    'UserPromptSubmit': [hybrid('UserPromptSubmit/skill-watch-prompt.js')],
+                    'SessionStart': [{'matcher': 'compact', **hybrid('SessionStart/compact-skills.js')}]}}
+
 ARMS = {
     'stock': {'after': 'Claude Code 2.1.358 as it is'},
     'fresh': {'after': 'a new chat for each task (Huntley, Horthy): the ceiling, since nothing old is in it', 'fresh': True},
     'shipped': {'after': 'hov-stack as merged (ad149ac5)', 'settings': OURS},
+    'hybrid': {'after': 'shipped, and a look at the files of loaded skills after every step and at every prompt', 'settings': HYBRID},
     'short-notice': {'after': 'opencode, AGENTS.md', 'settings': hooks('--when prompt,tool,reload --say short --compact full --style opencode', 6, True, True, True)},
     'full-notice': {'after': 'OpenAI Codex, AGENTS.md', 'settings': hooks('--when prompt,tool,reload --say full --compact full --style codex', 6, True, True, True)},
     'path-notice': {'after': 'a personal Claude Code hook (arssher), own wording', 'settings': hooks('--when prompt --say path', 1, False, True, False)},

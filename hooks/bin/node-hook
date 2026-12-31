@@ -130,6 +130,14 @@
 # literal (M U+004D; S U+0053; a d e g n U+0061..U+006E; s U+0073). Tied to HOV_SEND and sendsOf by
 # hooks/tests/node-hook.test.js (drift test).
 #
+# File gate: hooks/PostToolUse/skill-watch.js (matcher `*`) and hooks/UserPromptSubmit/skill-watch-prompt.js.
+# run(raw, true) in skill-refresh.js does nothing for a subagent (`agent_id`) or for a Skill call, and otherwise
+# nothing unless <sid>.new exists, <sid>.files does not, or a path listed in <sid>.files is newer than that file
+# (atStep's due()). The launcher makes the same comparison with `[ a -nt b ]`, so an ordinary step costs one `tr`
+# and one short read, not a node start. A prompt that starts with `/` goes to node, since it may load a skill.
+# A key named agent_id in a tool's own answer also skips; the next step looks. Tied to due() by
+# hooks/tests/skill-watch.test.js.
+#
 # `_hn_stdin` is set only by those arms; clear any inherited value so an exported
 # `_hn_stdin` can never pipe `_hn_buf` into another hook in place of its stdin.
 _hn_stdin=
@@ -163,6 +171,34 @@ case $_hn_arm in
     if [ -n "$_hn_or_skip" ] && command -v cat >/dev/null 2>&1; then
       command exec cat >/dev/null 2>&1
       exit 0
+    fi
+    ;;
+  */PostToolUse/skill-watch.js | */UserPromptSubmit/skill-watch-prompt.js)
+    if _hn_read; then
+      _hn_stdin=1
+      _hn_sw=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/run/skill-watch
+      _hn_id=$(printf '%.400s' "$_hn_buf") # the id comes first; dash takes 0.5 s to cut a 20 KB string
+      case $_hn_id in *'"session_id":"'*) ;; *) _hn_id= ;; esac
+      _hn_id=${_hn_id#*'"session_id":"'}
+      _hn_id=${_hn_id%%'"'*}
+      case $_hn_buf in
+        *'"agent_id":"'* | *'"tool_name":"Skill"'*) exit 0 ;;
+        *'"prompt":"/'*) ;;
+        *)
+          case $_hn_id in
+            '' | *[!A-Za-z0-9_-]*) ;;
+            *)
+              if [ -f "$_hn_sw/$_hn_id.files" ] && [ ! -e "$_hn_sw/$_hn_id.new" ]; then
+                _hn_due=
+                while IFS= read -r _hn_l; do
+                  [ -n "$_hn_l" ] && [ "$_hn_l" -nt "$_hn_sw/$_hn_id.files" ] && _hn_due=1
+                done <"$_hn_sw/$_hn_id.files"
+                [ -n "$_hn_due" ] || exit 0
+              fi
+              ;;
+          esac
+          ;;
+      esac
     fi
     ;;
   */PreToolUse/settings-guard.js)

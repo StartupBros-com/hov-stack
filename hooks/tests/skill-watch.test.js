@@ -1,0 +1,224 @@
+'use strict';
+/** PostToolUse/skill-watch.js and UserPromptSubmit/skill-watch-prompt.js: a chat hears of a change to a skill that it holds. */
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn, spawnSync } = require('node:child_process');
+const { mkTmp, rmTmp } = require('./lib/harness');
+const { MAX_DIFF, run } = require('../PostToolUse/skill-refresh.js');
+
+const HOOKS = path.resolve(__dirname, '..');
+const LAUNCHER = path.join(HOOKS, 'bin', 'node-hook');
+const boundary = { type: 'system', subtype: 'compact_boundary' };
+const text = (dir, body) => `Base directory for this skill: ${dir}\n\n${body}`;
+const load = (dir, body, head = '') => ({ type: 'user', isMeta: true, sourceToolUseID: 'c0', message: { role: 'user', content: [{ type: 'text', text: head + text(dir, body) }] } });
+const kept = (dir, body, name = 'probe') => ({ type: 'attachment', attachment: { type: 'invoked_skills', skills: [{ name, content: text(dir, body) }] } });
+const toReplay = (dir, body, name = 'probe') => ({ type: 'attachment', attachment: { type: 'invoked_skills', skills: [], reloadTexts: [{ name, content: text(dir, body) }] } });
+
+/** A chat with its transcript, its skills and its own settings folder. `step` is a tool call; notes come back as text or null. */
+function world(t) {
+  const root = mkTmp('skill-watch-');
+  const before = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = root;
+  t.after(() => {
+    if (before === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = before;
+    rmTmp(root);
+  });
+  const transcript = path.join(root, 't.jsonl');
+  const state = (ext) => path.join(root, 'run', 'skill-watch', `s1.${ext}`);
+  const skill = (body, name = 'probe', dir = path.join(root, 'skills', name)) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: d\n---\n\n${body}`);
+    return dir;
+  };
+  const log = (...rows) => fs.writeFileSync(transcript, rows.map((r) => `${JSON.stringify(r)}\n`).join(''));
+  const input = (extra) => ({ session_id: 's1', transcript_path: transcript, hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, ...extra });
+  const ask = (payload, watch) => {
+    const raw = JSON.stringify(payload);
+    const out = run(raw, watch);
+    if (out === raw) return null;
+    const o = JSON.parse(out).hookSpecificOutput;
+    assert.equal(o.hookEventName, payload.hook_event_name);
+    return o.additionalContext;
+  };
+  return {
+    root, state, skill, log, input,
+    step: (extra) => ask(input(extra), true),
+    prompt: (prompt) => ask(input({ hook_event_name: 'UserPromptSubmit', tool_name: undefined, tool_input: undefined, prompt }), true),
+    call: () => ask(input({ tool_name: 'Skill', tool_input: { skill: 'probe' }, tool_use_id: 'c9' })),
+    compacted: () => ask(input({ hook_event_name: 'SessionStart', tool_name: undefined, source: 'compact' })),
+    settle: () => fs.utimesSync(state('new'), new Date(Date.now() - 60000), new Date(Date.now() - 60000)),
+  };
+}
+
+test('skill-watch: a change is told once, at the next step or prompt, from the copy that the chat holds', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\n## Rent\n\nby hand\nkeep\n');
+  w.log(load(dir, '# Probe\n\n## Rent\n\nby hand\nkeep\n'));
+  assert.equal(w.step(), null, 'nothing has changed');
+  w.skill('# Probe\n\n## Rent\n\nuse up\nkeep\n');
+  const note = w.step();
+  assert.ok(note.startsWith('The file of the /probe skill has changed since this chat loaded it'), note);
+  assert.ok(note.endsWith('In "## Rent":\n- by hand\n+ use up'), note);
+  assert.equal(w.step(), null, 'told once');
+  assert.equal(w.prompt('go on'), null, 'and not at the next prompt either');
+  w.skill('# Probe\n\n## Rent\n\nuse each\nkeep\n');
+  assert.ok(w.prompt('go on').endsWith('- by hand\n+ use each'), 'the second change starts from the loaded text, which is what the chat has');
+  w.skill('# Probe\n\n## Rent\n\nby hand\nkeep\n');
+  assert.match(w.step(), /back to the text that this chat loaded/);
+  assert.equal(w.step(), null);
+});
+
+test('skill-watch: silent for a subagent, a Skill call, the chat\'s own edit, and no usable session', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nnew\n');
+  w.log(load(dir, '# Probe\n\nold\n'));
+  assert.equal(w.step({ agent_id: 'sub-1' }), null);
+  assert.equal(w.step({ tool_name: 'Skill', tool_input: { skill: 'probe' } }), null);
+  for (const session_id of [undefined, '', '../x']) assert.equal(w.step({ session_id }), null);
+  assert.ok(!fs.existsSync(w.state('files')), 'none of them counts as a look');
+  assert.equal(w.step({ tool_name: 'Edit', tool_input: { file_path: path.join(dir, 'SKILL.md') } }), null);
+  assert.equal(w.step(), null, 'its own edit is not told later');
+  w.skill('# Probe\n\nnewer\n');
+  assert.ok(w.step().endsWith('- old\n+ newer'));
+});
+
+test('skill-watch: what a reload or a compaction has told is not told again', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nnew\n');
+  w.log(boundary, toReplay(dir, '# Probe\n\nold\n'));
+  assert.equal(w.step(), null, 'a text that is kept for a reload is not in context');
+  assert.match(w.call(), /in this reload is an old copy/);
+  w.log(boundary, toReplay(dir, '# Probe\n\nold\n'), load(dir, '# Probe\n\nold\n', '(Reload of /probe: nothing was run.)\n\n'));
+  assert.equal(w.step(), null);
+  w.skill('# Probe\n\nnewer\n');
+  w.log(load(dir, '# Probe\n\nold\n'));
+  assert.ok(w.compacted().endsWith('- old\n+ newer'));
+  w.log(load(dir, '# Probe\n\nold\n'), boundary, kept(dir, '# Probe\n\nold\n'));
+  assert.equal(w.step(), null);
+});
+
+test('skill-watch: a skill loaded later is watched, also when its text reaches the transcript late', (t) => {
+  const w = world(t);
+  w.log({ type: 'user', message: { content: 'hello' } });
+  assert.equal(w.step(), null);
+  const dir = w.skill('# Probe\n\nold\n');
+  assert.equal(w.call(), null);
+  assert.equal(w.step(), null, 'a step beside the Skill call, before the text is written');
+  w.log(load(dir, '# Probe\n\nold\n'));
+  w.skill('# Probe\n\nnew\n');
+  w.settle();
+  assert.ok(w.step().endsWith('- old\n+ new'));
+  assert.ok(!fs.existsSync(w.state('new')), 'settled: the shell decides from here');
+  assert.equal(w.prompt('/other do it'), null);
+  assert.ok(fs.existsSync(w.state('new')), 'a typed skill makes no Skill call');
+});
+
+test('skill-watch: a long change gives the path, and several changes share the room', (t) => {
+  const w = world(t);
+  const long = (word) => `# P\n\n${`${word} is a line of this page\n`.repeat(170)}`;
+  const names = ['one', 'two', 'three'];
+  w.log(...names.map((n) => load(w.skill(long('new'), n), long('old'))));
+  const note = w.step();
+  assert.equal(note.match(/changed a lot/g).length, 3, 'each of them is over the room by itself');
+  const rows = names.map((n) => load(w.skill(`# P\n\n${'n'.repeat(3000)}\n`, n), `# P\n\n${'o'.repeat(50)}\n`));
+  w.log(...rows);
+  const shared = w.step();
+  assert.equal(shared.match(/^\+ n+$/gm).length, 2);
+  assert.match(shared, /changed a lot.*Read .*three\/SKILL\.md/s);
+  assert.ok(shared.length < MAX_DIFF + 2000 && shared.length < 10000, `${shared.length}`);
+});
+
+test('skill-watch: a copy that a compaction cut is judged by the part that is here, and says so', (t) => {
+  const w = world(t);
+  const cut = '\n\n[... skill content truncated for compaction';
+  const dir = w.skill('# Probe\n\nONE\ntwo\nthree\nfour\n');
+  w.log(boundary, kept(dir, `# Probe\n\none\ntwo\nthr${cut}`));
+  assert.match(w.step(), /in the part that is still here/);
+  w.skill('# Probe\n\none\ntwo\nthree\nFOUR\n');
+  assert.equal(w.step(), null, 'a change past the cut waits for the reload');
+});
+
+test('skill-watch: an update of a skill\'s plugin is seen in the list of installed plugins', (t) => {
+  const w = world(t);
+  const root = (v) => path.join(w.root, 'plugins', 'cache', 'market', 'pack', v);
+  const install = (v) => fs.writeFileSync(path.join(w.root, 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'pack@market': [{ installPath: root(v), lastUpdated: '2026-12-01' }] } }));
+  const at = (v) => path.join(root(v), 'skills', 'probe');
+  w.skill('# Probe\n\nold\n', 'probe', at('1.0.0'));
+  install('1.0.0');
+  w.log(load(at('1.0.0'), '# Probe\n\nold\n'));
+  assert.equal(w.step(), null);
+  assert.ok(fs.readFileSync(w.state('files'), 'utf8').includes('installed_plugins.json'));
+  w.skill('# Probe\n\nnew\n', 'probe', at('1.1.0'));
+  install('1.1.0');
+  const note = w.step();
+  assert.ok(note.includes(`Version 1.1.0 of its plugin is installed now, and its base directory is ${at('1.1.0')}.`), note);
+  assert.ok(note.endsWith('- old\n+ new'));
+});
+
+test('skill-watch: steps that end together tell the chat once', async (t) => {
+  const w = world(t);
+  w.log(load(w.skill('# Probe\n\nnew\n'), '# Probe\n\nold\n'));
+  const one = () => new Promise((done) => {
+    const p = spawn(LAUNCHER, [path.join(HOOKS, 'PostToolUse', 'skill-watch.js')], { env: { ...process.env, CLAUDE_CONFIG_DIR: w.root } });
+    let out = '';
+    p.stdout.on('data', (d) => { out += d; });
+    p.on('close', () => done(out));
+    p.stdin.end(JSON.stringify(w.input()));
+  });
+  const all = await Promise.all(Array.from({ length: 8 }, one));
+  assert.equal(all.filter(Boolean).length, 1, JSON.stringify(all));
+});
+
+test('skill-watch: the launcher starts node exactly when there is something to look at', (t) => {
+  const w = world(t);
+  const bin = path.join(w.root, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'node'), '#!/bin/sh\necho started\n', { mode: 0o755 });
+  const dir = w.skill('# Probe\n\nold\n');
+  w.log(load(dir, '# Probe\n\nold\n'));
+  const shells = ['sh', 'dash', 'bash'].filter((s) => spawnSync(s, ['-c', ':']).status === 0);
+  const starts = (extra, hook = 'PostToolUse/skill-watch.js') => {
+    const got = shells.map((s) => spawnSync(s, [LAUNCHER, path.join(HOOKS, hook)], {
+      input: JSON.stringify(w.input(extra)), encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: w.root, PATH: `${bin}:/usr/bin:/bin`, HOV_NATIVE_HOOKS: '0' },
+    }));
+    for (const r of got) assert.equal(r.stderr, '');
+    assert.equal(new Set(got.map((r) => r.stdout)).size, 1, `${shells} disagree`);
+    return got[0].stdout === 'started\n';
+  };
+  const back = (p, seconds) => fs.utimesSync(p, new Date(Date.now() - seconds * 1000), new Date(Date.now() - seconds * 1000));
+  const quiet = () => {
+    for (const p of [path.join(dir, 'SKILL.md'), dir]) back(p, 60);
+    back(w.state('files'), 30);
+  };
+  assert.ok(starts(), 'the first look');
+  assert.equal(w.step(), null);
+  quiet();
+  assert.ok(!starts(), 'nothing is newer');
+  assert.ok(!starts({ prompt: 'go on' }, 'UserPromptSubmit/skill-watch-prompt.js'));
+  assert.ok(starts({ prompt: '/probe' }, 'UserPromptSubmit/skill-watch-prompt.js'), 'a typed skill');
+  assert.ok(starts({ session_id: 'another' }), 'another chat has its own list');
+  assert.ok(starts({ session_id: '../s1' }), 'no path from an odd id: node answers');
+  back(path.join(dir, 'SKILL.md'), 5);
+  assert.ok(starts(), 'the file is newer');
+  assert.ok(starts({ session_id: undefined }), 'no id: node answers');
+  assert.ok(!starts({ agent_id: 'sub-1' }));
+  assert.ok(!starts({ tool_name: 'Skill' }));
+  quiet();
+  const from = Date.now();
+  assert.ok(!starts({ tool_response: 'x'.repeat(200000) }));
+  assert.ok(Date.now() - from < 1500 * shells.length, 'a long answer from a tool does not slow the shell down');
+  back(dir, 5);
+  assert.ok(starts(), 'the folder is newer');
+  quiet();
+  fs.writeFileSync(w.state('new'), '');
+  assert.ok(starts(), 'a skill was loaded');
+});
+
+test('skill-watch: registered for every step and every prompt', () => {
+  const { hooks } = JSON.parse(fs.readFileSync(path.join(HOOKS, '..', 'settings.json'), 'utf8'));
+  const on = (event, file) => hooks[event].filter((e) => e.hooks.some((h) => h.command.includes(`/${event}/${file}`))).map((e) => e.matcher);
+  assert.deepEqual([on('PostToolUse', 'skill-watch.js'), on('UserPromptSubmit', 'skill-watch-prompt.js')], [['*'], [undefined]]);
+});
