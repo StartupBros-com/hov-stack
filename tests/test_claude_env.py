@@ -257,5 +257,111 @@ class GuardRmTests(unittest.TestCase):
         )
 
 
+class ErrexitTests(unittest.TestCase):
+    """`set -e` in a tool command. Claude Code runs a command inside `... && eval '<command>' && pwd ...`,
+    where bash ignores errexit; claude-env.sh runs a command that asks for errexit outside that list.
+    `_tool` builds the line Claude Code 2.1.358 builds: this file's text, plugin exports, then the list."""
+
+    LEAD = (
+        ": && \\builtin shopt -u extglob failglob 2>/dev/null || true"
+        " && { \\builtin unalias -- 'which'; \\builtin unset -f -- 'which'; } >/dev/null 2>&1 || true"
+        " && { 'eval' 'case x in y) ;; esac' 2>/dev/null || :; }"
+        ' && { { \\builtin export PATH=/opt/guard"${PATH:+:$PATH}"; } 2>/dev/null || :; }'
+    )
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="errexit-env-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _tool(self, command, end=" < /dev/null && pwd -P >| {cwd}", **extra):
+        cwd_file = self.tmp / "cwd"
+        cwd_file.unlink(missing_ok=True)
+        quoted = "'" + command.replace("'", "'\"'\"'") + "'"
+        line = (
+            f"{ENV_FILE.read_text()}\nexport PLUGIN_X='1'\n{self.LEAD} && eval {quoted}"
+            + end.format(cwd=cwd_file)
+        )
+        env = {
+            "HOME": str(self.tmp),
+            "PATH": os.environ["PATH"],
+            "HOV_STACK_OVERLAY": str(self.tmp / "overlay"),
+            **extra,
+        }
+        done = subprocess.run(
+            ["bash", "-c", line],
+            check=False,
+            env=env,
+            cwd="/",
+            capture_output=True,
+            text=True,
+        )
+        cwd = cwd_file.read_text().strip() if cwd_file.exists() else None
+        return done.returncode, done.stdout, cwd, done.stderr
+
+    def _check(self, cases):
+        for command, code, out, cwd in cases:
+            with self.subTest(command=command):
+                got = self._tool(command)
+                self.assertEqual(got[:3], (code, out, cwd), got[3])
+
+    def test_a_failed_step_ends_the_command_with_its_exit_code(self):
+        self._check(
+            [
+                ("set -e; false; echo NO", 1, "", None),
+                ("set -euo pipefail; echo a; (exit 7) | cat; echo NO", 7, "a\n", None),
+                ('echo "it\'s"; set -e; (exit 7); echo NO', 7, "it's\n", None),
+                ("cd /tmp && set -e; false; echo NO", 1, "", None),
+                ("set -o errexit; false; echo NO", 1, "", None),
+                ("set -e; f(){ false; echo NO; }; f; echo NO", 1, "", None),
+                ("set -e; x=$(false); echo NO", 1, "", None),
+                ("set -eu; echo $UNDEF_X; echo NO", 1, "", None),
+                ("set -e; trap 'echo bye' EXIT; false", 1, "bye\n", None),
+                ("( set -e; false; echo NO ); echo rc=$?", 0, "rc=1\n", "/"),
+            ]
+        )
+
+    def test_the_failed_step_is_named_once(self):
+        err = self._tool("set -e\nls /no/such/dir >/dev/null 2>&1\necho NO")[3]
+        self.assertEqual(err.count("set -e stopped this command"), 1)
+        self.assertIn("ls /no/such/dir", err)
+
+    def test_what_bash_lets_pass_still_passes(self):
+        self._check(
+            [
+                ("set -e; false || true; echo yes", 0, "yes\n", "/"),
+                ("set -e; if false; then :; fi; echo yes", 0, "yes\n", "/"),
+                ("set -e; set +e; false; echo yes", 0, "yes\n", "/"),
+            ]
+        )
+
+    def test_a_command_that_does_not_ask_is_left_alone(self):
+        self._check(
+            [
+                ("false; echo yes", 0, "yes\n", "/"),
+                ("cat <<'X'\nset -e\nX\nfalse; echo yes", 0, "set -e\nyes\n", "/"),
+            ]
+        )
+
+    def test_the_rest_of_the_list_still_applies(self):
+        self._check(
+            [
+                ("set -e; cd /usr", 0, "", "/usr"),
+                ("set -e; echo $PLUGIN_X ${PATH%%:*}", 0, "1 /opt/guard\n", "/"),
+                ("set -e; echo '&& eval '\\''x'; cd /usr", 0, "&& eval 'x\n", "/usr"),
+                (
+                    "set -e; echo a && pwd -P >| /dev/null; false; echo NO",
+                    1,
+                    "a\n",
+                    None,
+                ),
+            ]
+        )
+
+    def test_another_shape_or_the_switch_runs_as_before(self):
+        command = "set -e; false; echo as-before"
+        self.assertEqual(self._tool(command, end=" < /dev/null && :")[1], "as-before\n")
+        self.assertEqual(self._tool(command, HOV_STACK_ERREXIT="off")[1], "as-before\n")
+
+
 if __name__ == "__main__":
     unittest.main()

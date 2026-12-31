@@ -361,3 +361,42 @@ if [ -n "${BASH_VERSION-}" ] && [ -n "${CLAUDE_CODE_SESSION_ID-}" ] &&
   esac
   unset _hov_guard_rm
 fi
+
+# `set -e` in a tool command. Claude Code runs a command as `... && eval '<command>' && pwd ...`,
+# and bash ignores errexit everywhere inside such a list, so `set -euo pipefail; false; echo x`
+# prints x and reports success (anthropics/claude-code#90611, seen on 2.1.358). This file runs in
+# the same shell just before it. When the command asks for errexit, the lines below run the rest
+# of that list themselves with the command outside it: a failed step then ends the command with
+# its own exit code, and one stderr line names the step. The command's text is unchanged, and
+# guards and permission rules read the tool call, never this. A command without `set -e`, or a
+# list of another shape, runs exactly as before. HOV_STACK_ERREXIT=off skips it. Delete this once
+# the issue is fixed.
+if [ -n "${BASH_VERSION-}" ] && [ -n "${BASH_EXECUTION_STRING-}" ] &&
+    [ "${HOV_STACK_ERREXIT-}" != off ]; then
+  _hov_e_mark='# hov-stack: last line of'
+  _hov_e_mark="$_hov_e_mark claude-env.sh"
+  _hov_e_tail=${BASH_EXECUTION_STRING#*"$_hov_e_mark"}
+  _hov_e_cmd=${_hov_e_tail#*" && eval '"}
+  _hov_e_asks=$'(^|[;&|({ \t\n])set[ \t]+(-[A-Za-z]*e|-[A-Za-z]*o[ \t]+errexit)'
+  _hov_e_end="'[^']* && pwd -P >\\| ([^ ';&|]+)\$"
+  if [ "$_hov_e_tail" != "$BASH_EXECUTION_STRING" ] && [ "$_hov_e_cmd" != "$_hov_e_tail" ] &&
+      [[ $_hov_e_cmd =~ $_hov_e_asks ]] && [[ $_hov_e_cmd =~ $_hov_e_end ]]; then
+    _hov_e_cwd=${BASH_REMATCH[1]}
+    _hov_e_cmd="eval '${_hov_e_cmd% && pwd -P >| *}"
+    _hov_e_stop() {
+      case $- in
+        *e*) printf 'set -e stopped this command: `%.200s` returned %s\n' "${2%%$'\n'*}" "$1" >&2 ;;
+      esac
+    }
+    eval "${_hov_e_tail%%" && eval '"*}"
+    unset _hov_e_mark _hov_e_tail _hov_e_asks _hov_e_end
+    trap '_hov_e_stop "$?" "$BASH_COMMAND"' ERR
+    eval "$_hov_e_cmd"
+    _hov_e_rc=$?
+    trap - ERR
+    [ "$_hov_e_rc" -ne 0 ] || pwd -P >| "$_hov_e_cwd"
+    exit "$_hov_e_rc"
+  fi
+  unset _hov_e_mark _hov_e_tail _hov_e_cmd _hov_e_asks _hov_e_end
+fi
+# hov-stack: last line of claude-env.sh

@@ -74,13 +74,20 @@ def dated_citation_offenders(text: str) -> list[int]:
 #   review had a real bug in those edits. Asked for their next step after fixing review findings,
 #   0 of 5 fresh agents sent the fixes back on the old text and 5 of 5 did on this one.
 #
+# Raised by 333 on 2026-12-31 for two sentences on limits an agent wrote. A contest chat quit at
+# 23rd of 3,663 because the agent that launched it had written "run the kill test early; if it says
+# we cannot win, stop". Replayed at that moment on four models, 0 of 4 went on with the old text and
+# 7 of 8 with this one and the contest skill's matching edit; without the skill, 0 of 4 and 2 of 4.
+# Eight cases where a limit must hold (cores, a second account, a stake, a pause, a finished job, a
+# measured bar, a one-round brief, a wait) came out the same on both texts.
+#
 # CLAUDE.md only, deliberately. The memory index (MEMORY.md) is the other
 # always-loaded file, but its committed copy under memory/ is a mirror
 # that `sync.sh memory-push` overwrites from the live store, so summing it
 # here would let an unrelated memory write fail this test on an unrelated PR.
 # The index has its own byte cap in scripts/memory-audit.py, which runs
 # against the live store; this test does not duplicate it.
-CEILING_BYTES = 3_388
+CEILING_BYTES = 3_721
 
 
 class ClaudeMdDatedCitationTests(unittest.TestCase):
