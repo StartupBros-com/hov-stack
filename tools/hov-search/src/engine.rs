@@ -1570,8 +1570,11 @@ impl SearchEngine {
         // With no card to embed, only a question shows that a gateway has moved to another model.
         if served.is_some() && total_pending == 0 && req.output_dim.is_none() {
             let now = embed_batch(&EmbedCall { max_retries: 0, timeout_secs: 20, ..call }, &["model?".to_string()]);
-            if let Some(now) = now.ok().and_then(|got| got.served).filter(|now| served != Some(now.as_str())) {
-                return Ok(EmbedPass::ServedBy(now));
+            match now.map(|got| got.served) {
+                Ok(Some(now)) if served != Some(now.as_str()) => return Ok(EmbedPass::ServedBy(now)),
+                Ok(Some(_)) => {}
+                Ok(None) => eprintln!("hov-search embed: the server does not say which model answers to {}", req.model),
+                Err(e) => eprintln!("hov-search embed: could not check which model answers to {}: {e}", req.model),
             }
         }
         for chunk in pending.chunks(bsz) {
