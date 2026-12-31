@@ -197,6 +197,8 @@ def run(args):
             args.out.rename(Path(interrupted) / "split")
         args.out.mkdir(parents=True, mode=0o700)
         report = measure(args, cases)
+        if getattr(args, 'managed', False):
+            report['build'] = os.environ.get('POOL_BUILD')
         encoded = json.dumps(report, indent=2, allow_nan=False)
         path = args.out / "report.json"
         path.write_text(encoded + "\n", encoding="utf-8")

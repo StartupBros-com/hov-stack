@@ -370,6 +370,11 @@ class Sets(unittest.TestCase):
         self.assertEqual(len(list((folder / 'split').glob('*/*/log'))), 14)
         self.assertFalse((kit / '.pool-split.py').exists())
         self.assertEqual(self.world()['machines'], {})
+        record, = (self.dir / 'state/compute-pool/outcomes').glob('*.json')
+        saved = json.loads(record.read_text())
+        self.assertEqual((saved['source'], saved['cases'], saved['work']), ('worker', 10, 100))
+        self.assertIn(record.stem, {str(c[3]) for c in self.calls('destroy', 'instance')})
+        self.assertEqual(saved['build'], report['build'])
 
     def test_split_requires_a_whole_share_and_keeps_interrupted_output(self):
         self.world(offers=[cpu(1, 4, .08) | {"really": 3.999}, cpu(2, 4, .11)])

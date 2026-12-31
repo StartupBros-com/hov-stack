@@ -1016,10 +1016,15 @@ class Keeper:
             ask = {"deploy": m.get("digest") != self.spec["digest"], "conf": {"per": self.spec.get("per"), "guard": self.vendor.guard},
                    "forget": m.get("forget", []), "drop": [u for u in known if self.st["on"].get(u) != k], "fetch_saves": fetch, "saved": [u for u in feed if self.out and (self.out / ".saves" / u).is_dir()],
                    "feed": [{"id": u, "cmd": self.units[u][1], "timeout": self.spec["list"]["timeout"]} for u in feed]}
-            if feed and self.spec["list"].get("split") and m.get("usd_h") is not None and m.get("slots"):
-                prefix = f"POOL_SLOT_HOURLY={m['usd_h'] / m['slots']} "
-                for task in ask["feed"]:
-                    task["cmd"] = prefix + task["cmd"]
+            if feed and self.spec['list'].get('split'):
+                for task in ask['feed']:
+                    prefix = ''
+                    if m.get('usd_h') is not None and m.get('slots'):
+                        prefix = f"POOL_SLOT_HOURLY={m['usd_h'] / m['slots']} "
+                    build = self.spec['list'].get('profiles', {}).get(task['id'])
+                    if build:
+                        prefix += f'POOL_BUILD={build} '
+                    task['cmd'] = prefix + task['cmd']
             if self.spec.get("setup"):
                 ask["setup"] = {"id": self.spec["digest"], "script": self.spec["setup"]}
                 if self.spec.get('min_cores') and not m.get('was_ready') and m['model'] != '?':
@@ -1100,6 +1105,16 @@ class Keeper:
             if seconds is not None:
                 self.st["seconds"][m["model"]] = [*self.st["seconds"].get(m["model"], []), seconds][-50:]
             shutil.rmtree(self.out / ".saves" / uid, ignore_errors=True)
+            build = self.spec['list'].get('profiles', {}).get(uid)
+            if build:
+                try:
+                    report, scores = pool.outcomes.worker_report(final)
+                    if report.get('build') != build:
+                        raise ValueError('wrong split build')
+                    if self.spec['venue'] == 'vast':
+                        pool.outcomes.collect(pool.sets, m['id'], pool.iso(self.spec['created'])[:10], self.spec['digest'], build, scores)
+                except (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RecursionError) as exc:
+                    self.log(f'{folder}: outcome unavailable ({exc}); files kept')
             return
         self.st["tries"][uid] = self.st["tries"].get(uid, 0) + 1
         m["last_bad"] = uid
@@ -2055,8 +2070,12 @@ def cmd_each(args):
         home, new = Home(name), {}
         if splitting:
             spec['list']['split'] = True
+            profiles = spec['list']['profiles'] = listing.get('profiles', {})
+            build = pool.outcomes.digest(spec['digest'], args.command, args.check, int(per['cores']), args.split)
         for line, cmd in units:  # the same command with the same kit is the same unit, and is not run twice
             uid = hashlib.sha256(json.dumps([cmd, spec["digest"]]).encode()).hexdigest()[:16]
+            if splitting:
+                profiles[uid] = build
             new[uid] = [uid, f"{re.sub(r'[^A-Za-z0-9._=-]+', '_', line or name).strip('_.')[:60] or 'unit'}-{uid[:8]}", cmd]
         if listing and (old["digest"] != spec["digest"] or home.state().get("halted")):
             drop_rest(home, old, spec, new)

@@ -402,6 +402,42 @@ class ComputePoolCLI(unittest.TestCase):
         post(15, {'instance-81': .6, 'instance-82': .1})
         self.assertEqual(cost(), (1.2, {'81': .8, '82': .1}))
 
+    def test_outcome_prices_distinct_results_against_the_revised_whole_rental(self):
+        for day, amount in ((14, .2), (15, .4)):
+            self.write(f'charges-2027-01-{day}-first.json', {
+                'success': True, 'total': 1, 'count': 1, 'results': [
+                    {'source': 'instance-81', 'type': 'instance', 'amount': amount,
+                     'metadata': {'label': f'owner=ended;expires={NOW - 120}'}}]})
+        data = self.d / 'checked.json'
+        args = ('outcome', '81', '--since', '2027-01-14', '--target', 'ref1', '--build', 'rev1', str(data))
+
+        def outcome(days):
+            p = self.run_cli('ls', '--venue', 'vast', '--days', str(days), '--json')
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)['usage']['venues']['vast']['owners'][0]['outcomes']['81']
+
+        self.write(data.name, {'a': 2, 'b': 0})
+        for _ in range(2):
+            p = self.run_cli(*args)
+            self.assertEqual(p.returncode, 0, p.stderr)
+        for bad in ({'a': True}, {'a': -1}, {'a': float('nan')}, {'a': 1e308, 'b': 1e308}, {}):
+            self.write(data.name, bad)
+            self.assertEqual(self.run_cli(*args).returncode, 2)
+        self.assertIsNone(outcome(1)['usd_per_work'])  # truncated bill
+        full = outcome(2)
+        self.assertEqual((full['cases'], full['work'], full['usd_per_work']), (2, 2, .3))
+        self.assertEqual((full['target'], full['build'], full['source']), ('ref1', 'rev1', 'local'))
+        day = self.d / 'charges-2027-01-15-first.json'
+        row = json.loads(day.read_text())
+        row['results'][0]['amount'] = .6
+        self.write(day.name, row)
+        self.assertEqual(outcome(2)['usd_per_work'], .4)
+        self.write(data.name, {'a': 0, 'b': 0})  # corrected local snapshot, not another trial
+        self.assertEqual(self.run_cli(*args).returncode, 0)
+        self.assertIsNone(outcome(2)['usd_per_work'])
+        self.assertIn('no gain', self.run_cli('ls', '--venue', 'vast', '--days', '2').stdout)
+        self.assertFalse(self.destroy_calls())
+
     def test_one_venue_failing_still_prints_the_other(self):
         p = self.run_cli("ls", "--json", env={"FAKE_VAST_FAIL": "instances"})
         self.assertEqual(p.returncode, 1)
