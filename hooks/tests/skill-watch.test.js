@@ -9,7 +9,10 @@ const { mkTmp, rmTmp } = require('./lib/harness');
 const { MAX_DIFF, run } = require('../PostToolUse/skill-refresh.js');
 
 const HOOKS = path.resolve(__dirname, '..');
-const LAUNCHER = path.join(HOOKS, 'bin', 'node-hook');
+// The skill-refresh plugin has a launcher of its own, which has to start node in the same cases:
+// tests/skill-refresh-plugin.test.sh names it here and runs the two launcher tests again.
+const PLUGIN = process.env.SKILL_REFRESH_PLUGIN;
+const launcher = (hook) => (PLUGIN ? [path.join(PLUGIN, 'hooks', 'run.sh'), 'watch'] : [path.join(HOOKS, 'bin', 'node-hook'), path.join(HOOKS, hook)]);
 const boundary = { type: 'system', subtype: 'compact_boundary' };
 const text = (dir, body) => `Base directory for this skill: ${dir}\n\n${body}`;
 const load = (dir, body, head = '') => ({ type: 'user', isMeta: true, sourceToolUseID: 'c0', message: { role: 'user', content: [{ type: 'text', text: head + text(dir, body) }] } });
@@ -203,7 +206,7 @@ test('skill-watch: steps that end together tell the chat once', async (t) => {
   const w = world(t);
   w.log(load(w.skill('# Probe\n\nnew\n'), '# Probe\n\nold\n'));
   const one = () => new Promise((done) => {
-    const p = spawn(LAUNCHER, [path.join(HOOKS, 'PostToolUse', 'skill-watch.js')], { env: { ...process.env, CLAUDE_CONFIG_DIR: w.root } });
+    const p = spawn('sh', launcher('PostToolUse/skill-watch.js'), { env: { ...process.env, CLAUDE_CONFIG_DIR: w.root } });
     let out = '';
     p.stdout.on('data', (d) => { out += d; });
     p.on('close', () => done(out));
@@ -222,7 +225,7 @@ test('skill-watch: the launcher starts node exactly when there is something to l
   w.log(load(dir, '# Probe\n\nold\n'));
   const shells = ['sh', 'dash', 'bash'].filter((s) => spawnSync(s, ['-c', ':']).status === 0);
   const starts = (extra, hook = 'PostToolUse/skill-watch.js') => {
-    const got = shells.map((s) => spawnSync(s, [LAUNCHER, path.join(HOOKS, hook)], {
+    const got = shells.map((s) => spawnSync(s, launcher(hook), {
       input: JSON.stringify(w.input(extra)), encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: w.root, PATH: `${bin}:/usr/bin:/bin`, HOV_NATIVE_HOOKS: '0' },
     }));
     for (const r of got) assert.equal(r.stderr, '');

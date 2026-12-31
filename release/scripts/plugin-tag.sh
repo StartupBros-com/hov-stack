@@ -31,7 +31,7 @@ release_semver_gt() {
 is_skill_pack() { [ "$1" = hov-stack ]; }
 
 # Ship hooks and no skill. Their hooks.json, on stdin, has to register one.
-is_hook_plugin() { case "$1" in git-guard | hov-guard | hov-recall) ;; *) return 1 ;; esac; }
+is_hook_plugin() { case "$1" in git-guard | hov-guard | hov-recall | skill-refresh) ;; *) return 1 ;; esac; }
 registers_hook() { jq -e '[.hooks[][].hooks[].command] | length > 0' >/dev/null 2>&1; }
 
 plugin_manifest_name() {
