@@ -93,7 +93,7 @@ test('skill-watch: a later note withdraws an earlier one, and what cannot be com
   w.skill('# Probe\n\na\nb\nc\n');
   assert.match(w.step(), /an earlier note about it no longer holds\.\n\n.*\+ c$/s);
   fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: probe\narguments: [issue]\n---\n\n# Probe\n\nfix $issue\n');
-  assert.match(w.step(), /^Changed since .*Read the file/, 'the earlier note must not stand');
+  assert.match(w.step(), /^What this context says of these skills may be old: .*Read the file/, 'the earlier note must not stand');
 });
 
 test('skill-watch: what a reload or a compaction has told is not told again', (t) => {
@@ -154,7 +154,7 @@ test('skill-watch: a copy that a compaction cut is judged by the part that is he
   w.log(boundary, kept(dir, `# Probe\n\none\ntwo\nthr${cut}`));
   assert.match(w.step(), /in the part that is still here/);
   w.skill('# Probe\n\none\ntwo\nthree\nFOUR\n');
-  const settled = /^Changed since .*\/probe \(.*Read the file/;
+  const settled = /^What this context says of these skills may be old: \/probe \(.*Read the file/;
   assert.match(w.step(), settled, 'an earlier note may be about text that is cut now');
   assert.equal(w.step(), null);
 });
@@ -177,7 +177,7 @@ test('skill-watch: past the cut, a compaction\'s note is neither confirmed nor w
     assert.equal(w.step(), null);
     w.skill(next);
     const note = w.step();
-    assert.match(note, /^Changed since .*Read the file/);
+    assert.match(note, /^What this context says of these skills may be old: .*Read the file/);
     assert.doesNotMatch(note, /no longer holds|same as|Back to/);
   }
 });

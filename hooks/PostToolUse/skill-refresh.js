@@ -314,7 +314,12 @@ function notes(changed, used = 0) {
   let room = MAX_NOTE - used - changed.reduce((n, c) => n + where(c).length + 2, 0);
   const told = [];
   const long = [];
+  const unsure = [];
   for (const c of changed) {
+    if (c.unsure) {
+      unsure.push(where(c));
+      continue;
+    }
     const shown = c.is.lines ? c.is.lines.join('\n') : '';
     const moved = c.is.to ? ` Version ${c.is.to} of its plugin is installed now, and its base directory is ${c.is.dir}.` : '';
     const note = `The file of the /${c.name} skill has changed since this chat loaded it, so the copy in this context is old.${moved} `
@@ -327,6 +332,7 @@ function notes(changed, used = 0) {
     }
   }
   if (long.length) told.push(`Changed since this chat loaded them, by more than can be shown here, so what this context says of them is old: ${long.join(', ')}. Read the file before you follow that skill again.`);
+  if (unsure.length) told.push(`What this context says of these skills may be old: ${unsure.join(', ')}. Read the file before you follow that skill again.`);
   return told;
 }
 
@@ -373,7 +379,7 @@ function atStep(file, input) {
       state[dir] = now;
       // Its own edit is no news: Claude Code lets a chat edit only a file that it has read as it stands.
       const mine = /^(Edit|Write|MultiEdit)$/.test(input.tool_name) && input.tool_input && input.tool_input.file_path;
-      if (!mine || real(mine) !== real(skill)) changed.push({ name, is: unsure ? { file: skill, lines: null } : is, part });
+      if (!mine || real(mine) !== real(skill)) changed.push({ name, is: is || { file: skill }, part, unsure });
     }
     const tmp = `${list}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, `${[...files].join('\n')}\n`);
