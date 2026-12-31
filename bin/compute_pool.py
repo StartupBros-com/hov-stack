@@ -1540,8 +1540,8 @@ def card_gb(offer):
 def card_speeds(offers):
     """{offer id: how fast its card should be next to the others}, or None where vast says too little of all of them.
 
-    On 2026-12-31 eleven kinds of card did four language-model jobs, and eight did a search. Taking the lowest price an hour cost 11% more
-    than the best choice on the first and 22% on the second; this cost 3% and 19%. Its ratio of two cards was off by a quarter as a rule.
+    On 2026-12-31 eleven kinds of card did four language-model jobs, and eight did a search. Taking the lowest price an hour cost 13% more
+    than the best choice on the first and 22% on the second; this cost 4% and 19%. Its ratio of two cards was off by a quarter as a rule.
     The speed of the memory or vast's score for deep learning, each taken whole, promise two to three times too much of a big card.
     A host that reads low is taken at its word, one that reads high is not. A card without figures counts as the slowest here, so that
     only its price can speak for it."""

@@ -64,6 +64,7 @@ LIST_AGE = 40             # every keeper on this host shares one read of each ve
 CUT_WAIT = 10 * 60        # a machine its host stopped may come back
 PROVE_WAIT = 5 * 60       # a first unit that runs this long has shown enough
 AT_ONCE = 8               # creates in one round
+WORTH_A_WORD = 1          # dollars of running work worth a message to its chat
 TRIES = 2                 # runs of a unit that exits with an error
 HOME_LIMIT = 10 * 60      # results that cannot be written here: after this, machines with nothing to run are stopped
 DOUBT = 15 * 60           # a list in which everything of ours is missing at once is believed after this long
@@ -1015,7 +1016,7 @@ class Keeper:
                 feed = []  # never replay a saved assignment before capacity and collection are settled
             fetch = t - m.get("saved", 0) > 120 / RUSH
             m["saved"] = t if fetch else m.get("saved", 0)
-            ask = {"deploy": m.get("digest") != self.spec["digest"], "conf": {"per": self.spec.get("per"), "guard": self.vendor.guard},
+            ask = {"deploy": m.get("digest") != self.spec["digest"], "conf": {"per": self.spec.get("per"), "guard": self.vendor.guard, "timeout": (self.spec.get("list") or {}).get("timeout")},
                    "forget": m.get("forget", []), "drop": [u for u in known if self.st["on"].get(u) != k], "fetch_saves": fetch, "saved": [u for u in feed if self.out and (self.out / ".saves" / u).is_dir()],
                    "feed": [{"id": u, "cmd": self.units[u][1], "timeout": self.spec["list"]["timeout"]} for u in feed]}
             if feed and self.spec['list'].get('split'):
@@ -1046,6 +1047,7 @@ class Keeper:
                  idle=reply["idle"] * RUSH, heard=t, as_of=reply["as_of"], queued=reply["queued"], running=[u for u, _ in reply["running"]])
         m["since"] = {u: since.get(u, m["as_of"]) for u in m["queued"]}  # when each was first seen in line
         m["longest"] = max([s for _, s in reply["running"]], default=0)
+        self.warn_of_limit(m, [u for u, s in reply["running"] if u in self.units and u not in reply.get("saves", []) and s > 0.8 * self.spec["list"]["timeout"]])
         m["forget"] = []
         if m["phase"] == "ready" and not (self.units and self.left) and t - m.get("ready_at", t) > WORTH / RUSH:
             self.worth(m)
@@ -1143,6 +1145,21 @@ class Keeper:
             self.pending.append(uid)
         else:  # nothing has worked yet: find out now whether anything will
             self.pending.insert(0, uid)
+
+    def warn_of_limit(self, m, late):
+        """A piece that is stopped at its limit and saved nothing was paid for and is gone. Said once a list, while there is time left."""
+        listing = self.spec.get("list") or {}
+        paid = (m.get("usd_h") or 0) * m["longest"] / 3600
+        if not late or paid < WORTH_A_WORD or self.st.get("told_limit") == listing["added"]:
+            return
+        self.st["told_limit"] = listing["added"]
+        left = max(0, listing["timeout"] - m["longest"]) / 60
+        what = (f"{len(late)} running piece(s) of {self.spec['name']} will be stopped in about {left:.0f} minutes, at the --timeout of {listing['timeout'] / 60:.0f} minutes, "
+                f"with nothing in $OUT/save: about ${paid:.2f} of work. To let them run on, type the same command again with a longer --timeout")
+        self.log(what)
+        if self.spec.get("session"):
+            self.busy.submit(pool.tell_chat, self.spec["session"], f"{self.spec['name']} is about to lose running work to its time limit",
+                             f"{what}. First of them: {self.units[late[0]][0]}. This message is automatic and needs no answer.")
 
     def fits_split(self, m):
         return not (self.spec.get("list") or {}).get("split") or m.get("cores", 0) >= self.spec["per"]["cores"]
@@ -1389,6 +1406,14 @@ class Keeper:
         seen = [mine / was(m) / max(statistics.median(s), 1e-3) for m, s in timed.items() if s]
         return sum(seen) / len(seen) if seen else mine
 
+    def dearer(self, offer):
+        """How many times the usual ceiling a card may cost: one that does twice the work of the first, twice as much. Three times at most,
+        about what lies between the cards on offer, since one short piece can make a card look sixty times as fast."""
+        first = self.st.get("first")
+        if not self.spec.get("gpu") or self.spec.get("max_price") or not (first and offer.get("speed")):
+            return 1
+        return min(3, max(1, self.speed(offer) / self.speed(first)))
+
     def short(self, known=False):
         """How many more cards or threads the set should have now. `known`: to be filled with machines that worked before."""
         live = self.having(*LIVE)
@@ -1425,12 +1450,8 @@ class Keeper:
             offers, errors = [], [f"{type(exc).__name__}: {exc}"]
         # Azure's list prices do not move, but its regions differ by up to twice: past the cheap one, the next is still credit well spent
         most = self.spec.get("max_price") or self.st.get("first_price", math.inf) * (2 if self.spec.get("venue") == "azure" else 1.5)
-        first = self.st.get("first")
-
-        def fair(o):  # a machine that does twice the work may cost twice as much, unless the most to pay was typed
-            faster = max(1, self.speed(o) / self.speed(first)) if first and not self.spec.get("max_price") else 1
-            return o["usd_h"] / o.get("usable", o["amount"]) <= most * faster
-        open_ = [o for o in offers if max(self.st["banned"].get(o["host"], 0), self.st["banned"].get(o["where"], 0)) < t and fair(o)]
+        open_ = [o for o in offers if max(self.st["banned"].get(o["host"], 0), self.st["banned"].get(o["where"], 0)) < t
+                 and o["usd_h"] / o.get("usable", o["amount"]) <= most * self.dearer(o)]
 
         def unit_price(o):
             usable = o.get("usable", o["amount"])
@@ -1489,8 +1510,10 @@ class Keeper:
             m = self.machines[k]
             if said == "yes":
                 m.update(phase="booting", id=detail, asked=time.time())
-                self.st.setdefault("first_price", o["usd_h"] / o["amount"])
-                self.st.setdefault("first", {"model": o["model"], "speed": o.get("speed")})
+                if "first_price" not in self.st:
+                    self.st["first_price"] = o["usd_h"] / o["amount"]
+                    if o.get("speed"):
+                        self.st["first"] = {"model": o["model"], "speed": o["speed"]}
                 if o.get("speed"):
                     self.st.setdefault("rated", {})[o["model"]] = o["speed"]
                 self.st.update(reason=None, buy_wait=30)
@@ -2203,7 +2226,7 @@ def run_one(args, cmd):
         raise pool.UsageError(f"{', '.join(given)}: not for --venue vast. --input has no limit there, and what the command keeps in $OUT/save is saved while it runs")
     name = check_name(args.key or f"run-{secrets.token_hex(3)}")
     card = None if (args.accelerator or "").upper() in ("", "CPU", "NONE") else args.accelerator
-    if card is None and args.gpu_mem:
+    if not args.accelerator and args.gpu_mem:
         card = "any"
     if card is None and not args.cores:
         raise pool.UsageError("run --venue vast needs --gpu-mem 24G for any card with that much memory, --accelerator CARD, or --cores N")
@@ -2223,7 +2246,7 @@ def run_one(args, cmd):
                     for p in args.output)
     return cmd_each(SimpleNamespace(
         name=name, units=None, command=[f"( {shlex.join(cmd)} ); rc=$?{bring}; exit $rc"], out=str(root() / name / "out"), per=None if card else f"{args.cores}cores",
-        timeout=args.timeout, gpu=card, count=1, cores=None if card else args.cores, at_least=None if card else args.cores,
+        timeout=args.timeout, gpu=card, count=1, cores=args.cores, at_least=None if card else args.cores,
         mem=pool.parse_size(args.mem) / 2**30 if args.mem else None, gpu_mem=pool.parse_size(args.gpu_mem) / 2**30 if args.gpu_mem else None, disk=None,
         image=args.image, venue=args.venue, max_price=None, datacenter=False, unverified=False, kit=str(kit), setup=None, idle=None,
         for_=None, owner=args.owner, detach=args.detach, json=args.json, tries=1))

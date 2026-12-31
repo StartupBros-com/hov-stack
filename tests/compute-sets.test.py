@@ -17,6 +17,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -383,6 +384,46 @@ class Sets(unittest.TestCase):
         self.world(offers=[gpu(1, .2, gpu_name="RTX A6000", gpu_mem_bw=651, dlperf=50), gpu(2, .5, gpu_name="RTX PRO 6000 Max-Q", gpu_mem_bw=1404, dlperf=282)])
         self.cli("each", "s", self.units(8), "--gpu", "RTX_A6000,RTX_PRO_6000", "--count", "2", "--", "sleep 1")
         self.assertEqual(sorted(c[3] for c in self.calls("create", "instance")), ["1", "2"], self.log())
+
+    def test_a_running_piece_can_be_given_longer(self):
+        same = ("each", "s", self.units(1), "--gpu", "RTX_5090", "--tries", "1")
+        self.cli(*same, "--timeout", "25", "--detach", "--", "sleep 28")
+        self.until(lambda: any(m.get("running") for m in self.state()["machines"].values()), "it runs")
+        self.cli(*same, "--timeout", "10m", "--", "sleep 28")
+        self.assertEqual(len(self.calls("create", "instance")), 1, self.log())
+
+    def test_costly_work_near_its_limit_is_told_of_once(self):
+        sys.path.insert(0, str(ROOT / "bin"))
+        import compute_pool
+        k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+        said, sent = [], []
+        k.log, k.busy = said.append, SimpleNamespace(submit=lambda fn, *a: sent.append(a))
+        k.units, k.st = {"u": ("piece-1", "cmd")}, {}
+        k.spec = {"name": "s", "session": "abc", "list": {"timeout": 5400, "added": "x"}}
+        k.warn_of_limit({"usd_h": 4.5, "longest": 4500}, [])
+        k.warn_of_limit({"usd_h": 0.4, "longest": 4500}, ["u"])
+        self.assertEqual(said, [], "nothing late, or nothing much at stake")
+        for _ in range(2):
+            k.warn_of_limit({"usd_h": 4.5, "longest": 4500}, ["u"])
+        self.assertEqual([len(said), len(sent), sent[0][0]], [1, 1, "abc"])
+        self.assertIn("will be stopped in about 15 minutes, at the --timeout of 90 minutes, with nothing in $OUT/save: about $5.62 of work", said[0])
+        k.spec["list"]["added"] = "y"
+        k.warn_of_limit({"usd_h": 4.5, "longest": 4500}, ["u"])
+        self.assertEqual(len(said), 2, "a list typed again is a new one")
+
+    def test_the_ceiling_rises_only_for_a_faster_card_and_not_without_end(self):
+        sys.path.insert(0, str(ROOT / "bin"))
+        import compute_pool
+        k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+        k.spec, k.st = {"gpu": ["A", "B"]}, {"seconds": {}, "rated": {"A": 20, "B": 40}, "first": {"model": "A", "speed": 20}}
+        a, b = {"model": "A", "speed": 20}, {"model": "B", "speed": 40}
+        self.assertEqual([k.dearer(a), k.dearer(b), k.dearer({"model": "C", "speed": None})], [1, 2, 1])
+        k.st["seconds"] = {"A": [3600.0], "B": [60.0]}
+        self.assertEqual(k.dearer(b), 3, "one short piece is no proof")
+        k.st["seconds"] = {}
+        for spec, st in (({"gpu": ["A"], "max_price": 1}, k.st), ({"gpu": ["A"]}, {"seconds": {}, "first_price": 1.4}), ({"gpu": None, "cores": 64}, k.st)):
+            k.spec, k.st = spec, st
+            self.assertEqual(k.dearer(b), 1, "a price that was typed, a set of the old kind, and processors keep the flat ceiling")
 
     def test_finished_pieces_overrule_the_rating_of_a_card(self):
         sys.path.insert(0, str(ROOT / "bin"))
@@ -1695,6 +1736,9 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         self.assertIn("job", self.cli("jobs", "--venue", "vast"))
         self.cli("run", "--venue", "vast", "--key", "job", "--accelerator", "RTX5090", "--", "true")
         self.assertEqual(len(self.calls("create", "instance")), 1, "the same name never starts it twice")
+        self.cli("run", "--venue", "vast", "--key", "free", "--gpu-mem", "24G", "--cores", "4", "--", "true")
+        query = self.calls("search", "offers")[-1][-1]
+        self.assertTrue("gpu_name" not in query and "gpu_ram>=24" in query and "cpu_cores_effective>=4" in query, query)
 
     def test_run_says_when_its_output_is_not_there(self):
         (self.dir / "work/spec.json").write_text("{}")  # a name of ours, too

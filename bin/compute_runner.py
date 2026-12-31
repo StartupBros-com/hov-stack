@@ -346,12 +346,12 @@ def step(conf, n_gpus, n_cores):
         ran = time.time() - (unit.get("began") or time.time())
         if not os.path.exists(os.path.join(folder, "rc")):
             if alive(folder):
-                if not unit.get("timeout") or ran < unit["timeout"]:
+                if not unit.get("timeout") or ran < max(unit["timeout"], conf.get("timeout") or 0):  # typed again with more time
                     taken[unit.get("slot")] = uid
                     continue
                 kill(folder)
                 with open(os.path.join(folder, "log"), "a") as f:
-                    f.write("\npool: stopped at its time limit, %d seconds\n" % unit["timeout"])
+                    f.write("\npool: stopped at its time limit, %d seconds\n" % max(unit["timeout"], conf.get("timeout") or 0))
                 write(os.path.join(folder, "rc"), "124\n")
             elif not os.path.exists(os.path.join(folder, "rc")):  # it may have finished since the first look
                 unit["restarts"] = unit.get("restarts", 0) + 1
