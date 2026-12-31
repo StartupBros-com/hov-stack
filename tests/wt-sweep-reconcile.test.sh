@@ -143,8 +143,9 @@ out=$(sweep_default_tmp "$TMP/tmpskip" "$TMP/wt-done-head" 0)
 has "worktree under /tmp is skipped when the flag is unset" "$out" "skip (job/tmp)"
 [ -d "$TMP/tmpskip/repo-wt" ] && ok "nothing removed without WT_SWEEP_ALLOW_TMP" || no "nothing removed without WT_SWEEP_ALLOW_TMP"
 
-# --- 6. stale tracked edits are never captured during preview ------------------
-# This must reach the age/behind bundle branch, not just the clean removal path.
+# --- 6. an old, far-behind worktree is preserved like any other ----------------
+# It used to be bundled and its branch deleted at once, before any backup had the bundle.
+# Now the branch stays and branch-archive.py decides about it (test_branch_archive.py).
 GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z' mkfix stale stale-feature
 parent=$(git -C "$TMP/stale/repo" rev-parse HEAD)
 tree=$(git -C "$TMP/stale/repo" rev-parse 'HEAD^{tree}')
@@ -154,7 +155,7 @@ done
 git -C "$TMP/stale/repo" update-ref refs/heads/main "$parent"
 git -C "$TMP/stale/repo" push -q origin main
 printf 'tracked work must survive\n' >"$TMP/stale/repo-wt/one.txt"
-# Two days old: an edit younger than FRESH_WORK_HOURS (24) is held before the stale
+# Two days old: an edit younger than FRESH_WORK_HOURS (24) is held before the preserve
 # path (hov-stack#721, wt-sweep-fresh-work.test.sh).
 touch -d '-2 days' "$TMP/stale/repo-wt/one.txt"
 objects_before=$(git -C "$TMP/stale/repo" count-objects -v)
@@ -162,118 +163,42 @@ refs_before=$(git -C "$TMP/stale/repo" show-ref)
 index_path=$(git -C "$TMP/stale/repo-wt" rev-parse --git-path index)
 cp "$index_path" "$TMP/stale-index-before"
 out=$(sweep "$TMP/stale" "$TMP/wt-done-prose" 1)
-has "stale preview reaches the bundle path" "$out" "bundle create"
-chk "stale preview writes no stash objects" "$objects_before" "$(git -C "$TMP/stale/repo" count-objects -v)"
+has "stale preview reaches the preserve path" "$out" "=> preserve (branch kept local)"
+chk "stale preview writes no objects" "$objects_before" "$(git -C "$TMP/stale/repo" count-objects -v)"
 chk "stale preview leaves refs unchanged" "$refs_before" "$(git -C "$TMP/stale/repo" show-ref)"
 cmp -s "$index_path" "$TMP/stale-index-before" && ok "stale preview leaves index unchanged" || no "stale preview leaves index unchanged"
 grep -qx 'tracked work must survive' "$TMP/stale/repo-wt/one.txt" && ok "stale preview preserves tracked edits" || no "stale preview preserves tracked edits"
 
-# A failed or empty capture must never let HEAD-only bundling erase tracked edits.
-REAL_GIT=$(command -v git); export REAL_GIT
-mkdir -p "$TMP/git-fail-bin" "$TMP/stale-home"
-cat >"$TMP/git-fail-bin/git" <<'STUB'
-#!/usr/bin/env bash
-if [ "${3:-}" = stash ] && [ "${4:-}" = create ]; then
-  printf 'test: tracked capture unavailable\n' >&2
-  exit "${CAPTURE_FAILURE_RC:-1}"
-fi
-exec "$REAL_GIT" "$@"
-STUB
-chmod +x "$TMP/git-fail-bin/git"
-for capture_rc in 1 0; do
-  out=$(HOME="$TMP/stale-home" PATH="$TMP/git-fail-bin:$PATH" CAPTURE_FAILURE_RC="$capture_rc" sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
-  [ -d "$TMP/stale/repo-wt" ] && ok "capture rc=$capture_rc with no object preserves worktree" || no "capture rc=$capture_rc with no object preserves worktree"
-  if [ -f "$TMP/stale/repo-wt/one.txt" ] && grep -qx 'tracked work must survive' "$TMP/stale/repo-wt/one.txt"; then
-    ok "capture rc=$capture_rc preserves tracked edits"
-  else
-    no "capture rc=$capture_rc preserves tracked edits"
-  fi
-  has "capture rc=$capture_rc names preservation" "$out" "SKIP (tracked changes could not be captured"
-done
-
-# Positive counterpart: a real capture permits disposal only with recoverable edits.
 stale_tip=$(git -C "$TMP/stale/repo-wt" rev-parse HEAD)
-out=$(HOME="$TMP/stale-home" sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
-[ ! -d "$TMP/stale/repo-wt" ] && ok "successful tracked capture permits stale disposal" || no "successful tracked capture permits stale disposal"
-bundle="$TMP/stale-home/.claude/git-archive/repo/$(date +%Y%m%d)/repo-wt.bundle"
-if [ -f "$bundle" ]; then
-  # Raw commit arguments are packed but are not advertised as bundle refs. Unpack
-  # into a fresh object store and discover the retained stash commit with fsck.
-  git init -q "$TMP/recovered"
-  git -C "$TMP/recovered" bundle unbundle "$bundle"
-  restored=""
-  while read -r _state kind oid; do
-    if [ "$kind" = commit ]; then
-      content=$(git -C "$TMP/recovered" show "$oid:one.txt")
-      [ "$content" = 'tracked work must survive' ] && restored="$content"
-    fi
-  done < <(git -C "$TMP/recovered" fsck --full --no-reflogs --unreachable)
-  chk "archived bundle restores the unique tracked edits" "tracked work must survive" "$restored"
-else
-  no "successful stale disposal created a recovery bundle"
-fi
+out=$(sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
+[ ! -d "$TMP/stale/repo-wt" ] && ok "stale worktree removed" || no "stale worktree removed"
+chk "its branch keeps the unique tracked edit" 'tracked work must survive' "$(git -C "$TMP/stale/repo" show stale-feature:one.txt 2>&1)"
+chk "on top of its own commit" "$stale_tip" "$(git -C "$TMP/stale/repo" rev-parse 'stale-feature^')"
 
-# The archive covers the captured index and working tree, not a later save.
-mkdir -p "$TMP/after-bundle"
-cat >"$TMP/after-bundle/git" <<'STUB'
+# An edit saved while the archive commit runs is in the branch or still in the worktree.
+REAL_GIT=$(command -v git); export REAL_GIT
+mkdir -p "$TMP/at-commit"
+cat >"$TMP/at-commit/git" <<'STUB'
 #!/usr/bin/env bash
-if [ "${3-} ${4-}" = 'bundle create' ] && [ "$2" = "${ROOT:?}/$CHANGE" ]; then
+# The path is matched, not passed on: one in the sweep's environment would read as a live process.
+if [ "${3-}" = commit ] && [ "${2-}" = "${ROOT:?}/during-commit" ]; then
   "$REAL_GIT" "$@" || exit 1
-  case $CHANGE in
-    tracked) printf 'later\n' >"$2/one.txt" ;;
-    untracked) printf 'later\n' >"$2/new.txt" ;;
-    staged) "$REAL_GIT" -C "$2" add -- one.txt ;;
-  esac
-  exit $?
+  printf 'saved during the commit\n' >"$2/one.txt"; exit $?
 fi
 exec "$REAL_GIT" "$@"
 STUB
-chmod +x "$TMP/after-bundle/git"
-for change in tracked untracked staged; do
-  late="$TMP/stale/$change"
-  git -C "$TMP/stale/repo" worktree add -q -b "$change" "$late" "$stale_tip" || exit 1
-  printf 'captured\n' >"$late/one.txt"; touch -d '-2 days' "$late/one.txt"
-  out=$(HOME="$TMP/stale-home" PATH="$TMP/after-bundle:$PATH" CHANGE="$change" sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
-  has "$change: refuse removal after archive changed" "$out" 'SKIP (worktree changed after capture'
-  case $change in
-    tracked) grep -qx later "$late/one.txt" ;;
-    untracked) grep -qx later "$late/new.txt" ;;
-    staged) git -C "$late" show :one.txt | grep -qx captured ;;
-  esac && ok "$change: later work survives" || no "$change: later work lost"
-done
-
-# The archive comparison has already passed by the time Git sees the removal.
-late="$TMP/stale/last-save"
-git -C "$TMP/stale/repo" worktree add -q -b last-save "$late" "$stale_tip" || exit 1
-printf 'captured\n' >"$late/one.txt"; touch -d '-2 days' "$late/one.txt"
-mkdir -p "$TMP/at-remove"
-cat >"$TMP/at-remove/git" <<'STUB'
-#!/usr/bin/env bash
-if [ "${3-} ${4-}" = 'worktree remove' ] && [ "${!#}" = "${ROOT:?}/last-save" ]; then
-  printf 'last save\n' >"$ROOT/last-save/one.txt" || exit 1
-  printf '%s\n' "$*" >"$ROOT/removal" || exit 1
-elif [ "${3-}" = commit ] && [ "$2" = "${ROOT:?}/during-commit" ]; then
-  printf 'changed during commit\n' >"$2/one.txt" || exit 1
-fi
-exec "$REAL_GIT" "$@"
-STUB
-chmod +x "$TMP/at-remove/git"
-out=$(HOME="$TMP/stale-home" PATH="$TMP/at-remove:$PATH" sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
-grep -Fxq -- "-C $TMP/stale/repo worktree remove $late" "$TMP/stale/removal" && ok "archive: unforced removal attempted" || no "archive: did not attempt unforced removal"
-grep -qx 'last save' "$late/one.txt" && ok "archive: last save survived" || no "archive: lost last save"
-git -C "$TMP/stale/repo" show-ref --verify -q refs/heads/last-save && ok "archive: refused removal keeps branch" || no "archive: lost branch"
-
+chmod +x "$TMP/at-commit/git"
 late="$TMP/stale/during-commit"
 git -C "$TMP/stale/repo" worktree add -q -b during-commit "$late" "$stale_tip" || exit 1
 printf 'captured\n' >"$late/one.txt"; touch -d '-2 days' "$late/one.txt"
-out=$(HOME="$TMP/stale-home" PATH="$TMP/at-remove:$PATH" sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
-has "archive: a clean but different WIP is not dropped" "$out" 'SKIP (archive commit differs'
-chk "archive: branch retains the late WIP" 'changed during commit' "$(git -C "$late" show HEAD:one.txt)"
+out=$(PATH="$TMP/at-commit:$PATH" sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
+chk "during the commit: the first edit is in the branch" captured "$(git -C "$TMP/stale/repo" show during-commit:one.txt 2>&1)"
+chk "during the commit: the late save is still in the worktree" 'saved during the commit' "$(cat "$late/one.txt" 2>&1)"
 
 late="$TMP/stale/pending-merge"
 git -C "$TMP/stale/repo" worktree add -q -b pending-merge "$late" "$stale_tip" || exit 1
 git -C "$late" merge -q --no-ff --no-commit main || exit 1
-out=$(HOME="$TMP/stale-home" FRESH_WORK_HOURS=0 sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
+out=$(FRESH_WORK_HOURS=0 sweep "$TMP/stale" "$TMP/wt-done-prose" 0)
 has "pending merge: explains the hold" "$out" 'Git operation in progress'
 chk "pending merge: branch unmoved" "$stale_tip" "$(git -C "$late" rev-parse HEAD)"
 chk "pending merge: merge still pending" "$parent" "$(git -C "$late" rev-parse --verify MERGE_HEAD)"

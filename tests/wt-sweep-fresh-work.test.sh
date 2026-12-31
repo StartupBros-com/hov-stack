@@ -9,8 +9,8 @@
 #   commit, then `worktree remove --force`, under the job.
 #
 #   Now a worktree whose newest uncommitted or unshipped work is younger than
-#   FRESH_WORK_HOURS (24 by default) is skipped before the WIP-commit and bundle
-#   paths. Every hold case below has a twin 25 h old that goes on exactly as
+#   FRESH_WORK_HOURS (24 by default) is skipped before the WIP-commit
+#   path. Every hold case below has a twin 25 h old that goes on exactly as
 #   before, so the guard cannot pass by holding everything. Each worktree's top
 #   directory is dated a day back and ACTIVE_MIN is 120, and the plan is checked
 #   for the guard's own message, so the ACTIVE_MIN gate is never what holds it.
@@ -22,8 +22,8 @@
 #   shipped in a plan and re-counted on apply, which this suite does not cover.
 #
 #   Hermetic: bare origin + repo + worktrees under mktemp, an empty fake Claude home
-#   (no session names any worktree here), HOME under mktemp for the stale path's
-#   bundles, the repo-route resolver stubbed to a verified empty scan. Never touches
+#   (no session names any worktree here), HOME under mktemp for the branch
+#   archive, the repo-route resolver stubbed to a verified empty scan. Never touches
 #   the operator's tree, remotes, ~/.claude, or gh.
 set -uo pipefail
 
@@ -188,28 +188,26 @@ out=$(sweep "$TMP/ren" 1)
 has "twin, 25 h old: preserve" "$out" "=> preserve (branch kept local)"
 hasnot "twin: dating did not fail on the rename's source" "$out" "cannot date"
 
-# --- 8. the stale path: an old, far-behind branch with a fresh edit is held too -----
-# The stale path dates only HEAD; a fresh edit on a 2020 branch used to be bundled
-# and its branch deleted.
+# --- 8. an old, far-behind branch with a fresh edit is held too -----
+# A fresh edit on a 2020 branch used to be bundled and its branch deleted.
 GIT_AUTHOR_DATE='2020-01-01T00:00:00Z' GIT_COMMITTER_DATE='2020-01-01T00:00:00Z' mkfix stale stale
 parent=$(git -C "$TMP/stale/repo" rev-parse HEAD); tree=$(git -C "$TMP/stale/repo" rev-parse 'HEAD^{tree}')
 for ((i=0; i<151; i++)); do parent=$(printf 'advance %s\n' "$i" | git -C "$TMP/stale/repo" commit-tree "$tree" -p "$parent"); done
 { git -C "$TMP/stale/repo" update-ref refs/heads/main "$parent"; git -C "$TMP/stale/repo" push -q origin main; } >/dev/null 2>&1
-WT="$TMP/stale/stale"; ARCH="$TMP/home/.claude/git-archive"
+WT="$TMP/stale/stale"
 echo edited >>"$WT/sub/f.txt"; touch -d '-1 hour' "$WT/sub/f.txt"; settle "$WT/sub" "$WT"
 out=$(sweep "$TMP/stale" 1)
 has "fixture: the branch reads as stale" "$out" "behind:151 age:"
 has "stale, fresh edit, plan: held" "$out" "=> SKIP (local work 1h old, under FRESH_WORK_HOURS=24: sub/f.txt; nothing removed)"
-hasnot "stale, fresh edit, plan: no bundle planned" "$out" "bundle create"
+hasnot "stale, fresh edit, plan: no commit planned" "$out" "add -A"
 out=$(sweep "$TMP/stale" 0)
 kept "stale, fresh edit, apply: worktree kept" "$WT"
 git -C "$TMP/stale/repo" rev-parse -q --verify refs/heads/stale >/dev/null && ok "stale, fresh edit, apply: branch kept" || no "stale, fresh edit, apply: branch kept"
-[ -e "$ARCH" ] && no "stale, fresh edit, apply: no bundle written" || ok "stale, fresh edit, apply: no bundle written"
 touch -d '-25 hours' "$WT/sub/f.txt"
 out=$(sweep "$TMP/stale" 0)
-has "stale twin, 25 h old: DROP as before" "$out" "=> DROP (abandoned"
+has "stale twin, 25 h old: preserved" "$out" "=> preserve (branch kept local)"
 gone "stale twin: worktree removed" "$WT"
-[ -n "$(find "$ARCH" -name '*.bundle' 2>/dev/null)" ] && ok "stale twin: bundle written" || no "stale twin: bundle written"
+git -C "$TMP/stale/repo" show stale:sub/f.txt | grep -qx edited && ok "stale twin: the branch holds the edit" || no "stale twin: the branch holds the edit"
 
 # --- 9. FRESH_WORK_HOURS=0 turns the guard off -----------------------------------
 mkfix off off; WT="$TMP/off/off"

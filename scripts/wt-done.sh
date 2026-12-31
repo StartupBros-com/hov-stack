@@ -20,7 +20,7 @@
 #         listed all 5 commits -> not recognized as shipped.
 #     wt-sweep.sh
 #         same `--not --remotes` count -> scores the worktree as "has value".
-#     branch-triage.sh TREE-SAME
+#     branch-triage.sh TREE-SAME (retired 2026-12-31 for branch-archive.py)
 #         `git diff --quiet origin/main...HEAD` -> non-empty.
 #
 #   The two failures are structural, not tunable. Squash collapses N commits into

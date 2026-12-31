@@ -20,10 +20,9 @@ TimeoutStartSec=45m
 # 16/16 sampled clean-remove candidates zero-loss fleet-wide (every HEAD
 # reachable from a remote ref) and all 24 checkable live-session worktrees
 # skipped. PUSH stays unset (script default 0, preserved branches stay
-# local) for several more cycles — separate decision. Still watch the first
-# dropped:N>0 (bundle then branch -D; code-verified zero-loss, never fired
-# under this timer), and remember wt-sweep has no PR/claim awareness: a
-# claimed wt-new placeholder with an open draft PR reads like junk.
+# local): an archive commit holds every untracked file, so it can hold a
+# secret. branch-archive.py clears those branches into ~/.claude/git-archive
+# instead (2026-12-31).
 # The 2026-08-06 incident's liveness check lives in the shared
 # scripts/lib/proc_liveness.py (4 signals, fail-closed), in the script,
 # not in this unit.

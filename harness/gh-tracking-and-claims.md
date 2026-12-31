@@ -415,5 +415,5 @@ override for non-issue blockers. Search-level blocked filtering stays out:
 serving blocked issues as ready -- read `gh-ready.sh`'s header, including its
 probe-trap note, before touching that.
 
-Related: [[worktree-fleet-hygiene]], [[wt-sweep-triage-pattern]],
+Related: [[worktree-fleet-hygiene]],
 [[verification-architecture]].

@@ -435,6 +435,10 @@ closing_keyword_note
 # refused until it ends. Delete this note when that issue is fixed.
 [ "$JSON" != 1 ] && echo "note: EnterWorktree cuts off Bash for helpers and workflows already running in this session; let them finish first, or start them after you enter" >&2
 
+# Work an earlier session left unfinished under a name like this one, with the command that
+# brings it back (branch-archive.py; wt-sweep files it there). Usually prints nothing.
+[ -n "$ADOPT" ] || python3 -IB "$HERE/branch-archive.py" find "$REPO" "$BRANCH" >&2 || true
+
 # The PR the agent opens after its first push: ready, not draft (CLAUDE.md
 # merge-and-end). Printed rather than run, because a PR needs a pushed commit.
 PR_CMD=$(printf 'gh pr create --repo %q --base %q --head %q --title %q' "$OWNER_REPO" "$DEFAULT" "$BRANCH" "$SLUG")

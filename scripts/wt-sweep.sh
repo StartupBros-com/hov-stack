@@ -19,8 +19,10 @@
 #
 # Policy (smart-selective, zero-loss):
 #   clean & all commits on remote ............ remove worktree
-#   has unique work (tracked OR untracked), not abandoned .. WIP-commit ALL changes (add -A), keep branch local, remove worktree
-#   abandoned (>14d old & >150 behind, <2 unpushed, no untracked) .. bundle to ~/.claude/git-archive/<repo>/, remove worktree, delete branch
+#   has unique work (tracked OR untracked) ... WIP-commit ALL changes (add -A), keep branch local, remove worktree
+#   a branch no worktree holds ............... branch-archive.py, after the worktrees: merged -> delete;
+#                                               only on this disk for a week -> archive file, then delete
+#                                               once the nightly backup returns that file
 #   no remote configured ..................... bundle --all as backup, leave worktree in place
 #   recently active / under /tmp or .claude/jobs ..... SKIP (a live job owns it)
 #   any live process has its cwd inside ...... SKIP (/proc scan — mtime alone is not liveness)
@@ -37,7 +39,7 @@
 #                                               on origin/<default> or wt-done reconciles it to a
 #                                               merged PR; otherwise SKIP. Plan and apply agree.
 #   uncommitted or unshipped work under FRESH_WORK_HOURS old (hov-stack#721)
-#                                     ........ SKIP, before the WIP-commit and bundle paths: a
+#                                     ........ SKIP, before the WIP-commit path: a
 #                                               session that drives a worktree only through script
 #                                               files or another harness names it in no tool call,
 #                                               so the session check above cannot see it. Newest
@@ -53,9 +55,8 @@
 #                                               main checkout; a detached HEAD on the preserve
 #                                               path is pinned at refs/heads/recovered/... first
 #
-# Branches are NEVER force-deleted while they hold >=2 unpushed commits.
 # Removing a worktree never deletes commits — the branch persists in the repo.
-# Destructive steps run ONLY after their preservation step (bundle / WIP commit) succeeds.
+# Destructive steps run ONLY after their preservation step (WIP commit / verified archive) succeeds.
 set -uo pipefail
 # ROOT is deliberately NOT defaulted here — lib/wt-roots.sh owns the default so
 # this script and wt-new.sh cannot silently drift apart again (issue #511).
@@ -102,8 +103,8 @@ LIB="${WT_SWEEP_LIB:-$(dirname "$(readlink -f "$0")")/lib}"
 # when absent -- an older wt-done (or none) must degrade to the old behaviour,
 # never to an error.
 WT_DONE="${WT_DONE_BIN:-$(dirname "$(readlink -f "$0")")/wt-done.sh}"
-STAMP="$(date +%Y%m%d)"; AGE_ALIVE_DAYS=14; BEHIND_STALE=150
-now=$(date +%s); declare -A seen locked
+STAMP="$(date +%Y%m%d)"; AGE_ALIVE_DAYS=14
+now=$(date +%s); declare -A seen locked; swept=()
 n_rm=0; n_keep=0; n_drop=0; n_bundle=0; n_skip=0; n_leave=0; n_route=0; n_anchor=0; n_resume=0
 n_locked=0; n_idle=0
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -243,52 +244,18 @@ alive(){ python3 "${LIB:?}/proc_liveness.py" --quiet --alias-roots="${ALIAS_ROOT
   case $? in 0) return 0;; 1) return 1;;
     *) echo "      !! proc_liveness unavailable — treating as live: $1" >&2; return 0;; esac; }
 # ALIVE_END
-# stash create captures the working tree, with HEAD and the index as its
-# first and second parents. It does not include untracked files.
-still_captured(){
-  local wt=$1 capture=$2 tip saved untracked
-  tip=$(git -C "$wt" rev-parse --verify HEAD) &&
-    saved=$(git -C "$wt" rev-parse --verify "$capture^1") && [ "$tip" = "$saved" ] &&
-    git -C "$wt" diff --cached --quiet "$capture^2" -- &&
-    git -C "$wt" diff --quiet --ignore-submodules=none "$capture" -- &&
-    untracked=$(git -C "$wt" ls-files --others --exclude-standard) && [ -z "$untracked" ]
-}
-
 # Every removal goes through here. `worktree remove` deletes gitignored files with or
 # without --force, and .claude/deliverables/ is ignored, so those are copied out first;
 # a copy that fails or does not verify keeps the worktree (hov-stack#384).
-remove_wt(){ # $1 repo  $2 worktree  [$3 bundled stash commit]
+remove_wt(){ # $1 repo  $2 worktree
   if ! wt_rescue_deliverables "$1" "$2" "$DRY_RUN" "$STAMP"; then
     echo "      => SKIP (ignored deliverables could not be copied out; nothing removed)"
     n_skip=$((n_skip+1)); return 1
   fi
-  # A bundle or WIP commit cannot save a flagged edit made during the sweep.
+  # A WIP commit cannot save a flagged edit made during the sweep.
   if ! wt_skipped_clean "$2"; then
     echo "      => SKIP (hidden edits, populated submodule or index check failed; nothing removed)"
     n_skip=$((n_skip+1)); return 1
-  fi
-  # stash create leaves the archived edits in place. Commit only tracked
-  # work locally so Git can still veto removal if another save arrives.
-  if [ -n "${3:-}" ]; then
-    if [ "$DRY_RUN" != 1 ] && ! still_captured "$2" "$3"; then
-      echo "      => SKIP (worktree changed after capture or verification failed; nothing removed)"
-      n_skip=$((n_skip+1)); return 1
-    fi
-    if [ "$br" = "$def" ] || ! run "git -C '$2' commit --no-verify -a -m 'wip: archived by wt-sweep $STAMP'"; then
-      echo "      => SKIP (cannot make an archive commit on this branch; nothing removed)"
-      n_skip=$((n_skip+1)); return 1
-    fi
-    # A save during commit could have made the new HEAD clean but different
-    # from the bundle. Require the exact archived tree and sole parent.
-    if [ "$DRY_RUN" != 1 ]; then
-      local actual expected
-      if ! actual=$(git -C "$2" log -1 --format='%T %P') ||
-         ! expected=$(git -C "$2" log -1 --format='%T %P' "$3") ||
-         [ "$actual" != "${expected% *}" ] || [ -z "$actual" ] || ! wt_skipped_clean "$2"; then
-        echo "      => SKIP (archive commit differs from bundle or could not be verified; nothing removed)"
-        n_skip=$((n_skip+1)); return 1
-      fi
-    fi
   fi
   run "git -C '$1' worktree remove '$2'"
 }
@@ -362,6 +329,7 @@ except Exception:
   # Before the worktree pass too, so a repo with no linked worktree left still sheds
   # the anchors of branches deleted since the last sweep.
   prune_anchors "$repo"
+  swept+=("$repo")
   (( ${#paths[@]} > 1 )) || continue
   run "git -C '$repo' worktree prune"
   def=$(def_of "$repo"); has_remote=0; git -C "$repo" remote 2>/dev/null|grep -q . && has_remote=1
@@ -508,12 +476,11 @@ except Exception:
       fi
       continue
     fi
-    # Fresh local work keeps the worktree, on both paths below (hov-stack#721). A job
-    # that drives a worktree only through script files or another harness names it in
-    # no tool call, and edits below the top directory leave its mtime alone, so every
-    # check above can miss it. The stale path dates only HEAD, so a dirty worktree on
-    # an old branch needs this too. Nothing here reads DRY_RUN (but see the reconcile
-    # above: a plan counts a reconciled branch as shipped, an apply re-counts it).
+    # Fresh local work keeps the worktree (hov-stack#721). A job that drives a worktree
+    # only through script files or another harness names it in no tool call, and edits
+    # below the top directory leave its mtime alone, so every check above can miss it.
+    # Nothing here reads DRY_RUN (but see the reconcile above: a plan counts a
+    # reconciled branch as shipped, an apply re-counts it).
     if [ "$FRESH_WORK_HOURS" -gt 0 ]; then
       if ! fresh=$(wt_newest_work "$wt" "$unp"); then
         echo "      => SKIP (cannot date local work: $fresh; nothing removed)"; n_skip=$((n_skip+1)); continue
@@ -525,55 +492,33 @@ except Exception:
         n_skip=$((n_skip+1)); continue
       fi
     fi
-    # untracked files never qualify for the bundle-and-drop path (bundles hold commits, not untracked)
-    stale=0; (( age>AGE_ALIVE_DAYS && behind>BEHIND_STALE && unp<2 && unt==0 )) && stale=1
-    if [ $stale = 1 ]; then
-      if [ "$trk" -gt 0 ] && [ "$br" = "$def" ]; then
-        echo "      => SKIP (dirty default branch; no automatic commit or removal)"
+    if [ "$br" = "$def" ] && [ $((trk + unt)) -gt 0 ]; then
+      echo "      => SKIP (dirty default branch; no automatic commit or removal)"
+      n_skip=$((n_skip+1)); continue
+    fi
+    echo "      => preserve (branch kept local$([ $PUSH = 1 ]&&echo ', pushed'))"
+    if [ "$trk" -gt 0 ] || [ "$unt" -gt 0 ]; then
+      # Without --directory, Git lists nested checkouts, but not ordinary
+      # folders, with a trailing slash. add -A would stage just a gitlink.
+      if [ "$unt" -gt 0 ] && ! git -C "$wt" ls-files --others --exclude-standard -z |
+        (while IFS= read -r -d '' entry; do case $entry in */) exit 1 ;; esac; done); then
+        echo "      => SKIP (nested checkout or untracked listing failed; nothing staged)"
         n_skip=$((n_skip+1)); continue
       fi
-      ssha=""
-      if [ "$trk" -gt 0 ]; then
-        if [ "$DRY_RUN" = 1 ]; then
-          echo "      would: capture tracked changes for the bundle (no stash objects written in dry run)"
-          ssha="'<tracked-changes capture on apply>'"
-        elif ! ssha=$(git -C "$wt" stash create "wt-sweep $STAMP") || [ -z "$ssha" ]; then
-          echo "      => SKIP (tracked changes could not be captured — nothing removed)"
-          n_skip=$((n_skip+1)); continue
-        fi
+      if ! run "git -C '$wt' add -A" || ! wt_skipped_clean "$wt" || ! run "git -C '$wt' commit --no-verify -m 'wip: archive before wt-sweep $STAMP'"; then
+        echo "      => SKIP (WIP commit failed — nothing removed)"; n_skip=$((n_skip+1)); continue
       fi
-      if run "mkdir -p '$arch'" && run "git -C '$wt' bundle create '$arch/$bf.bundle' HEAD $ssha"; then
-        n_bundle=$((n_bundle+1))
-        if remove_wt "$repo" "$wt" "$ssha"; then
-          echo "      => DROP (abandoned; bundled to $arch/$bf.bundle)"
-          n_rm=$((n_rm+1))
-          [ $det = 0 ] && [ "$br" != "$def" ] && run "git -C '$repo' branch -D '$br'" && n_drop=$((n_drop+1))
-        fi
-      else
-        echo "      => SKIP (bundle failed — nothing removed)"; n_skip=$((n_skip+1))
-      fi
-    else
-      echo "      => preserve (branch kept local$([ $PUSH = 1 ]&&echo ', pushed'))"
-      if [ "$trk" -gt 0 ] || [ "$unt" -gt 0 ]; then
-        # Without --directory, Git lists nested checkouts, but not ordinary
-        # folders, with a trailing slash. add -A would stage just a gitlink.
-        if [ "$unt" -gt 0 ] && ! git -C "$wt" ls-files --others --exclude-standard -z |
-          (while IFS= read -r -d '' entry; do case $entry in */) exit 1 ;; esac; done); then
-          echo "      => SKIP (nested checkout or untracked listing failed; nothing staged)"
-          n_skip=$((n_skip+1)); continue
-        fi
-        if ! run "git -C '$wt' add -A" || ! wt_skipped_clean "$wt" || ! run "git -C '$wt' commit --no-verify -m 'wip: archive before wt-sweep $STAMP'"; then
-          echo "      => SKIP (WIP commit failed — nothing removed)"; n_skip=$((n_skip+1)); continue
-        fi
-      fi
-      # A detached HEAD has no branch to keep: without a ref, the WIP commit and any
-      # unshipped commits go with the worktree's reflog (hov-stack#384).
-      if [ $det = 1 ] && ! wt_pin_detached "$repo" "$wt" "$STAMP" "$DRY_RUN"; then
-        echo "      => SKIP (detached HEAD could not be pinned — nothing removed)"; n_skip=$((n_skip+1)); continue
-      fi
-      [ $PUSH = 1 ] && [ $det = 0 ] && run "git -C '$wt' push -u origin '$br'"
-      remove_wt "$repo" "$wt" && { n_rm=$((n_rm+1)); n_keep=$((n_keep+1)); }
     fi
+    # A detached HEAD has no branch to keep: without a ref, the WIP commit and any
+    # unshipped commits go with the worktree's reflog (hov-stack#384).
+    if [ $det = 1 ] && ! wt_pin_detached "$repo" "$wt" "$STAMP" "$DRY_RUN"; then
+      echo "      => SKIP (detached HEAD could not be pinned — nothing removed)"; n_skip=$((n_skip+1)); continue
+    fi
+    [ $PUSH = 1 ] && [ $det = 0 ] && run "git -C '$wt' push -u origin '$br'"
+    # Which session made this is readable only while the worktree is known; the archive's
+    # index names it later. A lead, not a safeguard, so a failure stops nothing.
+    [ "$DRY_RUN" = 1 ] || [ $det = 1 ] || python3 -IB "$HERE/branch-archive.py" note "$repo" "$br" "$wt" 2>/dev/null
+    remove_wt "$repo" "$wt" && { n_rm=$((n_rm+1)); n_keep=$((n_keep+1)); }
   done
   # Anchors of the branches this pass just dropped. A DRY_RUN plan cannot list
   # those (the branches still exist), and re-listing the pre-pass orphans would
@@ -581,12 +526,23 @@ except Exception:
   [ "$DRY_RUN" = 1 ] || prune_anchors "$repo"
 done
 
+# The branches no worktree holds: merged ones go, work that is only on this disk goes to the
+# archive (branch-archive.py has the rules). HOV_BACKUP_READ comes from the overlay because
+# a unit runs without a session's environment.
+# shellcheck source=SCRIPTDIR/../lib/overlay.sh
+. "$HERE/../lib/overlay.sh"
+HOV_BACKUP_READ="${HOV_BACKUP_READ:-$(overlay_env_get HOV_BACKUP_READ)}"
+export HOV_BACKUP_READ DRY_RUN
+branches_rc=0
+echo "### branches without a worktree"
+(( ${#swept[@]} == 0 )) || python3 -IB "$HERE/branch-archive.py" sweep "${swept[@]}" || branches_rc=$?
+
 # External-workspace advisory (dotfiles #908). A skill that emits a whole sibling bundle
 # names it <project>__<skill>_workspace/ beside the repo: de-monolithize
 # (<project>__demonolith_workspace/), and a campaign skill whose workspace holds one git
 # checkout per campaign, each on a campaign/<name> branch of the project's remote.
 # wt_roots yields the roots the repos live under (~/SITES, ~), so the bundles sit directly
-# under each root. Past AGE_ALIVE_DAYS — the same threshold as an abandoned worktree — they
+# under each root. Past AGE_ALIVE_DAYS they
 # are almost always forgotten. Warn only, never delete: the skill that made one says when it
 # is consumed, and nothing here can know that. A link to a workspace is read as the folder it
 # names, so each workspace is reported once.
@@ -642,4 +598,6 @@ printf 'removed:%d  preserved-local:%d  dropped:%d  bundled:%d  kept-in-place:%d
 # Exit status stays 0 (OnFailure= must not page weekly for a missing authority record),
 # but the skip must not be silent either: the journal's stderr is what an operator reads.
 (( n_route > 0 )) && echo "WARN wt-sweep: $n_route repo(s) skipped by the repo-route guard; the ### lines above name each fix" >&2
+# A crash there does page: nothing else would show that branches are piling up again.
+if [ $branches_rc != 0 ]; then echo "wt-sweep: branch-archive.py failed (exit $branches_rc)" >&2; exit 1; fi
 exit 0
