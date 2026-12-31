@@ -1430,7 +1430,7 @@ HOURS = r"(?<![a-z])(?:hours?|hrs?|h)\b|\b(?:core|cpu|gpu|thread|machine)-days?\
 # "4 core-hours against 900", or a clause that speaks of the leaders' hours. A tally such as
 # "512 files against 512" says nothing about how long anyone searched.
 LEADERS_HOURS = re.compile(
-    r"(?:%(h)s)(?:[^\u00b7;,]|,(?!\s*\d)){0,60}?\b(?:against|vs)\b"
+    r"(?:%(h)s)(?:[^\u00b7;,.]|,(?!\s*\d)|\.(?!\s)){0,60}?\b(?:against|vs)\b"
     r"|\b(?:leaders?|theirs|rivals?(?!\.md))\b[^\u00b7;]{0,60}?(?:%(h)s)"
     r"|(?:%(h)s)[^\u00b7;]{0,60}?\b(?:leaders?|theirs|rivals?(?!\.md))\b" % {"h": HOURS}, re.I)
 

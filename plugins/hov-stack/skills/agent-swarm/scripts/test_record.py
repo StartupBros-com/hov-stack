@@ -226,7 +226,8 @@ class OpenAndSync(RecordCase):
         self.assertIn("no rivals.md", out)
         for today in ("3 tries, 40 core-hours of search", "12 tries against a target of 20", "none",
                       "3 tries against 20, 2 GPU-hours of search", "512 files, 512 against 512. 9 CPU-hours today",
-                      "2 GPU-hours, 12 tries against 20", "4 core-hours. See rivals.md"):
+                      "2 GPU-hours, 12 tries against 20", "4 core-hours. See rivals.md",
+                      "9 CPU-hours today. 512 against 512"):
             self.assertIn("search hours beside", self.sync_board(rest + "today: %s\n" % today), today)
         self.write(self.a, "rivals.md", "x\n")
         for today in ("40 core-hours against 900", "12 GPU-hours, leaders' hours unknown (read their posts)", "6 h against 60 h",
