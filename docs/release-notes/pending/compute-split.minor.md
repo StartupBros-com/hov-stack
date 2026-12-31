@@ -1,6 +1,6 @@
 ## Highlights
 
-- For repeatable CPU searches, compute-pool split runs several at once only if two trials show at least a quarter less time per verified result.
+- For CPU searches, compute-pool split finishes the batch in parallel only if time per verified result falls by at least 25% in both trials and overall.
 
 ## Details
 
