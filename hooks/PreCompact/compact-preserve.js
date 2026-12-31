@@ -196,7 +196,13 @@
  * item 2. Over the four weeks since, 2,249 of 2,364 summaries carry the
  * heading; 94 of the 115 that do not were written on two days. Still not
  * shown: that sessions act differently. The result was put to the operator
- * the same day; the count does not restart again.
+ * the same day and the operator chose to keep the line. The condition above
+ * ("Remove the line if...") is retired: it tripped whenever an approved
+ * choice was listed twice, and nothing was lost when that happened. What
+ * stands in its place needs no count: remove the line if a summary is found
+ * that files a user instruction or approval under the heading and leaves it
+ * out of item 2, because then the next window reads the user's word as the
+ * session's own and open to change.
  *   Resource-limit sentence (2026-12-05, asked for by the operator). Defect:
  * a limit on memory, cores, disk or time that a session set for itself, with
  * no measurement of the job behind it, rode the summary into later windows
