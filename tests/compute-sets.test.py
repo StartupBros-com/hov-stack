@@ -375,6 +375,15 @@ class Sets(unittest.TestCase):
         self.assertEqual((saved['source'], saved['cases'], saved['work']), ('worker', 10, 100))
         self.assertIn(record.stem, {str(c[3]) for c in self.calls('destroy', 'instance')})
         self.assertEqual(saved['build'], report['build'])
+        self.cli('each', 'again', 'batches', *args)
+        _, repeat = self.results('again-out')['cases']
+        replay = json.loads((repeat / 'split/report.json').read_text())
+        self.assertEqual((replay['prior'], len(replay['pairs']), replay['work']), ('split', 1, 100))
+        other = self.dir / 'state/compute-pool/sets/extra/escape'
+        other.parent.mkdir(parents=True)
+        shutil.copy2(kit / 'verify', other)
+        self.cli('each', 'extra', 'batches', '--challenger', '../escape', *args, ok=2)
+        self.assertEqual(len(self.calls('create', 'instance')), 2)
 
     def test_split_requires_a_whole_share_and_keeps_interrupted_output(self):
         self.world(offers=[cpu(1, 4, .08) | {"really": 3.999}, cpu(2, 4, .11)])

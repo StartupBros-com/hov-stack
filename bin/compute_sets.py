@@ -1017,13 +1017,19 @@ class Keeper:
                    "forget": m.get("forget", []), "drop": [u for u in known if self.st["on"].get(u) != k], "fetch_saves": fetch, "saved": [u for u in feed if self.out and (self.out / ".saves" / u).is_dir()],
                    "feed": [{"id": u, "cmd": self.units[u][1], "timeout": self.spec["list"]["timeout"]} for u in feed]}
             if feed and self.spec['list'].get('split'):
+                hints, listing = {}, self.spec['list']
+                hourly = ''
+                if m.get('usd_h') is not None and m.get('slots'):
+                    hourly = f"POOL_SLOT_HOURLY={m['usd_h'] / m['slots']} "
                 for task in ask['feed']:
-                    prefix = ''
-                    if m.get('usd_h') is not None and m.get('slots'):
-                        prefix = f"POOL_SLOT_HOURLY={m['usd_h'] / m['slots']} "
-                    build = self.spec['list'].get('profiles', {}).get(task['id'])
+                    prefix = hourly
+                    build = listing.get('profiles', {}).get(task['id'])
                     if build:
                         prefix += f'POOL_BUILD={build} '
+                        if task['id'] not in listing.get('cold', {}) and m['model'] != '?':
+                            if build not in hints:
+                                hints[build] = pool.split.prior(pool.split.history(build, m['model']))
+                            prefix += f'POOL_PRIOR={hints[build] or ""} '
                     task['cmd'] = prefix + task['cmd']
             if self.spec.get("setup"):
                 ask["setup"] = {"id": self.spec["digest"], "script": self.spec["setup"]}
@@ -1111,6 +1117,8 @@ class Keeper:
                     report, scores = pool.outcomes.worker_report(final)
                     if report.get('build') != build:
                         raise ValueError('wrong split build')
+                    if uid not in self.spec['list'].get('cold', {}) and m['model'] != '?':
+                        pool.split.remember(pool.split.history(build, m['model']), report)
                     if self.spec['venue'] == 'vast':
                         pool.outcomes.collect(pool.sets, m['id'], pool.iso(self.spec['created'])[:10], self.spec['digest'], build, scores)
                 except (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RecursionError) as exc:
@@ -2023,6 +2031,11 @@ def split_commands(args, commands, spec, per):
 
     if not os.access(member(args.check), os.X_OK):
         raise pool.UsageError(f'--check {args.check}: not executable')
+    options = ['--cold'] if args.cold else []
+    if args.challenger is not None:
+        if not os.access(member(args.challenger), os.X_OK):
+            raise pool.UsageError(f'--challenger {args.challenger}: not executable')
+        options.extend(['--challenger', f'./{args.challenger}'])
     result = []
     for line, _ in commands:
         path = member(line)
@@ -2030,7 +2043,7 @@ def split_commands(args, commands, spec, per):
             pool.split.read_cases(path)
         except (OSError, ValueError) as exc:
             raise pool.UsageError(str(exc)) from None
-        words = [f'./{line}', '--cores', str(int(cores)), '--split', str(args.split), '--check', f'./{args.check}', '--', *args.command]
+        words = [f'./{line}', '--cores', str(int(cores)), '--split', str(args.split), '--check', f'./{args.check}', *options, '--', *args.command]
         result.append((line, 'python3 -I .pool-split.py --managed --out "$OUT/split" ' + shlex.join(words)))
     return result
 
@@ -2038,7 +2051,7 @@ def split_commands(args, commands, spec, per):
 def cmd_each(args):
     name = check_name(args.name)
     splitting = bool(getattr(args, 'split', None))
-    if (splitting or getattr(args, 'check', None) is not None) and not (
+    if (splitting or getattr(args, 'check', None) is not None or getattr(args, 'challenger', None) is not None or getattr(args, 'cold', False)) and not (
             splitting and args.check and args.kit and args.units and args.command and args.command[0] != '{}'):
         raise pool.UsageError('each --split needs --check, --kit, a list of batch files and a command after --')
     commands, at, mine = read_units(args), logged(name), []
@@ -2071,11 +2084,14 @@ def cmd_each(args):
         if splitting:
             spec['list']['split'] = True
             profiles = spec['list']['profiles'] = listing.get('profiles', {})
-            build = pool.outcomes.digest(spec['digest'], args.command, args.check, int(per['cores']), args.split)
+            cold = spec['list']['cold'] = listing.get('cold', {})
+            build = pool.outcomes.digest(spec['digest'], args.command, args.check, args.challenger, int(per['cores']), args.split)
         for line, cmd in units:  # the same command with the same kit is the same unit, and is not run twice
             uid = hashlib.sha256(json.dumps([cmd, spec["digest"]]).encode()).hexdigest()[:16]
             if splitting:
                 profiles[uid] = build
+                if args.cold:
+                    cold[uid] = True
             new[uid] = [uid, f"{re.sub(r'[^A-Za-z0-9._=-]+', '_', line or name).strip('_.')[:60] or 'unit'}-{uid[:8]}", cmd]
         if listing and (old["digest"] != spec["digest"] or home.state().get("halted")):
             drop_rest(home, old, spec, new)

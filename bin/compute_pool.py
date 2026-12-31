@@ -4477,6 +4477,8 @@ def _set_parsers(sub):
     s.add_argument("--per", metavar="SHARE", help="what one unit takes: 1gpu, 0.5gpu, 4cores (default 1gpu, or 1core)")
     s.add_argument("--split", type=_positive_int, metavar="N", help="try N cases at once within --per; each line names a batch file in --kit (see split --help)")
     s.add_argument("--check", metavar="FILE", help="with --split: executable in the kit that measures useful work per case")
+    s.add_argument('--challenger', metavar='FILE', help='with --split: try this alternate executable in the kit if neither pilot makes progress')
+    s.add_argument('--cold', action='store_true', help='with --split: ignore past trials and do not update them')
     s.add_argument("--timeout", type=_positive_seconds, metavar="TIME", help="the most one unit may run (default 6h)")
     s.add_argument("--tries", type=_positive_int, metavar="N", help="runs of a unit that exits with an error (default 2)")
     made_of(s)

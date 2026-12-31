@@ -1,10 +1,12 @@
 """One CPU share, one matched trial, then finish the list. Also runs alone in a kit."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +31,8 @@ def arguments(parser):
     parser.add_argument(
         "--check", required=True, help="executable given the case: verify $OUT, print nonnegative useful work, exit 0"
     )
+    parser.add_argument('--challenger', help='alternate executable taking the same arguments; try on a no-gain pilot')
+    parser.add_argument('--cold', action='store_true', help='ignore past trials and do not update them')
     parser.add_argument("--out", required=True, type=Path, help="new folder for all attempts and report.json")
     parser.add_argument("--hourly", type=float, help="optional dollars per hour for this CPU share, for estimates only")
     parser.add_argument("--json", action="store_true", help="print the full report")
@@ -42,11 +46,63 @@ def read_cases(path):
     return cases
 
 
-def attempt(args, folder, threads, case):
+def local_build(args):
+    # Wrappers may depend on untracked inputs, so even an exact hit needs fresh controls.
+    key = hashlib.sha256(json.dumps([str(Path.cwd()), args.command, args.check, args.challenger,
+                                     args.cores, args.split]).encode())
+    for word in (args.command[0], args.check, args.challenger):
+        if word:
+            path = Path(shutil.which(word) or word)
+            if not path.is_file():
+                raise OSError('not a regular executable')
+            key.update(str(path.stat().st_size).encode() + b'\0')
+            with path.open('rb') as f:
+                for block in iter(lambda: f.read(1 << 20), b''):
+                    key.update(block)
+    return key.hexdigest()[:24]
+
+
+def history(build, model):
+    base = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state')
+    key = hashlib.sha256(json.dumps([build, model]).encode()).hexdigest()
+    return base / 'compute-pool' / 'trials' / key
+
+
+def prior(path):
+    try:
+        if 0 <= time.time() - path.stat().st_mtime < 7 * 86400:
+            choice = path.read_text(encoding='ascii')
+            if choice in ('split', 'challenger'):
+                return choice
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def remember(path, report):
+    # A shortened trial cannot renew its own evidence. A full one needs
+    # positive work on the unseen remainder as well as both pilot wins.
+    if not report.get('pairs'):
+        return
+    winner = report.get('selected')
+    if (not report.get('complete') or winner not in ('split', 'challenger')
+            or len(report['pairs']) != 2 or not report.get('remainder_work')):
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(winner.encode('ascii'))
+    os.replace(f.name, path)
+
+
+def attempt(args, arm, index, threads, case):
+    folder = args.out / arm / str(index)
     folder.mkdir(parents=True)
     row = {"case": case, "path": str(folder.relative_to(args.out)), "threads": threads, "work": None}
     env = dict(os.environ, OUT=str(folder.absolute()), OMP_NUM_THREADS=str(threads))
     cmd = [case if word == "{}" else word for word in args.command]
+    if arm == 'challenger':
+        cmd[0] = args.challenger
     if "{}" not in args.command:
         cmd.append(case)
     with (folder / "log").open("wb") as log:
@@ -83,14 +139,14 @@ def saving(a, b):
     return 1 - ratio if math.isfinite(ratio) else None
 
 
-def measure(args, cases):
+def measure(args, cases, hint=None):
     start = time.monotonic()
     best, attempts, pairs = {}, [], []
     width = args.split
     controlled = set()
 
     def run_arm(arm, indices, matched=None):
-        slots = width if arm == "split" else 1
+        slots = 1 if arm == 'control' else width
         pending = iter(indices)
         active, failed = {}, []
         work = 0.0
@@ -102,7 +158,7 @@ def measure(args, cases):
                     i = next(pending, None)
                     if i is None:
                         break
-                    future = workers.submit(attempt, args, args.out / arm / str(i), args.cores // slots, cases[i])
+                    future = workers.submit(attempt, args, arm, i, args.cores // slots, cases[i])
                     active[future] = i
                 if not active:
                     break
@@ -122,43 +178,60 @@ def measure(args, cases):
                         work += row["work"]
         return {"seconds": time.monotonic() - began, "work": finite(work), "failed": failed}
 
-    parallel, reason = 1, "too few cases for two matched groups and a remainder"
+    selected, reason = 'control', 'too few cases for two matched groups and a remainder'
+    trial = 'challenger' if hint == 'challenger' and args.challenger else 'split'
+    remainder = None
     if len(cases) >= 4 * width:
-        # Select before seeing any outcome. Charge the entire split wave, but credit
-        # only cases also timed at full width. The other checked answers still count at the end.
         sample = min(width, max(3, (width + 1) // 2))
-        for pos, order in ((0, ["control", "split"]), (width, ["split", "control"])):
+        reason = 'no consistent 25% saving'
+        for pos in (0, width):
             indices = range(pos, pos + width)
             matched = sorted(random.sample(indices, sample))
-            pair = {arm: run_arm(arm, matched if arm == "control" else indices, matched) for arm in order}
-            gain = saving(pair["control"], pair["split"])
+            order = [trial, 'control'] if pos else ['control', trial]
+            pair = {arm: run_arm(arm, matched if arm == 'control' else indices, matched) for arm in order}
+            control = pair['control']
+            # A stalled search can try a different program, but only one supplied
+            # by the caller. Neither the output nor the cache can specify code.
+            if (pos == 0 and trial == 'split' and args.challenger and not control['failed']
+                    and not pair['split']['failed'] and not any(best[i]['work'] for i in indices)):
+                trial = 'challenger'
+                order.append(trial)
+                pair[trial] = run_arm(trial, indices, matched)
+            other = pair[trial]
+            gain = saving(control, other)
             pair.update(order=order, matched=matched, saving=gain)
             pairs.append(pair)
-            if pair["control"]["failed"] or pair["split"]["failed"]:
-                reason = "control failed verification" if pair["control"]["failed"] else "split failed verification"
+            if control['failed'] or other['failed']:
+                reason = 'control failed verification' if control['failed'] else f'{trial} failed verification'
                 break
-            if gain is None or gain < 0.25:
-                reason = "no consistent 25% saving"
+            if trial == 'challenger' and control['work'] == 0 and other['work']:
+                continue
+            if gain is None or gain < .25 or other['work'] < .9 * control['work']:
+                reason = 'no consistent saving with at least 90% of matched work'
+                break
+            if hint == trial == 'split' and not pos:
+                selected, reason = trial, 'previous two wins confirmed on a fresh group'
                 break
         else:
             totals = {
                 arm: {
-                    "seconds": sum(p[arm]["seconds"] for p in pairs),
-                    "work": finite(sum(p[arm]["work"] for p in pairs)),
-                    "failed": [],
+                    'seconds': sum(p[arm]['seconds'] for p in pairs),
+                    'work': finite(sum(p[arm]['work'] for p in pairs)),
+                    'failed': [],
                 }
-                for arm in order
+                for arm in ('control', trial)
             }
-            overall = saving(totals["control"], totals["split"])
-            if overall is not None and overall >= 0.25:
-                parallel, reason = width, "at least 25% cheaper per matched unit in both groups and overall"
-            else:
-                reason = "no consistent 25% saving"
+            overall = saving(totals['control'], totals[trial])
+            if trial == 'challenger' and totals['control']['work'] == 0 and totals[trial]['work']:
+                selected, reason = trial, 'challenger made progress twice where control made none'
+            elif overall is not None and overall >= .25:
+                selected, reason = trial, 'at least 25% cheaper per matched unit overall'
 
-    failed = any(p["control"]["failed"] for p in pairs)
-    if parallel > 1:
-        if run_arm("split", range(2 * width, len(cases)))["failed"]:
-            parallel, reason = 1, "split failed after selection; retried failed cases with control"
+    failed = any(p['control']['failed'] for p in pairs)
+    if selected != 'control':
+        remainder = run_arm(selected, range(len(pairs) * width, len(cases)))
+        if remainder['failed']:
+            selected, reason = 'control', f'{trial} failed after selection; retried missing cases with control'
             failed = bool(run_arm("control", (i for i in range(len(cases)) if i not in best))["failed"])
     elif not failed:
         # A rejected trial must still give every case its normal full-share attempt.
@@ -173,7 +246,11 @@ def measure(args, cases):
     usd = finite(args.hourly * (elapsed / 3600)) if args.hourly is not None else None
     return {
         "complete": not failed and len(best) == len(cases),
-        "parallel": parallel,
+        'parallel': 1 if selected == 'control' else width,
+        'selected': selected,
+        'prior': hint,
+        'plateau': not failed and work == 0,
+        'remainder_work': remainder['work'] if remainder else None,
         "reason": reason,
         "pairs": pairs,
         "attempts": attempts,
@@ -196,20 +273,39 @@ def run(args):
             interrupted = tempfile.mkdtemp(prefix="interrupted-", dir=args.out.parent)
             args.out.rename(Path(interrupted) / "split")
         args.out.mkdir(parents=True, mode=0o700)
-        report = measure(args, cases)
+        memory, hint, build = None, None, None
         if getattr(args, 'managed', False):
-            report['build'] = os.environ.get('POOL_BUILD')
+            build = os.environ.get('POOL_BUILD')
+            hint = None if args.cold else os.environ.get('POOL_PRIOR') or None
+        elif not args.cold:
+            try:
+                build = local_build(args)
+                with open('/proc/cpuinfo', encoding='utf-8', errors='replace') as cpu:
+                    model = next((s.strip() for s in cpu if s.startswith('model name')), None)
+                memory = history(build, model or os.uname().nodename)
+                hint = prior(memory)
+            except OSError:
+                pass
+        report = measure(args, cases, hint)
+        report['build'] = build
         encoded = json.dumps(report, indent=2, allow_nan=False)
         path = args.out / "report.json"
         path.write_text(encoded + "\n", encoding="utf-8")
     except (OSError, ValueError, OverflowError) as exc:
         print(f"compute-pool split: {exc}", file=sys.stderr)
         return 2
+    if memory:
+        try:
+            remember(memory, report)
+        except OSError as exc:
+            print(f'compute-pool split: history unavailable: {exc}', file=sys.stderr)
     if args.json:
         print(encoded)
     else:
         total = f"{report['work']:g}" if report['work'] is not None else "unknown total"
         print(f"{report['parallel']} at once: {report['reason']}. {total} checked in {report['seconds']:.2f}s. {path}")
+        if report['plateau']:
+            print('No checked gain in this batch. Try another method before adding machines.')
         if report["estimated_usd_per_work"] is not None:
             print(f"Estimated ${report['estimated_usd_per_work']:.6g} per checked unit, including trials")
     return 0 if report["complete"] else 6

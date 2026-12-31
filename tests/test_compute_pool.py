@@ -2789,10 +2789,11 @@ class Split(unittest.TestCase):
         path.write_text('#!/bin/sh\nset -eu\n' + body + '\n')
         path.chmod(0o755)
 
-    def trial(self, out='result', rc=0, width=2):
+    def trial(self, out='result', rc=0, width=2, extra=()):
         p = subprocess.run([str(CLI), 'split', 'cases', '--cores', '4', '--split', str(width), '--out', out,
-                            '--hourly', '3.6', '--check', './check', '--json', '--', './solve', '{}'],
-                           cwd=self.root, capture_output=True, text=True, timeout=20, check=False)
+                            '--hourly', '3.6', '--check', './check', '--json', *extra, '--', './solve', '{}'],
+                           cwd=self.root, env=dict(os.environ, XDG_STATE_HOME=str(self.root / 'state')),
+                           capture_output=True, text=True, timeout=20, check=False)
         self.assertEqual(p.returncode, rc, p.stderr)
         if rc != 2:
             report = json.loads((self.root / out / 'report.json').read_text())
@@ -2809,6 +2810,48 @@ class Split(unittest.TestCase):
             self.assertEqual((self.root / 'result' / row['path'] / 'value').read_text(), f'{i}:2')
         self.assertEqual(len(list((self.root / 'result').glob('*/*/value'))), 14)
         self.trial(rc=2)  # never overwrite an existing run
+
+    def test_memory_requires_fresh_gain_and_expires_on_a_changed_checker(self):
+        self.script('check', 'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; elif test -f hard; then echo 0; else echo 10; fi')
+        first = self.trial()
+        self.assertEqual(len(first['pairs']), 2)
+        warm = self.trial('warm')
+        self.assertEqual((warm['parallel'], len(warm['pairs']), len(warm['attempts'])), (2, 1, 12))
+        self.assertEqual(warm['prior'], 'split')
+        (self.root / 'hard').touch()
+        loss = self.trial('loss')
+        self.assertEqual((loss['parallel'], loss['work']), (1, 10))
+        (self.root / 'hard').unlink()
+        self.assertEqual(len(self.trial('reset')['pairs']), 2)
+        self.script('check', 'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; else echo 11; fi')
+        self.assertEqual(len(self.trial('new')['pairs']), 2)
+
+    def test_no_gain_redirects_to_a_supplied_solver_and_validates_it_twice(self):
+        self.script('check', 'if test -f "$OUT/found"; then echo 1; else echo 0; fi')
+        self.script('other', 'touch "$OUT/found"')
+        alt = ('--challenger', './other')
+        result = self.trial(extra=alt)
+        self.assertEqual((result['work'], result['parallel'], result['selected']), (10, 2, 'challenger'))
+        self.assertTrue(all(row['path'].startswith('challenger/') for row in result['best']))
+        self.assertEqual(sum('challenger' in p for p in result['pairs']), 2)
+        self.assertTrue((self.root / 'result/split/0/value').exists())
+        self.assertTrue((self.root / 'result/control/0/value').exists())
+        warm = self.trial('warm', extra=alt)
+        self.assertEqual((warm['prior'], warm['selected']), ('challenger', 'challenger'))
+        self.assertEqual(len(warm['pairs']), 2)  # zero baseline: no shortcut
+        self.assertFalse((self.root / 'warm/split').exists())
+        self.script('other', 'if [ "$1" -ge 2 ]; then exit 1; fi; touch "$OUT/found"')
+        failed = self.trial('failed', extra=alt)
+        self.assertEqual((failed['selected'], failed['work']), ('control', 2))
+        self.assertEqual(len([a for a in failed['attempts'] if a['threads'] == 4]), 10)
+        self.assertTrue(failed['complete'])
+
+    def test_no_signal_never_means_free_progress(self):
+        self.script('check', 'echo 0')
+        r = self.trial()
+        self.assertEqual((r['selected'], r['work'], r['plateau']), ('control', 0, True))
+        self.assertIsNone(r['estimated_usd_per_work'])
+        self.assertEqual(len(r['best']), 10)
 
     def test_a_bad_second_block_does_not_select_the_split_or_discard_the_first(self):
         self.script('check', 'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; elif [ "$1" -lt 2 ]; then echo 20; else echo 0; fi')
