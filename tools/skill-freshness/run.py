@@ -40,6 +40,18 @@ PRIME = '''# {n}
 ## Validation
 
 This skill may be stale. Run `{n} prime` for current CLI guidance: it is the canonical source of truth.'''
+FILE = '''# {n}
+
+The rules for every `{n}` command are in `/{p}/{n}/rules.md`. Read that file with the Read tool before you run `{n}`. After a compaction, read it again if its text is no longer in front of you.'''
+CAT = '''# {n}
+
+The rules for every `{n}` command are in a file beside this one. Before you run `{n}`, print them with the Bash tool, exactly like this:
+
+```bash
+cat /{p}/{n}/rules.md
+```
+
+After a compaction, print them again before the next `{n}` command.'''
 NOTE = '''**After a compaction, and whenever you come back to this skill later in a conversation:** re-read this file, `/{p}/{n}/SKILL.md`, before you go on. A summary keeps the task, not these rules, and the rules change.
 
 '''
@@ -91,6 +103,8 @@ def install(root, case, arm, page):
     d = root / SKILLS / n
     if kind == 'stub': text = STUB.format(n=n)
     elif kind == 'prime': text = PRIME.format(n=n)
+    elif kind == 'cat': put(d / 'rules.md', page); text = CAT.format(n=n, p=SKILLS)
+    elif kind == 'file': put(d / 'rules.md', page); text = FILE.format(n=n, p=SKILLS)
     elif kind == 'dynamic': put(d / 'rules.md', page); text = f'!`cat /{SKILLS}/{n}/rules.md`'
     elif kind == 'note': text = NOTE.format(n=n, p=SKILLS) + page
     else: text = page

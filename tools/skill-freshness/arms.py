@@ -32,5 +32,7 @@ ARMS = {
     'every-turn': {'after': 'Aider: the current file with every request', 'settings': hooks('--when always --style aider', 6, False, True, False)},
     'self-note': {'after': 'tlc-spec-driven, oh-my-claudecode: a line in the skill', 'page': 'note'},
     'stub': {'after': 'agent-browser: the skill points to a command that prints the rules', 'page': 'stub'},
+    'rules-file': {'after': 'a pointer skill: read the file beside it with the Read tool', 'page': 'file'},
+    'rules-cat': {'after': "Claude Code's own notice about files that a chat printed with cat (seen in stage 1): the skill says to cat the file beside it", 'page': 'cat'},
     'dynamic': {'after': "Claude Code's own !`command` in a skill", 'page': 'dynamic'},
 }
