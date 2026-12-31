@@ -9,7 +9,7 @@ import time
 import unittest
 from pathlib import Path
 
-RECALL = Path(__file__).resolve().parents[1] / "bin" / "recall.py"
+RECALL = Path(os.environ.get("RECALL_UNDER_TEST") or Path(__file__).resolve().parents[1] / "bin" / "recall.py")
 SID = "11111111-2222-3333-4444-555555555555"
 
 
@@ -58,9 +58,19 @@ class Recall(unittest.TestCase):
     def test_a_lookup_does_not_find_itself(self):
         self.write([user("our plan is alpha"), call("b", "cd /x && recall zzqq"), call("c", "python3 -B bin/recall.py -n 3 zzqq")])
         self.assertIn("nothing in this transcript", self.recall("zzqq").stdout)
-        for run in ("timeout 30 recall zzqq", "X=1 recall zzqq", '"$HOME/.local/bin/recall" zzqq', "recall 'zzqq (a|b)' 2>&1 | head -20", "recall zzqq\n"):
+        for run in ("timeout 30 recall zzqq", "X=1 recall zzqq", '"/opt/a b@c/plugins/recall/bin/recall" -s zzqq', '"$HOME/.local/bin/recall" zzqq', "recall 'zzqq (a|b)' 2>&1 | head -20", "recall zzqq\n"):
             self.write([call("d", run)])
             self.assertIn("nothing in this transcript", self.recall("zzqq").stdout, run)
+
+    def test_a_lookup_the_user_ran_is_a_copy_too(self):
+        # A summary weighs what a message in the user's place weighs, so only the mark on a copy, or its absence, sets the order.
+        told = user("Summary: export folder is /srv/out42", isCompactSummary=True)
+        self.write([told, user("<local-command-caveat>export, says Claude Code</local-command-caveat>", isMeta=True),
+                    user("<bash-input>recall export</bash-input>"), user("<bash-stdout>[2026 result, line 1] export export</bash-stdout>")])
+        self.assertEqual([x.split("line ")[1][0] for x in self.recall("-s", "export").stdout.splitlines()], ["1", "4"])
+        self.write([told, user("<bash-input>recall other</bash-input>"), user("<bash-stdout>nothing</bash-stdout>"),
+                    user("<bash-input>cat notes</bash-input>"), user("<bash-stdout>export goes to /srv/new</bash-stdout>")])
+        self.assertEqual([x.split("line ")[1][0] for x in self.recall("export").stdout.splitlines()], ["5", "1"])
 
     def test_a_command_that_only_mentions_recall_is_still_found(self):
         for command in ("grep -r recall zzqq/", 'git commit -m "fix: zzqq folder\nrecall now masks"', "cat > n.md <<'E'\nrecall zzqq\nE\nmv n.md /srv/zzqq",
@@ -97,6 +107,31 @@ class Recall(unittest.TestCase):
         for sid in ("", "../../x", "00000000-0000-0000-0000-000000000000"):
             r = self.recall("omega", sid=sid)
             self.assertEqual((r.returncode, r.stdout), (2, ""), sid)
+
+    def test_a_session_forked_after_a_compaction_still_finds_what_was_dropped(self):
+        def said(text, minute, **kw):
+            return {**user(text, **kw), "timestamp": f"2026-12-01T10:{minute}:00.000Z"}
+        folder = self.home / ".claude" / "projects" / "-a-b"
+        parent, middle, stranger = (c * 8 + "-2222-3333-4444-555555555555" for c in "789")
+        summary = f"They asked why it says read the full transcript at: /x/-a-b/{stranger}.jsonl. We made a plan.\n" \
+                  "If you need specific details, read the full transcript at: {}\nContinue."
+        # The parent has since moved to another worktree, so the path in its summary is stale.
+        first = said(summary.format(f"/home/x/.claude/projects/-old/{parent}.jsonl"), 20, isCompactSummary=True, uuid="aaaaaaaa-1")
+        second = said(summary.format(folder / f"{middle}.jsonl"), 40, isCompactSummary=True, uuid="aaaaaaaa-2")
+        self.write([said("zebra lives in /srv/dropped", 10), first, said("zebra moved, in the parent, after the fork", 30)], sid=parent, project="-c-d")
+        self.write([first, said("zebra eats at /srv/middle", 35), second, said("zebra later, in the middle one", 50)], sid=middle)
+        self.write([said("zebra belongs to a stranger", 10)], sid=stranger)
+        self.write([second, said("zebra now", 45)])
+        out = self.recall("-n", "20", "zebra").stdout
+        self.assertEqual([x.split("] ")[1] for x in out.splitlines()], ["zebra now", "zebra eats at /srv/middle", "zebra lives in /srv/dropped"])
+        self.assertIn(f"line 1 of {parent}.jsonl]", out)
+        # A summary can only point at a transcript of ours, and one that names its own file ends the search.
+        outside = self.home / "x" / "y" / ("6" * 8 + "-2222-3333-4444-555555555555.jsonl")
+        outside.parent.mkdir(parents=True)
+        outside.write_text(json.dumps(said("zebra outside", 10)))
+        for path in (outside, folder / "gone.jsonl", folder / f"{SID}.jsonl", folder / f"{stranger}.jsonl"):
+            self.write([said(summary.format(path), 20, isCompactSummary=True, uuid="aaaaaaaa-3"), said("zebra now", 45)])
+            self.assertEqual(self.recall("-n", "20", "zebra").stdout.count("zebra"), 1, path)
 
     def test_credentials_are_masked_whole_wherever_the_passage_is_cut(self):
         body = "a1B2" * 12
