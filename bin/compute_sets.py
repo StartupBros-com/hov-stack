@@ -1815,11 +1815,9 @@ def parse_per(text, gpu):
     return {kind: float(m[1])}
 
 
-def wanted(args, old, name):
+def wanted(args, old, name, over):
     """The set's spec after this command: what was asked now over what was asked before."""
     spec = dict(old or {})
-    st = Home(name).state()
-    over = st.get("state") in FINAL and not st.get("machines")  # a box out of time still has its disk
     if old and old.get("end") and not over:
         wake_keeper(name)
         raise pool.UsageError(f"{name} is still being ended: `compute-pool wait {name}`, then this again")
@@ -1876,20 +1874,29 @@ def wanted(args, old, name):
     return spec, fresh
 
 
+@contextlib.contextmanager
+def changing(home):
+    """The departing keeper needs spec.lock to release keeper.lock. Never wait holding either."""
+    for _ in range(20):
+        with held(home.dir / 'spec.lock'):
+            old, st = home.spec(), home.state()
+            if not old or st.get('state') not in FINAL or st.get('machines') or st.get('asked') != old['asked']:
+                yield old, False  # active, newer work pending, or a disk still belongs to this set
+                return
+            with held(home.dir / 'keeper.lock', wait=False) as free:
+                if free:
+                    yield old, True  # keep the name reserved until the new spec is published
+                    return
+        time.sleep(0.5)
+    raise pool.UsageError(f"{home.name} is still being ended: `compute-pool wait {home.name}`, then this again")
+
+
 def begin(name, change):
-    """Change a set under its lock, and see that its keeper runs. `change` takes the old spec and gives
-    (the new one, whether this is a new set, units to add)."""
+    """Apply change(old spec, previous set finished) once under lock, then wake the keeper."""
     home = Home(name)
-    with held(home.dir / "spec.lock"):
-        old = home.spec()
-        spec, fresh, units = change(old)
+    with changing(home) as (old, over):
+        spec, fresh, units = change(old, over)
         if fresh and old:
-            for _ in range(20):  # the last keeper of this name may be on its way out
-                if not home.kept():
-                    break
-                time.sleep(0.5)
-            else:
-                raise pool.UsageError(f"{name} is still being ended: `compute-pool wait {name}`, then this again")
             for f in ("state.json", "units.jsonl"):
                 (home.dir / f).unlink(missing_ok=True)
             for kit in home.dir.glob("kit-*"):
@@ -1974,8 +1981,8 @@ def cmd_up(args):
     name = check_name(args.name)
     at = logged(name)
 
-    def change(old):
-        spec, fresh = wanted(args, old, name)
+    def change(old, over):
+        spec, fresh = wanted(args, old, name, over)
         if not fresh and (old.get("list") or {}).get("split") and (
                 spec["digest"] != old["digest"] or spec["gpu"] or spec["at_least"] < old["per"]["cores"]):
             raise pool.UsageError("use another set name to change the active split kit or CPU allocation")
@@ -2064,8 +2071,8 @@ def cmd_each(args):
         raise pool.UsageError('each --split needs --check, --kit, a list of batch files and a command after --')
     commands, at, mine = read_units(args), logged(name), []
 
-    def change(old):
-        spec, fresh = wanted(args, old, name)
+    def change(old, over):
+        spec, fresh = wanted(args, old, name, over)
         listing = {} if fresh else spec.get("list") or {}
         out = os.path.abspath(args.out or listing.get("out") or f"{name}-out")
         if listing and out != listing["out"]:
@@ -2132,7 +2139,7 @@ def cmd_down(args):
         show(document(name), args.json)
         return 0
     at = logged(name)
-    begin(name, lambda old: ({**old, "end": True, "asked": time.time()}, False, []))
+    begin(name, lambda old, _over: ({**old, "end": True, "asked": time.time()}, False, []))
     follow(name, FINAL, at, args.json)
     return 0
 

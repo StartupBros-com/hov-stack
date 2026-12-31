@@ -1615,6 +1615,30 @@ class DeadMan(unittest.TestCase):
 
 
 class Room(unittest.TestCase):
+    def test_reusing_a_finished_name_lets_the_old_keeper_leave(self):
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / 'bin'))
+        import compute_pool
+        sets = compute_pool.sets
+        with tempfile.TemporaryDirectory(prefix='room-') as folder, mock.patch.dict(os.environ, {'XDG_STATE_HOME': folder}):
+            home = sets.Home('s')
+            with sets.held(home.dir / 'keeper.lock') as keeper:
+                sets.write_json(home.dir / 'spec.json', {'asked': 1})
+                sets.write_json(home.dir / 'state.json', {'asked': 1, 'state': 'succeeded', 'machines': {}})
+
+                def retire(_):  # keep() takes spec.lock before releasing keeper.lock
+                    with sets.held(home.dir / 'spec.lock', wait=False) as spec:
+                        self.assertTrue(spec, 'begin is waiting for the keeper with its exit lock held')
+                        fcntl.flock(keeper, fcntl.LOCK_UN)
+
+                change = mock.Mock(return_value=({'asked': 2}, True, []))
+                with mock.patch.object(sets.time, 'sleep', retire), mock.patch.object(sets, 'wake_keeper') as wake:
+                    sets.begin('s', change)
+                change.assert_called_once()
+                wake.assert_called_once_with('s')
+                self.assertEqual(home.spec()['asked'], 2)
+                self.assertFalse(home.state())
+
     def test_what_one_keeper_asks_for_is_taken_for_the_others(self):
         from unittest import mock
         sys.path.insert(0, str(ROOT / "bin"))
