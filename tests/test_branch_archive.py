@@ -300,17 +300,27 @@ exec /usr/bin/git "$@"
         self.assertIn(tip, self.git("bundle", "list-heads", str(bundle)))
         self.assertEqual(self.git("rev-list", "--count", "main"), "2")
 
-    def test_a_shallow_clone_origin_cannot_complete_is_kept_and_not_counted_as_archived(self):
+    def test_a_shallow_clone_origin_cannot_complete_keeps_only_the_cut_off_branch(self):
         self.shallow_clone()
         self.branch("work")
+        self.pr(1, self.branch("shipped"))
         self.plant("git", """#!/usr/bin/env bash
-[[ " $* " == *" --unshallow "* ]] && exit 0
+[[ " $* " == *" --unshallow "* ]] && { echo "fatal: shallow.lock exists" >&2; exit 128; }
 exec /usr/bin/git "$@"
 """)
         out = self.sweep()
+        self.assertIn("shallow stays a shallow clone: git fetch: fatal: shallow.lock exists", out)
         self.assertIn("kept shallow:work: a shallow clone cannot say", out)
-        self.assertRegex(out, r"archived now:0 .*undecided:1 ")
+        self.assertRegex(out, r"merged, deleted:1 .*archived now:0 .*undecided:1 ")
         self.assertEqual((self.branches(), self.bundles()), ({"work"}, []))
+
+    def test_a_shallow_clone_with_nothing_to_archive_stays_shallow(self):
+        self.shallow_clone()
+        self.branch("recent", days=3)
+        self.commit("unpushed-on-main", 30)
+        self.git("checkout", "-q", "--detach")  # main itself is now an idle branch off the server
+        self.sweep()
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository"), "true")
 
     def test_a_cut_outside_the_branchs_history_does_not_stop_the_archive(self):
         other = self.root / "elsewhere.git"

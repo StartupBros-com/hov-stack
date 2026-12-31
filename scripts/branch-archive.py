@@ -390,10 +390,14 @@ def sweep_repo(repo, args, dry, jobs, index, count):
     if not has(repo, base):
         fetch(repo, "refs/heads/" + default)
     on_server = set(heads.values()) | set(pulls.values())
-    ours = [tip for _, tip, _ in branches if tip not in on_server]
-    if ours and not dry and cut_off(repo, base, *ours):
+    due = [tip for name, tip, idle in branches
+           if name != default and tip not in on_server and idle >= args.idle_days * 86400]
+    if due and not dry and cut_off(repo, base, *due):
         # Where history is cut off, pushed work reads as unpushed and nothing can be archived.
-        fetch(repo, "refs/heads/" + default, depth=("--unshallow",))
+        try:
+            fetch(repo, "refs/heads/" + default, depth=("--unshallow",))
+        except (Failed, subprocess.TimeoutExpired) as e:
+            say(f"  {os.path.basename(repo)} stays a shallow clone: {e}")  # the other branches go on
     # The API's record and the server's permanent ref have to name the same commit.
     merged = {tip: [p for p in found if p["state"] == "MERGED" and p["baseRefName"] == default
                     and pulls.get(p["number"]) == p["headRefOid"]] for tip, found in prs.items()}
