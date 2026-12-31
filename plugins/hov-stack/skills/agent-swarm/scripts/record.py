@@ -1426,7 +1426,13 @@ def held_for_a_reason(hold: str) -> bool:
     return False
 
 
-LEADERS_HOURS = re.compile(r"\bagainst\b|\bleaders?\b|\btheirs?\b|\brivals?\b", re.I)
+HOURS = r"(?<![a-z])(?:hours?|hrs?|h)\b|\b(?:core|cpu|gpu|thread|machine)-days?\b"
+# "4 core-hours against 900", or a clause that speaks of the leaders' hours. A tally such as
+# "512 files against 512" says nothing about how long anyone searched.
+LEADERS_HOURS = re.compile(
+    r"(?:%(h)s)(?:\d\d:\d\d|[^\d\u00b7;]){0,60}?\bagainst\b"
+    r"|\b(?:leaders?|theirs|rivals?)\b[^\u00b7;]{0,60}?(?:%(h)s)"
+    r"|(?:%(h)s)[^\u00b7;]{0,60}?\b(?:leaders?|theirs|rivals?)\b" % {"h": HOURS}, re.I)
 
 
 def board_reminders(root) -> list[str]:
@@ -1462,14 +1468,13 @@ def board_reminders(root) -> list[str]:
                      "or a possible discovery they are deciding on (`asked the operator <YYYY-MM-DD>`); or a question "
                      "the hosts have not answered, so look for their answer now. With none of these, file it now: a yes "
                      "to an earlier entry is no limit on this one, and neither is having told the operator")
-    if not any(LEADERS_HOURS.search(entry) and re.search(r"hour|\d\s*h\b", entry, re.I)
-               for entry in board_entries(board, "today")):
+    if not any(LEADERS_HOURS.search(entry) for entry in board_entries(board, "today")):
         lines.append("  BOARD.md's `today:` line does not set our search hours beside the leaders': "
                      "`today: ... <our core-hours> against <theirs, with the link, or "
                      "\"leaders' hours unknown\" after looking>`. At a tenth of theirs, more hours come before "
-                     "another method")
+                     "another method. Where people judge, or nobody has solved it, write \"leaders' hours do not apply\"")
     if not os.path.isfile(os.path.join(root, "rivals.md")):
-        lines.append("  no rivals.md: how each leader got there, with links, and what they do that we cannot")
+        lines.append("  no rivals.md: how each leader or past winner got there, with links, and what they do that we cannot")
     return lines
 
 
