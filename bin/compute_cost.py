@@ -146,7 +146,8 @@ def vast_charges(fetch, dates, parse_label):
                     raise ValueError("missing or repeated Vast charge ID; retry")
                 seen.add(source)
                 owner, _ = parse_label((row.get("metadata") or {}).get("label"))
-                yield owner, row["type"], amount(row["amount"])
+                instance = re.fullmatch(r"instance-([0-9]+)", str(source)) if row["type"] == "instance" else None
+                yield owner, row["type"], amount(row["amount"]), instance[1] if instance else None
             token = page.get("next_token")
             if not token:
                 if len(seen) != total:
@@ -177,7 +178,7 @@ def azure_charges(props):
         if currency != "USD":
             raise ValueError("Azure usage is not in USD")
         match = re.fullmatch(r"pool-([a-z0-9-]+)-\d{10}-[a-f0-9]{6}(?:-[a-z0-9-]+)?", (group or "").lower())
-        yield match[1] if match else None, service, amount(cost)
+        yield match[1] if match else None, service, amount(cost), None
 
 
 def aws_charges(report):
@@ -190,19 +191,23 @@ def aws_charges(report):
             if cost["Unit"] != "USD":
                 raise ValueError("AWS usage is not in USD")
             if amount(cost["Amount"]):
-                yield None, group["Keys"][0], amount(cost["Amount"])
+                yield None, group["Keys"][0], amount(cost["Amount"]), None
 
 
 def rollup(charges):
     by_owner = defaultdict(lambda: defaultdict(float))
-    for owner, service, usd in charges:
+    instances = defaultdict(lambda: defaultdict(float))
+    for owner, service, usd, instance in charges:
         by_owner[owner][service] += usd
+        if instance is not None:
+            instances[owner][instance] += usd
     return sorted(
         (
             {
                 "owner": owner,
                 "usd": round(sum(parts.values()), 6),
                 "services": {s: round(c, 6) for s, c in parts.items()},
+                **({"instance_usd": {i: round(c, 6) for i, c in instances[owner].items()}} if owner in instances else {}),
             }
             for owner, parts in by_owner.items()
         ),

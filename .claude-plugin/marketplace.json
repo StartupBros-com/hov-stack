@@ -294,13 +294,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov-stack",
-        "sha": "c990634c4d1039242f331bbf4158385fee268acf"
+        "sha": "9afd6e30cde6ecf72dded48a755b962b2a89fa38"
       },
       "description": "The skill pack from the hov-stack Claude Code harness, installable on its own as one plugin.",
       "metadata": {
-        "version": "0.24.0",
-        "releaseId": 504637207,
-        "releaseTag": "hov-stack--v0.24.0"
+        "version": "0.25.0",
+        "releaseId": 504735827,
+        "releaseTag": "hov-stack--v0.25.0"
       },
       "card": {
         "rows": [
@@ -333,6 +333,30 @@
           "\ud83d\udd27 **You can still say yes** \u00b7 one setting turns it off for a project, and branch protection stays your real lock"
         ],
         "run": "Then keep working. It speaks up only before a git command that is hard to take back"
+      }
+    },
+    {
+      "name": "hov-recall",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/StartupBros-com/hov-stack.git",
+        "path": "plugins/hov-recall",
+        "sha": "f2d51e22a6d33c9783ba2bfe04454bb4d420daf4"
+      },
+      "description": "After Claude Code compacts a long session, your agent looks up exact paths, IDs, links and your own words in that session's transcript, instead of guessing. One hook and one command, on your machine. Requires Python 3.8 or later.",
+      "metadata": {
+        "version": "0.1.0",
+        "releaseId": 504786177,
+        "releaseTag": "hov-recall--v0.1.0"
+      },
+      "card": {
+        "tagline": "Claude Code plugin · one hook, one command · needs Python 3.8+ · auto-updates",
+        "rows": [
+          "🔎 **Your agent looks it up instead of guessing** · after a compaction, it finds the exact path, link or ID in that session's own transcript",
+          "📊 **34 of 49 right without it, 49 of 49 with it** · Claude Opus 5.6, on details real compactions had dropped from our own sessions",
+          "🔒 **The search runs on your machine** · it looks in the session you are in, and hides the passwords and keys it recognises"
+        ],
+        "run": "Then keep working. It speaks up only after a compaction"
       }
     },
     {

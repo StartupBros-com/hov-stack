@@ -263,6 +263,48 @@ class Asked:
             write_json(path, asked)
 
 
+def cpu_shape(offer):
+    """A Vast listing id changes between searches; never generalize a quota to a whole CPU model."""
+    machine = offer.get('machine_id')
+    name = offer.get('cpu_name')
+    threads = pool._float(offer.get('cpu_cores_effective'))
+    if machine and str(machine).isascii() and str(machine).isdecimal() and threads and isinstance(name, str) and name.strip():
+        return json.dumps([str(machine), threads, offer.get('num_gpus'), ' '.join(name.split())])
+
+
+def cpu_limits():
+    """Short-lived observations, not a replacement for measuring the next container."""
+    now = time.time()
+    try:
+        rows = read_json(root().parent / 'vast-cpu.json', {})
+        return {key: row for key, row in rows.items() if isinstance(row, dict)
+                and type(row.get('at')) in (float, int) and 0 <= now - row['at'] < 86400
+                and type(row.get('cores')) in (float, int) and 0 < row['cores'] < math.inf}
+    except (OSError, ValueError, AttributeError, OverflowError):
+        return {}
+
+
+def remember_cpu(key, advertised, cores):
+    if not key:
+        return
+    with contextlib.suppress(OSError), held(root().parent / 'vast-cpu.lock'):
+        rows = cpu_limits()
+        if 0 < cores < advertised:
+            rows[key] = {'cores': cores, 'at': time.time()}
+        elif not rows.pop(key, None):
+            return
+        write_json(root().parent / 'vast-cpu.json', rows)
+
+
+def minimum_cores(spec, amount):
+    if spec.get('gpu'):
+        return spec.get('min_cores', 0)  # amount counts cards, never CPU threads
+    minimum = amount / 2
+    if (spec.get('list') or {}).get('split'):
+        minimum = max(minimum, spec['per']['cores'])
+    return minimum
+
+
 class Vast(Asked):
     guard, user, cards, total, burning, limit, read_at = "vast", "root", True, 0, 0.0, None, 0
 
@@ -275,6 +317,8 @@ class Vast(Asked):
         query = [f"gpu_name in [{','.join(gpu)}]"] if gpu else []
         query += [f"{size}>={spec['at_least']}", f"disk_space>={spec['disk']}", "rentable=true", "inet_down>=100", "direct_port_count>=1",
                   "reliability>0.98", f"verified={'any' if spec.get('unverified') else 'true'}"]
+        if spec.get('min_cores'):
+            query.append(f"cpu_cores_effective>={spec['min_cores']}")
         query += [f"cpu_ram>={spec['mem']:g}"] if spec.get("mem") else []
         query += [f"gpu_ram>={spec['gpu_mem']:g}"] if spec.get("gpu_mem") else []
         query += ["cuda_max_good>=12.8"] if spec["image"] == CARD_IMAGE else []
@@ -282,15 +326,29 @@ class Vast(Asked):
         tiers, errors = pool.vast_search(self.venue, " ".join(query), SimpleNamespace(duration=None, download_gb=0, bid_yield=None),
                                          size=size, tiers=("on-demand",), more=("--storage", str(spec["disk"])))
         found = []
+        limits = cpu_limits() if not gpu or spec.get('min_cores') else {}
+        excluded = 0
         for price, o, _ in (tiers[0][1] if tiers else []):
             amount = pool._float(o.get(size))
             ends = o.get("end_date") or math.inf
             if (amount or 0) >= spec["at_least"] and ends > time.time() + 6 * 3600:
                 model = o.get("gpu_name") if gpu else " ".join((o.get("cpu_name") or "CPU").split())
+                advertised = pool._float(o.get('cpu_cores_effective')) or 0
+                needed = minimum_cores(spec, int(amount))
+                if advertised < needed:
+                    continue
+                shape = cpu_shape(o) if needed else None
+                cores = limits.get(shape, {}).get('cores', advertised)
+                if cores < needed:
+                    excluded += 1
+                    continue
                 found.append({"offer": str(o["id"]), "host": f"vast-{pool._vast_machine(o)}", "model": model, "amount": int(amount),
+                              "cpu_shape": shape, "advertised_cores": advertised, "usable": int(amount) if gpu else min(cores, int(amount)),
                               "usd_h": round(price, 4), "where": o.get("geolocation") or "",
                               # hosts ask $0 to $0.05 a GB, and a card's image is 12 GB: spread over a few hours of use
                               "extra": (pool._rate(o.get("inet_down_cost")) or 0) * (12 if gpu else 1) / 3})
+        if excluded and not found:
+            errors.append(f"{excluded} offers gave too few CPU threads in the last day; see prices --cores for measured limits")
         return found, errors
 
     def create(self, spec, offer, nonce, expires):
@@ -588,7 +646,10 @@ class Partly(Exception):
 def plain(r):
     """A machine's answer with every value of the kind it must be, so that nothing odd gets into the state."""
     setup = r["setup"]
-    return {"slots": min(4096, max(0, int(r["slots"]))), "cores": float(r["cores"]), "gpus": int(r["gpus"]), "free_gb": float(r["free_gb"]), "idle": float(r["idle"]),
+    cores = float(r["cores"])
+    if not 0 < cores < math.inf:
+        raise ValueError('no usable CPU quota in worker reply')
+    return {"slots": min(4096, max(0, int(r["slots"]))), "cores": cores, "gpus": int(r["gpus"]), "free_gb": float(r["free_gb"]), "idle": float(r["idle"]),
             "queued": [str(u) for u in r["queued"]], "running": [(str(u), float(sec)) for u, sec in r["running"]], "saves": [str(u) for u in r["saves"]],
             "done": [(str(u), int(rc), None if sec is None else float(sec)) for u, rc, sec in r["done"]],
             "setup": setup and {"rc": None if setup["rc"] is None else int(setup["rc"]), "tail": str(setup["tail"])[-1500:]}}
@@ -961,6 +1022,8 @@ class Keeper:
                     task["cmd"] = prefix + task["cmd"]
             if self.spec.get("setup"):
                 ask["setup"] = {"id": self.spec["digest"], "script": self.spec["setup"]}
+                if self.spec.get('min_cores') and not m.get('was_ready') and m['model'] != '?':
+                    ask['setup']['min_cores'] = self.spec['min_cores']
             self.visits[k] = self.busy.submit(self.visit, k, ask, self.spec["digest"], self.units, self.spec.get("kit"))
 
     def hear(self, k, m, reply):
@@ -997,12 +1060,12 @@ class Keeper:
         if m["phase"] == "ready":
             return
         # model "?" was taken back after a lost state file: its amount is a guess, and a unit may be running on it
-        minimum = m["amount"] / 2
-        if (self.spec.get("list") or {}).get("split"):
-            minimum = max(minimum, self.spec["per"]["cores"])
-        if not self.spec.get("gpu") and not m.get("was_ready") and m["model"] != "?" and reply["cores"] < minimum:
-            # 2026-12-29: one sold as 128 threads was capped at 2.56, and a list went on with two units at a time for $1.03 an hour
-            return self.dud(k, f"it gives {reply['cores']:g} of the {m['amount']:g} threads it is sold with")
+        if not m.get('was_ready') and m['model'] != '?':
+            advertised = m.get('advertised_cores', m['amount'])
+            if m.get('cpu_shape') and not m.get('setup_since'):
+                remember_cpu(m['cpu_shape'], advertised, m['cores'])
+            if reply['cores'] < minimum_cores(self.spec, m['amount']):
+                return self.dud(k, f"it gives {reply['cores']:g} of the {advertised:g} threads it is sold with")
         if setup and setup["rc"] is None:
             m["setup_since"] = m.get("setup_since") or t
         elif setup and setup["rc"] != 0 and m.get("was_ready") and not self.spec.get("once"):
@@ -1141,7 +1204,8 @@ class Keeper:
                 self.log(f"{self.alias(k)} was stopped by {self.spec['venue']}" + (": no balance" if broke is not None else ""))
             elif m["phase"] == "cut":
                 if m.get("listed") != "stopped":
-                    m.update(phase="booting", asked=t, called=0, was_ready=True, stuck=None, worth=False)
+                    # A provider can stop a machine before its first capacity check.
+                    m.update(phase="booting", asked=t, called=0, stuck=None, worth=False)
                 elif broke is not None:
                     m["cut"] = t
                 elif dry and not m.get("holds") and not m.get("hushed"):
@@ -1326,8 +1390,17 @@ class Keeper:
             offers, errors = [], [f"{type(exc).__name__}: {exc}"]
         # Azure's list prices do not move, but its regions differ by up to twice: past the cheap one, the next is still credit well spent
         most = self.spec.get("max_price") or self.st.get("first_price", math.inf) * (2 if self.spec.get("venue") == "azure" else 1.5)
-        open_ = [o for o in offers if max(self.st["banned"].get(o["host"], 0), self.st["banned"].get(o["where"], 0)) < t and o["usd_h"] / o["amount"] <= most]
-        open_.sort(key=lambda o: (o["usd_h"] + o.get("extra", 0)) / o["amount"] / self.speed(o))
+        open_ = [o for o in offers if max(self.st["banned"].get(o["host"], 0), self.st["banned"].get(o["where"], 0)) < t and o["usd_h"] / o.get("usable", o["amount"]) <= most]
+        def unit_price(o):
+            usable = o.get("usable", o["amount"])
+            per = (self.spec.get("per") or {}).get("cores")
+            if per and self.pending:
+                # As in runner.slots: a fraction short of a second share still runs just one unit.
+                slots = max(1, int(usable / per + 1e-9))
+                usable = min(usable, per * min(slots, len(self.pending)))
+            return (o["usd_h"] + o.get("extra", 0)) / usable / self.speed(o)
+
+        open_.sort(key=unit_price)
         picked, hosts = [], set()
         whole = sorted(open_, key=lambda o: o["usd_h"])  # only bigger ones left: the cheapest machine, not the cheapest card on it
         with self.vendor.room() as (room, new):
@@ -1359,6 +1432,7 @@ class Keeper:
             k = str(self.st["next"])
             self.st["next"] += 1
             self.machines[k] = {"phase": "buying", "nonce": o["nonce"], "asked": time.time(), "expires": int(t) + LEASE, "probe": probe,
+                                "cpu_shape": o.get("cpu_shape"), "advertised_cores": o.get("advertised_cores", o["amount"]),
                                 **{f: o[f] for f in ("model", "amount", "usd_h", "host", "where")}}
             asks.append((k, o))
         self.save()
@@ -1723,6 +1797,12 @@ def wanted(args, old, name):
         raise pool.UsageError(f"no set called {name} is running, so say what it is made of: --gpu RTX_5090 --count 8, or --cores 256")
     if fresh:
         spec = {"name": name, "uid": secrets.token_hex(3), "created": int(time.time()), "setup": None, "kit": None}
+    # A GPU set counts cards, so --cores alongside --gpu is a floor per new host.
+    # Never promise a new floor on a running set or evict a host to enforce one.
+    if args.cores and (args.gpu or spec.get('gpu')):
+        if not args.gpu or (not fresh and args.cores != spec.get('min_cores')):
+            raise pool.UsageError('use another set name to change the CPU requirement on a GPU set')
+        spec['min_cores'] = args.cores
     if args.gpu:
         names = []
         for one in args.gpu.split(","):
@@ -1842,6 +1922,7 @@ def spare(name, spec):
             if other == name or st.get("state") != "ready" or bool(theirs.get("gpu")) != bool(spec["gpu"]) or time.time() - st["at"] > 120:
                 continue
             free = [m for m in st["machines"].values() if m["phase"] == "ready" and m.get("idle", 0) > 60 and m["amount"] >= spec["at_least"]
+                    and m.get('cores', 0) >= spec.get('min_cores', 0)
                     and (not spec["gpu"] or m["model"] in [g.replace("_", " ") for g in spec["gpu"]])]
             if free:
                 found.append(f"compute-pool: {other} (owner {theirs['owner']}) has {len(free)} idle: {free[0]['amount']}x {free[0]['model']}. If it is "

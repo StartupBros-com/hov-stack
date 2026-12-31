@@ -416,7 +416,8 @@ def sync():
         os.makedirs(at(folder), exist_ok=True)
     if "conf" in ask:
         write(at("conf.json"), json.dumps(ask["conf"]))
-    if "setup" in ask and read(at("setup.id")) != ask["setup"]["id"]:
+    n_cores = cores()
+    if "setup" in ask and n_cores >= ask["setup"].get("min_cores", 0) and read(at("setup.id")) != ask["setup"]["id"]:
         kill(at("setup"))
         shutil.rmtree(at("setup"), ignore_errors=True)
         write(at("setup.sh"), ask["setup"]["script"])
@@ -443,7 +444,7 @@ def sync():
         with open(at("serve.log"), "a") as log:
             subprocess.Popen([sys.executable, os.path.abspath(__file__), "serve"], stdin=subprocess.DEVNULL, stdout=log,
                              stderr=log, start_new_session=True, cwd=POOL)
-    now, n_gpus, n_cores = time.time(), len(gpus()), cores()
+    now, n_gpus = time.time(), len(gpus())
     rc = (read(at("setup.rc")) or "").strip()
     done = []
     for uid in names("done"):
@@ -452,7 +453,7 @@ def sync():
     running = [[uid, round(now - (load(at("work", uid, "unit.json"), {}).get("began") or now), 1)] for uid in names("work")]
     disk = os.statvfs(POOL)
     print(json.dumps({
-        "cores": round(n_cores, 2), "gpus": n_gpus, "slots": slots(load(at("conf.json"), {}), n_gpus, n_cores),
+        "cores": n_cores, "gpus": n_gpus, "slots": slots(load(at("conf.json"), {}), n_gpus, n_cores),
         "queued": [n.split(".", 1)[1] for n in names("queue")], "running": running, "done": done,
         "saves": [uid for uid, _ in running if os.path.exists(at("work", uid, "save"))],
         "idle": 0 if idle else round(age("busy")), "free_gb": round(disk.f_bavail * disk.f_frsize / 1e9, 1),

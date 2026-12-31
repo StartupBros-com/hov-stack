@@ -1,0 +1,41 @@
+#!/bin/sh
+# recall: search this session's full transcript. The program is lib/recall.py; this finds a Python for it.
+# `recall --python` only says whether there is one.
+here=$0
+while [ -L "$here" ]; do
+  to=$(readlink "$here")
+  case $to in /*) here=$to ;; *) here=${here%/*}/$to ;; esac
+done
+lib=$(CDPATH='' cd "${here%/*}/../lib" && pwd) || exit 2
+python=
+for name in python3 python; do
+  found=$(command -v "$name") || continue
+  # A Mac without the developer tools has a python3 that only opens an install window.
+  if [ "$found" = /usr/bin/python3 ] && [ "$(uname)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then continue; fi
+  # Windows can have one that only opens the Store.
+  "$found" -c 'import sys; sys.exit(sys.version_info < (3, 8))' >/dev/null 2>&1 || continue
+  python=$found
+  break
+done
+if [ -z "$python" ]; then
+  echo "recall: needs Python 3.8 or later, and found none on PATH" >&2
+  exit 2
+fi
+[ "$*" != --python ] || exit 0
+# Git Bash would hand a search word like /srv/x to Windows as C:/Program Files/Git/srv/x, so only real paths are converted.
+if command -v cygpath >/dev/null 2>&1; then
+  lib=$(cygpath -m "$lib")
+  export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+  left=$#
+  last=
+  while [ "$left" -gt 0 ]; do
+    arg=$1
+    shift
+    left=$((left - 1))
+    case $last in --transcript) arg=$(cygpath -m "$arg") ;; esac
+    case $arg in --transcript=*) arg=--transcript=$(cygpath -m "${arg#*=}") ;; esac
+    last=$arg
+    set -- "$@" "$arg"
+  done
+fi
+exec "$python" -X utf8 -IB "$lib/recall.py" "$@"

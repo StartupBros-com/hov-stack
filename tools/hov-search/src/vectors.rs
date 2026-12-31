@@ -1126,19 +1126,41 @@ pub struct EmbedCall<'a> {
     pub max_retries: usize,
 }
 
-/// Call either an OpenAI-compatible `/v1/embeddings` endpoint or Google Gemini
-/// `embedContent` / `batchEmbedContents` with automatic HTTP 429 retry/backoff.
-pub fn embed_batch(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
-    if inputs.is_empty() {
-        return Ok(Vec::new());
-    }
-    match call.provider {
-        EmbedProvider::OpenAi => embed_openai(call, inputs),
-        EmbedProvider::Gemini => embed_gemini(call, inputs),
+/// The model name kept with the vectors: the name to ask for and, when the server says which model
+/// answers to it, that one in brackets, as in `local-embed (bge-m3)`. A LiteLLM gateway says so.
+/// The name alone would hide a gateway that starts serving another model under it.
+pub fn model_label(asked: &str, served: Option<&str>) -> String {
+    served.map_or_else(|| asked.to_string(), |s| format!("{asked} ({s})"))
+}
+
+/// The two halves of a `model_label`.
+pub fn split_label(label: &str) -> (&str, Option<&str>) {
+    match label.strip_suffix(')').and_then(|l| l.split_once(" (")) {
+        Some((asked, served)) => (asked, Some(served)),
+        None => (label, None),
     }
 }
 
-fn embed_openai(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>, String> {
+#[derive(Debug)]
+pub struct Embedded {
+    pub vectors: Vec<Vec<f32>>,
+    /// The model behind the name asked for, when the server says.
+    pub served: Option<String>,
+}
+
+/// Call either an OpenAI-compatible `/v1/embeddings` endpoint or Google Gemini
+/// `embedContent` / `batchEmbedContents` with automatic HTTP 429 retry/backoff.
+pub fn embed_batch(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Embedded, String> {
+    if inputs.is_empty() {
+        return Ok(Embedded { vectors: Vec::new(), served: None });
+    }
+    match call.provider {
+        EmbedProvider::OpenAi => embed_openai(call, inputs),
+        EmbedProvider::Gemini => embed_gemini(call, inputs).map(|vectors| Embedded { vectors, served: None }),
+    }
+}
+
+fn embed_openai(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Embedded, String> {
     let agent = shared_http_agent();
     let timeout = Duration::from_secs(call.timeout_secs);
     let body = serde_json::json!({
@@ -1161,6 +1183,12 @@ fn embed_openai(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
         }
         match req.send_json(&body) {
             Ok(mut resp) => {
+                // `provider/model`; the reply's own `model` field only repeats the name asked for.
+                let served = resp
+                    .headers()
+                    .get("x-litellm-model-name")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.split_once('/').map_or(v, |(_, model)| model).to_string());
                 let mut parsed: OpenAiEmbedResp = resp
                     .body_mut()
                     .with_config()
@@ -1177,7 +1205,8 @@ fn embed_openai(call: &EmbedCall<'_>, inputs: &[String]) -> Result<Vec<Vec<f32>>
                 if parsed.data.iter().all(|d| d.index.is_some()) {
                     parsed.data.sort_by_key(|d| d.index.unwrap_or(0));
                 }
-                return Ok(parsed.data.into_iter().map(|d| d.embedding).collect());
+                let vectors = parsed.data.into_iter().map(|d| d.embedding).collect();
+                return Ok(Embedded { vectors, served });
             }
             Err(ureq::Error::StatusCode(code)) if (code == 429 || code >= 500) && attempt < call.max_retries => {
                 let sleep_s = if code == 429 { 10 + 10 * attempt as u64 } else { 2u64 << attempt.min(4) };
@@ -1359,7 +1388,7 @@ mod tests {
         let padding = " ".repeat(11 * 1024 * 1024);
         let (url, server) = fake_server(vec![(200, format!("{{{padding}\"data\":[{{\"embedding\":[1.0]}}]}}"))]);
         let got = embed_batch(&openai_call(&url), &["a".to_string()]).unwrap();
-        assert_eq!(got, vec![vec![1.0f32]]);
+        assert_eq!(got.vectors, vec![vec![1.0f32]]);
         assert!(server.join().unwrap()[0].contains("authorization: bearer test-key"));
     }
 
@@ -1376,7 +1405,7 @@ mod tests {
         let ok = r#"{"data":[{"embedding":[2.0]}]}"#.to_string();
         let (url, server) = fake_server(vec![(503, "{}".to_string()), (200, ok)]);
         let got = embed_batch(&openai_call(&url), &["a".to_string()]).unwrap();
-        assert_eq!(got, vec![vec![2.0f32]]);
+        assert_eq!(got.vectors, vec![vec![2.0f32]]);
         assert_eq!(server.join().unwrap().len(), 2);
     }
 

@@ -1,0 +1,21 @@
+{
+  "name": "hov-recall",
+  "version": "0.1.0",
+  "description": "After Claude Code compacts a long session, your agent looks up exact details in that session's own transcript instead of guessing. Runs on your machine. Requires Python 3.8 or later.",
+  "author": {
+    "name": "StartupBros / House of Vibe",
+    "url": "https://houseofvibe.ai"
+  },
+  "homepage": "https://houseofvibe.ai",
+  "repository": "https://github.com/StartupBros-com/hov-stack",
+  "license": "MIT",
+  "keywords": [
+    "house-of-vibe",
+    "claude-code",
+    "compaction",
+    "memory",
+    "context",
+    "transcript"
+  ],
+  "hooks": "./hooks/hooks.json"
+}

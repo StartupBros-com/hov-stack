@@ -3,6 +3,7 @@
 
   recall 'export folder' drive     any order, any case; passages with more of the words come first
   recall -u 'never email'          only what the user typed
+  recall -s WORDS                  the same as recall WORDS (see -s below)
   recall -n 20 -w 600 WORDS        more passages, wider passages
 
 Prints short dated passages with known credential shapes masked, never whole records. The transcript is found by CLAUDE_CODE_SESSION_ID;
@@ -24,7 +25,8 @@ PLAIN_KEYS = {"text", "content", "command", "description", "prompt", "file_path"
 NOT_TYPED = ("This session is being continued", "Caveat:", "[Request interrupted", "hov restarted this finished session")
 WEIGHT = {"summary": 0.6, "note": 0.6, "user": 1.15}  # the record outranks a retelling of it
 ECHO_WEIGHT = 0.4  # an earlier lookup and what it printed: copies, never the source
-RUN = r"""(?:\w+=\S*[ \t]+)*(?:timeout[ \t]+\S+[ \t]+)?(?:python3?[ \t]+(?:-\w+[ \t]+)*)?["']?(?:[\w.~${}/-]*/)?recall(?:\.py)?["']?\s"""
+RUN = (r"""(?:\w+=\S*[ \t]+)*(?:timeout[ \t]+\S+[ \t]+)?(?:python3?[ \t]+(?:-\w+[ \t]+)*)?"""
+       r"""(?:"(?:[^"\n]*/)?recall(?:\.py)?"|'(?:[^'\n]*/)?recall(?:\.py)?'|(?:[\w.~${}/@-]*/)?recall(?:\.py)?)\s""")
 RECALL_CALL = re.compile(r"(?:^|[;&|(\n])[ \t]*" + RUN)
 # The whole command is one lookup, so there is nothing else in it to find.
 ONLY_RECALL = re.compile(r"(?:cd\s+\S+\s*&&\s*)?" + RUN + r"""(?:"[^"]*"|'[^']*'|[^"'`;&|<>()\n])*(?:2>(?:&1|/dev/null)\s*)?(?:\|\s*(?:head|tail)[\w\s-]*)?""")
@@ -32,10 +34,13 @@ MAX_HITS_SCANNED = 400  # per block: one huge file dump must not make a lookup s
 
 
 def load_redact():
-    """The archive search's redactor: one list of credential shapes for the repo, not a second one here."""
-    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # the installed command is a symlink
-    name = "session_search_for_recall"
-    spec = importlib.util.spec_from_file_location(name, os.path.join(here, "scripts", "session-search.py"))
+    """The archive search's redactor: one list of credential shapes for the repo. The hov-recall plugin carries it as redact.py."""
+    here = os.path.dirname(os.path.realpath(__file__))  # the installed command is a symlink
+    rules = os.path.join(here, "redact.py")
+    if not os.path.exists(rules):
+        rules = os.path.join(os.path.dirname(here), "scripts", "session-search.py")
+    name = "redact_for_recall"
+    spec = importlib.util.spec_from_file_location(name, rules)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
@@ -65,7 +70,12 @@ def find_transcript(env):
         return None
     root = env.get("CLAUDE_CONFIG_DIR") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".claude")
     # Never "the newest file in this folder": parallel sessions share a folder.
-    return max(glob.glob(os.path.join(glob.escape(root), "projects", "*", sid + ".jsonl")), key=os.path.getmtime, default=None)
+    return by_id(os.path.join(root, "projects"), sid)
+
+
+def by_id(projects, sid):
+    """A session's transcript. Its folder changes when the session moves to another worktree; its name does not."""
+    return max(glob.glob(os.path.join(glob.escape(projects), "*", sid + ".jsonl")), key=os.path.getmtime, default=None)
 
 
 def typed(record, text):
@@ -112,10 +122,58 @@ def content_of(d):
     return content if isinstance(content, list) else [{"type": "text", "text": content}]
 
 
-def blocks(path, terms):
+def holds(path, uuid):
+    if not isinstance(uuid, str) or not re.fullmatch(r"[\w-]{8,64}", uuid):
+        return False
+    with open(path, "rb") as f:
+        for line in f:
+            if uuid.encode() in line and b"isCompactSummary" in line:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and d.get("uuid") == uuid and d.get("isCompactSummary"):
+                    return True
+    return False
+
+
+def forked_from(path):
+    """(parent transcript, when this one left it), or None. A session forked after a compaction starts at the summary, so
+    what was dropped is only in the parent; Claude Code ends each summary with the name of the file it was made from."""
+    with open(path, "rb") as f:
+        for line in f:
+            if b"isCompactSummary" not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(d, dict) or not d.get("isCompactSummary"):
+                continue
+            named = re.findall(r"read the full transcript at: .*?([\w-]{8,64})\.jsonl", "\n".join(leaves(content_of(d))))
+            if not named or not d.get("timestamp"):
+                return None
+            parent = by_id(os.path.dirname(os.path.dirname(os.path.realpath(path))), named[-1])
+            # A summary can quote another session's path. The real parent holds this same record.
+            return (parent, str(d["timestamp"])) if parent and holds(parent, d.get("uuid")) else None
+    return None
+
+
+def history(path):
+    """This transcript, then the ones it was forked from, each with the time after which it is another session's."""
+    files = [(path, None)]
+    while True:
+        parent = forked_from(files[-1][0])
+        if parent is None or os.path.basename(parent[0]) in [os.path.basename(p) for p, _ in files]:
+            return files
+        files.append(parent)
+
+
+def blocks(path, terms, until=None):
     """(line number, time, kind, text, terms found, is a copy) for each block holding a term."""
-    needles = [t.encode() for t in terms] + [b"recall"]  # an earlier lookup has to be seen to know its result is a copy
+    needles = [t.encode() for t in terms] + [b"recall", b"<bash-input>"]  # an earlier lookup has to be seen to know its result is a copy
     lookups = set()
+    typed_lookup = False  # `! recall WORDS`: the command and what it printed are two messages in the user's place
     ascii_only = all(t.isascii() for t in terms)  # the file escapes other characters, so the byte filter would miss them
     with open(path, "rb") as f:
         for n, line in enumerate(f, 1):
@@ -127,7 +185,7 @@ def blocks(path, terms):
                 d = json.loads(line)
             except ValueError:
                 continue  # the last line may be half written
-            if not isinstance(d, dict) or d.get("isSidechain"):
+            if not isinstance(d, dict) or d.get("isSidechain") or (until and str(d.get("timestamp") or "") > until):
                 continue
             for b in content_of(d):
                 if not isinstance(b, dict) or b.get("type") == "thinking":
@@ -135,6 +193,12 @@ def blocks(path, terms):
                 is_call = b.get("type") == "tool_use"
                 given = b.get("input") if is_call else None
                 command = str(given.get("command", "")) if isinstance(given, dict) else ""
+                said = b.get("text") if b.get("type") == "text" and isinstance(b.get("text"), str) else ""
+                if said.startswith("<local-command-caveat>"):
+                    continue
+                if said.startswith("<bash-input>"):
+                    command = said[len("<bash-input>"):].split("</bash-input>")[0]
+                    typed_lookup = bool(RECALL_CALL.search(command))
                 if RECALL_CALL.search(command):
                     lookups.add(str(b.get("id")))
                     if ONLY_RECALL.fullmatch(command.strip()):
@@ -143,7 +207,7 @@ def blocks(path, terms):
                 lowered = lower(text)
                 hit = [t for t in terms if t in lowered]
                 if hit:
-                    copy = str(b.get("id" if is_call else "tool_use_id", "")) in lookups
+                    copy = str(b.get("id" if is_call else "tool_use_id", "")) in lookups or (typed_lookup and said.startswith("<bash-stdout>"))
                     yield n, str(d.get("timestamp") or "")[:16], kind_of(d, b, text), text, hit, copy
 
 
@@ -170,15 +234,18 @@ def best_window(text, hit, weight, width):
     return best, at
 
 
-def search(path, terms, user_only, width):
-    rows = [r for r in blocks(path, terms) if not user_only or r[2] == "user"]
+def search(files, terms, user_only, width):
+    rows = []
+    for age, (path, until) in enumerate(files):
+        name = f" of {os.path.basename(path)}" if age else ""
+        rows += [((-age, r[0], name), *r[1:]) for r in blocks(path, terms, until) if not user_only or r[2] == "user"]
     freq = {t: sum(t in r[4] for r in rows) for t in terms}
     weight = {t: math.log(1 + len(rows) / (1 + freq[t])) for t in terms}
     ranked = []
-    for n, when, kind, text, hit, copy in rows:
+    for at, when, kind, text, hit, copy in rows:
         best, _ = best_window(text, hit, weight, width)
-        ranked.append((best * (ECHO_WEIGHT if copy else WEIGHT.get(kind, 1)), n, when, kind, text, hit))
-    return sorted(ranked, key=lambda r: (-r[0], -r[1])), weight
+        ranked.append((best * (ECHO_WEIGHT if copy else WEIGHT.get(kind, 1)), at, when, kind, text, hit))
+    return sorted(ranked, key=lambda r: r[:2], reverse=True), weight
 
 
 def passage(text, hit, weight, width, redact):
@@ -193,6 +260,8 @@ def passage(text, hit, weight, width, redact):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="recall", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("words", nargs="+")
+    # Asked about `recall drive x`, Claude Code offers to allow only `recall drive *`; with a flag first, every `recall *`.
+    p.add_argument("-s", "--search", action="store_true", help="everything in the session, as without it; one approval then covers every lookup")
     p.add_argument("-u", "--user", action="store_true", help="only messages the user typed")
     p.add_argument("-n", type=int, default=8, help="passages to print (default 8)")
     p.add_argument("-w", type=int, default=320, help="characters in a passage (default 320)")
@@ -208,17 +277,17 @@ def main(argv=None):
     try:
         redact = load_redact()
     except (AssertionError, ImportError, OSError, RuntimeError, SyntaxError, AttributeError) as e:
-        print(f"recall: cannot mask credentials, so nothing is shown ({e}); run ./setup in hov-stack", file=sys.stderr)
+        print(f"recall: cannot mask credentials, so nothing is shown ({e}); install recall again", file=sys.stderr)
         return 2
     width = max(40, a.w)
-    found, weight = search(path, terms, a.user, width)
+    found, weight = search(history(path), terms, a.user, width)
     shown, seen = 0, set()
-    for _, n, when, kind, text, hit in found:
+    for _, (_, n, name), when, kind, text, hit in found:
         out = passage(text, hit, weight, width, redact)
         if not out or out[:120] in seen:
             continue
         seen.add(out[:120])
-        print(f"[{when} {kind}, line {n}] {out}")
+        print(f"[{when} {kind}, line {n}{name}] {out}")
         shown += 1
         if shown >= a.n:
             break
