@@ -4423,7 +4423,7 @@ def _set_parsers(sub):
         g = s.add_argument_group("the machines", "asked for once; a second `up` or `each` may leave them out or change them")
         g.add_argument("--gpu", metavar="CARD", help="one or more cards, such as RTX_5090,RTX_4090; the cheapest for the work is bought")
         g.add_argument("--count", type=_positive_int, metavar="N", help="with --gpu: cards in all (default 1)")
-        g.add_argument("--cores", type=_positive_int, metavar="N", help="CPU threads in all, over as many machines as is cheapest")
+        g.add_argument("--cores", type=_positive_int, metavar="N", help="CPU threads in all; with --gpu, minimum usable CPU threads per new machine")
         g.add_argument("--at-least", dest="at_least", type=_positive_int, metavar="N", help="cards or threads each machine must have (default 1 card, or 16 threads)")
         g.add_argument("--mem", type=_positive_float, metavar="GB", help="memory each machine must have")
         g.add_argument("--gpu-mem", dest="gpu_mem", type=_positive_float, metavar="GB", help="memory each card must have")

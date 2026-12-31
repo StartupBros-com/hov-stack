@@ -78,6 +78,7 @@ VASTAI = textwrap.dedent('''\
             save(); print("Read timed out", file=sys.stderr); sys.exit(1)
         else:
             iid = make(offer, opt("--label"))
+            if how == "cut": w["machines"][iid].update(actual_status="exited", cur_state="exited", intended_status="stopped")
             if how == "twice": make(offer, opt("--label"))
             save()
             if how == "lost": print("Read timed out", file=sys.stderr); sys.exit(1)
@@ -417,6 +418,40 @@ class Sets(unittest.TestCase):
         self.assertEqual([c[3] for c in self.calls("create", "instance")], ["1", "2"])
         self.assertIn("it gives 2.56 of the 8 threads it is sold with", self.log())
         self.assertEqual(self.state()["machines"], {})
+
+    def test_gpu_host_cut_before_first_sync_still_needs_a_cpu_check(self):
+        self.world(offers=[gpu(1, .08, really=2.999), gpu(2, .12)], create=['cut'])
+        self.cli('up', 's', '--gpu', 'RTX_5090', '--cores', '3', '--idle', 'off', '--setup', 'true')
+        self.assertTrue(self.calls('start', 'instance'))
+        self.assertFalse((self.dir / 'hosts/h500/.pool/setup.sh').exists())
+        self.assertEqual(self.having('ready')[0]['id'], '501')
+        self.cli('down', 's')
+
+    def test_cores_alone_cannot_turn_an_active_gpu_set_into_cpu_machines(self):
+        self.cli('up', 's', '--gpu', 'RTX_5090', '--idle', 'off')
+        self.assertIn('another set name', self.cli('up', 's', '--cores', '3', ok=2))
+        self.assertEqual(len(self.calls('create', 'instance')), 1)
+        self.cli('down', 's')
+
+    def test_gpu_sets_require_the_cpu_share_on_each_new_host(self):
+        small = gpu(1, .08, cpu_cores_effective=2)
+        short = gpu(2, .10, really=2.999)
+        fit = gpu(3, .12, really=3)
+        self.world(offers=[small, short, fit])
+        ask = ['--gpu', 'RTX_5090', '--cores', '3']
+        self.cli('up', 's', *ask, '--idle', 'off', '--setup', 'touch "$HOSTDIR/prepared"')
+        self.assertEqual([c[3] for c in self.calls('create', 'instance')], ['2', '3'])
+        self.assertIn('cpu_cores_effective>=3', ' '.join(self.calls('search', 'offers')[0][1:]))
+        self.assertFalse((self.dir / 'hosts/h500/.pool/setup.sh').exists())
+        self.assertTrue((self.dir / 'hosts/h501/prepared').exists())
+        self.assertEqual(self.having('ready')[0]['cores'], 3)
+        self.assertIn('another set name', self.cli('up', 's', '--gpu', 'RTX_5090', '--cores', '4', ok=2))
+        self.assertEqual(self.having('ready')[0]['id'], '501')
+        self.cli('down', 's')
+        self.world(offers=[short | {'id': 4}, fit])
+        self.cli('each', 'warm', self.units(1), *ask, '--', 'true')
+        self.assertEqual([c[3] for c in self.calls('create', 'instance')], ['2', '3', '3'])
+        self.assertEqual(self.world()['machines'], {})
 
     def test_measured_capacity_survives_new_offer_ids_but_not_new_shapes(self):
         # The real runner also observes process affinity. Four CPUs fit the CI runner.
