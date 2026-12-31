@@ -148,8 +148,8 @@ function ours(dir, file, cwd) {
   const above = /^(.*)[\\/]\.claude[\\/]skills[\\/]/.exec(at);
   const of = above && real(above[1]);
   for (const root of [cwd, process.env.CLAUDE_PROJECT_DIR].filter((d) => typeof d === 'string' && path.isAbsolute(d)).map(real)) {
-    // A chat opened in the home folder is not working on everything in it, nor on what a project there links to.
-    const wide = root === real(os.homedir()) || root === path.parse(root).root;
+    // A chat opened in the home folder, or above it, is not working on everything in it, nor on what a project there links to.
+    const wide = within(root, real(os.homedir()));
     if (!wide && within(root, file)) return true;
     if (wide && above && of !== path.resolve(above[1])) continue;
     // A chat also gets the skills of the folders above the one it works in, and of those below when it goes there.

@@ -4,4 +4,4 @@
 
 ## Details
 
-A cloned project could have used such a link to put a private file into the chat without a permission prompt. This affects 0.25.0, where the note came with a reload and after a compaction. The hook now shows lines only from a `SKILL.md` among your own skills and plugins, or one that really lies in the project; for any other it names the path, so your permission rules decide whether Claude may read it. A pipe, a device, a huge file or a page made to be slow to compare can no longer hold up a step.
+A cloned project could have used such a link to put a private file into the chat without a permission prompt. This affects a `./setup` checkout updated on 2026-12-31 (UTC) before this fix. The next update brings it, and no plugin was published with it. The hook now shows lines only from a `SKILL.md` among your own skills and plugins, or one that really lies in the project or in a folder above it; for any other it names the path, so your permission rules decide whether Claude may read it. A pipe, a device, a huge file or a page made to be slow to compare can no longer hold up a step.

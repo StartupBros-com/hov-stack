@@ -166,6 +166,7 @@ test('skill-refresh: a project shows the lines of its own files, and only names 
       named(asked(at('project', '.claude', 'skills', 'out'), at()), 'the home folder is not one project');
       fs.symlinkSync('../other', at('project', 'l'));
       named(asked(at('project', 'l', '.claude', 'skills', 'probe'), at()), 'nor is what a project in it links to');
+      named(asked(at('project', '.claude', 'skills', 'out'), w.root), 'nor is the folder above it');
     }
   } finally { process.env.HOME = home; }
   const link = at('project', '.claude', 'skills', 'folder');
