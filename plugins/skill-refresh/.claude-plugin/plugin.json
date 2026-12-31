@@ -1,6 +1,6 @@
 {
   "name": "skill-refresh",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Edit a skill, and the Claude Code chats that are already using it get the changed lines instead of following the old version. Runs on your machine. Requires Node.js 18 or later.",
   "author": {
     "name": "StartupBros / House of Vibe",

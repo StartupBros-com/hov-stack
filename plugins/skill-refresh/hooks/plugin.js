@@ -15,7 +15,7 @@ try {
   settings = fs.readFileSync(path.join(home, 'settings.json'), 'utf8');
 } catch (e) {}
 if (settings.includes('/PostToolUse/skill-watch.js')) process.exit(0);
-// hov-stack 0.25 speaks at a load and after a compaction, and not between. What it says there is only noted here.
+// A hov-stack checkout from before #2194 speaks at a load and after a compaction, and not between. What it says there is only noted here.
 const noted = process.argv[2] !== 'watch' && settings.includes('/SessionStart/compact-skills.js');
 
 const { readStdinCapped, DEFAULT_MAX_STDIN_CHARS } = require('../lib/stdin-read');

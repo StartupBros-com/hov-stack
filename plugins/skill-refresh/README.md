@@ -57,6 +57,7 @@ What to know about those numbers:
 - It cannot reach a command the chat is already writing when you save. The step after that hears of it.
 - It speaks to the main chat. A subagent that loaded a skill of its own is not told.
 - It watches `SKILL.md`, not the other files in a skill's folder.
+- It shows lines only from a `SKILL.md` among your own skills and plugins, or one that really lies in the project you have open or in a folder above it, where Claude Code looks for skills too. For any other, such as a link in a cloned project that leads to a private file, the chat gets the path only, and your permission rules decide whether Claude may read it. The same goes for a skill you load from another folder with `--add-dir` or `--plugin-dir`.
 - We have run it on Linux. It is plain `sh` and Node, but nobody has tried it on macOS or Windows yet.
 
 ## Remove it
