@@ -270,13 +270,13 @@
         "source": "git-subdir",
         "url": "https://github.com/StartupBros-com/hov-stack.git",
         "path": "plugins/hov",
-        "sha": "a36a79003f671cbe8ed0c939e10acf8fff34b703"
+        "sha": "8a03e6831c6ae74864e513084e3abe11f95f5356"
       },
       "description": "Fleet mailbox for coding agents. A per-host SQLite mailbox with FTS5 search, a stdlib-only CLI (send, inbox, thread, search, ls), hooks that deliver mail into Claude Code sessions as hook context text at the next prompt or tool call and wake a session idle at its prompt when direct mail arrives, an outbound ssh link that carries mail between hosts store-and-forward, and an MCP server plus a count-only notifier for agents without a Claude Code hook (Codex, oh-my-pi). Mail changes what a session reads, never what it may do.",
       "metadata": {
-        "version": "0.3.2",
-        "releaseId": 501574103,
-        "releaseTag": "hov--v0.3.2"
+        "version": "0.3.3",
+        "releaseId": 504893695,
+        "releaseTag": "hov--v0.3.3"
       },
       "card": {
         "tagline": "Claude Code plugin \u00b7 macOS, Linux, WSL \u00b7 needs Python 3.9+ \u00b7 auto-updates",
@@ -350,11 +350,11 @@
         "releaseTag": "hov-recall--v0.1.0"
       },
       "card": {
-        "tagline": "Claude Code plugin · one hook, one command · needs Python 3.8+ · auto-updates",
+        "tagline": "Claude Code plugin \u00b7 one hook, one command \u00b7 needs Python 3.8+ \u00b7 auto-updates",
         "rows": [
-          "🔎 **Your agent looks it up instead of guessing** · after a compaction, it finds the exact path, link or ID in that session's own transcript",
-          "📊 **34 of 49 right without it, 49 of 49 with it** · Claude Opus 5.6, on details real compactions had dropped from our own sessions",
-          "🔒 **The search runs on your machine** · it looks in the session you are in, and hides the passwords and keys it recognises"
+          "\ud83d\udd0e **Your agent looks it up instead of guessing** \u00b7 after a compaction, it finds the exact path, link or ID in that session's own transcript",
+          "\ud83d\udcca **34 of 49 right without it, 49 of 49 with it** \u00b7 Claude Opus 5.6, on details real compactions had dropped from our own sessions",
+          "\ud83d\udd12 **The search runs on your machine** \u00b7 it looks in the session you are in, and hides the passwords and keys it recognises"
         ],
         "run": "Then keep working. It speaks up only after a compaction"
       }
