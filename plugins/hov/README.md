@@ -50,6 +50,8 @@ State: `$HOV_STATE_DIR`, else `$XDG_STATE_HOME/hov`, else `~/.local/state/hov`. 
 
 ## What the hook does, and does not do
 
+`PostToolUse` and `UserPromptSubmit` run `scripts/hov-hook.py`. It reads the same standalone `scripts/hov` as the CLI, but skips compiling definitions those two commands cannot reach. If the script differs from the indexed version, the launcher runs the full script instead. It chooses once, before opening the mailbox. After editing `scripts/hov`, run `python3 -I tests/test_hook_source.py --update` from this plugin directory and commit the updated index with your change.
+
 - Returns `{"hookSpecificOutput": {"hookEventName": ..., "additionalContext": ...}}` and nothing else. Never `permissionDecision`, `decision` or `continue`. `tests/test_hov.py` asserts the key set.
 - Frames mail as untrusted peer text, caps bodies at 4,000 characters, removes slash-command-shaped lines and neutralises `<hov-mail>` tags inside a body. Every identity field it shows (host, name, id, thread id) passes a filter that replaces control characters (C0, C1 and DEL), line and paragraph separators, the text-direction embedding, override and isolate characters (U+202A to U+202E, U+2066 to U+2069) and angle brackets, so no row can close the frame or place text outside it, and the reply hint is shell-quoted. The hint names the first message that wants an answer; a block holding only `status` or `low` mail carries no reply hint and says no reply is expected. The same fields are validated on `hov send` and on every row that arrives over a link.
 - In a session whose hook stdin says `permission_mode: bypassPermissions`, injects sender and count only; the body arrives through `hov inbox`.
