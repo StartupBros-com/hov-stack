@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The recall plugin is bin/recall.py with the harness's own credential rules, and nothing in it has fallen behind.
+"""The hov-recall plugin is bin/recall.py with the harness's own credential rules, and nothing in it has fallen behind.
 
-  python3 tests/recall-plugin.test.py --write     bring the plugin's two copied files up to date"""
+  python3 tests/hov-recall-plugin.test.py --write     bring the plugin's two copied files up to date"""
 import os
 import re
 import subprocess
@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = ROOT / "plugins" / "recall"
-HEAD = '''"""The credential shapes recall masks. Written by tests/recall-plugin.test.py --write; do not edit.
+PLUGIN = ROOT / "plugins" / "hov-recall"
+HEAD = '''"""The credential shapes recall masks. Written by tests/hov-recall-plugin.test.py --write; do not edit.
 
 The first part is from bin/papercut.py and the rest from scripts/session-search.py, in the hov-stack repo."""
 from __future__ import annotations
@@ -48,7 +48,7 @@ def copies():
 class RecallPlugin(unittest.TestCase):
     def test_the_copies_are_current(self):
         for name, text in copies().items():
-            self.assertTrue((PLUGIN / name).read_text() == text, f"plugins/recall/{name} is behind. Run: python3 tests/recall-plugin.test.py --write")
+            self.assertTrue((PLUGIN / name).read_text() == text, f"plugins/hov-recall/{name} is behind. Run: python3 tests/hov-recall-plugin.test.py --write")
 
     def test_the_harness_suite_passes_on_the_plugin(self):
         r = subprocess.run([sys.executable, "-B", str(ROOT / "tests" / "recall.test.py")], check=False, capture_output=True, text=True,

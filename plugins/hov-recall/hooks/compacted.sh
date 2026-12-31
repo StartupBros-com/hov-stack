@@ -7,7 +7,7 @@
 
 root=$(CDPATH='' cd "${0%/*}/.." && pwd) || exit 0
 if ! sh "$root/bin/recall" --python 2>/dev/null; then
-  echo '{"systemMessage": "The recall plugin needs Python 3.8 or later and found none, so your agent cannot look up what this compaction dropped."}'
+  echo '{"systemMessage": "The hov-recall plugin needs Python 3.8 or later and found none, so your agent cannot look up what this compaction dropped."}'
   exit 0
 fi
 # A plugin's commands come last on PATH, so another program called recall would win.

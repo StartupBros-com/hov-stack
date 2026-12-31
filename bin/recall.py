@@ -34,7 +34,7 @@ MAX_HITS_SCANNED = 400  # per block: one huge file dump must not make a lookup s
 
 
 def load_redact():
-    """The archive search's redactor: one list of credential shapes for the repo. The recall plugin carries it as redact.py."""
+    """The archive search's redactor: one list of credential shapes for the repo. The hov-recall plugin carries it as redact.py."""
     here = os.path.dirname(os.path.realpath(__file__))  # the installed command is a symlink
     rules = os.path.join(here, "redact.py")
     if not os.path.exists(rules):
