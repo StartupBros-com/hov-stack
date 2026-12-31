@@ -373,7 +373,7 @@ class HookCommandsWithoutPython(unittest.TestCase):
 
     def test_with_python3_on_path_each_command_still_runs_hov_hook_with_its_input(self):
         """A stub `python3` that prints its arguments and then its stdin shows the guarded command still hands the
-        event to `python3 -I <root>/scripts/hov hook <Event>` and passes the hook payload through."""
+        event to its isolated Python entry point and passes the hook payload through."""
         bindir = self.tmp / "bin"
         bindir.mkdir()
         stub = bindir / "python3"
@@ -383,7 +383,8 @@ class HookCommandsWithoutPython(unittest.TestCase):
             with self.subTest(event=event):
                 res = self.run_hook(event, bindir, stdin='{"payload": 1}')
                 self.assertEqual((res.returncode, res.stderr), (0, ""))
-                self.assertEqual(res.stdout, "\n".join(["-I", str(self.ROOT / "scripts" / "hov"), "hook", event])
+                entry = "hov" if event == "SessionStart" else "hov-hook.py"
+                self.assertEqual(res.stdout, "\n".join(["-I", str(self.ROOT / "scripts" / entry), "hook", event])
                                  + '\n{"payload": 1}')
 
 

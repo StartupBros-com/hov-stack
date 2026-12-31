@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
 test -x scripts/hov || { echo "scripts/hov is not executable" >&2; exit 1; }
 test ! -e bin || { echo "top-level bin/ is rejected by claude.ai plugin distribution" >&2; exit 1; }
-python3 -I -m py_compile scripts/hov scripts/observe.py scripts/checks.py
+python3 -I -m py_compile scripts/hov scripts/hov-hook.py scripts/observe.py scripts/checks.py
 python3 -I - <<'EOF'
 import json, os, re, sys
 h = json.load(open("hooks/hooks.json"))
@@ -48,7 +48,7 @@ assert m["version"] == open("VERSION").read().strip(), (m["version"], open("VERS
 print("hooks.json and plugin.json ok")
 import ast
 mods = set()
-for path in ("scripts/hov", "scripts/observe.py", "scripts/checks.py"):
+for path in ("scripts/hov", "scripts/hov-hook.py", "scripts/observe.py", "scripts/checks.py"):
     for n in ast.walk(ast.parse(open(path).read())):
         if isinstance(n, ast.Import):
             mods.update(a.name.split(".")[0] for a in n.names)
