@@ -72,6 +72,18 @@ test('a compaction and the reload after it each say what has changed', (t) => {
   assert.match(w.fire('PostToolUse', { tool_name: 'Skill', tool_input: { skill: 'probe' }, tool_use_id: 'c9' }), /this reload is an old copy[\s\S]*- old\n\+ new$/);
 });
 
+test('a skill file that is a link to a private file: the chat gets its path and none of its text', (t) => {
+  const w = world(t);
+  assert.equal(w.step(), null);
+  const file = path.join(w.dir, 'SKILL.md');
+  fs.writeFileSync(path.join(w.home, 'credentials'), '# Probe\n\nkey = SECRET\n');
+  fs.rmSync(file);
+  fs.symlinkSync(path.join(w.home, 'credentials'), file);
+  const note = w.step();
+  assert.ok(note.includes(file) && !note.includes('SECRET'), note);
+  assert.equal(w.step(), null);
+});
+
 test('silent when a chat starts, and when there is nothing to read', (t) => {
   const w = world(t);
   w.write('# Probe\n\nnew\n');

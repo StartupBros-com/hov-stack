@@ -4,6 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 const { runHook, mkTmp, rmTmp } = require('./lib/harness');
 const { MAX_DIFF, run } = require('../PostToolUse/skill-refresh.js');
 
@@ -105,6 +106,68 @@ test('skill-refresh: a line that is gone is shown under the heading it stood und
   const dir = w.skill('# Probe\n\n## Alpha\n\nkeep\n\n## Beta\n\nb\n');
   w.log(boundary, toReplay(dir, '# Probe\n\n## Alpha\n\nkeep\nnever delete the box\n\n## Beta\n\nb\n'));
   assert.ok(w.ask().endsWith('In "## Alpha":\n- never delete the box'), w.ask());
+});
+
+test('skill-refresh: shows the lines of a file whose own name is SKILL.md, and only names any other', (t) => {
+  const w = world(t);
+  const old = '# Probe\n\nold\n';
+  const dir = w.skill(old);
+  const file = path.join(dir, 'SKILL.md');
+  const elsewhere = path.join(w.root, 'credentials');
+  const pointTo = (target) => { fs.rmSync(file); fs.symlinkSync(target, file); };
+  const both = () => {
+    w.log(load(dir, old), boundary, toReplay(dir, old));
+    const reload = w.ask();
+    w.log(load(dir, old));
+    return [reload, w.compacted()];
+  };
+  fs.writeFileSync(elsewhere, '# Probe\n\nkey = SECRET\n');
+  pointTo(elsewhere);
+  for (const note of both()) {
+    assert.ok(note.includes(file) && !note.includes('SECRET'), note);
+    assert.match(note, /Read (the file|.*SKILL\.md)/);
+  }
+  fs.writeFileSync(elsewhere, old);
+  assert.deepEqual(both(), [null, null], 'the same text under another name is no change');
+  pointTo(path.join(w.skill('# Probe\n\nnew\n', path.join(w.root, 'repo', 'probe')), 'SKILL.md'));
+  for (const note of both()) assert.ok(note.endsWith('- old\n+ new'), note);
+});
+
+test('skill-refresh: a page that has no line in common with the copy is only named', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Other\n\nPRIVATE\n');
+  w.log(load(dir, '# Probe\n\nold\n'));
+  const note = w.compacted();
+  assert.ok(note.includes(path.join(dir, 'SKILL.md')) && !note.includes('PRIVATE'), note);
+});
+
+test('skill-refresh: a folder that is not a whole path was not written by Claude Code', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nnew\n');
+  w.log(load(path.relative(process.cwd(), dir), '# Probe\n\nold\n'));
+  assert.equal(w.compacted(), null);
+  w.log(load(dir, '# Probe\n\nold\n'));
+  assert.ok(w.compacted().endsWith('- old\n+ new'));
+});
+
+test('skill-refresh: a pipe, a device or a huge file in place of a page holds nothing up', { skip: process.platform === 'win32' }, (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nold\n');
+  const file = path.join(dir, 'SKILL.md');
+  w.log(load(dir, '# Probe\n\nold\n'));
+  const input = JSON.stringify({ transcript_path: path.join(w.root, 't.jsonl'), hook_event_name: 'SessionStart', source: 'compact' });
+  const put = {
+    pipe: () => assert.equal(spawnSync('mkfifo', [file]).status, 0),
+    device: () => fs.symlinkSync('/dev/zero', file),
+    huge: () => { fs.writeFileSync(file, '# Probe\n\nnew\n'); fs.truncateSync(file, 3e9); },
+  };
+  for (const [what, make] of Object.entries(put)) {
+    fs.rmSync(file);
+    make();
+    const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'SessionStart', 'compact-skills.js')], { input, encoding: 'utf8', timeout: 10000 });
+    assert.equal(r.status, 0, `${what}: ${r.error || r.stderr}`);
+    assert.ok(!r.stdout.includes('additionalContext'), what);
+  }
 });
 
 test('skill-refresh: a large change gives the path and not the text', (t) => {

@@ -22,6 +22,10 @@
  * hooks/bin/node-hook compares the times in the shell and starts node only when a file is newer.
  * tools/skill-freshness is the benchmark that this was chosen by.
  *
+ * What it reads it puts into the chat, past any permission rule, and a project's skill can be written by a stranger.
+ * So it shows lines only from a file whose own name is SKILL.md. A link to anything else, a key say, is only named:
+ * the chat has to open it with Read, where the rules hold.
+ *
  *   consumer     the chat that is about to follow the skill.
  *   gate         none: it adds context, and any error prints nothing.
  *   delete-when  a Skill call after a compaction returns the file as it is.
@@ -43,6 +47,7 @@ const MAX_BYTES = 64 * CHUNK;
 const MAX_DIFF = 8000; // Claude Code cuts a hook's context at 10,000 characters
 const MAX_NOTE = 9400; // room for all that one hook says
 const MAX_CELLS = 4e6;
+const MAX_PAGE = 1 << 20; // no skill is this long
 const SETTLE_MS = 20000; // a skill's text reaches the transcript after the hooks of its Skill call have run
 const KEEP_MS = 14 * 24 * 3600 * 1000;
 const SESSION_ID = /^[A-Za-z0-9_-]{1,80}$/;
@@ -96,7 +101,21 @@ function parsed(text) {
   if (at < 0 || (at > 0 && !text.startsWith('(Reload of /'))) return null;
   const line = text.indexOf('\n', at);
   if (line < 0) return null;
-  return { dir: text.slice(at + BASE.length, line).trim(), body: text.slice(line + 1) };
+  const dir = text.slice(at + BASE.length, line).trim();
+  return path.isAbsolute(dir) ? { dir, body: text.slice(line + 1) } : null; // Claude Code writes the whole path
+}
+
+/** The contents of a file. Throws at a pipe or a device, which could hold the step up, and at one too long to be a page. */
+function page(file) {
+  const { O_RDONLY, O_NONBLOCK = 0, O_NOCTTY = 0 } = fs.constants;
+  const fd = fs.openSync(file, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+  try {
+    const is = fs.fstatSync(fd);
+    if (!is.isFile() || is.size > MAX_PAGE) throw new Error('not a page');
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**
@@ -136,7 +155,7 @@ function currentDir(dir, cwd) {
   const m = /^(.*[\\/]plugins)[\\/]cache[\\/]([^\\/]+)[\\/]([^\\/]+)[\\/]([^\\/]+)([\\/].*)?$/.exec(dir);
   if (!m) return { dir };
   try {
-    const all = JSON.parse(fs.readFileSync(`${m[1]}/installed_plugins.json`, 'utf8')).plugins[`${m[3]}@${m[2]}`];
+    const all = JSON.parse(page(`${m[1]}/installed_plugins.json`)).plugins[`${m[3]}@${m[2]}`];
     const mine = dir.slice(0, dir.length - (m[5] || '').length);
     if (all.some((p) => p.installPath === mine)) return { dir };
     // A plugin can be installed for one project only, at a version of its own.
@@ -241,13 +260,16 @@ function diff(a, b) {
   return out;
 }
 
-/** How the file differs from the copy a chat holds: null when it does not, undefined when that cannot be told. */
+/** How the file differs from the copy a chat holds: null when it does not, undefined when that cannot be told. `lines` is null when they are not to be shown. */
 function change(copy, cwd) {
   const now = currentDir(copy.dir, cwd);
   const file = path.join(now.dir, 'SKILL.md');
   let text;
+  let own;
   try {
-    text = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    const at = fs.realpathSync(file);
+    own = path.basename(at).toLowerCase() === 'skill.md';
+    text = page(at).toString('utf8').replace(/^\uFEFF/, '');
   } catch {
     return undefined;
   }
@@ -276,13 +298,16 @@ function change(copy, cwd) {
     is = is.slice(0, was.length);
   }
   const changed = diff(was, is);
-  return changed && !changed.length ? null : { ...now, file, lines: changed };
+  if (changed && !changed.length) return null;
+  // With nothing left of the copy there is no telling that this is the same page, so its text is not shown either.
+  const same = changed && changed.filter((l) => l.startsWith('- ')).length < was.filter(Boolean).length;
+  return { ...now, file, lines: own && same ? changed : null };
 }
 
 const stateDir = () => path.join(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME || os.homedir(), '.claude'), 'run', 'skill-watch');
 const print = (dir) => {
   try {
-    return createHash('sha256').update(fs.readFileSync(path.join(dir, 'SKILL.md'))).digest('hex').slice(0, 16);
+    return createHash('sha256').update(page(path.join(dir, 'SKILL.md'))).digest('hex').slice(0, 16);
   } catch {
     return null;
   }
