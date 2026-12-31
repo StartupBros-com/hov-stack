@@ -1,4 +1,4 @@
-"""The credential shapes recall masks. Written by tests/recall-plugin.test.py --write; do not edit.
+"""The credential shapes recall masks. Written by tests/hov-recall-plugin.test.py --write; do not edit.
 
 The first part is from bin/papercut.py and the rest from scripts/session-search.py, in the hov-stack repo."""
 from __future__ import annotations

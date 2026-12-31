@@ -1,4 +1,4 @@
-# recall
+# hov-recall
 
 When Claude Code compacts a long session, your agent keeps a summary and loses the exact details: the path, the commit, the link, what you said an hour ago. They are still in the session's own transcript on your disk. This plugin tells the agent to look there, and gives it a quick way to do it.
 
@@ -20,7 +20,7 @@ In Claude Code:
 
 ```text
 /plugin marketplace add StartupBros-com/hov-stack
-/plugin install recall@hov
+/plugin install hov-recall@hov
 ```
 
 Open a new session. It needs Python 3.8 or later, which macOS's developer tools and most Linux systems already have. On Windows it needs Git Bash.
@@ -72,7 +72,7 @@ What to know about those numbers:
 ## Remove it
 
 ```text
-/plugin uninstall recall@hov
+/plugin uninstall hov-recall@hov
 ```
 
 It keeps no files, sends nothing anywhere, and logs nothing.

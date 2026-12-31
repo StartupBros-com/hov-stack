@@ -65,4 +65,4 @@ has "$note" "\`\"$root/bin/recall\" -u WORDS\`" 'in both places'
 mkdir -p "$HOME/.claude/hooks/SessionStart"; : >"$HOME/.claude/hooks/SessionStart/compact-recall.js"
 [ -z "$(PATH="$tmp/bin" hook)" ] || fail 'the note is doubled beside the whole harness'
 
-echo 'recall plugin: ok'
+echo 'hov-recall plugin: ok'
