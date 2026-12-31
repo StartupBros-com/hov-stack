@@ -79,7 +79,7 @@ Without a graphics card or an Apple chip this is slow at first: a busy laptop (I
 
 **Google**, when this computer cannot run a model. Save a Gemini API key as the only line of `~/.config/hov-search/gemini-key` (`chmod 600`), then run `hov-search embed`. Google then receives the card of every session and the words of every search. It charges by the amount of text; a few thousand sessions should come to well under a dollar. Without the file, `GEMINI_API_KEY=... hov-search embed --provider gemini` builds them by hand, and later runs and searches use that variable only because the vectors are Google's: on its own it never makes `embed` use Google. While an `endpoint` file is there, `embed` uses that server and not Google, unless you ask with `--provider gemini`.
 
-To change the model, run `embed` with the new one until it is done, however many runs that takes. The old file stays in use until then. If it was made by Google, the words you search for keep going there; if it was made by a local server whose `endpoint` file you removed, search matches words only.
+To change the model, run `embed` with the new one until it is done, however many runs that takes; for the scheduled updates, name it in `HOV_EMBED_MODEL`. The old file stays in use until then, and a search always asks the model its file was made with, so keep the old model on the server until the new one has taken over. If it was made by Google, the words you search for keep going there; if it was made by a local server whose `endpoint` file you removed, search matches words only.
 
 To go back to words only, delete `~/.config/hov-search/endpoint` or `gemini-key`, and `cards.vec` and `cards.vec.next` in the index folder.
 
