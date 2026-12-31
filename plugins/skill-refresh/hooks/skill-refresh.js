@@ -24,7 +24,7 @@
  *
  * What it shows goes into the chat past any permission rule, and a project's files can be written by a stranger. So
  * it shows lines only from a SKILL.md that the user keeps among their own skills and plugins, or that really lies in
- * the project (ours() below). A link to anything else is only named: the chat has to open it with Read, where the
+ * the project, or above it where Claude Code looks for skills too (ours() below). A link to anything else is only named: the chat has to open it with Read, where the
  * rules hold. Reading and comparing have a limit each, so that no file can hold up a step.
  *
  *   consumer     the chat that is about to follow the skill.
@@ -148,8 +148,10 @@ function ours(dir, file, cwd) {
   const above = /^(.*)[\\/]\.claude[\\/]skills[\\/]/.exec(at);
   const of = above && real(above[1]);
   for (const root of [cwd, process.env.CLAUDE_PROJECT_DIR].filter((d) => typeof d === 'string' && path.isAbsolute(d)).map(real)) {
-    // A chat opened in the home folder is not working on everything in it.
-    if (root !== real(os.homedir()) && root !== path.parse(root).root && within(root, file)) return true;
+    // A chat opened in the home folder is not working on everything in it, nor on what a project there links to.
+    const wide = root === real(os.homedir()) || root === path.parse(root).root;
+    if (!wide && within(root, file)) return true;
+    if (wide && above && of !== path.resolve(above[1])) continue;
     // A chat also gets the skills of the folders above the one it works in, and of those below when it goes there.
     if (above && (within(of, root) || within(root, of)) && within(of, file)) return true;
   }
@@ -212,7 +214,8 @@ const LATE = new Error('late');
 function sameLine(old, now) {
   if (old === now) return true;
   if (Date.now() > until) throw LATE;
-  if (!FILLED.test(now) || now.length > MAX_LINE || old.length > MAX_LINE) return false;
+  if (!FILLED.test(now)) return false;
+  if (now.length > MAX_LINE || old.length > MAX_LINE) throw LATE;
   // A dollar amount looks like a placeholder. One that is still there was not filled in, and must be the same.
   const amounts = new Set(old.match(/\$\d+/g));
   const stays = new Set(now.match(/\$\d+/g));
@@ -311,7 +314,7 @@ function change(copy, cwd) {
   } catch (e) {
     if (e !== LATE) throw e;
     const now = currentDir(copy.dir, cwd);
-    return { ...now, file: path.join(now.dir, 'SKILL.md'), lines: null, late: true }; // changed or not: nobody looked
+    return { ...now, file: path.join(now.dir, 'SKILL.md'), lines: null, late: true }; // changed or not: nobody looked to the end
   }
 }
 
@@ -459,7 +462,7 @@ function atStep(file, input) {
         }
         continue;
       }
-      state[dir] = now;
+      if (!is || !is.late) state[dir] = now;
       // Its own edit is no news: Claude Code lets a chat edit only a file that it has read as it stands.
       const mine = /^(Edit|Write|MultiEdit)$/.test(input.tool_name) && input.tool_input && input.tool_input.file_path;
       if (!mine || real(mine) !== real(skill)) changed.push({ name, is: is || { file: skill }, part, unsure });
@@ -498,7 +501,7 @@ function atCompaction(file, cwd, sid) {
   const old = [...latest.values()].map((c) => ({ name: c.name || path.basename(c.dir), is: change(c, cwd), part: c.body.includes(CUT) })).filter((c) => c.is);
   lookAgain(sid);
   if (!old.length) return null;
-  told(sid, Object.fromEntries(old.map((c) => [c.is.dir, print(c.is.dir)])));
+  told(sid, Object.fromEntries(old.filter((c) => !c.is.late).map((c) => [c.is.dir, print(c.is.dir)])));
   return notes(old).join('\n\n');
 }
 
@@ -515,7 +518,7 @@ function atLoad(file, input) {
   if (found.slice(at + 1).some((c) => c.load && home(c) === home(found[at]))) return null;
   const is = change(found[at], input.cwd);
   if (!is) return null;
-  told(input.session_id, { [is.dir]: print(is.dir) });
+  if (!is.late) told(input.session_id, { [is.dir]: print(is.dir) });
   if (is.late) return `The /${name} text in this reload may be an old copy. Read ${is.file} now and follow that instead.`;
   if (is.to) {
     return `The /${name} text in this reload is from version ${is.from} of its plugin, and ${is.to} is installed. `

@@ -164,6 +164,8 @@ test('skill-refresh: a project shows the lines of its own files, and only names 
       fs.mkdirSync(at('project', '.claude', 'skills', 'out'));
       fs.symlinkSync(path.join(there, 'SKILL.md'), at('project', '.claude', 'skills', 'out', 'SKILL.md'));
       named(asked(at('project', '.claude', 'skills', 'out'), at()), 'the home folder is not one project');
+      fs.symlinkSync('../other', at('project', 'l'));
+      named(asked(at('project', 'l', '.claude', 'skills', 'probe'), at()), 'nor is what a project in it links to');
     }
   } finally { process.env.HOME = home; }
   const link = at('project', '.claude', 'skills', 'folder');
@@ -245,6 +247,9 @@ test('skill-refresh: out of time, a skill may be old, and nobody says that it is
   assert.match(w.compacted(undefined, -1), /^What this context says of these skills may be old: \/probe /);
   w.log(boundary, toReplay(dir, '# Probe\n\nsame\n'));
   assert.match(w.ask({}, -1), /may be an old copy\. Read /);
+  const long = 'y '.repeat(12500);
+  w.log(load(w.skill('# Probe\n\nTask: $1\n'), `# Probe\n\nTask: ${long}\n`));
+  assert.match(w.compacted(), /^What this context says of these skills may be old: /, 'a line too long to look through');
 });
 
 test('skill-refresh: a page made to be slow is named in time', (t) => {
