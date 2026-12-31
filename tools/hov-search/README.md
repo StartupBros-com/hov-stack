@@ -81,6 +81,8 @@ Without a graphics card or an Apple chip this is slow at first: a busy laptop (I
 
 To change the model, run `embed` with the new one until it is done, however many runs that takes; for the scheduled updates, name it in `HOV_EMBED_MODEL`. The old file stays in use until then, and a search always asks the model its file was made with, so keep the old model on the server until the new one has taken over. If it was made by Google, the words you search for keep going there; if it was made by a local server whose `endpoint` file you removed, search matches words only.
 
+Behind a LiteLLM gateway, name the gateway's own name for the model (`embed --model local-embed`). The gateway says which model answered, and that is kept with the vectors: `status` shows `local-embed (bge-m3)`. When the gateway starts serving another model under that name, there is nothing to change here. Search matches words only, and says so, until `embed` has made every card's numbers again; the scheduled updates start on that by themselves, and running `hov-search embed` by hand does it in one go. Moving from a server to a gateway that serves the same model costs nothing. A server that does not say which model answered is taken at its word.
+
 To go back to words only, delete `~/.config/hov-search/endpoint` or `gemini-key`, and `cards.vec` and `cards.vec.next` in the index folder.
 
 `embed` rewrites `cards.vec` only when cards changed. A new file stores at most 1,024 numbers a card, and later runs keep the length the file has. `--dim` with a smaller number cuts the stored vectors in place without calling the model; a larger one embeds every card again.
