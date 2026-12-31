@@ -371,28 +371,34 @@ fi
 # guards and permission rules read the tool call, never this. A command without `set -e`, or a
 # list of another shape, runs exactly as before. HOV_STACK_ERREXIT=off skips it. Delete this once
 # the issue is fixed.
+# _hov_e_ran stays set, so a command that sources this file is not run a second time. The mark is
+# found with a regex because `${BASH_EXECUTION_STRING#*mark}` took 85 ms on every call.
 if [ -n "${BASH_VERSION-}" ] && [ -n "${BASH_EXECUTION_STRING-}" ] &&
-    [ "${HOV_STACK_ERREXIT-}" != off ]; then
+    [ -z "${_hov_e_ran-}" ] && [ "${HOV_STACK_ERREXIT-}" != off ]; then
   _hov_e_mark='# hov-stack: last line of'
   _hov_e_mark="$_hov_e_mark claude-env.sh"
-  _hov_e_tail=${BASH_EXECUTION_STRING#*"$_hov_e_mark"}
-  _hov_e_cmd=${_hov_e_tail#*" && eval '"}
-  _hov_e_asks=$'(^|[;&|({ \t\n])set[ \t]+(-[A-Za-z]*e|-[A-Za-z]*o[ \t]+errexit)'
+  _hov_e_asks=$'(^|[;&|({ \t\n])(set([ \t]+[-+]?[A-Za-z]+)*[ \t]+(-[A-Za-z]*e|-[A-Za-z]*o[ \t]+errexit)|shopt([ \t]+-[a-z]+)+[ \t]+errexit)'
   _hov_e_end="'[^']* && pwd -P >\\| ([^ ';&|]+)\$"
-  if [ "$_hov_e_tail" != "$BASH_EXECUTION_STRING" ] && [ "$_hov_e_cmd" != "$_hov_e_tail" ] &&
+  _hov_e_tail=
+  [[ $BASH_EXECUTION_STRING =~ "$_hov_e_mark"(.*)$ ]] && _hov_e_tail=${BASH_REMATCH[1]}
+  _hov_e_cmd=${_hov_e_tail#*" && eval '"}
+  if [ "$_hov_e_cmd" != "$_hov_e_tail" ] &&
       [[ $_hov_e_cmd =~ $_hov_e_asks ]] && [[ $_hov_e_cmd =~ $_hov_e_end ]]; then
+    _hov_e_ran=1
     _hov_e_cwd=${BASH_REMATCH[1]}
     _hov_e_cmd="eval '${_hov_e_cmd% && pwd -P >| *}"
     _hov_e_stop() {
-      case $- in
-        *e*) printf 'set -e stopped this command: `%.200s` returned %s\n' "${2%%$'\n'*}" "$1" >&2 ;;
-      esac
+      local step=${2%%$'\n'*} what='`%.200s` returned %s'
+      # The whole command, not a step of it: it ran to its end and returned non-zero.
+      [ "$step" != "${_hov_e_cmd%%$'\n'*}" ] || return 0
+      case $3 in *' '*) what='the pipeline ending in `%.200s` returned %s (its parts: '"$3)" ;; esac
+      case $- in *e*) printf "set -e stopped this command: $what\n" "$step" "$1" >&2 ;; esac
     }
     eval "${_hov_e_tail%%" && eval '"*}"
     unset _hov_e_mark _hov_e_tail _hov_e_asks _hov_e_end
-    trap '_hov_e_stop "$?" "$BASH_COMMAND"' ERR
+    trap '_hov_e_stop "$?" "$BASH_COMMAND" "${PIPESTATUS[*]}"' ERR
     eval "$_hov_e_cmd"
-    _hov_e_rc=$?
+    { _hov_e_rc=$?; set +x; } 2>/dev/null
     trap - ERR
     [ "$_hov_e_rc" -ne 0 ] || pwd -P >| "$_hov_e_cwd"
     exit "$_hov_e_rc"

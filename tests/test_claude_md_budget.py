@@ -74,10 +74,10 @@ def dated_citation_offenders(text: str) -> list[int]:
 #   review had a real bug in those edits. Asked for their next step after fixing review findings,
 #   0 of 5 fresh agents sent the fixes back on the old text and 5 of 5 did on this one.
 #
-# Raised by 333 on 2026-12-31 for two sentences on limits an agent wrote. A contest chat quit at
-# 23rd of 3,663 because the agent that launched it had written "run the kill test early; if it says
-# we cannot win, stop". Replayed at that moment on four models, 0 of 4 went on with the old text and
-# 7 of 8 with this one and the contest skill's matching edit; without the skill, 0 of 4 and 2 of 4.
+# Raised by 333 on 2026-12-31 for two sentences on limits an agent wrote. A contest chat quit
+# because the agent that launched it had written a "kill test" into its brief. Replayed at that moment
+# on four models, 0 of 4 went on with the old text and 7 of 8 with this one and the contest skill's
+# matching edit; without the skill, 0 of 4 and 2 of 4.
 # Seven limits that must hold (cores, a second account, a stake, a pause, a finished job, a measured
 # bar, a one-round brief) held on all four models, and a pointless wait was broken on both texts.
 #

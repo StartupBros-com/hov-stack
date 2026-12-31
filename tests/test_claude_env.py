@@ -325,6 +325,36 @@ class ErrexitTests(unittest.TestCase):
         self.assertEqual(err.count("set -e stopped this command"), 1)
         self.assertIn("ls /no/such/dir", err)
 
+    def test_every_way_of_asking_counts(self):
+        asks = (
+            "set -o pipefail -e",
+            "set -u -e",
+            "set -x -e 2>/dev/null",
+            "set -o pipefail -o errexit",
+            "shopt -so errexit",
+            "shopt -s -o errexit",
+        )
+        self._check([(f"{ask}; false; echo NO", 1, "", None) for ask in asks])
+
+    def test_a_command_that_sources_this_file_runs_once(self):
+        count = self.tmp / "count"
+        for source in (f". {ENV_FILE}", f"( . {ENV_FILE} )"):
+            with self.subTest(source=source):
+                count.unlink(missing_ok=True)
+                got = self._tool(
+                    f"set -e; echo x >> {count}; [ $(wc -l < {count}) -gt 3 ] || {source}; echo done"
+                )
+                self.assertEqual((got[0], got[1]), (0, "done\n"), got[3])
+                self.assertEqual(count.read_text(), "x\n")
+
+    def test_the_message_does_not_mislead(self):
+        pipe = self._tool("set -euo pipefail; (exit 7) | cat; echo NO")[3]
+        self.assertIn("the pipeline ending in `cat` returned 7 (its parts: 7 0)", pipe)
+        ended = self._tool("set -e; false && true")
+        self.assertEqual((ended[0], ended[3]), (1, ""))
+        traced = self._tool("set -ex; echo a")[3]
+        self.assertNotIn("_hov_e", traced)
+
     def test_what_bash_lets_pass_still_passes(self):
         self._check(
             [
