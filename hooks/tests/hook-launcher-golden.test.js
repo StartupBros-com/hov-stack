@@ -323,6 +323,29 @@ add(OR, 'outside-read-deliver: subagent skips delivery', 'quiet', {
   payload: () => ({ session_id: 'golden-or-0001', agent_id: 'sub-1', tool_name: 'Bash', tool_input: { command: 'ls' } }),
 });
 
+const SR = 'PostToolUse/skill-refresh.js';
+const skillRefreshFx = () => {
+  const fx = plainFx();
+  const { root } = fx;
+  const dir = path.join(root, 'skills', 'probe');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: probe\n---\n\n# Probe\n\nnew rule\n');
+  const content = `Base directory for this skill: ${dir}\n\n# Probe\n\nold rule\n`;
+  fs.writeFileSync(path.join(root, 't.jsonl'), `${JSON.stringify({
+    type: 'attachment', attachment: { type: 'invoked_skills', skills: [], reloadTexts: [{ name: 'probe', content }] },
+  })}\n`);
+  return fx;
+};
+const skillCall = (fx, extra) => ({
+  hook_event_name: 'PostToolUse', tool_name: 'Skill', tool_input: { skill: 'probe' }, tool_use_id: 't1',
+  transcript_path: path.join(fx.root, 't.jsonl'), ...extra,
+});
+add(SR, 'skill-refresh: a replayed skill whose file changed emits the change', 'emit', { fx: skillRefreshFx, payload: (fx) => skillCall(fx) });
+add(SR, 'skill-refresh: a subagent is silent', 'quiet', { fx: skillRefreshFx, payload: (fx) => skillCall(fx, { agent_id: 'sub-1' }) });
+const compactedFx = (fx, source) => ({ hook_event_name: 'SessionStart', source, transcript_path: path.join(fx.root, 't.jsonl') });
+add('SessionStart/compact-skills.js', 'compact-skills: a loaded skill whose file changed is named', 'emit', { fx: skillRefreshFx, payload: (fx) => compactedFx(fx, 'compact') });
+add('SessionStart/compact-skills.js', 'compact-skills: a fresh session is silent', 'quiet', { fx: skillRefreshFx, payload: (fx) => compactedFx(fx, 'startup') });
+
 // Other events --------------------------------------------------------------
 const CP = 'PreCompact/compact-preserve.js';
 add(CP, 'compact-preserve: auto trigger emits the preserve list', 'emit', { payload: () => ({ hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' }) });
