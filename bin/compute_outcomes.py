@@ -1,5 +1,6 @@
 """Match a rental's checked output to its latest posted charges, never a pooled score."""
 
+import contextlib
 import hashlib
 import json
 import math
@@ -23,17 +24,25 @@ def checked(scores):
     return {'work': math.fsum(scores.values()), 'cases': len(scores), 'improved': sum(v > 0 for v in scores.values())}
 
 
-def filename(sets, instance):
+def validate_instance(instance):
     if not re.fullmatch('[1-9][0-9]{0,29}', str(instance)):
         raise ValueError('expected the numeric Vast instance ID')
+
+
+def filename(sets, instance):
+    validate_instance(instance)
     return sets.root().parent / 'outcomes' / f'{instance}.json'
+
+
+def validate_since(since, today):
+    if date.fromisoformat(since).isoformat() != since or since > today:
+        raise ValueError('--since must be the rental start date in UTC (YYYY-MM-DD)')
 
 
 def record(sets, args, today):
     """A home check supersedes the worker's estimate. Repeating it replaces, never adds."""
     path = filename(sets, args.instance)
-    if date.fromisoformat(args.since).isoformat() != args.since or args.since > today:
-        raise ValueError('--since must be the rental start date in UTC (YYYY-MM-DD)')
+    validate_since(args.since, today)
     for tag in (args.target, args.build):
         if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}', tag):
             raise ValueError('use a short tag or digest for --build and --target')
@@ -62,23 +71,41 @@ def worker_report(folder):
     return report, scores
 
 
-def collect(sets, instance, since, target, build, scores):
+@contextlib.contextmanager
+def collecting(sets, instance, since, target, build, source):
+    """One outstanding byte per attempt. Never hold the keeper lock across a transfer."""
     path = filename(sets, instance)
-    with sets.held(path.with_suffix('.lock')) as lock:
-        result = sets.read_json(path) or {}
-        if result.get('source') == 'local' or os.fstat(lock.fileno()).st_size:
-            return  # only a local snapshot can repair a gap
-        # A nonempty lock marks an incomplete bill. Set it *before* writing so
-        # even a failed replacement cannot leave the old partial score priced.
-        lock.truncate(1)
-        if scores is None or result and (result['target'], result['build']) != (target, build):
-            return
-        best = result.get('best', {})
-        for case, value in scores.items():
-            key = digest(case)
-            best[key] = max(best.get(key, 0), value)
-        sets.write_json(path, dict(checked(best), best=best, target=target, build=build, since=since, source='worker'))
-        lock.truncate(0)
+    marker = path.with_suffix('.lock')
+    with sets.held(marker) as lock:
+        pending = (sets.read_json(path) or {}).get('source') != 'local'
+        if pending:
+            lock.truncate(os.fstat(lock.fileno()).st_size + 1)
+
+    def commit(scores):
+        nonlocal pending
+        if not pending or scores is None:
+            return False
+        pending = False  # one successful return must never clear another attempt's gap
+        with sets.held(marker) as lock:
+            result = sets.read_json(path) or {}
+            count = os.fstat(lock.fileno()).st_size
+            if not count or result and (result['source'], result['target'], result['build']) != (source, target, build):
+                return False  # includes a local snapshot recorded while the copy ran
+            best = result.get('best', {})
+            for case, value in scores.items():
+                key = digest(case)
+                best[key] = max(best.get(key, 0), value)
+            first = min(since, result.get('since', since))
+            sets.write_json(path, dict(checked(best), best=best, target=target, build=build, since=first, source=source))
+            lock.truncate(count - 1)
+            return count == 1
+
+    yield commit
+
+
+def collect(sets, instance, since, target, build, scores):
+    with collecting(sets, instance, since, target, build, 'worker') as commit:
+        return commit(scores)
 
 
 def join(sets, owners, first):
@@ -97,9 +124,9 @@ def join(sets, owners, first):
                 if not lock:
                     continue
                 result = sets.read_json(path)
-                if not result or result['source'] not in ('local', 'worker'):
+                if not result or result['source'] not in ('local', 'worker', 'pull'):
                     continue
-                if result['source'] == 'worker' and os.fstat(lock.fileno()).st_size:
+                if result['source'] != 'local' and os.fstat(lock.fileno()).st_size:
                     continue
             result.pop('best', None)
             work = result['work']

@@ -1022,7 +1022,7 @@ class Keeper:
                 if m.get('usd_h') is not None and m.get('slots'):
                     hourly = f"POOL_SLOT_HOURLY={m['usd_h'] / m['slots']} "
                 for task in ask['feed']:
-                    prefix = hourly
+                    prefix = hourly + f"POOL_UNIT_TIMEOUT={task['timeout']} "
                     build = listing.get('profiles', {}).get(task['id'])
                     if build:
                         prefix += f'POOL_BUILD={build} '
@@ -2047,6 +2047,13 @@ def split_commands(args, commands, spec, per):
     if not os.access(member(args.check), os.X_OK):
         raise pool.UsageError(f'--check {args.check}: not executable')
     options = ['--cold'] if args.cold else []
+    if args.trial_threads is not None:
+        try:
+            # Validate before renting. Automatic topology detection belongs on the worker.
+            pool.split.calibration_threads(SimpleNamespace(cores=int(cores), split=args.split, trial_threads=args.trial_threads))
+        except ValueError as exc:
+            raise pool.UsageError(str(exc)) from None
+        options.extend(['--trial-threads', str(args.trial_threads)])
     if args.challenger is not None:
         if not os.access(member(args.challenger), os.X_OK):
             raise pool.UsageError(f'--challenger {args.challenger}: not executable')
@@ -2066,7 +2073,8 @@ def split_commands(args, commands, spec, per):
 def cmd_each(args):
     name = check_name(args.name)
     splitting = bool(getattr(args, 'split', None))
-    if (splitting or getattr(args, 'check', None) is not None or getattr(args, 'challenger', None) is not None or getattr(args, 'cold', False)) and not (
+    if (splitting or getattr(args, 'trial_threads', None) is not None or getattr(args, 'check', None) is not None
+            or getattr(args, 'challenger', None) is not None or getattr(args, 'cold', False)) and not (
             splitting and args.check and args.kit and args.units and args.command and args.command[0] != '{}'):
         raise pool.UsageError('each --split needs --check, --kit, a list of batch files and a command after --')
     commands, at, mine = read_units(args), logged(name), []
@@ -2100,7 +2108,7 @@ def cmd_each(args):
             spec['list']['split'] = True
             profiles = spec['list']['profiles'] = listing.get('profiles', {})
             cold = spec['list']['cold'] = listing.get('cold', {})
-            build = pool.outcomes.digest(spec['digest'], args.command, args.check, args.challenger, int(per['cores']), args.split)
+            build = pool.outcomes.digest(spec['digest'], args.command, args.check, args.challenger, int(per['cores']), args.split, args.trial_threads)
         for line, cmd in units:  # the same command with the same kit is the same unit, and is not run twice
             uid = hashlib.sha256(json.dumps([cmd, spec["digest"]]).encode()).hexdigest()[:16]
             if splitting:

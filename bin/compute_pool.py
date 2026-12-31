@@ -98,6 +98,7 @@ def _load_sibling(name):
 
 cost = _load_sibling("compute_cost")
 outcomes = _load_sibling("compute_outcomes")
+pull = _load_sibling('compute_pull')
 colab_runner = _load_sibling("colab_runner")
 azure_jobs = _load_sibling("azure_jobs")
 kaggle = _load_sibling("kaggle_jobs")
@@ -404,13 +405,17 @@ MANY_CORES = 64      # below it, a GPU job between two steps looks the same
 MOST_THREADS, LONG_WAIT = 0.75, 25
 
 
+def vast_ssh(venue):
+    tool = tool_argv(venue)[0]
+    return Path(tool).with_name('vast-ssh') if '/' in tool else Path(__file__).resolve().with_name('vast-ssh')
+
+
 def ask_threads(venue, rid, urls=(), *, quota_for=None):
     """(threads working, GPU % or None, % of time work waited or None, MB/s or None) from the machine itself; None when it did not say.
 
     `urls` are its ssh addresses from the list just read, its own port first, then vast's relay: vast answers 429 when it is
     asked for each one, and then names the direct port even where that never answers (68299934, 2026-12-27)."""
-    tool = tool_argv(venue)[0]
-    ssh = Path(tool).with_name("vast-ssh") if "/" in tool else Path(__file__).resolve().with_name("vast-ssh")
+    ssh = vast_ssh(venue)
     if not ssh.exists():
         return None
     # On ls only, read a hard limit in the same probe. Load by itself never tells us capacity.
@@ -654,6 +659,15 @@ def may_wait(venues, seconds):
         v["rate_limit_wait"] = seconds, seconds
 
 
+def vast_relay(row):
+    host = (row.get('ssh_host') or '').strip()
+    port = int(_float(row.get('ssh_port')) or 0)
+    if not port or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]*', host):
+        return None
+    port += 'jupyter' in (row.get('image_runtype') or '')  # match Vast's ssh-url
+    return f'ssh://root@{host}:{port}' if 0 < port < 65536 else None
+
+
 def vast_resources(venue):
     rows = _vast_inventory(venue, "instances")
     if isinstance(rows, dict):
@@ -670,11 +684,10 @@ def vast_resources(venue):
         if unreported:
             gpu_util = cpu_util = None
         port = next((p.get("HostPort") for p in (r.get("ports") or {}).get("22/tcp") or []), None)
-        relay = int(_float(r.get("ssh_port")) or 0)
-        relay += bool(relay) and "jupyter" in (r.get("image_runtype") or "")  # vast's own `ssh-url` counts one on for these
+        direct = f"ssh://root@{r['public_ipaddr'].strip()}:{port}" if port and r.get('public_ipaddr') else None
         found.append({
             "venue": venue["name"], "kind": "instance", "id": str(r.get("id")),
-            "ssh_urls": [f"ssh://root@{h.strip()}:{p}" for h, p in ((r.get("public_ipaddr"), port), (r.get("ssh_host"), relay)) if h and p],
+            "ssh_urls": [url for url in (direct, vast_relay(r)) if url],
             "where": r.get("geolocation") or "",
             "what": gpu + (" interruptible" if r.get("is_bid") else ""),
             "state": state, "switched_on": vast_on(r),
@@ -2698,6 +2711,32 @@ def posted_charges(venue, dates):
     return cost.rollup(cost.azure_charges(parse_json(out)))
 
 
+def cmd_pull(args):
+    _, venues = load_pool()
+    sources = [v for v in adapter_venues(venues) if v['adapter'] == 'vast' and v['name'] == 'vast']
+    if len(sources) != 1:
+        raise UsageError('pull needs a wired Vast venue named vast for billing')
+    def relay(instance):
+        row = vast_show(sources[0], instance)
+        return vast_relay(row) if row and str(row.get('id')) == instance else None
+
+    try:
+        result = pull.receive(args, vast_ssh(sources[0]), sets, outcomes, iso(now()), relay)
+    except (ValueError, OverflowError, RuntimeError) as exc:
+        raise UsageError(f'pull: {exc}') from None
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'compute-pool pull: {exc}', file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result))
+    else:
+        print(f"{result['instance']}: {result['files']} files and origin.json in {result['folder']}")
+        if args.check:
+            print('Checked. See `compute-pool ls --venue vast --days 7` for posted costs.' if result['recorded'] else
+                  'Not combined with previous results. Use `compute-pool outcome` for a complete local snapshot.')
+    return 0
+
+
 def cmd_outcome(args):
     try:
         result = outcomes.record(sets, args, iso(now())[:10])
@@ -4476,6 +4515,7 @@ def _set_parsers(sub):
     s.add_argument("--out", metavar="FOLDER", help="where results go (default NAME-out)")
     s.add_argument("--per", metavar="SHARE", help="what one unit takes: 1gpu, 0.5gpu, 4cores (default 1gpu, or 1core)")
     s.add_argument("--split", type=_positive_int, metavar="N", help="try N cases at once within --per; each line names a batch file in --kit (see split --help)")
+    s.add_argument('--trial-threads', type=int, metavar='N', help='with --split: try N total threads per unit (default: auto on visible Linux SMT; 0 disables)')
     s.add_argument("--check", metavar="FILE", help="with --split: executable in the kit that measures useful work per case")
     s.add_argument('--challenger', metavar='FILE', help='with --split: try this alternate executable in the kit if neither pilot makes progress')
     s.add_argument('--cold', action='store_true', help='with --split: ignore past trials and do not update them')
@@ -4534,6 +4574,9 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument('--build', required=True, help='solver version or digest')
     s.add_argument('--json', action='store_true')
     s.set_defaults(fn=cmd_outcome)
+    s = sub.add_parser('pull', help='bring a Vast directory home with its origin, before merging answers')
+    pull.arguments(s)
+    s.set_defaults(fn=cmd_pull)
     s = sub.add_parser("stamp", help="the owner/expiry labels to pass when creating a machine")
     s.add_argument("--owner", required=True)
     s.add_argument("--ttl", required=True, help="45m, 3h, 1h30m, 2d")

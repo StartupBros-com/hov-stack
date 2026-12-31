@@ -30,6 +30,7 @@ import time
 import unittest
 import urllib.parse
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -441,6 +442,133 @@ class ComputePoolCLI(unittest.TestCase):
             pool.outcomes.record(pool.sets, args, '2027-01-15')
             pool.outcomes.join(pool.sets, [owner], '2027-01-14')
             self.assertEqual(owner['outcomes']['81']['usd_per_work'], .5)
+
+    def test_pending_pull_does_not_lock_out_keeper_or_supersede_a_local_repair(self):
+        with mock.patch.object(pool.sets, 'root', return_value=self.d / 'sets'):
+            args = (pool.sets, '81', '2027-01-14', 'ref', 'solver')
+            path = pool.outcomes.filename(pool.sets, '81').with_suffix('.lock')
+            with pool.outcomes.collecting(*args, 'pull') as first:
+                with pool.sets.held(path, wait=False) as lock:
+                    self.assertTrue(lock)
+                with pool.outcomes.collecting(*args, 'pull') as second:
+                    self.assertFalse(first({'case': 1}))
+                    self.assertFalse(first({'case': 3}))
+                    self.assertEqual(path.stat().st_size, 1)
+                    self.assertTrue(second({'case': 2}))
+            self.assertEqual(path.stat().st_size, 0)
+            with pool.outcomes.collecting(*args, 'pull') as stale:
+                self.assertFalse(pool.outcomes.collect(*args, {'case': 8}))
+                self.write('local.json', {'case': 4})
+                repair = SimpleNamespace(instance='81', target='ref', build='solver', since='2027-01-14', scores=self.d / 'local.json')
+                pool.outcomes.record(pool.sets, repair, '2027-01-15')
+                self.assertFalse(stale({'case': 9}))
+            owner = {'instance_usd': {'81': 1}}
+            pool.outcomes.join(pool.sets, [owner], '2027-01-14')
+            self.assertEqual(owner['outcomes']['81']['usd_per_work'], .25)
+
+    def test_pull_rates_follow_transfer_state_and_complete_local_repair(self):
+        self.write('charges-2027-01-15-first.json', {'success': True, 'total': 1, 'count': 1, 'results': [
+            {'source': 'instance-81', 'type': 'instance', 'amount': 1, 'metadata': {'label': f'owner=ended;expires={NOW - 1}'}}]})
+        ssh = self.d / 'vast-ssh'
+        ssh.write_text('#!/bin/sh\nset -eu\ncd "$FAKE_DIR"; shift; exec "$@"\n')
+        ssh.chmod(0o755)
+        folder = self.d / 'results'
+        folder.mkdir()
+        (folder / 'data').write_text('ok')
+        checker = self.d / 'verify'
+        checker.write_text('#!/bin/sh\nset -eu\ntest -f "$1/data"\nprintf \'{"a":2}\\n\'\n')
+        checker.chmod(0o755)
+        opts = ('--into', str(self.d / 'raw'))
+        check = ('--since', '2027-01-15', '--starts', str(checker), '--solver', str(checker), '--check', str(checker))
+
+        def rate():
+            p = self.run_cli('ls', '--venue', 'vast', '--days', '1', '--json')
+            self.assertEqual(p.returncode, 0, p.stderr)
+            owner, = json.loads(p.stdout)['usage']['venues']['vast']['owners']
+            return owner.get('outcomes', {}).get('81', {}).get('usd_per_work')
+
+        self.assertEqual(self.run_cli('pull', '81:results', *opts, *check).returncode, 0)
+        self.assertEqual(rate(), .5)
+        self.assertEqual(self.run_cli('pull', '81:missing', *opts).returncode, 2)
+        self.assertEqual(rate(), .5)
+        # Abrupt CLI termination cannot run a Python exception handler.
+        ssh.write_text('#!/bin/sh\nset -eu\ntouch "$FAKE_DIR/started"\nexec sleep 15\n')
+        env = {'HOME': str(self.d), 'PATH': os.environ['PATH'], 'FAKE_DIR': str(self.d),
+               'COMPUTE_POOL_FILE': str(self.d / 'pool.json'), 'COMPUTE_POOL_NOW': str(NOW)}
+        with subprocess.Popen([CLI, 'pull', '81:results', *opts, *check], env=env, start_new_session=True) as child:
+            try:
+                deadline = time.monotonic() + 10
+                while not (self.d / 'started').exists():
+                    self.assertIsNone(child.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                self.assertIsNone(rate())
+            finally:
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGKILL)
+        self.assertIsNone(rate())
+        self.write('repair.json', {'a': 4})
+        repaired = self.run_cli('outcome', '81', '--target', 'ref', '--build', 'v1', '--since', '2027-01-15', str(self.d / 'repair.json'))
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertEqual(rate(), .25)
+
+    def test_pull_uses_only_same_instance_relay_and_rejects_changed_references(self):
+        self.write('recheck_81.json', {'id': 81, 'ssh_host': 'relay', 'ssh_port': 42, 'image_runtype': 'jupyter'})
+        ssh = self.d / 'vast-ssh'
+        ssh.write_text('#!/bin/sh\nset -eu\ntest "${VAST_SSH_URL:-}" = ssh://root@relay:43 || exit 255\n'
+                       'cd "$FAKE_DIR"; shift; exec "$@"\n')
+        ssh.chmod(0o755)
+        (self.d / 'batch').mkdir()
+        (self.d / 'batch/score').write_text('1')
+        (self.d / 'kit').mkdir()
+        solver = self.d / 'kit/run'
+        solver.write_text('program')
+        checker = self.d / 'verify'
+        checker.write_text('#!/bin/sh\nset -eu\ntest -f "$1/score"\nprintf \'{"a":1}\\n\'\n')
+        checker.chmod(0o755)
+        args = ('pull', '81:batch', '--into', str(self.d / 'raw'), '--json', '--since', '2027-01-15',
+                '--solver', str(solver.parent), '--starts', str(solver.parent), '--check', str(checker))
+
+        def receipt():
+            p = self.run_cli(*args, env={'VAST_SSH_URL': 'stale'})
+            self.assertEqual(p.returncode, 0, p.stderr)
+            summary = json.loads(p.stdout)
+            return summary['recorded'], json.loads((Path(summary['folder']) / 'origin.json').read_text())
+
+        saved, first = receipt()
+        self.assertTrue(saved)
+        solver.chmod(0o755)
+        saved, changed = receipt()
+        self.assertFalse(saved)
+        self.assertNotEqual(first['build'], changed['build'])
+        (solver.parent / 'empty').mkdir()
+        self.assertNotEqual(changed['target'], receipt()[1]['target'])
+        for path in ('$1/score', '$2/run'):
+            checker.write_text(f'#!/bin/sh\nset -eu\nprintf x >> "{path}"\nprintf \'{{"a":1}}\\n\'\n')
+            self.assertIn('check failed', self.run_cli(*args).stderr)
+        self.write('recheck_81.json', {'id': 82, 'ssh_host': 'relay', 'ssh_port': 43})
+        self.assertIn('incomplete transfer', self.run_cli(*args).stderr)
+
+    def test_pull_enforces_aggregate_limits_before_creating_entries(self):
+        for key, limit, extra in [('MAX_BYTES', 2, b'["b",2]\n22'), ('MAX_ENTRIES', 1, b'["d",null]\n'),
+                                  ('MAX_METADATA', 9, b'["f",0]\n')]:
+            stage = self.d / key
+            stage.mkdir()
+            with mock.patch.object(pool.pull, key, limit), self.assertRaisesRegex(ValueError, 'limit'):
+                pool.pull.unpack(io.BytesIO(b'["a",1]\n1' + extra + b'end\n'), stage)
+            self.assertEqual(list(stage.iterdir()), [stage / 'a'])
+        with self.assertRaisesRegex(ValueError, 'path'):
+            pool.pull.unpack(io.BytesIO(b'["../wrong",1]\nqend\n'), stage)
+        with mock.patch.object(pool.pull.os, 'statvfs', return_value=SimpleNamespace(f_bavail=0, f_frsize=1)), self.assertRaises(ValueError):
+            pool.pull.unpack(io.BytesIO(b'["b",1]\n1end\n'), stage)
+        self.assertFalse((stage / 'b').exists())
+
+    def test_pull_publish_failure_leaves_no_receipt(self):
+        args = SimpleNamespace(source='81:results', into=self.d, solver=None, starts=None, since=None, check=None)
+        with (mock.patch.object(pool.pull, 'transfer'), mock.patch.object(Path, 'rename', side_effect=OSError),
+              self.assertRaises(OSError)):
+            pool.pull.receive(args, None, pool.sets, pool.outcomes, '2027-01-15', None)
+        self.assertEqual(list(self.d.glob('81-*/origin.json')), [])
 
     def test_outcome_prices_distinct_results_against_the_revised_whole_rental(self):
         for day, amount in ((14, .2), (15, .4)):
@@ -2984,6 +3112,22 @@ class Split(unittest.TestCase):
         r = self.trial()
         self.assertEqual((r['parallel'], r['work']), (2, 100))
 
+    def test_explicit_budget_reaches_worker_and_zero_opts_out(self):
+        result = self.trial(extra=('--trial-threads', '3', '--cold'))
+        self.assertEqual(result['trial_threads'], 3)
+        self.assertIsNone(result['prior'])
+        self.assertFalse((self.root / 'state').exists())
+        pilot = [row for row in result['attempts'] if row['path'].startswith('calibrated/') and int(row['case']) < 2]
+        self.assertEqual(sorted(row['threads'] for row in pilot), [1, 2])
+        for row in pilot:
+            self.assertEqual((self.root / 'result' / row['path'] / 'value').read_text(),
+                             f"{row['case']}:{row['threads']}")
+        disabled = self.trial('disabled', extra=('--trial-threads', '0'))
+        self.assertIsNone(disabled['trial_threads'])
+        self.assertNotIn('calibrated', disabled['pairs'][0])
+        self.trial('invalid', rc=2, extra=('--trial-threads', '4'))
+        self.assertFalse((self.root / 'invalid').exists())
+
     def test_short_batch_and_literal_case_names(self):
         (self.root / 'cases').write_text('x; touch bad\n../a\n')
         report = self.trial()
@@ -2991,6 +3135,155 @@ class Split(unittest.TestCase):
         self.assertFalse((self.root / 'bad').exists())
         (self.root / 'cases').write_text('dup\ndup\n')
         self.trial('duplicates', rc=2)
+
+
+class SplitCalibration(unittest.TestCase):
+    def test_auto_requires_visible_siblings_and_a_share_that_uses_them(self):
+        split = pool.split
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            allowed = {2, 3, 6, 7, 10, 12, 14, 16}
+            for cpu, siblings in zip(sorted(allowed), ['2-3', '2-3', '6-7', '6-7', '10,12', '10,12', '14,16', '14,16']):
+                path = root / f'cpu{cpu}/topology/thread_siblings_list'
+                path.parent.mkdir(parents=True)
+                path.write_text(siblings + '\n')
+            with (mock.patch.object(split.sys, 'platform', 'linux'),
+                  mock.patch.object(split.os, 'sched_getaffinity', return_value=allowed, create=True) as affinity):
+                with mock.patch.object(split.sys, 'platform', 'darwin'):
+                    self.assertIsNone(split.visible_cores(root))
+                    affinity.assert_not_called()
+                self.assertEqual(split.visible_cores(root), (8, 4))
+                affinity.return_value = {2, 6, 10, 14}
+                self.assertEqual(split.visible_cores(root), (4, 4))
+                affinity.return_value = allowed
+                (root / 'cpu3/topology/thread_siblings_list').write_text('3\n')
+                self.assertIsNone(split.visible_cores(root))
+                (root / 'cpu3/topology/thread_siblings_list').unlink()
+                self.assertIsNone(split.visible_cores(root))
+        args = SimpleNamespace(cores=8, split=3, trial_threads=None)
+        with mock.patch.object(split, 'visible_cores') as topology:
+            for detected, expected in [((8, 4), 4), ((8, 8), None), ((16, 8), None), ((6, 3), None), (None, None)]:
+                topology.return_value = detected
+                self.assertEqual(split.calibration_threads(args), expected)
+            topology.reset_mock()
+            args.trial_threads = 5
+            self.assertEqual(split.calibration_threads(args), 5)
+            args.trial_threads = 0
+            self.assertIsNone(split.calibration_threads(args))
+            topology.assert_not_called()
+            for count in (-1, 2, 6, 8):
+                args.trial_threads = count
+                with self.assertRaisesRegex(ValueError, '--trial-threads'):
+                    split.calibration_threads(args)
+
+    def measure(self, durations, work, hint=None, challenger=None):
+        args = SimpleNamespace(cores=8, split=2, hourly=3600, challenger=challenger)
+        split = pool.split
+        times = [0]
+        elapsed = 0
+        for duration in durations:
+            times.extend((elapsed, elapsed + duration))
+            elapsed += duration
+        times.append(elapsed)
+        clock = mock.Mock(side_effect=times)
+
+        def attempt(args, arm, index, threads, case):
+            return {'case': case, 'path': f'{arm}/{index}', 'threads': threads, 'work': work(arm, index)}
+
+        with mock.patch.object(split, 'attempt', side_effect=attempt), mock.patch.object(split, 'time', SimpleNamespace(monotonic=clock)):
+            report = split.measure(args, list(range(8)), hint, trial_threads=3)
+        self.assertEqual(clock.call_count, len(times))
+        self.assertEqual(report['estimated_usd'], elapsed)
+        self.assertTrue(report['complete'])
+        return report
+
+    def test_warm_split_cannot_skip_a_competing_budget_and_remainder_uses_it(self):
+        report = self.measure([10, 5, 4, 2, 5, 10, 6], lambda arm, i: 1, hint='split')
+        self.assertEqual(report['pairs'][1]['order'], report['pairs'][0]['order'][::-1])
+        self.assertEqual((report['selected'], report['parallel'], report['threads'], report['trial_threads']),
+                         ('calibrated', 2, 3, 3))
+        self.assertEqual(len(report['pairs']), 2)
+        self.assertEqual(report['estimated_usd_per_work'], 42 / 8)
+        for indices in ((0, 1), (2, 3), (4, 5)):
+            self.assertEqual(sorted(row['threads'] for row in report['attempts']
+                                    if row['path'].startswith('calibrated/') and row['case'] in indices), [1, 2])
+        self.assertEqual([row['case'] for row in report['best']], list(range(8)))
+
+    def test_slower_than_split_never_wins_and_keeps_checked_work(self):
+        report = self.measure([10, 2, 7, 7, 2, 10, 4], lambda arm, i: 1.1 if arm == 'calibrated' else 1)
+        self.assertEqual(report['selected'], 'split')
+        self.assertAlmostEqual(report['work'], 8.4)
+        self.assertTrue(all(row['path'].startswith('calibrated/') for row in report['best'][:4]))
+
+    def test_rejects_low_work_invalid_and_inconsistent_calibration(self):
+        for bad_work, second_duration in ((0.8, 1), (None, 1), (1, 8)):
+            with self.subTest(bad_work=bad_work, second_duration=second_duration):
+                report = self.measure([10, 4, 2, second_duration, 4, 10, 3],
+                                      lambda arm, i, bad=bad_work: bad if arm == 'calibrated' and i >= 2 else 1)
+                self.assertEqual(report['selected'], 'split')
+                self.assertFalse(any(row['path'].startswith('calibrated/') and row['case'] >= 4
+                                     for row in report['attempts']))
+
+    def test_failed_calibrated_remainder_retries_only_missing_cases(self):
+        def work(arm, i):
+            if arm == 'calibrated':
+                return None if i == 5 else 2
+            return 1
+
+        report = self.measure([10, 6, 2, 2, 6, 10, 4, 4], work)
+        self.assertEqual((report['selected'], report['threads']), ('control', 8))
+        self.assertIn('calibrated failed after selection', report['reason'])
+        self.assertEqual(report['best'][4]['path'], 'calibrated/4')
+        self.assertEqual(report['best'][5]['path'], 'control/5')
+        self.assertFalse(any(row['path'] == 'control/4' for row in report['attempts']))
+
+    def test_two_group_savings_can_still_fail_the_overall_gate(self):
+        # The first group dominates the control work; the second dominates the calibrated work.
+        def work(arm, i):
+            return {'control': (100, 1), 'split': (0, 0), 'calibrated': (100, 1000)}[arm][i >= 2]
+        report = self.measure([2, 1, 1, 2900, 4, 3], work)
+        self.assertEqual(report['pairs'][1]['order'], ['calibrated', 'control'])
+        self.assertEqual(report['selected'], 'control')
+        self.assertTrue(all(pair['calibrated_saving'] >= .25 for pair in report['pairs']))
+        self.assertIsNone(report['pairs'][1]['saving'])  # no ordinary split in this group
+
+    def test_no_speculative_work_when_the_remaining_time_is_needed_for_controls(self):
+        args = SimpleNamespace(cores=8, split=2, hourly=None, challenger=None, managed=True, unit_timeout=12)
+        with (mock.patch.object(pool.split, 'time', SimpleNamespace(monotonic=iter([0, 0, 3, 3, 6, 6, 6, 12, 12]).__next__)),
+              mock.patch.object(pool.split, 'attempt', side_effect=lambda a, arm, i, threads, case: {'work': 1}) as run):
+            report = pool.split.measure(args, list(range(8)), trial_threads=4)
+        self.assertTrue(report['complete'])
+        self.assertNotIn('calibrated', [c.args[1] for c in run.call_args_list])
+        self.assertIn('skipped', report['pairs'][0]['calibrated'])
+
+    def test_timeout_before_older_worker_creates_its_process_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            interpreter = Path(tmp) / 'delayed'
+            interpreter.write_text('#!/bin/sh\nexec sleep 2\n')
+            interpreter.chmod(0o700)
+            old = SimpleNamespace(version_info=(3, 10), executable=str(interpreter))
+            with mock.patch.object(pool.split, 'sys', old), self.assertRaises(subprocess.TimeoutExpired):
+                pool.split.checked_run(['true'], time.monotonic() + .1)
+
+    def test_calibration_does_not_replace_stall_rechecks(self):
+        def work(arm, i):
+            return int(arm == 'challenger' or (arm == 'split' and i >= 2))
+        report = self.measure([1] * 7, work, hint='split', challenger='alt')
+        self.assertEqual(report['selected'], 'control')
+        self.assertTrue(all('challenger' in pair and 'calibrated' not in pair for pair in report['pairs']))
+
+    def test_history_is_scoped_to_candidate_budget(self):
+        split = pool.split
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'profile'
+            trial = {'complete': True, 'selected': 'split', 'pairs': [{}, {}], 'remainder_work': 1, 'trial_threads': 3}
+            split.remember(base, trial)
+            self.assertEqual(split.matching_prior(split.prior(base), 3), 'split')
+            self.assertIsNone(split.matching_prior(split.prior(base), 2))
+            self.assertIsNone(split.matching_prior(split.prior(base), None))
+            split.remember(base, {**trial, 'selected': 'calibrated'})
+            self.assertEqual(split.matching_prior(split.prior(base), 3), 'calibrated')
+            self.assertIsNone(split.matching_prior(split.prior(base), 4))
 
 
 class Helpers(unittest.TestCase):
