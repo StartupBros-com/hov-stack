@@ -67,7 +67,7 @@ test('skill-watch: a change is told once, at the next step or prompt, from the c
   w.skill('# Probe\n\n## Rent\n\nuse each\nkeep\n');
   assert.ok(w.prompt('go on').endsWith('- by hand\n+ use each'), 'the second change starts from the loaded text, which is what the chat has');
   w.skill('# Probe\n\n## Rent\n\nby hand\nkeep\n');
-  assert.match(w.step(), /back to the text that this chat loaded/);
+  assert.match(w.step(), /^Back to the text that this chat loaded, .*: \/probe\.$/);
   assert.equal(w.step(), null);
 });
 
@@ -93,7 +93,7 @@ test('skill-watch: a later note withdraws an earlier one, and what cannot be com
   w.skill('# Probe\n\na\nb\nc\n');
   assert.match(w.step(), /an earlier note about it no longer holds\.\n\n.*\+ c$/s);
   fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: probe\narguments: [issue]\n---\n\n# Probe\n\nfix $issue\n');
-  assert.equal(w.step(), null);
+  assert.match(w.step(), /^Changed since .*Read the file/, 'the earlier note must not stand');
 });
 
 test('skill-watch: what a reload or a compaction has told is not told again', (t) => {
@@ -133,13 +133,13 @@ test('skill-watch: a long change gives the path, and several changes share the r
   const names = ['one', 'two', 'three'];
   w.log(...names.map((n) => load(w.skill(long('new'), n), long('old'))));
   const note = w.step();
-  assert.match(note, /^Changed a lot .*\/one \(.*\/two \(.*\/three \(.*Read the file/, 'each of them is over the room by itself');
+  assert.match(note, /^Changed since .*\/one \(.*\/two \(.*\/three \(.*Read the file/, 'each of them is over the room by itself');
   assert.ok(note.length < 1000);
   const rows = names.map((n) => load(w.skill(`# P\n\n${'n'.repeat(3000)}\n`, n), `# P\n\n${'o'.repeat(50)}\n`));
   w.log(...rows);
   const shared = w.step();
   assert.equal(shared.match(/^\+ n+$/gm).length, 2);
-  assert.match(shared, /Changed a lot .*three\/SKILL\.md/s);
+  assert.match(shared, /Changed since .*three\/SKILL\.md/s);
   const many = Array.from({ length: 14 }, (_, i) => `s${i}`);
   w.log(...many.map((n, i) => load(w.skill(`# P\n\n${'n'.repeat(i ? 900 : MAX_DIFF - 200)}\n`, n), '# P\n\nold\n')));
   const all = w.step();
@@ -154,9 +154,32 @@ test('skill-watch: a copy that a compaction cut is judged by the part that is he
   w.log(boundary, kept(dir, `# Probe\n\none\ntwo\nthr${cut}`));
   assert.match(w.step(), /in the part that is still here/);
   w.skill('# Probe\n\none\ntwo\nthree\nFOUR\n');
-  assert.match(w.step(), /part of the \/probe skill that is still in this context is the same as in its file again/);
-  w.skill('# Probe\n\none\ntwo\nthree\nFIVE\n');
-  assert.equal(w.step(), null, 'a change past the cut waits for the reload');
+  const settled = /^Changed since .*\/probe \(.*Read the file/;
+  assert.match(w.step(), settled, 'an earlier note may be about text that is cut now');
+  assert.equal(w.step(), null);
+});
+
+test('skill-watch: past the cut, a compaction\'s note is neither confirmed nor withdrawn, and an untold change waits', (t) => {
+  const w = world(t);
+  const cut = '\n\n[... skill content truncated for compaction';
+  const page = (b, rent) => `# Probe\n\na\n${b}\nc\n${rent}\n`;
+  const dir = w.skill(page('b', 'rent'));
+  const after = [boundary, kept(dir, `# Probe\n\na\nb\nc${cut}`)];
+  w.log(...after);
+  w.step();
+  w.skill(page('b', 'rent slowly'));
+  assert.equal(w.step(), null, 'nothing was said of that part, and the cut text says how to get it back');
+  for (const next of [page('b', 'rent --force-all'), page('b', 'rent'), page('B2', 'rent --force')]) {
+    w.skill(page('b', 'rent --force'));
+    w.log(load(dir, page('b', 'rent')));
+    assert.match(w.compacted(), /\+ rent --force$/);
+    w.log(...after);
+    assert.equal(w.step(), null);
+    w.skill(next);
+    const note = w.step();
+    assert.match(note, /^Changed since .*Read the file/);
+    assert.doesNotMatch(note, /no longer holds|same as|Back to/);
+  }
 });
 
 test('skill-watch: an update of a skill\'s plugin is seen in the list of installed plugins', (t) => {
@@ -217,6 +240,7 @@ test('skill-watch: the launcher starts node exactly when there is something to l
   assert.ok(!starts(), 'nothing is newer');
   assert.ok(!starts({ prompt: 'go on' }, 'UserPromptSubmit/skill-watch-prompt.js'));
   assert.ok(starts({ prompt: '/probe' }, 'UserPromptSubmit/skill-watch-prompt.js'), 'a typed skill');
+  assert.ok(starts({ prompt: '\n/probe' }, 'UserPromptSubmit/skill-watch-prompt.js'));
   assert.ok(starts({ session_id: 'another' }), 'another chat has its own list');
   assert.ok(starts({ session_id: '../s1' }), 'no path from an odd id: node answers');
   back(path.join(dir, 'SKILL.md'), 5);

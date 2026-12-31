@@ -309,9 +309,9 @@ function held(file, cwd) {
 }
 
 /** One text for the changed skills, [{name, is, part}]: their changed lines while there is room, else their files. */
-function notes(changed) {
+function notes(changed, used = 0) {
   const where = ({ name, is }) => `/${name} (${is.file})`;
-  let room = MAX_NOTE - changed.reduce((n, c) => n + where(c).length + 2, 0);
+  let room = MAX_NOTE - used - changed.reduce((n, c) => n + where(c).length + 2, 0);
   const told = [];
   const long = [];
   for (const c of changed) {
@@ -319,14 +319,14 @@ function notes(changed) {
     const moved = c.is.to ? ` Version ${c.is.to} of its plugin is installed now, and its base directory is ${c.is.dir}.` : '';
     const note = `The file of the /${c.name} skill has changed since this chat loaded it, so the copy in this context is old.${moved} `
       + (c.part ? 'These are the changes in the part that is still here' : 'These are all the changes, so there is no need to read the file again')
-      + ` ("-" is gone, "+" is current). From now on, follow the skill with them made; an earlier note about it no longer holds.\n\n${shown}`;
+      + ` ("-" is gone, "+" is current). From now on, follow the skill with them made${c.part ? '' : '; an earlier note about it no longer holds'}.\n\n${shown}`;
     if (!shown || shown.length > MAX_DIFF || note.length > room) long.push(where(c));
     else {
       room -= note.length;
       told.push(note);
     }
   }
-  if (long.length) told.push(`Changed a lot since this chat loaded them, so the copies in this context are old: ${long.join(', ')}. Read the file before you follow that skill again.`);
+  if (long.length) told.push(`Changed since this chat loaded them, by more than can be shown here, so what this context says of them is old: ${long.join(', ')}. Read the file before you follow that skill again.`);
   return told;
 }
 
@@ -360,20 +360,20 @@ function atStep(file, input) {
       if (!now || state[dir] === now) continue;
       const is = change(copy, input.cwd);
       const name = copy.name || path.basename(copy.dir);
-      if (is === undefined) continue;
       const part = copy.body.includes(CUT);
-      if (!is) {
-        if (state[dir]) {
-          back.push(part ? `The part of the /${name} skill that is still in this context is the same as in its file again. An earlier note about that part no longer holds.`
-            : `The file of the /${name} skill is back to the text that this chat loaded. Drop the changes you were told of.`);
+      // An earlier note may be about text that a compaction has cut since: only the file can settle that.
+      const unsure = state[dir] && (part || is === undefined);
+      if (!is && !unsure) {
+        if (is === null && state[dir]) {
+          back.push(`/${name}`);
+          delete state[dir];
         }
-        delete state[dir];
         continue;
       }
       state[dir] = now;
       // Its own edit is no news: Claude Code lets a chat edit only a file that it has read as it stands.
       const mine = /^(Edit|Write|MultiEdit)$/.test(input.tool_name) && input.tool_input && input.tool_input.file_path;
-      if (!mine || real(mine) !== real(skill)) changed.push({ name, is, part });
+      if (!mine || real(mine) !== real(skill)) changed.push({ name, is: unsure ? { file: skill, lines: null } : is, part });
     }
     const tmp = `${list}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, `${[...files].join('\n')}\n`);
@@ -382,7 +382,8 @@ function atStep(file, input) {
     fs.renameSync(tmp, list);
     return state;
   });
-  return [...back, ...notes(changed)].join('\n\n') || null;
+  const same = back.length ? [`Back to the text that this chat loaded, so drop the changes you were told of: ${back.join(', ')}.`] : [];
+  return [...same, ...notes(changed, same.join('').length)].join('\n\n') || null;
 }
 
 function real(p) {

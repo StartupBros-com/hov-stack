@@ -183,7 +183,7 @@ case $_hn_arm in
       _hn_id=${_hn_id%%'"'*}
       case $_hn_buf in
         *'"agent_id":"'* | *'"tool_name":"Skill"'*) exit 0 ;;
-        *'"prompt":"/'* | *'"prompt":" '*) ;;
+        *'"prompt":"/'* | *'"prompt":" '* | *'"prompt":"\n'*) ;;
         *)
           case $_hn_id in
             '' | *[!A-Za-z0-9_-]*) ;;

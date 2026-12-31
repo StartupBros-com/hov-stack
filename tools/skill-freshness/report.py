@@ -13,7 +13,7 @@ def load(path, model=None):
     rows = {}
     for r in map(json.loads, open(path)):
         if model and r['model'] != model: continue
-        rows[(r['case'], r['spot'], r['arm'], r.get('run', 0))] = r
+        rows[(r['model'], r['case'], r['spot'], r['arm'], r.get('run', 0))] = r
     return list(rows.values())
 
 
