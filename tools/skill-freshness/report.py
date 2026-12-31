@@ -6,7 +6,7 @@ import math
 import random
 import statistics
 
-SPOTS = ['before', 'after', 'next', 'mid', 'same']
+SPOTS = ['before', 'after', 'next', 'mid', 'soon', 'late', 'same']
 
 
 def load(path, model=None):

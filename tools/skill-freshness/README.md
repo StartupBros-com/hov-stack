@@ -24,6 +24,17 @@ Each session is a real, sealed Claude Code 2.1.358 chat with one made-up command
 - In the control, where a compaction happens and the page does not change, stock and the three hooks got 40 of 40, and `hybrid` added 4 tokens.
 - New chats got 80 of 80 (Sonnet) and 79 of 80 (Haiku), so the pages can be followed. No page was left out and no session was void.
 
+## The very next command
+
+Run after the final, on 12 of the generated pages with Haiku 5.5, and not part of the planned tests. The question was whether the note comes in time for the command right after the change.
+
+| entrant | page changes while a command runs | page changes while the chat is writing its next command |
+|---|---|---|
+| `hybrid`, `short-notice`, `rules-cat` | 12/12 each | 0/12 each |
+| stock | 0/12 | 0/12 |
+
+So one command can still go out under the old rule. The note comes right after it. A hook could stop that only by refusing the command, and then each change to a skill would interrupt every chat that holds it, whatever that chat is doing. We left that out.
+
 ## What stage 1 showed
 
 13 entrants on 30 generated pages, Haiku 5.5, and three more that were added on the way.

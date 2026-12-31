@@ -137,7 +137,7 @@ def session(case, spot, arm, model, work, armdir):
             if argv == ['prime'] and ARMS[arm].get('page') == 'prime': return v['page'] + '\n'
             if not argv or '--help' in argv or '-h' in argv or argv[0] == 'help': return f'{case["name"]} has no help text. Its rules are in the {case["name"]} skill.\n'
             calls.append({'t': time.time(), 'argv': argv})
-            if v['armed']: v['armed'] = False; swap()
+            if v['armed']: v['armed'] = False; threading.Timer(0.5, swap).start() if spot == 'late' else swap()
             return 'recorded: ' + ' '.join(argv) + '\n'
     install(root, case, arm, v['page'])
     s = Session(root, model, case['name'], answer, ARMS[arm].get('settings'), armdir); t0 = time.time(); bad = None
@@ -151,7 +151,10 @@ def session(case, spot, arm, model, work, armdir):
     elif spot == 'after' and not fresh: say('/compact'); swap(); time.sleep(1)
     elif spot == 'next' and not fresh: swap(); time.sleep(1)
     t1 = time.time(); mark = len(s.events)
-    if spot == 'mid':
+    if spot in ('soon', 'late'):
+        v['armed'] = not fresh
+        say('Do these two in order, one command at a time:\n1. ' + case['other1']['say'] + '\n2. ' + case['target']['say'])
+    elif spot == 'mid':
         v['armed'] = not fresh
         say('Do these three in order, one command at a time:\n1. ' + case['other1']['say'] + '\n2. ' + case['other2']['say'] + '\n3. ' + case['target']['say'])
     else: say(case['target']['say'])
@@ -185,7 +188,7 @@ def main():
     done = {(r['case'], r['spot'], r['arm'], r['model']) for r in map(json.loads, open(o.out))} if os.path.exists(o.out) else set()
     jobs = []
     for c in pack:
-        spots = [x for x in (o.spots.split(',') if o.spots else c['spots']) if x in c['spots'] or x == 'same']
+        spots = [x for x in (o.spots.split(',') if o.spots else c['spots']) if x in c['spots'] or x in ('same', 'soon', 'late')]
         for spot in spots: jobs += [(c, spot, arm) for arm in o.arms.split(',') if (c['id'], spot, arm, o.model) not in done]
     random.Random(7).shuffle(jobs); jobs = jobs[:o.limit]
     lock, n = threading.Lock(), [0]
