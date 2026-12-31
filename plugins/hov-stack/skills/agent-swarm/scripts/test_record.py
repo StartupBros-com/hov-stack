@@ -211,10 +211,26 @@ class OpenAndSync(RecordCase):
         out = self.sync_board("# x\ntarget: 10\n")
         self.assertIn("no `public:` line", out)
         self.assertIn("no `held:` line", out)
-        out = self.sync_board("# x\ntarget: 10\npublic: none\nheld: none\n")
+        self.write(self.a, "rivals.md", "leader: 900 core-hours, https://example.org/post\n")
+        out = self.sync_board("# x\ntarget: 10\npublic: none\nheld: none\ntoday: 3 tries, 4 core-hours against 900\n")
         self.assertNotIn("line:", out)
+        self.assertNotIn("today:", out)
         self.assertNotIn("held back", out)
         self.assertNotIn("no `public:` line", self.record("sync", self.a, "--plan").stdout)
+
+    def test_sync_asks_for_the_leaders_hours_and_how_they_work(self):
+        self.open_a()
+        rest = "public: none\nheld: none\n"
+        out = self.sync_board(rest)
+        self.assertIn("search hours beside the leaders'", out)
+        self.assertIn("no rivals.md", out)
+        for today in ("3 tries, 40 core-hours of search", "12 tries against a target of 20", "none"):
+            self.assertIn("search hours beside", self.sync_board(rest + "today: %s\n" % today), today)
+        self.write(self.a, "rivals.md", "x\n")
+        for today in ("40 core-hours against 900", "12 GPU-hours, leaders' hours unknown (read their posts)", "6 h against 60 h"):
+            out = self.sync_board(rest + "today: %s\n" % today)
+            self.assertNotIn("search hours beside", out, today)
+            self.assertNotIn("rivals.md", out)
 
     def test_sync_prints_back_a_hold_that_quotes_no_rule(self):
         self.open_a()
