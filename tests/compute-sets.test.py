@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
+import runpy
 import shutil
 import signal
 import subprocess
@@ -17,6 +18,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -392,6 +394,12 @@ class Sets(unittest.TestCase):
         self.cli(*same, "--timeout", "10m", "--", "sleep 28")
         self.assertEqual(len(self.calls("create", "instance")), 1, self.log())
 
+    def test_a_machine_says_how_long_each_piece_may_run(self):
+        runner = runpy.run_path(str(ROOT / "bin/compute_runner.py"))
+        limit = runner["limit"]
+        self.assertEqual([limit({"timeout": 60}, {}), limit({"timeout": 60}, {"timeout": 600}), limit({"timeout": 60}, {"timeout": 30}), limit({}, {"timeout": 30})],
+                         [60, 600, 60, None], "typed again with less, a running piece keeps what it had")
+
     def test_costly_work_near_its_limit_is_told_of_once(self):
         sys.path.insert(0, str(ROOT / "bin"))
         import compute_pool
@@ -399,17 +407,23 @@ class Sets(unittest.TestCase):
         said, sent = [], []
         k.log, k.busy = said.append, SimpleNamespace(submit=lambda fn, *a: sent.append(a))
         k.units, k.st = {"u": ("piece-1", "cmd")}, {}
-        k.spec = {"name": "s", "session": "abc", "list": {"timeout": 5400, "added": "x"}}
-        k.warn_of_limit({"usd_h": 4.5, "longest": 4500}, [])
-        k.warn_of_limit({"usd_h": 0.4, "longest": 4500}, ["u"])
-        self.assertEqual(said, [], "nothing late, or nothing much at stake")
+        k.spec = {"name": "s", "session": "abc", "list": {"added": "x"}}
+        k.warn_of_limit({"usd_h": 4.5, "slots": 1}, [])
+        k.warn_of_limit({"usd_h": 4.5, "slots": 8}, [("u", 4500, 5400)])
+        self.assertEqual(said, [], "nothing late, or an eighth of a machine")
         for _ in range(2):
-            k.warn_of_limit({"usd_h": 4.5, "longest": 4500}, ["u"])
-        self.assertEqual([len(said), len(sent), sent[0][0]], [1, 1, "abc"])
+            k.warn_of_limit({"usd_h": 4.5, "slots": 1}, [("u", 4500, 5400)])
+        self.assertEqual([len(said), len(sent)], [1, 1])
         self.assertIn("will be stopped in about 15 minutes, at the --timeout of 90 minutes, with nothing in $OUT/save: about $5.62 of work", said[0])
         k.spec["list"]["added"] = "y"
-        k.warn_of_limit({"usd_h": 4.5, "longest": 4500}, ["u"])
+        k.warn_of_limit({"usd_h": 4.5, "slots": 1}, [("u", 4500, 5400)])
         self.assertEqual(len(said), 2, "a list typed again is a new one")
+        with mock.patch.object(compute_pool, "tell_chat", side_effect=[(False, "exit 1"), (True, None)]) as tell, mock.patch.object(time, "sleep"):
+            k.tell("a", "b")
+        self.assertEqual([tell.call_count, len(said)], [2, 2], "a message that did not go out is sent again")
+        with mock.patch.object(compute_pool, "tell_chat", return_value=(False, "exit 1")), mock.patch.object(time, "sleep"):
+            k.tell("a", "b")
+        self.assertIn("could not be told: exit 1", said[-1])
 
     def test_the_ceiling_rises_only_for_a_faster_card_and_not_without_end(self):
         sys.path.insert(0, str(ROOT / "bin"))

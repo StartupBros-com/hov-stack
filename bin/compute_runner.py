@@ -296,6 +296,7 @@ def serve():
     except OSError:
         return
     touch("busy")
+    touch("extends")  # an older program that is still running here does not read conf["timeout"]
     n_gpus, n_cores = len(gpus()), cores()
     last = (time.time(), cpu_seconds(), net_bytes())
     while True:
@@ -318,6 +319,11 @@ def serve():
             last = now
         dead_man(conf)
         time.sleep(0.2 if working else 1)
+
+
+def limit(unit, conf):
+    """The most a unit may run: what it came with, or what its list allows since, when that is more."""
+    return unit.get("timeout") and max(unit["timeout"], conf.get("timeout") or 0)
 
 
 def step(conf, n_gpus, n_cores):
@@ -343,15 +349,15 @@ def step(conf, n_gpus, n_cores):
     for uid in names("work"):
         folder = at("work", uid)
         unit = load(os.path.join(folder, "unit.json"), {})
-        ran = time.time() - (unit.get("began") or time.time())
+        ran, most = time.time() - (unit.get("began") or time.time()), limit(unit, conf)
         if not os.path.exists(os.path.join(folder, "rc")):
             if alive(folder):
-                if not unit.get("timeout") or ran < max(unit["timeout"], conf.get("timeout") or 0):  # typed again with more time
+                if not most or ran < most:
                     taken[unit.get("slot")] = uid
                     continue
                 kill(folder)
                 with open(os.path.join(folder, "log"), "a") as f:
-                    f.write("\npool: stopped at its time limit, %d seconds\n" % max(unit["timeout"], conf.get("timeout") or 0))
+                    f.write("\npool: stopped at its time limit, %d seconds\n" % most)
                 write(os.path.join(folder, "rc"), "124\n")
             elif not os.path.exists(os.path.join(folder, "rc")):  # it may have finished since the first look
                 unit["restarts"] = unit.get("restarts", 0) + 1
@@ -462,12 +468,14 @@ def sync():
     for uid in names("done"):
         unit = load(at("done", uid, "unit.json"), {})
         done.append([uid, int((read(at("done", uid, "rc")) or "1").strip() or 1), unit.get("seconds")])
-    running = [[uid, round(now - (load(at("work", uid, "unit.json"), {}).get("began") or now), 1)] for uid in names("work")]
+    conf, work = load(at("conf.json"), {}), {uid: load(at("work", uid, "unit.json"), {}) for uid in names("work")}
+    running = [[uid, round(now - (unit.get("began") or now), 1)] for uid, unit in work.items()]
     disk = os.statvfs(POOL)
     print(json.dumps({
-        "cores": n_cores, "gpus": n_gpus, "slots": slots(load(at("conf.json"), {}), n_gpus, n_cores),
+        "cores": n_cores, "gpus": n_gpus, "slots": slots(conf, n_gpus, n_cores),
         "queued": [n.split(".", 1)[1] for n in names("queue")], "running": running, "done": done,
         "saves": [uid for uid, _ in running if os.path.exists(at("work", uid, "save"))],
+        "limits": {uid: limit(unit, conf) for uid, unit in work.items() if limit(unit, conf)} if os.path.exists(at("extends")) else {},
         "idle": 0 if idle else round(age("busy")), "free_gb": round(disk.f_bavail * disk.f_frsize / 1e9, 1),
         "setup": None if not os.path.exists(at("setup.sh")) else {
             "rc": int(rc) if rc.isdigit() else None, "tail": (read(at("setup", "log")) or "")[-1500:]},

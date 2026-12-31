@@ -654,6 +654,7 @@ def plain(r):
         raise ValueError('no usable CPU quota in worker reply')
     return {"slots": min(4096, max(0, int(r["slots"]))), "cores": cores, "gpus": int(r["gpus"]), "free_gb": float(r["free_gb"]), "idle": float(r["idle"]),
             "queued": [str(u) for u in r["queued"]], "running": [(str(u), float(sec)) for u, sec in r["running"]], "saves": [str(u) for u in r["saves"]],
+            "limits": {str(u): float(sec) for u, sec in (r.get("limits") or {}).items()},  # none from a machine set up before 2027
             "done": [(str(u), int(rc), None if sec is None else float(sec)) for u, rc, sec in r["done"]],
             "setup": setup and {"rc": None if setup["rc"] is None else int(setup["rc"]), "tail": str(setup["tail"])[-1500:]}}
 
@@ -1047,7 +1048,8 @@ class Keeper:
                  idle=reply["idle"] * RUSH, heard=t, as_of=reply["as_of"], queued=reply["queued"], running=[u for u, _ in reply["running"]])
         m["since"] = {u: since.get(u, m["as_of"]) for u in m["queued"]}  # when each was first seen in line
         m["longest"] = max([s for _, s in reply["running"]], default=0)
-        self.warn_of_limit(m, [u for u, s in reply["running"] if u in self.units and u not in reply.get("saves", []) and s > 0.8 * self.spec["list"]["timeout"]])
+        limits = reply["limits"]
+        self.warn_of_limit(m, [(u, s, limits[u]) for u, s in reply["running"] if u in self.units and u not in reply["saves"] and s > 0.8 * limits.get(u, math.inf)])
         m["forget"] = []
         if m["phase"] == "ready" and not (self.units and self.left) and t - m.get("ready_at", t) > WORTH / RUSH:
             self.worth(m)
@@ -1147,19 +1149,32 @@ class Keeper:
             self.pending.insert(0, uid)
 
     def warn_of_limit(self, m, late):
-        """A piece that is stopped at its limit and saved nothing was paid for and is gone. Said once a list, while there is time left."""
+        """A piece that is stopped at its limit and saved nothing was paid for and is gone. Said once a list, while there is time left.
+        `late`: (unit, seconds it ran, its limit)"""
         listing = self.spec.get("list") or {}
-        paid = (m.get("usd_h") or 0) * m["longest"] / 3600
-        if not late or paid < WORTH_A_WORD or self.st.get("told_limit") == listing["added"]:
+        paid = (m.get("usd_h") or 0) / max(1, m.get("slots") or 1) * sum(s for _, s, _ in late) / 3600
+        if paid < WORTH_A_WORD or self.st.get("told_limit") == listing["added"]:
             return
         self.st["told_limit"] = listing["added"]
-        left = max(0, listing["timeout"] - m["longest"]) / 60
-        what = (f"{len(late)} running piece(s) of {self.spec['name']} will be stopped in about {left:.0f} minutes, at the --timeout of {listing['timeout'] / 60:.0f} minutes, "
-                f"with nothing in $OUT/save: about ${paid:.2f} of work. To let them run on, type the same command again with a longer --timeout")
+        what = (f"{len(late)} running piece(s) of {self.spec['name']} will be stopped in about {max(0, min(most - s for _, s, most in late)) / 60:.0f} minutes, at the --timeout "
+                f"of {min(most for _, _, most in late) / 60:.0f} minutes, with nothing in $OUT/save: about ${paid:.2f} of work. "
+                "To let them run on, type the same command again with a longer --timeout")
         self.log(what)
         if self.spec.get("session"):
-            self.busy.submit(pool.tell_chat, self.spec["session"], f"{self.spec['name']} is about to lose running work to its time limit",
-                             f"{what}. First of them: {self.units[late[0]][0]}. This message is automatic and needs no answer.")
+            self.busy.submit(self.tell, f"{self.spec['name']} is about to lose running work to its time limit",
+                             f"{what}. First of them: {self.units[late[0][0]][0]}. This message is automatic and needs no answer.")
+
+    def tell(self, subject, text):
+        for wait in (60, 60, 0):
+            try:
+                stored, unread = pool.tell_chat(self.spec["session"], subject, text)
+            except (OSError, ValueError) as exc:
+                stored, unread = False, str(exc)
+            if stored:
+                break
+            time.sleep(wait / RUSH)
+        if unread:
+            self.log(f"the chat that owns this set {'may not read that' if stored else 'could not be told'}: {unread}")
 
     def fits_split(self, m):
         return not (self.spec.get("list") or {}).get("split") or m.get("cores", 0) >= self.spec["per"]["cores"]
