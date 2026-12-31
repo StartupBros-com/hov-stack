@@ -112,6 +112,9 @@ approved_subdir_plugin_name() {
 
 # Plugins that moved out of the monorepo into a repository of their own, which holds more
 # than the plugin: only the folder plugin/ is what gets installed.
+# Teach the announce service the new repository first, and let that deploy: it sends the
+# Tool Drop cards and refuses this whole list over one entry it does not know. hov-guard
+# moved without it on 2026-12-31, and no plugin's card went out for three hours.
 own_repository() {
   case "$1" in
     hov-guard) printf '%s\n' 'https://github.com/StartupBros-com/hov-guard.git' ;;
