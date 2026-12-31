@@ -53,7 +53,6 @@ test('skill-refresh: a replayed skill whose file changed comes with the changed 
   const note = w.ask();
   assert.match(note, /\/probe text in this reload is an old copy/);
   assert.ok(note.endsWith('In "## Renting":\n- rent by hand\n+ use up'), note);
-  assert.ok(note.includes(path.join(dir, 'SKILL.md')));
   assert.ok(!note.includes('keep this'));
 });
 
@@ -202,14 +201,14 @@ test('skill-refresh: a plugin installed for another project does not count', (t)
   assert.equal(w.compacted(), null, 'the copy from the newest version is current, whatever was loaded before it');
 });
 
-test('skill-refresh: after a compaction, names the loaded skills whose files changed', (t) => {
+test('skill-refresh: after a compaction, gives the changes to the loaded skills whose files changed', (t) => {
   const w = world(t);
   const dir = w.skill('# Probe\n\nnew\n');
   const same = w.skill('# Same\n\nsame\n', path.join(w.root, 'skills', 'same'));
   const before = [load(dir, '# Probe\n\nold\n'), load(same, '# Same\n\nsame\n', 'c1')];
   w.log(...before);
   const note = w.compacted();
-  assert.ok(note.includes(`/probe (${path.join(dir, 'SKILL.md')})`));
+  assert.ok(note.startsWith('The file of the /probe skill has changed') && note.endsWith('- old\n+ new'), note);
   assert.ok(!note.includes('/same'));
   w.log(...before, boundary);
   assert.equal(w.compacted(), note, 'also when the new boundary is already written');

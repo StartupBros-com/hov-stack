@@ -345,6 +345,20 @@ add(SR, 'skill-refresh: a subagent is silent', 'quiet', { fx: skillRefreshFx, pa
 const compactedFx = (fx, source) => ({ hook_event_name: 'SessionStart', source, transcript_path: path.join(fx.root, 't.jsonl') });
 add('SessionStart/compact-skills.js', 'compact-skills: a loaded skill whose file changed is named', 'emit', { fx: skillRefreshFx, payload: (fx) => compactedFx(fx, 'compact') });
 add('SessionStart/compact-skills.js', 'compact-skills: a fresh session is silent', 'quiet', { fx: skillRefreshFx, payload: (fx) => compactedFx(fx, 'startup') });
+const SW = 'PostToolUse/skill-watch.js';
+const SWP = 'UserPromptSubmit/skill-watch-prompt.js';
+const skillWatchFx = () => {
+  const fx = skillRefreshFx();
+  const content = `Base directory for this skill: ${path.join(fx.root, 'skills', 'probe')}\n\n# Probe\n\nold rule\n`;
+  fs.writeFileSync(path.join(fx.root, 't.jsonl'), `${JSON.stringify({ type: 'user', isMeta: true, message: { content: [{ type: 'text', text: content }] } })}\n`);
+  return fx;
+};
+const stepFx = (fx, extra) => ({ session_id: 'golden-sw-01', hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'ls' }, transcript_path: path.join(fx.root, 't.jsonl'), ...extra });
+const promptFx = (fx, extra) => ({ session_id: 'golden-sw-01', hook_event_name: 'UserPromptSubmit', prompt: 'go on', transcript_path: path.join(fx.root, 't.jsonl'), ...extra });
+add(SW, 'skill-watch: a step after a loaded skill changed emits the change', 'emit', { fx: skillWatchFx, payload: (fx) => stepFx(fx) });
+add(SW, 'skill-watch: a subagent is silent', 'quiet', { fx: skillWatchFx, payload: (fx) => stepFx(fx, { agent_id: 'sub-1' }) });
+add(SWP, 'skill-watch-prompt: a prompt after a loaded skill changed emits the change', 'emit', { fx: skillWatchFx, payload: (fx) => promptFx(fx) });
+add(SWP, 'skill-watch-prompt: no session id is silent', 'quiet', { fx: skillWatchFx, payload: (fx) => promptFx(fx, { session_id: undefined }) });
 
 // Other events --------------------------------------------------------------
 const CP = 'PreCompact/compact-preserve.js';
