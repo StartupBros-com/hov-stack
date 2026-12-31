@@ -404,23 +404,43 @@ class ComputePoolCLI(unittest.TestCase):
 
     def test_a_gap_or_mixed_build_needs_a_whole_local_recheck(self):
         with mock.patch.object(pool.sets, 'root', return_value=self.d / 'sets'):
+            instance = '81'
+
             def collect(build, scores):
-                pool.outcomes.collect(pool.sets, '81', '2027-01-14', 'ref', build, scores)
-                owner = {'instance_usd': {'81': 1}}
+                pool.outcomes.collect(pool.sets, instance, '2027-01-14', 'ref', build, scores)
+                owner = {'instance_usd': {instance: 1}}
                 pool.outcomes.join(pool.sets, [owner], '2027-01-14')
-                return owner.get('outcomes', {}).get('81')
+                return owner.get('outcomes', {}).get(instance)
 
             self.assertEqual(collect('one', {'a': 1})['work'], 1)
             self.assertEqual(collect('one', {'a': 2, 'b': 1})['work'], 3)
             self.assertIsNone(collect('one', None))
             self.assertIsNone(collect('one', {'c': 5}))
-            path = pool.outcomes.filename(pool.sets, '81')
-            path.unlink()
+            instance = '82'
+            path = pool.outcomes.filename(pool.sets, instance)
             self.assertEqual(collect('two', {'b': 2})['work'], 2)
             self.assertIsNone(collect('one', {'a': 2}))
             self.assertIsNone(collect('one', {'c': 5}))
             pool.sets.write_json(path, {'source': 'local', 'since': '2027-01-14', 'work': 7})
             self.assertEqual(collect('one', None)['work'], 7)
+
+    def test_interrupted_collection_cannot_price_a_partial_score(self):
+        with mock.patch.object(pool.sets, 'root', return_value=self.d / 'sets'):
+            def save(scores):
+                pool.outcomes.collect(pool.sets, '81', '2027-01-14', 'ref', 'solver', scores)
+
+            save({'a': 1})
+            with mock.patch.object(pool.sets, 'write_json', side_effect=OSError('disk full')), self.assertRaises(OSError):
+                save({'b': 2})
+            save({'c': 3})
+            owner = {'instance_usd': {'81': 3}}
+            pool.outcomes.join(pool.sets, [owner], '2027-01-14')
+            self.assertNotIn('outcomes', owner)
+            self.write('checked.json', {'a': 1, 'b': 2, 'c': 3})
+            args = mock.Mock(instance='81', since='2027-01-14', target='ref', build='solver', scores=self.d / 'checked.json')
+            pool.outcomes.record(pool.sets, args, '2027-01-15')
+            pool.outcomes.join(pool.sets, [owner], '2027-01-14')
+            self.assertEqual(owner['outcomes']['81']['usd_per_work'], .5)
 
     def test_outcome_prices_distinct_results_against_the_revised_whole_rental(self):
         for day, amount in ((14, .2), (15, .4)):

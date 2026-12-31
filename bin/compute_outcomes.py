@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 from datetime import date
@@ -38,8 +39,9 @@ def record(sets, args, today):
             raise ValueError('use a short tag or digest for --build and --target')
     text = sys.stdin.read() if args.scores == '-' else Path(args.scores).read_text(encoding='utf-8')
     result = dict(checked(json.loads(text)), target=args.target, build=args.build, since=args.since, source='local')
-    with sets.held(path.with_suffix('.lock')):
+    with sets.held(path.with_suffix('.lock')) as lock:
         sets.write_json(path, result)
+        lock.truncate(0)
     return result
 
 
@@ -62,19 +64,21 @@ def worker_report(folder):
 
 def collect(sets, instance, since, target, build, scores):
     path = filename(sets, instance)
-    with sets.held(path.with_suffix('.lock')):
+    with sets.held(path.with_suffix('.lock')) as lock:
         result = sets.read_json(path) or {}
-        if result and result.get('source') != 'worker':
-            return  # only a local snapshot can replace a local check or repair a gap
+        if result.get('source') == 'local' or os.fstat(lock.fileno()).st_size:
+            return  # only a local snapshot can repair a gap
+        # A nonempty lock marks an incomplete bill. Set it *before* writing so
+        # even a failed replacement cannot leave the old partial score priced.
+        lock.truncate(1)
         if scores is None or result and (result['target'], result['build']) != (target, build):
-            # Don't price a partial score against the whole invoice.
-            sets.write_json(path, {'source': 'incomplete' if scores is None else 'mixed'})
             return
         best = result.get('best', {})
         for case, value in scores.items():
             key = digest(case)
             best[key] = max(best.get(key, 0), value)
         sets.write_json(path, dict(checked(best), best=best, target=target, build=build, since=since, source='worker'))
+        lock.truncate(0)
 
 
 def join(sets, owners, first):
@@ -87,9 +91,16 @@ def join(sets, owners, first):
     for owner in owners:
         for instance, usd in owner.get('instance_usd', {}).items():
             path = filename(sets, instance)
-            result = sets.read_json(path)
-            if not result or result['source'] not in ('local', 'worker'):
+            if not path.is_file():
                 continue
+            with sets.held(path.with_suffix('.lock'), wait=False) as lock:
+                if not lock:
+                    continue
+                result = sets.read_json(path)
+                if not result or result['source'] not in ('local', 'worker'):
+                    continue
+                if result['source'] == 'worker' and os.fstat(lock.fileno()).st_size:
+                    continue
             result.pop('best', None)
             work = result['work']
             price = usd / work if work and usd > 0 and first <= result['since'] and instance not in shared else None
