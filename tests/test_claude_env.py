@@ -333,6 +333,10 @@ class ErrexitTests(unittest.TestCase):
             "set -o pipefail -o errexit",
             "shopt -so errexit",
             "shopt -s -o errexit",
+            "set -o pipefail \\\n -e",
+            "case a in a)set -e;; esac",
+            "\\set -e",
+            'set "-e"',
         )
         self._check([(f"{ask}; false; echo NO", 1, "", None) for ask in asks])
 
@@ -350,10 +354,26 @@ class ErrexitTests(unittest.TestCase):
     def test_the_message_does_not_mislead(self):
         pipe = self._tool("set -euo pipefail; (exit 7) | cat; echo NO")[3]
         self.assertIn("the pipeline ending in `cat` returned 7 (its parts: 7 0)", pipe)
+        test = self._tool("set -euo pipefail; true | true; [[ 1 == 2 ]]; echo NO")[3]
+        self.assertIn("`[[ 1 == 2 ]]` returned 1", test)
         ended = self._tool("set -e; false && true")
         self.assertEqual((ended[0], ended[3]), (1, ""))
         traced = self._tool("set -ex; echo a")[3]
         self.assertNotIn("_hov_e", traced)
+
+    def test_a_badly_encoded_byte_does_not_switch_it_off(self):
+        got = self._tool("set -e\nx='caf\udce9'\nfalse\necho NO", LC_ALL="C.UTF-8")
+        self.assertEqual(got[:3], (1, "", None), got[3])
+
+    def test_the_commands_own_err_trap_runs_once(self):
+        self._check(
+            [
+                ("set -e; trap 'echo E' ERR; false; echo NO", 1, "E\n", None),
+                ("set -e; set +e; trap 'echo E' ERR; false", 1, "E\n", None),
+                ("set -e; trap 'echo E' ERR; false && true", 1, "", None),
+                ("set -e; trap 'echo E' ERR; cd /usr", 0, "", "/usr"),
+            ]
+        )
 
     def test_what_bash_lets_pass_still_passes(self):
         self._check(

@@ -371,38 +371,59 @@ fi
 # guards and permission rules read the tool call, never this. A command without `set -e`, or a
 # list of another shape, runs exactly as before. HOV_STACK_ERREXIT=off skips it. Delete this once
 # the issue is fixed.
-# _hov_e_ran stays set, so a command that sources this file is not run a second time. The mark is
-# found with a regex because `${BASH_EXECUTION_STRING#*mark}` took 85 ms on every call.
+# _hov_e_ran stays set, so a command that sources this file is not run a second time.
 if [ -n "${BASH_VERSION-}" ] && [ -n "${BASH_EXECUTION_STRING-}" ] &&
     [ -z "${_hov_e_ran-}" ] && [ "${HOV_STACK_ERREXIT-}" != off ]; then
-  _hov_e_mark='# hov-stack: last line of'
-  _hov_e_mark="$_hov_e_mark claude-env.sh"
-  _hov_e_asks=$'(^|[;&|({ \t\n])(set([ \t]+[-+]?[A-Za-z]+)*[ \t]+(-[A-Za-z]*e|-[A-Za-z]*o[ \t]+errexit)|shopt([ \t]+-[a-z]+)+[ \t]+errexit)'
-  _hov_e_end="'[^']* && pwd -P >\\| ([^ ';&|]+)\$"
-  _hov_e_tail=
-  [[ $BASH_EXECUTION_STRING =~ "$_hov_e_mark"(.*)$ ]] && _hov_e_tail=${BASH_REMATCH[1]}
-  _hov_e_cmd=${_hov_e_tail#*" && eval '"}
-  if [ "$_hov_e_cmd" != "$_hov_e_tail" ] &&
-      [[ $_hov_e_cmd =~ $_hov_e_asks ]] && [[ $_hov_e_cmd =~ $_hov_e_end ]]; then
-    _hov_e_ran=1
+  # Splits Claude Code's line into what runs before the command, the command, and the file that
+  # takes the working directory. False when the command does not ask or the line looks different.
+  # In the C locale, because `.` does not match a byte that is not valid UTF-8. A regex finds the
+  # mark because `${BASH_EXECUTION_STRING#*mark}` took 85 ms on every call. Patterns sit in variables
+  # so that sh and zsh can still parse this file.
+  _hov_e_split() {
+    local LC_ALL=C tail mark='# hov-stack: last line of'
+    mark="$mark claude-env\\.sh(.*)\$"
+    local sp=$'([ \t]|\\\\\n)+' end="'[^']* && pwd -P >\\| ([^ ';&|]+)\$"
+    local opt="\"?(-[A-Za-z]*e|-[A-Za-z]*o${sp}errexit)"
+    local asks=$'(^|[;&|(){ \t\n])\\\\?'"(set(${sp}[-+]?[A-Za-z]+)*${sp}${opt}|shopt(${sp}-[a-z]+)+${sp}errexit)"
+    [[ $BASH_EXECUTION_STRING =~ $mark ]] || return 1
+    tail=${BASH_REMATCH[1]}
+    _hov_e_cmd=${tail#*" && eval '"}
+    [ "$_hov_e_cmd" != "$tail" ] && [[ $_hov_e_cmd =~ $asks ]] && [[ $_hov_e_cmd =~ $end ]] || return 1
     _hov_e_cwd=${BASH_REMATCH[1]}
     _hov_e_cmd="eval '${_hov_e_cmd% && pwd -P >| *}"
-    _hov_e_stop() {
-      local step=${2%%$'\n'*} what='`%.200s` returned %s'
-      # The whole command, not a step of it: it ran to its end and returned non-zero.
-      [ "$step" != "${_hov_e_cmd%%$'\n'*}" ] || return 0
-      case $3 in *' '*) what='the pipeline ending in `%.200s` returned %s (its parts: '"$3)" ;; esac
-      case $- in *e*) printf "set -e stopped this command: $what\n" "$step" "$1" >&2 ;; esac
-    }
-    eval "${_hov_e_tail%%" && eval '"*}"
-    unset _hov_e_mark _hov_e_tail _hov_e_asks _hov_e_end
-    trap '_hov_e_stop "$?" "$BASH_COMMAND" "${PIPESTATUS[*]}"' ERR
+    _hov_e_before=${tail%%" && eval '"*}
+  }
+  # Runs on ERR: exit code, failed step, and the exit code of each part when it is a pipeline.
+  # Quiet under `set -x`, whose trace already shows the step.
+  _hov_e_stop() {
+    [[ $- != *x* ]] || return 0
+    local rc=$1 step=${2%%$'\n'*} part last=0 what='`%.200s` returned %s'
+    # The whole command, not a step of it: it ran to its end and returned non-zero.
+    [ "$step" != "${_hov_e_cmd%%$'\n'*}" ] || return 0
+    shift 2
+    for part; do [ "$part" = 0 ] || last=$part; done
+    if [ "$#" -gt 1 ] && [ "$last" = "$rc" ] && [[ :$SHELLOPTS: == *:pipefail:* ]]; then
+      what='the pipeline ending in `%.200s` returned %s (its parts:'$(printf ' %s' "$@")')'
+    fi
+    case $- in *e*) printf "set -e stopped this command: $what\n" "$step" "$rc" >&2 ;; esac
+  }
+  if _hov_e_split; then
+    _hov_e_ran=1
+    # A command with an ERR trap of its own: end it on our line, or the trap would run again as
+    # each eval below returns the command's exit code.
+    case $_hov_e_cmd in
+      *ERR*) _hov_e_cmd="${_hov_e_cmd%\'*}"$'\n''_hov_e_rc=$?; trap - ERR'"'${_hov_e_cmd##*\'}" ;;
+    esac
+    eval "$_hov_e_before"
+    unset _hov_e_rc
+    trap '_hov_e_stop "$?" "$BASH_COMMAND" "${PIPESTATUS[@]}"' ERR
     eval "$_hov_e_cmd"
-    { _hov_e_rc=$?; set +x; } 2>/dev/null
+    { _hov_e_rc=${_hov_e_rc-$?}; set +x; } 2>/dev/null
     trap - ERR
     [ "$_hov_e_rc" -ne 0 ] || pwd -P >| "$_hov_e_cwd"
     exit "$_hov_e_rc"
   fi
-  unset _hov_e_mark _hov_e_tail _hov_e_cmd _hov_e_asks _hov_e_end
+  unset _hov_e_cmd
+  unset -f _hov_e_split _hov_e_stop
 fi
 # hov-stack: last line of claude-env.sh
