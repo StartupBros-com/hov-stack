@@ -1111,7 +1111,8 @@ class Keeper:
             if seconds is not None:
                 self.st["seconds"][m["model"]] = [*self.st["seconds"].get(m["model"], []), seconds][-50:]
             shutil.rmtree(self.out / ".saves" / uid, ignore_errors=True)
-            build = self.spec['list'].get('profiles', {}).get(uid)
+            listing = self.spec.get('list') or {}
+            build = listing.get('profiles', {}).get(uid)
             if build:
                 try:
                     report, scores = pool.outcomes.worker_report(final)
@@ -1125,7 +1126,7 @@ class Keeper:
                         pool.outcomes.collect(pool.sets, m['id'], pool.iso(self.spec['created'])[:10], self.spec['digest'], build, scores)
                     except (OSError, ValueError, TypeError, LookupError, ArithmeticError) as exc:
                         self.log(f'{folder}: could not save rental outcome ({exc}); files kept')
-                if report and uid not in self.spec['list'].get('cold', {}) and m['model'] != '?':
+                if report and uid not in listing.get('cold', {}) and m['model'] != '?':
                     try:
                         pool.split.remember(pool.split.history(build, m['model']), report)
                     except (OSError, TypeError) as exc:
