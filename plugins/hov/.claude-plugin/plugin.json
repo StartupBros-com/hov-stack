@@ -1,6 +1,6 @@
 {
   "name": "hov",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Send a question from one Claude Code session to another and search the replies in a local mailbox. Messages can wake idle sessions. Linking machines over SSH is optional.",
   "author": {
     "name": "StartupBros / House of Vibe",
