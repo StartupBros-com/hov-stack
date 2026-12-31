@@ -282,15 +282,57 @@ exec /usr/bin/git "$@"
         self.assertIn("the bundle lacks 3 of 6 objects", self.sweep())
         self.assertEqual((self.bundles(), (self.archive / "INDEX.tsv").exists()), ([], False))
 
-    def test_a_shallow_clone_is_not_archived(self):
+    def shallow_clone(self):
+        """self.repo becomes a depth-1 clone of an origin whose main has two commits."""
         self.commit("newer", 40)
         self.git("push", "-q", "origin", "main")
         shallow = self.root / "work/shallow"
         self.sh("git", "clone", "-q", "--depth=1", f"file://{self.origin}", str(shallow))
         self.repo = shallow
+
+    def test_a_shallow_clone_is_completed_and_then_archived(self):
+        self.shallow_clone()
+        tip = self.branch("work")
+        self.assertIn("would archive shallow:work", self.sweep(dry="1"))
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository"), "true", "a plan fetches no history")
+        self.assertIn("archived now:1 ", self.sweep())
+        bundle, = self.bundles()
+        self.assertIn(tip, self.git("bundle", "list-heads", str(bundle)))
+        self.assertEqual(self.git("rev-list", "--count", "main"), "2")
+
+    def test_a_shallow_clone_origin_cannot_complete_keeps_only_the_cut_off_branch(self):
+        self.shallow_clone()
         self.branch("work")
-        self.assertIn("a shallow clone cannot say", self.sweep())
+        self.pr(1, self.branch("shipped"))
+        self.plant("git", """#!/usr/bin/env bash
+[[ " $* " == *" --unshallow "* ]] && { echo "fatal: shallow.lock exists" >&2; exit 128; }
+exec /usr/bin/git "$@"
+""")
+        out = self.sweep()
+        self.assertIn("shallow stays a shallow clone: git fetch: fatal: shallow.lock exists", out)
+        self.assertIn("kept shallow:work: a shallow clone cannot say", out)
+        self.assertRegex(out, r"merged, deleted:1 .*archived now:0 .*undecided:1 ")
         self.assertEqual((self.branches(), self.bundles()), ({"work"}, []))
+
+    def test_a_shallow_clone_with_nothing_to_archive_stays_shallow(self):
+        self.shallow_clone()
+        self.branch("recent", days=3)
+        self.commit("unpushed-on-main", 30)
+        self.git("checkout", "-q", "--detach")  # main itself is now an idle branch off the server
+        self.sweep()
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository"), "true")
+
+    def test_a_cut_outside_the_branchs_history_does_not_stop_the_archive(self):
+        other = self.root / "elsewhere.git"
+        self.sh("git", "init", "-q", "--bare", "-b", "main", str(other))
+        self.git("push", "-q", str(other), f"{self.branch('theirs')}:refs/heads/main")
+        self.git("branch", "-qD", "theirs")
+        self.git("fetch", "-q", "--depth=1", f"file://{other}", "main:refs/remotes/other/main")
+        self.git("reflog", "expire", "--expire=now", "--all")
+        self.branch("work")
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository"), "true")
+        self.assertIn("archived now:1 ", self.sweep())
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository"), "true", "origin has no such commit")
 
     def test_an_archive_the_backup_still_lacks_after_days_is_an_alert(self):
         self.branch("stuck")

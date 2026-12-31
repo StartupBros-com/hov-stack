@@ -189,10 +189,21 @@ def last_move(repo, branch, committed):
     return max([committed] + [int(s) for s in stamps[-1:]])
 
 
-def fetch(repo, *refs):
+def cut_off(repo, *tips):
+    """Whether a shallow clone lacks part of these commits' history. Its cuts can lie elsewhere."""
+    try:
+        with open(os.path.join(repo, git(repo, "rev-parse", "--git-path", "shallow").stdout.strip()),
+                  encoding="ascii") as fh:
+            cuts = set(fh.read().split())
+    except FileNotFoundError:
+        return False
+    return not cuts.isdisjoint(lines(git(repo, "rev-list", *tips)))
+
+
+def fetch(repo, *refs, depth=()):
     """Get objects only: no tracking ref, tag or FETCH_HEAD moves."""
     if refs:
-        git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", *refs)
+        git(repo, "fetch", *depth, "--quiet", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", *refs)
 
 
 def merged_proof(repo, tip, prs, base):
@@ -258,8 +269,8 @@ def session_of(repo, branch, worktree=None):
 
 
 def write_archive(repo, branch, tip, base):
-    if git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "true":
-        raise Failed("a shallow clone cannot say what the branch builds on (git fetch --unshallow)")
+    if cut_off(repo, tip, base):
+        raise Failed("a shallow clone cannot say what the branch builds on, and origin did not complete it")
     if shutil.disk_usage(HOME).free < 10 << 30:
         raise Failed("under 10 GiB free, no archive written")
     ref = "refs/heads/" + branch
@@ -378,13 +389,21 @@ def sweep_repo(repo, args, dry, jobs, index, count):
         raise Failed(f"origin lists no {default}")
     if not has(repo, base):
         fetch(repo, "refs/heads/" + default)
+    on_server = set(heads.values()) | set(pulls.values())
+    due = [tip for name, tip, idle in branches
+           if name != default and tip not in on_server and idle >= args.idle_days * 86400]
+    if due and not dry and cut_off(repo, base, *due):
+        # Where history is cut off, pushed work reads as unpushed and nothing can be archived.
+        try:
+            fetch(repo, "refs/heads/" + default, depth=("--unshallow",))
+        except (Failed, subprocess.TimeoutExpired) as e:
+            say(f"  {os.path.basename(repo)} stays a shallow clone: {e}")  # the other branches go on
     # The API's record and the server's permanent ref have to name the same commit.
     merged = {tip: [p for p in found if p["state"] == "MERGED" and p["baseRefName"] == default
                     and pulls.get(p["number"]) == p["headRefOid"]] for tip, found in prs.items()}
     fetch(repo, *sorted({f"refs/pull/{p['number']}/head" for tip, found in merged.items() for p in found
                          if not has(repo, p["headRefOid"]) and not contains(repo, tip, base)}))
     live = [oid for oid in set(heads.values()) if has(repo, oid)]
-    on_server = set(heads.values()) | set(pulls.values())
     waiting = []
     for name, tip, idle in branches:
         if name == default:
@@ -404,11 +423,12 @@ def sweep_repo(repo, args, dry, jobs, index, count):
             if entry and not intact(entry):
                 entry = None  # gone or damaged: archive it again
             if not entry:
-                count["archived"] += 1
                 if dry:
+                    count["archived"] += 1
                     say(f"  would archive {os.path.basename(repo)}:{name}")
                     continue
                 entry = write_archive(repo, name, tip, base)
+                count["archived"] += 1
                 say(f"  archived {entry.repo}:{name} to {entry.bundle}")
             waiting.append((name, entry))
         except Failed as e:
