@@ -38,8 +38,9 @@ const { writeHookOutput } = require('../lib/hook-output');
 
 const SWITCH = 'HOV_GUARD_COMMANDS';
 // A check takes about 0.1 s and gives up by itself after a few seconds, which only
-// happens when the machine stalls. This is the limit for one that never answers.
-const DECIDE_TIMEOUT_MS = 10000;
+// happens when the machine stalls. This is the limit for one that never answers. It ends
+// before agy-guard.js stops waiting for this hook, at 9.8 s.
+const DECIDE_TIMEOUT_MS = 9000;
 // The checker ends its copies itself after 8 seconds.
 const KEEP_TIMEOUT_MS = 9000;
 
