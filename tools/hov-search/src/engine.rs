@@ -1089,11 +1089,9 @@ impl SearchEngine {
                 })?;
             (hdr.provider, hdr.model, hdr.dim, hdr.query_prefix)
         };
-        let model = req
-            .embed_model
-            .clone()
-            .or_else(|| env::var("HOV_EMBED_MODEL").ok())
-            .unwrap_or(vec_model);
+        // Not HOV_EMBED_MODEL, which names the model to build with: until that build is done, the
+        // stored vectors are another model's, and comparing across models ranks at random.
+        let model = req.embed_model.clone().unwrap_or(vec_model);
         let provider = EmbedProvider::detect(
             req.embed_provider
                 .as_deref()
@@ -3057,11 +3055,19 @@ mod tests {
             CardVectorIndex::load(&dir.join(name)).unwrap().map(|v| (v.model.clone(), v.len()))
         };
         let is = |model: &str, n: usize| Some((model.to_string(), n));
+        // A search asks the model its vectors came from, whatever the setting names by then.
+        std::env::set_var("HOV_EMBED_MODEL", "new");
+        let asked = || {
+            let endpoint = Some("http://127.0.0.1:9/v1/embeddings".to_string());
+            let req = SearchRequest { query: "words".into(), embed_endpoint: endpoint, ..Default::default() };
+            SearchEngine::open(dir.clone(), dir.clone()).unwrap().prepare_query_embed(&req).unwrap().model
+        };
         assert_eq!(run("old", 2, None).unwrap().newly_embedded, 2);
 
         // The new model's server fails halfway: the old file is whole, and so is the half done.
         assert!(run("new", 1, None).is_err());
         assert_eq!((stored("cards.vec"), stored("cards.vec.next")), (is("old", 2), is("new", 1)));
+        assert_eq!(asked(), "old");
         // A scheduled run of the old model in between touches neither.
         assert_eq!(run("old", 1, None).unwrap().reused, 2);
         assert_eq!((stored("cards.vec"), stored("cards.vec.next")), (is("old", 2), is("new", 1)));
@@ -3070,6 +3076,8 @@ mod tests {
         assert_eq!((report.reused, report.newly_embedded), (1, 1));
         assert_eq!(stored("cards.vec"), is("new", 2));
         assert!(!dir.join("cards.vec.next").exists());
+        assert_eq!(asked(), "new");
+        std::env::remove_var("HOV_EMBED_MODEL");
 
         // A cap leaves cards for later, so the old file stays too.
         assert_eq!(run("third", 1, Some(1)).unwrap().newly_embedded, 1);
