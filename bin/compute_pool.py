@@ -403,7 +403,7 @@ MANY_CORES = 64      # below it, a GPU job between two steps looks the same
 MOST_THREADS, LONG_WAIT = 0.75, 25
 
 
-def ask_threads(venue, rid, urls=()):
+def ask_threads(venue, rid, urls=(), *, quota_for=None):
     """(threads working, GPU % or None, % of time work waited or None, MB/s or None) from the machine itself; None when it did not say.
 
     `urls` are its ssh addresses from the list just read, its own port first, then vast's relay: vast answers 429 when it is
@@ -412,7 +412,9 @@ def ask_threads(venue, rid, urls=()):
     ssh = Path(tool).with_name("vast-ssh") if "/" in tool else Path(__file__).resolve().with_name("vast-ssh")
     if not ssh.exists():
         return None
-    ask = [str(ssh), rid, "--", THREADS_CMD]
+    # On ls only, read a hard limit in the same probe. Load by itself never tells us capacity.
+    prefix = "awk 'NF==2{print \"quota\",$1,$2}' /sys/fs/cgroup/cpu.max 2>/dev/null; " if quota_for is not None else ""
+    ask = [str(ssh), rid, "--", prefix + THREADS_CMD]
     # with no address listed vast is asked, and never the address the caller's shell holds
     for how, limit in [(f"VAST_SSH_URL={u}", 12 if n == 0 and len(urls) > 1 else 20) for n, u in enumerate(urls)] or [("--unset=VAST_SSH_URL", 20)]:
         rc, out, _ = run(["env", how, *ask], timeout=limit)
@@ -421,6 +423,10 @@ def ask_threads(venue, rid, urls=()):
     # nvidia-smi prints its errors where the number belongs: a GPU that cannot be read is not an idle one
     m = re.search(r"(?:wait ([0-9]{1,3}\.[0-9]{2}) )?(?:net ([0-9]{1,6}\.[0-9]{2}) )?threads ([0-9]{1,5}\.[0-9]) gpu(?: ([0-9]{1,3})\s*$)?", out)
     wait, net, threads, gpu = (float(x) if x else None for x in m.groups()) if rc == 0 and m else (None,) * 4
+    if threads is not None and quota_for is not None:
+        limit = re.search(r"(?m)^quota ([1-9][0-9]{0,14}) ([1-9][0-9]{0,8})$", out)
+        if limit:
+            quota_for["quota_cores"] = int(limit[1]) / int(limit[2])
     return None if threads is None else (threads, gpu, wait, net)
 
 
@@ -442,15 +448,21 @@ def _look_inside(r):
                 or (r["gpu_util"] == 0 and cores and cores >= MANY_CORES and cpu is not None and cpu < MOST_THREADS * 100))
 
 
-def count_threads(rows, venues):
+def count_threads(rows, venues, *, learn=False):
     """Give each vast row `threads_in_use`, `underused` and `crowded`, asking the machines whose readings cannot be taken as they are."""
     by_name = {v["name"]: v for v in venues if v["adapter"] == "vast"}
     asked = [r for r in rows if r["venue"] in by_name and _look_inside(r)]
     if asked:
+        def inspect(r):
+            manual = learn and r.get("owner") and not r.get("set")
+            return ask_threads(by_name[r["venue"]], r["id"], r.get("ssh_urls") or (), quota_for=r if manual else None)
+
         with ThreadPoolExecutor(max_workers=16) as workers:
-            for r, said in zip(asked, workers.map(lambda r: ask_threads(by_name[r["venue"]], r["id"], r.get("ssh_urls") or ()), asked)):
+            for r, said in zip(asked, workers.map(inspect, asked)):
                 if said:
                     r["threads_in_use"], r["gpu_util"], r["cpu_wait"], r["net_mb_s"] = said
+                    if r.get("quota_cores") and r.get("cpu_cores_effective"):
+                        sets.remember_cpu(sets.cpu_shape(r), r["cpu_cores_effective"], r["quota_cores"])
                     r["idle_now"] = nothing_done(said)
                     r["load_from"] = "machine"
     for r in rows:
@@ -672,6 +684,7 @@ def vast_resources(venue):
             "session": parse_vast_session(r.get("label")), "set": parse_vast_set(r.get("label")),
             "idle_now": idle_now(r.get("actual_status"), gpu_util, cpu_util, cores),
             "load_unreported": unreported,
+            "machine_id": r.get("machine_id"), "cpu_name": r.get("cpu_name"),
             "gpu_util": gpu_util, "cpu_util": cpu_util, "cpu_cores_effective": cores,
         })
     return found
@@ -1612,6 +1625,7 @@ def vast_cpu_prices(venue, args, tiers=("on-demand", "interruptible")):
     cores, mem_gb, limit = args.cores, args.mem, args.limit
     query = f"cpu_cores_effective>={cores} cpu_ram>={mem_gb:g} verified=any rentable=true reliability>0.95"
     tiers, errors = vast_search(venue, query, args, size="cpu_cores_effective", tiers=tiers)
+    limits = sets.cpu_limits()
     rows = []
     for tier, priced, answered in tiers:
         found, machines = [], len({_vast_machine(o) for _, o, _ in priced})
@@ -1619,17 +1633,23 @@ def vast_cpu_prices(venue, args, tiers=("on-demand", "interruptible")):
             threads = _float(o.get("cpu_cores_effective"))
             if not threads:
                 continue
+            observation = limits.get(sets.cpu_shape(o))
+            usable = min(threads, observation['cores']) if observation else threads
             found.append({
                 **_vast_offer_row(venue, tier, o, answered, machines), "usd_per_hour": price,
                 "machine": o.get("machine_id"), **({"run_usd": estimate} if args.duration else {}),
-                **_vast_machine_row(o), "usd_per_thread_hour": round(price / threads, 5),
+                **_vast_machine_row(o), "usd_per_thread_hour": round(price / usable, 5),
+                **({"observed_cores": usable, "observed_at": observation["at"], "below_request": usable < cores} if observation else {}),
                 "verified": o.get("verification") == "verified",
             })
         best = {}
         for r in sorted(found, key=_cpu_rank):
             best.setdefault(r["machine"] or r["offer"], r)
         picked = list(best.values())[:limit]
-        rows += picked + [r for r in found[:1] if r not in picked]
+        cheapest = next((r for r in found if not r.get("below_request")), None)
+        if cheapest and cheapest not in picked:
+            picked.append(cheapest)
+        rows += picked
     return rows, errors
 
 
@@ -1645,7 +1665,7 @@ def vast_pair_prices(venue, names, args):
         alone = workers.submit(vast_search, venue, cards, args, tiers=("on-demand",))
         cpus = workers.submit(vast_cpu_prices, venue, every, ("on-demand",))
     (tiers, errors), (plain, more), (cpu_rows, most) = both.result(), alone.result(), cpus.result()
-    thread = min((r["usd_per_thread_hour"] / sets.thread_speed(r["cpu"]) for r in cpu_rows if r["verified"]), default=None)
+    thread = min((r["usd_per_thread_hour"] / sets.thread_speed(r["cpu"]) for r in cpu_rows if r["verified"] and not r.get("below_request")), default=None)
     by_count = {}
     for _, priced, _ in plain:
         for price, o, _ in priced:
@@ -1656,11 +1676,13 @@ def vast_pair_prices(venue, names, args):
         return min(by_count.get(n, []) + ([sum(single)] if len(single) == n else []), default=None)
 
     rows = []
+    limits = sets.cpu_limits()
     for tier, priced, answered in tiers:
         machines, best = len({_vast_machine(o) for _, o, _ in priced}), {}
         for price, o, _ in priced:
             r = {**_vast_offer_row(venue, tier, o, answered, machines), "machine": o.get("machine_id"), "usd_per_hour": price, **_vast_machine_row(o)}
-            if r["threads"] < args.cores or r["ram_gb"] < args.mem or not r["cards"]:
+            available = limits.get(sets.cpu_shape(o), {}).get("cores", r["threads"])
+            if min(r["threads"], available) < args.cores or r["ram_gb"] < args.mem or not r["cards"]:
                 continue
             card = cards_alone(r["cards"])
             if tier == "on-demand" and card and thread:  # a bid's floor is not a price to set against these
@@ -2071,9 +2093,8 @@ PRICE_ADAPTERS = {
 
 
 def _cpu_rank(row):
-    if "run_usd" not in row:
-        return row["usd_per_thread_hour"]
-    return row["run_usd"] if row["run_usd"] is not None else math.inf
+    price = row.get("run_usd", row["usd_per_thread_hour"])
+    return row.get("below_request", False), price if price is not None else math.inf
 
 
 def _run_text(row):
@@ -2153,6 +2174,8 @@ def cmd_cpu_prices(args):
             errors += e
     if args.duration:
         rows.sort(key=_cpu_rank)
+    else:
+        rows.sort(key=lambda r: r.get("below_request", False))
     if args.json:
         _print_costs({**_estimate_inputs(args), "cores": args.cores, "mem_gb": args.mem, "rows": rows,
                       "subscription_options": sub_opts, "free_credit_options": free, "errors": errors})
@@ -2170,7 +2193,7 @@ def cmd_cpu_prices(args):
               f"${f['usd_per_hour']:.2f} an hour of the ${f['credit_left_usd']:.2f} on file"
               + (f" (read {f['credit_as_of']}; use since then is not counted)" if f["credit_as_of"] and f["credit_as_of"] != today else "")
               + f", about {f['hours_left']:g} h" + _run_text(f))
-        floor = min((r["usd_per_thread_hour"] / sets.thread_speed(r["cpu"]) for r in rows if r["tier"] == "on-demand" and r["verified"]), default=None)
+        floor = min((r["usd_per_thread_hour"] / sets.thread_speed(r["cpu"]) for r in rows if r["tier"] == "on-demand" and r["verified"] and not r.get("below_request")), default=None)
         times = f["usd_per_hour"] / f["threads"] / floor if floor else 0
         if times >= 2:  # measured 2026-12-27: the same work took 7.3 times as many dollars on Azure as on vast
             print(f"  For the same work that is about {times:.0f} times the cheapest rental, but it is credit and a rental is cash: "
@@ -2187,7 +2210,9 @@ def cmd_cpu_prices(args):
         cards = f", {r['cards']}x {r['gpu']}" if r["cards"] and r["gpu"] else ""
         print(f"  ${r['usd_per_thread_hour']:.4f}/thread-h  ${r['usd_per_hour']:6.3f}/h  {r['threads']:>3} threads  "
               f"{r['tier']:<13} {r['cpu']}{ghz}, {r['ram_gb']} GB{cards}  {r['where']}  offer {r['offer']}{rel}"
-              + _down_cost(r) + _offer_ends(r, args) + _run_text(r) + ("" if r["verified"] else "  UNVERIFIED host"))
+              + _down_cost(r) + _offer_ends(r, args) + _run_text(r) + ("" if r["verified"] else "  UNVERIFIED host")
+              + (f"  last quota {r['observed_cores']:g} threads (used for thread price)" if "observed_cores" in r else "")
+              + ("  BELOW REQUEST" if r.get("below_request") else ""))
     if rows:
         print("Threads differ by CPU: EPYC 9xxx and Xeon Scalable have AVX-512, EPYC 7xxx does not, and a Xeon Phi splits "
               "each slow 1.5 GHz core in four. Time a short piece of the job on ours, then size the rental from that.")
@@ -2681,14 +2706,14 @@ def recent_usage(chosen, dates, errors):
             continue
         try:
             owners = posted_charges(v, dates)
-            usage["venues"][name] = {"usd": round(sum(r["usd"] for r in owners), 6), "owners": owners}
+            usage["venues"][name] = {"usd": round(sum(r["usd"] for r in owners), 6), "owners": owners, "provisional": True}
         except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError, OverflowError) as exc:
             errors.append(f'{name} usage unavailable: {exc}')
     return usage
 
 
 def show_usage(usage):
-    print(f"Posted usage {usage['from']} to {usage['through']} UTC (partial; before credits, not payments; Azure and AWS can lag a day):")
+    print(f"Posted usage {usage['from']} to {usage['through']} UTC (partial; before credits, not payments; Vast can revise closed rentals, Azure and AWS can lag a day):")
     for name, details in usage["venues"].items():
         print(f"  {name} ${details['usd']:,.2f}")
         for row in details["owners"]:
@@ -2708,7 +2733,7 @@ def cmd_ls(args):
     vast_names = {v["name"] for v in chosen if v["adapter"] == "vast"}
     t = now()
     rows, errors = gather(venues, args.venue, listing=True)
-    count_threads(rows, chosen)
+    count_threads(rows, chosen, learn=True)
     groups = cost.exposure(rows, vast_names, t)
     scale = cost.scale_checks(rows, vast_names)
     payload = {"resources": rows, "errors": errors, "exposure": groups, "scale_checks": scale, "as_of": t}
@@ -2766,6 +2791,8 @@ def cmd_ls(args):
         if r.get("load_unreported") and r["threads_in_use"] is None:
             busy = "  load not reported"
             blind.append(r["id"])
+        if r.get("quota_cores") and r["quota_cores"] < (r.get("cpu_cores_effective") or 0):
+            busy += f"  CPU quota {r['quota_cores']:g} of {r['cpu_cores_effective']:g} threads"
         if r.get("ends_late"):
             when += ", so nothing stops it before then if it is forgotten"
         print(f"{flag}{r['venue']} {r['kind']} {r['id']}  {r['where']}  {r['what']}  {r['state']}{busy}  {rate}  {age}  "

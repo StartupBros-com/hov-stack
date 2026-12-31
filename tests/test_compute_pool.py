@@ -380,6 +380,28 @@ class ComputePoolCLI(unittest.TestCase):
             self.assertNotIn("vast", doc["usage"]["venues"])
         self.assertFalse(self.destroy_calls())
 
+    def test_instance_costs_follow_the_latest_postings_not_current_inventory(self):
+        label = f'owner=ended;expires={NOW - 120}'
+        def post(day, amounts):
+            rows = [{'source': source, 'type': 'instance', 'metadata': {'label': label}, 'amount': usd}
+                    for source, usd in amounts.items()]
+            self.write(f'charges-2027-01-{day}-first.json',
+                       {'success': True, 'total': len(rows), 'count': len(rows), 'results': rows})
+
+        def cost():
+            p = self.run_cli('ls', '--venue', 'vast', '--days', '2', '--json')
+            self.assertEqual(p.returncode, 0, p.stderr)
+            bill = json.loads(p.stdout)['usage']['venues']['vast']
+            self.assertIs(bill['provisional'], True)
+            owner, = bill['owners']
+            return owner['usd'], owner['instance_usd']
+
+        post(14, {'instance-81': .2, 'unknown': .3})
+        post(15, {'instance-81': .4, 'instance-82': .1})
+        self.assertEqual(cost(), (1, {'81': .6, '82': .1}))
+        post(15, {'instance-81': .6, 'instance-82': .1})
+        self.assertEqual(cost(), (1.2, {'81': .8, '82': .1}))
+
     def test_one_venue_failing_still_prints_the_other(self):
         p = self.run_cli("ls", "--json", env={"FAKE_VAST_FAIL": "instances"})
         self.assertEqual(p.returncode, 1)
@@ -1022,6 +1044,43 @@ class ComputePoolCLI(unittest.TestCase):
                       "$0.70/h of their $0.80/h", text)
         self.assertIn("vast-ssh 304 -- uptime", text)
         self.assertNotIn("vast-ssh 301 -- uptime", text)
+
+    def test_hand_rental_teaches_prices_a_quota_not_a_load_reading(self):
+        shape = {'cpu_name': 'AMD EPYC 7742', 'cpu_cores_effective': 128.0, 'num_gpus': 1,
+                 'gpu_name': 'RTX 4090', 'cpu_ram': 131072, 'verification': 'verified'}
+        rows = [vast_row(i, f'owner=a;expires={NOW + 3600}') | shape | {'machine_id': i, 'gpu_util': 0, 'cpu_util': 0}
+                for i in (1, 2, 3)]
+        self.write('vast_instances.json', rows)
+        self.fake_vast_ssh('''case $1 in
+        1) echo 'quota 6399900 100000';;
+        2) echo 'quota max 100000';;
+        3) echo 'quota 123 0';;
+        esac
+        echo 'threads 1.0 gpu 0' ''')
+        def query(*args):
+            p = self.run_cli(*args, '--venue', 'vast', '--json')
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)
+
+        self.write('vast_od.json', [shape | {'id': i+10, 'machine_id': i, 'dph_total': i/10} for i in (1, 2, 3)])
+        self.write('vast_bid.json', [])
+        def prices(*flags):
+            return query('prices', '--cores', '64', *flags)['rows']
+
+        self.assertEqual(prices()[0]['offer'], '11')
+        self.assertEqual([r.get('quota_cores') for r in query('ls')['resources']], [63.999, None, None])
+        self.assertEqual([r['offer'] for r in prices()], ['12', '13', '11'])
+        self.assertEqual(prices('--gpu', 'RTX4090')[0]['offer'], '12')
+        self.write('vast_od.json', [shape | {'id': 21, 'machine_id': 1, 'num_gpus': 2, 'dph_total': .1}])
+        self.assertNotIn('observed_cores', prices()[0])
+        self.write('vast_od.json', [shape | {'id': 22, 'machine_id': 1, 'dph_total': .1}])
+        self.fake_vast_ssh("echo 'quota max 100000'; echo 'threads 3.0 gpu 0'")
+        query('ls')
+        self.assertTrue(prices()[0]['below_request'])
+        self.fake_vast_ssh("echo 'quota 12800000 100000'; echo 'threads 3.0 gpu 0'")
+        query('ls')
+        self.assertNotIn('observed_cores', prices()[0])
+        self.assertFalse(self.destroy_calls())
 
     def test_ls_asks_a_machine_vast_calls_idle_or_half_used(self):
         # 2026-12-27: vast read 0% CPU for three machines whose 208 and 384 threads were all busy
@@ -2694,8 +2753,8 @@ class Split(unittest.TestCase):
         path.write_text('#!/bin/sh\nset -eu\n' + body + '\n')
         path.chmod(0o755)
 
-    def trial(self, out='result', rc=0):
-        p = subprocess.run([str(CLI), 'split', 'cases', '--cores', '4', '--split', '2', '--out', out,
+    def trial(self, out='result', rc=0, width=2):
+        p = subprocess.run([str(CLI), 'split', 'cases', '--cores', '4', '--split', str(width), '--out', out,
                             '--hourly', '3.6', '--check', './check', '--json', '--', './solve', '{}'],
                            cwd=self.root, capture_output=True, text=True, timeout=20, check=False)
         self.assertEqual(p.returncode, rc, p.stderr)
@@ -2735,6 +2794,54 @@ class Split(unittest.TestCase):
         r = self.trial()
         self.assertEqual(r['parallel'], 1)
         self.assertEqual([row['work'] for row in r['best']], [10]*4 + [1, 10] + [1]*4)
+
+    def test_wide_pilots_charge_the_whole_wave_but_only_credit_matching_cases(self):
+        (self.root / 'cases').write_text('\n'.join(map(str, range(17))))
+        self.script('check', 'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; else echo $((100+$1)); fi')
+        r = self.trial(width=4)
+        self.assertEqual((r['parallel'], len(r['attempts']), len(r['best'])), (4, 23, 17))
+        for start, pair in zip((0, 4), r['pairs']):
+            controls = {int(row['case']) for row in r['attempts'] if row['threads'] == 4
+                        and start <= int(row['case']) < start+4}
+            self.assertEqual(len(controls), 3)
+            self.assertEqual(set(pair['matched']), controls)
+            self.assertEqual(pair['split']['work'], sum(100+i for i in controls))
+        self.assertEqual(r['work'], sum(100+i for i in range(17)))
+
+    def test_unsampled_checker_rejection_still_disqualifies_the_split(self):
+        (self.root / 'cases').write_text('\n'.join(map(str, range(16))))
+        self.script('check', '''if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; exit; fi
+        test -e "result/control/$1/value" || exit 3
+        echo 100''')
+        r = self.trial(width=4)
+        self.assertEqual((r['parallel'], len(r['pairs']), len(r['best'])), (1, 1, 16))
+        pair, = r['pairs']
+        self.assertEqual(set(pair['split']['failed']), set(range(4))-set(pair['matched']))
+        self.assertEqual(sum(row['threads'] == 4 for row in r['attempts']), 16)
+
+    def test_overflow_keeps_individual_scores_and_does_not_promote(self):
+        self.script('check', 'echo 1e308')
+        r = self.trial(rc=6)
+        self.assertEqual((r['complete'], r['parallel'], r['work']), (False, 1, None))
+        self.assertIsNone(r['pairs'][0]['saving'])
+        self.assertEqual([row['work'] for row in r['best']], [1e308]*10)
+
+    def test_stop_after_first_loss_and_backfill_unsampled_cases(self):
+        (self.root / 'cases').write_text('\n'.join(map(str, range(16))))
+        self.script('check', 'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 2; else echo 0; fi')
+        r = self.trial(width=4)
+        self.assertEqual((r['parallel'], len(r['pairs']), len(r['attempts']), r['work']), (1, 1, 20, 32))
+        self.assertEqual([a['path'] for a in r['best']], [f'control/{i}' for i in range(16)])
+
+    def test_a_free_slot_takes_the_next_case_without_waiting_for_a_slow_peer(self):
+        self.script('solve', '''if [ "$1" = 4 ]; then
+            for i in $(seq 200); do test ! -e sixth || break; sleep 0.01; done
+            test -e sixth || exit 3
+        fi
+        if [ "$1" = 6 ]; then touch sixth; fi
+        printf "%s:%s" "$1" "$OMP_NUM_THREADS" > "$OUT/value"''')
+        r = self.trial()
+        self.assertEqual((r['parallel'], r['work']), (2, 100))
 
     def test_short_batch_and_literal_case_names(self):
         (self.root / 'cases').write_text('x; touch bad\n../a\n')

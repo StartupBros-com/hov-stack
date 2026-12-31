@@ -452,7 +452,7 @@ def sync():
     running = [[uid, round(now - (load(at("work", uid, "unit.json"), {}).get("began") or now), 1)] for uid in names("work")]
     disk = os.statvfs(POOL)
     print(json.dumps({
-        "cores": round(n_cores, 2), "gpus": n_gpus, "slots": slots(load(at("conf.json"), {}), n_gpus, n_cores),
+        "cores": n_cores, "gpus": n_gpus, "slots": slots(load(at("conf.json"), {}), n_gpus, n_cores),
         "queued": [n.split(".", 1)[1] for n in names("queue")], "running": running, "done": done,
         "saves": [uid for uid, _ in running if os.path.exists(at("work", uid, "save"))],
         "idle": 0 if idle else round(age("busy")), "free_gb": round(disk.f_bavail * disk.f_frsize / 1e9, 1),
