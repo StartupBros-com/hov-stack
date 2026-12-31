@@ -6,6 +6,7 @@ The keeper, the on-machine runner, rsync and every command are the real ones. Th
 folder. No account, key, network or money is used.
 """
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -346,6 +347,107 @@ class Sets(unittest.TestCase):
         self.assertEqual(self.calls("create", "instance")[0][3], "2")
         self.assertEqual({(d / "a").read_text()[:3] for _, d in self.results().values()}, {"1 0", "1 1"})
 
+    def test_hand_returns_preserve_origin_and_check_before_combining(self):
+        # Run the sender locally. Only the instance, not the answer or a
+        # previously exported URL, must select the source.
+        transport = self.dir / 'bin/vast-ssh'
+        transport.write_text('#!/bin/sh\nset -eu\ntest -z "${VAST_SSH_URL:-}"\n'
+                             'cd "$FAKE_DIR/hosts/$1"; shift; exec "$@"\n')
+        transport.chmod(0o755)
+        self.env['VAST_SSH_URL'] = 'stale'
+        work = self.dir / 'work'
+        for name in ('solver', 'starts'):
+            (work / name).write_text(name)
+        for iid, answer in [('81', '2'), ('82', '5')]:
+            remote = self.dir / 'hosts' / iid / 'batch'
+            remote.mkdir(parents=True)
+            (remote / 'answer').write_text(answer)
+            (remote / 'origin.json').write_text('not a receipt')
+            (remote / 'outside').symlink_to(work / 'solver')
+        verify = work / 'verify'
+        verify.write_text('#!/bin/sh\nset -eu\ntest -f "$2" && test ! -e "$1/outside" || exit 1\n'
+                          'printf \'{"case": %s}\\n\' "$(cat "$1/answer")"\n')
+        verify.chmod(0o755)
+        opts = ['--into', 'returns', '--json', '--solver', 'solver', '--starts', 'starts']
+        check = ['--since', '2025-01-01', '--check', './verify']
+        def pull(iid):
+            result = json.loads(self.cli('pull', f'{iid}:batch', *opts, *check))
+            folder = Path(result['folder'])
+            receipt = json.loads((folder / 'origin.json').read_text())
+            self.assertEqual(receipt['instance'], iid)
+            self.assertEqual(receipt['files']['answer'], hashlib.sha256((folder / 'files/answer').read_bytes()).hexdigest())
+            self.assertEqual((folder / 'files/origin.json').read_text(), 'not a receipt')
+            return folder, receipt
+        state = self.dir / 'state/compute-pool/outcomes'
+        first, r = pull('81')
+        _, other = pull('82')
+        self.assertEqual((r['target'], r['build']), (other['target'], other['build']))
+        self.assertEqual(r['scores'], {'case': 2})
+        (self.dir / 'hosts/81/batch/answer').write_text('1')
+        second, _ = pull('81')
+        self.assertNotEqual(first, second)
+        self.assertEqual((first / 'files/answer').read_text(), '2')
+        for iid, score in [('81', 2), ('82', 5)]:
+            self.assertEqual(json.loads((state / f'{iid}.json').read_text())['work'], score)
+        (work / 'solver').write_text('rebuilt')
+        _, changed = pull('81')
+        self.assertNotEqual(changed['build'], r['build'])
+        self.assertTrue((state / '81.lock').stat().st_size, 'mixed builds must not be priced')
+        (work / 'starts').write_text('different reference')
+        _, shifted = pull('82')
+        self.assertNotEqual(shifted['target'], r['target'])
+        self.assertTrue((state / '82.lock').stat().st_size)
+
+    def test_pull_never_credits_missing_or_invalid_results(self):
+        transport = self.dir / 'bin/vast-ssh'
+        transport.write_text('#!/bin/sh\nset -eu\ncd "$FAKE_DIR/hosts/$1"; shift; exec "$@"\n')
+        transport.chmod(0o755)
+        remote = self.dir / 'hosts/81/results'
+        remote.mkdir(parents=True)
+        (remote / 'score').write_text('{"case": 99}')
+        work = self.dir / 'work'
+        opts = ['--into', 'raw', '--json']
+        for bad in ('host:results', '81::module', '81:', '-81:results'):
+            self.cli('pull', bad, *opts, ok=2)
+        self.cli('pull', '81:results', *opts, '--check', 'missing', ok=2)
+        self.assertFalse((work / 'raw').exists())
+        self.cli('pull', '81:absent', *opts, ok=2)
+        self.assertEqual(list((work / 'raw').rglob('origin.json')), [])
+        copied = json.loads(self.cli('pull', '81:results', *opts))
+        self.assertFalse(copied['recorded'])
+        verify = work / 'check'
+        verify.write_text('#!/bin/sh\nprintf \'{"case": 1, "case": 2}\\n\'\n')
+        verify.chmod(0o755)
+        self.cli('pull', '81:results', *opts, '--solver', 'check', '--starts', 'check', '--since', '2025-01-01', '--check', 'check', ok=2)
+        self.assertEqual(len(list((work / 'raw').glob('*/files/score'))), 2)
+        self.assertFalse((self.dir / 'state/compute-pool/outcomes/81.json').exists())
+        (remote.parent / 'run1').mkdir()
+        (remote.parent / 'run1/wrong').write_text('wrong folder')
+        (remote.parent / 'run[1]').mkdir()
+        self.cli('pull', '81:run[1]', *opts, ok=2)
+        config = self.dir / 'pool.json'
+        config.write_text(config.read_text().replace('"name": "vast"', '"name": "vast-team"'))
+        self.cli('pull', '81:results', *opts, ok=2)
+
+    def test_failed_checked_copy_withholds_the_previous_partial_bill(self):
+        transport = self.dir / 'bin/vast-ssh'
+        transport.write_text('#!/bin/sh\nset -eu\ncd "$FAKE_DIR/hosts/$1"; shift; exec "$@"\n')
+        transport.chmod(0o755)
+        remote = self.dir / 'hosts/81/one'
+        remote.mkdir(parents=True)
+        (remote / 'data').write_text('yes')
+        verify = self.dir / 'work/check'
+        verify.write_text('#!/bin/sh\ntest -f "$1/data" && printf \'{"case": 1}\\n\'\n')
+        verify.chmod(0o755)
+        opts = ['--into', 'raw', '--solver', 'check', '--starts', 'check', '--since', '2025-01-01', '--check', 'check']
+        self.cli('pull', '81:one', *opts)
+        lock = self.dir / 'state/compute-pool/outcomes/81.lock'
+        self.assertFalse(lock.stat().st_size)
+        self.cli('pull', '81:two', '--into', 'raw', ok=2)
+        self.assertFalse(lock.stat().st_size)
+        self.cli('pull', '81:two', *opts, ok=2)
+        self.assertTrue(lock.stat().st_size)
+
     def test_checked_batch_uses_one_cpu_share_and_brings_back_both_pilots(self):
         self.world(offers=[cpu(1, 4, 0.10)])
         work = self.dir / 'work'
@@ -384,6 +486,76 @@ class Sets(unittest.TestCase):
         shutil.copy2(kit / 'verify', other)
         self.cli('each', 'extra', 'batches', '--challenger', '../escape', *args, ok=2)
         self.assertEqual(len(self.calls('create', 'instance')), 2)
+
+    def test_checked_batch_can_leave_threads_unused_without_changing_the_rental(self):
+        self.world(offers=[cpu(1, 4, .1)])
+        kit = self.dir / 'work/kit'
+        kit.mkdir()
+        (kit.parent / 'batches').write_text('cases\n')
+        (kit / 'cases').write_text(''.join(f'{n}\n' for n in range(10)))
+        (kit / 'verify').write_text('#!/bin/sh\ncase "$OMP_NUM_THREADS" in 1) echo 100;; 4) echo 1;; *) echo 0;; esac\n')
+        (kit / 'verify').chmod(0o755)
+        args = ['each', 's', 'batches', '--kit', 'kit', '--cores', '4', '--per', '4cores', '--trial-threads']
+        run = ['--split', '2', '--check', './verify', '--', 'true']
+        self.cli(*args, '2', '--', 'true', ok=2)
+        for bad in ('-1', '4', '5'):
+            self.cli(*args, bad, *run, ok=2)
+        self.assertFalse(self.calls('create', 'instance'))
+        self.cli(*args, '2', *run)
+        rc, folder = self.results()['cases']
+        self.assertEqual(rc, '0')
+        report = json.loads((folder / 'split/report.json').read_text())
+        self.assertEqual(report['work'], 1000)
+        self.assertEqual({r['threads'] * report['parallel'] for r in report['best'][4:]}, {2})
+        self.assertEqual(len(self.calls('create', 'instance')), 1)
+        self.assertEqual(self.world()['machines'], {})
+        self.cli('each', 'repeat', *args[2:], '2', *run)
+        _, again = self.results('repeat-out')['cases']
+        replay = json.loads((again / 'split/report.json').read_text())
+        self.assertEqual((replay['prior'], replay['selected'], len(replay['pairs'])), ('calibrated', 'calibrated', 1))
+
+    def test_cancelled_unit_stops_its_running_calibration(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('runner', ROOT / 'bin/compute_runner.py')
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        work = self.dir / 'work'
+        (work / 'cases').write_text(''.join(f'{n}\n' for n in range(8)))
+        verify = work / 'check'
+        verify.write_text('#!/bin/sh\nif [ "$OMP_NUM_THREADS" = 1 ]; then echo $$ > "pid-$1"; exec sleep 30; fi\necho 1\n')
+        verify.chmod(0o755)
+        cmd = [sys.executable, '-I', ROOT / 'bin/compute_split.py', '--managed', 'cases', '--cores', '4', '--split', '2',
+               '--trial-threads', '2', '--check', './check', '--out', 'results', '--', 'true']
+        with subprocess.Popen(cmd, env={**self.env, 'OUT': str(work)}, cwd=work, start_new_session=True) as unit:
+            (work / 'pid').write_text(f'{unit.pid} {runner.started(unit.pid)}')
+            try:
+                self.until(lambda: all((work / f'pid-{i}').exists() and (work / f'pid-{i}').read_text().strip() for i in range(2)),
+                           'both calibrated checkers started', seconds=10)
+                pids = [int((work / f'pid-{i}').read_text()) for i in range(2)]
+                self.assertTrue(all(runner.started(pid) for pid in pids))
+                runner.kill(work)
+                self.assertEqual(unit.wait(timeout=5), -signal.SIGKILL)
+                self.until(lambda: not any(runner.started(pid) for pid in pids), 'calibration stopped', seconds=3)
+            finally:
+                if unit.poll() is None:
+                    unit.kill()
+
+    def test_stalled_calibration_does_not_time_out_a_managed_batch(self):
+        self.world(offers=[cpu(1, 4, .1)])
+        kit = self.dir / 'work/kit'
+        kit.mkdir()
+        (kit.parent / 'batches').write_text('cases\n')
+        (kit / 'cases').write_text(''.join(f'{n}\n' for n in range(8)))
+        (kit / 'verify').write_text('#!/bin/sh\nif [ "$OMP_NUM_THREADS" = 1 ]; then sleep 30; fi\necho 1\n')
+        (kit / 'verify').chmod(0o755)
+        self.cli('each', 's', 'batches', '--kit', 'kit', '--cores', '4', '--per', '4cores', '--timeout', '15',
+                 '--trial-threads', '2', '--split', '2', '--check', './verify', '--', 'true')
+        rc, folder = self.results()['cases']
+        report = json.loads((folder / 'split/report.json').read_text())
+        self.assertEqual((rc, report['complete'], report['work']), ('0', True, 8))
+        self.assertTrue(report['pairs'][0]['calibrated']['failed'])
+        self.assertTrue(any('timed out' in a.get('error', '') for a in report['attempts']))
+        self.assertEqual(len(self.calls('create', 'instance')), 1)
 
     def test_missing_history_store_cannot_lose_a_billed_result(self):
         self.world(offers=[cpu(1, 4, .1)])

@@ -269,12 +269,24 @@ def alive(folder):
 
 
 def kill(folder):
-    pid = (read(os.path.join(folder, "pid")) or "").split(" ")[0]
-    if pid.isdigit():
-        try:
-            os.killpg(int(pid), signal.SIGKILL)
-        except OSError:
-            pass
+    pid, _, began = (read(os.path.join(folder, 'pid')) or '').partition(' ')
+    if not pid.isdigit() or int(pid) <= 1 or int(pid) == os.getsid(0) or started(pid) not in (None, began):
+        return
+    # launch() gives each unit a private session. Stop its main group first
+    # so it cannot start another pilot, then any separate groups in that session.
+    session = int(pid)
+    try:
+        os.killpg(session, signal.SIGKILL)
+    except OSError:
+        pass
+    for name in os.listdir('/proc'):
+        if name.isdigit():
+            try:
+                group = os.getpgid(int(name))
+                if group != session and os.getsid(int(name)) == session:
+                    os.killpg(group, signal.SIGKILL)
+            except OSError:
+                pass  # already exited
 
 
 def serve():
