@@ -21,7 +21,7 @@
 
 **Entrants** are in `arms.py`. The versions that play in the final are frozen by the commit that names them. `shipped` is hov-stack as merged on 2026-12-31 (ad149ac5). An improved version is a separate entrant called `hybrid`.
 
-**Cases.** Development: 30 generated cases (`cases.py`). Final: 40 pages written by eight writers who did not know the entrants, unread by whoever builds the hybrid until the final is over. Types and lengths follow how 198 real changes to our own skill files fell, with removals and rewrites over-represented.
+**Cases.** Development: 30 generated cases (`cases.py`). Final: 40 pages written by eight writers who did not know the entrants, unread by whoever builds the hybrid until the final is over. Types and lengths follow how 198 real changes to our own skill files fell, with removals and rewrites over-represented. The 40 pages were sealed on 2026-12-31 at 00:45 UTC, before stage 1 was over: sha256 of the sorted list of file hashes `9328521fc6fe32daa94d576b1d8d08fe034f51cbef31f7de8b965355c476f2c4`.
 
 **Stage 1, choose.** All entrants, Haiku 5.5, the 30 development cases. The best rival is the entrant other than `stock`, `fresh`, `shipped` with the highest share of `current`; ties go to the lower context. The hybrid is built from what stage 1 shows, on development cases only.
 
