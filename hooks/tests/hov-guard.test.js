@@ -227,6 +227,8 @@ test('every family it refuses reaches the checker', () => {
     'for f in *.csv; do mv "$f" archive; done',
     'mongosh "$PROD" nightly.js',
     'mongosh "$PROD" <nightly.js',
+    'mongo "$PROD" nightly.mjs',
+    'cat nightly | mongosh "$PROD"',
     'find /home/user -delete',
     'sudo find / -type f -exec rm -r {} +',
     'dd if=/dev/zero of=/dev/sda',

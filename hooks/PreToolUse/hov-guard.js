@@ -79,7 +79,7 @@ function shapes(command, cwd) {
     || (/\b(aws|gcloud|gsutil|bq|az|kubectl|oc|k3s|microk8s|helm|pulumi|cdk|cdktf|serverless|sls|eksctl|doctl|vercel|vc|fly|flyctl|heroku|wrangler|netlify|ntl|firebase|railway|neon|neonctl|turso|pscale|atlas|influx|clickhouse|clickhouse-client|cqlsh|snowsql|cockroach|terragrunt|sam|eb|amplify|copilot|sst|rclone|s3cmd|s5cmd|mc|mcli|azcopy|borg|velero|argocd|etcdctl|runpodctl|mysqladmin|mariadb-admin|redis-cli|valkey-cli|keydb-cli|mongosh|mongo|mongorestore)\b/.test(command)
       && /delet|destroy|remov|terminat|uninstall|purge|flush|drop|truncat|reset|empty|close-account|update|complete|\b(sync|rm|rb|r|d|del|unlink|un|down|dn)\b/i.test(command))
     // What drops the database can stand in the script it is given.
-    || (/\bmongo(sh)?\b/.test(command) && /\.(js|mongodb)\b|<|\s(-f|--file)\b|\bload\b/.test(command))
+    || (/\bmongo(sh)?\b/.test(command) && /\.([cm]?js|mongodb|mongosh)\b|<|\s(-f|--file)\b|\bcat\b|\bload\b/i.test(command))
     // Many files moved to one name, where only the last is left.
     || (/\bfor\b/.test(command) && /\bmv\b/.test(command))
     || (/\bgh\b/.test(command) && repoThenDelete(command))
