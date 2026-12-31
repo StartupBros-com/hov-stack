@@ -347,6 +347,55 @@ class Sets(unittest.TestCase):
         self.assertEqual(self.calls("create", "instance")[0][3], "2")
         self.assertEqual({(d / "a").read_text()[:3] for _, d in self.results().values()}, {"1 0", "1 1"})
 
+    def test_the_card_that_is_cheapest_for_the_work_is_bought(self):
+        l40s = lambda i: gpu(i, .72, gpu_name="L40S", gpu_mem_bw=626, dlperf=94)
+        pro = lambda i, price=1.0: gpu(i, price, gpu_name="RTX PRO 6000 Max-Q", gpu_mem_bw=1404, dlperf=282)
+        each = lambda name, *more: self.cli("each", name, self.units(1), "--gpu", "L40S,RTX_PRO_6000", *more, "--", "true")
+        bought = lambda: [c[3] for c in self.calls("create", "instance")]
+        self.world(offers=[l40s(1), pro(2)])
+        each("faster")
+        self.assertEqual(bought(), ["2"], self.log())
+        self.assertRegex(self.log(), r"RTX PRO 6000 Max-Q over L40S.*per piece", "a dearer hour is explained")
+        each("capped", "--max-price", "0.9")
+        self.assertEqual(bought()[1:], ["1"], "the most to pay an hour is still the most")
+        self.world(offers=[l40s(3), pro(4, 2.9)])
+        each("dear")
+        self.assertEqual(bought()[2:], ["3"], "not at any price")
+        self.assertNotIn(" over ", self.log().split("dear-1 bought")[1])
+        self.world(offers=[l40s(7), pro(8, 1.2)])
+        each("close")
+        self.assertEqual(bought()[3:], ["7"], "nor for a gain smaller than what the ratings are good for")
+        self.world(offers=[l40s(5), gpu(6, 1.0, gpu_name="RTX PRO 6000 Max-Q")])
+        each("unrated")
+        self.assertEqual(bought()[4:], ["5"], "a card nobody rated is not taken for a fast one")
+
+    def test_any_card_with_the_memory_may_be_chosen(self):
+        self.world(offers=[gpu(1, .8, gpu_name="L40S", gpu_mem_bw=626, dlperf=94, gpu_ram=46068), gpu(2, .34, gpu_name="RTX 4090", gpu_mem_bw=898, dlperf=95, gpu_ram=49140),
+                           gpu(3, .1, gpu_name="CMP 170HX", gpu_mem_bw=1517, dlperf=85, gpu_ram=65536)])
+        self.cli("each", "s", self.units(1), "--gpu-mem", "46", "--", "true")
+        self.assertEqual([c[3] for c in self.calls("create", "instance")], ["2"], self.log())
+        query = self.calls("search", "offers")[0][-1]
+        self.assertNotIn("gpu_name", query)
+        self.assertIn("gpu_ram>=46", query)
+        self.assertIn("with the memory a card must have", self.cli("each", "t", self.units(1), "--gpu", "any", "--", "true", ok=2))
+
+    def test_a_faster_card_may_cost_more_than_half_again_the_first(self):
+        self.world(offers=[gpu(1, .2, gpu_name="RTX A6000", gpu_mem_bw=651, dlperf=50), gpu(2, .5, gpu_name="RTX PRO 6000 Max-Q", gpu_mem_bw=1404, dlperf=282)])
+        self.cli("each", "s", self.units(8), "--gpu", "RTX_A6000,RTX_PRO_6000", "--count", "2", "--", "sleep 1")
+        self.assertEqual(sorted(c[3] for c in self.calls("create", "instance")), ["1", "2"], self.log())
+
+    def test_finished_pieces_overrule_the_rating_of_a_card(self):
+        sys.path.insert(0, str(ROOT / "bin"))
+        import compute_pool
+        k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+        k.spec, k.st = {"gpu": ["A", "B"]}, {"seconds": {}, "machines": {}, "rated": {"A": 100, "B": 200}}
+        a, b = ({"model": m, "speed": k.st["rated"][m]} for m in "AB")
+        self.assertEqual(k.speed(b) / k.speed(a), 2, "before anything has run")
+        k.st["seconds"] = {"A": [50.0]}
+        self.assertAlmostEqual(1 / k.speed(b), 25, msg="B is guessed from what A took")
+        k.st["seconds"]["B"] = [60.0]
+        self.assertAlmostEqual(k.speed(b) / k.speed(a), 50 / 60, msg="B was timed: this program does not use what it has")
+
     def test_hand_returns_preserve_origin_and_check_before_combining(self):
         # Run the sender locally. Only the instance, not the answer or a
         # previously exported URL, must select the source.

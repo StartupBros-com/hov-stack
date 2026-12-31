@@ -91,6 +91,8 @@ FAKE_VASTAI = textwrap.dedent('''\
             row = next((r for r in rows if str(r["id"]) == a[2]), None)
         # as vast answers (2026-12-08): the bare instance, or {"instances": null} when gone
         print(json.dumps(row if row else {"instances": None}))
+    elif a[:2] == ["search", "offers"] and "gpu_arch" in a[-1]:  # every card on the market, for advice beside the prices
+        print((d / "vast_any.json").read_text() if (d / "vast_any.json").exists() else "[]")
     elif a[:2] == ["search", "offers"]:
         (d / "last_query.txt").write_text(a[-1])
         tier = "bid" if "--type" in a else "od"
@@ -933,6 +935,29 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual(text.count("$25.00 promo code"), 1)
         self.assertEqual([(r["venue"], r["credit_hours"]) for r in out["rows"]][:2], [("nebius", 19.6), ("vast", None)])
 
+    def test_prices_name_the_cards_that_do_the_same_work_for_less(self):
+        def offer(i, name, usd, gb, memory, score, **more):
+            return {"id": i, "machine_id": i, "gpu_name": name, "num_gpus": 1, "dph_total": usd, "min_bid": usd, "reliability2": .99, "geolocation": "US",
+                    "gpu_ram": gb * 1024, "gpu_mem_bw": memory, "dlperf": score, **more}
+        asked = offer(1, "RTX PRO 6000 WS", 1.39, 96, 1402, 280)
+        self.write("vast_od.json", [asked])
+        self.write("vast_any.json", [asked, offer(2, "A100 SXM4", .93, 80, 1661, 129), offer(3, "A100 PCIE", .87, 80, 1595, 116), offer(4, "RTX 5090", .40, 32, 1452, 168),
+                                     offer(5, "L40S", .80, 45, 626, 94), offer(6, "RTX 4090", .33, 48, 898, 95), offer(7, "CMP 170HX", .37, 64, 1517, 85),
+                                     offer(8, "RTX PRO 5000", .1, 48, None, None)])
+        out = self.run_cli("prices", "--gpu", "RTX_PRO_6000", "--venue", "vast")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        lines = [x for x in out.stdout.splitlines() if "less for the work" in x]
+        self.assertEqual([re.search(r"on-demand +(.*?) \(", x).group(1) for x in lines], ["A100 PCIE", "RTX 4090"],
+                         "no mining card, none under two fifths of the memory, none without figures, none that another beats")
+        self.assertIn("RTX PRO 6000 WS (96 GB) at $1.390, give or take a quarter", out.stdout)
+        self.assertIn("--gpu-mem 47`", out.stdout)
+        better = json.loads(self.run_cli("prices", "--gpu", "RTX_PRO_6000", "--venue", "vast", "--json").stdout)["less_for_the_work"]
+        self.assertEqual([(b["gpu"], b["offer"]) for b in better], [("A100 PCIE", "3"), ("RTX 4090", "6")])
+        self.assertTrue(20 < better[0]["less_pct"] < 30, "as the cards were measured, not as their memory promises")
+        self.write("vast_any.json", {"error": "busy"})
+        out = self.run_cli("prices", "--gpu", "RTX_PRO_6000", "--venue", "vast")
+        self.assertEqual((out.returncode, "less for the work" in out.stdout), (0, False), "advice that cannot be had is no failure")
+
     def test_prices_put_a_credit_too_small_for_an_hour_after_the_cash(self):
         self.registry["venues"][1]["credit"][0]["usd"] = 1
         self.write_registry()
@@ -1694,7 +1719,7 @@ class ComputePoolCLI(unittest.TestCase):
         self.assertEqual((on_demand[0]["searches"], on_demand[0]["machines_seen"]), (6, 3))
         self.assertIn("6 of 6 searches merged, 3 machines seen", on_demand[0]["basis"])
         searches = [c for c in self.calls() if c[3:5] == ["search", "offers"]]
-        self.assertEqual(len(searches), 12)  # six per tier
+        self.assertEqual(len([c for c in searches if "gpu_arch" not in c[-1]]), 12)  # six per tier
         self.assertTrue(all(c[1:3] == ["--retry", "8"] for c in searches))
         # one search alone, as before the merge, misses the floor
         for f in self.d.glob("pass_*"):
@@ -5200,7 +5225,7 @@ class AzureJobs(unittest.TestCase):
         self.assertIn("--timeout, --output=r came after the command", p.stderr)
         self.assertIn("  compute-pool run --venue azure --key k --accelerator A100 -- python3 fit.py --timeout 2h --output=r\n", p.stderr)
         self.assertEqual(self.run_cli("run", "--venue", "azure", "--key", "k", "--accelerator", "A100").returncode, 2)
-        for venue, says in (("vast", "run --venue vast needs --accelerator CARD, or --cores N"), ("nowhere", "runs no jobs (azure or colab can)")):
+        for venue, says in (("vast", "run --venue vast needs --gpu-mem 24G for any card with that much memory, --accelerator CARD, or --cores N"), ("nowhere", "runs no jobs (azure or colab can)")):
             doc = json.loads((self.d / "pool.json").read_text())
             doc["venues"] = doc["venues"][:2] + [{"name": "vast", "state": "wired", "adapter": "vast", "tool": "vastai"}]
             self.write("pool.json", doc)

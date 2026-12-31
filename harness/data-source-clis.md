@@ -1385,7 +1385,8 @@ State is under `~/.local/state/compute-pool/sets/NAME/`: `spec.json`, `state.jso
 | What happens | What the keeper does |
 |---|---|
 | A new set | Buys one machine. Buys the rest when its setup and first unit have worked, or that unit has run 5 minutes. Buys no machine that would start after the list is done. Two setups that fail in a row, or four machines that never answer or die before they gave anything, end the buying (twice that once one has worked). The next result home starts the count again; without a list, an hour of answering does. |
-| Which machine | Price, with the image download spread over 3 hours, by a rough speed for the CPU. Once units have finished, by what each model did on this list. A host that failed is left out for a day. |
+| Which machine | Price, with the image download spread over 3 hours, by a rough speed for the CPU or the card. Once units have finished, by what each model did on this list; a model not timed yet is compared with those that were. Among cards within a tenth of the best, the lowest price an hour, since setup and idle time cost by the hour. The usual ceiling, 1.5 times the first machine's price, rises with the speed of the card. A host that failed is left out for a day. The log says when a card that is dearer an hour was bought and why. |
+| `--gpu-mem N` without `--gpu` | Any NVIDIA card since Ampere (2020) with that much memory, on an x86 host. Mining cards (`CMP`) are left out: their speeds on paper are not what a program gets. |
 | A create without a clear answer | The attempt is written down first and sent once. The vendor's list decides; nothing else is bought for that place until three reads over 4 minutes agree. A refused create that left a machine, and a second machine for one ask, are deleted. A list in which all of the set is missing at once is believed after 15 minutes. |
 | The kit | Copied into the set's folder when the command is typed, so every machine runs the same one whatever is edited later. A new kit or setup, given with `each` or `up`, drops the units that had not finished. A link that points outside the kit is left out and named, because its host can read everything it is sent. |
 | A list that does not work | When the first three units fail twice each, the list ends. A set made by `up` keeps its machines. |
@@ -1416,7 +1417,11 @@ Two of our own programs, timed the same day on whole machines, put Azure at 5 to
 | vast Xeon 8163, 96 threads | 0.47 | $0.0028 | $0.000095 |
 | Azure D64als_v6, 64 threads | 1.66 | $0.0067 | $0.000143 |
 
-The same goes for cards: time your own program before you rent many. By speed on paper a 3080 Ti gave a quarter more for a dollar than a 5090;
+The same goes for cards: time your own program before you rent many. A card is rated before it has run anything as (memory speed x vast's deep
+learning score) ^ 0.3, both taken for the usual host of that card. On 2026-12-31 eleven kinds of card did four language-model jobs (answering and
+training with a small and an 8B model) and eight did the search below. Over every pair and trio of them at the day's prices, buying the lowest
+price an hour cost 11% more than the best choice on the model jobs and 22% on the search; this rating cost 3% and 19%. A ratio of two cards was
+off by a quarter as a rule, and the numbers it is made of promise two to three times too much of a big card when taken whole. By speed on paper a 3080 Ti gave a quarter more for a dollar than a 5090;
 on the No Three in Line search it gave about half as much (one machine of each, 2026-12-27).
 Azure had no capacity for the newer als_v7 sizes that day; the keeper goes on to the next size or region by itself.
 A machine can be busy and still be the wrong size. A packing search whose steps run on timers took 455 s a piece with all 384 threads of a $1.34
