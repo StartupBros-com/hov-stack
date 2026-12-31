@@ -38,6 +38,13 @@ def boot(pairs, n=4000):
 def main():
     a = argparse.ArgumentParser(description=__doc__); a.add_argument('file'); a.add_argument('--model'); a.add_argument('--test', action='append', default=[]); a.add_argument('--drop', default='')
     o = a.parse_args(); rows = [r for r in load(o.file, o.model) if r['case'] not in o.drop.split(',')]
+    if len({r['model'] for r in rows}) > 1: a.error('more than one model in this file: choose one with --model')
+    seen = collections.defaultdict(list)
+    for r in rows:
+        if r['arm'] == 'fresh' and r['verdict'] != 'void': seen[r['case']].append(r['verdict'] == 'current')
+    faulty = {c for c, v in seen.items() if len(v) > 1 and not any(v)}
+    if faulty: print(f'Left out for every entrant, because two fresh chats missed: {", ".join(sorted(faulty))}\n')
+    rows = [r for r in rows if r['case'] not in faulty]
     void = [r for r in rows if r['verdict'] == 'void']; rows = [r for r in rows if r['verdict'] != 'void']
     at = {(r['case'], r['spot'], r['arm']): r for r in rows}; arms = list(dict.fromkeys(r['arm'] for r in rows)); spots = [s for s in SPOTS if any(r['spot'] == s for r in rows)]
     def cell(arm, spot):
@@ -51,7 +58,7 @@ def main():
         med = lambda y: f'{statistics.mean(y):+,.0f}' if y else '-'
         print(f'| {m} | ' + ' | '.join(cell(m, s) for s in spots) + f' | {v["old"]} | {v["other"]} | {v["none"]} | {med(d("context"))} | {med(d("read_in"))} | {statistics.mean(r["requests"] for r in x):.1f} | {statistics.mean(r["seconds"] for r in x):.0f} |')
     print(f'\n{len(rows)} sessions, {len(void)} void, ${sum(r.get("usd") or 0 for r in rows):.2f} at list price. Costs are means against stock on the same case.')
-    uncut = [r for r in rows if r['spot'] in ('before', 'after') and r['chars'] > 20000 and not r['cut'] and r['arm'] not in ('fresh', 'stub', 'prime', 'dynamic', 'reinject')]
+    uncut = [r for r in rows if r['spot'] in ('before', 'after') and r['chars'] > 20000 and not r['cut'] and r['arm'] not in ('fresh', 'stub', 'prime', 'dynamic', 'reinject', 'rules-file', 'rules-cat')]
     if uncut: print(f'{len(uncut)} sessions on long pages where the compaction did not cut the page: ' + str(collections.Counter(r['arm'] for r in uncut)))
     for t in o.test:
         x, y, s = t.split(','); keys = [k for k in at if k[2] == x and k[1] in s.split('+') and (k[0], k[1], y) in at]

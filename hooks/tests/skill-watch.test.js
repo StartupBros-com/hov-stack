@@ -82,7 +82,18 @@ test('skill-watch: silent for a subagent, a Skill call, the chat\'s own edit, an
   assert.equal(w.step({ tool_name: 'Edit', tool_input: { file_path: path.join(dir, 'SKILL.md') } }), null);
   assert.equal(w.step(), null, 'its own edit is not told later');
   w.skill('# Probe\n\nnewer\n');
-  assert.ok(w.step().endsWith('- old\n+ newer'));
+  assert.ok(w.step({ tool_name: 'Read', tool_input: { file_path: path.join(dir, 'SKILL.md'), limit: 1 } }).endsWith('- old\n+ newer'), 'a read may be of one line');
+});
+
+test('skill-watch: a later note withdraws an earlier one, and what cannot be compared is not called the same', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\na\nb\nalways use --force\n');
+  w.log(load(dir, '# Probe\n\na\nb\n'));
+  assert.match(w.step(), /\+ always use --force/);
+  w.skill('# Probe\n\na\nb\nc\n');
+  assert.match(w.step(), /an earlier note about it no longer holds\.\n\n.*\+ c$/s);
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: probe\narguments: [issue]\n---\n\n# Probe\n\nfix $issue\n');
+  assert.equal(w.step(), null);
 });
 
 test('skill-watch: what a reload or a compaction has told is not told again', (t) => {
@@ -122,13 +133,18 @@ test('skill-watch: a long change gives the path, and several changes share the r
   const names = ['one', 'two', 'three'];
   w.log(...names.map((n) => load(w.skill(long('new'), n), long('old'))));
   const note = w.step();
-  assert.equal(note.match(/changed a lot/g).length, 3, 'each of them is over the room by itself');
+  assert.match(note, /^Changed a lot .*\/one \(.*\/two \(.*\/three \(.*Read the file/, 'each of them is over the room by itself');
+  assert.ok(note.length < 1000);
   const rows = names.map((n) => load(w.skill(`# P\n\n${'n'.repeat(3000)}\n`, n), `# P\n\n${'o'.repeat(50)}\n`));
   w.log(...rows);
   const shared = w.step();
   assert.equal(shared.match(/^\+ n+$/gm).length, 2);
-  assert.match(shared, /changed a lot.*Read .*three\/SKILL\.md/s);
-  assert.ok(shared.length < MAX_DIFF + 2000 && shared.length < 10000, `${shared.length}`);
+  assert.match(shared, /Changed a lot .*three\/SKILL\.md/s);
+  const many = Array.from({ length: 14 }, (_, i) => `s${i}`);
+  w.log(...many.map((n, i) => load(w.skill(`# P\n\n${'n'.repeat(i ? 900 : MAX_DIFF - 200)}\n`, n), '# P\n\nold\n')));
+  const all = w.step();
+  for (const n of many) assert.ok(all.includes(`/${n} `), n);
+  assert.ok(shared.length < 10000 && all.length < 10000, `Claude Code cuts at 10,000 characters: ${shared.length} ${all.length}`);
 });
 
 test('skill-watch: a copy that a compaction cut is judged by the part that is here, and says so', (t) => {
@@ -138,6 +154,8 @@ test('skill-watch: a copy that a compaction cut is judged by the part that is he
   w.log(boundary, kept(dir, `# Probe\n\none\ntwo\nthr${cut}`));
   assert.match(w.step(), /in the part that is still here/);
   w.skill('# Probe\n\none\ntwo\nthree\nFOUR\n');
+  assert.match(w.step(), /part of the \/probe skill that is still in this context is the same as in its file again/);
+  w.skill('# Probe\n\none\ntwo\nthree\nFIVE\n');
   assert.equal(w.step(), null, 'a change past the cut waits for the reload');
 });
 

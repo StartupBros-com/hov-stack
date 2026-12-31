@@ -27,7 +27,7 @@
 
 *Written after stage 1 and before the final was opened:* the best rival is `short-notice` (30 of 30). Two entrants were added during stage 1, after it was seen that Claude Code itself reports a change to a file that a chat has printed with `cat`: `rules-file` (12 misses and one session without a command) and `rules-cat` (29 of 30). `rules-cat` plays in the final as well, for description only, because it needs no hook at all. `hybrid` is `shipped` with a look at the files of loaded skills after every step and at every prompt.
 
-**Stage 2, final.** `stock`, `shipped`, the best rival and `hybrid`, Sonnet 5.6, the 40 final pages in every situation that fits them, one session each. `fresh` runs twice on each page. A page is left out for every entrant when both of its `fresh` sessions miss, because then the page is at fault. The final is opened once. The same table is repeated with Haiku 5.5, and with Opus 5.6 on a part of it for description only.
+**Stage 2, final.** `stock`, `shipped`, the best rival and `hybrid`, Sonnet 5.6, the 40 final pages in every situation that fits them, one session each. `fresh` runs twice on each page, once with the single request and once with the request for three commands. A page is left out for every entrant when both of its `fresh` sessions miss, because then the page is at fault. The final is opened once. The same table is repeated with Haiku 5.5, and with Opus 5.6 on a part of it for description only.
 
 **Two tests**, on Sonnet, paired by page and situation, exact McNemar, Holm at 0.05 for the two:
 
