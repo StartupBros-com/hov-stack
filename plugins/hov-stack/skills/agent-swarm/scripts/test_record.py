@@ -237,6 +237,18 @@ class OpenAndSync(RecordCase):
             self.assertNotIn("search hours beside", out, today)
             self.assertNotIn("rivals.md", out)
 
+    def test_sync_asks_whether_our_search_repeats_a_rivals_gain(self):
+        self.open_a()
+        rest = "held: none\ntoday: 40 core-hours against 900\n"
+        for public in ("0.4306 · solution 4157", "the table itself; every network is downloadable", "**9** by someone"):
+            self.assertIn("no `known step:` line", self.sync_board(rest + "public: %s\n" % public), public)
+        for public in ("none", "None published", "no build anyone can download", "n/a: no board to file on"):
+            self.assertNotIn("known step", self.sync_board(rest + "public: %s\n" % public), public)
+        self.assertNotIn("known step", self.sync_board(rest))  # the missing `public:` line is asked for first
+        for step in ("known step: 3945 -> 4157, made in 4 minutes by tilt labels, not by single moves",
+                     "**Known step:** none public"):
+            self.assertNotIn("no `known step:`", self.sync_board(rest + "public: 9 by someone\n" + step + "\n"), step)
+
     def test_sync_prints_back_a_hold_that_quotes_no_rule(self):
         self.open_a()
         rule = 'the rules say "you may not submit code from others" https://example.org/rules'
