@@ -159,6 +159,18 @@ test('skill-refresh: a change beside filled-in text is still a change', (t) => {
   assert.equal(w.ask(), null);
 });
 
+test('skill-refresh: a folder with backslashes, filled in with either slash, is not a change', (t) => {
+  const w = world(t);
+  const at = path.join(w.root, 'a\\skills\\probe');
+  for (const filled of [at, at.replaceAll('\\', '/')]) {
+    w.skill('# Probe\n\nrun ${CLAUDE_SKILL_DIR}/x.sh now\n', at);
+    w.log(load(at, 'x'), boundary, toReplay(at, `# Probe\n\nrun ${filled}/x.sh now\n`));
+    assert.equal(w.ask(), null);
+    w.skill('# Probe\n\nrun ${CLAUDE_SKILL_DIR}/v2/x.sh now\n', at);
+    assert.match(w.ask(), /- run .*probe\/x\.sh now\n\+ run .*probe\/v2\/x\.sh now$/);
+  }
+});
+
 test('skill-refresh: a plugin skill points at the installed version', (t) => {
   const w = world(t);
   const plugins = path.join(w.root, 'plugins');

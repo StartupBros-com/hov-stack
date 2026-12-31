@@ -254,10 +254,11 @@ function change(copy, cwd) {
   const [head] = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text) || [''];
   if (/^arguments:/m.test(head)) return undefined; // it names its own placeholders
   text = text.slice(head.length);
-  // On Windows the folder may be filled in with the other slash. Left as it is, the line matches either.
-  if (!copy.dir.includes('\\')) text = text.replaceAll('${CLAUDE_SKILL_DIR}', copy.dir);
+  // On Windows the folder may be filled in with the other slash, so both sides get the same one.
+  const slashed = copy.dir.replaceAll('\\', '/');
+  text = text.replaceAll('${CLAUDE_SKILL_DIR}', slashed);
   text = text.replace(/\\\$(?=\d|ARGUMENTS)/g, '$$');
-  let old = copy.body;
+  let old = copy.body.replaceAll(copy.dir, slashed);
   const args = old.lastIndexOf('\n\nARGUMENTS: ');
   if (args >= 0 && !text.includes('\nARGUMENTS: ')) old = old.slice(0, args);
   const cut = old.lastIndexOf(CUT);
