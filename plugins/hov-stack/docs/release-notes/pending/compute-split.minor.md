@@ -1,3 +1,3 @@
 ## Highlights
 
-- The data-source CLI skill now points long, repeatable CPU searches to a checked comparison before choosing how many cases to run at once. The comparison needs an up-to-date `compute-pool` from the full setup.
+- For long CPU searches, the data-source CLI skill now shows how to compare the cost per verified result before running several cases at once.

@@ -1,6 +1,6 @@
 ## Highlights
 
-- `compute-pool split` tries running several CPU searches at once and checks whether they produce more useful work for the money. It finishes the batch with the split only if it saves at least a quarter in both trials and overall.
+- For repeatable CPU searches, compute-pool split runs several at once only if two trials show at least a quarter less time per verified result.
 
 ## Details
 
