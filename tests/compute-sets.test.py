@@ -1372,7 +1372,10 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         subprocess.run([self.dir / "bin/vastai", "stop", "instance", iid], env=self.env, check=True)
         self.until(lambda: self.having("cut"), "cut")
         path = self.dir / "state/compute-pool/sets/s/spec.json"
-        path.write_text(json.dumps({**json.loads(path.read_text()), "until": time.time() - 1}))
+        # The live keeper reads without a lock; publish a whole spec just like the CLI.
+        expired = path.with_suffix('.expired')
+        expired.write_text(json.dumps({**json.loads(path.read_text()), "until": time.time() - 1}))
+        expired.replace(path)
         self.until(lambda: self.state()["state"] == "timeout", "its time over")
         self.assertEqual(list(self.world()["machines"]), [iid])
         self.cli("down", "s")
