@@ -74,6 +74,7 @@ import secrets
 import shlex
 import shutil
 import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -1519,6 +1520,47 @@ def gpu_family(text):
     return key, names, token
 
 
+def card_query(names):
+    """The cards of a vast search. `any` is every card that runs current libraries (Ampere, of 2020, or newer) on an ordinary processor,
+    with memory no slower than the slowest one `card_speeds` was tried on."""
+    if names == ["any"]:
+        return "gpu_arch=nvidia compute_cap>=800 cpu_arch=amd64 gpu_mem_bw>=500"
+    return f"gpu_name in [{','.join(names)}]"
+
+
+def cut_down(offer):
+    """A mining card keeps the memory of the card it was cut from, and little of its arithmetic."""
+    return str(offer.get("gpu_name")).startswith("CMP")
+
+
+def card_gb(offer):
+    return round((_float(offer.get("gpu_ram")) or 0) / 1024)
+
+
+def card_speeds(offers):
+    """{offer id: how fast its card should be next to the others}, or None where vast says too little of all of them.
+
+    On 2026-12-31 eleven kinds of card did four language-model jobs, and eight did a search. Taking the lowest price an hour cost 13% more
+    than the best choice on the first and 22% on the second; this cost 4% and 19%. Its ratio of two cards was off by a quarter as a rule.
+    The speed of the memory or vast's score for deep learning, each taken whole, promise two to three times too much of a big card.
+    A host that reads low is taken at its word, one that reads high is not. A card without figures counts as the slowest here, so that
+    only its price can speak for it."""
+    seen = {}
+    for o in offers:
+        memory, score = _rate(o.get("gpu_mem_bw")), (_rate(o.get("dlperf")) or 0) / (_float(o.get("num_gpus")) or 1)
+        if memory and score:
+            seen.setdefault((o.get("gpu_name"), card_gb(o)), []).append((memory, score))
+    usual = {card: [statistics.median(x) for x in zip(*v)] for card, v in seen.items()}
+    least = min(((m * s) ** 0.3 for m, s in usual.values()), default=None)
+
+    def rated(o):
+        if (o.get("gpu_name"), card_gb(o)) not in usual:
+            return least
+        memory, score = usual[o.get("gpu_name"), card_gb(o)]
+        return round((min(memory, _rate(o.get("gpu_mem_bw")) or memory) * score) ** 0.3, 3)
+    return {o["id"]: rated(o) for o in offers}
+
+
 def _vast_machine(offer):
     return offer.get("machine_id") or ("offer", offer.get("id"))
 
@@ -1603,12 +1645,42 @@ def _vast_offer_row(venue, tier, o, answered, machines):
     }
 
 
+GOOD_HOST = "num_gpus=1 verified=true rentable=true reliability>0.98"
+
+
 def vast_prices(venue, names, args):
-    query = f"gpu_name in [{','.join(names)}] num_gpus=1 verified=true rentable=true reliability>0.98"
-    tiers, errors = vast_search(venue, query, args)
+    tiers, errors = vast_search(venue, f"{card_query(names)} {GOOD_HOST}", args)
+    speed = card_speeds([o for _, priced, _ in tiers for _, o, _ in priced if "id" in o])
     return [{**_vast_offer_row(venue, tier, o, answered, len(priced)), "usd_per_gpu_hour": price, "gpu": o.get("gpu_name"),
-             **({"run_usd": estimate} if args.duration else {})}
+             "gpu_gb": card_gb(o) or None, "speed": speed.get(o.get("id")), **({"run_usd": estimate} if args.duration else {})}
             for tier, priced, answered in tiers for price, o, estimate in priced[:args.limit]], errors
+
+
+def vast_cards(venue):
+    """One search for every card on offer. It is only advice, so what it misses, or a failure, is no error."""
+    rc, out, _ = run(tool_argv(venue) + ["--retry", VAST_READ_ATTEMPTS, "search", "offers", "--raw", "--limit", "5000", "-o", "dph_total",
+                                         f"{card_query(['any'])} {GOOD_HOST}"])
+    try:
+        return [o for o in (parse_json(out) if rc == 0 else []) if "id" in o and all(_rate(o.get(k)) for k in ("dph_total", "gpu_mem_bw", "dlperf")) and not cut_down(o)]
+    except (ValueError, TypeError, AttributeError):
+        return []
+
+
+def better_buys(asked, offers):
+    """Cards that should do the work of the cheapest row asked for at 15% less or better, the largest memory first. Down to two fifths
+    of its memory, since few jobs need all of it, and none that another one here beats on both memory and price."""
+    asked = min((r for r in asked if r.get("speed") and r["usd_per_gpu_hour"]), key=lambda r: r["usd_per_gpu_hour"] / r["speed"], default=None)
+    speed, found = card_speeds(offers), []
+    if not asked:
+        return found
+    whole = asked["usd_per_gpu_hour"] / asked["speed"]
+    best = whole * 0.85
+    for gb, price, o in sorted(((card_gb(o), _rate(o["dph_total"]) / speed[o["id"]], o) for o in offers if speed[o["id"]]), key=lambda x: (-x[0], x[1])):
+        if gb >= 0.4 * (asked["gpu_gb"] or 0) and price <= best:
+            best = price * 0.9
+            found.append({"gpu": o["gpu_name"], "gpu_gb": gb, "usd_per_gpu_hour": _rate(o["dph_total"]), "offer": str(o["id"]), "where": o.get("geolocation") or "",
+                          "less_pct": round(100 * (1 - price / whole)), "than": asked["gpu"], "than_usd": asked["usd_per_gpu_hour"], "than_gb": asked["gpu_gb"]})
+    return found
 
 
 def vast_names_like(venue, key):
@@ -2327,14 +2399,17 @@ def cmd_prices(args):
             errors += failed
         elif failed:  # not what was asked for, so it does not fail the answer
             print(f"compute-pool: READ FAILED  {'; '.join(failed)}", file=sys.stderr)
-    for v in adapter_venues(venues, args.venue):
-        if no_gpu(v):
-            continue
-        fn = _dispatch(PRICE_ADAPTERS, v["adapter"], "prices")
-        (r, e), s_opts = fn(v, key, names, token, args)
-        rows += r
-        errors += e
-        sub_opts += s_opts
+    with ThreadPoolExecutor(1) as beside:
+        cards = [beside.submit(vast_cards, v) for v in adapter_venues(venues, args.venue) if v["adapter"] == "vast"]
+        for v in adapter_venues(venues, args.venue):
+            if no_gpu(v):
+                continue
+            fn = _dispatch(PRICE_ADAPTERS, v["adapter"], "prices")
+            (r, e), s_opts = fn(v, key, names, token, args)
+            rows += r
+            errors += e
+            sub_opts += s_opts
+        better = better_buys([r for r in rows if r["tier"] == "on-demand"], [o for c in cards for o in c.result()])
     wired = {v["name"] for v in adapter_venues(venues) if not no_gpu(v)}
     idle = [{"venue": v["name"], "state": v.get("state", "wired"), "credit": credit_on_file(v),
              "missing": v.get("missing") or [], "gpu_jobs": azure_cards(v)}
@@ -2381,6 +2456,8 @@ def cmd_prices(args):
                    "credit_not_wired": idle, "vast_interruptible_pct_under_on_demand": under,
                    "errors": errors}
         payload.update(_estimate_inputs(args), bid_comparisons=comparisons)
+        if better:
+            payload["less_for_the_work"] = better
         if like:
             payload["vast_names_like_it"] = like
         if weekly:
@@ -2440,6 +2517,14 @@ def cmd_prices(args):
         show(r)
         if r.get("start"):
             print(f"  start it with {r['start']}")
+    if better:
+        b = better[0]
+        print(f"The same work for less than on the {b['than']}{' (%d GB)' % b['than_gb'] if b['than_gb'] else ''} at ${b['than_usd']:.3f}, give or take a quarter. "
+              "Take one your job fits, and time a piece on it first:")
+    for b in better:
+        print(f"  ${b['usd_per_gpu_hour']:7.3f}/h  vast     on-demand     {b['gpu']} ({b['gpu_gb']} GB)  {b['where']}  offer {b['offer']}  about {b['less_pct']}% less for the work")
+    if better:
+        print(f"  for a list of jobs, `compute-pool each NAME units.txt --gpu-mem {better[-1]['gpu_gb'] - 1}` picks among all cards by that measure")
     for name, near in like.items():
         print(f"  {name} has no {args.gpu} to rent now"
               + (f". Cards it lists with a name like that: {', '.join(near)} (put one in --gpu)" if near else ""))
@@ -3161,7 +3246,7 @@ def note_use(rows, t):
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a", encoding="utf-8") as f:
         f.write("".join(json.dumps({"t": t, "venue": r["venue"], "id": r["id"], "owner": r["owner"], "session": r["session"],
-                                    "usd_h": r["usd_per_hour"], "threads": r["cpu_cores_effective"], "used": r["threads_in_use"],
+                                    "usd_h": r["usd_per_hour"], "threads": r["cpu_cores_effective"], "used": r["threads_in_use"], "what": r["what"],
                                     "gpu": r["gpu_util"], "idle": r["idle_now"]}) + "\n" for r in rows))
 
 
@@ -4335,7 +4420,7 @@ def _colab_rpc():
 EXAMPLES = {
     "up": ["compute-pool up liver --gpu RTX_PRO_6000 --at-least 2 --disk 350 --setup ./prepare.sh",
            "compute-pool up arena --cores 256 --idle 10m"],
-    "each": ["compute-pool each seeds seeds.txt --gpu RTX_5090 --count 24 --kit ./kit --out runs --timeout 20m -- ./search --seed {}",
+    "each": ["compute-pool each seeds seeds.txt --gpu-mem 24 --count 24 --kit ./kit --out runs --timeout 20m -- ./search --seed {}",
              "compute-pool each solve cases.txt --cores 256 --per 4cores --kit ./solver --setup 'make -j' --out solved -- ./solve {}"],
     "split": [split.EXAMPLE],
     "wait": ["compute-pool wait seeds"],
@@ -4480,16 +4565,17 @@ def _set_parsers(sub):
 
     def made_of(s):
         g = s.add_argument_group("the machines", "asked for once; a second `up` or `each` may leave them out or change them")
-        g.add_argument("--gpu", metavar="CARD", help="one or more cards, such as RTX_5090,RTX_4090; the cheapest for the work is bought")
+        g.add_argument("--gpu", metavar="CARD", help="only these cards, such as RTX_5090,RTX_4090; without it, --gpu-mem chooses among all. The one that should be cheapest for the work is bought, "
+                       "and the pieces it times correct the choice")
         g.add_argument("--count", type=_positive_int, metavar="N", help="with --gpu: cards in all (default 1)")
         g.add_argument("--cores", type=_positive_int, metavar="N", help="CPU threads in all; with --gpu, minimum usable CPU threads per new machine")
         g.add_argument("--at-least", dest="at_least", type=_positive_int, metavar="N", help="cards or threads each machine must have (default 1 card, or 16 threads)")
         g.add_argument("--mem", type=_positive_float, metavar="GB", help="memory each machine must have")
-        g.add_argument("--gpu-mem", dest="gpu_mem", type=_positive_float, metavar="GB", help="memory each card must have")
+        g.add_argument("--gpu-mem", dest="gpu_mem", type=_positive_float, metavar="GB", help="memory each card must have. Alone it is the best way to ask: any current card with that much, by price for the work")
         g.add_argument("--disk", type=_positive_int, metavar="GB", help="disk on each machine (default 40)")
         g.add_argument("--image", help="vast: the container image (default PyTorch with CUDA for cards, else Ubuntu 24.04)")
         g.add_argument("--venue", help="vast (default), or azure for CPU machines on the credit")
-        g.add_argument("--max-price", dest="max_price", type=_positive_float, metavar="USD", help="most to pay an hour for one card or thread (default: 1.5 times the first, 2 on azure)")
+        g.add_argument("--max-price", dest="max_price", type=_positive_float, metavar="USD", help="most to pay an hour for one card or thread (default: 1.5 times the first, more for a faster card, 2 on azure)")
         g.add_argument("--datacenter", action="store_true", help="vast: only hosts in a certified datacenter, for data that is not ours to show")
         g.add_argument("--unverified", action="store_true", help="vast: also hosts vast has not checked")
         g = s.add_argument_group("what is on them, and for how long")
