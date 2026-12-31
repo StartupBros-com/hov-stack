@@ -2,7 +2,8 @@
 # The launcher and the hook, run the way Claude Code runs them.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-tmp=$(mktemp -d); trap 'rm -rf "${tmp:?}"' EXIT
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "${tmp:?}"' EXIT
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 has() { case $1 in *"$2"*) ;; *) fail "$3: $1" ;; esac; }
 
