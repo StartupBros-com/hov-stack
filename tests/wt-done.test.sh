@@ -999,11 +999,10 @@ chk "checkout now includes the merge" "$(git -C "$TMP/actrecdesc/repo" rev-parse
 # A temporary installed layout lets a logging sibling delegate to the REAL helper.
 # Only the no-op/timeout negative controls substitute it; neither is live proof.
 INSTALLED="$TMP/installed/scripts"
-mkdir -p "$INSTALLED/lib" "$INSTALLED/../tools/hov-guard/redirects/keep"
-cp "$HERE/../tools/hov-guard/redirects/keep/skipped.py" "$INSTALLED/../tools/hov-guard/redirects/keep/"
+mkdir -p "$INSTALLED/lib"
 cp "$SCRIPT" "$INSTALLED/wt-done.sh"
 cp "$HERE/../scripts/lib/wt-anchor.sh" "$INSTALLED/lib/wt-anchor.sh"
-cp "$HERE/../scripts/lib/wt-preserve.sh" "$HERE/../scripts/lib/wt_session_hold.py" "$HERE/../scripts/lib/docker_mounts.py" "$INSTALLED/lib/"
+cp "$HERE/../scripts/lib/wt-preserve.sh" "$HERE/../scripts/lib/wt_session_hold.py" "$HERE/../scripts/lib/docker_mounts.py" "$HERE/../scripts/lib/skipped.py" "$INSTALLED/lib/"
 export REAL_FRESHEN="$HERE/../scripts/launchpad-freshen.sh"
 export FRESHEN_CALLS="$TMP/freshen.calls" STUB_SYSTEMCTL_CALLS="$TMP/ordinary.systemctl"
 cat >"$INSTALLED/launchpad-freshen.sh" <<'STUB'

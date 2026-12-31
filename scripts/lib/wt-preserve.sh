@@ -18,7 +18,8 @@
 WT_PRESERVE_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
 # Neither status nor a WIP commit vouches for edits hidden by assume-unchanged
-# or skip-worktree. Share hov-rm's byte check; an incomplete listing, missing
+# or skip-worktree. skipped.py is the byte check hov-guard's rm makes too
+# (internal/keep/skipped.py in its repository); an incomplete listing, missing
 # helper or timeout must never be mistaken for an empty list.
 wt_skipped_clean() (
   set -o pipefail
@@ -31,7 +32,7 @@ wt_skipped_clean() (
   local timer=timeout
   command -v timeout >/dev/null || timer=gtimeout
   "$timer" 5 git --no-optional-locks -c core.fsmonitor=false -C "$1" ls-files -v --stage -z |
-    "$timer" 5 python3 -I -S "${caller%/*}/../tools/hov-guard/redirects/keep/skipped.py" "$@"
+    "$timer" 5 python3 -I -S "${caller%/*}/lib/skipped.py" "$@"
 )
 
 # Prints why a Claude Code session holds worktree $1 and returns 0, or prints any

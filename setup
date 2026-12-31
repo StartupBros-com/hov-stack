@@ -188,7 +188,7 @@
 #      marketplace and installs the plugins lib/default-plugins.txt names. hov-guard is left
 #      out where this checkout's own copy of it runs: built, hooked in settings.json and turned on
 #      with HOV_GUARD_COMMANDS=on in the overlay's env file. When agy is on PATH, hov-guard is
-#      installed there too, from this checkout. When codex is on PATH, hov-guard is
+#      installed there too, in the version of this checkout's card. When codex is on PATH, hov-guard is
 #      installed there from the marketplace on this repository's branch codex, and the
 #      codex-guard row asks you to approve its hooks until Codex says that you have.
 #      Then it turns on auto-update for the hov marketplace when settings.json is setup's
@@ -250,7 +250,7 @@ SEED_BASE=$CFG/.hov-stack/setup-settings-base.json
 SYNC_BASE=$CFG/.hov-stack/settings-base.json
 SETTINGS_BACKUPS=$HOME/.hov-stack-backups
 T0=$(date +%s)
-# What hov-guard's hooks need (plugins/hov-guard/README.md): on an older release the guard this
+# What hov-guard's hooks need (github.com/StartupBros-com/hov-guard): on an older release the guard this
 # installs would not hold.
 CLAUDE_FLOOR=2.1.295
 MARKETPLACE=hov
@@ -1633,13 +1633,17 @@ agy_row() {  # agy_row run|check
 
 # agy keeps a copy of a plugin, so an older one is installed again. One turned off stays off.
 agy_guard_row() {  # agy_guard_row run|check
-  local version have
+  local version have from
   [ "$hov_guard_plugin" = 1 ] && command -v agy >/dev/null 2>&1 || return 0
-  read -r version < "$HOV_STACK/plugins/hov-guard/VERSION"
+  version=$(node -e '
+    const cards = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).plugins;
+    console.log(cards.find((card) => card.name === "hov-guard").metadata.version);
+  ' "$HOV_STACK/.claude-plugin/marketplace.json")
+  from=https://github.com/StartupBros-com/hov-guard/tree/v$version/plugin
   have=$(agy_guard_version)
   if [ "$1" = run ] && [ "$have" != unreadable ] && [ "$have" != off ] && [ "$have" != "$version" ]; then
     echo "hov-stack: installing hov-guard $version in agy"
-    agy plugin install "$HOV_STACK/plugins/hov-guard" < /dev/null 2>&1 | sed 's/^/  agy: /' || :
+    agy plugin install "$from" < /dev/null 2>&1 | sed 's/^/  agy: /' || :
     have=$(agy_guard_version)
   fi
   case $have in
@@ -1649,7 +1653,7 @@ agy_guard_row() {  # agy_guard_row run|check
       ;;
     off) row agy-guard disabled "hov-guard is turned off in agy (your choice; to turn it on again: agy plugin enable hov-guard)" ;;
     unreadable) row agy-guard skipped "could not read 'agy plugin list --json': update agy, then re-run ./setup" ;;
-    *) row agy-guard missing "hov-guard $version is not in agy, which has ${have:-none}: run ./setup, or agy plugin install $HOV_STACK/plugins/hov-guard" ;;
+    *) row agy-guard missing "hov-guard $version is not in agy, which has ${have:-none}: run ./setup, or agy plugin install $from" ;;
   esac
 }
 agy_approve() {  # the first time only: what the plugin has checked needs no question from agy
@@ -3069,7 +3073,7 @@ if [ "$hooks_rc" != 3 ] && { [ "$hov_guard_plugin" = 0 ] \
   echo "  - hov-guard, which stops a command that would delete what nothing can bring back."
   if [ "$st_dcg" = ok ]; then
     echo "    It does dcg's job too. While both are here either can refuse a command; to go on without"
-    echo "    dcg, see 'Coming from DCG' in plugins/hov-guard/README.md."
+    echo "    dcg, see https://github.com/StartupBros-com/hov-guard#coming-from-dcg."
   fi
   have_any=1
 else

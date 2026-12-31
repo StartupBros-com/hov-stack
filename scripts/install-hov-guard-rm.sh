@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
-# install-hov-guard-rm.sh: build hov-guard's rm and git stand-ins (cmd/hov-rm and cmd/hov-git
-# in tools/hov-guard/redirects) and install them under the names `rm` and `git` in a folder
-# of their own, and build the command check the bash-all hook asks (tools/hov-guard/redirects,
-# run as `decide --decide`) and install it next to that folder, never in it: the folder is a
-# PATH entry. For each tool in CLOUD_TOOLS that this machine has, the folder also gets a
-# link of that name to the command check, which then judges a call from a script.
+# install-hov-guard-rm.sh: build hov-guard's rm and git stand-ins (its cmd/hov-rm and
+# cmd/hov-git) and install them under the names `rm` and `git` in a folder of their own, and
+# build the command check the bash-all hook asks (cmd/hov-guard, run as `decide --decide`) and
+# install it next to that folder, never in it: the folder is a PATH entry. For each cloud tool
+# the check names that this machine has, the folder also gets a link of that name to the
+# command check, which then judges a call from a script.
+#
+# The sources are https://github.com/StartupBros-com/hov-guard, in the version that this
+# checkout's marketplace card pins: a merged card move is what updates this machine. go checks
+# what it downloads against the public checksum database and keeps it, so the network is needed
+# once for a version.
 #
 # The build is reproducible, so the freshly built file is the freshness check: when it
 # is byte-for-byte the installed one, nothing is replaced. Go's build cache makes that
@@ -14,11 +19,11 @@
 #
 # Usage:
 #   bash scripts/install-hov-guard-rm.sh [--if-stale|--check] [--best-effort] [--if-wanted]
-#                                        [--keep-links] [--dir PATH] [--decide PATH] [--repo PATH] [--go PATH]
+#                                        [--keep-links] [--dir PATH] [--decide PATH] [--repo PATH]
+#                                        [--source PATH] [--go PATH]
 set -euo pipefail
 
-# The same list as cloudTools in tools/hov-guard/redirects/cloud.go.
-CLOUD_TOOLS="hcloud terraform tofu pulumi aws gcloud gsutil az doctl kubectl helm eksctl fly flyctl heroku vercel"
+MODULE=github.com/StartupBros-com/hov-guard
 # cd is used below to turn relative paths into absolute ones; an exported CDPATH would
 # send it to another folder.
 unset CDPATH
@@ -27,6 +32,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$SCRIPT_DIR/.." && pwd)
 DEST=${HOV_GUARD_RM_DIR:-$HOME/.local/lib/hov-guard/bin}
 DECIDE=${HOV_GUARD_DECIDE:-}
+SRC=
 GO_BIN=${GO:-}
 MODE=if-stale
 BEST_EFFORT=0
@@ -49,6 +55,7 @@ Options:
   --decide PATH  File the command check is installed as (default: `decide` next to that
                  folder, which is where the hook looks unless HOV_GUARD_DECIDE names another)
   --repo PATH    hov-stack checkout root (default: parent of scripts/)
+  --source PATH  Build a checkout of the hov-guard repository instead of the pinned version
   --go PATH      go binary to build with, as a path or a command name (default: go on PATH)
   -h, --help     Show this help
 EOF
@@ -61,9 +68,9 @@ while [ $# -gt 0 ]; do
     --best-effort) BEST_EFFORT=1 ;;
     --if-wanted) IF_WANTED=1 ;;
     --keep-links) KEEP_LINKS=1 ;;
-    --dir|--decide|--repo|--go)
+    --dir|--decide|--repo|--source|--go)
       [ $# -ge 2 ] || { echo "install-hov-guard-rm: $1 requires a path" >&2; exit 2; }
-      case "$1" in --dir) DEST=$2 ;; --decide) DECIDE=$2 ;; --repo) REPO=$2 ;; --go) GO_BIN=$2 ;; esac
+      case "$1" in --dir) DEST=$2 ;; --decide) DECIDE=$2 ;; --repo) REPO=$2 ;; --source) SRC=$2 ;; --go) GO_BIN=$2 ;; esac
       shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "install-hov-guard-rm: unknown option '$1'" >&2; exit 2 ;;
@@ -71,8 +78,6 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-SRC="$REPO/tools/hov-guard/redirects"
-[ -f "$SRC/cmd/hov-rm/main.go" ] || { echo "install-hov-guard-rm: source not found under $SRC" >&2; exit 1; }
 # A folder with a colon in its name cannot be a PATH entry, and a relative one would
 # name a different folder in every directory a command runs in.
 case $DEST in
@@ -173,8 +178,35 @@ trap cleanup EXIT
 # the installer. GOAMD64 exists only on an amd64 host. A session older than the last Go
 # upgrade still exports the GOROOT of the release that is gone, and nothing builds with it;
 # go finds its own.
-BUILD_ENV=(-u GOROOT -u GOTOOLDIR -u GOFLAGS -u GOOS -u GOARCH GOEXPERIMENT= CGO_ENABLED=0)
+BUILD_ENV=(-u GOROOT -u GOTOOLDIR -u GOFLAGS -u GOOS -u GOARCH GOWORK=off GOEXPERIMENT= CGO_ENABLED=0)
 case $(uname -m) in x86_64|amd64) BUILD_ENV+=(GOAMD64=v1) ;; esac
+
+# The pinned version, and the folder that go keeps its sources in.
+pinned() {
+  local version answer
+  version=$(python3 -IS -c '
+import json, re, sys
+cards = [c for c in json.load(open(sys.argv[1]))["plugins"] if c["name"] == "hov-guard"]
+if len(cards) != 1 or "/StartupBros-com/hov-guard." not in cards[0]["source"]["url"]: sys.exit(1)
+version = cards[0]["metadata"]["version"]
+if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version): sys.exit(1)
+print(version)' "$REPO/.claude-plugin/marketplace.json" 2>/dev/null) || {
+    echo "install-hov-guard-rm: could not install: no hov-guard version in $REPO/.claude-plugin/marketplace.json" >&2
+    return 1
+  }
+  answer=$(cd "$WORK" && env "${BUILD_ENV[@]}" "$GO_BIN" mod download -json "$MODULE@v$version") || {
+    echo "install-hov-guard-rm: could not install: hov-guard $version was not downloaded; what was there is unchanged" >&2
+    printf '%s' "$answer" | python3 -IS -c 'import json, sys; print(json.load(sys.stdin)["Error"])' >&2 2>/dev/null
+    return 1
+  }
+  printf '%s' "$answer" | python3 -IS -c 'import json, sys; print(json.load(sys.stdin)["Dir"])'
+}
+if [ -z "$SRC" ]; then SRC=$(pinned) || exit 1; fi
+[ -f "$SRC/cmd/hov-rm/main.go" ] || { echo "install-hov-guard-rm: could not install: no hov-guard sources in $SRC" >&2; exit 1; }
+# The check knows a call by the names it lists itself.
+CLOUD_TOOLS=$(sed -n '/^var cloudTools = /,/^}/p' "$SRC/cmd/hov-guard/cloud.go" | grep -oE '"[a-z0-9-]+": true' | cut -d'"' -f2) ||
+  { echo "install-hov-guard-rm: could not install: no list of cloud tools in $SRC" >&2; exit 1; }
+
 build() {
   (cd "$SRC" && env "${BUILD_ENV[@]}" "$GO_BIN" build -trimpath -buildvcs=false -ldflags '-s -w' -o "$1" "$2")
 }
@@ -257,7 +289,7 @@ else
   rc=1
 fi
 check_destination "$DECIDE"
-if build "$WORK/decide" .; then
+if build "$WORK/decide" ./cmd/hov-guard; then
   if settle decide "$WORK/decide" "$DECIDE"; then
     for name in $CLOUD_TOOLS; do link "$name" || rc=1; done
   else

@@ -345,6 +345,60 @@ class Sets(unittest.TestCase):
         self.assertEqual(self.calls("create", "instance")[0][3], "2")
         self.assertEqual({(d / "a").read_text()[:3] for _, d in self.results().values()}, {"1 0", "1 1"})
 
+    def test_checked_batch_uses_one_cpu_share_and_brings_back_both_pilots(self):
+        self.world(offers=[cpu(1, 4, 0.10)])
+        work = self.dir / 'work'
+        kit = work / 'kit'
+        kit.mkdir()
+        (work / 'batches').write_text('cases\n')
+        (kit / 'cases').write_text(''.join(f'{n}\n' for n in range(10)))
+        (kit / 'verify').write_text('#!/bin/sh\ntest -f "$OUT/$1" || exit 1\n'
+                                    'if [ "$OMP_NUM_THREADS" = 2 ]; then echo 10; else echo 1; fi\n')
+        (kit / 'verify').chmod(0o755)
+        args = ['--kit', 'kit', '--cores', '4', '--per', '4cores', '--check', './verify', '--split', '2',
+                '--', 'sh', '-c', 'touch "$OUT/$1"', 'solve', '{}']
+        (work / 'bad').write_text('../escape\n')
+        self.cli('each', 's', 'bad', *args, ok=2)
+        self.assertFalse(self.calls('create', 'instance'))
+        self.cli('each', 's', 'batches', *args)
+        rc, folder = self.results()['cases']
+        self.assertEqual(rc, '0')
+        report = json.loads((folder / 'split/report.json').read_text())
+        self.assertEqual((report['parallel'], report['work']), (2, 100))
+        self.assertGreater(report['estimated_usd_per_work'], 0)
+        self.assertEqual(len(list((folder / 'split').glob('*/*/log'))), 14)
+        self.assertFalse((kit / '.pool-split.py').exists())
+        self.assertEqual(self.world()['machines'], {})
+
+    def test_split_requires_a_whole_share_and_keeps_interrupted_output(self):
+        self.world(offers=[cpu(1, 4, .08) | {"really": 3}, cpu(2, 4, .11)])
+        work = self.dir / 'work'
+        kit = work / 'kit'
+        kit.mkdir()
+        (work / 'batches').write_text('cases\n')
+        (kit / 'cases').write_text('1\n')
+        (kit / 'verify').write_text('#!/bin/sh\necho 1\n')
+        (kit / 'verify').chmod(0o755)
+        self.cli('each', 's', 'batches', '--kit', 'kit', '--cores', '4', '--per', '4cores', '--split', '2',
+                 '--check', './verify', '--detach', '--', 'true')
+        home = self.dir / 'state/compute-pool/sets/s'
+        spec = json.loads((home / 'spec.json').read_text())
+        staged = shutil.copytree(spec['kit'], self.dir / 'restart-kit')
+        (kit / 'cases').write_text('2\n')
+        self.cli('up', 's', '--kit', 'kit', ok=2)
+        self.cli('up', 's', '--setup', 'true', ok=2)
+        self.assertEqual(spec, json.loads((home / 'spec.json').read_text()))
+        self.cli('wait', 's')
+        self.assertEqual([c[3] for c in self.calls('create', 'instance')], ['1', '2'])
+        self.assertEqual(self.results()['cases'][0], '0')
+        out = self.dir / 'held'
+        (out / 'split').mkdir(parents=True)
+        (out / 'split/previous').write_text('saved')
+        _, _, cmd = json.loads((home / 'units.jsonl').read_text().strip())
+        subprocess.run(['/bin/sh', '-c', cmd], cwd=staged, env=dict(self.env, OUT=str(out)), check=True, timeout=10)
+        self.assertTrue((out / 'split/report.json').is_file())
+        self.assertEqual([f.read_text() for f in out.rglob('previous')], ['saved'])
+
     def test_a_machine_that_has_run_out_takes_what_waits_on_another(self):
         # 2026-12-29: a short median put 117 units in line behind 92 long ones, and the machine bought to help had 180 threads free
         self.world(offers=[cpu(1, 2, 0.10), cpu(2, 2, 0.12)])
@@ -1504,6 +1558,48 @@ class Room(unittest.TestCase):
             self.assertEqual([c.args[1]["id"] for c in keeper.vendor.renew.call_args_list], ["1"], "the one nobody asks for goes after its day")
             self.assertGreater(keeper.machines["1"]["expires"], t + 23 * 3600)
 
+    def test_recovered_split_host_needs_a_full_share_for_new_work(self):
+        sys.path.insert(0, str(ROOT / 'bin'))
+        import compute_pool
+        for model, prior in [('?', False), ('known', True)]:
+            keeper = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+            keeper.spec = {'name': 's', 'per': {'cores': 4}, 'list': {'split': True}, 'once': True}
+            host = {'phase': 'booting', 'asked': 0, 'amount': 4, 'usd_h': .1, 'model': model, 'was_ready': prior}
+            keeper.st = {'on': {'previous': '1'}, 'machines': {'1': host}, 'seconds': {}}
+            keeper.log = lambda *_: None
+            keeper.st['on']['next'] = '1'  # saved locally, absent from the remote queue
+            keeper.pending, keeper.bad = [], set()
+            reply = {'digest': 'kit', 'slots': 1, 'cores': 3, 'gpus': 0, 'free_gb': 1, 'idle': 0, 'as_of': 0,
+                     'queued': [], 'running': [('previous', 1)], 'done': [], 'setup': None}
+            keeper.hear('1', host, reply)
+            keeper.feed('1', host)
+            self.assertEqual((keeper.st['on'], keeper.pending), ({'previous': '1'}, ['next']))
+            # A finished result that could not be copied is neither queued nor running.
+            keeper.units = {'previous': ('previous', 'run'), 'next': ('next', 'run')}
+            keeper.halted, keeper.good = False, set()
+            reply.update(running=[], done=[('previous', 0, 1)])
+            keeper.hear('1', host, {**reply, 'not_kept': 'local disk full'})
+            keeper.feed('1', host)
+            self.assertEqual((keeper.on('1'), keeper.pending, keeper.bad), (['previous'], ['next'], set()))
+            # Even if another host's transfer succeeds, keep polling for this result without resending it.
+            from unittest.mock import Mock
+            keeper.st['not_kept'] = None
+            keeper.spec['digest'] = 'kit'
+            keeper.busy, keeper.vendor, keeper.visits, keeper.out = Mock(), Mock(), {}, None
+            host.update(called=0, routes=['local'], listed='running')
+            keeper.call()
+            self.assertEqual(keeper.busy.submit.call_args.args[2]['feed'], [])
+            self.assertEqual(keeper.on('1'), ['previous'])
+            with tempfile.TemporaryDirectory() as folder:
+                keeper.spec['uid'] = 'test'
+                keeper.out = Path(folder)
+                (keeper.incoming / '1' / 'previous').mkdir(parents=True)
+                keeper.worth = lambda *_: None
+                keeper.hear('1', host, reply)
+                self.assertTrue((keeper.out / 'previous').is_dir())
+            keeper.feed('1', host)
+            self.assertEqual((keeper.st['on'], keeper.good, keeper.bad), ({}, {'previous'}, {'next'}))
+
     def test_which_units_may_go_from_one_machine_to_another(self):
         sys.path.insert(0, str(ROOT / "bin"))
         import compute_pool
@@ -1511,6 +1607,7 @@ class Room(unittest.TestCase):
 
         def keeper(giver, taker):
             k = compute_pool.sets.Keeper.__new__(compute_pool.sets.Keeper)
+            k.spec = {}
             k.halted, k.pending, k.good, k.bad, k.tries, k.out, k.log = False, [], set(), set(), 1, None, lambda text: None
             k.alias = str
             k.units = {f"u{i}": (f"f{i}",) for i in range(12)}

@@ -288,6 +288,11 @@ def delivery(repo: Path, ref: str, plugin: str | None, change: str | None, hours
         label = name if isinstance(name, str) and name else f"card {i + 1}"
         if targets is not None and label not in targets:
             continue
+        url = card.get("source", {}).get("url") if isinstance(card, dict) and isinstance(card.get("source"), dict) else None
+        if isinstance(url, str) and repo_key(url) != here:
+            # Its own repository releases it, so nothing here can be ahead of the pin.
+            result["cards"].append({"name": label, "state": "elsewhere", "url": url, "candidate": None})
+            continue
         try:
             row = compare_card(repo, tip, ref, here, card, change, cutoff)
         except (ValueError, TypeError) as exc:
@@ -303,11 +308,15 @@ def show_delivery(data: dict, out) -> None:
     cards, change = data["cards"], data["change"]
     if not change:
         print(f"plugin delivery: {len(cards)} cards against {data['ref']} ({data['tip'][:8]})", file=out)
-    counts = {"current": 0, "ahead": 0, "unknown": 0}
+    counts = {"current": 0, "ahead": 0, "unknown": 0, "elsewhere": 0}
     for row in cards:
         label = printable(row["name"])
         state = row["state"]
         counts[state] += 1
+        if state == "elsewhere":
+            if change:
+                print(f"plugin delivery: {label}: released from {printable(row['url'])}, not from here", file=out)
+            continue
         if state == "unknown":
             print(f"WARN plugin delivery: UNKNOWN for {label}: {printable(row['reason'])}", file=out)
             continue
@@ -343,7 +352,8 @@ def show_delivery(data: dict, out) -> None:
                   f"{row['candidate']['version']} --base {data['tip']} --notes-file NOTES.md", file=out)
     if not change:
         print(f"plugin delivery: {counts['current']} current, {counts['ahead']} ahead of their pin, "
-              f"{counts['unknown']} could not be compared", file=out)
+              f"{counts['unknown']} could not be compared"
+              + (f", {counts['elsewhere']} released from another repository" if counts["elsewhere"] else ""), file=out)
 
 
 def report(repo: Path, ref: str, out=sys.stdout, *, plugin=None, change=None, hours=24,

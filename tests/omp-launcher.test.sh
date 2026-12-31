@@ -130,7 +130,12 @@ dirs=$(arg_after --plugin-dir | paste -sd' ')
 # hov-guard's own omp extension is loaded, and its hooks.json is not run beside it.
 cp "$H/.claude/settings.json" "$WORK/settings.keep"
 cp "$H/.claude/plugins/installed_plugins.json" "$WORK/installed.keep"
-python3 - "$H" "$ROOT/plugins/hov-guard" <<'PY'
+GUARD=$H/guard-plugin
+mkdir -p "$GUARD/.claude-plugin" "$GUARD/hooks"
+printf '{"name": "hov-guard", "version": "1.0.0"}\n' >"$GUARD/.claude-plugin/plugin.json"
+printf '{"hooks": {}}\n' >"$GUARD/hooks/hooks.json"
+printf 'export default () => {}\n' >"$GUARD/hooks/omp.js"
+python3 - "$H" "$GUARD" <<'PY'
 import json, sys
 home, guard = sys.argv[1:]
 for path, change in (
@@ -142,8 +147,8 @@ for path, change in (
     json.dump(data, open(f"{home}/.claude/{path}", "w"))
 PY
 launch "$WORK"
-[ "$(arg_after --trusted-extension | paste -sd' ')" = "$ROOT/omp/extension/index.ts $ROOT/plugins/hov-guard/hooks/omp.js" ] || fail "hov-guard's omp extension is not loaded: $(arg_after --trusted-extension)"
-[[ :$(envv HOV_OMP_HOOK_DIRS): != *:$ROOT/plugins/hov-guard:* ]] || fail "hov-guard's hooks.json is run beside its extension"
+[ "$(arg_after --trusted-extension | paste -sd' ')" = "$ROOT/omp/extension/index.ts $GUARD/hooks/omp.js" ] || fail "hov-guard's omp extension is not loaded: $(arg_after --trusted-extension)"
+[[ :$(envv HOV_OMP_HOOK_DIRS): != *:$GUARD:* ]] || fail "hov-guard's hooks.json is run beside its extension"
 mv "$WORK/settings.keep" "$H/.claude/settings.json"
 mv "$WORK/installed.keep" "$H/.claude/plugins/installed_plugins.json"
 ok "hov-guard comes as its own omp extension, not through the hook shim"

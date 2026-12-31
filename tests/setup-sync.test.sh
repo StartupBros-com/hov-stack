@@ -870,12 +870,20 @@ ok "rules: --sync rewrites a stale rules/hov-stack-tools.md when claude is on PA
 
 # ---- 21. hov-guard's programs follow the checkout ----------------------------------------------
 # They are compiled, so a moved checkout ran the old ones until something else rebuilt them: a
-# merged guard fix could sit unused for hours. A stand-in go copies main.go to its output, so an
-# installed program says which source it came from. $S/go-fault says how it goes wrong.
+# merged guard fix could sit unused for hours. A stand-in go keeps the version that the card
+# names and copies its main.go to its output, so an installed program says which version it came
+# from. $S/go-fault says how it goes wrong.
 world guard
+kept_guard() {  # kept_guard <version>: what go has of it
+  mkdir -p "$S/kept/$1/cmd/hov-rm" "$S/kept/$1/cmd/hov-git" "$S/kept/$1/cmd/hov-guard"
+  echo "// hov-guard $1" | tee "$S/kept/$1/cmd/hov-rm/main.go" "$S/kept/$1/cmd/hov-git/main.go" > "$S/kept/$1/cmd/hov-guard/main.go"
+  printf 'var cloudTools = map[string]bool{\n\t"hcloud": true,\n}\n' > "$S/kept/$1/cmd/hov-guard/cloud.go"
+}
+kept_guard 1.0.0 && kept_guard 1.0.1
 cat > "$S/go" <<EOF
 #!/bin/sh
 echo go >> "$S/go-calls"
+if [ "\$1" = mod ]; then printf '{"Dir": "%s"}\n' "$S/kept/\${4##*@v}"; exit; fi
 while [ \$# -gt 0 ]; do [ "\$1" != -o ] || { out=\$2; shift; }; pkg=\$1; shift; done
 case "\$(cat "$S/go-fault" 2>/dev/null):\$pkg" in
   all:*) echo "go: fetching https://proxy.example/secret" >&2; exit 1 ;;
@@ -886,7 +894,14 @@ cat "\$pkg/main.go" > "\$out"
 EOF
 chmod +x "$S/go"
 LIB=$H/.local/lib/hov-guard
-GMAIN=tools/hov-guard/redirects/main.go
+advance_guard() {  # advance_guard <version>: the card on main names it
+  mkdir -p "$SEED/.claude-plugin"
+  printf '{"plugins":[{"name":"hov-guard","source":{"url":"https://github.com/StartupBros-com/hov-guard.git"},"metadata":{"version":"%s"}}]}\n' "$1" > "$SEED/.claude-plugin/marketplace.json"
+  gitc -C "$SEED" add .claude-plugin/marketplace.json
+  gitc -C "$SEED" commit -q -m "card $1"
+  git -C "$SEED" push -q origin main
+}
+advance_guard 1.0.0
 sy GO="$S/go" --sync
 [ "$RC" = 0 ] && [ ! -e "$S/go-calls" ] && [ ! -e "$LIB" ] || { echo "$OUT"; fail "guard: built on a host that does not use it"; }
 mkdir -p "$LIB/bin" && printf 'an older rm\n' > "$LIB/bin/rm" && chmod +x "$LIB/bin/rm"
@@ -894,13 +909,13 @@ sy GO="$S/go" --sync --no-pull
 [ ! -e "$S/go-calls" ] || { echo "$OUT"; fail "guard: --no-pull, which a session start waits for, built"; }
 sy GO="$S/go" --sync
 [ "$(result_state)" = current ] && grep -Fq 'hov-guard rebuilt' <<<"$OUT" || { echo "$OUT"; fail "guard: stale programs were not rebuilt"; }
-cmp -s "$C/$GMAIN" "$LIB/decide" || fail "guard: the installed check is not built from the checkout"
+grep -Fq 'hov-guard 1.0.0' "$LIB/decide" || fail "guard: the installed check is not the version on the card"
 sy GO="$S/go" --sync
 if grep -Fq hov-guard <<<"$OUT"; then echo "$OUT"; fail "guard: spoke with nothing changed"; fi
 printf 'one from another build\n' > "$LIB/decide"
 sy GO="$S/go" --sync
-cmp -s "$C/$GMAIN" "$LIB/decide" || { echo "$OUT"; fail "guard: a program something else replaced was called current"; }
-advance "$GMAIN" '// a merged fix'
+grep -Fq 'hov-guard 1.0.0' "$LIB/decide" || { echo "$OUT"; fail "guard: a program something else replaced was called current"; }
+advance_guard 1.0.1
 for fault in all git hang; do
   echo "$fault" > "$S/go-fault"
   sy GO="$S/go" HOV_SYNC_BUILD_TIMEOUT=2 --sync
@@ -917,7 +932,7 @@ done
 rm -f "$S/go-fault"
 sy GO="$S/go" --sync
 [ "$(result_state)" = current ] || { echo "$OUT"; fail "guard: the next sync is $(result_state)"; }
-grep -Fq 'a merged fix' "$LIB/decide" || { echo "$OUT"; fail "guard: the next sync did not try the build again"; }
+grep -Fq 'hov-guard 1.0.1' "$LIB/decide" || { echo "$OUT"; fail "guard: the next sync did not try the build again"; }
 no_lock guard
 ok "guard: --sync rebuilds hov-guard's programs where they are installed, also one that something else replaced; a build that fails, in part or by hanging, is a warning that names the part, and is tried again; never under --no-pull"
 

@@ -49,7 +49,7 @@ REPO_NAME = "hov-stack"
 # Public repositories the README links to: the tools on its "Related" line, and the archived
 # pro-gate, whose README holds the removal steps. Each is on .public-safety-repos too; a
 # private repository is never added here.
-RELATED = ("StartupBros-com/hov-router", "StartupBros-com/pro-gate", "StartupBros-com/synthetic-panel")
+RELATED = ("StartupBros-com/hov-guard", "StartupBros-com/hov-router", "StartupBros-com/pro-gate", "StartupBros-com/synthetic-panel")
 # The public owner and the private one; the docs may name only OWNER/REPO_NAME under either.
 OWNERS = r"(?i)\b(startupbros(?:-com)?)/([A-Za-z0-9._-]+)"
 PACK = "hov-stack"
