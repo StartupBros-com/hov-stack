@@ -24,7 +24,7 @@ use crate::index::{upper_ops_only, FileFilter, IndexHandle, RawHit, TimeWindow};
 use crate::query_parser::{explain_query, ExplainOutput};
 use crate::redact::redact;
 use crate::vectors::{
-    embed_batch, quantize_normalized, rrf_hybrid_fuse, CardVectorIndex, EmbedCall, EmbedProvider,
+    embed_batch, model_label, quantize_normalized, split_label, rrf_hybrid_fuse, CardVectorIndex, EmbedCall, EmbedProvider,
     EmbedTask, VectorInfo, DEFAULT_QUERY_INSTRUCT, GEMINI_BASE_URL,
 };
 
@@ -1091,7 +1091,9 @@ impl SearchEngine {
         };
         // Not HOV_EMBED_MODEL, which names the model to build with: until that build is done, the
         // stored vectors are another model's, and comparing across models ranks at random.
-        let model = req.embed_model.clone().unwrap_or(vec_model);
+        let (stored_name, served) = split_label(&vec_model);
+        let model = req.embed_model.clone().unwrap_or_else(|| stored_name.to_string());
+        let made_by = served.map(str::to_string);
         let provider = EmbedProvider::detect(
             req.embed_provider
                 .as_deref()
@@ -1120,6 +1122,7 @@ impl SearchEngine {
             provider,
             endpoint,
             model,
+            made_by,
             api_key,
             output_dim: if provider == EmbedProvider::Gemini && vec_dim > 0 {
                 Some(vec_dim)
@@ -1428,7 +1431,26 @@ impl SearchEngine {
     /// unchanged card digest and saving atomic checkpoints (every 1,000 cards or 60 s, and
     /// when the server fails) so large corpus builds are crash-safe and resume cleanly.
     pub fn embed_cards(&mut self, req: &EmbedRequest<'_>) -> Result<EmbedReport, String> {
+        // Which model answers is known only from an answer, so start from what the files say.
+        let mut served = ["cards.vec.next", "cards.vec"].iter().find_map(|name| {
+            let hdr = CardVectorIndex::read_header(&self.index_dir.join(name)).ok().flatten()?;
+            let (asked, served) = split_label(&hdr.model);
+            served.filter(|_| asked == req.model).map(str::to_string)
+        });
+        for _ in 0..3 {
+            match self.embed_pass(req, served.as_deref())? {
+                EmbedPass::Done(report) => return Ok(*report),
+                EmbedPass::ServedBy(model) => served = Some(model),
+            }
+        }
+        Err(format!("the server keeps changing which model answers to {}", req.model))
+    }
+
+    /// One run on the belief that `served` answers to `req.model`; stops before it stores anything
+    /// if the first answer comes from another model.
+    fn embed_pass(&mut self, req: &EmbedRequest<'_>, served: Option<&str>) -> Result<EmbedPass, String> {
         let t0 = Instant::now();
+        let label = model_label(req.model, served);
         let provider = EmbedProvider::detect(
             req.provider,
             req.endpoint.unwrap_or(""),
@@ -1465,7 +1487,10 @@ impl SearchEngine {
         // Longer stored vectors are cut to the wanted length; shorter ones are embedded again.
         let matches = |prev: &CardVectorIndex| {
             let dim_ok = output_dim.is_none_or(|want| want <= prev.dim);
-            prev.model == req.model && prev.provider == provider.as_str() && prev.dim > 0 && dim_ok
+            let (asked, made_by) = split_label(&prev.model);
+            // A file from before the server's answer was kept says only what was asked for.
+            let same_model = made_by.unwrap_or(asked) == served.unwrap_or(req.model) || prev.model == req.model;
+            same_model && prev.provider == provider.as_str() && prev.dim > 0 && dim_ok
         };
         let live = CardVectorIndex::load(&vec_path).ok().flatten();
         // Another model's numbers cannot be reused, but searches keep using them until the new
@@ -1542,11 +1567,34 @@ impl SearchEngine {
         let mut failed: Option<String> = None;
         let bsz = req.batch_size.max(1);
         let total_pending = pending.len();
+        // With no card to embed, only a question shows that a gateway has moved to another model.
+        if served.is_some() && total_pending == 0 && req.output_dim.is_none() {
+            let now = embed_batch(&EmbedCall { max_retries: 0, timeout_secs: 20, ..call }, &["model?".to_string()]);
+            match now.map(|got| got.served) {
+                Ok(Some(now)) if served != Some(now.as_str()) => return Ok(EmbedPass::ServedBy(now)),
+                Ok(Some(_)) => {}
+                Ok(None) => eprintln!("hov-search embed: the server does not say which model answers to {}", req.model),
+                Err(e) => eprintln!("hov-search embed: could not check which model answers to {}: {e}", req.model),
+            }
+        }
         for chunk in pending.chunks(bsz) {
             let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
             // What a server that stops answering has done so far is saved below, not lost.
             let embs = match embed_batch(&call, &texts) {
-                Ok(embs) => embs,
+                Ok(got) => match got.served {
+                    Some(now) if served != Some(now.as_str()) => {
+                        if newly_embedded == 0 {
+                            return Ok(EmbedPass::ServedBy(now));
+                        }
+                        failed = Some(format!("{} became {now} during this run", req.model));
+                        break;
+                    }
+                    None if served.is_some_and(|made_by| made_by != req.model) => {
+                        failed = Some(unnamed_model(req.model, served.unwrap_or_default()));
+                        break;
+                    }
+                    _ => got.vectors,
+                },
                 Err(e) => {
                     failed = Some(e);
                     break;
@@ -1601,7 +1649,7 @@ impl SearchEngine {
                     let _ = CardVectorIndex::save_parts_atomic(
                         build_path,
                         provider.as_str(),
-                        req.model,
+                        &label,
                         &query_prefix,
                         dim,
                         &out_files,
@@ -1643,7 +1691,7 @@ impl SearchEngine {
         }
         let unfinished = replacing && (capped || failed.is_some());
         let output_path = if unfinished { &next_path } else { &vec_path };
-        let unchanged = prev_ref.is_some_and(|prev| prev.dim == dim)
+        let unchanged = prev_ref.is_some_and(|prev| prev.dim == dim && prev.model == label)
             && newly_embedded == 0
             && reused + kept_old == existing_count
             && output_path == build_path
@@ -1651,7 +1699,7 @@ impl SearchEngine {
         if !unchanged {
             let idx = CardVectorIndex::from_owned(
                 provider.as_str().to_string(),
-                req.model.to_string(),
+                label.clone(),
                 query_prefix.clone(),
                 dim,
                 out_files,
@@ -1680,10 +1728,10 @@ impl SearchEngine {
         }
         let output_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
 
-        Ok(EmbedReport {
+        Ok(EmbedPass::Done(Box::new(EmbedReport {
             provider: provider.as_str().to_string(),
             endpoint,
-            model: req.model.to_string(),
+            model: label,
             query_prefix,
             dim,
             total_cards: reused + kept_old + newly_embedded,
@@ -1693,7 +1741,7 @@ impl SearchEngine {
             output_path: output_path.display().to_string(),
             output_bytes,
             elapsed_secs: (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0,
-        })
+        })))
     }
 
     fn resolve_stream(&self, target: &str) -> Result<StreamMeta, String> {
@@ -2080,10 +2128,24 @@ fn parse_ref(target: &str) -> (&str, Option<usize>) {
 
 type PendingEmbed = Result<(usize, std::thread::JoinHandle<Result<Vec<f32>, String>>), String>;
 
+/// The vectors name their model, and the server that answered does not: it could be any other one,
+/// such as the same name on another server.
+fn unnamed_model(asked: &str, made_by: &str) -> String {
+    format!("the server does not say which model answers to {asked}, and the stored vectors are {made_by}'s")
+}
+
+enum EmbedPass {
+    Done(Box<EmbedReport>),
+    /// Another model than the one the pass was told answered.
+    ServedBy(String),
+}
+
 struct QueryEmbedPlan {
     provider: EmbedProvider,
     endpoint: String,
     model: String,
+    /// The model that made the stored vectors, when the server named it.
+    made_by: Option<String>,
     api_key: Option<String>,
     output_dim: Option<usize>,
     query_text: String,
@@ -2102,8 +2164,21 @@ fn spawn_query_embed(plan: QueryEmbedPlan) -> std::thread::JoinHandle<Result<Vec
             timeout_secs: 4,
             max_retries: 0,
         };
-        let qvecs = embed_batch(&call, std::slice::from_ref(&plan.query_text))?;
-        qvecs
+        let got = embed_batch(&call, std::slice::from_ref(&plan.query_text))?;
+        if let Some(made_by) = &plan.made_by {
+            let asked_directly = Some(&plan.model).filter(|asked| *asked == made_by);
+            match got.served.as_ref().or(asked_directly) {
+                Some(now) if now == made_by => {}
+                Some(now) => {
+                    return Err(format!(
+                        "{} is now {now}, and the stored vectors are {made_by}'s; `hov-search embed` makes new ones",
+                        plan.model
+                    ))
+                }
+                None => return Err(unnamed_model(&plan.model, made_by)),
+            }
+        }
+        got.vectors
             .into_iter()
             .next()
             .ok_or_else(|| "empty embedding vector returned".to_string())
@@ -2970,30 +3045,38 @@ mod tests {
 
     /// An embedding server that answers one request with 1500 numbers a card, then goes away.
     fn one_answer_server() -> (String, std::thread::JoinHandle<()>) {
+        answering_server(1, "")
+    }
+
+    /// Answers `answers` requests; `served` is the model a gateway names in its reply, if any.
+    fn answering_server(answers: usize, served: &str) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Read, Write};
+        let header = if served.is_empty() { String::new() } else { format!("x-litellm-model-name: openai/{served}\r\n") };
 
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/v1/embeddings", server.local_addr().unwrap());
         let answered = std::thread::spawn(move || {
-            let (mut socket, _) = server.accept().unwrap();
-            let mut reader = BufReader::new(socket.try_clone().unwrap());
-            let (mut line, mut length) = (String::new(), 0usize);
-            while reader.read_line(&mut line).unwrap() > 2 {
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = n.trim().parse().unwrap();
+            for _ in 0..answers {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let (mut line, mut length) = (String::new(), 0usize);
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
                 }
-                line.clear();
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let cards = asked["input"].as_array().map_or(1, Vec::len);
+                let rows: Vec<_> = (0..cards)
+                    .map(|i| serde_json::json!({"index": i, "embedding": vec![0.5; 1500]}))
+                    .collect();
+                let reply = serde_json::json!({ "data": rows }).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{header}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())
+                    .unwrap();
             }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let cards = asked["input"].as_array().map_or(1, Vec::len);
-            let rows: Vec<_> = (0..cards)
-                .map(|i| serde_json::json!({"index": i, "embedding": vec![0.5; 1500]}))
-                .collect();
-            let reply = serde_json::json!({ "data": rows }).to_string();
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len())
-                .unwrap();
         });
         (endpoint, answered)
     }
@@ -3030,6 +3113,80 @@ mod tests {
         fs::remove_file(dir.join("cards.vec")).unwrap();
         assert!(!run(&endpoint).unwrap_err().contains("saved"));
         assert!(!dir.join("cards.vec").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gateway_that_serves_another_model_under_the_same_name_is_noticed() {
+        let dir = two_card_index();
+        let run = |name: &str, served: &str, answers: usize, max_new: Option<usize>| {
+            let (endpoint, answered) = answering_server(answers, served);
+            let report = SearchEngine::open(dir.clone(), dir.clone()).unwrap().embed_cards(&EmbedRequest {
+                provider: Some("openai"),
+                endpoint: Some(&endpoint),
+                model: name,
+                api_key: None,
+                output_dim: None,
+                query_prefix: None,
+                batch_size: 1,
+                pace_ms: 0,
+                max_cards: None,
+                max_new,
+            });
+            drop(answered);
+            report.map(|r| (r.reused, r.newly_embedded))
+        };
+        let stored = |name: &str| {
+            CardVectorIndex::load(&dir.join(name)).unwrap().map(|v| (v.model.clone(), v.len()))
+        };
+        let is = |model: &str, n: usize| Some((model.to_string(), n));
+        let search = |served: &str| {
+            let (endpoint, _) = answering_server(1, served);
+            let req = SearchRequest { query: "words".into(), embed_endpoint: Some(endpoint), ..Default::default() };
+            let plan = SearchEngine::open(dir.clone(), dir.clone()).unwrap().prepare_query_embed(&req).unwrap();
+            assert_eq!(plan.model, "lane");
+            spawn_query_embed(plan).join().unwrap()
+        };
+        let change_card = |file: &str, digest: u8| {
+            let conn = rusqlite::Connection::open(dir.join("driver.sqlite3")).unwrap();
+            conn.execute("UPDATE file_cards SET digest = ?1 WHERE file = ?2", rusqlite::params![[digest; 32].as_slice(), file])
+                .unwrap()
+        };
+
+        // Made by asking the server for the model itself, then moved behind a gateway's name:
+        // the same model, so the card that did not change keeps its numbers.
+        assert_eq!(run("a", "", 2, None).unwrap().1, 2);
+        let changed = CardVectorIndex::load(&dir.join("cards.vec")).unwrap().unwrap().file_str(0).to_string();
+        assert_eq!(change_card(&changed, 7), 1);
+        let (reused, new) = run("lane", "a", 2, None).unwrap();
+        assert_eq!((reused, new), (1, 1));
+        assert_eq!(stored("cards.vec"), is("lane (a)", 2));
+        assert!(search("a").is_ok());
+        // The same name on a server that does not say what is behind it could be any model.
+        assert!(search("").unwrap_err().contains("does not say"));
+        assert_eq!(change_card(&changed, 6), 1);
+        assert!(run("lane", "", 1, None).unwrap_err().contains("does not say"));
+        assert_eq!((stored("cards.vec"), stored("cards.vec.next")), (is("lane (a)", 2), None));
+        // Asked for by its own name, the model needs no gateway to say so.
+        assert_eq!(run("a", "", 1, None).unwrap(), (1, 1));
+        assert_eq!(stored("cards.vec"), is("a", 2));
+        assert_eq!(change_card(&changed, 5), 1);
+        assert_eq!(run("lane", "a", 2, None).unwrap(), (1, 1));
+
+        // The gateway moves on to another model: a search says so instead of comparing the two.
+        let err = search("b").unwrap_err();
+        assert!(err.contains("lane is now b") && err.contains("a's"), "{err}");
+        // No card has changed, and the new model's file starts all the same.
+        assert_eq!(run("lane", "b", 2, Some(1)).unwrap().1, 1);
+        assert_eq!((stored("cards.vec"), stored("cards.vec.next")), (is("lane (a)", 2), is("lane (b)", 1)));
+        // From then on each run carries on with the new file without asking twice.
+        let (reused, new) = run("lane", "b", 1, None).unwrap();
+        assert_eq!((reused, new), (1, 1));
+        assert_eq!((stored("cards.vec"), stored("cards.vec.next")), (is("lane (b)", 2), None));
+        assert!(search("b").is_ok());
+        assert!(search("a").is_err());
+        // Cutting the stored numbers shorter, or a server that is away, needs no answer.
+        assert_eq!(run("lane", "b", 0, None).unwrap(), (2, 0));
         let _ = fs::remove_dir_all(&dir);
     }
 

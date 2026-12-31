@@ -1010,7 +1010,7 @@ fn run_cli(cmd: Commands, index_dir: PathBuf, archive_dir: PathBuf) -> Result<i3
             let stored: Vec<(String, String)> = ["cards.vec", "cards.vec.next"]
                 .iter()
                 .filter_map(|f| vectors::CardVectorIndex::read_header(&index_dir.join(f)).ok().flatten())
-                .map(|h| (h.provider, h.model))
+                .map(|h| (h.provider, vectors::split_label(&h.model).0.to_string()))
                 .collect();
             let (prov, mdl) = match (model.or_else(|| env::var("HOV_EMBED_MODEL").ok()), &resolved_ep) {
                 (None, ep) => {
