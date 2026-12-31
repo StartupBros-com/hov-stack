@@ -380,6 +380,7 @@ class Sets(unittest.TestCase):
         query = self.calls("search", "offers")[0][-1]
         self.assertNotIn("gpu_name", query)
         self.assertIn("gpu_ram>=46", query)
+        self.assertIn("driver_version>=570.211.01", query, "an older driver does not work with the image")
         self.assertIn("with the memory a card must have", self.cli("each", "t", self.units(1), "--gpu", "any", "--", "true", ok=2))
 
     def test_a_faster_card_may_cost_more_than_half_again_the_first(self):

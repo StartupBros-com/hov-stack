@@ -322,7 +322,9 @@ class Vast(Asked):
             query.append(f"cpu_cores_effective>={spec['min_cores']}")
         query += [f"cpu_ram>={spec['mem']:g}"] if spec.get("mem") else []
         query += [f"gpu_ram>={spec['gpu_mem']:g}"] if spec.get("gpu_mem") else []
-        query += ["cuda_max_good>=12.8"] if spec["image"] == CARD_IMAGE else []
+        # The image brings the driver library 570.211.01 and loads it before an older one of the host, which consumer cards refuse:
+        # "Error 804: forward compatibility was attempted on non supported HW", on a 4090 with 570.153.02 (2026-12-31)
+        query += ["cuda_max_good>=12.8", "driver_version>=570.211.01"] if spec["image"] == CARD_IMAGE else []
         query += ["hosting_type=1"] if spec.get("datacenter") else []
         tiers, errors = pool.vast_search(self.venue, " ".join(query), SimpleNamespace(duration=None, download_gb=0, bid_yield=None),
                                          size=size, tiers=("on-demand",), more=("--storage", str(spec["disk"])))
