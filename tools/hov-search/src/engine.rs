@@ -1093,7 +1093,7 @@ impl SearchEngine {
         // stored vectors are another model's, and comparing across models ranks at random.
         let (stored_name, served) = split_label(&vec_model);
         let model = req.embed_model.clone().unwrap_or_else(|| stored_name.to_string());
-        let made_by = served.filter(|_| req.embed_model.is_none()).map(str::to_string);
+        let made_by = served.map(str::to_string);
         let provider = EmbedProvider::detect(
             req.embed_provider
                 .as_deref()
@@ -1567,6 +1567,13 @@ impl SearchEngine {
         let mut failed: Option<String> = None;
         let bsz = req.batch_size.max(1);
         let total_pending = pending.len();
+        // With no card to embed, only a question shows that a gateway has moved to another model.
+        if served.is_some() && total_pending == 0 && req.output_dim.is_none() {
+            let now = embed_batch(&EmbedCall { max_retries: 0, timeout_secs: 20, ..call }, &["model?".to_string()]);
+            if let Some(now) = now.ok().and_then(|got| got.served).filter(|now| served != Some(now.as_str())) {
+                return Ok(EmbedPass::ServedBy(now));
+            }
+        }
         for chunk in pending.chunks(bsz) {
             let texts: Vec<String> = chunk.iter().map(|(_, _, t)| t.clone()).collect();
             // What a server that stops answering has done so far is saved below, not lost.
@@ -1577,6 +1584,10 @@ impl SearchEngine {
                             return Ok(EmbedPass::ServedBy(now));
                         }
                         failed = Some(format!("{} became {now} during this run", req.model));
+                        break;
+                    }
+                    None if served.is_some_and(|made_by| made_by != req.model) => {
+                        failed = Some(unnamed_model(req.model, served.unwrap_or_default()));
                         break;
                     }
                     _ => got.vectors,
@@ -2114,6 +2125,12 @@ fn parse_ref(target: &str) -> (&str, Option<usize>) {
 
 type PendingEmbed = Result<(usize, std::thread::JoinHandle<Result<Vec<f32>, String>>), String>;
 
+/// The vectors name their model, and the server that answered does not: it could be any other one,
+/// such as the same name on another server.
+fn unnamed_model(asked: &str, made_by: &str) -> String {
+    format!("the server does not say which model answers to {asked}, and the stored vectors are {made_by}'s")
+}
+
 enum EmbedPass {
     Done(Box<EmbedReport>),
     /// Another model than the one the pass was told answered.
@@ -2145,12 +2162,17 @@ fn spawn_query_embed(plan: QueryEmbedPlan) -> std::thread::JoinHandle<Result<Vec
             max_retries: 0,
         };
         let got = embed_batch(&call, std::slice::from_ref(&plan.query_text))?;
-        if let (Some(made_by), Some(now)) = (&plan.made_by, &got.served) {
-            if made_by != now {
-                return Err(format!(
-                    "{} is now {now}, and the stored vectors are {made_by}'s; `hov-search embed` makes new ones",
-                    plan.model
-                ));
+        if let Some(made_by) = &plan.made_by {
+            let asked_directly = Some(&plan.model).filter(|asked| *asked == made_by);
+            match got.served.as_ref().or(asked_directly) {
+                Some(now) if now == made_by => {}
+                Some(now) => {
+                    return Err(format!(
+                        "{} is now {now}, and the stored vectors are {made_by}'s; `hov-search embed` makes new ones",
+                        plan.model
+                    ))
+                }
+                None => return Err(unnamed_model(&plan.model, made_by)),
             }
         }
         got.vectors
@@ -3137,15 +3159,21 @@ mod tests {
         assert_eq!((reused, new), (1, 1));
         assert_eq!(stored("cards.vec"), is("lane (a)", 2));
         assert!(search("a").is_ok());
-        // A server that says nothing about the model is taken at its name, as before.
-        assert!(search("").is_ok());
+        // The same name on a server that does not say what is behind it could be any model.
+        assert!(search("").unwrap_err().contains("does not say"));
+        assert_eq!(change_card(&changed, 6), 1);
+        assert!(run("lane", "", 1, None).unwrap_err().contains("does not say"));
+        assert_eq!((stored("cards.vec"), stored("cards.vec.next")), (is("lane (a)", 2), None));
+        // Asked for by its own name, the model needs no gateway to say so.
+        assert_eq!(run("a", "", 1, None).unwrap(), (1, 1));
+        assert_eq!(stored("cards.vec"), is("a", 2));
+        assert_eq!(change_card(&changed, 5), 1);
+        assert_eq!(run("lane", "a", 2, None).unwrap(), (1, 1));
 
         // The gateway moves on to another model: a search says so instead of comparing the two.
         let err = search("b").unwrap_err();
         assert!(err.contains("lane is now b") && err.contains("a's"), "{err}");
-        // Nothing to embed means nothing is asked, so the new model's file starts with the next card.
-        assert_eq!(run("lane", "b", 0, Some(1)).unwrap(), (2, 0));
-        assert_eq!(change_card(&changed, 8), 1);
+        // No card has changed, and the new model's file starts all the same.
         assert_eq!(run("lane", "b", 2, Some(1)).unwrap().1, 1);
         assert_eq!((stored("cards.vec"), stored("cards.vec.next")), (is("lane (a)", 2), is("lane (b)", 1)));
         // From then on each run carries on with the new file without asking twice.
@@ -3154,6 +3182,8 @@ mod tests {
         assert_eq!((stored("cards.vec"), stored("cards.vec.next")), (is("lane (b)", 2), None));
         assert!(search("b").is_ok());
         assert!(search("a").is_err());
+        // Cutting the stored numbers shorter, or a server that is away, needs no answer.
+        assert_eq!(run("lane", "b", 0, None).unwrap(), (2, 0));
         let _ = fs::remove_dir_all(&dir);
     }
 
