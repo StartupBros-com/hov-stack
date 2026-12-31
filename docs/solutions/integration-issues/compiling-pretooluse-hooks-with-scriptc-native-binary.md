@@ -1,7 +1,7 @@
 ---
 title: "Compiling PreToolUse hooks into a single ScriptC native binary without sacrificing Node parity or authority boundaries"
 date: "2026-12-10"
-last_updated: "2026-12-19"
+last_updated: "2026-12-31"
 category: integration-issues
 module: native-hooks
 problem_type: integration_issue
@@ -123,6 +123,8 @@ Changing only that condition to `if (import.meta.main)` in a disposable copy mat
 ### Build and runtime differences
 
 The linker failure in row 4 occurs at build time. A clean build does not rule out the other failure modes.
+
+**What ScriptC 0.6.1 fixes (tested 2026-12-31).** `lib/native/targets.json` still pins 0.5.2, so every workaround below stays until the pin moves. The filed reproductions for rows 1, 2, 3, 5, 6 and 7 were built with 0.5.2 and 0.6.1 on Ubuntu 24.04 with gcc 13.3.0: each fails on 0.5.2 and matches Node 24 on 0.6.1. **Row 4 still fails on 0.6.1**, although its issue is closed: both the release archive and the npm package stop with `SC3004: spawnSync clang ENOENT`, `CC=gcc` changes nothing, and `SCRIPTC_LINKER=gcc` fails because gcc rejects `-target`. The standalone build takes its driver from `packages/compiler/src/native/toolchain.ts` and never reaches the gcc fallback in `backend/linker.ts`. Our own object-plus-gcc link works on both versions, so keep it when upgrading. Rows 9 to 13 and the `main()` case above were not retested.
 
 | # | Pattern that breaks under ScriptC `v0.5.2` | Failure mode (silent or runtime) | Workaround used in `hov-stack` | Upstream issue |
 |---|---|---|---|---|
