@@ -22,9 +22,10 @@
  * hooks/bin/node-hook compares the times in the shell and starts node only when a file is newer.
  * tools/skill-freshness is the benchmark that this was chosen by.
  *
- * What it reads it puts into the chat, past any permission rule, and a project's skill can be written by a stranger.
- * So it shows lines only from a file whose own name is SKILL.md. A link to anything else, a key say, is only named:
- * the chat has to open it with Read, where the rules hold.
+ * What it shows goes into the chat past any permission rule, and a project's files can be written by a stranger. So
+ * it shows lines only from a SKILL.md that the user keeps among their own skills and plugins, or that really lies in
+ * the project (ours() below). A link to anything else is only named: the chat has to open it with Read, where the
+ * rules hold. Reading and comparing have a limit each, so that no file can hold up a step.
  *
  *   consumer     the chat that is about to follow the skill.
  *   gate         none: it adds context, and any error prints nothing.
@@ -48,6 +49,8 @@ const MAX_DIFF = 8000; // Claude Code cuts a hook's context at 10,000 characters
 const MAX_NOTE = 9400; // room for all that one hook says
 const MAX_CELLS = 4e6;
 const MAX_PAGE = 1 << 20; // no skill is this long
+const MAX_MS = 3000; // for all the comparing that one step does
+const CONTROL = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/; // in a name or a path it could pass for a line of the note
 const SETTLE_MS = 20000; // a skill's text reaches the transcript after the hooks of its Skill call have run
 const KEEP_MS = 14 * 24 * 3600 * 1000;
 const SESSION_ID = /^[A-Za-z0-9_-]{1,80}$/;
@@ -102,7 +105,8 @@ function parsed(text) {
   const line = text.indexOf('\n', at);
   if (line < 0) return null;
   const dir = text.slice(at + BASE.length, line).trim();
-  return path.isAbsolute(dir) ? { dir, body: text.slice(line + 1) } : null; // Claude Code writes the whole path
+  // Claude Code writes the whole path.
+  return path.isAbsolute(dir) && !CONTROL.test(dir) ? { dir, body: text.slice(line + 1) } : null;
 }
 
 /** The contents of a file. Throws at a pipe or a device, which could hold the step up, and at one too long to be a page. */
@@ -110,12 +114,43 @@ function page(file) {
   const { O_RDONLY, O_NONBLOCK = 0, O_NOCTTY = 0 } = fs.constants;
   const fd = fs.openSync(file, O_RDONLY | O_NONBLOCK | O_NOCTTY);
   try {
-    const is = fs.fstatSync(fd);
-    if (!is.isFile() || is.size > MAX_PAGE) throw new Error('not a page');
-    return fs.readFileSync(fd);
+    if (!fs.fstatSync(fd).isFile()) throw new Error('not a page');
+    // Not by the size it gives: a file in /proc says 0 and can go on for ever.
+    const parts = [];
+    for (let left = MAX_PAGE; ;) {
+      const part = Buffer.alloc(1 << 16);
+      const n = fs.readSync(fd, part, 0, part.length, null);
+      if (!n) return Buffer.concat(parts);
+      left -= n;
+      if (left < 0) throw new Error('not a page');
+      parts.push(part.subarray(0, n));
+    }
   } finally {
     fs.closeSync(fd);
   }
+}
+
+const configDir = () => path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME || os.homedir(), '.claude'));
+const pluginsDir = () => path.resolve(process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR || path.join(configDir(), 'plugins'));
+const within = (parent, child) => {
+  const rel = path.relative(parent, child);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+};
+
+/** Whether the lines of the skill in `dir`, whose file really is `file`, may be shown to a chat that works in `cwd`. */
+function ours(dir, file, cwd) {
+  if (path.basename(file).toLowerCase() !== 'skill.md') return false;
+  const at = path.resolve(dir);
+  const mine = [path.join(configDir(), 'skills'), pluginsDir()];
+  if (mine.some((d) => within(d, at) || within(real(d), at))) return true; // the user's own links may lead anywhere
+  const above = /^(.*)[\\/]\.claude[\\/]skills[\\/]/.exec(at);
+  for (const root of [cwd, process.env.CLAUDE_PROJECT_DIR]) {
+    if (typeof root !== 'string' || !path.isAbsolute(root)) continue;
+    if (within(real(root), file)) return true;
+    // A chat also gets the skills of the folders above the one it works in.
+    if (above && within(real(above[1]), real(root)) && within(real(above[1]), file)) return true;
+  }
+  return false;
 }
 
 /**
@@ -136,7 +171,7 @@ function copies(lines) {
       for (const [list, replay] of [[a.skills, false], [a.reloadTexts, true]]) {
         for (const s of Array.isArray(list) ? list : []) {
           const p = parsed(s && s.content);
-          if (p) found.push({ ...p, name: s.name, replay });
+          if (p && !CONTROL.test(s.name)) found.push({ ...p, name: s.name, replay });
         }
       }
     } else if (r.type === 'user' && r.isMeta && r.message) {
@@ -153,7 +188,7 @@ function copies(lines) {
 /** Where the skill in `dir` lives now: a plugin's folder is one version of it, and an update adds another. */
 function currentDir(dir, cwd) {
   const m = /^(.*[\\/]plugins)[\\/]cache[\\/]([^\\/]+)[\\/]([^\\/]+)[\\/]([^\\/]+)([\\/].*)?$/.exec(dir);
-  if (!m) return { dir };
+  if (!m || path.resolve(m[1]) !== pluginsDir()) return { dir };
   try {
     const all = JSON.parse(page(`${m[1]}/installed_plugins.json`)).plugins[`${m[3]}@${m[2]}`];
     const mine = dir.slice(0, dir.length - (m[5] || '').length);
@@ -168,14 +203,18 @@ function currentDir(dir, cwd) {
   }
 }
 
+let until = Infinity;
+const LATE = new Error('late');
+
 function sameLine(old, now) {
   if (old === now) return true;
+  if (Date.now() > until) throw LATE;
   if (!FILLED.test(now)) return false;
   // A dollar amount looks like a placeholder. One that is still there was not filled in, and must be the same.
-  const amounts = old.match(/\$\d+/g) || [];
-  const stays = now.match(/\$\d+/g) || [];
-  if (amounts.some((x) => !stays.includes(x))) return false;
-  const parts = now.replace(new RegExp(FILLED.source, 'g'), (x) => (amounts.includes(x) ? x : '\0')).split('\0');
+  const amounts = new Set(old.match(/\$\d+/g));
+  const stays = new Set(now.match(/\$\d+/g));
+  for (const x of amounts) if (!stays.has(x)) return false;
+  const parts = now.replace(new RegExp(FILLED.source, 'g'), (x) => (amounts.has(x) ? x : '\0')).split('\0');
   if (!old.startsWith(parts[0]) || !old.endsWith(parts[parts.length - 1])) return false;
   let at = 0;
   for (const p of parts) {
@@ -232,14 +271,16 @@ function diff(a, b) {
         : Math.max(lcs[(i + 1) * w + j], lcs[i * w + j + 1]);
     }
   }
+  const heads = []; // the last heading at or before each line of b
+  for (let k = 0; k < b.length; k += 1) heads.push(/^#{1,6} /.test(b[k]) ? k : k ? heads[k - 1] : -1);
   const out = [];
   let under = '';
   let i = 0;
   let j = 0;
   const put = (mark, line) => {
     if (!line.trim()) return;
-    let h = mark === '-' ? s + j - 1 : s + j; // b[s + j] comes after a line that is gone
-    while (h >= 0 && !/^#{1,6} /.test(b[h] || '')) h -= 1;
+    const k = mark === '-' ? s + j - 1 : s + j; // b[s + j] comes after a line that is gone
+    const h = k < 0 ? -1 : heads[k];
     const head = h >= 0 && b[h] !== line ? b[h] : '';
     if (head && head !== under) out.push(`In "${head}":`);
     under = head || under;
@@ -262,13 +303,23 @@ function diff(a, b) {
 
 /** How the file differs from the copy a chat holds: null when it does not, undefined when that cannot be told. `lines` is null when they are not to be shown. */
 function change(copy, cwd) {
+  try {
+    return compare(copy, cwd);
+  } catch (e) {
+    if (e !== LATE) throw e;
+    const now = currentDir(copy.dir, cwd);
+    return { ...now, file: path.join(now.dir, 'SKILL.md'), lines: null };
+  }
+}
+
+function compare(copy, cwd) {
   const now = currentDir(copy.dir, cwd);
   const file = path.join(now.dir, 'SKILL.md');
   let text;
-  let own;
+  let shown;
   try {
     const at = fs.realpathSync(file);
-    own = path.basename(at).toLowerCase() === 'skill.md';
+    shown = ours(now.dir, at, cwd);
     text = page(at).toString('utf8').replace(/^\uFEFF/, '');
   } catch {
     return undefined;
@@ -298,13 +349,10 @@ function change(copy, cwd) {
     is = is.slice(0, was.length);
   }
   const changed = diff(was, is);
-  if (changed && !changed.length) return null;
-  // With nothing left of the copy there is no telling that this is the same page, so its text is not shown either.
-  const same = changed && changed.filter((l) => l.startsWith('- ')).length < was.filter(Boolean).length;
-  return { ...now, file, lines: own && same ? changed : null };
+  return changed && !changed.length ? null : { ...now, file, lines: shown ? changed : null };
 }
 
-const stateDir = () => path.join(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME || os.homedir(), '.claude'), 'run', 'skill-watch');
+const stateDir = () => path.join(configDir(), 'run', 'skill-watch');
 const print = (dir) => {
   try {
     return createHash('sha256').update(page(path.join(dir, 'SKILL.md'))).digest('hex').slice(0, 16);
@@ -360,7 +408,7 @@ function notes(changed, used = 0) {
       told.push(note);
     }
   }
-  if (long.length) told.push(`Changed since this chat loaded them, by more than can be shown here, so what this context says of them is old: ${long.join(', ')}. Read the file before you follow that skill again.`);
+  if (long.length) told.push(`Changed since this chat loaded them, so what this context says of them is old, and the changes are not shown here: ${long.join(', ')}. Read the file before you follow that skill again.`);
   if (unsure.length) told.push(`What this context says of these skills may be old: ${unsure.join(', ')}. Read the file before you follow that skill again.`);
   return told;
 }
@@ -469,7 +517,7 @@ function atLoad(file, input) {
   }
   const shown = is.lines ? is.lines.join('\n') : '';
   if (!shown || shown.length > MAX_DIFF) {
-    return `The /${name} text in this reload is an old copy: its file has changed a lot since this chat loaded it. `
+    return `The /${name} text in this reload is an old copy: its file has changed since this chat loaded it, and the changes are not shown here. `
       + `Read ${is.file} now and follow that instead.`;
   }
   return `The /${name} text in this reload is an old copy: its file has changed since this chat loaded it. `
@@ -478,6 +526,7 @@ function atLoad(file, input) {
 }
 
 function run(rawInput, watch = false) {
+  until = Date.now() + MAX_MS;
   try {
     const input = JSON.parse(rawInput);
     const file = input.transcript_path;
@@ -492,6 +541,8 @@ function run(rawInput, watch = false) {
     return JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: note } });
   } catch {
     return rawInput;
+  } finally {
+    until = Infinity;
   }
 }
 

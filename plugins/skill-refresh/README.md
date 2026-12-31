@@ -57,7 +57,7 @@ What to know about those numbers:
 - It cannot reach a command the chat is already writing when you save. The step after that hears of it.
 - It speaks to the main chat. A subagent that loaded a skill of its own is not told.
 - It watches `SKILL.md`, not the other files in a skill's folder.
-- It does not show what a link leads to, unless that is another `SKILL.md`. A project you cloned could link a skill's file to a private one. The chat then gets the path only, and your permission rules decide whether Claude may read it.
+- It shows lines only from a `SKILL.md` among your own skills and plugins, or one that really lies in the project you have open. For any other, such as a link in a cloned project that leads to a private file, the chat gets the path only, and your permission rules decide whether Claude may read it.
 - We have run it on Linux. It is plain `sh` and Node, but nobody has tried it on macOS or Windows yet.
 
 ## Remove it
