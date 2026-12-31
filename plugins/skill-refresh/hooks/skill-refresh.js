@@ -50,6 +50,7 @@ const MAX_NOTE = 9400; // room for all that one hook says
 const MAX_CELLS = 4e6;
 const MAX_PAGE = 1 << 20; // no skill is this long
 const MAX_MS = 3000; // for all the comparing that one step does
+const MAX_LINE = 20000; // with something filled in: looking for its parts takes time by the square of its length
 const CONTROL = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/; // in a name or a path it could pass for a line of the note
 const SETTLE_MS = 20000; // a skill's text reaches the transcript after the hooks of its Skill call have run
 const KEEP_MS = 14 * 24 * 3600 * 1000;
@@ -132,6 +133,7 @@ function page(file) {
 
 const configDir = () => path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(process.env.HOME || os.homedir(), '.claude'));
 const pluginsDir = () => path.resolve(process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR || path.join(configDir(), 'plugins'));
+const pluginList = () => path.join(pluginsDir(), 'installed_plugins.json');
 const within = (parent, child) => {
   const rel = path.relative(parent, child);
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
@@ -144,11 +146,12 @@ function ours(dir, file, cwd) {
   const mine = [path.join(configDir(), 'skills'), pluginsDir()];
   if (mine.some((d) => within(d, at) || within(real(d), at))) return true; // the user's own links may lead anywhere
   const above = /^(.*)[\\/]\.claude[\\/]skills[\\/]/.exec(at);
-  for (const root of [cwd, process.env.CLAUDE_PROJECT_DIR]) {
-    if (typeof root !== 'string' || !path.isAbsolute(root)) continue;
-    if (within(real(root), file)) return true;
-    // A chat also gets the skills of the folders above the one it works in.
-    if (above && within(real(above[1]), real(root)) && within(real(above[1]), file)) return true;
+  const of = above && real(above[1]);
+  for (const root of [cwd, process.env.CLAUDE_PROJECT_DIR].filter((d) => typeof d === 'string' && path.isAbsolute(d)).map(real)) {
+    // A chat opened in the home folder is not working on everything in it.
+    if (root !== real(os.homedir()) && root !== path.parse(root).root && within(root, file)) return true;
+    // A chat also gets the skills of the folders above the one it works in, and of those below when it goes there.
+    if (above && (within(of, root) || within(root, of)) && within(of, file)) return true;
   }
   return false;
 }
@@ -188,14 +191,14 @@ function copies(lines) {
 /** Where the skill in `dir` lives now: a plugin's folder is one version of it, and an update adds another. */
 function currentDir(dir, cwd) {
   const m = /^(.*[\\/]plugins)[\\/]cache[\\/]([^\\/]+)[\\/]([^\\/]+)[\\/]([^\\/]+)([\\/].*)?$/.exec(dir);
-  if (!m || path.resolve(m[1]) !== pluginsDir()) return { dir };
+  if (!m || real(path.resolve(m[1])) !== real(pluginsDir())) return { dir };
   try {
-    const all = JSON.parse(page(`${m[1]}/installed_plugins.json`)).plugins[`${m[3]}@${m[2]}`];
+    const all = JSON.parse(page(pluginList())).plugins[`${m[3]}@${m[2]}`];
     const mine = dir.slice(0, dir.length - (m[5] || '').length);
-    if (all.some((p) => p.installPath === mine)) return { dir };
+    if (all.some((p) => real(p.installPath) === real(mine))) return { dir };
     // A plugin can be installed for one project only, at a version of its own.
     const here = all.filter((p) => !p.projectPath || cwd === p.projectPath || (String(cwd).startsWith(p.projectPath) && /[\\/]/.test(cwd[p.projectPath.length])));
-    if (!here.length) return { dir };
+    if (!here.length || here.some((p) => CONTROL.test(p.installPath))) return { dir };
     const last = here.sort((a, b) => String(a.lastUpdated).localeCompare(String(b.lastUpdated))).pop();
     return { dir: last.installPath + (m[5] || ''), from: m[4], to: path.basename(last.installPath) };
   } catch {
@@ -209,7 +212,7 @@ const LATE = new Error('late');
 function sameLine(old, now) {
   if (old === now) return true;
   if (Date.now() > until) throw LATE;
-  if (!FILLED.test(now)) return false;
+  if (!FILLED.test(now) || now.length > MAX_LINE || old.length > MAX_LINE) return false;
   // A dollar amount looks like a placeholder. One that is still there was not filled in, and must be the same.
   const amounts = new Set(old.match(/\$\d+/g));
   const stays = new Set(now.match(/\$\d+/g));
@@ -308,11 +311,12 @@ function change(copy, cwd) {
   } catch (e) {
     if (e !== LATE) throw e;
     const now = currentDir(copy.dir, cwd);
-    return { ...now, file: path.join(now.dir, 'SKILL.md'), lines: null };
+    return { ...now, file: path.join(now.dir, 'SKILL.md'), lines: null, late: true }; // changed or not: nobody looked
   }
 }
 
 function compare(copy, cwd) {
+  if (Date.now() > until) throw LATE;
   const now = currentDir(copy.dir, cwd);
   const file = path.join(now.dir, 'SKILL.md');
   let text;
@@ -349,7 +353,9 @@ function compare(copy, cwd) {
     is = is.slice(0, was.length);
   }
   const changed = diff(was, is);
-  return changed && !changed.length ? null : { ...now, file, lines: shown ? changed : null };
+  if (changed && !changed.length) return null;
+  const fits = changed && changed.reduce((n, l) => n + l.length + 1, -1) <= MAX_DIFF;
+  return { ...now, file, lines: shown && fits ? changed : null };
 }
 
 const stateDir = () => path.join(configDir(), 'run', 'skill-watch');
@@ -393,7 +399,7 @@ function notes(changed, used = 0) {
   const long = [];
   const unsure = [];
   for (const c of changed) {
-    if (c.unsure) {
+    if (c.unsure || c.is.late) {
       unsure.push(where(c));
       continue;
     }
@@ -402,7 +408,7 @@ function notes(changed, used = 0) {
     const note = `The file of the /${c.name} skill has changed since this chat loaded it, so the copy in this context is old.${moved} `
       + (c.part ? 'These are the changes in the part that is still here' : 'These are all the changes, so there is no need to read the file again')
       + ` ("-" is gone, "+" is current). From now on, follow the skill with them made${c.part ? '' : '; an earlier note about it no longer holds'}.\n\n${shown}`;
-    if (!shown || shown.length > MAX_DIFF || note.length > room) long.push(where(c));
+    if (!shown || note.length > room) long.push(where(c));
     else {
       room -= note.length;
       told.push(note);
@@ -438,8 +444,7 @@ function atStep(file, input) {
       const skill = path.join(dir, 'SKILL.md');
       // The folder too: a file moved into place can be older than the last look. And the one above it, for a link to another folder.
       files.add(skill).add(dir).add(path.dirname(dir));
-      const m = /^(.*[\\/]plugins)[\\/]cache[\\/]/.exec(dir);
-      if (m) files.add(`${m[1]}/installed_plugins.json`);
+      if (/[\\/]plugins[\\/]cache[\\/]/.test(dir)) files.add(pluginList());
       const now = print(dir);
       if (!now || state[dir] === now) continue;
       const is = change(copy, input.cwd);
@@ -511,12 +516,13 @@ function atLoad(file, input) {
   const is = change(found[at], input.cwd);
   if (!is) return null;
   told(input.session_id, { [is.dir]: print(is.dir) });
+  if (is.late) return `The /${name} text in this reload may be an old copy. Read ${is.file} now and follow that instead.`;
   if (is.to) {
     return `The /${name} text in this reload is from version ${is.from} of its plugin, and ${is.to} is installed. `
       + `Read ${is.file} now and follow that instead. Its base directory is ${is.dir}.`;
   }
   const shown = is.lines ? is.lines.join('\n') : '';
-  if (!shown || shown.length > MAX_DIFF) {
+  if (!shown) {
     return `The /${name} text in this reload is an old copy: its file has changed since this chat loaded it, and the changes are not shown here. `
       + `Read ${is.file} now and follow that instead.`;
   }
@@ -525,8 +531,8 @@ function atLoad(file, input) {
     + `Follow the text with them made; an earlier note about it no longer holds.\n\n${shown}`;
 }
 
-function run(rawInput, watch = false) {
-  until = Date.now() + MAX_MS;
+function run(rawInput, watch = false, ms = MAX_MS) {
+  until = Date.now() + ms;
   try {
     const input = JSON.parse(rawInput);
     const file = input.transcript_path;
