@@ -99,6 +99,23 @@ test('skill-watch: a later note withdraws an earlier one, and what cannot be com
   assert.match(w.step(), /^What this context says of these skills may be old: .*Read the file/, 'the earlier note must not stand');
 });
 
+test('skill-watch: a look that ran out of time is no news to withdraw, and the next look says what has changed', (t) => {
+  const w = world(t);
+  const dir = w.skill('# Probe\n\nold\n');
+  const file = path.join(dir, 'SKILL.md');
+  w.log(load(dir, '# Probe\n\nold\n'));
+  const late = { step: () => run(JSON.stringify(w.input()), true, -1), compacted: () => run(JSON.stringify(w.input({ hook_event_name: 'SessionStart', tool_name: undefined, source: 'compact' })), false, -1) };
+  for (const [what, look] of Object.entries(late)) {
+    fs.rmSync(w.state('files'), { force: true });
+    assert.match(look(), /may be old/, what);
+    fs.writeFileSync(file, `---\nname: probe\ndescription: ${what}\n---\n\n# Probe\n\nold\n`);
+    assert.equal(w.step(), null, `${what}: nothing was told, so there is nothing to drop`);
+  }
+  late.step();
+  w.skill('# Probe\n\nnew\n');
+  assert.ok(w.step().endsWith('- old\n+ new'));
+});
+
 test('skill-watch: what a reload or a compaction has told is not told again', (t) => {
   const w = world(t);
   const dir = w.skill('# Probe\n\nnew\n');

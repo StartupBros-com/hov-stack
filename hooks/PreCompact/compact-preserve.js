@@ -184,6 +184,19 @@
  * that sessions act differently (0 of 1,377 later replies speak of an
  * earlier decision as the session's own), or the line's effect on summary
  * length (the list itself has a median of about 2,200 characters).
+ *   Second reading, 2026-12-31 (same host; the first 50 summaries written
+ * after the added sentence went live, from 17 sessions): 50 of 50 carry the
+ * heading. The second half of the removal condition tripped again, so the
+ * added sentence did not do what it was added for: of 44 summaries read in
+ * full (6 left unread by rule), 17, from 5 sessions, file under the heading
+ * something the user had instructed or had approved by name (26 items after
+ * one refute pass; another 26 were borderline, most resting only on a
+ * blanket go-ahead, and are not counted). 12 of the 17 are one long session listing the same items again
+ * at each compaction. In every case read, the user's words also stay under
+ * item 2. Over the four weeks since, 2,249 of 2,364 summaries carry the
+ * heading; 94 of the 115 that do not were written on two days. Still not
+ * shown: that sessions act differently. The result was put to the operator
+ * the same day; the count does not restart again.
  *   Resource-limit sentence (2026-12-05, asked for by the operator). Defect:
  * a limit on memory, cores, disk or time that a session set for itself, with
  * no measurement of the job behind it, rode the summary into later windows
@@ -198,7 +211,8 @@
  * with no figure measured from the job beside it. Counter-numbers: a resource
  * cap the user set, a project rule or a caution that goes missing from the
  * summary, and a measured limit dropped. This count shares its window with the
- * reword above, whose restarted count has not been read.
+ * reword above. The second reading (above) read that window for the reword
+ * only; this count has not been read.
  *
  * MECHANICAL ANCHORS & CONSTRAINT PINNING: whenever the list is emitted for
  * a main-session compaction (never subagents), lib/compact-anchors.js extracts

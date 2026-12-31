@@ -1016,10 +1016,21 @@ class Keeper:
             ask = {"deploy": m.get("digest") != self.spec["digest"], "conf": {"per": self.spec.get("per"), "guard": self.vendor.guard},
                    "forget": m.get("forget", []), "drop": [u for u in known if self.st["on"].get(u) != k], "fetch_saves": fetch, "saved": [u for u in feed if self.out and (self.out / ".saves" / u).is_dir()],
                    "feed": [{"id": u, "cmd": self.units[u][1], "timeout": self.spec["list"]["timeout"]} for u in feed]}
-            if feed and self.spec["list"].get("split") and m.get("usd_h") is not None and m.get("slots"):
-                prefix = f"POOL_SLOT_HOURLY={m['usd_h'] / m['slots']} "
-                for task in ask["feed"]:
-                    task["cmd"] = prefix + task["cmd"]
+            if feed and self.spec['list'].get('split'):
+                hints, listing = {}, self.spec['list']
+                hourly = ''
+                if m.get('usd_h') is not None and m.get('slots'):
+                    hourly = f"POOL_SLOT_HOURLY={m['usd_h'] / m['slots']} "
+                for task in ask['feed']:
+                    prefix = hourly
+                    build = listing.get('profiles', {}).get(task['id'])
+                    if build:
+                        prefix += f'POOL_BUILD={build} '
+                        if task['id'] not in listing.get('cold', {}) and m['model'] != '?':
+                            if build not in hints:
+                                hints[build] = pool.split.prior(pool.split.history(build, m['model']))
+                            prefix += f'POOL_PRIOR={hints[build] or ""} '
+                    task['cmd'] = prefix + task['cmd']
             if self.spec.get("setup"):
                 ask["setup"] = {"id": self.spec["digest"], "script": self.spec["setup"]}
                 if self.spec.get('min_cores') and not m.get('was_ready') and m['model'] != '?':
@@ -1100,6 +1111,26 @@ class Keeper:
             if seconds is not None:
                 self.st["seconds"][m["model"]] = [*self.st["seconds"].get(m["model"], []), seconds][-50:]
             shutil.rmtree(self.out / ".saves" / uid, ignore_errors=True)
+            listing = self.spec.get('list') or {}
+            build = listing.get('profiles', {}).get(uid)
+            if build:
+                try:
+                    report, scores = pool.outcomes.worker_report(final)
+                    if report.get('build') != build:
+                        raise ValueError('wrong split build')
+                except (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RecursionError) as exc:
+                    self.log(f'{folder}: outcome unavailable ({exc}); files kept')
+                    report, scores = None, None
+                if self.spec['venue'] == 'vast':
+                    try:
+                        pool.outcomes.collect(pool.sets, m['id'], pool.iso(self.spec['created'])[:10], self.spec['digest'], build, scores)
+                    except (OSError, ValueError, TypeError, LookupError, ArithmeticError) as exc:
+                        self.log(f'{folder}: could not save rental outcome ({exc}); files kept')
+                if report and uid not in listing.get('cold', {}) and m['model'] != '?':
+                    try:
+                        pool.split.remember(pool.split.history(build, m['model']), report)
+                    except (OSError, TypeError) as exc:
+                        self.log(f'{folder}: trial history unavailable ({exc})')
             return
         self.st["tries"][uid] = self.st["tries"].get(uid, 0) + 1
         m["last_bad"] = uid
@@ -1784,11 +1815,9 @@ def parse_per(text, gpu):
     return {kind: float(m[1])}
 
 
-def wanted(args, old, name):
+def wanted(args, old, name, over):
     """The set's spec after this command: what was asked now over what was asked before."""
     spec = dict(old or {})
-    st = Home(name).state()
-    over = st.get("state") in FINAL and not st.get("machines")  # a box out of time still has its disk
     if old and old.get("end") and not over:
         wake_keeper(name)
         raise pool.UsageError(f"{name} is still being ended: `compute-pool wait {name}`, then this again")
@@ -1845,20 +1874,29 @@ def wanted(args, old, name):
     return spec, fresh
 
 
+@contextlib.contextmanager
+def changing(home):
+    """The departing keeper needs spec.lock to release keeper.lock. Never wait holding either."""
+    for _ in range(20):
+        with held(home.dir / 'spec.lock'):
+            old, st = home.spec(), home.state()
+            if not old or st.get('state') not in FINAL or st.get('machines') or st.get('asked') != old['asked']:
+                yield old, False  # active, newer work pending, or a disk still belongs to this set
+                return
+            with held(home.dir / 'keeper.lock', wait=False) as free:
+                if free:
+                    yield old, True  # keep the name reserved until the new spec is published
+                    return
+        time.sleep(0.5)
+    raise pool.UsageError(f"{home.name} is still being ended: `compute-pool wait {home.name}`, then this again")
+
+
 def begin(name, change):
-    """Change a set under its lock, and see that its keeper runs. `change` takes the old spec and gives
-    (the new one, whether this is a new set, units to add)."""
+    """Apply change(old spec, previous set finished) once under lock, then wake the keeper."""
     home = Home(name)
-    with held(home.dir / "spec.lock"):
-        old = home.spec()
-        spec, fresh, units = change(old)
+    with changing(home) as (old, over):
+        spec, fresh, units = change(old, over)
         if fresh and old:
-            for _ in range(20):  # the last keeper of this name may be on its way out
-                if not home.kept():
-                    break
-                time.sleep(0.5)
-            else:
-                raise pool.UsageError(f"{name} is still being ended: `compute-pool wait {name}`, then this again")
             for f in ("state.json", "units.jsonl"):
                 (home.dir / f).unlink(missing_ok=True)
             for kit in home.dir.glob("kit-*"):
@@ -1943,8 +1981,8 @@ def cmd_up(args):
     name = check_name(args.name)
     at = logged(name)
 
-    def change(old):
-        spec, fresh = wanted(args, old, name)
+    def change(old, over):
+        spec, fresh = wanted(args, old, name, over)
         if not fresh and (old.get("list") or {}).get("split") and (
                 spec["digest"] != old["digest"] or spec["gpu"] or spec["at_least"] < old["per"]["cores"]):
             raise pool.UsageError("use another set name to change the active split kit or CPU allocation")
@@ -2008,6 +2046,11 @@ def split_commands(args, commands, spec, per):
 
     if not os.access(member(args.check), os.X_OK):
         raise pool.UsageError(f'--check {args.check}: not executable')
+    options = ['--cold'] if args.cold else []
+    if args.challenger is not None:
+        if not os.access(member(args.challenger), os.X_OK):
+            raise pool.UsageError(f'--challenger {args.challenger}: not executable')
+        options.extend(['--challenger', f'./{args.challenger}'])
     result = []
     for line, _ in commands:
         path = member(line)
@@ -2015,7 +2058,7 @@ def split_commands(args, commands, spec, per):
             pool.split.read_cases(path)
         except (OSError, ValueError) as exc:
             raise pool.UsageError(str(exc)) from None
-        words = [f'./{line}', '--cores', str(int(cores)), '--split', str(args.split), '--check', f'./{args.check}', '--', *args.command]
+        words = [f'./{line}', '--cores', str(int(cores)), '--split', str(args.split), '--check', f'./{args.check}', *options, '--', *args.command]
         result.append((line, 'python3 -I .pool-split.py --managed --out "$OUT/split" ' + shlex.join(words)))
     return result
 
@@ -2023,13 +2066,13 @@ def split_commands(args, commands, spec, per):
 def cmd_each(args):
     name = check_name(args.name)
     splitting = bool(getattr(args, 'split', None))
-    if (splitting or getattr(args, 'check', None) is not None) and not (
+    if (splitting or getattr(args, 'check', None) is not None or getattr(args, 'challenger', None) is not None or getattr(args, 'cold', False)) and not (
             splitting and args.check and args.kit and args.units and args.command and args.command[0] != '{}'):
         raise pool.UsageError('each --split needs --check, --kit, a list of batch files and a command after --')
     commands, at, mine = read_units(args), logged(name), []
 
-    def change(old):
-        spec, fresh = wanted(args, old, name)
+    def change(old, over):
+        spec, fresh = wanted(args, old, name, over)
         listing = {} if fresh else spec.get("list") or {}
         out = os.path.abspath(args.out or listing.get("out") or f"{name}-out")
         if listing and out != listing["out"]:
@@ -2055,8 +2098,15 @@ def cmd_each(args):
         home, new = Home(name), {}
         if splitting:
             spec['list']['split'] = True
+            profiles = spec['list']['profiles'] = listing.get('profiles', {})
+            cold = spec['list']['cold'] = listing.get('cold', {})
+            build = pool.outcomes.digest(spec['digest'], args.command, args.check, args.challenger, int(per['cores']), args.split)
         for line, cmd in units:  # the same command with the same kit is the same unit, and is not run twice
             uid = hashlib.sha256(json.dumps([cmd, spec["digest"]]).encode()).hexdigest()[:16]
+            if splitting:
+                profiles[uid] = build
+                if args.cold:
+                    cold[uid] = True
             new[uid] = [uid, f"{re.sub(r'[^A-Za-z0-9._=-]+', '_', line or name).strip('_.')[:60] or 'unit'}-{uid[:8]}", cmd]
         if listing and (old["digest"] != spec["digest"] or home.state().get("halted")):
             drop_rest(home, old, spec, new)
@@ -2089,7 +2139,7 @@ def cmd_down(args):
         show(document(name), args.json)
         return 0
     at = logged(name)
-    begin(name, lambda old: ({**old, "end": True, "asked": time.time()}, False, []))
+    begin(name, lambda old, _over: ({**old, "end": True, "asked": time.time()}, False, []))
     follow(name, FINAL, at, args.json)
     return 0
 

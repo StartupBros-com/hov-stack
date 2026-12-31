@@ -97,6 +97,7 @@ def _load_sibling(name):
 
 
 cost = _load_sibling("compute_cost")
+outcomes = _load_sibling("compute_outcomes")
 colab_runner = _load_sibling("colab_runner")
 azure_jobs = _load_sibling("azure_jobs")
 kaggle = _load_sibling("kaggle_jobs")
@@ -2697,6 +2698,18 @@ def posted_charges(venue, dates):
     return cost.rollup(cost.azure_charges(parse_json(out)))
 
 
+def cmd_outcome(args):
+    try:
+        result = outcomes.record(sets, args, iso(now())[:10])
+    except (OSError, ValueError, OverflowError, RecursionError) as exc:
+        raise UsageError(f'outcome: {exc}') from None
+    if args.json:
+        print(json.dumps(result))
+    else:
+        print(f"Saved {result['cases']} cases for {args.instance}; `compute-pool ls --venue vast --days 7` prices the latest posting.")
+    return 0
+
+
 def recent_usage(chosen, dates, errors):
     usage = {"from": dates[0], "through": dates[-1], "venues": {}, "unsupported": [], "recorded_use": recorded_use(dates)}
     for v in chosen:
@@ -2707,6 +2720,11 @@ def recent_usage(chosen, dates, errors):
         try:
             owners = posted_charges(v, dates)
             usage["venues"][name] = {"usd": round(sum(r["usd"] for r in owners), 6), "owners": owners, "provisional": True}
+            if name == 'vast' and v['adapter'] == 'vast':
+                try:
+                    outcomes.join(sets, owners, dates[0])
+                except (OSError, ValueError, TypeError, LookupError, ArithmeticError, RecursionError) as exc:
+                    errors.append(f'{name} outcomes unavailable: {exc}')
         except (OSError, RuntimeError, ValueError, LookupError, TypeError, AttributeError, OverflowError) as exc:
             errors.append(f'{name} usage unavailable: {exc}')
     return usage
@@ -2719,6 +2737,8 @@ def show_usage(usage):
         for row in details["owners"]:
             parts = ', '.join(f'{service} ${usd:,.2f}' for service, usd in sorted(row['services'].items(), key=lambda i: -i[1]))
             print(f"    ${row['usd']:,.2f}  {row['owner'] or 'unattributed'}  ({parts})")
+            for instance, result in row.get('outcomes', {}).items():
+                print('      ' + outcomes.describe(instance, result))
     if usage["unsupported"]:
         print("  No usage adapter: " + ", ".join(usage["unsupported"]))
     if usage["recorded_use"]:
@@ -4457,6 +4477,8 @@ def _set_parsers(sub):
     s.add_argument("--per", metavar="SHARE", help="what one unit takes: 1gpu, 0.5gpu, 4cores (default 1gpu, or 1core)")
     s.add_argument("--split", type=_positive_int, metavar="N", help="try N cases at once within --per; each line names a batch file in --kit (see split --help)")
     s.add_argument("--check", metavar="FILE", help="with --split: executable in the kit that measures useful work per case")
+    s.add_argument('--challenger', metavar='FILE', help='with --split: try this alternate executable in the kit if neither pilot makes progress')
+    s.add_argument('--cold', action='store_true', help='with --split: ignore past trials and do not update them')
     s.add_argument("--timeout", type=_positive_seconds, metavar="TIME", help="the most one unit may run (default 6h)")
     s.add_argument("--tries", type=_positive_int, metavar="N", help="runs of a unit that exits with an error (default 2)")
     made_of(s)
@@ -4482,7 +4504,7 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--json", action="store_true")
     s.add_argument("--offline", action="store_true", help="skip live balance reads")
     s.set_defaults(fn=cmd_status)
-    s = sub.add_parser("ls", help="live exposure by campaign; --days N adds Vast and Azure usage")
+    s = sub.add_parser("ls", help="live exposure by campaign; --days N adds posted charges and saved outcomes")
     s.add_argument("--days", type=int, choices=range(1, 8), metavar="N",
                    help="also read posted Vast and Azure usage over 1–7 UTC days including today")
     s.add_argument("--venue")
@@ -4502,6 +4524,16 @@ guide: harness/data-source-clis.md, section compute-pool""")
     s.add_argument("--bid-yield", type=float, help="with --gpu and --duration: saved work per paid hour on Vast bids / on-demand, including restarts")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_prices)
+    s = sub.add_parser('outcome', help='price checked progress on a Vast rental, including one rented by hand',
+                       description='Save a complete, locally checked snapshot for one instance. Replaces its previous snapshot. '
+                       'Use only work attributable to this rental, never a shared score. No network or provider writes.')
+    s.add_argument('instance', help='numeric Vast instance ID, not the offer or physical host')
+    s.add_argument('scores', help='local JSON object of case name to gain over the fixed target (or - for stdin)')
+    s.add_argument('--since', required=True, help='first rental day, UTC YYYY-MM-DD')
+    s.add_argument('--target', required=True, help='version identifying the starts, checker and units')
+    s.add_argument('--build', required=True, help='solver version or digest')
+    s.add_argument('--json', action='store_true')
+    s.set_defaults(fn=cmd_outcome)
     s = sub.add_parser("stamp", help="the owner/expiry labels to pass when creating a machine")
     s.add_argument("--owner", required=True)
     s.add_argument("--ttl", required=True, help="45m, 3h, 1h30m, 2d")
