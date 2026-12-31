@@ -4,11 +4,12 @@ import argparse
 import json
 import math
 import os
+import random
 import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 EXAMPLE = "compute-pool split cases.txt --cores 16 --split 4 --check ./verify --out results -- ./solve {}"
@@ -66,82 +67,110 @@ def attempt(args, folder, threads, case):
     return row
 
 
+def finite(value):
+    # A sum or unit price can overflow even when every input passed verification.
+    return value if math.isfinite(value) else None
+
+
 def saving(a, b):
     # Same fixed hourly rate. Never promote an incomplete arm or a comparison with no signal.
-    if not a["failed"] and not b["failed"] and a["work"] and b["work"]:
-        return 1 - (b["seconds"] / b["work"]) / (a["seconds"] / a["work"])
-    return None
+    if a["failed"] or b["failed"] or not a["work"] or not b["work"]:
+        return None
+    baseline = a["seconds"] / a["work"]
+    if not baseline or not math.isfinite(baseline):
+        return None
+    ratio = (b["seconds"] / b["work"]) / baseline
+    return 1 - ratio if math.isfinite(ratio) else None
 
 
 def measure(args, cases):
     start = time.monotonic()
     best, attempts, pairs = {}, [], []
     width = args.split
+    controlled = set()
 
-    def block(arm, indices):
+    def run_arm(arm, indices, matched=None):
         slots = width if arm == "split" else 1
-
-        def one(i):
-            return attempt(args, args.out / arm / str(i), args.cores // slots, cases[i])
-
+        pending = iter(indices)
+        active, failed = {}, []
+        work = 0.0
         began = time.monotonic()
         with ThreadPoolExecutor(max_workers=slots) as workers:
-            rows = list(workers.map(one, indices))
-        seconds = time.monotonic() - began
-        attempts.extend(rows)
-        for i, row in zip(indices, rows):
-            if row["work"] is not None and (i not in best or row["work"] > best[i]["work"]):
-                best[i] = row
-        return {
-            "seconds": seconds,
-            "work": sum(r["work"] for r in rows if r["work"] is not None),
-            "failed": [i for i, row in zip(indices, rows) if row["work"] is None],
-        }
+            while True:
+                # Drain in-flight attempts before returning to the full CPU share.
+                while not failed and len(active) < slots:
+                    i = next(pending, None)
+                    if i is None:
+                        break
+                    future = workers.submit(attempt, args, args.out / arm / str(i), args.cores // slots, cases[i])
+                    active[future] = i
+                if not active:
+                    break
+                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in done:
+                    i = active.pop(future)
+                    row = future.result()
+                    attempts.append(row)
+                    if row["work"] is None:
+                        failed.append(i)
+                        continue
+                    if arm == "control":
+                        controlled.add(i)
+                    if i not in best or row["work"] > best[i]["work"]:
+                        best[i] = row
+                    if matched is None or i in matched:
+                        work += row["work"]
+        return {"seconds": time.monotonic() - began, "work": finite(work), "failed": failed}
 
-    pos, parallel, reason = 0, 1, "too few cases for two matched groups and a remainder"
+    parallel, reason = 1, "too few cases for two matched groups and a remainder"
     if len(cases) >= 4 * width:
-        for order in (["control", "split"], ["split", "control"]):
+        # Select before seeing any outcome. Charge the entire split wave, but credit
+        # only cases also timed at full width. The other checked answers still count at the end.
+        sample = min(width, max(3, (width + 1) // 2))
+        for pos, order in ((0, ["control", "split"]), (width, ["split", "control"])):
             indices = range(pos, pos + width)
-            pair = {arm: block(arm, indices) for arm in order}
-            pair.update(order=order, saving=saving(pair["control"], pair["split"]))
+            matched = sorted(random.sample(indices, sample))
+            pair = {arm: run_arm(arm, matched if arm == "control" else indices, matched) for arm in order}
+            gain = saving(pair["control"], pair["split"])
+            pair.update(order=order, matched=matched, saving=gain)
             pairs.append(pair)
-            pos += width
-            if pair["control"]["failed"]:
-                reason = "control failed verification"
+            if pair["control"]["failed"] or pair["split"]["failed"]:
+                reason = "control failed verification" if pair["control"]["failed"] else "split failed verification"
                 break
-            if pair["split"]["failed"]:
-                reason = "split failed verification"
+            if gain is None or gain < 0.25:
+                reason = "no consistent 25% saving"
                 break
         else:
             totals = {
                 arm: {
                     "seconds": sum(p[arm]["seconds"] for p in pairs),
-                    "work": sum(p[arm]["work"] for p in pairs),
+                    "work": finite(sum(p[arm]["work"] for p in pairs)),
                     "failed": [],
                 }
                 for arm in order
             }
-            savings = [p["saving"] for p in pairs] + [saving(totals["control"], totals["split"])]
-            if all(s is not None and s >= 0.25 for s in savings):
-                parallel, reason = width, "at least 25% cheaper per checked result in both groups and overall"
+            overall = saving(totals["control"], totals["split"])
+            if overall is not None and overall >= 0.25:
+                parallel, reason = width, "at least 25% cheaper per matched unit in both groups and overall"
             else:
                 reason = "no consistent 25% saving"
 
     failed = any(p["control"]["failed"] for p in pairs)
-    while not failed and pos < len(cases):
-        indices = range(pos, min(len(cases), pos + parallel))
-        result = block("split" if parallel > 1 else "control", indices)
-        if parallel > 1 and result["failed"]:
+    if parallel > 1:
+        if run_arm("split", range(2 * width, len(cases)))["failed"]:
             parallel, reason = 1, "split failed after selection; retried failed cases with control"
-            result = block("control", result["failed"])
-        failed = bool(result["failed"])
-        if failed:
-            reason = "control failed verification"
-        pos += len(indices)
+            failed = bool(run_arm("control", (i for i in range(len(cases)) if i not in best))["failed"])
+    elif not failed:
+        # A rejected trial must still give every case its normal full-share attempt.
+        failed = bool(run_arm("control", (i for i in range(len(cases)) if i not in controlled))["failed"])
+    if failed:
+        reason = "control failed verification"
 
     elapsed = time.monotonic() - start
-    work = sum(r["work"] for r in best.values())
-    usd = args.hourly * elapsed / 3600 if args.hourly is not None else None
+    work = finite(sum(r["work"] for r in best.values()))
+    if work is None:
+        failed, reason = True, "total work overflowed; rescale the checker scores"
+    usd = finite(args.hourly * (elapsed / 3600)) if args.hourly is not None else None
     return {
         "complete": not failed and len(best) == len(cases),
         "parallel": parallel,
@@ -152,7 +181,7 @@ def measure(args, cases):
         "work": work,
         "seconds": elapsed,
         "estimated_usd": usd,
-        "estimated_usd_per_work": usd / work if usd is not None and work else None,
+        "estimated_usd_per_work": finite(usd / work) if usd is not None and work else None,
     }
 
 
@@ -177,9 +206,8 @@ def run(args):
     if args.json:
         print(encoded)
     else:
-        print(
-            f"{report['parallel']} at once: {report['reason']}. {report['work']:g} checked in {report['seconds']:.2f}s. {path}"
-        )
+        total = f"{report['work']:g}" if report['work'] is not None else "unknown total"
+        print(f"{report['parallel']} at once: {report['reason']}. {total} checked in {report['seconds']:.2f}s. {path}")
         if report["estimated_usd_per_work"] is not None:
             print(f"Estimated ${report['estimated_usd_per_work']:.6g} per checked unit, including trials")
     return 0 if report["complete"] else 6

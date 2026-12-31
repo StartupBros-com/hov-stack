@@ -78,6 +78,7 @@ VASTAI = textwrap.dedent('''\
             save(); print("Read timed out", file=sys.stderr); sys.exit(1)
         else:
             iid = make(offer, opt("--label"))
+            if how == "cut": w["machines"][iid].update(actual_status="exited", cur_state="exited", intended_status="stopped")
             if how == "twice": make(offer, opt("--label"))
             save()
             if how == "lost": print("Read timed out", file=sys.stderr); sys.exit(1)
@@ -371,7 +372,7 @@ class Sets(unittest.TestCase):
         self.assertEqual(self.world()['machines'], {})
 
     def test_split_requires_a_whole_share_and_keeps_interrupted_output(self):
-        self.world(offers=[cpu(1, 4, .08) | {"really": 3}, cpu(2, 4, .11)])
+        self.world(offers=[cpu(1, 4, .08) | {"really": 3.999}, cpu(2, 4, .11)])
         work = self.dir / 'work'
         kit = work / 'kit'
         kit.mkdir()
@@ -417,6 +418,75 @@ class Sets(unittest.TestCase):
         self.assertEqual([c[3] for c in self.calls("create", "instance")], ["1", "2"])
         self.assertIn("it gives 2.56 of the 8 threads it is sold with", self.log())
         self.assertEqual(self.state()["machines"], {})
+
+    def test_gpu_host_cut_before_first_sync_still_needs_a_cpu_check(self):
+        self.world(offers=[gpu(1, .08, really=2.999), gpu(2, .12)], create=['cut'])
+        self.cli('up', 's', '--gpu', 'RTX_5090', '--cores', '3', '--idle', 'off', '--setup', 'true')
+        self.assertTrue(self.calls('start', 'instance'))
+        self.assertFalse((self.dir / 'hosts/h500/.pool/setup.sh').exists())
+        self.assertEqual(self.having('ready')[0]['id'], '501')
+        self.cli('down', 's')
+
+    def test_cores_alone_cannot_turn_an_active_gpu_set_into_cpu_machines(self):
+        self.cli('up', 's', '--gpu', 'RTX_5090', '--idle', 'off')
+        self.assertIn('another set name', self.cli('up', 's', '--cores', '3', ok=2))
+        self.assertEqual(len(self.calls('create', 'instance')), 1)
+        self.cli('down', 's')
+
+    def test_gpu_sets_require_the_cpu_share_on_each_new_host(self):
+        small = gpu(1, .08, cpu_cores_effective=2)
+        short = gpu(2, .10, really=2.999)
+        fit = gpu(3, .12, really=3)
+        self.world(offers=[small, short, fit])
+        ask = ['--gpu', 'RTX_5090', '--cores', '3']
+        self.cli('up', 's', *ask, '--idle', 'off', '--setup', 'touch "$HOSTDIR/prepared"')
+        self.assertEqual([c[3] for c in self.calls('create', 'instance')], ['2', '3'])
+        self.assertIn('cpu_cores_effective>=3', ' '.join(self.calls('search', 'offers')[0][1:]))
+        self.assertFalse((self.dir / 'hosts/h500/.pool/setup.sh').exists())
+        self.assertTrue((self.dir / 'hosts/h501/prepared').exists())
+        self.assertEqual(self.having('ready')[0]['cores'], 3)
+        self.assertIn('another set name', self.cli('up', 's', '--gpu', 'RTX_5090', '--cores', '4', ok=2))
+        self.assertEqual(self.having('ready')[0]['id'], '501')
+        self.cli('down', 's')
+        self.world(offers=[short | {'id': 4}, fit])
+        self.cli('each', 'warm', self.units(1), *ask, '--', 'true')
+        self.assertEqual([c[3] for c in self.calls('create', 'instance')], ['2', '3', '3'])
+        self.assertEqual(self.world()['machines'], {})
+
+    def test_measured_capacity_survives_new_offer_ids_but_not_new_shapes(self):
+        # The real runner also observes process affinity. Four CPUs fit the CI runner.
+        first = cpu(1, 4, .08) | {'really': 1.28}
+        other = cpu(2, 4, .11)
+        self.world(offers=[first, other])
+        args = [self.units(1), '--cores', '4', '--at-least', '4', '--per', '1cores', '--', 'true']
+        self.cli('each', 'first', *args)
+        self.world(offers=[first | {'id': 3}, other])
+        self.cli('each', 'second', *args)
+        self.assertEqual([c[3] for c in self.calls('create', 'instance')], ['1', '2', '2'])
+        quotes = json.loads(self.cli('prices', '--venue', 'vast', '--cores', '1', '--json'))
+        rows = [r for r in quotes['rows'] if r['tier'] == 'on-demand']
+        self.assertEqual([r['offer'] for r in rows], ['2', '3'])
+        self.assertAlmostEqual(rows[1]['observed_cores'], 1.28)
+        self.assertEqual(rows[1]['usd_per_thread_hour'], .0625)
+        self.assertFalse(rows[1]['below_request'])
+        text = self.cli('prices', '--venue', 'vast', '--cores', '4', '--duration', '1h')
+        self.assertIn('last quota 1.28', text)
+        self.assertEqual(text.count('BELOW REQUEST'), 1, text)
+        self.assertLess(text.index('offer 2'), text.index('offer 3'), text)
+        self.world(offers=[cpu(4, 5, .08) | {'machine_id': first['machine_id']}, other])
+        self.cli('each', 'third', *args)
+        self.assertEqual(self.calls('create', 'instance')[-1][3], '4')
+
+    def test_price_the_slots_the_work_can_fill_after_a_quota_reading(self):
+        short = cpu(1, 4, .08) | {'really': 3.95}
+        whole = cpu(2, 4, .11)
+        self.world(offers=[short, whole])
+        args = [self.units(3), '--cores', '4', '--at-least', '4', '--per', '2cores', '--', 'true']
+        self.cli('each', 'cold', *args)
+        self.world(offers=[short | {'id': 3}, whole])
+        self.cli('each', 'warm', *args)
+        self.assertEqual([c[3] for c in self.calls('create', 'instance')], ['1', '2'])
+        self.assertEqual(self.world()['machines'], {})
 
     def test_a_machine_taken_back_with_fewer_threads_than_guessed_keeps_its_work(self):
         self.world(offers=[cpu(1, 8, .08)])
