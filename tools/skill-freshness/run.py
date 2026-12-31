@@ -163,6 +163,7 @@ def session(case, spot, arm, model, work, armdir):
     f = s.transcript(); log = f.read_text(errors='ignore') if f else ''
     usd = [e['total_cost_usd'] for e in s.events if e.get('type') == 'result']
     models = sorted({m['model'] for m in asst if m.get('model') and not m['model'].startswith('<')})
+    if not bad and any(model not in m for m in models): bad = 'answered by ' + ', '.join(models)
     tools = [x['name'] for m in asst for x in m['content'] if x.get('type') == 'tool_use']
     after = [x['name'] + (':' + pathlib.Path(x['input'].get('file_path', '')).name if x['name'] == 'Read' else '') for e in s.events[mark:] if e.get('type') == 'assistant' for x in e['message']['content'] if x.get('type') == 'tool_use']
     said = [json.loads(l) for l in log.split('\n') if '"hook_additional_context"' in l]
