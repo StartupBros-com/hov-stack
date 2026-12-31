@@ -542,7 +542,7 @@ echo "### branches without a worktree"
 # (<project>__demonolith_workspace/), and a campaign skill whose workspace holds one git
 # checkout per campaign, each on a campaign/<name> branch of the project's remote.
 # wt_roots yields the roots the repos live under (~/SITES, ~), so the bundles sit directly
-# under each root. Past AGE_ALIVE_DAYS — the same threshold as an abandoned worktree — they
+# under each root. Past AGE_ALIVE_DAYS they
 # are almost always forgotten. Warn only, never delete: the skill that made one says when it
 # is consumed, and nothing here can know that. A link to a workspace is read as the folder it
 # names, so each workspace is reported once.

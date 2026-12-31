@@ -26,6 +26,9 @@ The archive is ~/.claude/git-archive (WT_ARCHIVE_DIR): branches/<day>/*.bundle, 
 HOV_BACKUP_READ names a program that takes an absolute directory and writes, as a tar
 stream, what the newest finished backup snapshot holds there. Without it archives are
 written and no archived branch is ever deleted.
+
+Exit 1, so the unit pages, when nothing would otherwise show that branches pile up again: no
+repo got an answer from GitHub, or the backup still lacks an archive after --backup-days (3).
 """
 import argparse
 import collections
@@ -62,6 +65,26 @@ INDEX_LOCK = threading.Lock()
 
 class Failed(Exception):
     """This repo or branch cannot be decided; leave it as it is."""
+
+
+def say(line):
+    """One write per line, at once: repos run in threads, and the unit can be stopped mid-run."""
+    sys.stdout.write(line + "\n")
+    sys.stdout.flush()
+
+
+def lines(done):
+    """Not splitlines(), which also cuts at U+2028 and others git allows in a branch name."""
+    return done.stdout.removesuffix("\n").split("\n") if done.stdout else []
+
+
+def clean(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def key(repo, branch, tip):
+    """How the index spells a branch."""
+    return clean(os.path.basename(repo)), clean(branch), tip
 
 
 def git(repo, *args, ok=(0,)):
@@ -109,37 +132,44 @@ def read_index():
     return [Entry(*r) for r in rows if len(r) == len(FIELDS) and r[0] != "date"]
 
 
-def github(repo, tips):
-    """(default branch, {tip: [pull requests]}); raises Failed unless GitHub answered for every tip."""
+def github_name(repo):
     url = git(repo, "remote", "get-url", "origin").stdout.strip()
     m = re.search(r"github\.com[:/]([^/]+)/([^/\s]+?)(?:\.git)?/?$", url)
     if not m:
         raise Failed("origin is not on GitHub")
+    return m[1], m[2]
+
+
+def github(owner, name, tips):
+    """(default branch, {tip: [pull requests]}); raises Failed unless GitHub answered for every tip."""
     default, prs = None, {}
     for i in range(0, max(len(tips), 1), 40):
         part = tips[i:i + 40]
         ask = " ".join(f'o{k}: object(oid: "{t}") {{ ... on Commit {{ associatedPullRequests(first: 20) '
                        "{ nodes { number state headRefOid baseRefName } } } }" for k, t in enumerate(part))
-        query = f'query {{ repository(owner: "{m[1]}", name: "{m[2]}") {{ defaultBranchRef {{ name }} {ask} }} }}'
+        query = f'query {{ repository(owner: "{owner}", name: "{name}") {{ defaultBranchRef {{ name }} {ask} }} }}'
         p = subprocess.run(["gh", "api", "graphql", "-f", "query=" + query],
                            capture_output=True, text=True, timeout=120, check=False)
+        told = p.stderr.strip()
         try:
             answer = json.loads(p.stdout)
+            if answer.get("errors"):
+                told = answer["errors"][0]["message"]
             node = answer["data"]["repository"]
             default = node["defaultBranchRef"]["name"]
             if p.returncode or answer.get("errors"):
                 raise ValueError
             for k, t in enumerate(part):
                 prs[t] = ((node[f"o{k}"] or {}).get("associatedPullRequests") or {}).get("nodes") or []
-        except (ValueError, KeyError, TypeError):
-            raise Failed("GitHub did not answer") from None
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+            raise Failed(f"GitHub did not answer: {clean(told)[-200:] or f'gh exit {p.returncode}'}") from None
     return default, prs
 
 
 def server_refs(repo):
     """({branch: tip}, {pull request number: head}) as origin lists them now."""
     heads, pulls = {}, {}
-    for line in git(repo, "ls-remote", "origin", "refs/heads/*", "refs/pull/*/head").stdout.splitlines():
+    for line in lines(git(repo, "ls-remote", "origin", "refs/heads/*", "refs/pull/*/head")):
         oid, _, ref = line.partition("\t")
         if ref.startswith("refs/heads/"):
             heads[ref[11:]] = oid
@@ -177,7 +207,7 @@ def merged_proof(repo, tip, prs, base):
 def delete(repo, branch, tip, why, dry):
     where = f"{os.path.basename(repo)}:{branch} ({why}, was {tip})"
     if dry:
-        print("  would delete " + where)
+        say("  would delete " + where)
         return True
     try:
         if git(repo, "rev-parse", "--verify", "refs/heads/" + branch).stdout.strip() != tip:
@@ -185,9 +215,9 @@ def delete(repo, branch, tip, why, dry):
         # Not update-ref: `branch -D` refuses a branch any worktree has checked out or is rebasing.
         git(repo, "branch", "-D", "--", branch)
     except Failed as e:
-        print(f"  kept {where}: {e}")
+        say(f"  kept {where}: {e}")
         return False
-    print("  deleted " + where)
+    say("  deleted " + where)
     return True
 
 
@@ -230,10 +260,12 @@ def session_of(repo, branch, worktree=None):
 def write_archive(repo, branch, tip, base):
     if git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() == "true":
         raise Failed("a shallow clone cannot say what the branch builds on (git fetch --unshallow)")
-    if shutil.disk_usage(HOME).free < 5 << 30:
-        raise Failed("under 5 GiB free, no archive written")
+    if shutil.disk_usage(HOME).free < 10 << 30:
+        raise Failed("under 10 GiB free, no archive written")
     ref = "refs/heads/" + branch
-    name = f"{os.path.basename(repo)}--{re.sub(r'[^A-Za-z0-9._-]', '-', branch)[:100]}--{tip[:12]}.bundle"
+    # The hash keeps a/b and a-b, at one tip, from overwriting each other's bundle on every run.
+    name = (f"{os.path.basename(repo)}--{re.sub(r'[^A-Za-z0-9._-]', '-', branch)[:100]}--{tip[:12]}-"
+            f"{hashlib.sha256(branch.encode('utf-8', 'surrogateescape')).hexdigest()[:6]}.bundle")
     folder = os.path.join("branches", time.strftime("%Y%m%d"))
     os.makedirs(os.path.join(ARCHIVE, folder), exist_ok=True)
     final = os.path.join(ARCHIVE, folder, name)
@@ -243,7 +275,7 @@ def write_archive(repo, branch, tip, base):
         # Prove it: the bundle names this tip, and unpacked on its own it holds every object
         # the default branch lacks. The scratch repo borrows the checkout's objects only to
         # resolve what the bundle builds on, so look for the objects in the new pack.
-        if git(repo, "bundle", "list-heads", bundle).stdout.split() != [tip, ref]:
+        if lines(git(repo, "bundle", "list-heads", bundle)) != [f"{tip} {ref}"]:
             raise Failed("the bundle names another tip")
         scratch = os.path.join(tmp, "scratch")
         git(tmp, "init", "--quiet", "--bare", scratch)
@@ -257,20 +289,22 @@ def write_archive(repo, branch, tip, base):
                 listing = subprocess.run(["git", "show-index"], stdin=fh, capture_output=True, text=True, check=True)
             packed |= {line.split()[1] for line in listing.stdout.splitlines()}
         want = {line.split(" ", 1)[0] for line in
-                git(repo, "rev-list", "--objects", tip, "--not", base).stdout.splitlines()}
+                lines(git(repo, "rev-list", "--objects", tip, "--not", base))}
         if not want or want - packed:
             raise Failed(f"the bundle lacks {len(want - packed)} of {len(want)} objects")
         with open(bundle, "rb") as fh:
             os.fsync(fh.fileno())
+        # The bundle builds on this commit. Hold it here, in case the default branch is rewritten.
+        git(repo, "update-ref", "refs/archive-base/" + base, base)
         os.replace(bundle, final)
-    subjects = git(repo, "log", "--format=%s", tip, "--not", base).stdout.splitlines()
+    subjects = lines(git(repo, "log", "--format=%s", tip, "--not", base))
     told = [s for s in subjects if not SWEEP_SUBJECT.match(s)] or subjects or [""]
     row = Entry(time.strftime("%Y-%m-%d"), os.path.basename(repo), branch, tip, session_of(repo, branch),
                 sha256_file(final), os.path.join(folder, name), str(len(subjects)), told[0][:160])
     with INDEX_LOCK, open(INDEX, "a", encoding="utf-8") as fh:
         new = fh.tell() == 0
-        fh.write(("\t".join(FIELDS) + "\n" if new else "") + "\t".join(re.sub(r"\s+", " ", c) for c in row) + "\n")
-    return row
+        fh.write(("\t".join(FIELDS) + "\n" if new else "") + "\t".join(map(clean, row)) + "\n")
+    return Entry(*map(clean, row))
 
 
 def backed_up(entries):
@@ -299,7 +333,7 @@ def backed_up(entries):
             if p.wait() != 0:
                 err.seek(0)
                 said = err.read().decode("utf-8", "replace").strip().splitlines()
-                print(f"  backup has no readable {day} yet: {said[-1][:200] if said else 'no reason given'}")
+                say(f"  backup has no readable {day} yet: {said[-1][:200] if said else 'no reason given'}")
                 continue
         for path, e in want.items():
             if seen.get(path) == e.sha256 and intact(e):
@@ -323,8 +357,8 @@ def job_branches():
 def sweep_repo(repo, args, dry, jobs, index, count):
     """Decide every idle branch of one repo; returns [(branch, entry)] waiting for the backup."""
     branches = []
-    for line in git(repo, "for-each-ref", "--format=%(objectname)%09%(committerdate:unix)%09%(worktreepath)%09%(refname)",
-                    "refs/heads/").stdout.splitlines():
+    for line in lines(git(repo, "for-each-ref", "refs/heads/",
+                          "--format=%(objectname)%09%(committerdate:unix)%09%(worktreepath)%09%(refname)")):
         tip, committed, tree, ref = line.split("\t", 3)
         name = ref[11:]
         if tree or name in jobs or name.startswith("campaign/"):
@@ -334,8 +368,11 @@ def sweep_repo(repo, args, dry, jobs, index, count):
             branches.append((name, tip, idle))
     if not branches:
         return []
-    default, prs = github(repo, sorted({tip for _, tip, _ in branches}))
+    slug = github_name(repo)
+    count["asked"] += 1
+    default, prs = github(*slug, sorted({tip for _, tip, _ in branches}))
     heads, pulls = server_refs(repo)
+    count["answered"] += 1
     base = heads.get(default)
     if not base:
         raise Failed(f"origin lists no {default}")
@@ -363,20 +400,20 @@ def sweep_repo(repo, args, dry, jobs, index, count):
             if on_github or idle < args.idle_days * 86400:
                 count["left"] += 1
                 continue
-            entry = index.get((os.path.basename(repo), name, tip))
+            entry = index.get(key(repo, name, tip))
             if entry and not intact(entry):
                 entry = None  # gone or damaged: archive it again
             if not entry:
                 count["archived"] += 1
                 if dry:
-                    print(f"  would archive {os.path.basename(repo)}:{name}")
+                    say(f"  would archive {os.path.basename(repo)}:{name}")
                     continue
                 entry = write_archive(repo, name, tip, base)
-                print(f"  archived {entry.repo}:{name} to {entry.bundle}")
+                say(f"  archived {entry.repo}:{name} to {entry.bundle}")
             waiting.append((name, entry))
         except Failed as e:
             count["failed"] += 1
-            print(f"  kept {os.path.basename(repo)}:{name}: {e}")
+            say(f"  kept {os.path.basename(repo)}:{name}: {e}")
     return waiting
 
 
@@ -392,7 +429,7 @@ def sweep(args):
             return [(repo, *w) for w in sweep_repo(repo, args, dry, jobs, index, mine)], mine
         except (Failed, subprocess.TimeoutExpired) as e:
             mine["repos skipped"] += 1
-            print(f"  skipped {os.path.basename(repo)}: {e}")
+            say(f"  skipped {os.path.basename(repo)}: {e}")
             return [], mine
 
     # Repos are independent and most of the time goes to waiting for git and GitHub.
@@ -406,9 +443,16 @@ def sweep(args):
             count["in backup"] += 1
         else:
             count["waiting"] += 1
-    print(f"branches{' (plan)' if dry else ''}: merged, deleted:{count['merged']}  archived now:{count['archived']}  "
-          f"archived and in the backup, deleted:{count['in backup']}  waiting for the backup:{count['waiting']}  "
-          f"left alone:{count['left']}  undecided:{count['failed']}  repos skipped:{count['repos skipped']}")
+    say(f"branches{' (plan)' if dry else ''}: merged, deleted:{count['merged']}  archived now:{count['archived']}  "
+        f"archived and in the backup, deleted:{count['in backup']}  waiting for the backup:{count['waiting']}  "
+        f"left alone:{count['left']}  undecided:{count['failed']}  repos skipped:{count['repos skipped']}")
+    if count["asked"] and not count["answered"]:
+        sys.exit("branch-archive: no repo got an answer from GitHub; the lines above say why")
+    # A new archive waits for tonight's backup. One that is days old should be in it.
+    limit = time.strftime("%Y-%m-%d", time.localtime(time.time() - args.backup_days * 86400))
+    late = [e for _, _, e in waiting if e not in good and e.date < limit]
+    if late and os.environ.get("HOV_BACKUP_READ"):
+        sys.exit(f"branch-archive: the backup still lacks {len(late)} archives, the oldest {min(late).bundle}")
 
 
 def words(name):
@@ -441,6 +485,7 @@ def main():
     p.add_argument("--fresh-hours", type=float, default=24)
     # Of 3,829 branches with a reflog on 2026-12-31, 204 moved again after a day idle, 34 after 7.
     p.add_argument("--idle-days", type=float, default=7)
+    p.add_argument("--backup-days", type=float, default=3)
     p.set_defaults(run=sweep)
     p = sub.add_parser("find")
     p.add_argument("repo")

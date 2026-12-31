@@ -20,7 +20,7 @@ GH = r"""#!/usr/bin/env python3
 import json, os, re, sys
 prs = json.load(open(os.environ["FAKE_PRS"]))
 if prs == "down":
-    print('{"message":"Bad gateway"}'); sys.exit(1)
+    print('{"message":"Bad gateway"}'); sys.exit("gh: Bad gateway")
 query = sys.argv[-1]
 repo = {"defaultBranchRef": {"name": "main"}}
 for alias, oid in re.findall(r'(o\d+): object\(oid: "([0-9a-f]{40})"\)', query):
@@ -28,6 +28,7 @@ for alias, oid in re.findall(r'(o\d+): object\(oid: "([0-9a-f]{40})"\)', query):
 print(json.dumps({"data": {"repository": repo}}))
 """
 READER = """#!/usr/bin/env bash
+[ -z "${DURING_READ:-}" ] || bash -ec "$DURING_READ" >&2 || exit 9
 [ -d "$FAKE_BACKUP$1" ] || { echo "not found in snapshot" >&2; exit 1; }
 tar -c -C "$FAKE_BACKUP" "${1#/}"
 """
@@ -90,15 +91,21 @@ class Case(unittest.TestCase):
         self.prs.setdefault(tip, []).append(
             {"number": number, "state": state, "headRefOid": head, "baseRefName": base})
 
-    def run_(self, *args, dry="0", **env):
+    def run_(self, *args, dry="0", code=0, **env):
         Path(self.env["FAKE_PRS"]).write_text(json.dumps(self.prs))
         done = subprocess.run([sys.executable, "-IB", str(SCRIPT), *args], env={**self.env, "DRY_RUN": dry, **env},
                               capture_output=True, text=True, check=False, timeout=60)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        return done.stdout
+        self.assertEqual(done.returncode, code, done.stderr)
+        return done.stdout + (done.stderr if code else "")
 
     def sweep(self, dry="0", **env):
         return self.run_("sweep", str(self.repo), dry=dry, **env)
+
+    def plant(self, name, text):
+        """A program that runs in place of `name` for the script."""
+        path = self.root / "bin" / name
+        path.write_text(text)
+        path.chmod(0o755)
 
     def branches(self):
         return set(self.git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").split()) - {"main"}
@@ -189,8 +196,21 @@ class Kept(Case):
     def test_nothing_happens_when_github_does_not_answer(self):
         self.branch("work")
         self.prs = "down"
-        self.assertIn("skipped r: GitHub did not answer", self.sweep())
+        said = self.sweep(code=1)
+        self.assertIn("skipped r: GitHub did not answer: gh: Bad gateway", said)
+        self.assertIn("no repo got an answer from GitHub", said)
         self.assertEqual((self.branches(), self.bundles()), ({"work"}, []))
+
+    def test_a_repo_that_is_not_on_github_is_skipped_without_an_alert(self):
+        self.branch("work")
+        self.git("remote", "set-url", "origin", "https://example.invalid/r.git")
+        self.assertIn("skipped r: origin is not on GitHub", self.sweep())
+
+    def test_a_branch_made_today_from_an_old_merged_commit_waits(self):
+        self.pr(8, self.branch("old"))
+        self.git("branch", "fresh-start", "old")
+        self.sweep()
+        self.assertEqual(self.branches(), {"fresh-start"})
 
 
 class Archived(Case):
@@ -232,6 +252,84 @@ class Archived(Case):
         self.sweep()
         self.assertEqual((self.branches(), len(self.bundles())), ({"moving"}, 2))
 
+    def archived_and_backed_up(self, name):
+        tip = self.branch(name)
+        self.sweep()
+        self.take_backup()
+        return tip
+
+    def test_a_commit_made_while_the_backup_is_read_is_kept(self):
+        self.archived_and_backed_up("racing")
+        late = f"git -C '{self.repo}' update-ref refs/heads/racing $(git -C '{self.repo}' commit-tree -p racing -m late racing^{{tree}})"
+        self.assertIn("it moved", self.sweep(DURING_READ=late))
+        self.assertEqual(self.git("log", "-1", "--format=%s", "racing"), "late")
+
+    def test_a_branch_checked_out_while_the_backup_is_read_is_kept(self):
+        self.archived_and_backed_up("resumed")
+        self.sweep(DURING_READ=f"git -C '{self.repo}' worktree add -q '{self.root}/wt' resumed")
+        self.assertEqual(self.branches(), {"resumed"})
+
+    def test_a_bundle_that_lacks_an_object_is_no_archive(self):
+        self.branch("two")
+        self.git("checkout", "-q", "two")
+        self.commit("second", 20)
+        self.git("checkout", "-q", "main")
+        # git hands back a valid bundle of the last commit only, as if the first were on main.
+        self.plant("git", """#!/usr/bin/env bash
+[[ " $* " == *" bundle create "* ]] && set -- "${@:1:$#-1}" refs/heads/two~1
+exec /usr/bin/git "$@"
+""")
+        self.assertIn("the bundle lacks 3 of 6 objects", self.sweep())
+        self.assertEqual((self.bundles(), (self.archive / "INDEX.tsv").exists()), ([], False))
+
+    def test_a_shallow_clone_is_not_archived(self):
+        self.commit("newer", 40)
+        self.git("push", "-q", "origin", "main")
+        shallow = self.root / "work/shallow"
+        self.sh("git", "clone", "-q", "--depth=1", f"file://{self.origin}", str(shallow))
+        self.repo = shallow
+        self.branch("work")
+        self.assertIn("a shallow clone cannot say", self.sweep())
+        self.assertEqual((self.branches(), self.bundles()), ({"work"}, []))
+
+    def test_an_archive_the_backup_still_lacks_after_days_is_an_alert(self):
+        self.branch("stuck")
+        self.sweep()
+        index = self.archive / "INDEX.tsv"
+        index.write_text(index.read_text().replace(time.strftime("%Y-%m-%d"), "2026-01-01"))
+        self.assertIn("the backup still lacks 1 archives", self.sweep(code=1))
+        self.assertIn("waiting for the backup:1", self.sweep(HOV_BACKUP_READ=""), "no reader was ever promised")
+        self.assertEqual(self.branches(), {"stuck"})
+
+    def test_names_that_differ_only_in_punctuation_each_keep_an_archive(self):
+        self.branch("feat/x-y")
+        self.git("branch", "feat-x-y", "feat/x-y")
+        self.git("reflog", "expire", "--expire=now", "--all")
+        self.assertIn("archived now:2", self.sweep())
+        self.assertIn("archived now:0", self.sweep())
+        self.take_backup()
+        self.sweep()
+        self.assertEqual((self.branches(), len(self.bundles())), (set(), 2))
+
+    def test_a_name_with_a_line_separator_is_a_name_like_any_other(self):
+        self.archived_and_backed_up("odd\u2028name")
+        self.assertIn("deleted:1", self.sweep())
+        self.assertEqual((self.branches(), len(self.bundles())), (set(), 1))
+
+    def test_an_archive_opens_after_the_default_branch_was_rewritten(self):
+        tip = self.archived_and_backed_up("work")
+        self.sweep()
+        self.assertEqual(self.branches(), set())
+        self.git("checkout", "-q", "--orphan", "rewritten")
+        self.commit("other history", 1)
+        self.git("branch", "-M", "main")
+        self.git("push", "-qf", "origin", "main")
+        self.git("reflog", "expire", "--expire=now", "--all")
+        self.git("gc", "-q", "--prune=now")
+        command = self.run_("find", str(self.repo), "work").split("bring it back: ")[1].splitlines()[0]
+        self.sh("bash", "-c", f"cd '{self.repo}' && {command}")
+        self.assertEqual(self.git("rev-parse", "restored/work"), tip)
+
     def test_a_damaged_archive_is_written_again(self):
         self.branch("work")
         self.sweep()
@@ -271,6 +369,59 @@ class Archived(Case):
         self.branch("fix/lost-work")
         self.sweep()
         self.assertEqual(self.run_("find", str(self.repo), "fix/other-work"), "")
+
+
+class Sweep(Case):
+    """The timer's own command, wt-sweep.sh, with the setting where the host keeps it."""
+
+    def wt_sweep(self, dry="0", code=0):
+        Path(self.env["FAKE_PRS"]).write_text(json.dumps(self.prs))
+        overlay = self.root / "overlay"
+        overlay.mkdir(exist_ok=True)
+        (overlay / "env").write_text(f"export HOV_BACKUP_READ={self.root}/bin/reader\n")
+        env = {k: v for k, v in self.env.items() if k != "HOV_BACKUP_READ"}
+        done = subprocess.run(["bash", str(SCRIPT.parent / "wt-sweep.sh")], capture_output=True, text=True, check=False,
+                              timeout=60, env={**env, "ROOT": str(self.repo.parent), "DRY_RUN": dry,
+                                               "HOV_STACK_OVERLAY": str(overlay), "WT_CLAUDE_HOME": str(self.home / ".claude"),
+                                               "REPO_ROUTE_RESOLVER": str(self.root / "bin/routes"),
+                                               "WT_SWEEP_ALLOW_TMP": "1", "ACTIVE_MIN": "0"})
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return done.stdout + done.stderr
+
+    def setUp(self):
+        super().setUp()
+        self.plant("routes", """#!/usr/bin/env python3
+import json
+print(json.dumps({"schema": "repo-route-scan.v1", "verified": True, "routes": []}))
+""")
+
+    def test_it_plans_archives_deletes_and_fails_with_the_branch_pass(self):
+        self.pr(1, self.branch("shipped"))
+        self.branch("unfinished")
+        self.assertIn("would archive r:unfinished", self.wt_sweep(dry="1"))
+        self.assertEqual((self.branches(), self.bundles()), ({"shipped", "unfinished"}, []))
+        self.wt_sweep()
+        self.assertEqual((self.branches(), len(self.bundles())), ({"unfinished"}, 1))
+        self.take_backup()
+        self.wt_sweep()
+        self.assertEqual(self.branches(), set(), "the reader came from the overlay's env")
+        self.branch("more")
+        self.prs = "down"
+        self.assertIn("branch-archive.py failed (exit 1)", self.wt_sweep(code=1))
+
+    def test_a_worktree_it_removes_leaves_its_session_in_the_index(self):
+        tree = self.repo / ".claude/worktrees/half"
+        self.git("worktree", "add", "-q", "-b", "renamed-later", str(tree), "main")
+        self.commit("half", 30, cwd=tree)
+        logs = self.home / ".claude/projects" / "".join(c if c.isalnum() else "-" for c in str(tree))
+        logs.mkdir(parents=True)
+        log = logs / "3333-4444.jsonl"
+        log.write_text("{}\n")
+        for path in (log, tree):
+            os.utime(path, (time.time() - 30 * DAY,) * 2)
+        said = self.wt_sweep()
+        self.assertFalse(tree.exists(), said)
+        self.assertEqual(self.git("config", "branch.renamed-later.wtsession"), "3333-4444")
 
 
 if __name__ == "__main__":

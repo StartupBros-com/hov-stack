@@ -59,7 +59,7 @@ hard-code it, so a restore must return there), and ask the user before deleting 
 whose sub-folders are git checkouts pushed to the project's remote is archived when its campaign
 ends, not at the end of each run, and the archive keeps the files those checkouts leave out of
 git, which exist nowhere else. Such checkouts push only to a remote confirmed private. `wt-sweep.sh`
-warns past 14 days, the abandoned-worktree threshold, as a backstop only.
+warns past 14 days, as a backstop only.
 
 Under a worktree the Reviewable tier is per worktree, which is the point: two sessions never
 write over each other. Before `wt-sweep` or `wt-done` removes a worktree, they copy its
