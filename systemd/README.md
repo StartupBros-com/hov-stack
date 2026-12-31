@@ -177,6 +177,8 @@ To keep `reclaim-sweep` away from paths no rule or age floor knows to spare, lis
 - The list is read on every run, plan or apply, and is checked before any rule or floor. Each run's report has a `keep list:` line, and its "scratch kept" counts name the pattern that kept each entry.
 - No file means no list. A file that cannot be read, a broken symlink at the file, at the overlay directory or anywhere above it, a relative `$HOV_STACK_OVERLAY`, a relative pattern or a `.` or `..` segment makes the run refuse to plan or apply: it removes nothing and exits 1.
 
+`wt-sweep` also clears leftover local branches. It deletes a merged one, and writes one that exists only on this disk to `~/.claude/git-archive/branches`. It deletes an archived branch only when the overlay's `env` sets `HOV_BACKUP_READ` to a program that takes a directory and writes what your newest backup holds there as a tar stream, and the archive comes back from it unchanged. Without that setting archived branches stay.
+
 Run each script once by hand in its default mode first and read what it plans to remove. `STOP_ORPHANS=1` stops Supabase stacks that have no `supabase/config.toml` and no live process; `REAP_VOLUMES=1` removes their database volumes.
 
 ## Tests
