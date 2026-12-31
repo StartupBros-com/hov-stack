@@ -246,7 +246,7 @@ class OpenAndSync(RecordCase):
             self.assertNotIn("known step", self.sync_board(rest + "public: %s\n" % public), public)
         self.assertNotIn("known step", self.sync_board(rest))  # the missing `public:` line is asked for first
         for step in ("known step: 3945 -> 4157, made in 4 minutes by tilt labels, not by single moves",
-                     "**Known step:** none public"):
+                     "**Known step:** none public", "known step: does not apply, every entry is a model run"):
             self.assertNotIn("no `known step:`", self.sync_board(rest + "public: 9 by someone\n" + step + "\n"), step)
 
     def test_sync_prints_back_a_hold_that_quotes_no_rule(self):

@@ -1479,8 +1479,9 @@ def board_reminders(root) -> list[str]:
     if public and not re.match(r"(?:none|no|nothing|n/a)\b", public[0], re.I) and not board_entries(board, "known step"):
         lines.append("  BOARD.md has no `known step:` line: start our search from a file a rival has since improved, let "
                      "every run finish, and write whether it makes that gain and in how long. When it cannot, compare "
-                     "the two files and build the move it lacks before buying more hours (`known step: none public` "
-                     "after looking for such a pair)")
+                     "the two files and look for a move it lacks before buying more hours. `known step: none public` "
+                     "after looking for such a pair; `known step: does not apply` where people judge, the entry plays "
+                     "live, or no search of ours makes files")
     if not os.path.isfile(os.path.join(root, "rivals.md")):
         lines.append("  no rivals.md: how each leader or past winner got there, with links, and what they do that we cannot")
     return lines
