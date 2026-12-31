@@ -375,6 +375,14 @@ class ErrexitTests(unittest.TestCase):
             ]
         )
 
+    def test_only_a_command_with_an_err_trap_is_added_to(self):
+        self._check(
+            [
+                ("set -e\ncat <<'X'\nERROR: body", 0, "ERROR: body\n", "/"),
+                ("set -e; echo STDERR \\", 0, "STDERR \\\n", "/"),
+            ]
+        )
+
     def test_what_bash_lets_pass_still_passes(self):
         self._check(
             [

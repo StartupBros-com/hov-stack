@@ -412,7 +412,7 @@ if [ -n "${BASH_VERSION-}" ] && [ -n "${BASH_EXECUTION_STRING-}" ] &&
     # A command with an ERR trap of its own: end it on our line, or the trap would run again as
     # each eval below returns the command's exit code.
     case $_hov_e_cmd in
-      *ERR*) _hov_e_cmd="${_hov_e_cmd%\'*}"$'\n''_hov_e_rc=$?; trap - ERR'"'${_hov_e_cmd##*\'}" ;;
+      *trap*' ERR'*) _hov_e_cmd="${_hov_e_cmd%\'*}"$'\n''_hov_e_rc=$?; trap - ERR'"'${_hov_e_cmd##*\'}" ;;
     esac
     eval "$_hov_e_before"
     unset _hov_e_rc
