@@ -402,6 +402,26 @@ class ComputePoolCLI(unittest.TestCase):
         post(15, {'instance-81': .6, 'instance-82': .1})
         self.assertEqual(cost(), (1.2, {'81': .8, '82': .1}))
 
+    def test_a_gap_or_mixed_build_needs_a_whole_local_recheck(self):
+        with mock.patch.object(pool.sets, 'root', return_value=self.d / 'sets'):
+            def collect(build, scores):
+                pool.outcomes.collect(pool.sets, '81', '2027-01-14', 'ref', build, scores)
+                owner = {'instance_usd': {'81': 1}}
+                pool.outcomes.join(pool.sets, [owner], '2027-01-14')
+                return owner.get('outcomes', {}).get('81')
+
+            self.assertEqual(collect('one', {'a': 1})['work'], 1)
+            self.assertEqual(collect('one', {'a': 2, 'b': 1})['work'], 3)
+            self.assertIsNone(collect('one', None))
+            self.assertIsNone(collect('one', {'c': 5}))
+            path = pool.outcomes.filename(pool.sets, '81')
+            path.unlink()
+            self.assertEqual(collect('two', {'b': 2})['work'], 2)
+            self.assertIsNone(collect('one', {'a': 2}))
+            self.assertIsNone(collect('one', {'c': 5}))
+            pool.sets.write_json(path, {'source': 'local', 'since': '2027-01-14', 'work': 7})
+            self.assertEqual(collect('one', None)['work'], 7)
+
     def test_outcome_prices_distinct_results_against_the_revised_whole_rental(self):
         for day, amount in ((14, .2), (15, .4)):
             self.write(f'charges-2027-01-{day}-first.json', {
@@ -2837,14 +2857,36 @@ class Split(unittest.TestCase):
         self.assertTrue((self.root / 'result/split/0/value').exists())
         self.assertTrue((self.root / 'result/control/0/value').exists())
         warm = self.trial('warm', extra=alt)
-        self.assertEqual((warm['prior'], warm['selected']), ('challenger', 'challenger'))
+        self.assertEqual((warm['prior'], warm['selected']), (None, 'challenger'))
         self.assertEqual(len(warm['pairs']), 2)  # zero baseline: no shortcut
-        self.assertFalse((self.root / 'warm/split').exists())
+        self.assertTrue((self.root / 'warm/split/0/value').exists())
         self.script('other', 'if [ "$1" -ge 2 ]; then exit 1; fi; touch "$OUT/found"')
         failed = self.trial('failed', extra=alt)
         self.assertEqual((failed['selected'], failed['work']), ('control', 2))
         self.assertEqual(len([a for a in failed['attempts'] if a['threads'] == 4]), 10)
         self.assertTrue(failed['complete'])
+
+    def test_recovery_in_the_second_group_also_stops_a_challenger(self):
+        self.script('check', '''if test -f "$OUT/found"; then echo 1
+        elif test "$1" -ge 2 && test "$OMP_NUM_THREADS" = 2; then echo 10
+        else echo 0; fi''')
+        self.script('other', 'touch "$OUT/found"')
+        result = self.trial(extra=('--challenger', './other'))
+        self.assertEqual((result['selected'], result['work']), ('control', 22))
+        self.assertEqual(len([a for a in result['attempts'] if a['threads'] == 4]), 10)
+
+    def test_a_former_challenger_cannot_skip_a_recovered_split(self):
+        self.script('check', '''if test -f "$OUT/found"; then echo 1
+        elif test -f recovered && test "$OMP_NUM_THREADS" = 2; then echo 10
+        else echo 0; fi''')
+        self.script('other', 'touch "$OUT/found"')
+        alt = ('--challenger', './other')
+        self.assertEqual(self.trial(extra=alt)['selected'], 'challenger')
+        (self.root / 'recovered').touch()
+        result = self.trial('changed', extra=alt)
+        self.assertNotEqual(result['selected'], 'challenger')
+        self.assertEqual(result['pairs'][0]['split']['work'], 20)
+        self.assertFalse((self.root / 'changed/challenger').exists())
 
     def test_no_signal_never_means_free_progress(self):
         self.script('check', 'echo 0')

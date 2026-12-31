@@ -1117,12 +1117,19 @@ class Keeper:
                     report, scores = pool.outcomes.worker_report(final)
                     if report.get('build') != build:
                         raise ValueError('wrong split build')
-                    if uid not in self.spec['list'].get('cold', {}) and m['model'] != '?':
-                        pool.split.remember(pool.split.history(build, m['model']), report)
-                    if self.spec['venue'] == 'vast':
-                        pool.outcomes.collect(pool.sets, m['id'], pool.iso(self.spec['created'])[:10], self.spec['digest'], build, scores)
                 except (OSError, ValueError, TypeError, LookupError, AttributeError, ArithmeticError, RecursionError) as exc:
                     self.log(f'{folder}: outcome unavailable ({exc}); files kept')
+                    report, scores = None, None
+                if self.spec['venue'] == 'vast':
+                    try:
+                        pool.outcomes.collect(pool.sets, m['id'], pool.iso(self.spec['created'])[:10], self.spec['digest'], build, scores)
+                    except (OSError, ValueError, TypeError, LookupError, ArithmeticError) as exc:
+                        self.log(f'{folder}: could not save rental outcome ({exc}); files kept')
+                if report and uid not in self.spec['list'].get('cold', {}) and m['model'] != '?':
+                    try:
+                        pool.split.remember(pool.split.history(build, m['model']), report)
+                    except (OSError, TypeError) as exc:
+                        self.log(f'{folder}: trial history unavailable ({exc})')
             return
         self.st["tries"][uid] = self.st["tries"].get(uid, 0) + 1
         m["last_bad"] = uid

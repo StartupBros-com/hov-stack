@@ -64,11 +64,11 @@ def collect(sets, instance, since, target, build, scores):
     path = filename(sets, instance)
     with sets.held(path.with_suffix('.lock')):
         result = sets.read_json(path) or {}
-        if result.get('source') == 'local':
-            return  # don't replace a home check with worker claims
-        if result and (result['target'], result['build']) != (target, build):
-            # The invoice cannot tell us which program or target to charge.
-            sets.write_json(path, {'source': 'mixed', 'target': 'mixed', 'build': 'mixed'})
+        if result and result.get('source') != 'worker':
+            return  # only a local snapshot can replace a local check or repair a gap
+        if scores is None or result and (result['target'], result['build']) != (target, build):
+            # Don't price a partial score against the whole invoice.
+            sets.write_json(path, {'source': 'incomplete' if scores is None else 'mixed'})
             return
         best = result.get('best', {})
         for case, value in scores.items():
@@ -88,7 +88,7 @@ def join(sets, owners, first):
         for instance, usd in owner.get('instance_usd', {}).items():
             path = filename(sets, instance)
             result = sets.read_json(path)
-            if not result or result['source'] == 'mixed':
+            if not result or result['source'] not in ('local', 'worker'):
                 continue
             result.pop('best', None)
             work = result['work']

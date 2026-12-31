@@ -72,7 +72,7 @@ def prior(path):
     try:
         if 0 <= time.time() - path.stat().st_mtime < 7 * 86400:
             choice = path.read_text(encoding='ascii')
-            if choice in ('split', 'challenger'):
+            if choice == 'split':
                 return choice
     except (OSError, ValueError):
         pass
@@ -85,7 +85,7 @@ def remember(path, report):
     if not report.get('pairs'):
         return
     winner = report.get('selected')
-    if (not report.get('complete') or winner not in ('split', 'challenger')
+    if (not report.get('complete') or winner != 'split'
             or len(report['pairs']) != 2 or not report.get('remainder_work')):
         path.unlink(missing_ok=True)
         return
@@ -150,6 +150,7 @@ def measure(args, cases, hint=None):
         pending = iter(indices)
         active, failed = {}, []
         work = 0.0
+        progressed = False
         began = time.monotonic()
         with ThreadPoolExecutor(max_workers=slots) as workers:
             while True:
@@ -170,16 +171,17 @@ def measure(args, cases, hint=None):
                     if row["work"] is None:
                         failed.append(i)
                         continue
+                    progressed |= row["work"] > 0
                     if arm == "control":
                         controlled.add(i)
                     if i not in best or row["work"] > best[i]["work"]:
                         best[i] = row
                     if matched is None or i in matched:
                         work += row["work"]
-        return {"seconds": time.monotonic() - began, "work": finite(work), "failed": failed}
+        return {"seconds": time.monotonic() - began, "work": finite(work), "failed": failed, "progressed": progressed}
 
     selected, reason = 'control', 'too few cases for two matched groups and a remainder'
-    trial = 'challenger' if hint == 'challenger' and args.challenger else 'split'
+    trial = 'split'
     remainder = None
     if len(cases) >= 4 * width:
         sample = min(width, max(3, (width + 1) // 2))
@@ -187,12 +189,14 @@ def measure(args, cases, hint=None):
         for pos in (0, width):
             indices = range(pos, pos + width)
             matched = sorted(random.sample(indices, sample))
-            order = [trial, 'control'] if pos else ['control', trial]
+            order = ['split', 'control'] if pos else ['control', 'split']
+            if trial == 'challenger':
+                order.insert(0, trial)
             pair = {arm: run_arm(arm, matched if arm == 'control' else indices, matched) for arm in order}
             control = pair['control']
-            # A stalled search can try a different program, but only one supplied
-            # by the caller. Neither the output nor the cache can specify code.
-            if (pos == 0 and trial == 'split' and args.challenger and not control['failed']
+            # A challenger competes only on a fresh stall. Never skip the original
+            # split: it can recover even when the full-width control still scores zero.
+            if (not pos and args.challenger and not control['failed']
                     and not pair['split']['failed'] and not any(best[i]['work'] for i in indices)):
                 trial = 'challenger'
                 order.append(trial)
@@ -203,6 +207,9 @@ def measure(args, cases, hint=None):
             pairs.append(pair)
             if control['failed'] or other['failed']:
                 reason = 'control failed verification' if control['failed'] else f'{trial} failed verification'
+                break
+            if trial == 'challenger' and (pair['split']['failed'] or pair['split']['progressed']):
+                reason = 'original split failed or resumed progress; no confirmed stall'
                 break
             if trial == 'challenger' and control['work'] == 0 and other['work']:
                 continue

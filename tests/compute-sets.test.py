@@ -385,6 +385,23 @@ class Sets(unittest.TestCase):
         self.cli('each', 'extra', 'batches', '--challenger', '../escape', *args, ok=2)
         self.assertEqual(len(self.calls('create', 'instance')), 2)
 
+    def test_missing_history_store_cannot_lose_a_billed_result(self):
+        self.world(offers=[cpu(1, 4, .1)])
+        state = self.dir / 'state/compute-pool'
+        state.mkdir(parents=True, exist_ok=True)
+        (state / 'trials').touch()  # the optional cache cannot create its directory
+        kit = self.dir / 'work/kit'
+        kit.mkdir()
+        (kit.parent / 'batches').write_text('cases\n')
+        (kit / 'cases').write_text(''.join(f'{n}\n' for n in range(8)))
+        (kit / 'verify').write_text('#!/bin/sh\nif [ "$OMP_NUM_THREADS" = 2 ]; then echo 10; else echo 1; fi\n')
+        (kit / 'verify').chmod(0o755)
+        self.cli('each', 's', 'batches', '--kit', 'kit', '--cores', '4', '--per', '4cores', '--split', '2',
+                 '--check', './verify', '--', 'true')
+        self.assertEqual(self.results()['cases'][0], '0')
+        records = [json.loads(p.read_text()) for p in (state / 'outcomes').glob('*.json')]
+        self.assertEqual([(r['source'], r['work']) for r in records], [('worker', 80)])
+
     def test_split_requires_a_whole_share_and_keeps_interrupted_output(self):
         self.world(offers=[cpu(1, 4, .08) | {"really": 3.999}, cpu(2, 4, .11)])
         work = self.dir / 'work'
