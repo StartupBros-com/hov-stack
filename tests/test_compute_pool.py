@@ -402,6 +402,82 @@ class ComputePoolCLI(unittest.TestCase):
         post(15, {'instance-81': .6, 'instance-82': .1})
         self.assertEqual(cost(), (1.2, {'81': .8, '82': .1}))
 
+    def test_a_gap_or_mixed_build_needs_a_whole_local_recheck(self):
+        with mock.patch.object(pool.sets, 'root', return_value=self.d / 'sets'):
+            instance = '81'
+
+            def collect(build, scores):
+                pool.outcomes.collect(pool.sets, instance, '2027-01-14', 'ref', build, scores)
+                owner = {'instance_usd': {instance: 1}}
+                pool.outcomes.join(pool.sets, [owner], '2027-01-14')
+                return owner.get('outcomes', {}).get(instance)
+
+            self.assertEqual(collect('one', {'a': 1})['work'], 1)
+            self.assertEqual(collect('one', {'a': 2, 'b': 1})['work'], 3)
+            self.assertIsNone(collect('one', None))
+            self.assertIsNone(collect('one', {'c': 5}))
+            instance = '82'
+            path = pool.outcomes.filename(pool.sets, instance)
+            self.assertEqual(collect('two', {'b': 2})['work'], 2)
+            self.assertIsNone(collect('one', {'a': 2}))
+            self.assertIsNone(collect('one', {'c': 5}))
+            pool.sets.write_json(path, {'source': 'local', 'since': '2027-01-14', 'work': 7})
+            self.assertEqual(collect('one', None)['work'], 7)
+
+    def test_interrupted_collection_cannot_price_a_partial_score(self):
+        with mock.patch.object(pool.sets, 'root', return_value=self.d / 'sets'):
+            def save(scores):
+                pool.outcomes.collect(pool.sets, '81', '2027-01-14', 'ref', 'solver', scores)
+
+            save({'a': 1})
+            with mock.patch.object(pool.sets, 'write_json', side_effect=OSError('disk full')), self.assertRaises(OSError):
+                save({'b': 2})
+            save({'c': 3})
+            owner = {'instance_usd': {'81': 3}}
+            pool.outcomes.join(pool.sets, [owner], '2027-01-14')
+            self.assertNotIn('outcomes', owner)
+            self.write('checked.json', {'a': 1, 'b': 2, 'c': 3})
+            args = mock.Mock(instance='81', since='2027-01-14', target='ref', build='solver', scores=self.d / 'checked.json')
+            pool.outcomes.record(pool.sets, args, '2027-01-15')
+            pool.outcomes.join(pool.sets, [owner], '2027-01-14')
+            self.assertEqual(owner['outcomes']['81']['usd_per_work'], .5)
+
+    def test_outcome_prices_distinct_results_against_the_revised_whole_rental(self):
+        for day, amount in ((14, .2), (15, .4)):
+            self.write(f'charges-2027-01-{day}-first.json', {
+                'success': True, 'total': 1, 'count': 1, 'results': [
+                    {'source': 'instance-81', 'type': 'instance', 'amount': amount,
+                     'metadata': {'label': f'owner=ended;expires={NOW - 120}'}}]})
+        data = self.d / 'checked.json'
+        args = ('outcome', '81', '--since', '2027-01-14', '--target', 'ref1', '--build', 'rev1', str(data))
+
+        def outcome(days):
+            p = self.run_cli('ls', '--venue', 'vast', '--days', str(days), '--json')
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)['usage']['venues']['vast']['owners'][0]['outcomes']['81']
+
+        self.write(data.name, {'a': 2, 'b': 0})
+        for _ in range(2):
+            p = self.run_cli(*args)
+            self.assertEqual(p.returncode, 0, p.stderr)
+        for bad in ({'a': True}, {'a': -1}, {'a': float('nan')}, {'a': 1e308, 'b': 1e308}, {}):
+            self.write(data.name, bad)
+            self.assertEqual(self.run_cli(*args).returncode, 2)
+        self.assertIsNone(outcome(1)['usd_per_work'])  # truncated bill
+        full = outcome(2)
+        self.assertEqual((full['cases'], full['work'], full['usd_per_work']), (2, 2, .3))
+        self.assertEqual((full['target'], full['build'], full['source']), ('ref1', 'rev1', 'local'))
+        day = self.d / 'charges-2027-01-15-first.json'
+        row = json.loads(day.read_text())
+        row['results'][0]['amount'] = .6
+        self.write(day.name, row)
+        self.assertEqual(outcome(2)['usd_per_work'], .4)
+        self.write(data.name, {'a': 0, 'b': 0})  # corrected local snapshot, not another trial
+        self.assertEqual(self.run_cli(*args).returncode, 0)
+        self.assertIsNone(outcome(2)['usd_per_work'])
+        self.assertIn('no gain', self.run_cli('ls', '--venue', 'vast', '--days', '2').stdout)
+        self.assertFalse(self.destroy_calls())
+
     def test_one_venue_failing_still_prints_the_other(self):
         p = self.run_cli("ls", "--json", env={"FAKE_VAST_FAIL": "instances"})
         self.assertEqual(p.returncode, 1)
@@ -2753,10 +2829,11 @@ class Split(unittest.TestCase):
         path.write_text('#!/bin/sh\nset -eu\n' + body + '\n')
         path.chmod(0o755)
 
-    def trial(self, out='result', rc=0, width=2):
+    def trial(self, out='result', rc=0, width=2, extra=()):
         p = subprocess.run([str(CLI), 'split', 'cases', '--cores', '4', '--split', str(width), '--out', out,
-                            '--hourly', '3.6', '--check', './check', '--json', '--', './solve', '{}'],
-                           cwd=self.root, capture_output=True, text=True, timeout=20, check=False)
+                            '--hourly', '3.6', '--check', './check', '--json', *extra, '--', './solve', '{}'],
+                           cwd=self.root, env=dict(os.environ, XDG_STATE_HOME=str(self.root / 'state')),
+                           capture_output=True, text=True, timeout=20, check=False)
         self.assertEqual(p.returncode, rc, p.stderr)
         if rc != 2:
             report = json.loads((self.root / out / 'report.json').read_text())
@@ -2773,6 +2850,70 @@ class Split(unittest.TestCase):
             self.assertEqual((self.root / 'result' / row['path'] / 'value').read_text(), f'{i}:2')
         self.assertEqual(len(list((self.root / 'result').glob('*/*/value'))), 14)
         self.trial(rc=2)  # never overwrite an existing run
+
+    def test_memory_requires_fresh_gain_and_expires_on_a_changed_checker(self):
+        self.script('check', 'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; elif test -f hard; then echo 0; else echo 10; fi')
+        first = self.trial()
+        self.assertEqual(len(first['pairs']), 2)
+        warm = self.trial('warm')
+        self.assertEqual((warm['parallel'], len(warm['pairs']), len(warm['attempts'])), (2, 1, 12))
+        self.assertEqual(warm['prior'], 'split')
+        (self.root / 'hard').touch()
+        loss = self.trial('loss')
+        self.assertEqual((loss['parallel'], loss['work']), (1, 10))
+        (self.root / 'hard').unlink()
+        self.assertEqual(len(self.trial('reset')['pairs']), 2)
+        self.script('check', 'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; else echo 11; fi')
+        self.assertEqual(len(self.trial('new')['pairs']), 2)
+
+    def test_no_gain_redirects_to_a_supplied_solver_and_validates_it_twice(self):
+        self.script('check', 'if test -f "$OUT/found"; then echo 1; else echo 0; fi')
+        self.script('other', 'touch "$OUT/found"')
+        alt = ('--challenger', './other')
+        result = self.trial(extra=alt)
+        self.assertEqual((result['work'], result['parallel'], result['selected']), (10, 2, 'challenger'))
+        self.assertTrue(all(row['path'].startswith('challenger/') for row in result['best']))
+        self.assertEqual(sum('challenger' in p for p in result['pairs']), 2)
+        self.assertTrue((self.root / 'result/split/0/value').exists())
+        self.assertTrue((self.root / 'result/control/0/value').exists())
+        warm = self.trial('warm', extra=alt)
+        self.assertEqual((warm['prior'], warm['selected']), (None, 'challenger'))
+        self.assertEqual(len(warm['pairs']), 2)  # zero baseline: no shortcut
+        self.assertTrue((self.root / 'warm/split/0/value').exists())
+        self.script('other', 'if [ "$1" -ge 2 ]; then exit 1; fi; touch "$OUT/found"')
+        failed = self.trial('failed', extra=alt)
+        self.assertEqual((failed['selected'], failed['work']), ('control', 2))
+        self.assertEqual(len([a for a in failed['attempts'] if a['threads'] == 4]), 10)
+        self.assertTrue(failed['complete'])
+
+    def test_recovery_in_the_second_group_also_stops_a_challenger(self):
+        self.script('check', '''if test -f "$OUT/found"; then echo 1
+        elif test "$1" -ge 2 && test "$OMP_NUM_THREADS" = 2; then echo 10
+        else echo 0; fi''')
+        self.script('other', 'touch "$OUT/found"')
+        result = self.trial(extra=('--challenger', './other'))
+        self.assertEqual((result['selected'], result['work']), ('control', 22))
+        self.assertEqual(len([a for a in result['attempts'] if a['threads'] == 4]), 10)
+
+    def test_a_former_challenger_cannot_skip_a_recovered_split(self):
+        self.script('check', '''if test -f "$OUT/found"; then echo 1
+        elif test -f recovered && test "$OMP_NUM_THREADS" = 2; then echo 10
+        else echo 0; fi''')
+        self.script('other', 'touch "$OUT/found"')
+        alt = ('--challenger', './other')
+        self.assertEqual(self.trial(extra=alt)['selected'], 'challenger')
+        (self.root / 'recovered').touch()
+        result = self.trial('changed', extra=alt)
+        self.assertNotEqual(result['selected'], 'challenger')
+        self.assertEqual(result['pairs'][0]['split']['work'], 20)
+        self.assertFalse((self.root / 'changed/challenger').exists())
+
+    def test_no_signal_never_means_free_progress(self):
+        self.script('check', 'echo 0')
+        r = self.trial()
+        self.assertEqual((r['selected'], r['work'], r['plateau']), ('control', 0, True))
+        self.assertIsNone(r['estimated_usd_per_work'])
+        self.assertEqual(len(r['best']), 10)
 
     def test_a_bad_second_block_does_not_select_the_split_or_discard_the_first(self):
         self.script('check', 'if [ "$OMP_NUM_THREADS" = 4 ]; then echo 1; elif [ "$1" -lt 2 ]; then echo 20; else echo 0; fi')

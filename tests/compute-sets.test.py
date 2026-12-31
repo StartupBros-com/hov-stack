@@ -370,6 +370,37 @@ class Sets(unittest.TestCase):
         self.assertEqual(len(list((folder / 'split').glob('*/*/log'))), 14)
         self.assertFalse((kit / '.pool-split.py').exists())
         self.assertEqual(self.world()['machines'], {})
+        record, = (self.dir / 'state/compute-pool/outcomes').glob('*.json')
+        saved = json.loads(record.read_text())
+        self.assertEqual((saved['source'], saved['cases'], saved['work']), ('worker', 10, 100))
+        self.assertIn(record.stem, {str(c[3]) for c in self.calls('destroy', 'instance')})
+        self.assertEqual(saved['build'], report['build'])
+        self.cli('each', 'again', 'batches', *args)
+        _, repeat = self.results('again-out')['cases']
+        replay = json.loads((repeat / 'split/report.json').read_text())
+        self.assertEqual((replay['prior'], len(replay['pairs']), replay['work']), ('split', 1, 100))
+        other = self.dir / 'state/compute-pool/sets/extra/escape'
+        other.parent.mkdir(parents=True)
+        shutil.copy2(kit / 'verify', other)
+        self.cli('each', 'extra', 'batches', '--challenger', '../escape', *args, ok=2)
+        self.assertEqual(len(self.calls('create', 'instance')), 2)
+
+    def test_missing_history_store_cannot_lose_a_billed_result(self):
+        self.world(offers=[cpu(1, 4, .1)])
+        state = self.dir / 'state/compute-pool'
+        state.mkdir(parents=True, exist_ok=True)
+        (state / 'trials').touch()  # the optional cache cannot create its directory
+        kit = self.dir / 'work/kit'
+        kit.mkdir()
+        (kit.parent / 'batches').write_text('cases\n')
+        (kit / 'cases').write_text(''.join(f'{n}\n' for n in range(8)))
+        (kit / 'verify').write_text('#!/bin/sh\nif [ "$OMP_NUM_THREADS" = 2 ]; then echo 10; else echo 1; fi\n')
+        (kit / 'verify').chmod(0o755)
+        self.cli('each', 's', 'batches', '--kit', 'kit', '--cores', '4', '--per', '4cores', '--split', '2',
+                 '--check', './verify', '--', 'true')
+        self.assertEqual(self.results()['cases'][0], '0')
+        records = [json.loads(p.read_text()) for p in (state / 'outcomes').glob('*.json')]
+        self.assertEqual([(r['source'], r['work']) for r in records], [('worker', 80)])
 
     def test_split_requires_a_whole_share_and_keeps_interrupted_output(self):
         self.world(offers=[cpu(1, 4, .08) | {"really": 3.999}, cpu(2, 4, .11)])
@@ -1341,7 +1372,10 @@ mem.write_text("".join(u + " " for u, _, _ in r["done"]))
         subprocess.run([self.dir / "bin/vastai", "stop", "instance", iid], env=self.env, check=True)
         self.until(lambda: self.having("cut"), "cut")
         path = self.dir / "state/compute-pool/sets/s/spec.json"
-        path.write_text(json.dumps({**json.loads(path.read_text()), "until": time.time() - 1}))
+        # The live keeper reads without a lock; publish a whole spec just like the CLI.
+        expired = path.with_suffix('.expired')
+        expired.write_text(json.dumps({**json.loads(path.read_text()), "until": time.time() - 1}))
+        expired.replace(path)
         self.until(lambda: self.state()["state"] == "timeout", "its time over")
         self.assertEqual(list(self.world()["machines"]), [iid])
         self.cli("down", "s")
@@ -1584,6 +1618,30 @@ class DeadMan(unittest.TestCase):
 
 
 class Room(unittest.TestCase):
+    def test_reusing_a_finished_name_lets_the_old_keeper_leave(self):
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / 'bin'))
+        import compute_pool
+        sets = compute_pool.sets
+        with tempfile.TemporaryDirectory(prefix='room-') as folder, mock.patch.dict(os.environ, {'XDG_STATE_HOME': folder}):
+            home = sets.Home('s')
+            with sets.held(home.dir / 'keeper.lock') as keeper:
+                sets.write_json(home.dir / 'spec.json', {'asked': 1})
+                sets.write_json(home.dir / 'state.json', {'asked': 1, 'state': 'succeeded', 'machines': {}})
+
+                def retire(_):  # keep() takes spec.lock before releasing keeper.lock
+                    with sets.held(home.dir / 'spec.lock', wait=False) as spec:
+                        self.assertTrue(spec, 'begin is waiting for the keeper with its exit lock held')
+                        fcntl.flock(keeper, fcntl.LOCK_UN)
+
+                change = mock.Mock(return_value=({'asked': 2}, True, []))
+                with mock.patch.object(sets.time, 'sleep', retire), mock.patch.object(sets, 'wake_keeper') as wake:
+                    sets.begin('s', change)
+                change.assert_called_once()
+                wake.assert_called_once_with('s')
+                self.assertEqual(home.spec()['asked'], 2)
+                self.assertFalse(home.state())
+
     def test_what_one_keeper_asks_for_is_taken_for_the_others(self):
         from unittest import mock
         sys.path.insert(0, str(ROOT / "bin"))
