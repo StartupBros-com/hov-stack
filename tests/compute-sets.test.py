@@ -419,31 +419,34 @@ class Sets(unittest.TestCase):
         self.assertEqual(self.state()["machines"], {})
 
     def test_measured_capacity_survives_new_offer_ids_but_not_new_shapes(self):
-        first = cpu(1, 8, .08) | {'really': 2.56}
-        other = cpu(2, 8, .11)
+        # The real runner also observes process affinity. Four CPUs fit the CI runner.
+        first = cpu(1, 4, .08) | {'really': 1.28}
+        other = cpu(2, 4, .11)
         self.world(offers=[first, other])
-        args = [self.units(1), '--cores', '8', '--at-least', '8', '--per', '1cores', '--', 'true']
+        args = [self.units(1), '--cores', '4', '--at-least', '4', '--per', '1cores', '--', 'true']
         self.cli('each', 'first', *args)
         self.world(offers=[first | {'id': 3}, other])
         self.cli('each', 'second', *args)
         self.assertEqual([c[3] for c in self.calls('create', 'instance')], ['1', '2', '2'])
-        quotes = json.loads(self.cli('prices', '--venue', 'vast', '--cores', '2', '--json'))
+        quotes = json.loads(self.cli('prices', '--venue', 'vast', '--cores', '1', '--json'))
         rows = [r for r in quotes['rows'] if r['tier'] == 'on-demand']
         self.assertEqual([r['offer'] for r in rows], ['2', '3'])
-        self.assertAlmostEqual(rows[1]['observed_cores'], 2.56)
-        self.assertEqual(rows[1]['usd_per_thread_hour'], .03125)
-        text = self.cli('prices', '--venue', 'vast', '--cores', '8', '--duration', '1h')
-        self.assertIn('last quota 2.56', text)
-        self.assertLess(text.index('offer 2'), text.index('offer 3'))
-        self.world(offers=[cpu(4, 9, .08) | {'machine_id': first['machine_id']}, other])
+        self.assertAlmostEqual(rows[1]['observed_cores'], 1.28)
+        self.assertEqual(rows[1]['usd_per_thread_hour'], .0625)
+        self.assertFalse(rows[1]['below_request'])
+        text = self.cli('prices', '--venue', 'vast', '--cores', '4', '--duration', '1h')
+        self.assertIn('last quota 1.28', text)
+        self.assertEqual(text.count('BELOW REQUEST'), 1, text)
+        self.assertLess(text.index('offer 2'), text.index('offer 3'), text)
+        self.world(offers=[cpu(4, 5, .08) | {'machine_id': first['machine_id']}, other])
         self.cli('each', 'third', *args)
         self.assertEqual(self.calls('create', 'instance')[-1][3], '4')
 
     def test_price_the_slots_the_work_can_fill_after_a_quota_reading(self):
-        short = cpu(1, 8, .08) | {'really': 7.9}
-        whole = cpu(2, 8, .11)
+        short = cpu(1, 4, .08) | {'really': 3.95}
+        whole = cpu(2, 4, .11)
         self.world(offers=[short, whole])
-        args = [self.units(3), '--cores', '8', '--at-least', '8', '--per', '4cores', '--', 'true']
+        args = [self.units(3), '--cores', '4', '--at-least', '4', '--per', '2cores', '--', 'true']
         self.cli('each', 'cold', *args)
         self.world(offers=[short | {'id': 3}, whole])
         self.cli('each', 'warm', *args)
