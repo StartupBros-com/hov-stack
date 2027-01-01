@@ -23,11 +23,12 @@ machine can see what it would have to copy.
       hold that quotes neither a rule with its link nor the operator's dated words
       against filing it.
   record.py held <root> <name> [<name> ...]
-      May a job that files by itself send this entry? Exits 0 when no `held:` line in
-      BOARD.md names it, with or without its file extension. Exits 1 when one does, and
-      when BOARD.md cannot be read or has no `held:` line: file only on 0. Give every name
-      the board may use for the entry (its file, its score). Run it right before the
-      upload, so that ruling an entry out on the board stops a job set up days earlier.
+      May a job that files by itself send this entry? Exits 0 when nothing BOARD.md says
+      is held names it, with or without its file extension. Exits 1 when something does or
+      everything is held, and when BOARD.md cannot be read or has no `held:` line: file
+      only on 0. It knows an entry by the names it is given, so give every name the board
+      may use (its file, its score, "entry 7"). Run it right before the upload, so that
+      ruling an entry out on the board stops a job set up days earlier.
   record.py list <checkout>
       Print the campaigns that exist on the checkout's remote.
   record.py try <root> <candidate> [--line <name>] [--parent <id>] [--scorer <name>]
@@ -1493,27 +1494,65 @@ def board_reminders(root) -> list[str]:
     return lines
 
 
+# A line about holds: `held:`, `## Held`, `Held back: x`, `held (operator, Jan 1): x`, a table's `| held | why |`.
+HELD_LINE = re.compile(r"[>*_`#|+\- \t]{0,6}held(?:[- ]back)?\b(?!-)", re.I)
+# What ends it: the board's next `key:` line, plain or bold, or another heading. A bullet never does.
+NEXT_KEY = re.compile(r"[*_]{0,3}([a-z][a-z ]{0,20})[*_]{0,3}:|#{1,6}\s")
+PACKED = {".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".tar", ".csv", ".json", ".jsonl", ".txt", ".parquet", ".npz"}
+
+
+def held_lines(board: str) -> list[str]:
+    """Every line of a board that may say what is held, past blank lines, loose bullets and wrapped text.
+
+    `board_entries` reads the tidy form and stops at the first line out of place, which is right for
+    a reminder. Here a line missed is an entry filed against a ruling, so this reads on until the
+    board plainly turns to something else.
+    """
+    lines, inside = [], False
+    for line in board.splitlines():
+        following = NEXT_KEY.match(line)
+        if HELD_LINE.match(line) and (not inside or line[:1] not in (" ", "\t")):
+            inside = True
+        elif inside and following:
+            inside = False
+            lines.append(following.group(1) or "")  # "oracle: why" on a line of its own may be a held entry's name
+        if inside:
+            lines.append(line.strip())
+    return lines
+
+
+def entry_pattern(name: str):
+    """Matches an entry's file name on a board, with or without what it is packed in."""
+    word = os.path.basename(os.path.normpath(name.strip()))
+    known = {word}
+    while True:
+        word, ending = os.path.splitext(word)
+        known.add(word)
+        if not ending or os.path.splitext(word)[1].lower() not in PACKED:
+            break
+    # Whole names only: weave7r is not weave7gr, 8 is not 8.5, and run-1 is not run-12 or run-1-b.
+    return re.compile(r"(?<![\w-])(?<!\d\.)(?:%s)(?![\w-])(?!\.\d)"
+                      % "|".join(re.escape(each) for each in sorted(known, key=len, reverse=True)), re.I)
+
+
 def holds_naming(board: str, names) -> list[tuple[str, str]]:
-    """Each (name, hold) where a `held:` entry names one of these entries, by file name or without its extension.
+    """Each (name, line) where the board's words on holds name one of these entries, or hold everything.
 
     Any mention counts, even "none, but not weave2r" or "weave8r replaced it": a job that stops by
     mistake says why and can be run again, and an entry filed by mistake cannot be taken back.
     """
+    everything = [hold for hold in board_entries(board, "held") if re.match(r"(?:all|any|every)(?:thing)?\b", hold, re.I)]
+    lines = [line.replace("\\", "") for line in held_lines(board)]  # my\_entry is how markdown writes my_entry
     found = []
     for name in names:
-        base = os.path.basename(name.strip().rstrip("/"))
-        stem = os.path.splitext(base)[0]
-        known = {base, stem, stem[:-4] if stem.lower().endswith(".tar") else stem}
-        # Whole names only: weave7r is not weave7gr, 8 is not 8.5, and run-1 is not run-12 or run-1-b.
-        pattern = re.compile(r"(?<![\w-])(?<!\d\.)(?:%s)(?![\w-])(?!\.\d)"
-                             % "|".join(re.escape(word) for word in sorted(known, key=len, reverse=True)), re.I)
-        found.extend((name, hold) for hold in board_entries(board, "held") if pattern.search(hold))
+        pattern = entry_pattern(name)
+        found.extend((name, line) for line in everything + [line for line in lines if pattern.search(line)])
     return found
 
 
 def cmd_held(args) -> int:
     path = os.path.join(os.path.abspath(args.root), "BOARD.md")
-    if not all(name.strip().strip("/") for name in args.names):
+    if not all(name.strip().strip("/.") for name in args.names):
         raise RecordError("an entry's name is empty, so nothing was checked: do not file")
     try:
         with open(path, encoding="utf-8-sig", errors="replace") as handle:
@@ -1524,12 +1563,12 @@ def cmd_held(args) -> int:
         raise RecordError("%s has no `held:` line, so nothing says this entry may go in: do not file. "
                           "Write `held: none` when nothing is held" % path)
     found = holds_naming(board, args.names)
-    for name, hold in found:
-        print("held: %s is named in the `held:` line of %s: %s" % (name, path, hold))
+    for name, line in found:
+        print("held: %s, by %s: %s" % (name, path, line))
     if found:
-        print("do not file it. Once the reason is settled, take the name out of that line and run this again")
+        print("do not file it. Once the reason is settled, take the name out of what BOARD.md says is held and run this again")
         return 1
-    print("not held: no `held:` line of %s names %s" % (path, ", ".join(args.names)))
+    print("not held: nothing %s says is held names %s" % (path, ", ".join(args.names)))
     return 0
 
 

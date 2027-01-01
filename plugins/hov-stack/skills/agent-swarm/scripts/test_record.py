@@ -241,6 +241,26 @@ class OpenAndSync(RecordCase):
         self.write(root, "BOARD.md", "held: none yet, but not weave2r\n")
         self.record("held", root, "weave2r.zip", expect=1)
 
+    def test_held_reads_every_way_a_board_says_it(self):
+        record = load_module()
+        held = ("held: `weave6r`: rule,\n`weave2r`: rule", "held: `weave6r`: rule\n- `weave2r`: rule",
+                "held:\n- `weave6r`\n  wrapped\n`weave2r`: too", "held: these two\n\n- `weave2r`",
+                "held: `weave6r`\n\n  - `weave2r`", "held:\n- oracle: rule\n\n- `weave2r`", "held: none\n+ weave2r",
+                "held: none\n\n## Held\n\n- weave2r", "held: none\n\nHeld back: weave2r", "held: none\nheld-back: weave2r",
+                "held: none\n\nheld (operator, Jan 1): weave2r", "held: none\n\n| held | why |\n|---|---|\n| weave2r | rule |",
+                "held: none\nnext: x\nheld: weave2r", "**Held:** weave2r", "held: x\r\n- weave2r\r\n",
+                "held: everything until the operator answers", "held: all weave entries", "held:\n- anything with test averages")
+        for board in held:
+            self.assertTrue(record.holds_naming(board, ["weave2r.zip"]), board)
+        for board in ("held: none\npublic: weave2r", "held: none\n**next:** file weave2r", "held: none\n**next**: file weave2r",
+                      "held: none\n\n## Next\n- weave2r", "ours: weave2r\nheld: none\n", "| held-behind-rivals | x |\nweave2r\nheld: none",
+                      "target: held by us with weave2r\nheld: none", "held: weave2r-b, 1weave2r, weave2r_old, small change"):
+            self.assertFalse(record.holds_naming(board, ["weave2r.zip"]), board)
+        for name, hold in (("sub.csv.zip", "sub"), ("sub.csv.gz", "sub.csv"), ("pack.tar.gz", "pack"), ("out/weave2r/.", "weave2r"),
+                           ("my_entry.zip", "my\\_entry"), ("oracle.zip", "`weave6r`\noracle: rule"), ("a+b (2).zip", "a+b (2)")):
+            self.assertTrue(record.holds_naming("held: %s\n" % hold, [name]), name)
+        self.assertFalse(record.holds_naming("held: run\n", ["run.v2.zip"]))
+
     def test_sync_asks_for_the_leaders_hours_and_how_they_work(self):
         self.open_a()
         rest = "public: none\nheld: none\n"
