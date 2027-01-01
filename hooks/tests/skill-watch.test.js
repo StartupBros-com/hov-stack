@@ -88,6 +88,137 @@ test('skill-watch: silent for a subagent, a Skill call, the chat\'s own edit, an
   assert.ok(w.step({ tool_name: 'Read', tool_input: { file_path: path.join(dir, 'SKILL.md'), limit: 1 } }).endsWith('- old\n+ newer'), 'a read may be of one line');
 });
 
+test('skill-watch: a skill with named arguments gets a read reminder once per edit', (t) => {
+  const w = world(t);
+  const dir = w.skill('');
+  const file = path.join(dir, 'SKILL.md');
+  const write = (verb) => fs.writeFileSync(file, `---\nname: probe\narguments: [issue]\n---\n\n${verb} $issue\n`);
+  write('fix');
+  w.log(load(dir, 'fix 713\n'));
+  assert.equal(w.step(), null, 'no comparison with a filled-in argument');
+  assert.equal(w.prompt('go on'), null);
+  write('inspect');
+  const note = w.prompt('go on');
+  assert.match(note, /^What this context says of these skills may be old: \/probe \(.*Read the file/);
+  assert.ok(note.includes(file));
+  assert.doesNotMatch(note, /713|inspect|\$issue/);
+  assert.equal(w.step(), null, 'already told');
+  write('review');
+  assert.equal(w.step(), note, 'a new fingerprint prompts another read');
+  write('resolve');
+  assert.equal(w.step({ tool_name: 'Edit', tool_input: { file_path: file } }), null);
+  assert.equal(w.step(), null, 'its own edit is not told later');
+});
+
+test('skill-watch: dropping arguments does not turn a filled-in copy into a diff', (t) => {
+  const w = world(t);
+  const dir = w.skill('');
+  const file = path.join(dir, 'SKILL.md');
+  fs.writeFileSync(file, '---\narguments: [issue]\n---\nfix $issue\n');
+  w.log(load(dir, 'fix 713\n'));
+  assert.equal(w.step(), null);
+  assert.equal(w.compacted(), null);
+  w.skill('inspect the next issue\n');
+  for (const note of [w.step(), w.compacted()]) {
+    assert.ok(note.includes(file));
+    assert.doesNotMatch(note, /713|inspect/);
+  }
+  w.log(boundary, toReplay(dir, 'fix 713\n'));
+  const replay = w.call();
+  assert.ok(replay.includes(file));
+  assert.doesNotMatch(replay, /713|inspect/);
+});
+
+test('skill-watch: a named skill keeps its baseline across a plugin update and rollback', (t) => {
+  const w = world(t);
+  const root = (v) => path.join(w.root, 'plugins', 'cache', 'market', 'pack', v);
+  const install = (v) => fs.writeFileSync(path.join(w.root, 'plugins', 'installed_plugins.json'), JSON.stringify({ plugins: { 'pack@market': [{ installPath: root(v) }] } }));
+  const make = (v, verb) => {
+    const dir = w.skill('', 'probe', path.join(root(v), 'skills', 'probe'));
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\narguments: [issue]\n---\n${verb} $issue\n`);
+    return dir;
+  };
+  const old = make('1.0.0', 'fix');
+  install('1.0.0');
+  w.log(load(old, 'fix 713\n'));
+  assert.equal(w.step(), null);
+  const next = make('1.1.0', 'inspect');
+  install('1.1.0');
+  const note = w.step();
+  assert.ok(note.includes(next));
+  assert.doesNotMatch(note, /713|inspect/);
+  assert.equal(w.step(), null);
+  install('1.0.0');
+  assert.ok(w.step().includes(old));
+  assert.equal(w.step(), null);
+  const same = make('1.2.0', 'fix');
+  install('1.2.0');
+  assert.ok(w.step().includes(same), 'even the same text now refers to a different folder');
+  assert.equal(w.step(), null);
+});
+
+test('skill-watch: a real load resets the named baseline, a replay does not', (t) => {
+  const w = world(t);
+  const dir = w.skill('');
+  const file = path.join(dir, 'SKILL.md');
+  const write = (v) => fs.writeFileSync(file, `---\narguments: [issue]\n---\n${v} $issue\n`);
+  write('fix');
+  w.log(load(dir, 'fix 713\n'));
+  assert.equal(w.step(), null);
+  write('inspect');
+  assert.ok(w.compacted().includes(file));
+  assert.equal(w.step(), null, 'compaction already told it');
+  w.log({ ...load(dir, 'inspect 713\n'), sourceToolUseID: 'c1' });
+  assert.equal(w.step(), null, 'the second Skill call read the current file');
+  assert.equal(w.compacted(), null);
+  write('fix');
+  w.log(boundary, toReplay(dir, 'inspect 713\n'));
+  assert.ok(w.call().includes(file), 'the replay of inspect is old after rollback');
+  w.log(boundary, toReplay(dir, 'inspect 713\n'), load(dir, 'inspect 713\n', '(Reload of /probe: nothing was run.)\n\n'));
+  assert.equal(w.step(), null, 'the replay already told it');
+  w.skill('plain\n');
+  assert.doesNotMatch(w.step(), /713|plain/);
+  w.log({ ...load(dir, 'plain\n'), sourceToolUseID: 'c2' });
+  assert.equal(w.step(), null);
+  w.skill('new\n');
+  assert.match(w.step(), /- plain\n\+ new/);
+});
+
+test('skill-watch: a new load can lose its argument header before its first check', (t) => {
+  const w = world(t);
+  const dir = w.skill('');
+  const file = path.join(dir, 'SKILL.md');
+  fs.writeFileSync(file, '---\narguments: [issue]\n---\nfix $issue\n');
+  w.log(load(dir, 'fix 713\n'));
+  assert.equal(w.step(), null);
+  w.log({ ...load(dir, 'fix 919\n'), sourceToolUseID: 'c1' });
+  w.skill('fix $1\n');
+  assert.doesNotMatch(w.step(), /919|\$1/);
+  w.skill('plain\n');
+  const note = w.step();
+  assert.ok(note.includes(file));
+  assert.doesNotMatch(note, /919|plain/);
+  assert.equal(w.step(), null);
+});
+
+test('skill-watch: compaction can see a new load before the next step', (t) => {
+  const w = world(t);
+  const dir = w.skill('');
+  const file = path.join(dir, 'SKILL.md');
+  const write = (v) => fs.writeFileSync(file, `---\narguments: [issue]\n---\n${v} $issue\n`);
+  write('fix');
+  w.log(load(dir, 'fix 713\n'));
+  assert.equal(w.step(), null);
+  write('inspect');
+  w.log({ ...load(dir, 'inspect 713\n'), sourceToolUseID: 'c1' });
+  assert.equal(w.compacted(), null);
+  write('fix');
+  w.log(boundary, toReplay(dir, 'inspect 713\n'));
+  const replay = w.call();
+  assert.ok(replay.includes(file));
+  assert.doesNotMatch(replay, /713|inspect/);
+});
+
 test('skill-watch: a later note withdraws an earlier one, and what cannot be compared is not called the same', (t) => {
   const w = world(t);
   const dir = w.skill('# Probe\n\na\nb\nalways use --force\n');

@@ -29,6 +29,7 @@ If you installed the whole harness with `./setup` and let it write your `setting
 ## What it does
 
 - **While a chat is using a skill:** after each step and at each prompt it checks whether the file of a loaded skill is newer. If it is, the chat gets the changed lines, once for each edit.
+- **For a skill with named arguments:** the first check records a fingerprint of the file. A later edit prompts the chat to read the file again. The chat already has the argument values filled in, so the reminder leaves out the changed lines.
 - **After a compaction:** it does the same for every skill the chat had loaded, and again if the chat is handed the old text on a reload.
 - **When a lot changed:** it gives the path of the file and asks the chat to read it, instead of pasting everything.
 - **When a skill's plugin is updated:** it points the chat at the installed version.

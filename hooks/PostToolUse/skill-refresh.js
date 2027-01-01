@@ -37,7 +37,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
-const { updateState } = require('../lib/session-state');
+const { loadState, updateState } = require('../lib/session-state');
 const { readStdinCapped, DEFAULT_MAX_STDIN_CHARS } = require('../lib/stdin-read');
 const { writeHookOutput } = require('../lib/hook-output');
 
@@ -183,7 +183,8 @@ function copies(lines) {
       const c = r.message.content;
       for (const x of Array.isArray(c) ? c : [{ text: c }]) {
         const p = parsed(x && x.text);
-        if (p) found.push({ ...p, load: true, call: r.sourceToolUseID });
+        if (p) found.push({ ...p, load: true, call: r.sourceToolUseID,
+          loadId: x.text.startsWith(BASE) ? r.uuid || r.sourceToolUseID : undefined });
       }
     }
   }
@@ -308,9 +309,9 @@ function diff(a, b) {
 }
 
 /** How the file differs from the copy a chat holds: null when it does not, undefined when that cannot be told. `lines` is null when they are not to be shown. */
-function change(copy, cwd) {
+function change(copy, cwd, watch = false) {
   try {
-    return compare(copy, cwd);
+    return compare(copy, cwd, watch);
   } catch (e) {
     if (e !== LATE) throw e;
     const now = currentDir(copy.dir, cwd);
@@ -318,7 +319,7 @@ function change(copy, cwd) {
   }
 }
 
-function compare(copy, cwd) {
+function compare(copy, cwd, watch) {
   if (Date.now() > until) throw LATE;
   const now = currentDir(copy.dir, cwd);
   const file = path.join(now.dir, 'SKILL.md');
@@ -332,8 +333,10 @@ function compare(copy, cwd) {
     return undefined;
   }
   const [head] = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text) || [''];
-  if (/^arguments:/m.test(head)) return undefined; // it names its own placeholders
+  // Only the watch can compare successive files. The transcript has the values of the named arguments.
+  if (/^arguments:/m.test(head)) return watch ? { file, named: true } : undefined;
   text = text.slice(head.length);
+  if (watch === 'baseline') return text.trim() === copy.body.trim() ? null : undefined;
   // On Windows the folder may be filled in with the other slash, so both sides get the same one.
   const slashed = copy.dir.replaceAll('\\', '/');
   text = text.replaceAll('${CLAUDE_SKILL_DIR}', slashed);
@@ -370,6 +373,47 @@ const print = (dir) => {
   }
 };
 
+// Follow the copy's original folder across plugin updates. Even if a later edit drops
+// `arguments:`, a diff against the transcript could still repeat the filled-in values.
+const namedKey = (copy) => `named:${copy.dir}`;
+const watched = (sid) => SESSION_ID.test(sid || '') ? loadState(stateDir(), sid).state : {};
+
+const version = (dir, hash) => `${dir}:${hash}`;
+const reloaded = (copy, prior) => prior && copy.loadId && copy.loadId !== prior.loadId;
+
+// A real load can restore ordinary diffs only when the new copy matches the plain file.
+// Otherwise the header could have disappeared between the load and our first look.
+function newBaseline(copy, cwd, state, dir, current) {
+  const key = namedKey(copy);
+  if (!reloaded(copy, state[key])) return;
+  const is = change(copy, cwd, 'baseline');
+  delete state[dir];
+  if (is === null) delete state[key];
+  else {
+    const first = is?.named && copy.dir === dir ? current : undefined;
+    state[key] = { loadId: copy.loadId, first, last: first };
+  }
+}
+
+function onReplay(copy, cwd, state, sid) {
+  const key = namedKey(copy);
+  if (!state[key]) return change(copy, cwd);
+  const { dir } = currentDir(copy.dir, cwd);
+  const hash = print(dir);
+  if (!hash) return null;
+  const current = version(dir, hash);
+  if (reloaded(copy, state[key])) {
+    // Compaction can be the first observer of a load. Its saved copy has no load id.
+    updateState(stateDir(), sid, { reapOlderThanMs: KEEP_MS, requireLock: true }, (live) => {
+      newBaseline(copy, cwd, live, dir, current);
+      state[key] = live[key];
+      return live;
+    });
+  }
+  if (!state[key] || state[key].first === current) return null;
+  return { dir, file: path.join(dir, 'SKILL.md'), named: true, key, last: current };
+}
+
 /** Look again at the next step: a skill was loaded, or a compaction changed what the chat holds. */
 function lookAgain(sid) {
   if (!SESSION_ID.test(sid || '')) return;
@@ -377,9 +421,18 @@ function lookAgain(sid) {
   fs.writeFileSync(path.join(stateDir(), `${sid}.new`), '');
 }
 
-/** Note that the chat has been told of these versions, {home: print}. */
-function told(sid, prints) {
-  if (SESSION_ID.test(sid || '')) updateState(stateDir(), sid, { reapOlderThanMs: KEEP_MS, requireLock: true }, (state) => ({ ...state, ...prints }));
+/** Remember which versions the chat heard about without changing the baseline of the loaded text. */
+function told(sid, changes) {
+  if (!SESSION_ID.test(sid || '')) return;
+  updateState(stateDir(), sid, { reapOlderThanMs: KEEP_MS, requireLock: true }, (state) => {
+    for (const is of changes) {
+      if (is.late) continue;
+      if (is.named) {
+        if (state[is.key]) state[is.key].last = is.last;
+      } else state[is.dir] = print(is.dir);
+    }
+    return state;
+  });
 }
 
 /** The latest text of each skill in context, by the folder where the skill lives now. */
@@ -402,7 +455,7 @@ function notes(changed, used = 0) {
   const long = [];
   const unsure = [];
   for (const c of changed) {
-    if (c.unsure || c.is.late) {
+    if (c.unsure || c.is.late || c.is.named) {
       unsure.push(where(c));
       continue;
     }
@@ -449,8 +502,18 @@ function atStep(file, input) {
       files.add(skill).add(dir).add(path.dirname(dir));
       if (/[\\/]plugins[\\/]cache[\\/]/.test(dir)) files.add(pluginList());
       const now = print(dir);
-      if (!now || state[dir] === now) continue;
-      const is = change(copy, input.cwd);
+      const key = namedKey(copy);
+      if (!now) continue;
+      const current = version(dir, now);
+      newBaseline(copy, input.cwd, state, dir, current);
+      const named = state[key];
+      if (named ? named.last === current : state[dir] === now) continue;
+      const is = named ? { file: skill, named: true } : change(copy, input.cwd, true);
+      if (is?.named) {
+        const firstLook = !named && !state[dir] && dir === copy.dir;
+        state[key] = { loadId: copy.loadId || named?.loadId, first: firstLook ? current : named?.first, last: current };
+        if (firstLook) continue; // a baseline, not evidence of a change
+      }
       const name = copy.name || path.basename(copy.dir);
       const part = copy.body.includes(CUT);
       // An earlier note may be about text that a compaction has cut since: only the file can settle that.
@@ -462,7 +525,7 @@ function atStep(file, input) {
         }
         continue;
       }
-      if (!is || !is.late) state[dir] = now;
+      if (!is?.late && !is?.named) state[dir] = now;
       // Its own edit is no news: Claude Code lets a chat edit only a file that it has read as it stands.
       const mine = /^(Edit|Write|MultiEdit)$/.test(input.tool_name) && input.tool_input && input.tool_input.file_path;
       if (!mine || real(mine) !== real(skill)) changed.push({ name, is: is || { file: skill }, part, unsure });
@@ -498,10 +561,11 @@ function atCompaction(file, cwd, sid) {
     seen += 1;
     if (found.length || seen === 2) break; // the new boundary may or may not be written yet
   }
-  const old = [...latest.values()].map((c) => ({ name: c.name || path.basename(c.dir), is: change(c, cwd), part: c.body.includes(CUT) })).filter((c) => c.is);
+  const state = watched(sid);
+  const old = [...latest.values()].map((c) => ({ name: c.name || path.basename(c.dir), is: onReplay(c, cwd, state, sid), part: c.body.includes(CUT) })).filter((c) => c.is);
   lookAgain(sid);
   if (!old.length) return null;
-  told(sid, Object.fromEntries(old.filter((c) => !c.is.late).map((c) => [c.is.dir, print(c.is.dir)])));
+  told(sid, old.map((c) => c.is));
   return notes(old).join('\n\n');
 }
 
@@ -516,10 +580,10 @@ function atLoad(file, input) {
   // Loaded again since the compaction, from whichever version of its plugin: this call read the file.
   const home = (c) => currentDir(c.dir, input.cwd).dir;
   if (found.slice(at + 1).some((c) => c.load && home(c) === home(found[at]))) return null;
-  const is = change(found[at], input.cwd);
+  const is = onReplay(found[at], input.cwd, watched(input.session_id), input.session_id);
   if (!is) return null;
-  if (!is.late) told(input.session_id, { [is.dir]: print(is.dir) });
-  if (is.late) return `The /${name} text in this reload may be an old copy. Read ${is.file} now and follow that instead.`;
+  if (!is.late) told(input.session_id, [is]);
+  if (is.late || is.named) return `The /${name} text in this reload may be an old copy. Read ${is.file} now and follow that instead.`;
   if (is.to) {
     return `The /${name} text in this reload is from version ${is.from} of its plugin, and ${is.to} is installed. `
       + `Read ${is.file} now and follow that instead. Its base directory is ${is.dir}.`;
