@@ -413,7 +413,7 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.run_("find", str(self.repo), "fix/other-work"), "")
 
     def test_find_always_shows_the_branch_of_exactly_that_name(self):
-        names = ["worktree-agent-a3fe675a86d569f65", "fix-1302-r3", *(f"verify-{n}" for n in range(190, 195))]
+        names = ["worktree-agent-a3fe675a86d569f65", "fix-1302-r3", "worktree-fix-1302-r3", *(f"verify-{n}" for n in range(190, 195))]
         for name in names:
             self.branch(name)
         self.sweep()

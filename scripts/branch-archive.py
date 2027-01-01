@@ -486,7 +486,7 @@ def find(args):
     The branch's own name always finds it. 79 of the first 368 had too few words left for the
     rule above (worktree-agent-<hex>, fix-1302-r3) or lost their place to lookalikes."""
     top = subprocess.run(["git", "-C", args.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                         capture_output=True, text=True).stdout.strip()
+                         capture_output=True, text=True, check=False).stdout.strip()
     # From a worktree too: the index has the main checkout's name.
     repo = os.path.basename(os.path.dirname(top) if top.endswith("/.git") else os.path.realpath(args.repo))
     mine, hits = words(args.name), []
@@ -494,7 +494,7 @@ def find(args):
         same = args.name in (e.branch, e.branch.removeprefix("worktree-"))
         theirs = words(e.branch)
         if e.repo == repo and (same or len(mine & theirs) >= 2 or (mine and mine == theirs)):
-            hits.append(((same, len(mine & theirs), e.date), e))
+            hits.append(((same, e.branch == args.name, len(mine & theirs), e.date), e))
     for _, e in sorted(hits, key=lambda hit: hit[0], reverse=True)[:3]:
         print(f"archived earlier, unfinished: {e.branch} ({e.date}, {e.commits} commits, session {e.session}): {e.subject}")
         print("  bring it back: git fetch", shlex.quote(os.path.join(ARCHIVE, e.bundle)),
