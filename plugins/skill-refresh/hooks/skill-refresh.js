@@ -308,9 +308,9 @@ function diff(a, b) {
 }
 
 /** How the file differs from the copy a chat holds: null when it does not, undefined when that cannot be told. `lines` is null when they are not to be shown. */
-function change(copy, cwd) {
+function change(copy, cwd, watch = false) {
   try {
-    return compare(copy, cwd);
+    return compare(copy, cwd, watch);
   } catch (e) {
     if (e !== LATE) throw e;
     const now = currentDir(copy.dir, cwd);
@@ -318,7 +318,7 @@ function change(copy, cwd) {
   }
 }
 
-function compare(copy, cwd) {
+function compare(copy, cwd, watch) {
   if (Date.now() > until) throw LATE;
   const now = currentDir(copy.dir, cwd);
   const file = path.join(now.dir, 'SKILL.md');
@@ -332,7 +332,8 @@ function compare(copy, cwd) {
     return undefined;
   }
   const [head] = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.exec(text) || [''];
-  if (/^arguments:/m.test(head)) return undefined; // it names its own placeholders
+  // Only the watch can compare successive files. The transcript has the values of the named arguments.
+  if (/^arguments:/m.test(head)) return watch ? { file, named: true } : undefined;
   text = text.slice(head.length);
   // On Windows the folder may be filled in with the other slash, so both sides get the same one.
   const slashed = copy.dir.replaceAll('\\', '/');
@@ -450,11 +451,15 @@ function atStep(file, input) {
       if (/[\\/]plugins[\\/]cache[\\/]/.test(dir)) files.add(pluginList());
       const now = print(dir);
       if (!now || state[dir] === now) continue;
-      const is = change(copy, input.cwd);
+      const is = change(copy, input.cwd, true);
+      if (is?.named && !state[dir]) {
+        state[dir] = now; // the first look gives us a baseline, not evidence of a change
+        continue;
+      }
       const name = copy.name || path.basename(copy.dir);
       const part = copy.body.includes(CUT);
       // An earlier note may be about text that a compaction has cut since: only the file can settle that.
-      const unsure = state[dir] && (part || is === undefined);
+      const unsure = state[dir] && (part || is === undefined || is?.named);
       if (!is && !unsure) {
         if (is === null && state[dir]) {
           back.push(`/${name}`);

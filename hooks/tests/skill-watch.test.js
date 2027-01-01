@@ -88,6 +88,28 @@ test('skill-watch: silent for a subagent, a Skill call, the chat\'s own edit, an
   assert.ok(w.step({ tool_name: 'Read', tool_input: { file_path: path.join(dir, 'SKILL.md'), limit: 1 } }).endsWith('- old\n+ newer'), 'a read may be of one line');
 });
 
+test('skill-watch: a skill with named arguments gets a read reminder once per edit', (t) => {
+  const w = world(t);
+  const dir = w.skill('');
+  const file = path.join(dir, 'SKILL.md');
+  const write = (verb) => fs.writeFileSync(file, `---\nname: probe\narguments: [issue]\n---\n\n${verb} $issue\n`);
+  write('fix');
+  w.log(load(dir, 'fix 713\n'));
+  assert.equal(w.step(), null, 'no comparison with a filled-in argument');
+  assert.equal(w.prompt('go on'), null);
+  write('inspect');
+  const note = w.prompt('go on');
+  assert.match(note, /^What this context says of these skills may be old: \/probe \(.*Read the file/);
+  assert.ok(note.includes(file));
+  assert.doesNotMatch(note, /713|inspect|\$issue/);
+  assert.equal(w.step(), null, 'already told');
+  write('review');
+  assert.equal(w.step(), note, 'a new fingerprint prompts another read');
+  write('resolve');
+  assert.equal(w.step({ tool_name: 'Edit', tool_input: { file_path: file } }), null);
+  assert.equal(w.step(), null, 'its own edit is not told later');
+});
+
 test('skill-watch: a later note withdraws an earlier one, and what cannot be compared is not called the same', (t) => {
   const w = world(t);
   const dir = w.skill('# Probe\n\na\nb\nalways use --force\n');
