@@ -412,6 +412,25 @@ exec /usr/bin/git "$@"
         self.sweep()
         self.assertEqual(self.run_("find", str(self.repo), "fix/other-work"), "")
 
+    def test_find_always_shows_the_branch_of_exactly_that_name(self):
+        names = ["worktree-agent-a3fe675a86d569f65", "x-1302-r3", "worktree-x-1302-r3", *(f"verify-{n}" for n in range(190, 195))]
+        for name in names:
+            self.branch(name)
+        self.sweep()
+        for name in names:
+            first = self.run_("find", str(self.repo), name).split("\n")[0]
+            self.assertIn(f"unfinished: {name} (", first)
+        self.assertIn("worktree-agent-a3fe", self.run_("find", str(self.repo), "agent-a3fe675a86d569f65"),
+                      "the worktree's own name, which EnterWorktree puts after worktree-")
+        self.assertEqual(self.run_("find", str(self.repo), "worktree-agent-a0000000000000000"), "")
+
+    def test_find_answers_from_inside_a_worktree(self):
+        self.branch("fix/lost-work")
+        self.sweep()
+        tree = self.repo / ".claude/worktrees/elsewhere"
+        self.git("worktree", "add", "-q", "--detach", str(tree))
+        self.assertIn("fix/lost-work", self.run_("find", str(tree), "fix/lost-work"))
+
 
 class Sweep(Case):
     """The timer's own command, wt-sweep.sh, with the setting where the host keeps it."""
