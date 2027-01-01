@@ -17,7 +17,7 @@ without a GitHub origin. Nothing is pushed: a sweep's archive commit holds every
 file, so it can hold a secret.
 
   branch-archive.py sweep REPO...               DRY_RUN=1 (default) plans, DRY_RUN=0 acts
-  branch-archive.py find REPO NAME              archive entries whose branch resembles NAME
+  branch-archive.py find REPO NAME              archive entries whose branch is or resembles NAME
   branch-archive.py note REPO BRANCH WORKTREE   keep the session id before a worktree goes
 
 A plan writes no ref, archive or index line; like a real run it may fetch objects.
@@ -481,11 +481,21 @@ def words(name):
 
 
 def find(args):
-    """Two shared words: on 1,175 real branch names one word matched 392 times, two 15 times."""
-    repo, mine = os.path.basename(os.path.realpath(args.repo)), words(args.name)
-    hits = [e for e in read_index() if e.repo == repo and mine
-            and (len(mine & words(e.branch)) >= 2 or mine == words(e.branch))]
-    for e in sorted(hits, key=lambda e: (len(mine & words(e.branch)), e.date), reverse=True)[:3]:
+    """Two shared words: on 1,175 real branch names one word matched 392 times, two 15 times.
+
+    The branch's own name always finds it. 79 of the first 368 had too few words left for the
+    rule above (worktree-agent-<hex>, fix-1302-r3) or lost their place to lookalikes."""
+    top = subprocess.run(["git", "-C", args.repo, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         capture_output=True, text=True).stdout.strip()
+    # From a worktree too: the index has the main checkout's name.
+    repo = os.path.basename(os.path.dirname(top) if top.endswith("/.git") else os.path.realpath(args.repo))
+    mine, hits = words(args.name), []
+    for e in read_index():
+        same = args.name in (e.branch, e.branch.removeprefix("worktree-"))
+        theirs = words(e.branch)
+        if e.repo == repo and (same or len(mine & theirs) >= 2 or (mine and mine == theirs)):
+            hits.append(((same, len(mine & theirs), e.date), e))
+    for _, e in sorted(hits, key=lambda hit: hit[0], reverse=True)[:3]:
         print(f"archived earlier, unfinished: {e.branch} ({e.date}, {e.commits} commits, session {e.session}): {e.subject}")
         print("  bring it back: git fetch", shlex.quote(os.path.join(ARCHIVE, e.bundle)),
               shlex.quote(f"{e.tip}:refs/heads/restored/{e.branch}"))
