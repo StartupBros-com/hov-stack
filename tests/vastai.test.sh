@@ -110,7 +110,7 @@ case " \$* " in
   *" show instance 200 "*) echo '{"instances": [{"id": 200, "error": "a field named error is not a failure"}]}' ;;
   *" show instances "*) echo '[{"id": 300, "label": "job", "actual_status": "running", "jupyter_token": "0000000000000000000000000000000000000000", "ssh_host": "ssh3.vast.ai"}]' ;;
   *" create instance 111 "*) echo '{"success": true, "new_contract": 55829021, "instance_api_key": "$INSTANCE_KEY"}' ;;
-  *" create instance 115 "*) echo '{"success": false, "new_contract": 55829025}' ;;
+  *" create instance 115 "*) printf '{\n "new_contract": 55829025,\n "success": false\n}\n' ;;
   *" create instance 114 "*) echo "Failed with error 400: no_such_ask" >&2 ;;
   *" create instance 112 "*) echo "Started. {'success': True, 'new_contract': 55829022, 'instance_api_key': '$INSTANCE_KEY'}" ;;
   *" create instance 113 "*) echo '{"success": true, "new_contract": 55829023, "instance_api_key": "$INSTANCE_KEY"}' >&2; echo '{"ssh_key": "ssh-ed25519 AAAA agent", "api_key_hint": "x"}' ;;

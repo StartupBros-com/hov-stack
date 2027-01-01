@@ -441,7 +441,7 @@ def pump(stream, sink, on_line=None):
 
 
 NEW_CONTRACT = re.compile(rb"""["']new_contract["']\s*:\s*(\d+)""")
-NOT_MADE = re.compile(rb"""["']success["']\s*:\s*[Ff]alse""")  # the vendor names a contract then too
+NOT_MADE = re.compile(rb"""["']success["']\s*:\s*[Ff]alse""")  # the vendor names a contract then too, and prints each field on a line of its own
 
 
 def advise(rental):
@@ -460,12 +460,13 @@ def relay(binary, args, env, made=None):
     except OSError as exc:
         print(f"vastai: cannot run {binary}: {exc}", file=sys.stderr)
         return 3
-    seen = {"api_error": False, "made": None}
+    seen = {"api_error": False, "made": None, "refused": False}
 
     def inspect(line):
         found = NEW_CONTRACT.search(line)
-        if found and not NOT_MADE.search(line):
+        if found:
             seen["made"] = found[1].decode()
+        seen["refused"] = seen["refused"] or bool(NOT_MADE.search(line))
 
     def inspect_stderr(line):
         inspect(line)
@@ -494,7 +495,7 @@ def relay(binary, args, env, made=None):
     if rc == 0 and api_error:
         print("vastai: the vendor reported an API error and exited 0; exiting 1 instead.", file=sys.stderr)
         return 1
-    if rc == 0 and made and seen["made"]:
+    if rc == 0 and made and seen["made"] and not seen["refused"]:
         made(seen["made"])
     return rc
 
