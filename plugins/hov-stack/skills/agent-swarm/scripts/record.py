@@ -22,6 +22,14 @@ machine can see what it would have to copy.
       download) or `held:` line (each better result that is not filed), and each
       hold that quotes neither a rule with its link nor the operator's dated words
       against filing it.
+  record.py held <root> <name> [<name> ...]
+      May a job that files by itself send this entry? Exits 0 when nothing BOARD.md says
+      is held names it, with or without its file extension. Exits 1 when something does or
+      everything is held, and when BOARD.md cannot be read or has no `held:` line: file
+      only on 0. It knows an entry by the names it is given, so give every name the board
+      may use (its file, its score, "entry 7"), and give its file a name of its own: one
+      called upload.zip stops when a hold says "upload". Run it right before the upload,
+      so that ruling an entry out on the board stops a job set up days earlier.
   record.py list <checkout>
       Print the campaigns that exist on the checkout's remote.
   record.py try <root> <candidate> [--line <name>] [--parent <id>] [--scorer <name>]
@@ -1487,6 +1495,96 @@ def board_reminders(root) -> list[str]:
     return lines
 
 
+# A line about holds: `held:`, `## Held`, `Held back: x`, `held (operator, Jan 1): x`, a table's `| held | why |`.
+HELD_LINE = re.compile(r"[>*_`#|+\- \t]{0,6}held(?:[- ]back)?\b(?!-)", re.I)
+# What ends it: another of the board's own lines, or a main heading. Any other "word:" may be a held
+# entry with its reason, or a wrapped sentence.
+NEXT_KEY = re.compile(
+    r"(?:[-*] )?[*_]{0,3}(?:record|target|closes|worth|ours|public|gap|known step|scorer|machines|spen[dt]|budgets?|today|next|"
+    r"dead ends|gates|rivals|leaders?|filing|filed|status|fresh selection|round \d+)[*_]{0,3}:|#{1,2}\s", re.I)
+PACKED = {".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".tar", ".csv", ".json", ".jsonl", ".txt", ".parquet", ".npz"}
+
+
+def held_lines(board: str) -> list[str]:
+    """Every line of a board that may say what is held, past blank lines, loose bullets and wrapped text.
+
+    `board_entries` reads the tidy form and stops at the first line out of place, which is right for
+    a reminder. Here a line missed is an entry filed against a ruling, so this reads on until the
+    board plainly turns to something else.
+    """
+    lines, inside = [], False
+    for line in board.splitlines():
+        if HELD_LINE.match(line) and (not inside or line[:1] not in (" ", "\t")):
+            inside = True
+        elif NEXT_KEY.match(line):
+            inside = False
+        if inside:
+            lines.append(line.strip())
+    return lines
+
+
+def entry_pattern(name: str):
+    """Matches an entry's file name on a board, with or without what it is packed in."""
+    word = os.path.basename(os.path.normpath(name.strip()))
+    known = {word}
+    while True:
+        stem, ending = os.path.splitext(word)
+        if not ending or ending[1:].isdigit():  # a score, 0.8087, is not a file called 0
+            break
+        known.add(stem)
+        word = stem
+        if os.path.splitext(word)[1].lower() not in PACKED:
+            break
+    # Whole names only: weave7r is not weave7gr, 8 is not 8.5, and run-1 is not run-12 or run-1-b.
+    return re.compile(r"(?<![\w-])(?<!\d\.)(?:%s)(?![\w-])(?!\.\d)"
+                      % "|".join(re.escape(each) for each in sorted(known, key=len, reverse=True)), re.I)
+
+
+def holds_everything(line: str) -> bool:
+    """Whether a `held:` line, a bullet or a table row opens with all, any or every: a hold that names nobody."""
+    if HELD_LINE.match(line):
+        line = line.partition(":")[2]
+    elif not re.match(r"[-*+\u2022|]|\d+[.)]\s", line):
+        return False  # a wrapped sentence may open with "all"
+    return bool(re.match(r"(?:[-*+\u2022|>_`\"\s]|\d+[.)]\s)*(?:all|any|every)(?:thing)?\b", line, re.I))
+
+
+def holds_naming(board: str, names) -> list[tuple[str, str]]:
+    """Each (name, line) where the board's words on holds name one of these entries, or hold everything.
+
+    Any mention counts, even "none, but not weave2r" or "weave8r replaced it": a job that stops by
+    mistake says why and can be run again, and an entry filed by mistake cannot be taken back.
+    """
+    lines = [line.replace("\\", "") for line in held_lines(board)]  # my\_entry is how markdown writes my_entry
+    found = []
+    for name in names:
+        pattern = entry_pattern(name)
+        found.extend((name, line) for line in lines if pattern.search(line) or holds_everything(line))
+    return found
+
+
+def cmd_held(args) -> int:
+    path = os.path.join(os.path.abspath(args.root), "BOARD.md")
+    if not all(name.strip().strip("/.") for name in args.names):
+        raise RecordError("an entry's name is empty, so nothing was checked: do not file")
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as handle:
+            board = handle.read()
+    except OSError as error:
+        raise RecordError("cannot read %s (%s), so nothing says this entry may go in: do not file" % (path, error.strerror))
+    if not board_entries(board, "held"):
+        raise RecordError("%s has no `held:` line, so nothing says this entry may go in: do not file. "
+                          "Write `held: none` when nothing is held" % path)
+    found = holds_naming(board, args.names)
+    for name, line in found:
+        print("held: %s, by %s: %s" % (name, path, line))
+    if found:
+        print("do not file it. Once the reason is settled, take the name out of what BOARD.md says is held and run this again")
+        return 1
+    print("not held: nothing %s says is held names %s" % (path, ", ".join(args.names)))
+    return 0
+
+
 def cmd_sync(args) -> int:
     root = os.path.abspath(args.root)
     if not is_record_top(root):
@@ -2556,6 +2654,10 @@ def main(argv=None) -> int:
     p_sync.add_argument("-m", "--message")
     p_sync.add_argument("--plan", action="store_true", help="print what a sync would send; commit and push nothing")
     p_sync.set_defaults(func=cmd_sync)
+    p_held = sub.add_parser("held", help="exit 0 only when the board does not hold this entry back")
+    p_held.add_argument("root")
+    p_held.add_argument("names", nargs="+", metavar="name", help="the entry's file name, and any other name the board may use")
+    p_held.set_defaults(func=cmd_held)
     p_list = sub.add_parser("list", help="campaigns on a checkout's remote")
     p_list.add_argument("checkout")
     p_list.set_defaults(func=cmd_list)

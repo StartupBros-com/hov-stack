@@ -218,6 +218,57 @@ class OpenAndSync(RecordCase):
         self.assertNotIn("held back", out)
         self.assertNotIn("no `public:` line", self.record("sync", self.a, "--plan").stdout)
 
+    def test_held_stops_a_job_from_filing_what_the_board_rules_out(self):
+        root = os.path.join(self.tmp, "plain")  # a plain folder will do
+        os.makedirs(root)
+        board = ('target: 10\nheld:   `weave2r`, `weave7gr`, pack.tar.gz: "each clip on its own" (staff, https://example.org/82)\n'
+                 "  - 8.5, file seven, run-1\npublic: weave9r\n")
+        self.assertIn("do not file", self.record("held", root, "weave2r.zip", expect=1).stderr)  # no board
+        self.write(root, "BOARD.md", "target: 10\n")
+        self.assertIn("no `held:` line", self.record("held", root, "weave2r.zip", expect=1).stderr)
+        self.write(root, "BOARD.md", "held:\n")
+        self.record("held", root, "weave2r.zip", expect=1)
+        self.write(root, "BOARD.md", board)
+        for name in ("weave2r.zip", "weave2r", "subs/WEAVE2R.zip", "out/weave2r/", "weave7gr.zip", "pack.tar.gz", "8.5", "run-1.bin"):
+            self.assertIn("each clip on its own" if name[0] not in "8r" else "file seven",
+                          self.record("held", root, name, expect=1).stdout, name)
+        for name in ("weave7r.zip", "weave2.zip", "weave9r.zip", "8.zip", "5.zip", "run-12.bin", "run.bin", "1.bin", "a.b"):
+            self.assertIn("not held", self.record("held", root, name).stdout, name)
+        self.assertIn("weave7gr", self.record("held", root, "ok.zip", "weave7gr.zip", expect=1).stdout)
+        self.record("held", root, "ok.zip", " ", expect=1)
+        self.write(root, "BOARD.md", "held: none\n")
+        self.record("held", root, "weave2r.zip")
+        self.write(root, "BOARD.md", "held: none yet, but not weave2r\n")
+        self.record("held", root, "weave2r.zip", expect=1)
+
+    def test_held_reads_every_way_a_board_says_it(self):
+        record = load_module()
+        held = ("held: `weave6r`: rule,\n`weave2r`: rule", "held: `weave6r`: rule\n- `weave2r`: rule",
+                "held:\n- `weave6r`\n  wrapped\n`weave2r`: too", "held: these two\n\n- `weave2r`",
+                "held: `weave6r`\n\n  - `weave2r`", "held:\n- oracle: rule\n\n- `weave2r`", "held: none\n+ weave2r",
+                "held: none\n\n## Held\n\n- weave2r", "held: none\n\nHeld back: weave2r", "held: none\nheld-back: weave2r",
+                "held: none\n\nheld (operator, Jan 1): weave2r", "held: none\n\n| held | why |\n|---|---|\n| weave2r | rule |",
+                "held: none\nnext: x\nheld: weave2r", "**Held:** weave2r", "held: x\r\n- weave2r\r\n",
+                "held: everything until the operator answers", "held: all weave entries", "held:\n- anything with test averages",
+                "held:\n- **All** weave files", "held:\n- `all weave files`", "held:\n  1. every file so far", "held (Jan 1): **all** of it",
+                "held: none\n\n## Held\n\n- everything until the operator answers", "held: none\n\n| held | why |\n|---|---|\n| all | rule |",
+                "held: none\n\n## Held\n\n### Oracle files\n\n- weave2r", "held: see below\n\n#### since Dec 31\n- weave2r",
+                "held: `weave6r`: rule (staff,\nhttps://example.org/82), also `weave2r`", "held: `weave6r`: rule\nalso: weave2r",
+                "held: see below\nbaseline: rule\nweave2r: rule")
+        for board in held:
+            self.assertTrue(record.holds_naming(board, ["weave2r.zip"]), board)
+        for board in ("held: none\npublic: weave2r", "held: none\n**next:** file weave2r", "held: none\n**next**: file weave2r",
+                      "held: none\n\n## Next\n- weave2r", "ours: weave2r\nheld: none\n", "| held-behind-rivals | x |\nweave2r\nheld: none",
+                      "target: held by us with weave2r\nheld: none", "held: weave2r-b, 1weave2r, weave2r_old, small change",
+                      "held: none\n- public: weave2r", "held: none\nround 29: weave2r", "held: none\nGap: weave2r is 0.1 behind",
+                      "held: weave6r, which like\nall files of its kind waits for the host"):
+            self.assertFalse(record.holds_naming(board, ["weave2r.zip"]), board)
+        for name, hold in (("sub.csv.zip", "sub"), ("sub.csv.gz", "sub.csv"), ("pack.tar.gz", "pack"), ("out/weave2r/.", "weave2r"),
+                           ("my_entry.zip", "my\\_entry"), ("oracle.zip", "`weave6r`\noracle: rule"), ("a+b (2).zip", "a+b (2)")):
+            self.assertTrue(record.holds_naming("held: %s\n" % hold, [name]), name)
+        for name, hold in (("run.v2.zip", "run"), ("0.8087", "none (0 entries)"), ("weave2r-0.8087.bin", "weave2r")):
+            self.assertFalse(record.holds_naming("held: %s\n" % hold, [name]), name)
+
     def test_sync_asks_for_the_leaders_hours_and_how_they_work(self):
         self.open_a()
         rest = "public: none\nheld: none\n"
