@@ -61,6 +61,10 @@ so agents never need that file, and it closes the headless traps the
                      `compute-pool prices`, which ranks this market beside our own
                      machines and unspent credit. Left out when stderr goes into
                      the same place as --raw output, and under VASTAI_NO_HINT
+  advice             after a `create instance` that made a machine, `compute-pool
+                     _advise` runs on its own and writes to the chat in the label
+                     if other cards should do the work for clearly less. Not under
+                     VASTAI_NO_HINT
   exit 3             venv missing; the recreate commands are printed
   exit 4             no credential in any source
   exit 5             the credential store could not be read (bws failed, timed
@@ -80,6 +84,7 @@ Command surface, spend rules and the rent/monitor/destroy pattern:
 harness/data-source-clis.md.
 """
 
+import contextlib
 import json
 import os
 import random
@@ -435,18 +440,34 @@ def pump(stream, sink, on_line=None):
         pass
 
 
-def relay(binary, args, env):
+NEW_CONTRACT = re.compile(rb"""["']new_contract["']\s*:\s*(\d+)""")
+
+
+def advise(rental):
+    """Have `compute-pool` tell the chat if other cards should do this machine's work for less. On its own: the caller waits for nothing."""
+    with contextlib.suppress(OSError):
+        subprocess.Popen(["compute-pool", "_advise", rental], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+
+
+def relay(binary, args, env, made=None):
     """Run the vendor binary with both streams relayed line by line (secret
     fields redacted) and repair the exit status: the vendor exits 0 after an
-    API error."""
+    API error. `made` is called with the id of a machine the vendor made."""
     try:
         proc = subprocess.Popen([str(binary), *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:
         print(f"vastai: cannot run {binary}: {exc}", file=sys.stderr)
         return 3
-    seen = {"api_error": False}
+    seen = {"api_error": False, "made": None}
+
+    def inspect(line):
+        found = NEW_CONTRACT.search(line)
+        if found:
+            seen["made"] = found[1].decode()
 
     def inspect_stderr(line):
+        inspect(line)
         stripped = line.decode("utf-8", "replace").strip()
         if API_ERROR_TEXT.match(stripped):
             seen["api_error"] = True
@@ -456,7 +477,7 @@ def relay(binary, args, env):
             except (ValueError, AttributeError):
                 pass
 
-    pumps = [threading.Thread(target=pump, args=(proc.stdout, sys.stdout.buffer), daemon=True),
+    pumps = [threading.Thread(target=pump, args=(proc.stdout, sys.stdout.buffer, inspect), daemon=True),
              threading.Thread(target=pump, args=(proc.stderr, sys.stderr.buffer, inspect_stderr), daemon=True)]
     try:
         for thread in pumps:
@@ -472,6 +493,8 @@ def relay(binary, args, env):
     if rc == 0 and api_error:
         print("vastai: the vendor reported an API error and exited 0; exiting 1 instead.", file=sys.stderr)
         return 1
+    if rc == 0 and made and seen["made"]:
+        made(seen["made"])
     return rc
 
 
@@ -569,7 +592,8 @@ def main(argv=None):
             env["VAST_URL"] = NO_NETWORK_URL
     sys.stdout.flush()
     sys.stderr.flush()
-    return relay(binary, args, env)
+    renting = words[:2] == ["create", "instance"] and not os.environ.get("VASTAI_NO_HINT") and shutil.which("compute-pool")
+    return relay(binary, args, env, advise if renting else None)
 
 
 if __name__ == "__main__":

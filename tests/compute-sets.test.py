@@ -268,6 +268,8 @@ class Sets(unittest.TestCase):
 
     def test_a_list_starts_with_one_machine_and_ends_with_none(self):
         self.cli("each", "s", self.units(12), "--gpu", "RTX_5090", "--count", "3", "--", 'echo "did {}" > $OUT/answer; echo said {}; sleep 1')
+        compared = [c for c in map(json.loads, (self.dir / "calls").read_text().splitlines()) if "show" in c and "instance" in c]
+        self.assertEqual(len({c[c.index("instance") + 1] for c in compared}), 1, "the first machine is compared with other cards, once a set")
         got = self.results()
         self.assertEqual({rc for rc, _ in got.values()}, {"0"})
         self.assertEqual(len(got), 12)

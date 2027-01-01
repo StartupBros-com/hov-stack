@@ -110,6 +110,7 @@ case " \$* " in
   *" show instance 200 "*) echo '{"instances": [{"id": 200, "error": "a field named error is not a failure"}]}' ;;
   *" show instances "*) echo '[{"id": 300, "label": "job", "actual_status": "running", "jupyter_token": "0000000000000000000000000000000000000000", "ssh_host": "ssh3.vast.ai"}]' ;;
   *" create instance 111 "*) echo '{"success": true, "new_contract": 55829021, "instance_api_key": "$INSTANCE_KEY"}' ;;
+  *" create instance 114 "*) echo "Failed with error 400: no_such_ask" >&2 ;;
   *" create instance 112 "*) echo "Started. {'success': True, 'new_contract': 55829022, 'instance_api_key': '$INSTANCE_KEY'}" ;;
   *" create instance 113 "*) echo '{"success": true, "new_contract": 55829023, "instance_api_key": "$INSTANCE_KEY"}' >&2; echo '{"ssh_key": "ssh-ed25519 AAAA agent", "api_key_hint": "x"}' ;;
 esac
@@ -418,6 +419,16 @@ export VASTAI_NO_HINT=1
 run_wrap_stdout "$ENV_KEY" search offers --raw 'num_gpus=1'
 unset VASTAI_NO_HINT
 omits "$ERR" "compute-pool prices" "VASTAI_NO_HINT drops the hint"
+
+# advice: a machine rented by hand is compared with the others, whatever the caller does with the output
+printf '#!/bin/sh\necho "$* key=${VAST_API_KEY:+in the environment}" >>"%s"\n' "$TMP/advised" >"$TMP/hint-bin/compute-pool"
+VASTAI_NO_HINT=1 run_wrap_env "$ENV_KEY" create instance 111 --image img --raw
+run_wrap_env "$ENV_KEY" create instance 114 --image img --raw
+run_wrap_env "$ENV_KEY" show instances --raw
+run_wrap_env "$ENV_KEY" create instance 111 --image img --raw
+for _ in $(seq 50); do [ -s "$TMP/advised" ] && break; sleep 0.1; done
+contains "$(cut -d' ' -f1,2 "$TMP/advised")" "_advise 55829021" "a create has compute-pool compare the machine it made"
+equals "$(grep -c . "$TMP/advised")" 1 "no advice without a machine, for other commands, or under VASTAI_NO_HINT"
 BASE_PATH=$OLD_BASE_PATH
 run_wrap_stdout "$ENV_KEY" search offers --raw 'num_gpus=1'
 omits "$ERR" "compute-pool prices" "no hint on a host without compute-pool"

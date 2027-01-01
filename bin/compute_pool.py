@@ -126,6 +126,7 @@ OWNER = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
 TTL = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?$")
 VAST_LABEL = re.compile(r"(?:^|[;,\s])owner=([a-z0-9-]+)\b.*?(?:^|[;,\s])expires=(\d{9,11})\b|"
                         r"(?:^|[;,\s])expires=(\d{9,11})\b.*?(?:^|[;,\s])owner=([a-z0-9-]+)\b")
+PLAIN_IMAGE = re.compile(r"(?:docker\.io/)?(?:library/)?(?:ubuntu|debian|python|alpine|gcc|rust|golang)(?::|\Z)")
 VAST_SET = re.compile(r"(?:^|;)set=([a-z0-9.-]+)(?:;|\Z)")  # the machine is one of a compute set (compute_sets.py)
 AZURE_SET = "pool-set"
 VAST_SESSION = re.compile(r"\.s-([0-9a-f]{8})\Z")
@@ -1656,10 +1657,10 @@ def vast_prices(venue, names, args):
             for tier, priced, answered in tiers for price, o, estimate in priced[:args.limit]], errors
 
 
-def vast_cards(venue):
-    """One search for every card on offer. It is only advice, so what it misses, or a failure, is no error."""
+def vast_cards(venue, count=1):
+    """One search for every card on offer, in machines of `count`. It is only advice, so what it misses, or a failure, is no error."""
     rc, out, _ = run(tool_argv(venue) + ["--retry", VAST_READ_ATTEMPTS, "search", "offers", "--raw", "--limit", "5000", "-o", "dph_total",
-                                         f"{card_query(['any'])} {GOOD_HOST}"])
+                                         f"{card_query(['any'])} {GOOD_HOST.replace('num_gpus=1', f'num_gpus={count}')}"])
     try:
         return [o for o in (parse_json(out) if rc == 0 else []) if "id" in o and all(_rate(o.get(k)) for k in ("dph_total", "gpu_mem_bw", "dlperf")) and not cut_down(o)]
     except (ValueError, TypeError, AttributeError):
@@ -1681,6 +1682,53 @@ def better_buys(asked, offers):
             found.append({"gpu": o["gpu_name"], "gpu_gb": gb, "usd_per_gpu_hour": _rate(o["dph_total"]), "offer": str(o["id"]), "where": o.get("geolocation") or "",
                           "less_pct": round(100 * (1 - price / whole)), "than": asked["gpu"], "than_usd": asked["usd_per_gpu_hour"], "than_gb": asked["gpu_gb"]})
     return found
+
+
+def advise(rental):
+    """Tell the chat that rented this vast machine which cards should do its work for clearly less, and return what it was told, or None.
+
+    It is sent rather than printed: of 112 machines rented by hand in the last days of 2026, two in three were made by a command whose
+    printed advice would have gone into a file, a pipe or someone's JSON. Once a day for each kind of card a chat rents, since one that
+    keeps its card after reading this has a reason. A machine whose image has no GPU software was rented for its processor."""
+    venue = next((v for v in load_pool()[1] if v["adapter"] == "vast"), None)
+    row = {}
+    for wait in (0, 5, 10, 20):  # a machine is listed some seconds after it is made
+        time.sleep(wait * LOOK_GAP / 20)
+        with contextlib.suppress(RuntimeError, AttributeError, TypeError):
+            row = _vast_inventory(venue, "instance", rental) if venue else {}
+            row = row.get("instances") or row
+            if row.get("gpu_name") and _rate(row.get("dph_total")):
+                break
+    session, tag, count = parse_vast_session(row.get("label")), sets.read_tag(parse_vast_set(row.get("label"))), _int(row.get("num_gpus"))
+    if not (session and count and _rate(row.get("dph_total"))) or row.get("is_bid") or PLAIN_IMAGE.match(row.get("image_uuid") or ""):
+        return None
+    if tag and ((sets.read_json(sets.root() / tag[0] / "spec.json") or {}).get("gpu") or ["any"]) == ["any"]:
+        return None  # it chose among all of them, or counts threads
+    offers, price = vast_cards(venue, count), row["dph_total"]
+    mine = {"gpu": row["gpu_name"], "gpu_gb": card_gb(row), "usd_per_gpu_hour": price, "speed": card_speeds([*offers, {**row, "id": "mine"}])["mine"]}
+    better = [b for b in better_buys([mine], offers) if b["less_pct"] >= 25 and b["less_pct"] / 100 * price >= 0.25 and b["gpu_gb"] >= mine["gpu_gb"] / 2]
+    better = better[:2] + better[2:][-1:]
+    if not better:
+        return None
+    once = sets.root().parent / "advised" / f"{session}-{re.sub(r'[^A-Za-z0-9]+', '-', row['gpu_name'])}x{count}-{now() // 86400}"
+    try:
+        once.parent.mkdir(parents=True, exist_ok=True)
+        once.open("x").close()
+    except OSError:
+        return None
+    each = f"{count}x " if count > 1 else ""
+    text = (f"{f'The set {tag[0]}' if tag else 'You'} just rented {each}{row['gpu_name']} ({mine['gpu_gb']} GB) at ${price:.2f}/h, vast {rental}. By vast's figures for the cards, "
+            "give or take a quarter, these on offer now should do the same work for less: "
+            + "; ".join(f"{each}{b['gpu']} ({b['gpu_gb']} GB) at ${b['usd_per_gpu_hour']:.2f}/h, offer {b['offer']}, about {b['less_pct']}% less in "
+                        f"{price * (1 - b['less_pct'] / 100) / b['usd_per_gpu_hour']:.1f} times the hours" for b in better) + ". "
+            + ("If the job fits them, type the command again with --gpu any --gpu-mem and the GB it needs: what the set buys from then on is chosen that way. "
+               if tag else f"If the job fits one, changing costs least now, before the set-up: rent it, then vastai destroy instance {rental} -y. ")
+            + "If it needs this card or this host, keep it. This message is automatic and needs no answer.")
+    stored, _ = tell_chat(session, f"Other cards should do the work of your {row['gpu_name']} for about {better[-1]['less_pct']}% less", text)
+    if not stored:
+        once.unlink(missing_ok=True)
+        return None
+    return text
 
 
 def vast_names_like(venue, key):
@@ -4778,6 +4826,8 @@ def main(argv=None):
         return nebius_dump(argv[1])
     if argv[:1] == ["_keep"]:
         return sets.keep(argv[1])
+    if argv[:1] == ["_advise"]:
+        return 0 if advise(argv[1]) else 1
     if argv[:1] == ["_azure-sets"]:
         return sets.azure_sets_dump()
     if argv[:1] == ["_azure-dump"]:
