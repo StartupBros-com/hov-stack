@@ -228,8 +228,8 @@ class Sets(unittest.TestCase):
             self.assertEqual(p.returncode, ok, f"{args}\n{p.stdout}\n{p.stderr}\n{self.log()}")
         return p.stdout + p.stderr
 
-    def log(self):
-        return "\n".join(p.read_text() for p in (self.dir / "state/compute-pool/sets").glob("*/log"))
+    def log(self, name="*"):
+        return "\n".join(p.read_text() for p in sorted((self.dir / "state/compute-pool/sets").glob(f"{name}/log")))
 
     def calls(self, *verb):
         lines = [json.loads(x) for x in (self.dir / "calls").read_text().splitlines()] if (self.dir / "calls").exists() else []
@@ -366,7 +366,7 @@ class Sets(unittest.TestCase):
         self.world(offers=[l40s(3), pro(4, 2.9)])
         each("dear")
         self.assertEqual(bought()[2:], ["3"], "not at any price")
-        self.assertNotIn(" over ", self.log().split("dear-1 bought")[1])
+        self.assertNotIn(" over ", self.log("dear"))
         self.world(offers=[l40s(7), pro(8, 1.2)])
         each("close")
         self.assertEqual(bought()[3:], ["7"], "nor for a gain smaller than what the ratings are good for")
