@@ -36,6 +36,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
@@ -1528,6 +1529,8 @@ class Keeper:
             if said == "yes":
                 m.update(phase="booting", id=detail, asked=time.time())
                 if "first_price" not in self.st:
+                    if self.spec["venue"] == "vast" and self.spec.get("gpu"):
+                        threading.Thread(target=self.advise, args=(detail,), daemon=True).start()  # never what a keeper waits for
                     self.st["first_price"] = o["usd_h"] / o["amount"]
                     if o.get("speed"):
                         self.st["first"] = {"model": o["model"], "speed": o["speed"]}
@@ -1540,6 +1543,11 @@ class Keeper:
             else:
                 m["lost"] = True
                 self.log(f"{self.alias(k)}: no clear answer ({detail}); the vendor's list will say whether it was made")
+
+    def advise(self, rental):
+        said = pool.advise(rental)
+        if said:
+            self.log(said)
 
     def say_why(self, o, offers, unit_price):
         """A card that is dearer by the hour and cheaper by the piece looks like a mistake until the log says so."""
