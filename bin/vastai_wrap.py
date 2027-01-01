@@ -441,6 +441,7 @@ def pump(stream, sink, on_line=None):
 
 
 NEW_CONTRACT = re.compile(rb"""["']new_contract["']\s*:\s*(\d+)""")
+NOT_MADE = re.compile(rb"""["']success["']\s*:\s*[Ff]alse""")  # the vendor names a contract then too
 
 
 def advise(rental):
@@ -463,7 +464,7 @@ def relay(binary, args, env, made=None):
 
     def inspect(line):
         found = NEW_CONTRACT.search(line)
-        if found:
+        if found and not NOT_MADE.search(line):
             seen["made"] = found[1].decode()
 
     def inspect_stderr(line):

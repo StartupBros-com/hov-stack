@@ -1657,10 +1657,11 @@ def vast_prices(venue, names, args):
             for tier, priced, answered in tiers for price, o, estimate in priced[:args.limit]], errors
 
 
-def vast_cards(venue, count=1):
-    """One search for every card on offer, in machines of `count`. It is only advice, so what it misses, or a failure, is no error."""
+def vast_cards(venue, count=1, disk=None):
+    """One search for every card on offer, in machines of `count`, priced with `disk` GB. It is only advice, so what it misses, or a failure, is no error."""
     rc, out, _ = run(tool_argv(venue) + ["--retry", VAST_READ_ATTEMPTS, "search", "offers", "--raw", "--limit", "5000", "-o", "dph_total",
-                                         f"{card_query(['any'])} {GOOD_HOST.replace('num_gpus=1', f'num_gpus={count}')}"])
+                                         *(["--storage", f"{disk:g}"] if disk else []),
+                                         f"{card_query(['any'])} {GOOD_HOST.replace('num_gpus=1', f'num_gpus={count}')}" + (f" disk_space>={disk:g}" if disk else "")])
     try:
         return [o for o in (parse_json(out) if rc == 0 else []) if "id" in o and all(_rate(o.get(k)) for k in ("dph_total", "gpu_mem_bw", "dlperf")) and not cut_down(o)]
     except (ValueError, TypeError, AttributeError):
@@ -1704,7 +1705,7 @@ def advise(rental):
         return None
     if tag and ((sets.read_json(sets.root() / tag[0] / "spec.json") or {}).get("gpu") or ["any"]) == ["any"]:
         return None  # it chose among all of them, or counts threads
-    offers, price = vast_cards(venue, count), row["dph_total"]
+    offers, price = vast_cards(venue, count, _rate(row.get("disk_space"))), row["dph_total"]  # its price has its disk in it: so must theirs
     mine = {"gpu": row["gpu_name"], "gpu_gb": card_gb(row), "usd_per_gpu_hour": price, "speed": card_speeds([*offers, {**row, "id": "mine"}])["mine"]}
     better = [b for b in better_buys([mine], offers) if b["less_pct"] >= 25 and b["less_pct"] / 100 * price >= 0.25 and b["gpu_gb"] >= mine["gpu_gb"] / 2]
     better = better[:2] + better[2:][-1:]

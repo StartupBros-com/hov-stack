@@ -1552,7 +1552,7 @@ class ComputePoolCLI(unittest.TestCase):
         def card(i, name, gb, bw, score, usd, **more):
             return {"id": i, "gpu_name": name, "gpu_ram": gb * 1024, "gpu_mem_bw": bw, "dlperf": score, "num_gpus": 1, "dph_total": usd, **more}
         offers = [card(1, "BIG", 96, 1400, 220, 0.9), card(2, "MID", 48, 1000, 110, 0.4), card(3, "SMALL", 24, 900, 100, 0.1), card(4, "FAST", 80, 3000, 300, 2.0)]
-        hand = card(9, "BIG", 96, 1400, 220, 2.0, label=f"owner=a;expires={NOW + 9000};.s-d37d5842", image_uuid="pytorch/pytorch:2")
+        hand = card(9, "BIG", 96, 1400, 220, 2.0, label=f"owner=a;expires={NOW + 9000};.s-d37d5842", image_uuid="pytorch/pytorch:2", disk_space=140.0)
         of_set = {**hand, "label": f"owner=a;set=one.abc.def;expires={NOW + 9000};.s-d37d5842"}
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"XDG_STATE_HOME": home, "COMPUTE_POOL_NOW": str(NOW)}), \
                 mock.patch.object(pool, "load_pool", return_value=(None, [{"name": "vast", "adapter": "vast", "tool": "x"}])), mock.patch.object(pool, "LOOK_GAP", 0), \
@@ -1571,7 +1571,7 @@ class ComputePoolCLI(unittest.TestCase):
             self.assertIsNone(advise(hand))
             tell.return_value = True, None
             said = advise(hand)
-            self.assertEqual(searched.call_args.args[1], 1)
+            self.assertEqual(searched.call_args.args[1:], (1, 140.0), "its price has its disk in it")
             self.assertRegex(said, r"^You just rented BIG \(96 GB\) at \$2.00/h, vast 9\..*: BIG \(96 GB\) at \$0.90/h, offer 1, about 55% less in 1.0 times the hours; "
                                    r"MID \(48 GB\) at \$0.40/h, offer 2, about 7\d% less in 1.4 times the hours\. ")
             self.assertNotIn("SMALL", said, "a quarter of the memory")
@@ -1580,6 +1580,11 @@ class ComputePoolCLI(unittest.TestCase):
             pool.sets.write_json(spec, {"gpu": ["TWIN"]})
             self.assertRegex(advise({**of_set, "gpu_name": "TWIN", "num_gpus": 2}), r"^The set one just rented 2x TWIN .*type the command again with --gpu any --gpu-mem")
             self.assertEqual(searched.call_args.args[1], 2, "compared with machines of as many cards")
+        with mock.patch.object(pool, "run", return_value=(0, "[]", "")) as run:
+            pool.vast_cards({"name": "vast", "tool": "x"}, 2, 140.0)
+        words = run.call_args.args[0]
+        self.assertEqual(words[words.index("--storage") + 1], "140")
+        self.assertRegex(words[-1], r"num_gpus=2 .*disk_space>=140$")
 
     def test_sweep_leaves_the_idle_machines_of_a_set_to_the_set(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"XDG_STATE_HOME": home}), \
