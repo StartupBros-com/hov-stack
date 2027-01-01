@@ -218,6 +218,29 @@ class OpenAndSync(RecordCase):
         self.assertNotIn("held back", out)
         self.assertNotIn("no `public:` line", self.record("sync", self.a, "--plan").stdout)
 
+    def test_held_stops_a_job_from_filing_what_the_board_rules_out(self):
+        root = os.path.join(self.tmp, "plain")  # a plain folder will do
+        os.makedirs(root)
+        board = ('target: 10\nheld:   `weave2r`, `weave7gr`, pack.tar.gz: "each clip on its own" (staff, https://example.org/82)\n'
+                 "  - 8.5, file seven, run-1\npublic: weave9r\n")
+        self.assertIn("do not file", self.record("held", root, "weave2r.zip", expect=1).stderr)  # no board
+        self.write(root, "BOARD.md", "target: 10\n")
+        self.assertIn("no `held:` line", self.record("held", root, "weave2r.zip", expect=1).stderr)
+        self.write(root, "BOARD.md", "held:\n")
+        self.record("held", root, "weave2r.zip", expect=1)
+        self.write(root, "BOARD.md", board)
+        for name in ("weave2r.zip", "weave2r", "subs/WEAVE2R.zip", "out/weave2r/", "weave7gr.zip", "pack.tar.gz", "8.5", "run-1.bin"):
+            self.assertIn("each clip on its own" if name[0] not in "8r" else "file seven",
+                          self.record("held", root, name, expect=1).stdout, name)
+        for name in ("weave7r.zip", "weave2.zip", "weave9r.zip", "8.zip", "5.zip", "run-12.bin", "run.bin", "1.bin", "a.b"):
+            self.assertIn("not held", self.record("held", root, name).stdout, name)
+        self.assertIn("weave7gr", self.record("held", root, "ok.zip", "weave7gr.zip", expect=1).stdout)
+        self.record("held", root, "ok.zip", " ", expect=1)
+        self.write(root, "BOARD.md", "held: none\n")
+        self.record("held", root, "weave2r.zip")
+        self.write(root, "BOARD.md", "held: none yet, but not weave2r\n")
+        self.record("held", root, "weave2r.zip", expect=1)
+
     def test_sync_asks_for_the_leaders_hours_and_how_they_work(self):
         self.open_a()
         rest = "public: none\nheld: none\n"
