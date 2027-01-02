@@ -1579,7 +1579,8 @@ def cmd_held(args) -> int:
     for name, line in found:
         print("held: %s, by %s: %s" % (name, path, line))
     if found:
-        print("do not file it. Once the reason is settled, take the name out of what BOARD.md says is held and run this again")
+        print("do not file it. Once the reason is settled, take the name out of what BOARD.md says is held and run this again. "
+              "If that line is about something else, move its paragraph above the `held:` line and leave every ruling where it is")
         return 1
     print("not held: nothing %s says is held names %s" % (path, ", ".join(args.names)))
     return 0

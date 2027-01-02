@@ -200,7 +200,8 @@ model API. `python3 <skill-dir>/scripts/record.py --help` and `round.py --help` 
   only to a remote it can confirm is private and holds back files that look like credentials.
   A job that files entries by itself runs `record.py held <root> <entry file>` right before each
   upload and files only when it exits 0. It reads the `held:` line of `BOARD.md`, so ruling an entry
-  out there stops a job that was set up days earlier.
+  out there stops a job that was set up days earlier. Run it once by hand when you set the job up:
+  text close under `held:` counts as a hold, and a false stop is cheap to clear then.
 - **`round.py run <root> --round <n> --workers <k> --brief <file> --launcher '<command>'`** starts k
   fresh agent sessions with any command-line agent tool, each in a folder of its own holding a copy
   of the record and the best try of every line of attack. When a worker stops, the script submits
