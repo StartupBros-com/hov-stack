@@ -254,13 +254,19 @@ class OpenAndSync(RecordCase):
                 "held: none\n\n## Held\n\n- everything until the operator answers", "held: none\n\n| held | why |\n|---|---|\n| all | rule |",
                 "held: none\n\n## Held\n\n### Oracle files\n\n- weave2r", "held: see below\n\n#### since Dec 31\n- weave2r",
                 "held: `weave6r`: rule (staff,\nhttps://example.org/82), also `weave2r`", "held: `weave6r`: rule\nalso: weave2r",
-                "held: see below\nbaseline: rule\nweave2r: rule")
+                "held: see below\nbaseline: rule\nweave2r: rule",
+                "held: none\n**weave2r**: rule", "held: none\n**weave2r: rule**", "held: none\n**Do not file: weave2r**",
+                "held: none\n**Until Will answers: weave2r waits**", "held: none yet\n**January 4 start:** weave2r",
+                "held: these\n**January files: weave2r**", "held: none\n**January 4 start:** x\nheld: weave2r",
+                "held: none\n- **Since January 4:** weave2r")
         for board in held:
             self.assertTrue(record.holds_naming(board, ["weave2r.zip"]), board)
         for board in ("held: none\npublic: weave2r", "held: none\n**next:** file weave2r", "held: none\n**next**: file weave2r",
                       "held: none\n\n## Next\n- weave2r", "ours: weave2r\nheld: none\n", "| held-behind-rivals | x |\nweave2r\nheld: none",
                       "target: held by us with weave2r\nheld: none", "held: weave2r-b, 1weave2r, weave2r_old, small change",
                       "held: none\n- public: weave2r", "held: none\nround 29: weave2r", "held: none\nGap: weave2r is 0.1 behind",
+                      "held: none. The short one counted.\n**January 4 start: `go.py` has waited since Dec 27** for weave2r",
+                      "**held:** none\n\n**January 4 start:** weave2r\nall of it waits",
                       "held: weave6r, which like\nall files of its kind waits for the host"):
             self.assertFalse(record.holds_naming(board, ["weave2r.zip"]), board)
         for name, hold in (("sub.csv.zip", "sub"), ("sub.csv.gz", "sub.csv"), ("pack.tar.gz", "pack"), ("out/weave2r/.", "weave2r"),

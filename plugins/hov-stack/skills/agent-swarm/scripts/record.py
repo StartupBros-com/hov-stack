@@ -1502,6 +1502,10 @@ HELD_LINE = re.compile(r"[>*_`#|+\- \t]{0,6}held(?:[- ]back)?\b(?!-)", re.I)
 NEXT_KEY = re.compile(
     r"(?:[-*] )?[*_]{0,3}(?:record|target|closes|worth|ours|public|gap|known step|scorer|machines|spen[dt]|budgets?|today|next|"
     r"dead ends|gates|rivals|leaders?|filing|filed|status|fresh selection|round \d+)[*_]{0,3}:|#{1,2}\s", re.I)
+# After a plain `held: none`, a paragraph with a bold heading of two words or more ("**January 4 start: ...")
+# is about something else, unless the heading itself sounds like a hold.
+HELD_NONE = re.compile(r"[^:]*:[*_`\s]*none[*_`]*\s*(?:\.(?:\s|$)|$)", re.I)
+BOLD_HEADING = re.compile(r"(?![^:]*\b(?:not?|held|hold|stop|never|until|except|but|wait\w*|all|any|every\w*)\b)\*\*[^*:\s]+\s[^*:]*:", re.I)
 PACKED = {".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".tar", ".csv", ".json", ".jsonl", ".txt", ".parquet", ".npz"}
 
 
@@ -1512,11 +1516,11 @@ def held_lines(board: str) -> list[str]:
     a reminder. Here a line missed is an entry filed against a ruling, so this reads on until the
     board plainly turns to something else.
     """
-    lines, inside = [], False
+    lines, inside, none = [], False, False
     for line in board.splitlines():
         if HELD_LINE.match(line) and (not inside or line[:1] not in (" ", "\t")):
-            inside = True
-        elif NEXT_KEY.match(line):
+            inside, none = True, bool(HELD_NONE.match(line))
+        elif NEXT_KEY.match(line) or (none and BOLD_HEADING.match(line)):
             inside = False
         if inside:
             lines.append(line.strip())
